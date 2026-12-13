@@ -1,0 +1,20 @@
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        You will need access to an <a href="http://www.academicbenchmarks.com/">Academic Benchmark</a> account.
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_partner_id">Partner ID:</label></td>
+      <td>
+        <input size="90" {% if settings['partner_id'] is defined and settings['partner_id'] is not none and settings['partner_id'] != '' %}value="{{ settings['partner_id'] }}" {% endif %}type="text" name="settings[partner_id]" id="settings_partner_id" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_partner_key">Partner Key:</label></td>
+      <td>
+        <input {% if settings['partner_key'] is defined and settings['partner_key'] is not none and settings['partner_key'] != '' %}value="{{ settings['partner_key'] }}" {% endif %}type="text" name="settings[partner_key]" id="settings_partner_key" />
+      </td>
+    </tr>
+  </table>

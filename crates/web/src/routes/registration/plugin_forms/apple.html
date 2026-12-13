@@ -1,0 +1,15 @@
+
+
+  <table style="width: 600px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        You will need to create a Service ID <a href="https://developer.apple.com/account/resources/identifiers/list/serviceId">Apple Developer Console</a>.
+Enable Sign in with Apple, and add {{ base_url }}/login/oauth2/callback as a return URL. Enter the Identifier here.</td>
+    </tr>
+    <tr>
+      <td><label for="settings_client_id">Service ID:</label></td>
+      <td>
+        <input {% if settings['client_id'] is defined and settings['client_id'] is not none and settings['client_id'] != '' %}value="{{ settings['client_id'] }}" {% endif %}type="text" name="settings[client_id]" id="settings_client_id" />
+      </td>
+    </tr>
+  </table>

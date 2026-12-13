@@ -4757,6 +4757,8 @@ pub async fn users_by_sis_id(pool: &PgPool, root_id: i64, sis: &str) -> Result<V
 }
 
 pub struct MergeWrite<'a> {
+    /// A channel confirmed in the same transaction as the merge.
+    pub confirmation: Option<&'a crate::registration_rows::MergeConfirmation>,
     pub from: &'a MergeUserRow,
     pub target: &'a MergeUserRow,
     /// YAML items in `UserMerge#into` order: `(user_id, item_type, item)`.
@@ -4872,6 +4874,18 @@ async fn move_observees(
 pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<usize, sqlx::Error> {
     let (from, target, now) = (w.from.id, w.target.id, w.now);
     let mut tx = pool.begin().await?;
+    if let Some(confirmation) = w.confirmation {
+        // Reading User#preferences initializes the serialized hash. The
+        // confirmation and merge save both accounts, including empty hashes.
+        sqlx::query("UPDATE public.users SET preferences = $3 WHERE id IN ($1, $2) AND preferences IS NULL")
+            .bind(from).bind(target).bind("--- {}\n").execute(&mut *tx).await?;
+        crate::registration_rows::activate_channel(
+            &mut tx, confirmation.channel_id, from, confirmation.notifications_disabled, now,
+        ).await?;
+        if let Some(acceptance) = &confirmation.acceptance {
+            acceptance.apply(&mut tx, now).await?;
+        }
+    }
     let md: i64 = sqlx::query_scalar(
         "INSERT INTO public.user_merge_data (user_id, from_user_id, workflow_state, created_at, updated_at)
          VALUES ($1, $2, 'merging', $3, $3) RETURNING id",

@@ -134,7 +134,7 @@ async fn action(call: Call, raw_user: String, raw_id: Option<String>, json: bool
         let length = if matches!(cc.path_type.as_str(), "email" | "personal_email") { 25 } else { 4 };
         cc.confirmation_code = Some(crate::routes::auth::crypto::canvas_slug(None, length));
     }
-    let msg = message(&call, &user, &cc).await?;
+    let msg = message(&call.ctx, &user, &cc).await?;
     // CommunicationChannel#consider_building_pseudonym copies the
     // first active login's credentials, or generates an initial password.
     let now = call.ctx.clock.now_naive();
@@ -211,7 +211,7 @@ async fn denied(call: &Call, json: bool, html_error: Fallback) -> Outcome {
 
 /// The broadcast policy's dispatch for this channel, rendered; `None` when no
 /// dispatch fires or Rails has no such notification.
-async fn message(call: &Call, user: &ConfirmUser, cc: &ConfirmChannel) -> Result<Option<ConfirmMessage>, Fallback> {
+pub(crate) async fn message(ctx: &crate::Ctx, user: &ConfirmUser, cc: &ConfirmChannel) -> Result<Option<ConfirmMessage>, Fallback> {
     let path_type = if cc.path_type == "personal_email" { "email" } else { cc.path_type.as_str() };
     let unconfirmed = cc.workflow_state == "unconfirmed";
     let pending = matches!(user.workflow_state.as_str(), "pre_registered" | "creation_pending");
@@ -221,7 +221,7 @@ async fn message(call: &Call, user: &ConfirmUser, cc: &ConfirmChannel) -> Result
         "sms" | "slack" if unconfirmed && user.workflow_state != "creation_pending" => "Confirm SMS Communication Channel",
         _ => return Ok(None),
     };
-    render_message(call, user, cc, name, call.ctx.domain_root_account.id).await
+    render_message(ctx, user, cc, name, ctx.domain_root_account.id).await
 }
 
 /// Users::CreationNotifyPolicy targets the new user's channel directly.
@@ -237,7 +237,7 @@ pub(super) async fn notify_created(
     let pool = call.ctx.app.db.default_pool();
     let user = db::user(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let cc = db::channel(pool, user_id, channel_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    if let Some(msg) = render_message(call, &user, &cc, name, account).await? {
+    if let Some(msg) = render_message(&call.ctx, &user, &cc, name, account).await? {
         let login = (name != "Merge Email Communication Channel").then_some(login_id);
         let mut tx = pool.begin().await?;
         msg.stage(&mut tx, user_id, &cc, login, call.ctx.clock.now_naive()).await?;
@@ -247,13 +247,13 @@ pub(super) async fn notify_created(
 }
 
 async fn render_message(
-    call: &Call,
+    ctx: &crate::Ctx,
     user: &ConfirmUser,
     cc: &ConfirmChannel,
     name: &str,
     root: i64,
 ) -> Result<Option<ConfirmMessage>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     let path_type = if cc.path_type == "personal_email" { "email" } else { cc.path_type.as_str() };
     let Some(n) = canvas_db::notify_store::notification_by_name(pool, name).await? else {
         return Ok(None);
@@ -269,7 +269,7 @@ async fn render_message(
         .unwrap_or("Instructure Canvas")
         .to_string();
     let code = cc.confirmation_code.as_deref().unwrap_or_default();
-    let base = crate::notifications::base_url(&call.ctx);
+    let base = crate::notifications::base_url(ctx);
     let website = base.trim_start_matches("http://").to_string();
     let common = |subject: String, body: String, html_body: Option<String>, url: Option<String>, path_type| ConfirmMessage {
         notification: n.clone(),

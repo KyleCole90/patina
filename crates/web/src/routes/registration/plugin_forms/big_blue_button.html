@@ -1,0 +1,53 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        You will need access to a <a href="http://bigbluebutton.org">BigBlueButton</a> instance.
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_domain">Domain:</label></td>
+      <td>
+        <input {% if settings['domain'] is defined and settings['domain'] is not none and settings['domain'] != '' %}value="{{ settings['domain'] }}" {% endif %}type="text" name="settings[domain]" id="settings_domain" /><br>
+        <strong>hostname</strong> or <strong>ip address</strong> of your BigBlueButton installation (e.g. bigbluebutton.mycompany.com)
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_secret">Secret:</label></td>
+      <td>
+        <input autocomplete="false" {% if settings['secret'] is defined and settings['secret'] is not none and settings['secret'] != '' %}value="{{ settings['secret'] }}" {% endif %}type="password" name="settings[secret]" id="settings_secret" /><br>
+        This is the <strong>beans.dynamicConferenceService.securitySalt</strong> parameter that can be found in the <strong>bigbluebutton.properties</strong> config file.
+      </td>
+    </tr>
+    <tr>
+      <td></td>
+      <td>
+        <input name="settings[recording_enabled]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['recording_enabled'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[recording_enabled]" id="settings_recording_enabled" /> <label for="settings_recording_enabled">Allow conferences to be recorded.</label>
+      </td>
+    </tr>
+    <tr>
+      <td></td>
+      <td>
+        <input name="settings[free_trial]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['free_trial'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[free_trial]" id="settings_free_trial" /> <label for="settings_free_trial">Mark this BigBlueButton instance as a free trial</label>
+      </td>
+    </tr>
+    <tr>
+      <td></td>
+      <td>
+        <input name="settings[send_avatar]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['send_avatar'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[send_avatar]" id="settings_send_avatar" /> <label for="settings_send_avatar">Send user avatar to BigBlueButton on join</label>
+      </td>
+    </tr>
+    <tr>
+      <td></td>
+      <td>
+        <input name="settings[replace_with_alternatives]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['replace_with_alternatives'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[replace_with_alternatives]" id="settings_replace_with_alternatives" /> <label for="settings_replace_with_alternatives">Disable BigBlueButton conferences; show a list of alternatives instead</label>
+      </td>
+    </tr>
+    <tr>
+      <td></td>
+      <td>
+        <input name="settings[use_fallback]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['use_fallback'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[use_fallback]" id="settings_use_fallback" /> <label for="settings_use_fallback">Use BigBlueButton Fallback Plugin settings to look for recordings for conferences that weren&#39;t hosted by the currently configured BBB instance.</label>
+      </td>
+    </tr>
+  </table>

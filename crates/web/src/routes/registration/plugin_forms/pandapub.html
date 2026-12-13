@@ -1,0 +1,36 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        <p>PandaPub is a pub/sub service which, when configured, allows
+some parts of Canvas to receive notifications of events within
+the browser, rather than polling for changes.</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_base_url">Base URL:</label></td>
+      <td>
+        <input {% if settings['base_url'] is defined and settings['base_url'] is not none and settings['base_url'] != '' %}value="{{ settings['base_url'] }}" {% endif %}type="text" name="settings[base_url]" id="settings_base_url" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_application_id">Application Id:</label></td>
+      <td>
+        <input {% if settings['application_id'] is defined and settings['application_id'] is not none and settings['application_id'] != '' %}value="{{ settings['application_id'] }}" {% endif %}type="text" name="settings[application_id]" id="settings_application_id" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_key_id">Key ID:</label></td>
+      <td>
+        <input {% if settings['key_id'] is defined and settings['key_id'] is not none and settings['key_id'] != '' %}value="{{ settings['key_id'] }}" {% endif %}type="text" name="settings[key_id]" id="settings_key_id" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_key_secret">Key Secret:</label></td>
+      <td>
+        <input {% if settings['key_secret'] is defined and settings['key_secret'] is not none and settings['key_secret'] != '' %}value="{{ settings['key_secret'] }}" {% endif %}type="password" name="settings[key_secret]" id="settings_key_secret" />
+      </td>
+    </tr>
+  </table>
+

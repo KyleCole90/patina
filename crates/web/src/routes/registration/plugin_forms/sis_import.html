@@ -1,0 +1,8 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td><label for="settings_parallelism">Number of job processors to use to process SIS imports in parallel:</label></td>
+      <td><input {% if settings['parallelism'] is defined and settings['parallelism'] is not none and settings['parallelism'] != '' %}value="{{ settings['parallelism'] }}" {% endif %}type="text" name="settings[parallelism]" id="settings_parallelism" /></td>
+    </tr>
+  </table>

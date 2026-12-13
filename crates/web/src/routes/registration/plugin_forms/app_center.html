@@ -1,0 +1,33 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        <p>App Center will appear in the &quot;Apps&quot; tab on the settings page of either a course or account. The URL provided below should point to a valid App Center endpoint (for example, https://www.eduappcenter.com -- be sure to omit the trailing slash</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_token">Access Token:</label></td>
+      <td>
+        <input {% if settings['token'] is defined and settings['token'] is not none and settings['token'] != '' %}value="{{ settings['token'] }}" {% endif %}type="text" name="settings[token]" id="settings_token" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_base_url">Base URL:</label></td>
+      <td>
+        <input {% if settings['base_url'] is defined and settings['base_url'] is not none and settings['base_url'] != '' %}value="{{ settings['base_url'] }}" {% endif %}type="text" name="settings[base_url]" id="settings_base_url" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_apps_index_endpoint">Apps Index Endpoint:</label></td>
+      <td>
+        <input {% if settings['apps_index_endpoint'] is defined and settings['apps_index_endpoint'] is not none and settings['apps_index_endpoint'] != '' %}value="{{ settings['apps_index_endpoint'] }}" {% endif %}type="text" name="settings[apps_index_endpoint]" id="settings_apps_index_endpoint" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_app_reviews_endpoint">App Show Endpoint:</label></td>
+      <td>
+        <input {% if settings['app_reviews_endpoint'] is defined and settings['app_reviews_endpoint'] is not none and settings['app_reviews_endpoint'] != '' %}value="{{ settings['app_reviews_endpoint'] }}" {% endif %}type="text" name="settings[app_reviews_endpoint]" id="settings_app_reviews_endpoint" />
+      </td>
+    </tr>
+  </table>

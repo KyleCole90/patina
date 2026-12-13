@@ -1,0 +1,16 @@
+
+
+    <table style="width: 500px;" class="formtable">
+      <tr>
+        <td>
+          <label for="settings_use_for_svg">Use MathMan to convert LaTeX to SVG?:</label>
+        </td>
+        <td><input name="settings[use_for_svg]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['use_for_svg'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[use_for_svg]" id="settings_use_for_svg" /></td>
+      </tr>
+      <tr>
+        <td>
+          <label for="settings_use_for_mml">Use MathMan to convert LaTeX to MathML?:</label>
+        </td>
+        <td><input name="settings[use_for_mml]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['use_for_mml'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[use_for_mml]" id="settings_use_for_mml" /></td>
+      </tr>
+    </table>

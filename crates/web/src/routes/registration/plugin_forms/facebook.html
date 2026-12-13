@@ -1,0 +1,21 @@
+
+
+  <table style="width: 600px;" class="formtable">
+    <tr>
+      <td colspan="2">You will need to create a <a href="https://developers.facebook.com/">new app on Facebook</a>, and enable Client OAuth Login
+in Advanced Settings.  You should configure {{ base_url }}/login/oauth2/callback as the Valid OAuth redirect URI.
+After you save your app, make a note of the App ID and App Secret, and enter them here.</td>
+    </tr>
+    <tr>
+      <td><label for="settings_app_id">App ID:</label></td>
+      <td>
+        <input {% if settings['app_id'] is defined and settings['app_id'] is not none and settings['app_id'] != '' %}value="{{ settings['app_id'] }}" {% endif %}type="text" name="settings[app_id]" id="settings_app_id" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_app_secret">App Secret:</label></td>
+      <td>
+        <input autocomplete="false" {% if settings['app_secret'] is defined and settings['app_secret'] is not none and settings['app_secret'] != '' %}value="{{ settings['app_secret'] }}" {% endif %}type="password" name="settings[app_secret]" id="settings_app_secret" />
+      </td>
+    </tr>
+  </table>

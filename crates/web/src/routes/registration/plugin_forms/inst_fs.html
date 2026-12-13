@@ -1,0 +1,21 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        <p>Hosts uploaded files with the Inst-FS service.</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_migration_rate">Chance of migrating older files into Inst-FS on access (0 to 100):</label></td>
+      <td>
+        <input {% if settings['migration_rate'] is defined and settings['migration_rate'] is not none and settings['migration_rate'] != '' %}value="{{ settings['migration_rate'] }}" {% endif %}type="text" name="settings[migration_rate]" id="settings_migration_rate" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_service_worker">Use service worker to authenticate file accesses in Safari 13+:</label></td>
+      <td>
+        <input name="settings[service_worker]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['service_worker'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[service_worker]" id="settings_service_worker" />
+      </td>
+    </tr>
+  </table>

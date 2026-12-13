@@ -1,0 +1,21 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">You will need to <a href="https://www.linkedin.com/secure/developer">register an application on LinkedIn</a>.
+You should add <span class="nobr">https://&lt; domain &gt;/oauth<em>success?service=linked</em>in</span> as an OAuth 2.0 authorized redirect URL, and set the Application Status to Live
+After you create your application, make a note of the Client ID and Client Secret, and enter them here.</td>
+    </tr>
+    <tr>
+      <td><label for="settings_client_id">Client ID:</label></td>
+      <td>
+        <input {% if settings['client_id'] is defined and settings['client_id'] is not none and settings['client_id'] != '' %}value="{{ settings['client_id'] }}" {% endif %}type="text" name="settings[client_id]" id="settings_client_id" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_client_secret">Client Secret:</label></td>
+      <td>
+        <input {% if settings['client_secret'] is defined and settings['client_secret'] is not none and settings['client_secret'] != '' %}value="{{ settings['client_secret'] }}" {% endif %}type="password" name="settings[client_secret]" id="settings_client_secret" />
+      </td>
+    </tr>
+  </table>

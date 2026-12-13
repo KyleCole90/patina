@@ -1,0 +1,17 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2"><p>You will need to register a <a href="https://www.diigo.com/api_keys/new/">new app on Diigo</a>.</p>
+
+<ul>
+<li>After you save your app, make a note of the API Key</li>
+</ul></td>
+    </tr>
+    <tr>
+      <td><label for="settings_api_key">API Key:</label></td>
+      <td>
+        <input {% if settings['api_key'] is defined and settings['api_key'] is not none and settings['api_key'] != '' %}value="{{ settings['api_key'] }}" {% endif %}type="text" name="settings[api_key]" id="settings_api_key" />
+      </td>
+    </tr>
+  </table>

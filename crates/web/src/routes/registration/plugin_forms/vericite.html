@@ -1,0 +1,94 @@
+
+
+<div class="ic-notification">
+  <div class="ic-notification__icon" role="presentation">
+    <i class="icon-info"></i>
+    <span class="screenreader-only">
+      information
+    </span>
+  </div>
+  <div class="ic-notification__content">
+    <div class="ic-notification__message">
+      <h2 class="ic-notification__title">
+        Plagiarism plugins compatibility notice:
+      </h2>
+      <span class="notification_message">
+        Plagiarism plugins are mutually exclusive and do not work with other enabled plagiarism plugins. Please make sure only one plugin is enabled at a time.
+      <span>
+    </div>
+  </div>
+</div>
+  <table  class="formtable">
+    <tr>
+      <td colspan="2">
+        Get your credentials from <a href="http://www.vericite.com" target="_blank">VeriCite</a>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_account_id">VeriCite Consumer Key:</label></td>
+      <td>
+        <input {% if settings['account_id'] is defined and settings['account_id'] is not none and settings['account_id'] != '' %}value="{{ settings['account_id'] }}" {% endif %}type="text" name="settings[account_id]" id="settings_account_id" />
+      </td>
+    </tr>
+
+    <tr>
+      <td><label for="settings_shared_secret">VeriCite Shared Secret:</label></td>
+      <td>
+        <input {% if settings['shared_secret'] is defined and settings['shared_secret'] is not none and settings['shared_secret'] != '' %}value="{{ settings['shared_secret'] }}" {% endif %}type="text" name="settings[shared_secret]" id="settings_shared_secret" />
+      </td>
+    </tr>
+
+    <tr>
+      <td><label for="settings_host">VeriCite Host:</label></td>
+      <td>
+        <input {% if settings['host'] is defined and settings['host'] is not none and settings['host'] != '' %}value="{{ settings['host'] }}" {% endif %}type="text" name="settings[host]" id="settings_host" />
+      </td>
+    </tr>
+
+    <tr>
+      <td><label for="settings_comments">Submission Comments:</label></td>
+      <td>
+        <textarea rows="4" name="settings[comments]" id="settings_comments">
+{{ settings['comments'] or '' }}</textarea>
+        <br/>
+        <em>Text entered here will be displayed to students when submitting for an assignment.</em>
+      </td>
+    </tr>
+
+    <tr>
+      <td><label for="settings_pledge">VeriCite Pledge:</label></td>
+      <td>
+        <textarea rows="4" name="settings[pledge]" id="settings_pledge">
+{{ settings['pledge'] or '' }}</textarea>
+        <br/>
+        <em>Text entered here will be displayed to students when submitting for an assignment. The student will be required to check the box for the pledge before submitting. If left blank, no pledge is shown or required to submit.</em>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_show_preliminary_score">Show Preliminary Score:</label></td>
+      <td><input name="settings[show_preliminary_score]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['show_preliminary_score'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[show_preliminary_score]" id="settings_show_preliminary_score" /></td>
+    </tr>
+    <tr>
+      <td><strong>Default Assignment Settings</strong>:</td>
+      <td></td>
+    </tr>
+    <tr>
+      <td><label for="settings_type">Students Can See the Originality Report:</label></td>
+      <td><select name="settings[release_to_students]" id="settings_release_to_students"><option {% if settings['release_to_students'] == 'immediate' %}selected="selected" {% endif %}value="immediate">Immediately</option>
+<option {% if settings['release_to_students'] == 'after_grading' %}selected="selected" {% endif %}value="after_grading">After the assignment is graded</option>
+<option {% if settings['release_to_students'] == 'after_due_date' %}selected="selected" {% endif %}value="after_due_date">After the Due Date</option>
+<option {% if settings['release_to_students'] == 'never' %}selected="selected" {% endif %}value="never">Never</option></select>
+    </tr>
+    <tr>
+      <td><label for="settings_exclude_quotes">Exclude Quotes:</label></td>
+      <td><input name="settings[exclude_quotes]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['exclude_quotes'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[exclude_quotes]" id="settings_exclude_quotes" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_exclude_self_plag">Exclude Self Plagiarism:</label></td>
+      <td><input name="settings[exclude_self_plag]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['exclude_self_plag'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[exclude_self_plag]" id="settings_exclude_self_plag" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_store_in_index">Store in Index:</label></td>
+      <td><input name="settings[store_in_index]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['store_in_index'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[store_in_index]" id="settings_store_in_index" /></td>
+    </tr>
+  </table>

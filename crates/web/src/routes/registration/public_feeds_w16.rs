@@ -5,11 +5,6 @@
 //! - `GET /feeds/topics/{discussion_topic_id}/{feed_code}` (`discussion_entries#public_feed`, bare + `.atom`)
 //! - `GET /feeds/users/{feed_code}` (`users#public_feed`, bare + `.atom`)
 //!
-//! Follows `routes/registration/feeds.rs` (`announcements#public_feed`):
-//! UTC-only (non-UTC account/user time zone falls back), Atom XML with
-//! `application/atom+xml; charset=utf-8`, unknown/private/unpublished feed codes
-//! fall back to Rails `shared/unauthorized_feed`.
-
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -36,88 +31,161 @@ pub(crate) fn render_atom_xml(
 }
 
 /// English only; `Time.zone` from `set_time_zone`, which ran before the action.
-async fn english_zone(call: &Call, lang: Option<&str>) -> Result<CalTz, Fallback> {
+pub(super) async fn english_zone(call: &Call, lang: Option<&str>) -> Result<CalTz, Fallback> {
     crate::routes::courses::english(call, lang).await?;
     crate::time_parse::request_zone(&call.ctx).await
 }
 
-/// Resolve `get_feed_context` for `enrollment_<uuid>` or `group_membership_<uuid>`.
-async fn resolve_feed_ctx(
-    pool: &canvas_db::PgPool,
-    code: &str,
-) -> Result<Result<(&'static str, i64, i64, String), Refused>, Fallback> {
-    if let Some(uuid) = code.strip_prefix("enrollment_").filter(|u| !u.is_empty()) {
-        let Some(e) = fdb::enrollment_by_uuid(pool, uuid).await? else {
-            return Ok(Err(Problem::MismatchedCode.into()));
-        };
-        if e.course_workflow_state != "available" {
-            return Ok(Err(Problem::UnpublishedCourse.into()));
-        }
-        // `t("%{course} Feed", course: nil)` prints the nil as ""
-        let name = e.course_name.unwrap_or_default();
-        return Ok(Ok(("Course", e.course_id, e.user_id, name)));
-    }
-    if let Some(uuid) = code.strip_prefix("group_membership_").filter(|u| !u.is_empty()) {
-        let Some(gm) = fdb::group_membership_by_uuid(pool, uuid).await? else {
-            return Ok(Err(Problem::MismatchedCode.into()));
-        };
-        if gm.group_workflow_state != "available" {
-            return Ok(Err(Problem::UnpublishedGroup.into()));
-        }
-        let name = gm.group_name.unwrap_or_default();
-        return Ok(Ok(("Group", gm.group_id, gm.user_id, name)));
-    }
-    let prefix = code.split('_').next().unwrap_or("");
-    if !matches!(prefix, "course" | "group" | "account" | "user") {
-        return Ok(Err(Problem::InvalidCode.into()));
-    }
-    Err(Fallback("public_feed non-enrollment/membership feed_code"))
+/// ApplicationController#get_feed_context runs before respond_to and may replace
+/// @current_user. Keep the viewer on the error page even for a refused context.
+pub(super) struct FeedContext {
+    pub kind: &'static str,
+    pub id: i64,
+    pub user: Option<i64>,
+    pub name: String,
+    pub group: Option<fdb::FeedGroup>,
 }
 
-/// Policy check for `forums_feed`, `topic_entries_feed`, `courses_feed`:
-/// returns `(can_read_context, can_read_forum, is_admin)`.
-async fn feed_ctx_perms(
+impl FeedContext {
+    pub fn prefix(&self) -> String {
+        format!("{}s/{}", self.kind.to_ascii_lowercase(), self.id)
+    }
+
+    pub fn require_format(&self, ext: &str) -> Result<(), Fallback> {
+        if ext == "atom" { Ok(()) } else { Err(Fallback::UNKNOWN_FORMAT) }
+    }
+
+    pub fn route_error(&self, action: &str, controller: &str) -> Fallback {
+        Fallback::raised("NoMethodError", format!(
+            "undefined method '{}_{action}_url' for an instance of {controller}Controller",
+            self.kind.to_ascii_lowercase()
+        ))
+    }
+}
+
+pub(super) async fn resolve_feed_ctx<'a>(
     call: &Call,
-    ctx_type: &str,
-    ctx_id: i64,
-    user_id: i64,
-) -> Result<(bool, bool, bool), Fallback> {
+    feed_code: &'a str,
+    only: Option<&str>,
+    tab: Option<&'static str>,
+) -> Result<Result<(FeedContext, &'a str), Refused>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let (code, ext) = feed_code.rsplit_once('.').unwrap_or((feed_code, ""));
+    let (kind, uuid) = if let Some(uuid) = code.strip_prefix("group_membership_") {
+        ("group_membership", uuid)
+    } else {
+        code.split_once('_').unwrap_or((code, ""))
+    };
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let ctx = match kind {
+        "enrollment" => {
+            let Some(e) = fdb::enrollment_by_uuid(pool, uuid).await? else {
+                return Ok(Err(Problem::MismatchedCode.into()));
+            };
+            if e.course_workflow_state != "available" {
+                return Ok(Err(Problem::UnpublishedCourse.into()));
+            }
+            FeedContext { kind: "Course", id: e.course_id, user: Some(e.user_id), name: e.course_name.unwrap_or_default(), group: None }
+        }
+        "group_membership" | "group" | "groups" => {
+            let (g, user) = if kind == "group_membership" {
+                let Some((g, user)) = fdb::group_by_membership_uuid(pool, uuid).await? else {
+                    return Ok(Err(Problem::MismatchedCode.into()));
+                };
+                if g.workflow_state != "available" {
+                    return Ok(Err(Problem::UnpublishedGroup.into()));
+                }
+                (g, Some(user))
+            } else {
+                let Some(g) = fdb::group_by_uuid(pool, uuid).await? else {
+                    return Ok(Err(Problem::InvalidCode.into()));
+                };
+                (g, viewer)
+            };
+            FeedContext { kind: "Group", id: g.id, name: g.name.clone().unwrap_or_default(), user, group: Some(g) }
+        }
+        "course" | "courses" | "account" | "accounts" => {
+            let course = kind.starts_with("course");
+            let Some((id, name)) = fdb::feed_context_by_uuid(pool, course, uuid).await? else {
+                return Ok(Err(Problem::InvalidCode.into()));
+            };
+            FeedContext { kind: if course { "Course" } else { "Account" }, id, name: name.unwrap_or_default(), user: viewer, group: None }
+        }
+        "user" | "users" => {
+            let Some(id) = canvas_db::calendar_feed_rows::user_id_for_feed_uuid(pool, uuid).await? else {
+                return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
+            };
+            let user = canvas_db::users::find(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+            FeedContext { kind: "User", id, name: user.name.unwrap_or_default(), user: Some(id), group: None }
+        }
+        _ => return Ok(Err(Problem::InvalidCode.into())),
+    };
+    let mut at = crate::page::error_pages::ErrorAt::new(ctx.kind, ctx.id, tab);
+    crate::after_write::note_context(ctx.kind, ctx.id);
+    at.feed_user = ctx.user;
+    at.no_badge = true;
+    crate::after_write::note_error_at(at);
+    if only.is_some_and(|k| k != ctx.kind) {
+        return Ok(Err(Problem::InvalidParameters.into()));
+    }
+    Ok(Ok((ctx, ext)))
+}
+
+#[derive(Default)]
+pub(super) struct TopicAccess {
+    pub visible: bool,
+    pub scoped: bool,
+    pub read: bool,
+    pub admin: bool,
+    pub locked: bool,
+}
+
+/// Load the same topic, assignment and section facts as the discussion API.
+pub(super) async fn topic_access(
+    call: &Call,
+    kind: &str,
+    id: i64,
+    user: Option<i64>,
+    topics: impl Iterator<Item = i64>,
+) -> Result<std::collections::HashMap<i64, TopicAccess>, Fallback> {
     use canvas_policy::Policy;
+    use canvas_policy::coursework_facts::{self, CourseworkScope};
     use canvas_policy::enrollment_facts::{GroupScope, load_groups};
     use canvas_policy::ids::{CourseId, UserId};
     let pool = call.ctx.app.db.default_pool();
-    let me = UserId(user_id);
-    let mut scope = GroupScope { users: vec![me], ..Default::default() };
-    if ctx_type == "Course" {
-        scope.courses.push(CourseId(ctx_id));
+    let me = user.map(UserId);
+    let mut scope = GroupScope { users: me.into_iter().collect(), ..Default::default() };
+    if kind == "Course" {
+        scope.courses.push(CourseId(id));
     } else {
-        scope.groups.push(ctx_id);
+        scope.groups.push(id);
     }
-    let facts = load_groups(pool, &scope)
-        .await
-        .map_err(crate::api::raised::db_err)?;
+    let ids: Vec<_> = topics.collect();
+    if ids.is_empty() { return Ok(Default::default()); }
+    let mut facts = load_groups(pool, &scope).await?;
+    coursework_facts::load(pool, &mut facts, &CourseworkScope {
+        discussion_topics: ids.clone(), ..Default::default()
+    }).await?;
     let env = crate::routes::graphql::flag_env(call).await?;
     let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
-    let now = call.ctx.clock.now_naive();
-    flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            if ctx_type == "Course" {
-                let Some(c) = facts.courses.get(&CourseId(ctx_id)) else {
-                    return (false, false, false);
-                };
-                let admin = ["manage", "read_as_admin"].iter().any(|r| p.grants(c, Some(me), r));
-                (p.grants(c, Some(me), "read"), p.grants(c, Some(me), "read_forum"), admin)
-            } else {
-                let Some(g) = facts.group_facts.groups.get(&ctx_id) else {
-                    return (false, false, false);
-                };
-                let admin = ["manage", "read_as_admin"].iter().any(|r| p.grants(g, Some(me), r));
-                (p.grants(g, Some(me), "read"), p.grants(g, Some(me), "read_forum"), admin)
-            }
-        })
-        .await
-        .map_err(crate::api::raised::db_err)
+    flags.settle(&env, |f| {
+        let p = Policy::new(&facts, f, call.ctx.clock.now_naive());
+        let read = if kind == "Course" {
+            facts.courses.get(&CourseId(id)).is_some_and(|c| p.grants(c, me, "read"))
+        } else {
+            facts.group_facts.groups.get(&id).is_some_and(|g| p.grants(g, me, "read"))
+        };
+        ids.iter().filter_map(|id| {
+            let dt = facts.coursework.discussion_topics.get(id)?;
+            Some((*id, TopicAccess {
+                visible: p.topic_visible(dt, me),
+                scoped: p.topic_visible_to_user(dt, me),
+                read: read && p.grants(dt, me, "read"),
+                admin: p.grants(dt, me, "read_as_admin"),
+                locked: p.topic_locked_for(dt, me, true),
+            }))
+        }).collect()
+    }).await.map_err(crate::api::raised::db_err)
 }
 
 /// `GET /feeds/forums/{feed_code}` (`discussion_topics#public_feed`).
@@ -142,35 +210,32 @@ async fn forums_feed_action(
     test_host: Option<String>,
     lang: Option<String>,
 ) -> Result<Result<Response, Refused>, Fallback> {
-    let Some(code) = feed_code.strip_suffix(".atom") else {
-        return Err(Fallback("forums feed non-atom format"));
-    };
-    let zone = english_zone(&call, lang.as_deref()).await?;
-    let pool = call.ctx.app.db.default_pool();
-    let (ctx_type, ctx_id, user_id, ctx_name) = match resolve_feed_ctx(pool, code).await? {
+    let (ctx, ext) = match resolve_feed_ctx(&call, &feed_code, None, None).await? {
         Ok(c) => c,
         Err(r) => return Ok(Err(r)),
     };
-    let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
+    let pool = call.ctx.app.db.default_pool();
+    if !matches!(ctx.kind, "Course" | "Group") {
+        // polymorphic_url is evaluated before respond_to chooses Atom.
+        if let Some(mut at) = crate::after_write::take_error_at() {
+            at.before_format = true;
+            crate::after_write::note_error_at(at);
+        }
+        return Err(ctx.route_error("discussion_topics", "DiscussionTopics"));
+    }
+    ctx.require_format(ext)?;
     let now = call.ctx.clock.now_naive();
-    let prefix = if ctx_type == "Course" {
-        format!("courses/{ctx_id}")
-    } else {
-        format!("groups/{ctx_id}")
-    };
+    let prefix = ctx.prefix();
+    let (ctx_type, ctx_id, ctx_name) = (ctx.kind, ctx.id, &ctx.name);
     let link = format!("{}/{prefix}/discussion_topics", call.origin);
-    if !can_read || !can_read_forum {
-        return render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &[], &zone).map(Ok);
-    }
-    let topics = fdb::context_feed_topics(pool, ctx_type, ctx_id, !is_admin).await?;
-    if topics.iter().any(|t| t.is_section_specific == Some(true) || t.assignment_id.is_some()) {
-        return Err(Fallback("forums feed section/assignment topic"));
-    }
+    let topics = fdb::context_feed_topics(pool, ctx_type, ctx_id, false).await?;
+    let access = topic_access(&call, ctx_type, ctx_id, ctx.user, topics.iter().map(|t| t.id)).await?;
     let entries_rows = fdb::context_feed_entries(pool, ctx_type, ctx_id, None).await?;
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let mut items: Vec<AtomEntry> = Vec::new();
     for t in &topics {
-        if t.lock_at.is_some_and(|d| now > d) || t.unlock_at.is_some_and(|d| d > now) {
+        if !access.get(&t.id).is_some_and(|a| a.visible) {
             continue;
         }
         let author = if t.author_exists {
@@ -214,7 +279,6 @@ async fn forums_feed_action(
         });
     }
     items.sort_by_key(|it| it.updated);
-    let _ = user_id;
     render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &items, &zone).map(Ok)
 }
 
@@ -244,33 +308,26 @@ async fn topic_entries_feed_action(
     test_host: Option<String>,
     lang: Option<String>,
 ) -> Result<Result<Response, Refused>, Fallback> {
-    let Some(code) = feed_code.strip_suffix(".atom") else {
-        return Err(Fallback("topic_entries feed non-atom format"));
-    };
-    let zone = english_zone(&call, lang.as_deref()).await?;
-    let pool = call.ctx.app.db.default_pool();
-    let (ctx_type, ctx_id, user_id, _ctx_name) = match resolve_feed_ctx(pool, code).await? {
+    let (ctx, ext) = match resolve_feed_ctx(&call, &feed_code, None, None).await? {
         Ok(c) => c,
         Err(r) => return Ok(Err(r)),
     };
-    // `@context.discussion_topics.active.find(params[:discussion_topic_id])` runs before `authorized_action`;
-    // `get_feed_context` sets `@current_user = @enrollment.user` so the 404 page renders as that user.
-    let not_found_err = || {
-        if call.ctx.login.as_ref().map(|l| l.user.id) == Some(user_id) {
-            Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx_type, ctx_id, None))
-        } else {
-            Fallback("topic_entries feed topic not found")
-        }
-    };
+    let zone = english_zone(&call, lang.as_deref()).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let (ctx_type, ctx_id) = (ctx.kind, ctx.id);
     let Some(topic_id) = crate::api::find::find_id(&topic_raw)? else {
-        return Err(not_found_err());
+        return Err(Fallback::NOT_FOUND);
     };
     let topics = fdb::context_feed_topics(pool, ctx_type, ctx_id, true).await?;
     let Some(t) = topics.into_iter().find(|t| t.id == topic_id) else {
-        return Err(not_found_err());
+        return Err(Fallback::NOT_FOUND);
     };
-    let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
-    if !can_read || !can_read_forum {
+    if ext == "rss" && t.podcast_enabled != Some(true) {
+        return Ok(Err(Problem::PodcastsDisabled.into()));
+    }
+    let access = topic_access(&call, ctx_type, ctx_id, ctx.user, [t.id].into_iter()).await?
+        .remove(&t.id).unwrap_or_default();
+    if !access.read {
         // `render_unauthorized_action` on `.atom` format renders 401 text/plain "Unauthorized"
         let mut res = (
             axum::http::StatusCode::UNAUTHORIZED,
@@ -282,16 +339,13 @@ async fn topic_entries_feed_action(
         res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
         return Ok(Ok(res));
     }
-    if t.require_initial_post == Some(true) || t.is_section_specific == Some(true) || t.assignment_id.is_some() {
-        return Err(Fallback("topic_entries feed gated topic"));
-    }
+    if ext != "rss" { ctx.require_format(ext)?; }
     let now = call.ctx.clock.now_naive();
-    let locked = !is_admin && (t.lock_at.is_some_and(|d| now > d) || t.unlock_at.is_some_and(|d| d > now));
-    let entries_rows = if locked {
-        vec![]
-    } else {
-        fdb::context_feed_entries(pool, ctx_type, ctx_id, Some(topic_id)).await?
-    };
+    let mut entries_rows = fdb::context_feed_entries(pool, ctx_type, ctx_id, Some(topic_id)).await?;
+    if access.locked || ctx.user.is_none() || (t.require_initial_post == Some(true) && !access.admin
+        && !entries_rows.iter().any(|e| e.user_id == ctx.user)) {
+        entries_rows.clear();
+    }
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let prefix = if ctx_type == "Course" {
         format!("courses/{ctx_id}")
@@ -314,6 +368,9 @@ async fn topic_entries_feed_action(
         updated: t.updated_at,
         utc: false,
     }];
+    if ext == "rss" && ctx_type == "Course" && t.podcast_has_student_posts != Some(true) {
+        entries_rows.retain(|e| e.course_admin);
+    }
     let mut reply_items: Vec<AtomEntry> = Vec::with_capacity(entries_rows.len());
     for e in &entries_rows {
         let author = if e.author_exists {
@@ -340,8 +397,10 @@ async fn topic_entries_feed_action(
     }
     reply_items.sort_by_key(|it| it.updated);
     items.extend(reply_items);
-    let _ = user_id;
     let link = format!("{}/{prefix}/discussion_topics/{}", call.origin, t.id);
+    if ext == "rss" {
+        return super::podcast::render(&call, &ctx, &zone, &host, &link, Some(t.title.as_deref().unwrap_or("")), &items).await.map(Ok);
+    }
     render_atom_xml(&format!("{} Posts Feed", t.title.as_deref().unwrap_or("")), &link, None, now, &items, &zone).map(Ok)
 }
 
@@ -367,36 +426,22 @@ async fn courses_feed_action(
     test_host: Option<String>,
     lang: Option<String>,
 ) -> Result<Result<Response, Refused>, Fallback> {
-    let Some(code) = feed_code.strip_suffix(".atom") else {
-        return Err(Fallback("courses feed non-atom format"));
-    };
-    let zone = english_zone(&call, lang.as_deref()).await?;
-    let pool = call.ctx.app.db.default_pool();
-    let (ctx_type, course_id, user_id, course_name) = match resolve_feed_ctx(pool, code).await? {
+    let (ctx, ext) = match resolve_feed_ctx(&call, &feed_code, Some("Course"), None).await? {
         Ok(c) => c,
         Err(r) => return Ok(Err(r)),
     };
-    // `get_feed_context(only: [:course])` refuses with the group as
-    // `@context`, so the page carries the group's navigation
-    if ctx_type != "Course" {
-        return Err(Fallback("courses feed non-course context"));
-    }
-    let (_can_read, _, is_admin) = feed_ctx_perms(&call, "Course", course_id, user_id).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
+    let pool = call.ctx.app.db.default_pool();
+    ctx.require_format(ext)?;
+    let (course_id, course_name) = (ctx.id, &ctx.name);
     let now = call.ctx.clock.now_naive();
     let link = format!("{}/courses/{course_id}", call.origin);
     let topics = fdb::context_feed_topics(pool, "Course", course_id, true).await?;
-    if topics.iter().any(|t| t.is_section_specific == Some(true) || t.assignment_id.is_some()) {
-        return Err(Fallback("courses feed section/assignment topic"));
-    }
-    // Check if course has published assignments, active calendar events, or published wiki pages
-    // (if any exist, fall back for full datetime_string/direct_link formatting; otherwise render topics).
-    if fdb::course_has_non_topic_feed_items(pool, course_id, None).await? {
-        return Err(Fallback("courses feed non-topic items"));
-    }
+    let access = topic_access(&call, "Course", course_id, ctx.user, topics.iter().map(|t| t.id)).await?;
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
-    let mut items = Vec::new();
+    let (mut items, wiki, filtered) = course_items(&call, course_id, course_name, ctx.user, None, &host, &zone).await?;
     for t in &topics {
-        if !is_admin && (t.lock_at.is_some_and(|d| now > d) || t.unlock_at.is_some_and(|d| d > now)) {
+        if !access.get(&t.id).is_some_and(|a| (!filtered || a.scoped) && !a.locked) {
             continue;
         }
         let author = if t.author_exists {
@@ -416,8 +461,8 @@ async fn courses_feed_action(
             utc: false,
         });
     }
+    items.extend(wiki);
     items.sort_by_key(|it| it.updated);
-    let _ = user_id;
     render_atom_xml(&format!("{course_name} Feed"), &link, None, now, &items, &zone).map(Ok)
 }
 
@@ -443,48 +488,39 @@ async fn users_feed_action(
     test_host: Option<String>,
     lang: Option<String>,
 ) -> Result<Result<Response, Refused>, Fallback> {
-    let Some(code) = feed_code.strip_suffix(".atom") else {
-        return Err(Fallback("users feed non-atom format"));
-    };
-    let Some(uuid) = code.strip_prefix("user_").filter(|u| !u.is_empty()) else {
-        let prefix = code.split('_').next().unwrap_or("");
-        if !matches!(prefix, "enrollment" | "group" | "course" | "account") {
-            return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
-        }
-        return Err(Fallback("users feed non-user code"));
+    let (user, ext) = match resolve_feed_ctx(&call, &feed_code, Some("User"), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
     };
     let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    // `find_user_from_uuid`: nobody leaves `@current_user` nil
-    if canvas_db::calendar_feed_rows::user_id_for_feed_uuid(pool, uuid).await?.is_none() {
-        return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
-    }
-    let Some(user) = fdb::user_by_feed_uuid(pool, uuid).await? else {
-        return Err(Fallback("users feed merged user"));
-    };
-    // `"#{@context.name} Feed"`
-    let user_name = user.name.unwrap_or_default();
+    user.require_format(ext)?;
+    let user_name = &user.name;
     let courses = fdb::user_feed_courses(pool, user.id).await?;
     let now = call.ctx.clock.now_naive();
     let cutoff = now - chrono::Duration::days(7);
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let mut items = Vec::new();
     for (course_id, course_name) in &courses {
-        if fdb::course_has_non_topic_feed_items(pool, *course_id, Some(cutoff)).await? {
-            return Err(Fallback("users feed non-topic items"));
-        }
+        let (first, wiki, filtered) = course_items(&call, *course_id, course_name, user.user, Some(user_name), &host, &zone).await?;
+        items.extend(first);
         let mut topics = fdb::context_feed_topics(pool, "Course", *course_id, true).await?;
-        // The `discussion_topics` association order; RSS::Maker keeps insertion order.
-        // Postgres sorts NULL positions first under DESC.
-        topics.sort_by(|a, b| {
-            let pos = |p: Option<i32>| p.map_or(i64::MAX, i64::from);
-            pos(b.position).cmp(&pos(a.position)).then(b.created_at.cmp(&a.created_at))
-        });
+        let access = topic_access(&call, "Course", *course_id, user.user, topics.iter().map(|t| t.id)).await?;
+        if filtered {
+            let ids: Vec<_> = topics.iter().filter(|t| t.updated_at > cutoff && access.get(&t.id).is_some_and(|a| a.scoped))
+                .map(|t| t.id).collect();
+            let order: std::collections::HashMap<_, _> = fdb::student_topic_order(pool, &ids).await?
+                .into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+            topics.sort_by_key(|t| order.get(&t.id).copied());
+        } else {
+            // Course#discussion_topics orders NULL positions first under DESC.
+            topics.sort_by(|a, b| {
+                let pos = |p: Option<i32>| p.map_or(i64::MAX, i64::from);
+                pos(b.position).cmp(&pos(a.position)).then(b.created_at.cmp(&a.created_at))
+            });
+        }
         for t in topics.into_iter().filter(|t| t.updated_at > cutoff) {
-            if t.is_section_specific == Some(true) || t.assignment_id.is_some() {
-                return Err(Fallback("users feed section/assignment topic"));
-            }
-            if t.lock_at.is_some_and(|d| now > d) || t.unlock_at.is_some_and(|d| d > now) {
+            if !access.get(&t.id).is_some_and(|a| (!filtered || a.scoped) && !a.locked) {
                 continue;
             }
             let author = if t.author_exists {
@@ -504,9 +540,89 @@ async fn users_feed_action(
                 utc: false,
             });
         }
+        items.extend(wiki);
     }
     let link = format!("{}/", call.origin);
     let id = format!("{}/about/{}", call.origin, user.id);
     render_atom_xml(&format!("{user_name} Feed"), &link, Some(&id), now, &items, &zone).map(Ok)
 }
 
+/// The two public feeds append assignments, events, topics and pages in that
+/// order. The course action sorts them by update time afterwards.
+async fn course_items(
+    call: &Call,
+    course_id: i64,
+    name: &str,
+    user: Option<i64>,
+    user_name: Option<&str>,
+    host: &str,
+    zone: &CalTz,
+) -> Result<(Vec<AtomEntry>, Vec<AtomEntry>, bool), Fallback> {
+    use canvas_db::pages_store as pages;
+    use canvas_policy::coursework_facts::{self, CourseworkScope};
+    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+    use canvas_policy::ids::{CourseId, UserId};
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let recent = |updated| user_name.is_none() || updated > now - chrono::Duration::days(7);
+    let prefix = format!("courses/{course_id}");
+    let me = user.map(UserId);
+    let course = CourseId(course_id);
+    let mut facts = load_groups(pool, &GroupScope {
+        courses: vec![course], users: me.into_iter().collect(), ..Default::default()
+    }).await?;
+    let assignments = fdb::feed_assignments(pool, course_id).await?;
+    coursework_facts::load(pool, &mut facts, &CourseworkScope {
+        assignments: assignments.iter().map(|a| a.id).collect(), ..Default::default()
+    }).await?;
+    let env = crate::routes::graphql::flag_env(call).await?;
+    let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
+    let (filtered, visible) = flags.settle(&env, |f| {
+        let p = canvas_policy::Policy::new(&facts, f, now);
+        let filtered = facts.courses.get(&course).is_none_or(|c| p.filter_differentiated(me, c));
+        let visible: std::collections::HashSet<_> = facts.coursework.assignments.values()
+            .filter(|a| p.assignment_visible_to_user(a, me)).map(|a| a.id).collect();
+        (filtered, visible)
+    }).await.map_err(crate::api::raised::db_err)?;
+    let mut items = Vec::new();
+    let local = |t| zone.utc_to_local(t);
+    for a in assignments {
+        if !recent(a.updated_at) || (filtered && !visible.contains(&a.id)) { continue; }
+        let suffix = if user_name.is_some() { format!(", {name}") } else { String::new() };
+        let due = a.due_at.map(|t| canvas_serializers::locked_for::datetime_string_event(local(t), local(now))
+            .replace(" at ", " by ")).unwrap_or_default();
+        let stamp = a.due_at.map(|t| local(t).format("%Y-%m-%d-%H-%M").to_string()).unwrap_or_else(|| "none".into());
+        let desc = a.description.unwrap_or_default();
+        items.push(AtomEntry {
+            title: format!("Assignment{suffix}: {}", a.title.unwrap_or_default()),
+            author: Some(name.into()),
+            content: Some(format!("Due: {due}<br/>{desc}<br/><br/>\n        <div>\n          {desc}\n        </div>\n      ")),
+            id: format!("tag:{host},{}:/assignments/assignment_{}_{stamp}", local(a.created_at).format("%Y-%m-%d"), a.id),
+            link: format!("http://{host}/{prefix}/assignments/{}", a.id),
+            published: a.created_at, updated: a.updated_at, utc: true,
+        });
+    }
+    for ev in fdb::feed_calendar_events(pool, "Course", course_id).await? {
+        if recent(ev.updated_at) {
+            items.push(super::feeds::event_entry(ev, &prefix, name, host, zone, now, user_name.is_some()));
+        }
+    }
+    let mut wiki = Vec::new();
+    if let Some(wid) = pages::find_course(pool, course_id).await?.and_then(|c| c.wiki_id) {
+        let mut visible_pages = None;
+        for wp in fdb::feed_wiki_pages(pool, wid).await? {
+            if !recent(wp.updated_at) { continue; }
+            if filtered && !pages::wiki_page_visible_to_everyone(pool, wp.id, wp.only_visible_to_overrides, wp.assignment_id).await? {
+                let Some(uid) = user else { continue };
+                if visible_pages.is_none() {
+                    let mut users = pages::observed_student_ids(pool, course_id, uid).await?;
+                    users.push(uid);
+                    visible_pages = Some(pages::visible_wiki_page_ids_for_students(pool, course_id, &users).await?);
+                }
+                if !visible_pages.as_ref().is_some_and(|ids| ids.contains(&wp.id)) { continue; }
+            }
+            wiki.push(super::feeds::wiki_entry(wp, &prefix, user_name.unwrap_or(name), host, zone));
+        }
+    }
+    Ok((items, wiki, filtered))
+}

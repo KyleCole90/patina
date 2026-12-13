@@ -1,0 +1,33 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        <p>EtherPad is now an open source project.  There are a number of public
+hosted instances of EtherPad that you can use if you&#39;d like.  These
+include:</p>
+        <ul>
+          <li><a href="http://piratepad.net/">Pirate Pad</a></li>
+          <li><a href="http://primarypad.com/">Primary Pad</a></li>
+          <li><a href="http://sketchpad.cc/">SketchPad</a></li>
+          <li><a href="http://www.edupad.ch/">eduPad</a></li>
+          <li><a href="http://typewith.me/">TypeWith.me</a></li>
+        </ul>
+
+        <p>Or you can always <a href="http://etherpad.org/">set up your own EtherPad site</a>.</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_domain">Domain:</label></td>
+      <td>
+        <input {% if settings['domain'] is defined and settings['domain'] is not none and settings['domain'] != '' %}value="{{ settings['domain'] }}" {% endif %}type="text" name="settings[domain]" id="settings_domain" />
+        <div class="hint">Don&#39;t include the &quot;http://&quot; part or any slashes
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_name">Name:</label></td>
+      <td>
+        <input {% if settings['name'] is defined and settings['name'] is not none and settings['name'] != '' %}value="{{ settings['name'] }}" {% endif %}type="text" name="settings[name]" id="settings_name" />
+      </td>
+    </tr>
+  </table>

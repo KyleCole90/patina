@@ -1,0 +1,39 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        <p>This plugin allows final grades to be published back to a student information system (SIS).  When enabled, the user will be given an option in the gradebook to publish these grades.  This will occur via a POST request to the specified publish endpoint.  Each type defines it&#39;s own content format and mime type.  The response from the endpoint does not matter and is currently ignored.</p>
+
+<p>For example, the Instructure formatted CSV will POST a csv file with mime type &#39;text/csv&#39; to the specified endpoint, containing the following columns:</p>
+
+<p>&quot;publisher_id&quot;, &quot;publisher_sis_id&quot;, &quot;course_id&quot;, &quot;course_sis_id&quot;, &quot;section_id&quot;, &quot;section_sis_id&quot;, &quot;student_id&quot;, &quot;student_sis_id&quot;, &quot;enrollment_id&quot;, &quot;enrollment_status&quot;, &quot;score&quot;, &quot;grade&quot;, &quot;custom_grade_status&quot;</p>
+
+<p>(Note: the &quot;grade&quot; column is only returned if the course specifies a grading standard)</p>
+
+<p>For each student in the course being published, there will be 1 or more rows in the published csv. Specifically, there will be 1 row for each login that the student has in the course&#39;s root account.  Most of the time this will result in 1 row per student, but if the student has multiple logins, there will be a row for each of them.</p>
+
+<p>If &quot;Include final grade overrides&quot; is checked, and the feature for Final Grade Override is enabled, students with an override grade/score will receive that in place of the calculated score and grade.  If the Custom Status Labels feature is enabled, the &quot;custom_grade_status&quot; column will contain any custom grade statuses applied to the final grade overrides for that student.</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_format_type">Output format type:</label></td>
+      <td><select name="settings[format_type]" id="settings_format_type"><option {% if settings['format_type'] == 'instructure_csv' %}selected="selected" {% endif %}value="instructure_csv">Instructure formatted CSV</option></select>
+    </tr>
+    <tr>
+      <td><label for="settings_publish_endpoint">Endpoint to publish to:</label></td>
+      <td><input {% if settings['publish_endpoint'] is defined and settings['publish_endpoint'] is not none %}value="{{ settings['publish_endpoint'] }}" {% endif %}type="text" name="settings[publish_endpoint]" id="settings_publish_endpoint" /></td>
+    </tr>
+    <tr>
+      <td colspan=2><input name="settings[wait_for_success]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['wait_for_success'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[wait_for_success]" id="settings_wait_for_success" />
+      <label for="settings_wait_for_success">Wait for success notifications</label></td>
+    </tr>
+    <tr>
+      <td colspan=2><input name="settings[include_final_grade_overrides]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['include_final_grade_overrides'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[include_final_grade_overrides]" id="settings_include_final_grade_overrides" />
+      <label for="settings_include_final_grade_overrides">Include final grade overrides</label></td>
+    </tr>
+    <tr>
+      <td><label for="settings_success_timeout">Success notification timeout (in seconds):</label></td>
+      <td><input {% if settings['success_timeout'] is defined and settings['success_timeout'] is not none and settings['success_timeout'] != '' %}value="{{ settings['success_timeout'] }}" {% endif %}type="text" name="settings[success_timeout]" id="settings_success_timeout" /></td>
+    </tr>
+  </table>

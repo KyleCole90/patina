@@ -40,17 +40,18 @@ pub struct FeedAnnouncement {
 }
 
 /// `@context.announcements.published.by_posted_at.limit(15)`.
-pub async fn latest_announcements(pool: &PgPool, course_id: i64) -> Result<Vec<FeedAnnouncement>, sqlx::Error> {
+pub async fn latest_announcements(pool: &PgPool, kind: &str, id: i64) -> Result<Vec<FeedAnnouncement>, sqlx::Error> {
     sqlx::query_as(
         "SELECT t.id, t.title, t.message, t.user_id, u.name AS author_name, (u.id IS NOT NULL) AS author_exists,
                 t.is_section_specific, t.unlock_at, t.lock_at, t.created_at, t.updated_at
          FROM public.discussion_topics t LEFT JOIN public.users u ON u.id = t.user_id
-         WHERE t.context_type = 'Course' AND t.context_id = $1 AND t.type = 'Announcement'
+         WHERE t.context_type = $2 AND t.context_id = $1 AND t.type = 'Announcement'
            AND t.workflow_state = 'active'
          ORDER BY COALESCE(t.unlock_at, t.delayed_post_at, t.posted_at, t.created_at) DESC, t.created_at DESC, t.id DESC
          LIMIT 15",
     )
-    .bind(course_id)
+    .bind(id)
+    .bind(kind)
     .fetch_all(pool)
     .await
 }
@@ -328,17 +329,19 @@ pub struct FeedCalEvent {
     pub updated_at: NaiveDateTime,
 }
 
-pub async fn group_feed_calendar_events(
+pub async fn feed_calendar_events(
     pool: &PgPool,
-    group_id: i64,
+    kind: &str,
+    context_id: i64,
 ) -> Result<Vec<FeedCalEvent>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, description, start_at, end_at, created_at, updated_at
          FROM public.calendar_events
-         WHERE context_type = 'Group' AND context_id = $1 AND workflow_state = 'active'
+         WHERE context_type = $2 AND context_id = $1 AND workflow_state = 'active'
          ORDER BY id ASC",
     )
-    .bind(group_id)
+    .bind(context_id)
+    .bind(kind)
     .fetch_all(pool)
     .await
 }
@@ -380,6 +383,8 @@ pub async fn group_feed_discussion_topics(
 
 #[derive(Debug, Clone, FromRow)]
 pub struct FeedWikiPage {
+    pub assignment_id: Option<i64>,
+    pub only_visible_to_overrides: bool,
     pub id: i64,
     pub title: Option<String>,
     pub body: Option<String>,
@@ -388,12 +393,12 @@ pub struct FeedWikiPage {
     pub updated_at: NaiveDateTime,
 }
 
-pub async fn group_feed_wiki_pages(
+pub async fn feed_wiki_pages(
     pool: &PgPool,
     wiki_id: i64,
 ) -> Result<Vec<FeedWikiPage>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, title, body, url, created_at, updated_at
+        "SELECT id, title, body, url, created_at, updated_at, assignment_id, COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides
          FROM public.wiki_pages
          WHERE wiki_id = $1 AND workflow_state = 'active'
          ORDER BY id ASC",
@@ -589,12 +594,30 @@ pub struct FeedTopicRow {
     pub is_section_specific: Option<bool>,
     pub assignment_id: Option<i64>,
     pub require_initial_post: Option<bool>,
+    pub podcast_enabled: Option<bool>,
+    pub podcast_has_student_posts: Option<bool>,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     /// `Course#discussion_topics` orders by `position DESC, created_at DESC`.
     pub position: Option<i32>,
+}
+
+/// DiscussionTopic.visible_to_students_in_course_with_da takes the
+/// graded and ungraded IDs through `ActiveRecord::Relation#union`:
+/// `unscoped.where("id IN (... UNION ALL ...)")`. The user feed iterates
+/// that relation directly, so rows come in the outer scan's order.
+pub async fn student_topic_order(pool: &PgPool, visible_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT discussion_topics.id FROM public.discussion_topics WHERE discussion_topics.id IN (
+           (SELECT id FROM public.discussion_topics WHERE id = ANY($1) AND assignment_id IS NOT NULL)
+           UNION ALL
+           (SELECT id FROM public.discussion_topics WHERE id = ANY($1) AND assignment_id IS NULL))"
+    )
+    .bind(visible_ids)
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn context_feed_topics(
@@ -607,7 +630,7 @@ pub async fn context_feed_topics(
     sqlx::query_as(&format!(
         "SELECT t.id, t.title, t.message, u.name AS author_name, (u.id IS NOT NULL) AS author_exists,
                 COALESCE(t.type = 'Announcement', false) AS is_announcement, t.is_section_specific,
-                t.assignment_id, t.require_initial_post, t.unlock_at, t.lock_at, t.created_at, t.updated_at, t.position
+                t.assignment_id, t.require_initial_post, t.podcast_enabled, t.podcast_has_student_posts, t.unlock_at, t.lock_at, t.created_at, t.updated_at, t.position
          FROM public.discussion_topics t LEFT JOIN public.users u ON u.id = t.user_id
          WHERE t.context_type = $1 AND t.context_id = $2 AND {ws}
          ORDER BY t.updated_at ASC, t.id ASC"
@@ -620,8 +643,10 @@ pub async fn context_feed_topics(
 
 #[derive(Debug, Clone, FromRow)]
 pub struct FeedEntryRow {
+    pub course_admin: bool,
     pub id: i64,
     pub discussion_topic_id: i64,
+    pub user_id: Option<i64>,
     pub topic_title: Option<String>,
     pub parent_id: Option<i64>,
     pub message: Option<String>,
@@ -639,7 +664,9 @@ pub async fn context_feed_entries(
 ) -> Result<Vec<FeedEntryRow>, sqlx::Error> {
     if let Some(tid) = topic_id {
         sqlx::query_as(
-            "SELECT de.id, de.discussion_topic_id, dt.title AS topic_title, de.parent_id, de.message,
+            "SELECT de.id, de.discussion_topic_id, de.user_id,
+                    EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = de.user_id AND e.course_id = dt.context_id
+                            AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')) AS course_admin, dt.title AS topic_title, de.parent_id, de.message,
                     u.name AS author_name, (u.id IS NOT NULL) AS author_exists, de.created_at, de.updated_at
              FROM public.discussion_entries de
              JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
@@ -655,7 +682,9 @@ pub async fn context_feed_entries(
         .await
     } else {
         sqlx::query_as(
-            "SELECT de.id, de.discussion_topic_id, dt.title AS topic_title, de.parent_id, de.message,
+            "SELECT de.id, de.discussion_topic_id, de.user_id,
+                    EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = de.user_id AND e.course_id = dt.context_id
+                            AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')) AS course_admin, dt.title AS topic_title, de.parent_id, de.message,
                     u.name AS author_name, (u.id IS NOT NULL) AS author_exists, de.created_at, de.updated_at
              FROM public.discussion_entries de
              JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
@@ -671,31 +700,22 @@ pub async fn context_feed_entries(
     }
 }
 
-pub async fn course_has_non_topic_feed_items(
-    pool: &PgPool,
-    course_id: i64,
-    cutoff: Option<NaiveDateTime>,
-) -> Result<bool, sqlx::Error> {
-    if let Some(since) = cutoff {
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'published' AND updated_at > $2)
-                 OR EXISTS(SELECT 1 FROM public.calendar_events WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active' AND updated_at > $2)
-                 OR EXISTS(SELECT 1 FROM public.wiki_pages wp JOIN public.courses c ON c.wiki_id = wp.wiki_id WHERE c.id = $1 AND wp.workflow_state = 'active' AND wp.updated_at > $2)",
-        )
-        .bind(course_id)
-        .bind(since)
-        .fetch_one(pool)
-        .await
-    } else {
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'published')
-                 OR EXISTS(SELECT 1 FROM public.calendar_events WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active')
-                 OR EXISTS(SELECT 1 FROM public.wiki_pages wp JOIN public.courses c ON c.wiki_id = wp.wiki_id WHERE c.id = $1 AND wp.workflow_state = 'active')",
-        )
-        .bind(course_id)
-        .fetch_one(pool)
-        .await
-    }
+#[derive(Debug, Clone, FromRow)]
+pub struct FeedAssignment {
+    pub id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn feed_assignments(pool: &PgPool, course_id: i64) -> Result<Vec<FeedAssignment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, description, due_at, created_at, updated_at FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'published'
+         ORDER BY created_at, id",
+    ).bind(course_id).fetch_all(pool).await
 }
 
 pub async fn user_feed_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, String)>, sqlx::Error> {
@@ -709,4 +729,12 @@ pub async fn user_feed_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, 
     .bind(user_id)
     .fetch_all(pool)
     .await
+}
+
+pub async fn feed_context_by_uuid(pool: &PgPool, course: bool, uuid: &str) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(if course {
+        "SELECT id, name FROM public.courses WHERE uuid = $1 ORDER BY id LIMIT 1"
+    } else {
+        "SELECT id, name FROM public.accounts WHERE uuid = $1 ORDER BY id LIMIT 1"
+    }).bind(uuid).fetch_optional(pool).await
 }

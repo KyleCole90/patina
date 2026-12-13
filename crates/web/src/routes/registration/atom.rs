@@ -43,14 +43,6 @@ pub(crate) struct Feed<'a> {
     pub zone: &'a CalTz,
 }
 
-/// An entry with a nil author name or content: Rails raises
-/// `RSS::NotSetError` ("required variables of maker.item.author are not
-/// set: name"), and its 500 page carries the feed's user and the atom
-/// content type, which the shared error page doesn't model. Rails answers it.
-fn not_set() -> Fallback {
-    Fallback("atom entry without an author name or content")
-}
-
 fn forbidden(c: char) -> bool {
     ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{FFFE}' || c == '\u{FFFF}'
 }
@@ -130,10 +122,10 @@ impl Doc {
 pub(crate) fn render_xml(feed: &Feed, entries: &[Entry]) -> Result<String, Fallback> {
     for e in entries {
         if e.author.is_none() {
-            return Err(not_set());
+            return Err(Fallback::raised("RSS::NotSetError", "required variables of maker.item.author are not set: name".into()));
         }
         if e.content.is_none() {
-            return Err(not_set());
+            return Err(Fallback::raised("RSS::NotSetError", "required variables of maker.item.content are not set: content".into()));
         }
     }
     let zone_stamp = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(feed.zone, t);

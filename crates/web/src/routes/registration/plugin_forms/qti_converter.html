@@ -1,0 +1,5 @@
+
+<p>
+  <input name="settings[enabled]" type="hidden" value="false" autocomplete="off" /><input type="checkbox" value="true" {% if settings['enabled'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[enabled]" id="settings_enabled" />
+  <label for="settings_enabled">Enabled</label>
+</p>

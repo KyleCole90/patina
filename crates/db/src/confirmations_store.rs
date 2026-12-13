@@ -147,6 +147,20 @@ pub async fn send(
             gained = crate::auth_rows::ensure_user_account_association_on(&mut tx, p.account_id, user.id, now).await?;
         }
     }
+    send_in(&mut tx, user, cc, msg, login.is_some(), now).await?;
+    tx.commit().await?;
+    Ok(gained)
+}
+
+/// The channel save and its message, inside the caller's transaction.
+pub(crate) async fn send_in(
+    conn: &mut sqlx::PgConnection,
+    user: &ConfirmUser,
+    cc: &ConfirmChannel,
+    msg: Option<&ConfirmMessage>,
+    built_login: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.communication_channels SET confirmation_sent_count = $2, root_account_ids = $3, updated_at = $4, confirmation_code = $5, \
                 build_pseudonym_on_confirm = CASE WHEN $6 THEN FALSE ELSE build_pseudonym_on_confirm END \
@@ -157,14 +171,13 @@ pub async fn send(
     .bind(user.root_account_ids.clone().unwrap_or_default())
     .bind(now)
     .bind(&cc.confirmation_code)
-    .bind(login.is_some())
-    .execute(&mut *tx)
+    .bind(built_login)
+    .execute(&mut *conn)
     .await?;
     if let Some(m) = msg {
-        m.stage(&mut tx, user.id, cc, None, now).await?;
+        m.stage(conn, user.id, cc, None, now).await?;
     }
-    tx.commit().await?;
-    Ok(gained)
+    Ok(())
 }
 
 /// The enrollment is looked up on the active shard by both id and user,

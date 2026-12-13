@@ -1,0 +1,10 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td><label for="settings_priority">Conditional release handler priority:</label></td>
+      <td><select name="settings[priority]" id="settings_priority"><option {% if settings['priority'] == 'low' %}selected="selected" {% endif %}value="low">low</option>
+<option {% if settings['priority'] == 'medium' %}selected="selected" {% endif %}value="medium">medium</option>
+<option {% if settings['priority'] == 'high' %}selected="selected" {% endif %}value="high">high</option></select></td>
+    </tr>
+  </table>

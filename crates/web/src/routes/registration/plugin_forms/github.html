@@ -1,0 +1,27 @@
+
+
+    <table style="width: 600px;" class="formtable">
+      <tr>
+        <td colspan="2">You will need to <a href="https://github.com/settings/developers">register an application on GitHub</a>.
+You should configure {{ base_url }}/login/oauth2/callback as the Authorization callback URL.
+After you create your app, make a note of the Client ID and Client Secret, and enter them here.</td>
+      </tr>
+      <tr>
+        <td><label for="settings_domain">Domain:</label></td>
+        <td>
+          <input placeholder="github.com" {% if settings['domain'] is defined and settings['domain'] is not none and settings['domain'] != '' %}value="{{ settings['domain'] }}" {% endif %}type="text" name="settings[domain]" id="settings_domain" />
+        </td>
+      </tr>
+      <tr>
+        <td><label for="settings_client_id">Client ID:</label></td>
+        <td>
+          <input {% if settings['client_id'] is defined and settings['client_id'] is not none and settings['client_id'] != '' %}value="{{ settings['client_id'] }}" {% endif %}type="text" name="settings[client_id]" id="settings_client_id" />
+        </td>
+      </tr>
+      <tr>
+        <td><label for="settings_client_secret">Client Secret:</label></td>
+        <td>
+          <input autocomplete="false" {% if settings['client_secret'] is defined and settings['client_secret'] is not none and settings['client_secret'] != '' %}value="{{ settings['client_secret'] }}" {% endif %}type="password" name="settings[client_secret]" id="settings_client_secret" />
+        </td>
+      </tr>
+    </table>

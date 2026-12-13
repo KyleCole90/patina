@@ -1,0 +1,48 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        Get correct information from your <a href="https://console.developers.google.com/project">Google Developer Console</a>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_client_id">Client ID:</label></td>
+      <td>
+        <input {% if settings['client_id'] is defined and settings['client_id'] is not none and settings['client_id'] != '' %}value="{{ settings['client_id'] }}" {% endif %}type="text" name="settings[client_id]" id="settings_client_id" />
+      </td>
+    </tr>
+
+    <tr>
+      <td><label for="settings_client_secret">Client Secret:</label></td>
+      <td>
+        <input {% if settings['client_secret'] is defined and settings['client_secret'] is not none and settings['client_secret'] != '' %}value="{{ settings['client_secret'] }}" {% endif %}type="password" name="settings[client_secret]" id="settings_client_secret" />
+      </td>
+    </tr>
+
+    <tr>
+      <td><label for="settings_redirect_uri">Redirect URI:</label></td>
+      <td>
+        <input {% if settings['redirect_uri'] is defined and settings['redirect_uri'] is not none and settings['redirect_uri'] != '' %}value="{{ settings['redirect_uri'] }}" {% endif %}type="text" name="settings[redirect_uri]" id="settings_redirect_uri" />
+      </td>
+    </tr>
+
+    <!-- a lot of work goes in to that bold 'OR' -->
+    <tr>
+      <td>
+        <strong>OR</strong>
+      </td>
+    </tr>
+
+    <tr>
+      <td colspan="2">Paste the contents of client_secrets.json below. The text boxes above will be automatically filled in based on the content given below.</td>
+    </tr>
+
+    <tr>
+      <td><label for="settings_client_secret_json">Client secrets json:</label></td>
+      <td>
+        <textarea rows="4" name="settings[client_secret_json]" id="settings_client_secret_json">
+{{ settings['client_secret_json'] or '' }}</textarea>
+      </td>
+    </tr>
+  </table>

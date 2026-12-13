@@ -6,7 +6,8 @@ use axum::response::Response;
 use super::atom::{self, Entry};
 use crate::AppState;
 use crate::api::{Call, Fallback};
-use crate::page::feed_problem::{self, Problem, Refused};
+use super::public_feeds_w16::{resolve_feed_ctx, topic_access, english_zone};
+use crate::page::feed_problem::{self, Refused};
 
 /// `announcements#public_feed` for an `enrollment_<uuid>.atom` code: the
 /// course's latest 15 published announcements the enrolled user may see.
@@ -28,66 +29,26 @@ async fn announcements_feed_action(
     lang: Option<String>,
 ) -> Result<Result<Response, Refused>, Fallback> {
     use canvas_db::public_feeds_rows as fdb;
-    use canvas_policy::Policy;
-    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
-    use canvas_policy::ids::{CourseId, UserId};
-
-    let Some(code) = feed_code.strip_suffix(".atom") else {
-        return Err(Fallback("announcements feed format"));
+    let (ctx, ext) = match resolve_feed_ctx(&call, &feed_code, None, Some("announcements")).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
     };
-    let Some(uuid) = code.strip_prefix("enrollment_").filter(|u| !u.is_empty()) else {
-        let prefix = code.split('_').next().unwrap_or("");
-        if !matches!(prefix, "group" | "course" | "account" | "user") {
-            return Ok(Err(Problem::InvalidCode.into()));
-        }
-        return Err(Fallback("announcements feed context type"));
-    };
-    crate::routes::courses::english(&call, lang.as_deref()).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    // `set_time_zone` ran before the action: the session's user, else the root's
-    let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    // `get_feed_context`: a missing enrollment or unpublished course renders
-    // `shared/unauthorized_feed` with its own message
-    let Some(e) = fdb::enrollment_by_uuid(pool, uuid).await? else {
-        return Ok(Err(Problem::MismatchedCode.into()));
-    };
-    if e.course_workflow_state != "available" {
-        return Ok(Err(Problem::UnpublishedCourse.into()));
+    if ext != "rss" { ctx.require_format(ext)?; }
+    if !matches!(ctx.kind, "Course" | "Group") {
+        return Err(ctx.route_error("announcements", "Announcements"));
     }
-    let items = fdb::latest_announcements(pool, e.course_id).await?;
-    if items.iter().any(|a| a.is_section_specific == Some(true)) {
-        return Err(Fallback("announcements feed section specific"));
-    }
-    // `visible_for?(@enrollment.user)`
-    let me = UserId(e.user_id);
-    let facts = load_groups(pool, &GroupScope { users: vec![me], courses: vec![CourseId(e.course_id)], ..Default::default() })
-        .await
-        .map_err(crate::api::raised::db_err)?;
-    let env = crate::routes::graphql::flag_env(&call).await?;
-    let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
+    let items = fdb::latest_announcements(pool, ctx.kind, ctx.id).await?;
+    let access = topic_access(&call, ctx.kind, ctx.id, ctx.user, items.iter().map(|a| a.id)).await?;
     let now = call.ctx.clock.now_naive();
-    let (read, admin) = flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            let Some(c) = facts.courses.get(&CourseId(e.course_id)) else {
-                return (false, false);
-            };
-            let admin = ["manage", "read_as_admin"].iter().any(|r| p.grants(c, Some(me), r));
-            (p.grants(c, Some(me), "read_announcements"), admin)
-        })
-        .await
-        .map_err(crate::api::raised::db_err)?;
-
+    let prefix = ctx.prefix();
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
-    let link = format!("{}/courses/{}/announcements", call.origin, e.course_id);
-    // `t("%{course} Announcements Feed", course: nil)` prints the nil as ""
-    let course_name = e.course_name.clone().unwrap_or_default();
+    let link = format!("{}/{prefix}/announcements", call.origin);
+    let course_name = &ctx.name;
     let mut entries = Vec::new();
     for a in &items {
-        let visible = a.user_id == Some(e.user_id)
-            || (read
-                && (admin || (!a.lock_at.is_some_and(|t| now > t) && !a.unlock_at.is_some_and(|t| t > now))));
-        if !visible {
+        if !access.get(&a.id).is_some_and(|a| a.visible) {
             continue;
         }
         entries.push(Entry {
@@ -95,11 +56,14 @@ async fn announcements_feed_action(
             author: if a.author_exists { a.author_name.clone() } else { Some("No Author".to_string()) },
             content: Some(a.message.clone().unwrap_or_default()),
             id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(a.created_at).format("%Y-%m-%d"), a.id),
-            link: format!("http://{host}/courses/{}/discussion_topics/{}", e.course_id, a.id),
+            link: format!("http://{host}/{prefix}/discussion_topics/{}", a.id),
             published: a.created_at,
             updated: a.updated_at,
             utc: false,
         });
+    }
+    if ext == "rss" {
+        return super::podcast::render(&call, &ctx, &zone, &host, &link, None, &entries).await.map(Ok);
     }
     let title = format!("{course_name} Announcements Feed");
     let feed = atom::Feed { title: &title, link: &link, id: None, now, zone: &zone };
@@ -156,41 +120,31 @@ async fn groups_feed_action(
     lang: Option<String>,
 ) -> Result<Result<Response, Refused>, Fallback> {
     use canvas_db::public_feeds_rows as fdb;
-    use chrono::NaiveDateTime;
 
-    let Some(code) = feed_code.strip_suffix(".atom") else {
-        return Err(Fallback("groups feed format"));
+
+    let (ctx, ext) = match resolve_feed_ctx(&call, &feed_code, Some("Group"), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
     };
-    crate::routes::courses::english(&call, lang.as_deref()).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    // `set_time_zone` ran before the action: the session's user, else the root's
-    let zone = crate::time_parse::request_zone(&call.ctx).await?;
-
-    let group = if let Some(uuid) = code.strip_prefix("group_membership_").filter(|u| !u.is_empty()) {
-        let Some((g, _uid)) = fdb::group_by_membership_uuid(pool, uuid).await? else {
-            return Ok(Err(Problem::MismatchedCode.into()));
-        };
-        if g.workflow_state != "available" {
-            return Ok(Err(Problem::UnpublishedGroup.into()));
-        }
-        g
-    } else if let Some(uuid) = code.strip_prefix("group_").filter(|u| !u.is_empty()) {
-        let Some(g) = fdb::group_by_uuid(pool, uuid).await? else {
-            return Ok(Err(Problem::InvalidCode.into()));
-        };
-        g
-    } else {
-        let prefix = code.split('_').next().unwrap_or("");
-        if !matches!(prefix, "enrollment" | "course" | "account" | "user") {
-            return Ok(Err(Problem::InvalidCode.into()));
-        }
-        return Err(Fallback("groups feed invalid context type"));
-    };
-
+    let group = ctx.group.as_ref().ok_or(Fallback::NOT_FOUND)?;
     if group.non_collaborative {
-        return Err(Fallback("groups feed non_collaborative tag"));
+        use crate::routes::groups_collab::{GRANULAR_MANAGE_TAGS, load_context_obj};
+        let parent = load_context_obj(&call, &group.context_type, group.context_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let facts = canvas_policy::enrollment_facts::load_groups(pool, &parent.scope(ctx.user)).await?;
+        let env = crate::routes::graphql::flag_env(&call).await?;
+        let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
+        let granted = flags.settle(&env, |f| {
+            let p = canvas_policy::Policy::new(&facts, f, call.ctx.clock.now_naive());
+            parent.grants_any(&p, ctx.user.map(canvas_policy::ids::UserId), GRANULAR_MANAGE_TAGS)
+        }).await.map_err(crate::api::raised::db_err)?;
+        if !granted {
+            return Ok(Ok(call.enc.render(axum::http::StatusCode::UNAUTHORIZED,
+                serde_json::json!({"message": "Not authorized to manage differentiation tag."}))));
+        }
     }
-
+    ctx.require_format(ext)?;
     let gname = group.name.clone().unwrap_or_default();
     let full_name = match group.parent_label.as_deref() {
         Some(lbl) => format!("{gname}: {lbl}"),
@@ -201,51 +155,16 @@ async fn groups_feed_action(
 
     let mut entries: Vec<Entry> = Vec::new();
 
-    for ev in fdb::group_feed_calendar_events(pool, group.id).await? {
-        // `datetime_string` and the `strftime`s print in `Time.zone`
-        let local = |t: NaiveDateTime| zone.utc_to_local(t);
-        let dt_str = ev
-            .start_at
-            .map(|s| canvas_serializers::locked_for::datetime_string_event(local(s), local(now)))
-            .unwrap_or_default();
-        let desc = ev.description.as_deref().unwrap_or("");
-        let start_part = ev
-            .start_at
-            .map(|s| local(s).format("%Y-%m-%d-%H-%M").to_string())
-            .unwrap_or_else(|| "none".to_string());
-        let end_part = ev
-            .end_at
-            .map(|e| local(e).format("%Y-%m-%d-%H-%M").to_string())
-            .unwrap_or_default();
-        let month = ev.start_at.map(|s| local(s).format("%m").to_string()).unwrap_or_default();
-        let year = ev.start_at.map(|s| local(s).format("%Y").to_string()).unwrap_or_default();
-        entries.push(Entry {
-            utc: true,
-            updated: ev.updated_at,
-            published: ev.created_at,
-            author: Some(gname.clone()),
-            content: Some(format!("{dt_str}<br/>{desc}")),
-            id: format!(
-                "tag:{host},{}:/calendar_events/calendar_event_{}_{start_part}_{end_part}",
-                zone.utc_to_local(ev.created_at).format("%Y-%m-%d"),
-                ev.id
-            ),
-            link: format!(
-                "http://{host}/groups/{}/calendar?month={month}&year={year}#calendar_event_{}",
-                group.id, ev.id
-            ),
-            title: format!("Calendar Event: {}", ev.title.as_deref().unwrap_or("")),
-        });
+    let prefix = ctx.prefix();
+    for ev in fdb::feed_calendar_events(pool, "Group", group.id).await? {
+        entries.push(event_entry(ev, &prefix, &gname, &host, &zone, now, false));
     }
 
-    for dt in fdb::group_feed_discussion_topics(pool, group.id).await? {
-        if dt.root_topic_id.is_some()
-            || dt.locked == Some(true)
-            || dt.lock_at.is_some()
-            || dt.unlock_at.is_some()
-            || dt.delayed_post_at.is_some()
-        {
-            return Err(Fallback("groups feed locked or differentiated topic"));
+    let topics = fdb::group_feed_discussion_topics(pool, group.id).await?;
+    let access = topic_access(&call, "Group", group.id, ctx.user, topics.iter().map(|t| t.id)).await?;
+    for dt in topics {
+        if !access.get(&dt.id).is_some_and(|a| a.scoped && !a.locked) {
+            continue;
         }
         let author = if dt.author_exists { dt.author_name.clone() } else { Some("No Author".to_string()) };
         let label = if dt.kind.as_deref() == Some("Announcement") {
@@ -270,22 +189,8 @@ async fn groups_feed_action(
     }
 
     if let Some(wid) = group.wiki_id {
-        for wp in fdb::group_feed_wiki_pages(pool, wid).await? {
-            entries.push(Entry {
-                utc: false,
-                updated: wp.updated_at,
-                published: wp.created_at,
-                author: Some("Wiki Page".to_string()),
-                content: Some(wp.body.unwrap_or_else(|| "no content".to_string())),
-                id: format!(
-                    "tag:{host},{}:/wiki_pages/wiki_page_{}_{}",
-                    zone.utc_to_local(wp.created_at).format("%Y-%m-%d"),
-                    wp.id,
-                    zone.utc_to_local(wp.updated_at).format("%Y-%m-%d")
-                ),
-                link: format!("http://{host}/groups/{}/pages/{}", group.id, wp.url),
-                title: format!("Wiki Page, {gname}: {}", wp.title.as_deref().unwrap_or("")),
-            });
+        for wp in fdb::feed_wiki_pages(pool, wid).await? {
+            entries.push(wiki_entry(wp, &prefix, &gname, &host, &zone));
         }
     }
 
@@ -323,36 +228,29 @@ async fn conversations_feed_action(
 
     use crate::redirect::html_escape;
 
-    let Some(code) = feed_code.strip_suffix(".atom") else {
-        return Err(Fallback("conversations feed format"));
+    let (user, ext) = match resolve_feed_ctx(&call, &feed_code, Some("User"), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
     };
-    let Some(uuid) = code.strip_prefix("user_").filter(|u| !u.is_empty()) else {
-        let prefix = code.split('_').next().unwrap_or("");
-        if !matches!(prefix, "enrollment" | "group" | "course" | "account") {
-            return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
-        }
-        return Err(Fallback("conversations feed context type"));
-    };
-    crate::routes::courses::english(&call, lang.as_deref()).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    // `set_time_zone` ran before the action: the session's user, else the root's
-    let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let Some(user) = fdb::user_by_uuid(pool, uuid).await? else {
-        // `find_user_from_uuid` found nobody: `@current_user` is nil
-        if canvas_db::calendar_feed_rows::user_id_for_feed_uuid(pool, uuid).await?.is_none() {
-            return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
-        }
-        return Err(Fallback("conversations feed deleted or merged user"));
-    };
-
+    user.require_format(ext)?;
     let cps = fdb::user_feed_conversations(pool, user.id).await?;
     let mut conv_ids = Vec::with_capacity(cps.len());
     let mut course_tag_ids = BTreeSet::new();
     let mut group_tag_ids = BTreeSet::new();
     let mut tags_by_conv: HashMap<i64, (Vec<i64>, Vec<i64>)> = HashMap::new();
     for cp in &cps {
-        let Some(raw_tags) = cp.tags.as_deref() else {
-            return Err(Fallback("conversations feed null tags infer_tags"));
+        let inferred;
+        let raw_tags = if let Some(tags) = &cp.tags {
+            tags.as_str()
+        } else {
+            use canvas_db::inbox_store as inbox;
+            let Some(conv) = inbox::find_conversation(pool, cp.conversation_id).await? else { continue };
+            let Some(row) = inbox::find_participant(pool, user.id, cp.conversation_id, true).await? else { continue };
+            let ids = inbox::conversation_participant_user_ids(pool, cp.conversation_id).await?;
+            inferred = crate::routes::inbox::serialize::infer_local_context_tags(pool, &row, &conv, &ids).await?.join(",");
+            &inferred
         };
         conv_ids.push(cp.conversation_id);
         let mut cids = Vec::new();
@@ -377,9 +275,6 @@ async fn conversations_feed_action(
     }
 
     let messages = fdb::user_feed_conversation_messages(pool, user.id, &conv_ids).await?;
-    if messages.iter().any(|m| m.has_attachments) {
-        return Err(Fallback("conversations feed attachments"));
-    }
     let others_rows = fdb::conversation_other_participant_names(pool, user.id, &conv_ids).await?;
     let mut others_by_conv: HashMap<i64, Vec<String>> = HashMap::new();
     for (cid, name) in others_rows {
@@ -445,11 +340,27 @@ async fn conversations_feed_action(
             .get(&m.conversation_id)
             .map(String::as_str)
             .unwrap_or("");
+        let mut content = format!("<div>{}</div>", html_escape(body));
+        if m.has_attachments {
+            let ids = canvas_db::inbox_store::attachment_ids_for_message(pool, m.id).await?;
+            if !ids.is_empty() {
+                content.push_str("<ul>");
+                for id in ids {
+                    let Some(file) = canvas_db::files_store::attachment_by_id(pool, id).await? else { continue };
+                    let uuid = file.uuid.unwrap_or_default();
+                    let href = format!("http://{host}/files/{id}/download?download=1&download_frd=1&verifier={uuid}");
+                    let name = html_escape(file.display_name.as_deref().unwrap_or_default());
+                    content.push_str(&format!("<li><a href='{href}'>{name}</a></li>"));
+                }
+                content.push_str("</ul>");
+            }
+        }
+        content.push_str(add_ctx);
         // ConversationMessage#to_atom stamps entries with `created_at.utc`
         entries.push(Entry {
             title: html_escape(&truncate_words_and_len(body, 8, 80)),
             author: m.author_name.clone(),
-            content: Some(format!("<div>{}</div>{add_ctx}", html_escape(body))),
+            content: Some(content),
             id: format!(
                 "tag:{host},{}:/conversations/conversation_message_{}",
                 zone.utc_to_local(m.created_at).format("%Y-%m-%d"),
@@ -463,4 +374,74 @@ async fn conversations_feed_action(
     }
     let feed = atom::Feed { title: "Conversations Feed", link: &link, id: None, now, zone: &zone };
     Ok(Ok(atom::response(atom::render_xml(&feed, &entries)?)))
+}
+
+pub(super) fn event_entry(
+    ev: canvas_db::public_feeds_rows::FeedCalEvent,
+    prefix: &str,
+    name: &str,
+    host: &str,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: chrono::NaiveDateTime,
+    include_context: bool,
+) -> Entry {
+    let suffix = if include_context { format!(", {name}") } else { String::new() };
+    // `datetime_string` and the `strftime`s print in `Time.zone`
+        let local = |t: chrono::NaiveDateTime| zone.utc_to_local(t);
+        let dt_str = ev
+            .start_at
+            .map(|s| canvas_serializers::locked_for::datetime_string_event(local(s), local(now)))
+            .unwrap_or_default();
+        let desc = ev.description.as_deref().unwrap_or("");
+        let start_part = ev
+            .start_at
+            .map(|s| local(s).format("%Y-%m-%d-%H-%M").to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let end_part = ev
+            .end_at
+            .map(|e| local(e).format("%Y-%m-%d-%H-%M").to_string())
+            .unwrap_or_default();
+        let month = ev.start_at.map(|s| local(s).format("%m").to_string()).unwrap_or_default();
+        let year = ev.start_at.map(|s| local(s).format("%Y").to_string()).unwrap_or_default();
+        Entry {
+            utc: true,
+            updated: ev.updated_at,
+            published: ev.created_at,
+            author: Some(name.into()),
+            content: Some(format!("{dt_str}<br/>{desc}")),
+            id: format!(
+                "tag:{host},{}:/calendar_events/calendar_event_{}_{start_part}_{end_part}",
+                zone.utc_to_local(ev.created_at).format("%Y-%m-%d"),
+                ev.id
+            ),
+            link: format!(
+                "http://{host}/{prefix}/calendar?month={month}&year={year}#calendar_event_{}",
+                ev.id
+            ),
+            title: format!("Calendar Event{suffix}: {}", ev.title.as_deref().unwrap_or("")),
+        }
+}
+
+pub(super) fn wiki_entry(
+    wp: canvas_db::public_feeds_rows::FeedWikiPage,
+    prefix: &str,
+    name: &str,
+    host: &str,
+    zone: &crate::routes::calendar::tz::CalTz,
+) -> Entry {
+    Entry {
+                utc: false,
+                updated: wp.updated_at,
+                published: wp.created_at,
+                author: Some("Wiki Page".to_string()),
+                content: Some(wp.body.unwrap_or_else(|| "no content".to_string())),
+                id: format!(
+                    "tag:{host},{}:/wiki_pages/wiki_page_{}_{}",
+                    zone.utc_to_local(wp.created_at).format("%Y-%m-%d"),
+                    wp.id,
+                    zone.utc_to_local(wp.updated_at).format("%Y-%m-%d")
+                ),
+                link: format!("http://{host}/{prefix}/pages/{}", wp.url),
+                title: format!("Wiki Page, {name}: {}", wp.title.as_deref().unwrap_or("")),
+            }
 }

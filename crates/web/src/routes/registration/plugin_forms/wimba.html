@@ -1,0 +1,27 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        You will need access to a <a href="http://wimba.com">Wimba</a> account.
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_domain">Domain:</label></td>
+      <td>
+        <input {% if settings['domain'] is defined and settings['domain'] is not none and settings['domain'] != '' %}value="{{ settings['domain'] }}" {% endif %}type="text" name="settings[domain]" id="settings_domain" /> (e.g. mycompany.wimba.com)
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_user">Username:</label></td>
+      <td>
+        <input {% if settings['user'] is defined and settings['user'] is not none and settings['user'] != '' %}value="{{ settings['user'] }}" {% endif %}type="text" name="settings[user]" id="settings_user" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_password">Password:</label></td>
+      <td>
+        <input autocomplete="false" {% if settings['password'] is defined and settings['password'] is not none and settings['password'] != '' %}value="{{ settings['password'] }}" {% endif %}type="password" name="settings[password]" id="settings_password" />
+      </td>
+    </tr>
+  </table>

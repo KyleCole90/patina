@@ -1,0 +1,75 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td><label for="settings_max_depth">The number of nested fields allowed per query:</label></td>
+      <td><input {% if settings['max_depth'] is defined and settings['max_depth'] is not none and settings['max_depth'] != '' %}value="{{ settings['max_depth'] }}" {% endif %}type="number" name="settings[max_depth]" id="settings_max_depth" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_max_complexity">The max allowed value for the complexity score of the query:</label></td>
+      <td><input {% if settings['max_complexity'] is defined and settings['max_complexity'] is not none and settings['max_complexity'] != '' %}value="{{ settings['max_complexity'] }}" {% endif %}type="number" name="settings[max_complexity]" id="settings_max_complexity" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_default_page_size">The default number of entries returned without specifying a size:</label></td>
+      <td><input {% if settings['default_page_size'] is defined and settings['default_page_size'] is not none and settings['default_page_size'] != '' %}value="{{ settings['default_page_size'] }}" {% endif %}type="number" name="settings[default_page_size]" id="settings_default_page_size" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_default_max_page_size">The max number of entries that can be returned regardless of the size specified:</label></td>
+      <td><input {% if settings['default_max_page_size'] is defined and settings['default_max_page_size'] is not none and settings['default_max_page_size'] != '' %}value="{{ settings['default_max_page_size'] }}" {% endif %}type="number" name="settings[default_max_page_size]" id="settings_default_max_page_size" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_validate_max_errors">The max number of errors returned from a single query:</label></td>
+      <td><input {% if settings['validate_max_errors'] is defined and settings['validate_max_errors'] is not none and settings['validate_max_errors'] != '' %}value="{{ settings['validate_max_errors'] }}" {% endif %}type="number" name="settings[validate_max_errors]" id="settings_validate_max_errors" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_max_query_string_tokens">The max size (in tokens) of parameters allowed in a single query request:</label></td>
+      <td><input {% if settings['max_query_string_tokens'] is defined and settings['max_query_string_tokens'] is not none and settings['max_query_string_tokens'] != '' %}value="{{ settings['max_query_string_tokens'] }}" {% endif %}type="number" name="settings[max_query_string_tokens]" id="settings_max_query_string_tokens" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_max_query_aliases">The max number of query aliases allowed in a single query:</label></td>
+      <td><input {% if settings['max_query_aliases'] is defined and settings['max_query_aliases'] is not none and settings['max_query_aliases'] != '' %}value="{{ settings['max_query_aliases'] }}" {% endif %}type="number" name="settings[max_query_aliases]" id="settings_max_query_aliases" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_max_query_directives">The max number of query directives allowed in a single query:</label></td>
+      <td><input {% if settings['max_query_directives'] is defined and settings['max_query_directives'] is not none and settings['max_query_directives'] != '' %}value="{{ settings['max_query_directives'] }}" {% endif %}type="number" name="settings[max_query_directives]" id="settings_max_query_directives" /></td>
+    </tr>
+  </table>
+
+<h4>
+  Create Conversation Rate Limit
+</h4>
+<p>Values for rate limiting. The values accumulate when sending messages to the groups. After reaching threshold, new messages are rejected for 10 minutes.</p>
+
+
+  <table style="width: 500px;" class="formtable">
+
+    <tr>
+      <td><label for="settings_teachers_score">Score for sending message to all teachers in course:</label></td>
+      <td><input name="settings[create_conversation_rate_limit][teachers_score]" {% if settings['create_conversation_rate_limit']['teachers_score'] is defined and settings['create_conversation_rate_limit']['teachers_score'] is not none and settings['create_conversation_rate_limit']['teachers_score'] != '' %}value="{{ settings['create_conversation_rate_limit']['teachers_score'] }}" {% endif %}type="number" id="settings_create_conversation_rate_limit" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_group_score">Score for sending message to each members of a group:</label></td>
+      <td><input name="settings[create_conversation_rate_limit][group_score]" {% if settings['create_conversation_rate_limit']['group_score'] is defined and settings['create_conversation_rate_limit']['group_score'] is not none and settings['create_conversation_rate_limit']['group_score'] != '' %}value="{{ settings['create_conversation_rate_limit']['group_score'] }}" {% endif %}type="number" id="settings_create_conversation_rate_limit" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_observers_score">Score for sending message to all observers in course:</label></td>
+      <td><input name="settings[create_conversation_rate_limit][observers_score]" {% if settings['create_conversation_rate_limit']['observers_score'] is defined and settings['create_conversation_rate_limit']['observers_score'] is not none and settings['create_conversation_rate_limit']['observers_score'] != '' %}value="{{ settings['create_conversation_rate_limit']['observers_score'] }}" {% endif %}type="number" id="settings_create_conversation_rate_limit" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_section_score">Score for sending message to each members in section:</label></td>
+      <td><input name="settings[create_conversation_rate_limit][section_score]" {% if settings['create_conversation_rate_limit']['section_score'] is defined and settings['create_conversation_rate_limit']['section_score'] is not none and settings['create_conversation_rate_limit']['section_score'] != '' %}value="{{ settings['create_conversation_rate_limit']['section_score'] }}" {% endif %}type="number" id="settings_create_conversation_rate_limit" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_students_score">Score for sending message to all students in course:</label></td>
+      <td><input name="settings[create_conversation_rate_limit][students_score]" {% if settings['create_conversation_rate_limit']['students_score'] is defined and settings['create_conversation_rate_limit']['students_score'] is not none and settings['create_conversation_rate_limit']['students_score'] != '' %}value="{{ settings['create_conversation_rate_limit']['students_score'] }}" {% endif %}type="number" id="settings_create_conversation_rate_limit" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_course_score">Score for sending message to everyone in course:</label></td>
+      <td><input name="settings[create_conversation_rate_limit][course_score]" {% if settings['create_conversation_rate_limit']['course_score'] is defined and settings['create_conversation_rate_limit']['course_score'] is not none and settings['create_conversation_rate_limit']['course_score'] != '' %}value="{{ settings['create_conversation_rate_limit']['course_score'] }}" {% endif %}type="number" id="settings_create_conversation_rate_limit" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_threshold">The score limit. When exceeded, subsequent requests are rejected for 10 minutes:</label></td>
+      <td><input name="settings[create_conversation_rate_limit][threshold]" {% if settings['create_conversation_rate_limit']['threshold'] is defined and settings['create_conversation_rate_limit']['threshold'] is not none and settings['create_conversation_rate_limit']['threshold'] != '' %}value="{{ settings['create_conversation_rate_limit']['threshold'] }}" {% endif %}type="number" id="settings_create_conversation_rate_limit" /></td>
+    </tr>
+  </table>
+

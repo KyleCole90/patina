@@ -1,0 +1,21 @@
+
+
+  <table style="width: 600px;" class="formtable">
+    <tr>
+      <td colspan="2">You will need to register a <a href="https://portal.azure.com/">new app with Microsoft</a> under <code>App registrations</code>.
+You should configure {{ base_url }}/login/oauth2/callback as the Redirect URI.
+After you save your app, make a note of the Application ID and Secret, and enter them here.</td>
+    </tr>
+    <tr>
+      <td><label for="settings_application_id">Application ID:</label></td>
+      <td>
+        <input {% if settings['application_id'] is defined and settings['application_id'] is not none and settings['application_id'] != '' %}value="{{ settings['application_id'] }}" {% endif %}type="text" name="settings[application_id]" id="settings_application_id" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_application_secret">Application Secret:</label></td>
+      <td>
+        <input autocomplete="false" {% if settings['application_secret'] is defined and settings['application_secret'] is not none and settings['application_secret'] != '' %}value="{{ settings['application_secret'] }}" {% endif %}type="password" name="settings[application_secret]" id="settings_application_secret" />
+      </td>
+    </tr>
+  </table>

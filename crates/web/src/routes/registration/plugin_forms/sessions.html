@@ -1,0 +1,12 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td><label for="settings_session_timeout">Time before session expires in minutes (20 minimum):</label></td>
+      <td><input {% if settings['session_timeout'] is defined and settings['session_timeout'] is not none and settings['session_timeout'] != '' %}value="{{ settings['session_timeout'] }}" {% endif %}type="text" name="settings[session_timeout]" id="settings_session_timeout" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_mobile_timeout">Time after login before session expires in minutes (2880 [2 day] minimum) for mobile applications:</label></td>
+      <td><input {% if settings['mobile_timeout'] is defined and settings['mobile_timeout'] is not none and settings['mobile_timeout'] != '' %}value="{{ settings['mobile_timeout'] }}" {% endif %}type="text" name="settings[mobile_timeout]" id="settings_mobile_timeout" /></td>
+    </tr>
+  </table>

@@ -1,0 +1,84 @@
+
+
+    <table style="width: 500px;" class="formtable">
+        <tr>
+          <td><label for="settings_course_storage_csv">Course Storage (Default):</label></td>
+          <td><input name="settings[course_storage_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['course_storage_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[course_storage_csv]" id="settings_course_storage_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_developer_key_report_csv">Developer Keys Report (Default):</label></td>
+          <td><input name="settings[developer_key_report_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['developer_key_report_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[developer_key_report_csv]" id="settings_developer_key_report_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_eportfolio_report_csv">Eportfolio Report (Default):</label></td>
+          <td><input name="settings[eportfolio_report_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['eportfolio_report_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[eportfolio_report_csv]" id="settings_eportfolio_report_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_grade_export_csv">Grade Export (Default):</label></td>
+          <td><input name="settings[grade_export_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['grade_export_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[grade_export_csv]" id="settings_grade_export_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_last_enrollment_activity_csv">Last Enrollment Activity (Default):</label></td>
+          <td><input name="settings[last_enrollment_activity_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['last_enrollment_activity_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[last_enrollment_activity_csv]" id="settings_last_enrollment_activity_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_last_user_access_csv">Last User Access (Default):</label></td>
+          <td><input name="settings[last_user_access_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['last_user_access_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[last_user_access_csv]" id="settings_last_user_access_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_lti_report_csv">LTI Report (Default):</label></td>
+          <td><input name="settings[lti_report_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['lti_report_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[lti_report_csv]" id="settings_lti_report_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_mgp_grade_export_csv">Multiple Grading Periods Grade Export (Default):</label></td>
+          <td><input name="settings[mgp_grade_export_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['mgp_grade_export_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[mgp_grade_export_csv]" id="settings_mgp_grade_export_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_outcome_export_csv">Outcome Export (Default):</label></td>
+          <td><input name="settings[outcome_export_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['outcome_export_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[outcome_export_csv]" id="settings_outcome_export_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_outcome_results_csv">Outcome Results (Default):</label></td>
+          <td><input name="settings[outcome_results_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['outcome_results_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[outcome_results_csv]" id="settings_outcome_results_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_provisioning_csv">Provisioning (Default):</label></td>
+          <td><input name="settings[provisioning_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['provisioning_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[provisioning_csv]" id="settings_provisioning_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_public_courses_csv">Public Courses (Default):</label></td>
+          <td><input name="settings[public_courses_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['public_courses_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[public_courses_csv]" id="settings_public_courses_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_recently_deleted_courses_csv">Recently Deleted Courses (Default):</label></td>
+          <td><input name="settings[recently_deleted_courses_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['recently_deleted_courses_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[recently_deleted_courses_csv]" id="settings_recently_deleted_courses_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_sis_export_csv">SIS Export (Default):</label></td>
+          <td><input name="settings[sis_export_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['sis_export_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[sis_export_csv]" id="settings_sis_export_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_student_assignment_outcome_map_csv">Student Competency (Default):</label></td>
+          <td><input name="settings[student_assignment_outcome_map_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['student_assignment_outcome_map_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[student_assignment_outcome_map_csv]" id="settings_student_assignment_outcome_map_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_students_with_no_submissions_csv">Students with no submissions (Default):</label></td>
+          <td><input name="settings[students_with_no_submissions_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['students_with_no_submissions_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[students_with_no_submissions_csv]" id="settings_students_with_no_submissions_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_unpublished_courses_csv">Unpublished Courses (Default):</label></td>
+          <td><input name="settings[unpublished_courses_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['unpublished_courses_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[unpublished_courses_csv]" id="settings_unpublished_courses_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_unused_courses_csv">Unused Courses (Default):</label></td>
+          <td><input name="settings[unused_courses_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['unused_courses_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[unused_courses_csv]" id="settings_unused_courses_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_user_access_tokens_csv">User Access Tokens (Default):</label></td>
+          <td><input name="settings[user_access_tokens_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['user_access_tokens_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[user_access_tokens_csv]" id="settings_user_access_tokens_csv" /></td>
+        </tr>
+        <tr>
+          <td><label for="settings_zero_activity_csv">Zero Activity (Default):</label></td>
+          <td><input name="settings[zero_activity_csv]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['zero_activity_csv'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[zero_activity_csv]" id="settings_zero_activity_csv" /></td>
+        </tr>
+    </table>

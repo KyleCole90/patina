@@ -1,0 +1,125 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2"><p>You will need an account either at <a href="http://www.kaltura.com">Kaltura.com</a>
+or with a self-hosted instance of Kaltura.</p>
+
+<p><strong>Note:</strong> once you have Kaltura configured within Canvas,
+you need to go to the Kaltura Management Console and under &quot;Settings -&gt;
+Integration Settings&quot; enable server notifications with a
+Notification URL of:</p>
+
+<p>http://your_canvas_domain/media_objects/kaltura_notifications</p>
+
+<p>Then check the boxes for &quot;Add Entry&quot; and &quot;Delete Entry&quot; in the &quot;Sent by Server&quot; column.</p></td>
+    </tr>
+    <tr>
+      <td colspan="2" class="sub">
+        <h3>Domain Settings</h3>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_domain">Domain:</label></td>
+      <td>
+        <input {% if settings['domain'] is defined and settings['domain'] is not none and settings['domain'] != '' %}value="{{ settings['domain'] }}" {% endif %}type="text" name="settings[domain]" id="settings_domain" />
+        <div class="hint">For hosted accounts, use &quot;www.kaltura.com&quot;</div>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_resource_domain">Resource Domain:</label></td>
+      <td>
+        <input {% if settings['resource_domain'] is defined and settings['resource_domain'] is not none and settings['resource_domain'] != '' %}value="{{ settings['resource_domain'] }}" {% endif %}type="text" name="settings[resource_domain]" id="settings_resource_domain" />
+        <div class="hint">For hosted accounts, use &quot;cdn.kaltura.com&quot;</div>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_rtmp_domain">RTMP Domain:</label></td>
+      <td>
+        <input {% if settings['rtmp_domain'] is defined and settings['rtmp_domain'] is not none and settings['rtmp_domain'] != '' %}value="{{ settings['rtmp_domain'] }}" {% endif %}type="text" name="settings[rtmp_domain]" id="settings_rtmp_domain" />
+        <div class="hint">For hosted accounts, use &quot;www.kaltura.com&quot;</div>
+      </td>
+    </tr>
+    <tr>
+      <td colspan="2" class="sub">
+        <h3>Account Settings</h3>
+        <p>These values can be found in the Kaltura Management Console under &quot;Settings -&gt; Integration Settings&quot;</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_partner_id">Partner ID:</label></td>
+      <td><input {% if settings['partner_id'] is defined and settings['partner_id'] is not none and settings['partner_id'] != '' %}value="{{ settings['partner_id'] }}" {% endif %}type="text" name="settings[partner_id]" id="settings_partner_id" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_subpartner_id">Sub Partner ID:</label></td>
+      <td><input {% if settings['subpartner_id'] is defined and settings['subpartner_id'] is not none and settings['subpartner_id'] != '' %}value="{{ settings['subpartner_id'] }}" {% endif %}type="text" name="settings[subpartner_id]" id="settings_subpartner_id" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_secret_key">Administrator Secret:</label></td>
+      <td><input {% if settings['secret_key'] is defined and settings['secret_key'] is not none and settings['secret_key'] != '' %}value="{{ settings['secret_key'] }}" {% endif %}type="text" name="settings[secret_key]" id="settings_secret_key" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_user_secret_key">User Secret:</label></td>
+      <td><input {% if settings['user_secret_key'] is defined and settings['user_secret_key'] is not none and settings['user_secret_key'] != '' %}value="{{ settings['user_secret_key'] }}" {% endif %}type="text" name="settings[user_secret_key]" id="settings_user_secret_key" /></td>
+    </tr>
+    <tr>
+      <td colspan="2" class="sub">
+        <h3>UI Conf IDs</h3>
+        <p>For Kaltura-hosted customers, you can ask Kaltura to provide you with these ids.  Self-hosted instances can find these values in the ui_confs table.</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_player_ui_conf">Player UI Conf ID:</label></td>
+      <td><input {% if settings['player_ui_conf'] is defined and settings['player_ui_conf'] is not none and settings['player_ui_conf'] != '' %}value="{{ settings['player_ui_conf'] }}" {% endif %}type="text" name="settings[player_ui_conf]" id="settings_player_ui_conf" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_kcw_ui_conf">KCW UI Conf ID:</label></td>
+      <td><input {% if settings['kcw_ui_conf'] is defined and settings['kcw_ui_conf'] is not none and settings['kcw_ui_conf'] != '' %}value="{{ settings['kcw_ui_conf'] }}" {% endif %}type="text" name="settings[kcw_ui_conf]" id="settings_kcw_ui_conf" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_upload_ui_conf">Uploader UI Conf ID:</label></td>
+      <td><input {% if settings['upload_ui_conf'] is defined and settings['upload_ui_conf'] is not none and settings['upload_ui_conf'] != '' %}value="{{ settings['upload_ui_conf'] }}" {% endif %}type="text" name="settings[upload_ui_conf]" id="settings_upload_ui_conf" /></td>
+    </tr>
+    <tr>
+      <td colspan="2" class="sub">
+        <h3>Canvas Settings</h3>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <label for="settings_cache_play_list_seconds">Seconds to cache playlist URL:</label>
+        <p style="font-size: 0.8em;">Empty means cache indefinitely, 0 means don&#39;t cache.</p>
+      </td>
+      <td><input {% if settings['cache_play_list_seconds'] is defined and settings['cache_play_list_seconds'] is not none and settings['cache_play_list_seconds'] != '' %}value="{{ settings['cache_play_list_seconds'] }}" {% endif %}type="text" name="settings[cache_play_list_seconds]" id="settings_cache_play_list_seconds" /></td>
+    </tr>
+    <tr>
+      <td colspan="2" class="sub">
+        <h3>Misc. Settings</h3>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <label for="settings_kaltura_sis">Write SIS data to Kaltura:</label>
+        <p style="font-size: 0.8em;">If checked user and course SIS data will be provided to Kaltura.</p>
+      </td>
+      <td><input name="settings[kaltura_sis]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if settings['kaltura_sis'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[kaltura_sis]" id="settings_kaltura_sis" /></td>
+    </tr>
+    <tr>
+      <td><label for="settings_do_analytics">Send analytics events</label></td>
+      <td><input name="settings[do_analytics]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['do_analytics'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[do_analytics]" id="settings_do_analytics" /></td>
+    </tr>
+    <tr>
+      <td colspan="2" style="font-size: 0.8em;">e.g.<code>(#{domain}/api_v3/index.php?service=stats&action=collect&...)</code></td>
+    </tr>
+    <tr>
+      <td><label for="settings_hide_rte_button">Hide the video icon in Rich Content Editor.</label></td>
+      <td><input name="settings[hide_rte_button]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['hide_rte_button'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[hide_rte_button]" id="settings_hide_rte_button" /></td>
+    </tr>
+    <tr>
+      <td colspan="2" style="font-size: 0.8em;">(still there for conversations/SpeedGrader/Media Recordings homework submissions)</td>
+    </tr>
+    <tr>
+      <td><label for="settings_js_uploader">Use html5 (accessible) uploader</label></td>
+      <td><input name="settings[js_uploader]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['js_uploader'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[js_uploader]" id="settings_js_uploader" /></td>
+    </tr>
+  </table>

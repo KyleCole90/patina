@@ -1,0 +1,27 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        <p>LearnPlatform provides product information. The URL provided below should point to a valid LearnPlatform environment (for example, https://app.learnplatform.com -- be sure to omit the trailing slash</p>
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_base_url">Base URL:</label></td>
+      <td>
+        <input {% if settings['base_url'] is defined and settings['base_url'] is not none and settings['base_url'] != '' %}value="{{ settings['base_url'] }}" {% endif %}type="text" name="settings[base_url]" id="settings_base_url" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_jwt_issuer">JWT Issuer:</label></td>
+      <td>
+        <input autocomplete="false" {% if settings['jwt_issuer'] is defined and settings['jwt_issuer'] is not none and settings['jwt_issuer'] != '' %}value="{{ settings['jwt_issuer'] }}" {% endif %}type="password" name="settings[jwt_issuer]" id="settings_jwt_issuer" />
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_jwt_secret">JWT Secret:</label></td>
+      <td>
+        <input autocomplete="false" {% if settings['jwt_secret'] is defined and settings['jwt_secret'] is not none and settings['jwt_secret'] != '' %}value="{{ settings['jwt_secret'] }}" {% endif %}type="password" name="settings[jwt_secret]" id="settings_jwt_secret" />
+      </td>
+    </tr>
+  </table>

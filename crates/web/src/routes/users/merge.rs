@@ -45,7 +45,12 @@ pub(super) async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i
     Ok(())
 }
 
-pub(super) fn root_ids_job(user: i64) -> PerformableMethod {
+/// UserAccountAssociation's after_commit callback for a changed root.
+pub(crate) async fn refresh_root_ids(call: &Call, user: i64, changed: bool) -> Result<(), Fallback> {
+    super::sync_new_roots(call, user, usize::from(changed)).await
+}
+
+pub(crate) fn root_ids_job(user: i64) -> PerformableMethod {
     PerformableMethod::on_record("User", user, "update_root_account_ids").sender(Sender::SelfObject)
 }
 
@@ -58,11 +63,26 @@ fn recompute_job(user: i64) -> PerformableMethod {
 /// `UserMerge.from(from).into(target, merger: me)` then the `user_json`
 /// `users#merge_into` renders.
 pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i64, from_id: i64, target_id: i64, dest_account: i64) -> Result<Value, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
     if from_id == target_id {
         return render(call, me, target_id, dest_account).await?.ok_or(Fallback::NOT_FOUND);
     }
+    merge_users(call, Some(parts), me, from_id, target_id, None).await?;
+    // the target was read before the writes; only a concurrent delete misses it
+    render(call, me, target_id, dest_account).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)
+}
+
+/// The merge itself, shared with CommunicationChannelsController#confirm.
+/// Without the request `parts` a test student's merge stays on Rails.
+pub(crate) async fn merge_users(
+    call: &Call,
+    parts: Option<&axum::http::request::Parts>,
+    me: i64,
+    from_id: i64,
+    target_id: i64,
+    confirmation: Option<&canvas_db::registration_rows::MergeConfirmation>,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
     let from = db::merge_user(pool, from_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let target = db::merge_user(pool, target_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if db::any_switchman_shard(pool).await? {
@@ -76,6 +96,9 @@ pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i
             // UserMerge captures the failed merge, then re-raises for
             // rescue_action_in_api to record its own error report.
             let message = "cannot merge a test student";
+            let Some(parts) = parts else {
+                return Err(Fallback("user merge of a test student"));
+            };
             crate::api::error_report::capture(
                 &call.ctx, parts, "RuntimeError", message,
                 vec![
@@ -106,7 +129,8 @@ pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i
     let enrollments = if from.has_enrollment { Some(plan_enrollments(call, &from, target_id).await?) } else { None };
 
     // items, in order
-    let mut items: Vec<(i64, &str, String)> = vec![(target_id, "logs", yaml_str(&format!("{{merger_id: {me}, source: nil}}")))];
+    let source = if confirmation.is_some() { r#""cc_confirmation""# } else { "nil" };
+    let mut items: Vec<(i64, &str, String)> = vec![(target_id, "logs", yaml_str(&format!("{{merger_id: {me}, source: {source}}}")))];
     if move_avatar {
         for (attr, value) in [
             ("avatar_image_source", &from.avatar_image_source),
@@ -153,6 +177,7 @@ pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i
     let gained = db::perform_merge(
         pool,
         &db::MergeWrite {
+            confirmation,
             from: &from,
             target: &target,
             items,
@@ -175,8 +200,7 @@ pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i
     .await?;
     super::sync_new_roots(call, target_id, gained).await?;
     enqueue(call, root_ids_job(target_id), 5).await?;
-    // the target was read before the writes; only a concurrent delete misses it
-    render(call, me, target_id, dest_account).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)
+    Ok(())
 }
 
 /// `move_enrollments`, planned before any write. A conflict the source's row

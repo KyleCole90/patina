@@ -17,7 +17,6 @@ pub struct ResetChannel {
     pub workflow_state: String,
     pub path_type: String,
     pub build_pseudonym_on_confirm: Option<bool>,
-    pub has_policies: bool,
 }
 
 /// `user.communication_channels.where(confirmation_code: nonce)` not expired,
@@ -29,9 +28,7 @@ pub async fn channel_for_nonce(
     now: NaiveDateTime,
 ) -> Result<Option<ResetChannel>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT c.id, c.workflow_state, c.path_type, c.build_pseudonym_on_confirm,
-                EXISTS (SELECT 1 FROM public.notification_policies np
-                        WHERE np.communication_channel_id = c.id) AS has_policies
+        "SELECT c.id, c.workflow_state, c.path_type, c.build_pseudonym_on_confirm
          FROM public.communication_channels c
          WHERE c.user_id = $1 AND c.confirmation_code = $2
            AND (c.confirmation_code_expires_at IS NULL OR c.confirmation_code_expires_at > $3)
@@ -61,7 +58,8 @@ pub struct Reset<'a> {
     /// `cc.confirm` moves an unconfirmed channel to active
     pub confirm: bool,
     /// the channel went active without policies (`consider_building_notification_policies`)
-    pub build_policies: bool,
+    pub notifications_disabled: bool,
+    pub login: Option<&'a crate::registration_rows::ConfirmationLogin>,
     /// `user.register` moves a pre_registered/creation_pending user
     pub register_user: Option<i64>,
     pub now: NaiveDateTime,
@@ -73,7 +71,6 @@ pub struct Reset<'a> {
 pub async fn reset_password(
     pool: &PgPool,
     r: &Reset<'_>,
-    frequency: impl Fn(Option<&str>) -> &'static str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -101,21 +98,11 @@ pub async fn reset_password(
     .bind(r.now)
     .execute(&mut *tx)
     .await?;
-    if r.build_policies {
-        let notifications: Vec<(i64, Option<String>)> =
-            sqlx::query_as("SELECT id, category FROM public.notifications").fetch_all(&mut *tx).await?;
-        for (id, category) in notifications {
-            sqlx::query(
-                "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .bind(r.cc_id)
-            .bind(frequency(category.as_deref()))
-            .bind(r.now)
-            .execute(&mut *tx)
-            .await?;
-        }
+    if let Some(login) = r.login {
+        crate::registration_rows::build_login(&mut tx, r.cc_id, login, r.now).await?;
+    }
+    if r.confirm {
+        crate::registration_rows::build_channel_policies(&mut tx, r.cc_id, r.notifications_disabled, r.now).await?;
     }
     if let Some(uid) = r.register_user {
         sqlx::query("UPDATE public.users SET workflow_state = 'registered', updated_at = $2 WHERE id = $1")

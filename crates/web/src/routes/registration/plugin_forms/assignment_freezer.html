@@ -1,0 +1,64 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        <p>This plugin allows admins to check a property on assignments that makes the configured
+properties un-editable once the assignment is copied into another course.</p>
+      </td>
+    </tr>
+    <tr>
+      <td colspan="2">
+        <input name="settings[no_copying]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['no_copying'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[no_copying]" id="settings_no_copying" />
+        <label for="settings_no_copying">Don&#39;t allow frozen assignments to be copied.</label>
+      </td>
+    </tr>
+      <tr>
+        <td colspan=2><input name="settings[allowed_extensions]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['allowed_extensions'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[allowed_extensions]" id="settings_allowed_extensions" />
+        <label for="settings_allowed_extensions">allowed_extensions</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[assignment_group_id]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['assignment_group_id'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[assignment_group_id]" id="settings_assignment_group_id" />
+        <label for="settings_assignment_group_id">assignment_group_id</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[description]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['description'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[description]" id="settings_description" />
+        <label for="settings_description">description</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[grading_type]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['grading_type'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[grading_type]" id="settings_grading_type" />
+        <label for="settings_grading_type">grading_type</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[group_category_id]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['group_category_id'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[group_category_id]" id="settings_group_category_id" />
+        <label for="settings_group_category_id">group_category_id</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[lock_at]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['lock_at'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[lock_at]" id="settings_lock_at" />
+        <label for="settings_lock_at">lock_at</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[notify_of_update]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['notify_of_update'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[notify_of_update]" id="settings_notify_of_update" />
+        <label for="settings_notify_of_update">notify_of_update</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[peer_reviews]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['peer_reviews'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[peer_reviews]" id="settings_peer_reviews" />
+        <label for="settings_peer_reviews">peer_reviews</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[points_possible]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['points_possible'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[points_possible]" id="settings_points_possible" />
+        <label for="settings_points_possible">points_possible</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[submission_types]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['submission_types'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[submission_types]" id="settings_submission_types" />
+        <label for="settings_submission_types">submission_types</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[title]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['title'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[title]" id="settings_title" />
+        <label for="settings_title">title</label></td>
+      </tr>
+      <tr>
+        <td colspan=2><input name="settings[workflow_state]" type="hidden" value="no" autocomplete="off" /><input type="checkbox" value="yes" {% if settings['workflow_state'] in ['yes','true','1','t','y','on'] %}checked="checked" {% endif %}name="settings[workflow_state]" id="settings_workflow_state" />
+        <label for="settings_workflow_state">workflow_state</label></td>
+      </tr>
+  </table>

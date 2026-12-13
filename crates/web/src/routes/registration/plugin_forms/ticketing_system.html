@@ -1,0 +1,14 @@
+
+
+  <table style="width: 500px;" class="formtable">
+    <tr>
+      <td colspan="2">
+        Ticketing System setup
+      </td>
+    </tr>
+    <tr>
+      <td><label for="settings_type">Ticketing System type:</label></td>
+      <td><select name="settings[type]" id="settings_type"><option {% if settings['type'] == 'canvas_ticketing_by_email' %}selected="selected" {% endif %}value="canvas_ticketing_by_email">Canvas Ticketing Email Connector</option>
+<option {% if settings['type'] == 'canvas_ticketing_by_web_post' %}selected="selected" {% endif %}value="canvas_ticketing_by_web_post">Canvas Ticketing Web Post Connector</option></select>
+    </tr>
+  </table>
