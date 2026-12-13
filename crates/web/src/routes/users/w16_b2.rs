@@ -44,7 +44,7 @@ pub async fn close_notification(
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+            return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
         // `AccountNotification.find(params[:id])`
         let nid = crate::api::find::find_id(&id)?.unwrap_or(0);
@@ -115,7 +115,7 @@ pub async fn delete_user_service(
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+            return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
@@ -153,7 +153,7 @@ pub async fn create_user_service(State(app): State<AppState>, req: Request) -> R
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+            return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {

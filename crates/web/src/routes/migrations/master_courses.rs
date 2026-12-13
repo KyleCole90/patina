@@ -38,7 +38,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Outcome, Perm, bad_request_msg, encode_sym_hash, hash_get, hash_remove, hash_set_sym, iso8601,
-    iso8601_opt, md5_hex, not_found, page_bounds, param_to_boolean, parse_id, parse_yaml_doc,
+    iso8601_opt, md5_hex, not_found, page_bounds, param_to_boolean, find_param, where_param, parse_yaml_doc,
     require_user, resolve_course, strip_json, unauthorized, uniq_i64, with_links,
     yaml_hash_entries, yval_truthy,
 };
@@ -189,7 +189,7 @@ async fn load_course_and_template<'a>(
     let tid_opt = if strip_json(template_id_raw) == "default" {
         None
     } else {
-        Some(parse_id(template_id_raw)?)
+        Some(find_param(template_id_raw)?)
     };
     let Some(template) = db::find_master_template(pool, course.id, tid_opt).await? else {
         return Ok(Err(not_found(call)));
@@ -239,7 +239,7 @@ async fn load_course_and_subscription<'a>(
         let sid_opt = if strip_json(raw) == "default" {
             None
         } else {
-            Some(parse_id(raw)?)
+            Some(find_param(raw)?)
         };
         let Some(s) = db::find_child_subscription(pool, course.id, sid_opt).await? else {
             return Ok(Err(not_found(call)));
@@ -984,7 +984,9 @@ async fn update_associations_action(call: Call, cid: String, tid: String) -> Out
                 continue;
             };
             if child_course.root_account_id != course.root_account_id {
-                return Err(Fallback("cross-root-account child subscription"));
+                // `require_same_root_account` on the subscription's save!
+                const MSG: &str = "Child course must belong to the same root account as master course";
+                return Ok(crate::api::error::record_invalid(&call, &[("child_course_id", MSG, MSG)]));
             }
             if let Some(existing) = db::find_child_subscription_for_pair(pool, template.id, cid).await? {
                 if existing.workflow_state == "deleted" {
@@ -1447,7 +1449,7 @@ async fn migrations_show_action(call: Call, cid: String, tid: String, id_raw: St
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(mut mm) = db::find_master_migration_in_template(pool, template.id, id).await? else {
         return Ok(not_found(&call));
@@ -1463,7 +1465,7 @@ async fn migration_details_action(call: Call, cid: String, tid: String, id_raw: 
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let id = parse_id(&id_raw)?;
+    let id = where_param(&id_raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(mm) = db::find_master_migration_in_template(pool, template.id, id).await? else {
         return Ok(not_found(&call));
@@ -1618,7 +1620,7 @@ async fn imports_show_action(call: Call, cid: String, sid: String, id_raw: Strin
             Err(res) => return Ok(res),
         };
     let sub = sub_opt.unwrap();
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(cm) = db::find_blueprint_import(pool, course.id, Some(sub.id), id).await? else {
         return Ok(not_found(&call));
@@ -1643,7 +1645,7 @@ async fn import_details_action(call: Call, cid: String, sid: String, id_raw: Str
             Err(res) => return Ok(res),
         };
     let sub = sub_opt.unwrap();
-    let id = parse_id(&id_raw)?;
+    let id = where_param(&id_raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(cm) = db::find_blueprint_import(pool, course.id, None, id).await? else {
         return Ok(not_found(&call));

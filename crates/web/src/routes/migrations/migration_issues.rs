@@ -16,7 +16,7 @@ use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
 use super::{
-    GRANULAR_MANAGE_COURSE_CONTENT, Outcome, Perm, iso8601, load_context, not_found, parse_id,
+    GRANULAR_MANAGE_COURSE_CONTENT, Outcome, Perm, iso8601, load_context, not_found, find_param,
     require_user, unauthorized, with_links,
 };
 use crate::AppState;
@@ -175,7 +175,7 @@ async fn index_action(call: Call, kind: &str, ctx_raw: String, cm_raw: String) -
     let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
         return Ok(not_found(&call));
     };
-    let cm_id = parse_id(&cm_raw)?;
+    let cm_id = find_param(&cm_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(migration) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), cm_id).await? else {
         return Ok(not_found(&call));
@@ -223,7 +223,7 @@ async fn show_action(call: Call, kind: &str, ctx_raw: String, cm_raw: String, id
     let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
         return Ok(not_found(&call));
     };
-    let cm_id = parse_id(&cm_raw)?;
+    let cm_id = find_param(&cm_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(migration) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), cm_id).await? else {
         return Ok(not_found(&call));
@@ -248,7 +248,7 @@ async fn show_action(call: Call, kind: &str, ctx_raw: String, cm_raw: String, id
         return Ok(unauthorized(&call));
     }
 
-    let issue_id = parse_id(&id_raw)?;
+    let issue_id = find_param(&id_raw)?;
     let Some(issue) = db::find_migration_issue(pool, migration.id, issue_id).await? else {
         return Ok(not_found(&call));
     };
@@ -262,7 +262,7 @@ async fn update_action(call: Call, kind: &str, ctx_raw: String, cm_raw: String, 
     let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
         return Ok(not_found(&call));
     };
-    let cm_id = parse_id(&cm_raw)?;
+    let cm_id = find_param(&cm_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(migration) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), cm_id).await? else {
         return Ok(not_found(&call));
@@ -287,7 +287,7 @@ async fn update_action(call: Call, kind: &str, ctx_raw: String, cm_raw: String, 
         return Ok(unauthorized(&call));
     }
 
-    let issue_id = parse_id(&id_raw)?;
+    let issue_id = find_param(&id_raw)?;
     let Some(issue) = db::find_migration_issue(pool, migration.id, issue_id).await? else {
         return Ok(not_found(&call));
     };

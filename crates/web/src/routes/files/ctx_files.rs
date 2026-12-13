@@ -112,7 +112,7 @@ fn require_user(call: &Call, wants_json: bool) -> Option<Outcome> {
         return None;
     }
     if wants_json {
-        return Some(super::web_refuse(call, true, "files require_user"));
+        return Some(super::web_refuse(call, true, Default::default()));
     }
     Some(Err(Fallback::unauthorized_at(ErrorAt { no_context: true, js_env_from_view: true, login_no_store: false, ..ErrorAt::default() })))
 }
@@ -187,7 +187,7 @@ async fn quota(State(app): State<AppState>, Path(raw): Path<String>, req: Reques
         }
         let aq = require_context(&call, kind, &raw).await?;
         if json {
-            return super::web_refuse(&call, true, "files#quota");
+            return super::web_refuse(&call, true, Default::default());
         }
         question_refusal(&call, aq)
     })
@@ -236,7 +236,8 @@ async fn destroy(State(app): State<AppState>, Path((_raw, raw_file)): Path<(Stri
         let (parts, body) = req.into_parts();
         return crate::proxy::forward_parts(&app, parts, body, "files#destroy HTML outside a files context").await;
     }
-    api::serve_json(app, req, move |call| super::w16_b2_more::web_file_destroy(call, None, raw_file, json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| super::w16_b2_more::web_file_destroy(call, None, raw_file, json, xhr, activity)).await
 }
 
 /// `show_relative`: `require_context`, then a question's own file by id

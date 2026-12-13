@@ -5277,6 +5277,8 @@ pub(crate) struct Quizzes2Assignment<'a> {
     pub unlock_at: Option<chrono::NaiveDateTime>,
     pub lock_at: Option<chrono::NaiveDateTime>,
     pub assignment_group_id: i64,
+    /// The failed assignment's `position` on a retry; `None` is the group's bottom.
+    pub position: Option<i32>,
     pub workflow_state: &'a str,
     /// The `settings` jsonb (`new_quizzes` type and anonymity).
     pub settings_json: &'a str,
@@ -5327,7 +5329,10 @@ pub(crate) async fn prepare_quizzes2_assignment(call: &Call, course_id: i64, acc
 pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep, a: &Quizzes2Assignment<'_>) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let position = store::next_assignment_position(pool, a.assignment_group_id).await?;
+    let position = match a.position {
+        Some(p) => p,
+        None => store::next_assignment_position(pool, a.assignment_group_id).await?,
+    };
     let (all_day, all_day_date) = all_day_interpretation(a.due_at, None, false, None);
     let lti_context_id = super::random_uuid_v4()?;
     let new_id = store::create_assignment(

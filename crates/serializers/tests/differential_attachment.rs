@@ -192,14 +192,14 @@ async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> 
                         ..AttachmentOpts::default()
                     },
                 ),
-                "folder" => folder_json(
+                "folder" => Ok(folder_json(
                     &p,
                     &arows,
                     c.viewer,
                     "http://www.example.com",
                     a["folder"].as_i64().unwrap(),
                     a["can_view_hidden"].as_bool(),
-                ),
+                )),
                 k => unreachable!("{k}"),
             }
         };

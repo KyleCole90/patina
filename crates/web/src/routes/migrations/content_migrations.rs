@@ -31,7 +31,7 @@ use super::{
     GRANULAR_FILE_PERMS, GRANULAR_MANAGE_COURSE_CONTENT, MIGRATION_PLUGINS, MigContext, Outcome,
     Perm, bad_request_msg, cc_create_key, encode_hwia, find_migration_plugin, generate_uuid,
     hash_get, hash_set_str, iso8601, iso8601_opt, load_context, not_found, page_bounds,
-    param_as_str, param_to_boolean, param_to_json, param_to_ruby_value, parse_id, parse_yaml_doc,
+    param_as_str, param_to_boolean, param_to_json, param_to_ruby_value, find_param, parse_yaml_doc,
     plugin_title, process_copy_params, queue_content_migration, require_user, resolve_course,
     ruby_truthy, unauthorized, uniq_i64, with_links, yaml_hash_entries, yaml_to_json, yval_truthy,
 };
@@ -616,7 +616,7 @@ async fn show_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) ->
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(mut cm) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), id).await? else {
         return Ok(not_found(&call));
@@ -668,82 +668,93 @@ async fn migrators_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
         .await?;
     if instui {
         let pool = call.ctx.app.db.default_pool();
-        let chain: Vec<i64> = match &ctx {
-            MigContext::Course(c) => {
-                let mut ids = vec![c.account_id];
-                let mut cur = c.account_id;
-                while let Some(a) = perm.facts.accounts.get(&AccountId(cur)) {
-                    if let Some(parent) = a.parent {
-                        ids.push(parent.0);
-                        cur = parent.0;
-                    } else {
-                        break;
-                    }
-                }
-                ids
-            }
-            MigContext::Account(a) => vec![a.id],
-            _ => Vec::new(),
+        let account_chain = |id: i64| async move {
+            Ok::<_, Fallback>(canvas_db::accounts_rows::account_chain(pool, id).await?.into_iter().map(|a| a.id).collect::<Vec<i64>>())
         };
+        // `contexts_to_search`: a group searches itself, then its context's
+        let (course, chain, root) = match &ctx {
+            MigContext::Course(c) => (Some(c.id), account_chain(c.account_id).await?, c.root_account_id),
+            MigContext::Account(a) => (None, account_chain(a.id).await?, a.root_account_id.unwrap_or(a.id)),
+            MigContext::Group(g) => {
+                let root = g.root_account_id.unwrap_or(call.ctx.domain_root_account.id);
+                match (g.context_type.as_deref(), g.context_id) {
+                    (Some("Course"), Some(cid)) => match db::course_by_id(pool, cid).await? {
+                        Some(c) => (Some(cid), account_chain(c.account_id).await?, root),
+                        None => (Some(cid), Vec::new(), root),
+                    },
+                    (Some("Account"), Some(aid)) => (None, account_chain(aid).await?, root),
+                    _ => (None, Vec::new(), root),
+                }
+            }
+            MigContext::User(_) => (None, Vec::new(), call.ctx.domain_root_account.id),
+        };
+        // the scope's `best_unicode_collation_key` and `label_for` read `I18n.locale`
+        let course_locale = match &ctx {
+            MigContext::Course(c) => canvas_db::api_find::course_locale(pool, c.id).await?,
+            _ => None,
+        };
+        let locale_ctx = match &ctx {
+            MigContext::Course(c) => api::locale::Context::Course(course_locale.as_deref(), c.account_id),
+            MigContext::Account(a) => api::locale::Context::Account(a.id),
+            _ => api::locale::Context::None,
+        };
+        let lang = api::locale::infer(&call.ctx, locale_ctx).await?;
+        let tools = migration_selection_tool_rows(&call.ctx, ct, ctx.id(), course, &chain, root, &lang).await?;
         let mut list = list;
-        list.extend(migration_selection_tools(pool, ct, ctx.id(), &chain).await?);
+        list.extend(tools.iter().map(|t| {
+            let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
+            json!({
+                "type": format!("context_external_tool_{}", t.id),
+                "requires_file_upload": false,
+                "name": crate::page::rce::label_for_lang(t, &s, "migration_selection", &lang),
+                "required_settings": [],
+            })
+        }));
         return Ok(call.json(Value::Array(list)));
     }
 
     Ok(call.json(Value::Array(list)))
 }
 
-/// `fetch_external_tools` (`Lti::ContextToolFinder.all_tools_for(placements:
-/// :migration_selection)`) as migrator entries, in its order:
-/// `best_unicode_collation_key(name), id`.
-async fn migration_selection_tools(
-    pool: &canvas_db::PgPool,
+/// The `fetch_external_tools` rows, sorted as [`migration_selection_tools`]
+/// lists them in `lang`'s collation. `course` is the course searched (the
+/// context itself or a group's course) and `chain` the account chain above
+/// it, leaf first (the account itself for an account).
+pub(super) async fn migration_selection_tool_rows(
+    ctx: &crate::ctx::Ctx,
     ct: &str,
     context_id: i64,
+    course: Option<i64>,
     chain: &[i64],
-) -> Result<Vec<Value>, Fallback> {
-    let tools = migration_selection_tool_rows(pool, ct, context_id, chain).await?;
-    Ok(tools
-        .iter()
-        .map(|t| {
-            let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
-            json!({
-                "type": format!("context_external_tool_{}", t.id),
-                "requires_file_upload": false,
-                "name": crate::page::rce::label_for(t, &s, "migration_selection"),
-                "required_settings": [],
-            })
-        })
-        .collect())
+    root_account_id: i64,
+    lang: &str,
+) -> Result<Vec<canvas_db::page_env_store::ExternalToolRow>, Fallback> {
+    // `contexts_to_search` has nothing for a user
+    if ct == "User" {
+        return Ok(Vec::new());
+    }
+    let pool = ctx.app.db.default_pool();
+    let collation = api::locale::collation(lang);
+    let mut tools = db::migration_selection_tools(pool, ct, context_id, course, chain, collation).await?;
+    if tools.iter().any(|t| t.lti_version != "1.1") && registrations_next(ctx, root_account_id).await? {
+        // `filter_by_unavailable_context_controls` (a group's path is its context's)
+        let paths = crate::routes::lti::context_control_paths(chain, course);
+        let available = canvas_db::lti_rows::context_control_available_deployment_ids(pool, &paths).await?;
+        tools.retain(|t| t.lti_version == "1.1" || available.contains(&t.id));
+    }
+    Ok(tools)
 }
 
-/// The `fetch_external_tools` rows, sorted as [`migration_selection_tools`] lists them.
-pub(super) async fn migration_selection_tool_rows(
-    pool: &canvas_db::PgPool,
-    ct: &str,
-    context_id: i64,
-    chain: &[i64],
-) -> Result<Vec<canvas_db::page_env_store::ExternalToolRow>, Fallback> {
-    let mut tools = canvas_db::page_env_store::active_tools_with_placement(
-        pool,
-        ct,
-        context_id,
-        chain,
-        "migration_selection",
-    )
-    .await?;
-    if tools.iter().any(|t| {
-        // context controls (1.3) and localized labels (`I18n.locale`) aren't modeled
-        t.lti_version != "1.1" || t.settings.as_deref().is_some_and(|s| s.contains("labels"))
-    }) {
-        return Err(Fallback("migration_selection external tools"));
-    }
-    // lowercase only stands in for the ICU collation key on ASCII names
-    if tools.iter().any(|t| !t.name.is_ascii()) {
-        return Err(Fallback("migration_selection external tools"));
-    }
-    tools.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
-    Ok(tools)
+async fn registrations_next(ctx: &crate::ctx::Ctx, root_account_id: i64) -> Result<bool, Fallback> {
+    let env = canvas_flags::Env {
+        pool: ctx.app.db.default_pool(),
+        registry: &ctx.app.flags,
+        site_admin_id: Some(crate::site_admin::id(ctx).await?),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let target = canvas_flags::Target::account(&env, root_account_id).await.map_err(api::raised::db_err)?;
+    env.feature_enabled(&target, "lti_registrations_next").await.map_err(crate::routes::courses::flag_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -856,12 +867,13 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     } else if plugin.id == "zip_file_importer" {
         let fid_raw = settings_map
             .and_then(|h| h.get("folder_id"))
-            .and_then(param_as_str)
-            .filter(|s| !s.is_empty());
+            .and_then(param_as_str);
+        // `!options[:folder_id]`: a blank id is present, and then not found
         let Some(fid_s) = fid_raw else {
             return Ok(bad_request_msg(&call, "A .zip upload requires a folder to upload to."));
         };
-        let fid = parse_id(&fid_s)?;
+        // `course.folders.where(id: options[:folder_id])`
+        let fid = crate::api::find::where_id(&fid_s).unwrap_or(crate::api::find::NO_ROW);
         if !db::folder_exists_in_context(pool, ctx.context_type(), ctx.id(), fid).await? {
             return Ok(bad_request_msg(
                 &call,
@@ -929,16 +941,25 @@ async fn update_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) 
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(mut cm) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), id).await? else {
         return Ok(not_found(&call));
     };
     check_pre_processing_timeout(pool, &mut cm, call.ctx.clock.now_naive()).await?;
-    let mtype = cm.migration_type.as_deref().unwrap_or("");
-    let Some(plugin) = find_migration_plugin(mtype) else {
-        return Err(Fallback("unknown migration plugin on update"));
+    // `find_migration_plugin(name)`: `name.include?` raises on nil, and an
+    // unknown name leaves `@plugin` nil until `update_migration` reads
+    // `@plugin.settings` (the timeout check may already have written)
+    let nil_raise = |method: &str| {
+        crate::after_write::page_exception(
+            crate::after_write::RubyError { class: "NoMethodError", message: format!("undefined method '{method}' for nil") },
+            Default::default(),
+        )
     };
+    let Some(mtype) = cm.migration_type.as_deref() else {
+        return Err(nil_raise("include?"));
+    };
+    let plugin = find_migration_plugin(mtype);
 
     let mut resolved_source_course = None;
     if let Some(Param::Hash(h)) = call.params.value("settings") {
@@ -949,6 +970,9 @@ async fn update_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) 
             resolved_source_course = Some(sc);
         }
     }
+    let Some(plugin) = plugin else {
+        return Err(nil_raise("settings"));
+    };
 
     finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, false).await
 }
@@ -1213,7 +1237,7 @@ async fn finish_update_migration(
             _ => None,
         };
         if let Some(ce_id_str) = ce_id_opt {
-            let ce_id = parse_id(&ce_id_str).unwrap_or(0);
+            let ce_id = crate::api::find::where_id(&ce_id_str).unwrap_or(crate::api::find::NO_ROW);
             let export = db::find_content_export_by_id(pool, ce_id).await?;
             let can_read = match &export {
                 Some(e) => can_read_content_export(call, e).await?,
@@ -1648,7 +1672,7 @@ async fn selective_data_action(
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(cm) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), id).await? else {
         return Ok(not_found(&call));
@@ -1739,19 +1763,23 @@ async fn format_overview_selective_content(
     item_type: Option<&str>,
 ) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let Some(att_id) = cm.overview_attachment_id else {
-        return Err(Fallback("selective_data without overview_attachment"));
+    // `get_content_list`: no `overview_attachment` raises
+    let att = match cm.overview_attachment_id {
+        Some(att_id) => canvas_db::files_store::attachment_by_id(pool, att_id).await?,
+        None => None,
     };
-    let Some(att) = canvas_db::files_store::attachment_by_id(pool, att_id).await? else {
-        return Err(Fallback("selective_data overview attachment missing"));
+    let Some(att) = att else {
+        return Err(Fallback::raised("RuntimeError", "course hasn't been converted".into()));
     };
+    // `overview_attachment.open`: `File.open(full_filename, "rb")`
     let Some((path_id, filename)) = crate::file_store::resolve_storage_location(pool, &att).await? else {
-        return Err(Fallback("selective_data overview storage location"));
+        return Err(Fallback::raised("TypeError", "no implicit conversion of nil into String".into()));
     };
     let store = crate::file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
-    let bytes = store
-        .read(path_id, &filename)
-        .map_err(|_| Fallback("selective_data overview read"))?;
+    let bytes = store.read(path_id, &filename).map_err(|_| {
+        let path = store.rails_full_filename(path_id, &filename);
+        Fallback::raised("Errno::ENOENT", format!("No such file or directory @ rb_sysopen - {}", path))
+    })?;
     let mut data: Map<String, Value> = match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(m)) => m,
         _ => return Err(Fallback("selective_data overview json")),
@@ -2148,7 +2176,7 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(cm) = db::find_content_migration(pool, "Course", course.id, id).await? else {
         return Ok(not_found(&call));

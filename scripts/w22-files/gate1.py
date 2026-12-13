@@ -156,11 +156,19 @@ def full_diff(ta, tb):
 only = os.environ.get("ONLY")
 cases = [x for x in CASES if not only or re.search(only, x[0])]
 snap = gate_db.snapshot(DB)
+# FILES_DIR (in the Rails container) is put back before each side, like the
+# DB, so a case that moves a file on disk doesn't change the next side's run
+files_dir = os.environ.get("FILES_DIR")
+files_box = os.environ.get("FILES_BOX", f"canvas-test-server-{os.environ.get('SLOT', '')}")
+if files_dir:
+    subprocess.run(["docker", "exec", files_box, "sh", "-c", f"mkdir -p {files_dir} && rm -rf {files_dir}.gate && cp -a {files_dir} {files_dir}.gate"], check=True)
 ok = 0
 for case in cases:
     runs = {}
     for side, base in (("rails", RAILS), ("rust", RUST)):
         gate_db.restore(DB, snap)
+        if files_dir:
+            subprocess.run(["docker", "exec", files_box, "sh", "-c", f"rm -rf {files_dir} && cp -a {files_dir}.gate {files_dir}"], check=True)
         subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", REDIS_DB, "FLUSHDB"], stdout=subprocess.DEVNULL, check=True)
         res = send(base, case)
         runs[side] = (res, gate_db.tables(gate_db.snapshot(DB)))

@@ -91,7 +91,7 @@ async fn build_flash_success_cookie(
 
 async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) -> Outcome {
     if call.ctx.login.is_none() {
-        return crate::routes::files::web_refuse(&call, json_format, "profile#update_profile logged out");
+        return crate::routes::files::web_refuse(&call, json_format, Default::default());
     }
     let me = super::require_session_user(&call).await?;
     let pool = call.ctx.app.db.default_pool();

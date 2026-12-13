@@ -169,7 +169,7 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
         if !wants_json {
             return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, true));
         }
-        return crate::routes::files::web_refuse_no_store(&call, wants_json, "courses#locks unauthorized HTML");
+        return crate::routes::files::web_refuse_no_store(&call, wants_json, Default::default());
     }
     let assets = match call.params.value("assets") {
         None | Some(api::Param::Null) => return Err(Fallback::nil_method("split")),

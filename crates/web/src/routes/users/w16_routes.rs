@@ -74,7 +74,7 @@ pub async fn profile_qr_mobile_login(State(app): State<AppState>, req: Request) 
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+            return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
@@ -106,7 +106,7 @@ pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Requ
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+            return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
         let pool = call.ctx.app.db.default_pool();
         let Some(user) = db::find_user(pool, me).await? else {
@@ -190,7 +190,7 @@ pub async fn toggle_hide_dashcard_color_overlays(
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+            return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
         let pool = call.ctx.app.db.default_pool();
         let Some(user) = db::find_user(pool, me).await? else {
@@ -217,7 +217,7 @@ pub async fn bookmark_search(State(app): State<AppState>, req: Request) -> Respo
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+            return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
         let pool = call.ctx.app.db.default_pool();
         let service_type = call.params.get("service_type").unwrap_or("");

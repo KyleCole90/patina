@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 
 use super::content_exports::serialize_content_exports;
 use super::{
-    Outcome, Perm, iso8601, load_context, not_found, page_bounds, parse_id, parse_yaml_doc,
+    Outcome, Perm, iso8601, load_context, not_found, page_bounds, find_param, parse_yaml_doc,
     unauthorized, with_links,
 };
 use crate::AppState;
@@ -166,7 +166,7 @@ async fn show_action(call: Call, uid: String, id: String) -> Outcome {
         Ok(u) => u,
         Err(r) => return Ok(r),
     };
-    let id = parse_id(&id)?;
+    let id = find_param(&id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(share) = db::content_share_for_user(pool, user, id).await? else {
         return Ok(not_found(&call));
@@ -181,7 +181,7 @@ async fn write_action(call: Call, uid: String, id: String, delete: bool) -> Outc
         Ok(u) => u,
         Err(r) => return Ok(r),
     };
-    let id = parse_id(&id)?;
+    let id = find_param(&id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(share) = db::content_share_for_user(pool, me, id).await? else {
         return Ok(not_found(&call));
@@ -233,7 +233,7 @@ async fn add_users_action(call: Call, uid: String, id: String) -> Outcome {
         Ok(r) => r,
         Err(res) => return Ok(res),
     };
-    let id = parse_id(&id)?;
+    let id = find_param(&id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(share) = db::content_share_for_user(pool, me, id).await? else {
         return Ok(not_found(&call));

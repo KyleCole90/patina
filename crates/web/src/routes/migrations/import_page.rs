@@ -89,11 +89,13 @@ async fn index_page(
     let course = canvas_db::page_env_store::course_env(pool, cid)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    // `QUESTION_BANKS` is an unordered relation whose ids `js_env` leaves as
-    // integers; the layout here stringifies every `id`.
-    if !db::course_question_banks_active(pool, cid).await?.is_empty() {
-        return Err(Fallback("content_migrations#index question banks"));
-    }
+    // `QUESTION_BANKS`: each bank `as_json` with its root key; the nested
+    // ids stay numbers
+    let question_banks: Vec<Value> = db::course_question_banks_active(pool, cid)
+        .await?
+        .into_iter()
+        .map(|(id, title)| json!({ "assessment_question_bank": { "title": title, "id": id } }))
+        .collect();
 
     let now = req.ctx.clock.now_naive();
     // `Folder.root_folders(@context)`
@@ -168,7 +170,7 @@ async fn index_page(
     let content = if instui {
         env.insert("COURSE_ID".into(), json!(cid));
         env.insert("UPLOAD_LIMIT".into(), json!(upload_limit));
-        env.insert("QUESTION_BANKS".into(), json!([]));
+        env.insert("QUESTION_BANKS".into(), Value::Array(question_banks));
         env.insert("SHOW_BP_SETTINGS_IMPORT_OPTION".into(), json!(show_bp));
         env.insert("QUIZZES_NEXT_ENABLED".into(), json!(quizzes_next_enabled));
         env.insert("NEW_QUIZZES_IMPORT".into(), json!(quizzes_next));
@@ -184,8 +186,16 @@ async fn index_page(
         env.insert("MISSING_POLICY_ENABLED".into(), json!(missing_policy));
         "<div id=\"instui_content_migrations\"></div>".to_string()
     } else {
-        let tools =
-            super::content_migrations::migration_selection_tool_rows(pool, "Course", cid, &account_ids).await?;
+        let tools = super::content_migrations::migration_selection_tool_rows(
+            &req.ctx,
+            "Course",
+            cid,
+            Some(cid),
+            &account_ids,
+            course.root_account_id,
+            l,
+        )
+        .await?;
         let per_page: i64 = req
             .params
             .get("per_page")
@@ -236,7 +246,7 @@ async fn index_page(
             let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
             select_options.push(json!({
                 "id": format!("context_external_tool_{}", t.id),
-                "label": crate::page::rce::label_for(t, &s, "migration_selection"),
+                "label": crate::page::rce::label_for_lang(t, &s, "migration_selection", l),
             }));
         }
         let external_tools = if tools.is_empty() {
@@ -264,7 +274,7 @@ async fn index_page(
         env.insert("EXTERNAL_TOOLS".into(), Value::Array(external_tools));
         env.insert("UPLOAD_LIMIT".into(), json!(upload_limit));
         env.insert("SELECT_OPTIONS".into(), select_options);
-        env.insert("QUESTION_BANKS".into(), json!([]));
+        env.insert("QUESTION_BANKS".into(), Value::Array(question_banks));
         env.insert("COURSE_ID".into(), json!(cid));
         env.insert("CONTENT_MIGRATIONS".into(), Value::Array(migrations_json));
         env.insert("OLD_START_DATE".into(), json!(course.start_at.map(|dt| crate::i18n::datetime_string_verbose(l, zone.utc_to_local(dt)))));
@@ -294,6 +304,7 @@ async fn index_page(
         deferred_js_bundles: vec!["content_migrations"],
         css_bundles: vec!["content_migrations"],
         env,
+        raw_env_keys: vec!["QUESTION_BANKS"],
         context_in_env: true,
         content,
         ..Page::default()

@@ -35,6 +35,20 @@ pub(super) async fn course_file_show_html(
     res
 }
 
+/// `GET /groups/:group_id/files/:id`: the inline ping, JSON preview and
+/// download forms; the HTML page isn't ported.
+pub(super) async fn group_file_show(
+    State(app): State<AppState>,
+    Path((gid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if super::inline_view::handles(&req) {
+        return super::inline_view::dispatch(app, req, Some(("Group", gid)), fid).await;
+    }
+    let (parts, body) = req.into_parts();
+    crate::proxy::forward_parts(&app, parts, body, "files#show HTML in a group").await
+}
+
 /// `GET /users/:user_id/files/:id` as HTML, for the owner.
 pub(super) async fn user_file_show_html(
     State(app): State<AppState>,
@@ -874,6 +888,8 @@ pub(super) async fn bare_file_show_html(
 #[derive(Clone, Copy)]
 pub(super) enum DeletedIn {
     Course(i64),
+    Group(i64),
+    Account(i64),
     /// The viewer, as `get_context` loads it.
     User(i64),
     /// `/files/:id`, logged out.
@@ -884,17 +900,32 @@ pub(super) enum DeletedIn {
 /// than its uploader gets `404_message` with `@not_found_message`, under the
 /// context's and the "Files" crumb; the uploader is sent back to the
 /// context's files with a notice.
+/// `json`: `request.format == :json`; `image_preview`: `params[:preview]`
+/// on an image, which the uploader is sent to a blank image for.
 pub(super) async fn deleted_file(
     req: &mut Req,
     headers: &axum::http::HeaderMap,
     ctx: DeletedIn,
     att: &fdb::AttachmentRow,
 ) -> Result<Response, Fallback> {
+    deleted_file_as(req, headers, ctx, att, false, false).await
+}
+
+pub(super) async fn deleted_file_as(
+    req: &mut Req,
+    headers: &axum::http::HeaderMap,
+    ctx: DeletedIn,
+    att: &fdb::AttachmentRow,
+    json: bool,
+    image_preview: bool,
+) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
     // `named_context_url(@context, :context_files_url)`
     let files_path = match ctx {
         DeletedIn::Course(cid) => Some(format!("/courses/{cid}/files")),
+        DeletedIn::Group(gid) => Some(format!("/groups/{gid}/files")),
+        DeletedIn::Account(aid) => Some(format!("/accounts/{aid}/files")),
         DeletedIn::User(uid) => Some(format!("/users/{uid}/files")),
         DeletedIn::Nothing => None,
     };
@@ -914,8 +945,23 @@ pub(super) async fn deleted_file(
             "The file %{display_name} has been deleted",
             &[("display_name", att.display_name.as_deref().unwrap_or(""))],
         );
-        let to = format!("{}{path}", req.base_url());
-        let mut res = crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "notice", &msg, true)?;
+        // `flash[:notice] = ... unless request.format == :json`
+        let mut res = if image_preview {
+            let to = format!("{}/images/blank.png", req.base_url());
+            if json {
+                crate::redirect::found(&to)
+            } else {
+                crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "notice", &msg, true)?
+            }
+        } else if json {
+            let mut res = crate::api::Encoding::default().render(axum::http::StatusCode::OK, serde_json::json!({ "deleted": true }));
+            let xhr = headers.get("x-requested-with").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+            super::w16_b2::apply_cache_buster(&mut res, xhr);
+            res
+        } else {
+            let to = format!("{}{path}", req.base_url());
+            crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "notice", &msg, true)?
+        };
         res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
         return Ok(res);
     }
@@ -954,6 +1000,20 @@ pub(super) async fn deleted_file(
                 context_in_env: true,
                 js_env_from_view: true,
                 ..Page::default()
+            }
+        }
+        DeletedIn::Group(id) | DeletedIn::Account(id) => {
+            let kind = if matches!(ctx, DeletedIn::Group(_)) { "Group" } else { "Account" };
+            let p = Page {
+                crumbs: vec![files_crumb(files_path.as_deref().unwrap_or_default())],
+                active_tab: Some("files".into()),
+                js_env_from_view: true,
+                ..Page::default()
+            };
+            let at = crate::page::error_pages::ErrorAt::new(kind, id, Some("files"));
+            match crate::page::error_pages::context_layout(req, &shell, headers, at).await? {
+                Some(layout) => layout(p),
+                None => p,
             }
         }
         DeletedIn::User(_) => return Err(Fallback("files#show deleted file in another user's files")),

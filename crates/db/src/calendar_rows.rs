@@ -1753,7 +1753,8 @@ pub async fn user_favorite_course_ids(
     .await
 }
 
-/// `user.student_enrollments.active.joins(:course).select("courses.account_id")`
+/// `user.student_enrollments.active.joins(:course).select("courses.account_id")`;
+/// `Enrollment.active` is every state but deleted.
 pub async fn user_active_student_course_account_ids(
     pool: &PgPool,
     user_id: i64,
@@ -1764,7 +1765,7 @@ pub async fn user_active_student_course_account_ids(
          INNER JOIN public.courses c ON c.id = e.course_id
          WHERE e.user_id = $1
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-           AND e.workflow_state = 'active'",
+           AND e.workflow_state <> 'deleted'",
     )
     .bind(user_id)
     .fetch_all(pool)

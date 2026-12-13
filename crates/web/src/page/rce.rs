@@ -731,7 +731,7 @@ async fn display_hashes_inner(
             h.insert(key.into(), val);
         }
         if custom_settings.contains(&"base_title") {
-            h.insert("base_title".into(), Value::String(default_label(tool, &s)));
+            h.insert("base_title".into(), Value::String(default_label(tool, &s, "en")));
         }
         if custom_settings.contains(&"external_url") {
             h.insert(
@@ -1089,12 +1089,16 @@ fn yaml_to_json(y: &Yaml) -> Value {
 }
 
 pub(crate) fn label_for(tool: &ExternalToolRow, s: &Settings, placement: &str) -> String {
+    label_for_lang(tool, s, placement, "en")
+}
+
+/// `ContextExternalTool#label_for(placement, lang)`: the `lang` label, then
+/// its base language's, then the placement's `text`, then the defaults.
+pub(crate) fn label_for_lang(tool: &ExternalToolRow, s: &Settings, placement: &str, lang: &str) -> String {
     if let Some(p) = placement_hash(s, placement) {
         if let Some(Yaml::Hash(labels)) = hash_lookup(p, "labels") {
-            if let Some(Yaml::String(en)) = hash_lookup(labels, "en") {
-                if !en.is_empty() {
-                    return en.clone();
-                }
+            if let Some(l) = lang_label(labels, lang) {
+                return l;
             }
         }
         if let Some(Yaml::String(text)) = hash_lookup(p, "text") {
@@ -1103,15 +1107,22 @@ pub(crate) fn label_for(tool: &ExternalToolRow, s: &Settings, placement: &str) -
             }
         }
     }
-    default_label(tool, s)
+    default_label(tool, s, lang)
 }
 
-fn default_label(tool: &ExternalToolRow, s: &Settings) -> String {
+/// `labels[lang] || labels[lang.split("-").first]`.
+fn lang_label(labels: &yaml_rust2::yaml::Hash, lang: &str) -> Option<String> {
+    let base = lang.split('-').next().unwrap_or(lang);
+    [lang, base].into_iter().find_map(|l| match hash_lookup(labels, l) {
+        Some(Yaml::String(v)) if !v.is_empty() => Some(v.clone()),
+        _ => None,
+    })
+}
+
+fn default_label(tool: &ExternalToolRow, s: &Settings, lang: &str) -> String {
     if let Some(Yaml::Hash(labels)) = s.get("labels") {
-        if let Some(Yaml::String(en)) = hash_lookup(labels, "en") {
-            if !en.is_empty() {
-                return en.clone();
-            }
+        if let Some(l) = lang_label(labels, lang) {
+            return l;
         }
     }
     if let Some(Yaml::String(text)) = s.get("text") {

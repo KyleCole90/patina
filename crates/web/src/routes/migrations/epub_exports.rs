@@ -26,7 +26,7 @@ use chrono::TimeDelta;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Outcome, Perm, iso8601, not_found, parse_id, require_user, resolve_course, unauthorized,
+    Outcome, Perm, iso8601, not_found, find_param, where_param, require_user, resolve_course, unauthorized,
     uniq_i64,
 };
 use crate::AppState;
@@ -63,12 +63,11 @@ async fn show(
 /// `check_feature_enabled`: its `format.json { render status: :not_found }`
 /// has no template, so Rails answers a MissingTemplate 500 (and it runs before
 /// `require_user` and the course lookup).
-async fn check_epub_feature(call: &Call, perm: &Perm<'_>) -> Result<(), Fallback> {
+async fn check_epub_feature(call: &Call, perm: &Perm<'_>) -> Result<Option<Response>, Fallback> {
     if epub_feature_on(call, perm).await? {
-        Ok(())
-    } else {
-        Err(Fallback("epub_exports json feature off MissingTemplate"))
+        return Ok(None);
     }
+    Ok(Some(super::missing_template_api(call)))
 }
 
 async fn epub_feature_on(call: &Call, perm: &Perm<'_>) -> Result<bool, Fallback> {
@@ -147,7 +146,14 @@ pub(super) async fn serialize_epub_export(
             json!(format!("{}/api/v1/progress/{}", call.origin, p.id)),
         );
     } else {
-        return Err(Fallback("epub_export missing job_progress"));
+        // `epub_export.job_progress.id`; index may already have failed stuck
+        // exports, so this is the after-write rescue
+        // `EpubExportsController` never sets `@context`
+        crate::after_write::note_no_context();
+        return Err(crate::after_write::page_exception(
+            crate::after_write::RubyError { class: "NoMethodError", message: "undefined method 'id' for nil".into() },
+            Default::default(),
+        ));
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -222,7 +228,9 @@ async fn index_action(call: Call) -> Outcome {
         scope.accounts.push(AccountId(c.root_account_id));
     }
     let mut perm = Perm::load(&call, &scope).await?;
-    check_epub_feature(&call, &perm).await?;
+    if let Some(res) = check_epub_feature(&call, &perm).await? {
+        return Ok(res);
+    }
 
     let mut courses = Vec::new();
     for c in raw_courses {
@@ -292,7 +300,9 @@ async fn create_action(call: Call, course_id_raw: String) -> Outcome {
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    check_epub_feature(&call, &perm).await?;
+    if let Some(res) = check_epub_feature(&call, &perm).await? {
+        return Ok(res);
+    }
 
     let (can_create, read_as_admin) = perm
         .ask(|p| {
@@ -381,7 +391,9 @@ async fn show_action(call: Call, course_id_raw: String, id_raw: String) -> Outco
     }
     let me_id = call.ctx.login.as_ref().unwrap().user.id;
     let me = Some(UserId(me_id));
-    let Some(course) = resolve_course(&call, &course_id_raw).await? else {
+    // `Course.find(params[:course_id])`
+    let pool = call.ctx.app.db.default_pool();
+    let Some(course) = db::course_by_id(pool, find_param(&course_id_raw)?).await? else {
         return Ok(not_found(&call));
     };
     if course.workflow_state == "deleted" {
@@ -395,9 +407,11 @@ async fn show_action(call: Call, course_id_raw: String, id_raw: String) -> Outco
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    check_epub_feature(&call, &perm).await?;
+    if let Some(res) = check_epub_feature(&call, &perm).await? {
+        return Ok(res);
+    }
 
-    let id = parse_id(&id_raw)?;
+    let id = where_param(&id_raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(export) = db::find_epub_export(pool, course.id, id).await? else {
         return Ok(unauthorized(&call));

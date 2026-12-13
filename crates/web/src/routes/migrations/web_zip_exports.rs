@@ -12,9 +12,10 @@ use canvas_policy::ids::{CourseId, UserId};
 use serde_json::Value;
 
 use super::epub_exports::serialize_epub_export;
-use super::{Outcome, Perm, not_found, parse_id, resolve_course};
+use super::{Outcome, Perm, not_found, where_param, resolve_course};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::page::error_pages::ErrorAt;
 use crate::routes::ported;
 
 pub fn routes() -> Router<AppState> {
@@ -50,8 +51,12 @@ async fn course_context(call: &Call, raw: &str) -> Result<Result<db::MigrationCo
     let pool = call.ctx.app.db.default_pool();
     let (account, own) = super::super::courses::offline_web_export_enabled(pool, course.id, course.account_id).await?;
     if !(account && own) {
-        // `render status: :not_found, template: "shared/errors/404_message"`
-        return Err(Fallback("web_zip_exports feature disabled 404 template"));
+        // `render status: :not_found, template: "shared/errors/404_message"`,
+        // outside `respond_to`: the HTML page, even for the API
+        return Err(Fallback::not_found_message_at(ErrorAt {
+            page_no_cache: true,
+            ..ErrorAt::new("Course", course.id, None)
+        }));
     }
     Ok(Ok(course))
 }
@@ -110,7 +115,7 @@ async fn show_action(call: Call, raw_course: String, raw_id: String, parts: axum
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let id = parse_id(&raw_id)?;
+    let id = where_param(&raw_id);
     let pool = call.ctx.app.db.default_pool();
     // `where(id:).first`; `authorized_action(nil, ...)` is a 401 logged out
     // and raises `NoMethodError` (500 and an ErrorReport) for a user

@@ -116,9 +116,11 @@ async fn action(
         }
         let deleted_in = match context {
             Some(("Course", id)) => show_html::DeletedIn::Course(id),
+            Some(("Group", id)) => show_html::DeletedIn::Group(id),
             Some(("User", id)) => show_html::DeletedIn::User(id),
             None => show_html::DeletedIn::Nothing,
-            _ => return Err(Fallback("files#inline_view deleted")),
+            // the route's contexts are course, group, user and account
+            Some((_, id)) => show_html::DeletedIn::Account(id),
         };
         let mut req = Req::from_parts(call.ctx, parts);
         return show_html::deleted_file(&mut req, &parts.headers, deleted_in, &att).await;
@@ -147,7 +149,7 @@ async fn action(
     .await?
     {
         if wants_json {
-            return super::web_refuse_no_store(&call, true, "files#inline_view unauthorized HTML");
+            return super::web_refuse_no_store(&call, true, Default::default());
         }
         return Err(Fallback::unauthorized_at(ErrorAt {
             ctx: context.filter(|c| Some(*c) != viewer.map(|id| ("User", id))),

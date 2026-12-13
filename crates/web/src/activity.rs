@@ -38,7 +38,7 @@ impl ActivitySlot {
         let _ = self.take();
     }
 
-    fn take(&self) -> Option<PendingActivity> {
+    pub(crate) fn take(&self) -> Option<PendingActivity> {
         self.0.lock().ok().and_then(|mut guard| guard.take())
     }
 }

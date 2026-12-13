@@ -80,7 +80,8 @@ fn refuse(call: &Call, wants_json: bool) -> Outcome {
     if call.ctx.user_id().is_none() && !wants_json {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    crate::routes::files::web_refuse(call, wants_json, "discussion web route unauthorized HTML")
+    // HTML from nobody returned above; the HTML callers with a viewer use `refuse_in`/`refuse_write`
+    crate::routes::files::web_refuse(call, wants_json, Default::default())
 }
 
 /// [`refuse`] once the context is known, for a GET: an HTML request gets

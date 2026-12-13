@@ -1305,7 +1305,7 @@ pub async fn soft_delete_folder_tree(
 
     sqlx::query(
         "UPDATE public.attachments
-         SET file_state = 'deleted', deleted_at = $1, updated_at = $1
+         SET file_state = 'deleted', deleted_at = $1, updated_at = $1, modified_at = $1
          WHERE folder_id = ANY($2) AND file_state <> 'deleted'",
     )
     .bind(now)
@@ -3523,4 +3523,26 @@ pub async fn purge_generated_attachment(
     }
     tx.commit().await?;
     Ok(promoted)
+}
+
+/// `merged_user_scope` finds a deleted user that was merged into another.
+pub async fn merged_user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1 AND workflow_state = 'deleted' AND merged_into_user_id IS NOT NULL)",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+
+/// `folder.parent_folder = parent; folder.save` with nothing else changed.
+pub async fn set_folder_parent(pool: &PgPool, folder_id: i64, parent_id: Option<i64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.folders SET parent_folder_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(folder_id)
+        .bind(parent_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|_| ())
 }

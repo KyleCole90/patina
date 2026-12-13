@@ -53,6 +53,7 @@ mod account_files;
 mod ctx_files;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
+use crate::page::error_pages::ErrorAt;
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
@@ -471,7 +472,7 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/files", ported(get(account_files::account_files_html)))
         .route("/accounts/{account_id}/files/reorder", ported(post(account_files_reorder)))
         .route("/files/{file_id}", ported(get(bare_file_show).put(web_bare_file_update).patch(web_bare_file_update).delete(web_bare_file_destroy)))
-        .route("/groups/{group_id}/files/{file_id}", ported(put(web_group_file_update).patch(web_group_file_update).delete(web_group_file_destroy)))
+        .route("/groups/{group_id}/files/{file_id}", ported(get(show_html::group_file_show).put(web_group_file_update).patch(web_group_file_update).delete(web_group_file_destroy)))
         .route("/accounts/{account_id}/files/{file_id}", ported(put(web_account_file_update).patch(web_account_file_update).delete(web_account_file_destroy)))
         .route("/images/thumbnails/{id}", ported(get(w16_b2::image_thumbnail)))
         .route("/images/thumbnails/{id}/{uuid}", ported(get(w16_b2::image_thumbnail_uuid)))
@@ -712,9 +713,11 @@ fn unauthorized(call: &Call) -> Response {
 
 /// `render_unauthorized_action` (or `require_user`) for a non-API JSON
 /// request: 401 with nobody logged in, 403 otherwise. HTML goes to Rails.
-pub(crate) fn web_refuse(call: &Call, wants_json: bool, html_reason: &'static str) -> Outcome {
+/// `render_unauthorized_action` on a non-API route: JSON's 401, else the
+/// login redirect or the 401 page in `at`'s context (Rails' `@context`).
+pub(crate) fn web_refuse(call: &Call, wants_json: bool, at: ErrorAt) -> Outcome {
     if !wants_json {
-        return Err(Fallback(html_reason));
+        return Err(Fallback::unauthorized_at(at));
     }
     if call.ctx.login.is_none() {
         let mut res = call.error(ApiError::Unauthenticated);
@@ -729,8 +732,8 @@ pub(crate) fn web_refuse(call: &Call, wants_json: bool, html_reason: &'static st
 /// `web_refuse`, but a logged-out refusal keeps `no-store` and `pragma`,
 /// as Rails answers on `folders#index`, `files#inline_view` and
 /// `files#public_url` (unlike its `no-cache` on most other routes).
-pub(crate) fn web_refuse_no_store(call: &Call, wants_json: bool, html_reason: &'static str) -> Outcome {
-    let mut res = web_refuse(call, wants_json, html_reason)?;
+pub(crate) fn web_refuse_no_store(call: &Call, wants_json: bool, at: ErrorAt) -> Outcome {
+    let mut res = web_refuse(call, wants_json, at)?;
     if call.ctx.login.is_none() {
         let h = res.headers_mut();
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -913,8 +916,7 @@ async fn render_single_folder(
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
     let obj = perm
         .ask(|p| folder_json(p, &arows, viewer, &call.origin, folder_id, can_view_hidden))
-        .await?
-        .map_err(|u| Fallback(u.0))?;
+        .await?;
     Ok(call.json(Value::Object(obj)))
 }
 
@@ -959,8 +961,7 @@ async fn render_folder_list_locked(
     for fid in ids {
         let obj = perm
             .ask(|p| folder_json(p, &arows, viewer, &call.origin, fid, can_view_hidden))
-            .await?
-            .map_err(|u| Fallback(u.0))?;
+            .await?;
         out.push(Value::Object(obj));
     }
     Ok(Value::Array(out))
@@ -3214,7 +3215,7 @@ async fn files_web_quota(
     wants_json: bool,
 ) -> Outcome {
     if call.ctx.login.is_none() {
-        return web_refuse(&call, wants_json, "files#quota unauthenticated");
+        return web_refuse(&call, wants_json, ErrorAt::default());
     }
     let rctx = match resolve_context(&call, kind, &raw_cid).await? {
         Ok(c) => c,
@@ -3233,7 +3234,7 @@ async fn files_web_quota(
         })
         .await?;
     if !permitted {
-        return web_refuse(&call, wants_json, "files#quota unauthorized HTML");
+        return web_refuse(&call, wants_json, ErrorAt::new(rctx.context_type, rctx.context_id, None));
     }
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
@@ -3346,16 +3347,11 @@ async fn file_show_action(
     };
     let pool = call.ctx.app.db.default_pool();
     // `forbid_api_calls_for_limited_access_students`
-    if let Some(me) = viewer_id(&call) {
-        let domain_root = AccountId(call.ctx.domain_root_account.id);
-        let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
-        if perm.ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students")).await? {
-            match fdb::user_in_limited_access_account(pool, me).await? {
-                Some(true) if !has_referer => return Ok(unauthorized(&call)),
-                Some(_) => {}
-                None => return Err(Fallback("limited access for students")),
-            }
-        }
+    if let Some(me) = viewer_id(&call)
+        && !has_referer
+        && crate::routes::calendar::user_in_limited_access_account(&call.ctx, me).await?
+    {
+        return Ok(unauthorized(&call));
     }
     let rctx = match ctx_spec {
         Some((kind, cid)) => match resolve_context(&call, kind, &cid).await? {
@@ -3502,12 +3498,16 @@ async fn files_api_method_override(
 ) -> Response {
     // Rack::MethodOverride: the form's `_method`, else the header
     let header = crate::routes::gradebook::header_method_override(&req);
-    api::serve_json(app, req, |call| async move {
+    let referer = req.headers().contains_key(header::REFERER);
+    api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(str::to_ascii_lowercase).or(header);
         match method.as_deref() {
             Some("put") | Some("patch") => files_api_update_inner(call, raw_id).await,
             Some("delete") => files_destroy_inner(call, raw_id).await,
-            _ => Err(Fallback("POST without _method override")),
+            // no `options`/`link`/`unlink` route for `files/:id`
+            Some("options" | "link" | "unlink") => Err(Fallback::NO_ROUTE),
+            // `post "files/:id", action: :api_show` (and `get` for `_method=get`)
+            _ => file_show_action(call, None, raw_id, referer).await,
         }
     })
     .await
@@ -3724,40 +3724,25 @@ async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
         .await.map_err(Fallback::after_write)
 }
 
-async fn files_destroy(
-    State(app): State<AppState>,
-    Path(raw_id): Path<String>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, |call| files_destroy_inner(call, raw_id)).await
-}
-
-async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
-        if let Some(r) = require_user(&call)? {
-            return Ok(r);
-        }
-        let id = match verify_api_id(&raw_id)? {
-            Ok(id) => id,
-            Err(r) => return Ok(r),
-        };
-        let pool = call.ctx.app.db.default_pool();
-        let Some(att) = fdb::attachment_by_id(pool, id).await? else {
-            return Ok(call.error(ApiError::NotFound));
-        };
-        let viewer = viewer_id(&call);
-        let owner = match FileContext::parse(att.context_type.as_deref(), att.context_id) {
-            FileContext::User(u) if call.params.boolean("replace") => Some(u),
-            _ => None,
-        };
+/// `files#destroy` with `replace=true`: `can_replace_file?` in the file's
+/// own context, then `destroy_content_and_replace` and the file's JSON.
+/// `None` when `can_replace_file?` refuses.
+pub(crate) async fn destroy_content_and_replace(call: &Call, att: &fdb::AttachmentRow) -> Result<Option<Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let viewer = viewer_id(call);
+    let owner = match FileContext::parse(att.context_type.as_deref(), att.context_id) {
+        FileContext::User(u) => Some(u),
+        _ => None,
+    };
         // `@context.context` for contexts that aren't a course, account, group or user
-        let via_course = match (call.params.boolean("replace"), att.context_type.as_deref(), att.context_id) {
-            (true, Some(t @ ("Assignment" | "Submission" | "Quizzes::QuizSubmission")), Some(id)) => {
+        let via_course = match (att.context_type.as_deref(), att.context_id) {
+            (Some(t @ ("Assignment" | "Submission" | "Quizzes::QuizSubmission")), Some(id)) => {
                 Some(fdb::context_course_id(pool, t, id).await?.ok_or(Fallback("file destroy with replace=true"))?)
             }
             _ => None,
         };
         let mut perm = FilePerm::load(
-            &call,
+            call,
             FilesScope {
                 attachments: vec![att.id],
                 users: owner.into_iter().collect(),
@@ -3766,7 +3751,7 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
             },
         )
         .await?;
-        if call.params.boolean("replace") {
+        {
             let domain_root = AccountId(call.ctx.domain_root_account.id);
             let ctx = match via_course {
                 Some(cid) => FileContext::Course(CourseId(cid)),
@@ -3795,35 +3780,56 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
                 _ => return Err(Fallback("file destroy with replace=true")),
             };
             if !can_replace {
-                return Ok(unauthorized(&call));
+                return Ok(None);
             }
+            // a raise from here renders before `respond_to`, in `@attachment.context`
+            let err_ctx = match ctx {
+                FileContext::Course(c) => Some(("Course", c.0)),
+                FileContext::Group(g) => Some(("Group", g)),
+                FileContext::Account(a) => Some(("Account", a.0)),
+                FileContext::User(u) => Some(("User", u.0)),
+                _ => None,
+            };
+            // `@context` is set directly, not by `get_context`: no badge counts
+            if let Some((class, id)) = err_ctx {
+                crate::after_write::note_context(class, id);
+            }
+            crate::after_write::note_error_at(ErrorAt { ctx: err_ctx, before_format: true, no_badge: true, tab: Some("files"), ..ErrorAt::default() });
             let root_att = match att.root_attachment_id {
                 Some(rid) => fdb::attachment_by_id(pool, rid).await?.unwrap_or_else(|| att.clone()),
                 None => att.clone(),
             };
             if root_att.display_name.as_deref() != Some("file_removed.pdf") {
                 let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+                // `Attachment.file_removed_path`, shipped with the app
                 let canvas_root =
                     std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
                 let placeholder_path = canvas_root.join("public/file_removed/file_removed.pdf");
-                let placeholder_bytes = std::fs::read(&placeholder_path)
-                    .map_err(|_| Fallback("file_removed.pdf missing"))?;
+                let placeholder_bytes = std::fs::read(&placeholder_path).map_err(|_| {
+                    Fallback::raised("Errno::ENOENT", format!("No such file or directory @ rb_sysopen - {}", placeholder_path.display()))
+                })?;
                 let now = call.ctx.clock.now_naive();
                 if !fdb::has_active_purgatory(pool, root_att.id).await? {
-                    if let Some(ref old_fn) = root_att.filename {
-                        let old_path = store.full_filename(root_att.id, old_fn);
-                        if old_path.exists() {
-                            if let Some(prefix_dir) = store
-                                .full_filename(0, "x")
-                                .parent()
-                                .and_then(|p| p.parent())
-                                .and_then(|p| p.parent())
-                            {
-                                let purg_dir = prefix_dir.join("purgatory");
-                                let _ = std::fs::create_dir_all(&purg_dir);
-                                let _ = std::fs::copy(&old_path, purg_dir.join(root_att.id.to_string()));
-                            }
-                        }
+                    // `send_to_purgatory`: `FileUtils.cp full_filename, local_purgatory_file`
+                    let Some(ref old_fn) = root_att.filename else {
+                        return Err(Fallback::raised("TypeError", "no implicit conversion of nil into String".into()));
+                    };
+                    let old_path = store.full_filename(root_att.id, old_fn);
+                    if !old_path.is_file() {
+                        return Err(Fallback::raised(
+                            "Errno::ENOENT",
+                            format!("No such file or directory @ rb_sysopen - {}", store.rails_full_filename(root_att.id, old_fn)),
+                        ));
+                    }
+                    if let Some(prefix_dir) = store
+                        .full_filename(0, "x")
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.parent())
+                    {
+                        let purg_dir = prefix_dir.join("purgatory");
+                        let _ = std::fs::create_dir_all(&purg_dir);
+                        let _ = std::fs::copy(&old_path, purg_dir.join(root_att.id.to_string()));
                     }
                     fdb::upsert_purgatory(pool, &root_att, viewer, now).await?;
                 }
@@ -3838,7 +3844,7 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
                 // `att.children.find_each`, leaving `@attachment` un-reloaded when it is a copy.
                 let pre_resp = if att.root_attachment_id.is_some() {
                     Some(
-                        render_single_attachment(&call, att.id, None, None, &[], true, false, None)
+                        render_single_attachment(call, att.id, None, None, &[], true, false, None)
                             .await.map_err(Fallback::after_write)?,
                     )
                 } else {
@@ -3852,13 +3858,55 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
                     now,
                 )
                 .await?;
+                // `att.save!`'s `touch_context_if_appropriate`
+                if let (Some(ct), Some(cid)) = (root_att.context_type.as_deref(), root_att.context_id)
+                    && ct != "ConversationMessage"
+                {
+                    fdb::touch_context(pool, ct, cid, now).await.map_err(Fallback::after_write)?;
+                }
                 if let Some(resp) = pre_resp {
-                    return Ok(resp);
+                    return Ok(Some(resp));
                 }
             }
-            return render_single_attachment(&call, att.id, None, None, &[], true, false, None)
-                .await;
+            render_single_attachment(call, att.id, None, None, &[], true, false, None).await.map(Some)
         }
+}
+
+async fn files_destroy(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_destroy_inner(call, raw_id)).await
+}
+
+async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let id = match verify_api_id(&raw_id)? {
+            Ok(id) => id,
+            Err(r) => return Ok(r),
+        };
+        let pool = call.ctx.app.db.default_pool();
+        let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        if call.params.boolean("replace") {
+            return match destroy_content_and_replace(&call, &att).await? {
+                Some(res) => Ok(res),
+                None => Ok(unauthorized(&call)),
+            };
+        }
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
         let can_delete = perm
             .ask(|p| p.grants(&p.facts.files.attachments[&att.id], viewer.map(UserId), "delete"))
             .await?;
@@ -4008,16 +4056,11 @@ async fn user_create_file(
             Err(r) => return Ok(r),
         };
         // `before_action :check_limited_access_for_students`: `@context` is the path's user
-        let domain_root = AccountId(call.ctx.domain_root_account.id);
-        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
-        if perm.ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students")).await? {
-            let pool = call.ctx.app.db.default_pool();
-            match fdb::user_in_limited_access_account(pool, rctx.context_id).await? {
-                Some(true) => return Ok(unauthorized(&call)),
-                Some(false) => {}
-                None => return Err(Fallback("create_file limited access for students")),
-            }
+        // `check_limited_access_for_students` on the user `@context`
+        if crate::routes::calendar::user_in_limited_access_account(&call.ctx, rctx.context_id).await? {
+            return Ok(unauthorized(&call));
         }
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
         // `authorized_action(@user.attachments.build, :create)`, then the
         // preflight goes to `@current_user`'s own files
         let me = viewer_id(&call).expect("require_user");
@@ -4040,6 +4083,7 @@ async fn user_create_file(
 /// `authorized_action(Attachment.new(context:), :create)` then
 /// `api_attachment_preflight(context, request, check_quota: true)`.
 async fn context_preflight(call: &Call, rctx: ResolvedContext) -> Result<Response, Fallback> {
+    // no name: Rails saves the attachment, then `ajax_upload_params` raises
     if ["name", "filename", "url"]
         .iter()
         .all(|k| call.params.get(k).is_none_or(str::is_empty))
@@ -4047,21 +4091,19 @@ async fn context_preflight(call: &Call, rctx: ResolvedContext) -> Result<Respons
         return Err(Fallback("create_file without a file name"));
     }
     let mut perm = FilePerm::load(call, scope_for_ctx(&rctx)).await?;
-    let domain_root = AccountId(call.ctx.domain_root_account.id);
     let viewer = viewer_id(call);
     // `before_action :check_limited_access_for_students` (courses only;
     // `users#create_file` has no such filter)
+    // `context_account.limited_access_for_user?(@current_user)`
     if rctx.context_type == "Course"
-        && perm
-            .ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students"))
-            .await?
-        && let Some(me) = viewer
+        && let Some(course) = fdb::find_course(call.ctx.app.db.default_pool(), rctx.context_id).await?
+        && let Some(res) = crate::routes::calendar::check_limited_access(
+            call,
+            crate::routes::calendar::LimitedAccessCtx::Account(course.account_id),
+        )
+        .await?
     {
-        match fdb::course_account_limits_user(call.ctx.app.db.default_pool(), rctx.context_id, me).await? {
-            Some(true) => return Ok(unauthorized(call)),
-            Some(false) => {}
-            None => return Err(Fallback("create_file limited access for students")),
-        }
+        return Ok(res);
     }
     if !perm
         .ask(|p| {
@@ -4386,8 +4428,15 @@ async fn group_files_html_inner(
         )
         .await;
     }
-    if !can_read || !ctx.tab_enabled(crate::page::nav::GROUP_TAB_FILES) {
-        return Err(Fallback("files#react_files not authorized or tab disabled"));
+    if !ctx.tab_enabled(crate::page::nav::GROUP_TAB_FILES) {
+        // `render_tab_disabled`: the notice, then the group's page
+        let msg = crate::i18n::t(
+            &shell.locale, "application.notices.page_disabled_for_group", "That page has been disabled for this group", &[],
+        );
+        return crate::routes::groups_collab::before::flash_redirect_with(
+            &req.ctx.app.cookie_key, req.ctx.clock.now().timestamp(), &headers,
+            &format!("{}/groups/{gid}", shell.base_url), "notice", &msg, false,
+        );
     }
 
     let files_a11y = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite");
@@ -4636,6 +4685,13 @@ async fn files_api_capture(State(app): State<AppState>, req: Request) -> Respons
     .await
 }
 
+/// A raise in `FilesController` before `respond_to`: the HTML 500 page,
+/// with the controller's `active_tab = "files"`.
+fn files_raise(f: Fallback) -> Fallback {
+    crate::after_write::note_error_at(ErrorAt { before_format: true, tab: Some("files"), ..ErrorAt::default() });
+    f
+}
+
 async fn files_create_pending(State(app): State<AppState>, req: Request) -> Response {
     api::serve_json(app, req, |call| async move {
         if let Some(r) = require_user(&call)? {
@@ -4644,18 +4700,64 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
         let store = LocalStore::from_env(call.ctx.app.test_mode)?;
         let intent = call.params.get("attachment[intent]");
         let asset_string = call.params.get("attachment[asset_string]");
-        let Some(ctx_code) = call.params.get("attachment[context_code]") else {
-            return Err(Fallback("create_pending missing context_code"));
+        // `params[:attachment][:context_code]`
+        let attachment = match call.params.value("attachment") {
+            Some(Param::Hash(h)) => h,
+            None | Some(Param::Null) => return Err(files_raise(Fallback::nil_method("[]"))),
+            // `String#[]`, `Array#[]` and `Integer#[]` take no symbol
+            Some(Param::Str(_) | Param::List(_)) => {
+                return Err(files_raise(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())));
+            }
+            Some(Param::Num(n)) if !n.contains(['.', 'e', 'E']) => {
+                return Err(files_raise(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())));
+            }
+            Some(p) => return Err(files_raise(Fallback::no_method_on("[]", p))),
         };
-        let Some((prefix, raw_cid)) = ctx_code.split_once('_') else {
-            return Err(Fallback("create_pending missing context_code"));
+        // `Context.normalize_asset_string`: `start_with?` on the code itself
+        let code = match attachment.get("context_code") {
+            None | Some(Param::Null) => return Err(files_raise(Fallback::nil_method("start_with?"))),
+            Some(Param::Str(c)) => c.as_str(),
+            Some(p) => return Err(files_raise(Fallback::no_method_on("start_with?", p))),
         };
-        let kind: &'static str = match prefix {
-            "course" => "Course",
-            "group" => "Group",
-            "user" => "User",
-            "account" => "Account",
-            _ => return Err(Fallback("create_pending missing context_code")),
+        let code = match code.strip_prefix("course_syllabus_") {
+            Some(rest) => format!("course_{rest}"),
+            None => code.to_string(),
+        };
+        // `Context.find_by_asset_string`: nil for a malformed code or a missing row
+        let code = code.split_once('_');
+        let kind: Option<&'static str> = match code.map(|(p, _)| p) {
+            Some("course") => Some("Course"),
+            Some("group") => Some("Group"),
+            Some("user") => Some("User"),
+            Some("account") => Some("Account"),
+            _ => None,
+        };
+        let found = match (kind, code.map(|(_, id)| id)) {
+            (Some(k), Some(raw)) => match crate::api::find::find_id(raw).ok().flatten() {
+                Some(id) => {
+                    let pool = call.ctx.app.db.default_pool();
+                    let exists = match k {
+                        "Course" => fdb::find_course(pool, id).await?.is_some(),
+                        "Group" => fdb::find_group(pool, id).await?.is_some(),
+                        "User" => fdb::find_user(pool, id).await?.is_some(),
+                        _ => fdb::find_account(pool, id).await?.is_some(),
+                    };
+                    exists.then_some((k, raw))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        let Some((kind, raw_cid)) = found else {
+            if asset_string.is_some() {
+                return Err(Fallback("create_pending asset without a context"));
+            }
+            // `authorized_upload?(nil, nil, intent)`
+            return Err(files_raise(Fallback::nil_method(match intent {
+                Some("attach_discussion_file") => "discussion_topics",
+                Some("message") => "grants_any_right?",
+                _ => "attachments",
+            })));
         };
         let rctx = match resolve_context(&call, kind, raw_cid).await? {
             Ok(c) => c,
@@ -4787,7 +4889,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
             return if is_api {
                 Ok(unauthorized(&call))
             } else {
-                web_refuse(&call, wants_json, "files#public_url unauthorized HTML")
+                web_refuse(&call, wants_json, ErrorAt { no_context: true, ..ErrorAt::default() })
             };
         }
         let mut perm = FilePerm::load(
@@ -4808,7 +4910,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
             return if is_api {
                 Ok(unauthorized(&call))
             } else {
-                web_refuse(&call, wants_json, "files#public_url unauthorized HTML")
+                web_refuse(&call, wants_json, ErrorAt { no_context: true, ..ErrorAt::default() })
             };
         }
         perm
@@ -4837,7 +4939,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
             return if is_api {
                 Ok(unauthorized(&call))
             } else {
-                web_refuse_no_store(&call, wants_json, "files#public_url unauthorized HTML")
+                web_refuse_no_store(&call, wants_json, ErrorAt { no_context: true, ..ErrorAt::default() })
             };
         }
         perm
@@ -5041,12 +5143,14 @@ async fn files_icon_metadata(
                 json!({ "errors": [{ "message": "The requested attachment does not support viewing metadata." }] }),
             )));
         }
+        // `@icon.open`: `File.open(attachment.full_filename, "rb")`
         let Some((path_id, fname)) = file_store::resolve_storage_location(pool, &att).await? else {
-            return Err(Fallback("icon_metadata missing filename"));
+            return Err(Fallback::raised("TypeError", "no implicit conversion of nil into String".into()));
         };
-        let bytes = store
-            .read(path_id, &fname)
-            .map_err(|_| Fallback("icon_metadata local file missing"))?;
+        let bytes = store.read(path_id, &fname).map_err(|_| {
+            let path = store.rails_full_filename(path_id, &fname);
+            Fallback::raised("Errno::ENOENT", format!("No such file or directory @ rb_sysopen - {path}"))
+        })?;
         let text = String::from_utf8_lossy(&bytes);
         if let (Some(start), Some(end)) = (text.find("<metadata>"), text.find("</metadata>")) {
             let inner = text[start + "<metadata>".len()..end].trim();
@@ -5142,6 +5246,12 @@ pub(crate) async fn render_unauthorized_marker(
     again: axum::http::request::Parts,
     res: Response,
 ) -> Response {
+    if let Some(BrokenLinkPage(ctx)) = res.extensions().get::<BrokenLinkPage>().copied() {
+        return broken_link_html(app, again, ctx).await;
+    }
+    if let Some(deleted) = res.extensions().get::<DeletedDownload>().copied() {
+        return deleted_download_html(app, again, deleted).await;
+    }
     let Some(marked) = res.extensions().get::<UnauthorizedPage>().copied() else {
         return res;
     };
@@ -5159,6 +5269,69 @@ pub(crate) async fn render_unauthorized_marker(
         );
     }
     page
+}
+
+/// `files#show` downloading a deleted file ([`show_html::deleted_file_as`]).
+#[derive(Clone, Copy)]
+struct DeletedDownload {
+    ctx: show_html::DeletedIn,
+    att_id: i64,
+    image_preview: bool,
+}
+
+async fn deleted_download_html(app: AppState, parts: axum::http::request::Parts, d: DeletedDownload) -> Response {
+    let headers = parts.headers.clone();
+    let json = crate::routes::inbox::wants_json(&Request::from_parts(parts.clone(), Body::empty()));
+    // the deleted-file answers ignore the action's format: `{deleted: true}`
+    // for JSON, otherwise a redirect or `404_message` with `formats: [:html]`
+    crate::page::serve_error_page(app, parts, axum::body::Bytes::new(), move |mut req| async move {
+        let pool = req.ctx.app.db.default_pool();
+        let att = fdb::attachment_by_id(pool, d.att_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        show_html::deleted_file_as(&mut req, &headers, d.ctx, &att, json, d.image_preview).await
+    })
+    .await
+}
+
+/// `show_relative`'s `shared/errors/file_not_found` (400) in `@context`.
+#[derive(Clone, Copy)]
+struct BrokenLinkPage((&'static str, i64));
+
+async fn broken_link_html(app: AppState, parts: axum::http::request::Parts, ctx: (&'static str, i64)) -> Response {
+    let headers = parts.headers.clone();
+    let req = Request::from_parts(parts, Body::empty());
+    crate::page::serve(app, req, move |mut req| async move {
+        req.ctx.localized = true;
+        let shell = crate::page::error_pages::load_shell(&req).await?;
+        let at = ErrorAt { ctx: Some(ctx), ..ErrorAt::default() };
+        let layout = crate::page::error_pages::context_layout(&req, &shell, &headers, at).await?;
+        let l = shell.locale.as_str();
+        // `active_tab = "files"` runs first; the rescue's view sets js_env
+        // after the head renders, so the head has no cookie-consent script.
+        let mut p = crate::page::Page {
+            active_tab: Some("files".into()),
+            js_env_from_view: true,
+            title: Some(crate::i18n::t(l, "shared.errors.file_not_found.title", "Broken Link Error", &[])),
+            js_bundles: vec!["file_not_found"],
+            css_bundles: vec!["unauthorized_message"],
+            content: format!(
+                "<div id=\"unauthorized_holder\">\n  <div id=\"unauthorized_message\">\n    <h2 class=\"ui-state-error\"> \n      {}\n    </h2>\n    <div id=\"sendMessageForm\"></div>\n  </div>\n</div>\n",
+                crate::redirect::html_escape(&crate::i18n::t(
+                    l,
+                    "shared.errors.file_not_found.headings.unauthorized_action",
+                    "Oops you’ve found a broken link!",
+                    &[],
+                )),
+            ),
+            ..Default::default()
+        };
+        if let Some(layout) = layout {
+            p = layout(p);
+        }
+        let mut res = crate::page::render(&req, &shell, p).await?;
+        *res.status_mut() = StatusCode::BAD_REQUEST;
+        Ok(res)
+    })
+    .await
 }
 
 /// [`crate::page::error_pages::render_unauthorized`] for a GET, as a page.
@@ -5382,7 +5555,25 @@ async fn file_download_action(
         Some((kind, cid)) => {
             let rctx = match resolve_context(&call, kind, &cid).await? {
                 Ok(c) => c,
-                Err(_) => return Err(Fallback("download context not found HTML")),
+                Err(_) => {
+                    // `get_context(user_scope: merged_user_scope)` also finds a
+                    // merged user: `context_for_file_after_user_merge`, then a
+                    // read check that refuses after `log_asset_access`
+                    let merged = match (kind, api::find::find_id(&cid)?) {
+                        ("User", Some(uid)) => fdb::merged_user_exists(pool, uid).await?,
+                        _ => false,
+                    };
+                    if merged {
+                        return Err(Fallback("files download in a merged user's files"));
+                    }
+                    // `RecordNotFound` with `@context` nil, after the robots header
+                    return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                        no_context: true,
+                        tab: Some("files"),
+                        robots_noindex: true,
+                        ..Default::default()
+                    }));
+                }
             };
             ctx_spec_parsed = Some((kind, rctx.context_id));
             if let Some(path) = &file_path {
@@ -5417,34 +5608,26 @@ async fn file_download_action(
                     None => {
                         // `authorized_action(@context, @current_user, :read)` before the
                         // `file_not_found` page
-                        let (cid, ctx) = (rctx.context_id, rctx.context_type);
-                        let mut scope = FilesScope::default();
-                        let target = match ctx {
-                            "Course" => {
-                                scope.courses.push(CourseId(cid));
-                                canvas_policy::files_facts::FileContext::Course(CourseId(cid))
-                            }
-                            "Group" => {
-                                scope.groups.push(cid);
-                                canvas_policy::files_facts::FileContext::Group(cid)
-                            }
-                            "User" => {
-                                scope.users.push(UserId(cid));
-                                canvas_policy::files_facts::FileContext::User(UserId(cid))
-                            }
-                            "Account" => {
-                                scope.accounts.push(AccountId(cid));
-                                canvas_policy::files_facts::FileContext::Account(AccountId(cid))
-                            }
-                            _ => return Err(Fallback("show_relative file_not_found HTML")),
-                        };
+                        let scope = scope_for_ctx(&rctx);
+                        let target = rctx.file_context();
                         let viewer = viewer_id(&call);
+                        let mut scope = scope;
                         scope.users.extend(viewer.map(UserId));
                         let mut perm = FilePerm::load(&call, scope).await?;
                         if perm.ask(|p| p.file_context_grants(target, viewer.map(UserId), "read")).await? {
-                            return Err(Fallback("show_relative file_not_found HTML"));
+                            // `render "shared/errors/file_not_found", status: :bad_request`
+                            let mut res = Response::new(Body::empty());
+                            res.extensions_mut().insert(BrokenLinkPage((rctx.context_type, rctx.context_id)));
+                            return Ok(res);
                         }
-                        return Ok(unauthorized_page_marker(ctx_spec_parsed));
+                        // `show_relative` refuses before `show` sets the robots header
+                        return Ok(marker(UnauthorizedPage {
+                            ctx: ctx_spec_parsed,
+                            tab: Some("files"),
+                            js_env_from_view: true,
+                            login_no_store: true,
+                            ..Default::default()
+                        }));
                     }
                 }
             } else {
@@ -5518,7 +5701,23 @@ async fn file_download_action(
     };
 
     if att.file_state.as_deref() == Some("deleted") {
-        return Err(Fallback("deleted file download HTML"));
+        // `@attachment.deleted? && !jwt_resource_match(@attachment)`
+        use show_html::DeletedIn;
+        let me = viewer_id(&call);
+        let ctx = match ctx_spec_parsed {
+            Some(("Course", id)) => DeletedIn::Course(id),
+            Some(("Group", id)) => DeletedIn::Group(id),
+            Some(("Account", id)) => DeletedIn::Account(id),
+            Some(("User", id)) => DeletedIn::User(id),
+            Some(_) => return Err(Fallback("files#show deleted file in an assessment question")),
+            // bare `/files/:id`: `get_context` makes the viewer the context
+            None => me.map_or(DeletedIn::Nothing, DeletedIn::User),
+        };
+        let image_preview = call.params.get("preview").is_some_and(|v| !v.is_empty())
+            && canvas_serializers::attachment::mime_class(att.content_type.as_deref()) == "image";
+        let mut res = Response::new(Body::empty());
+        res.extensions_mut().insert(DeletedDownload { ctx, att_id: att.id, image_preview });
+        return Ok(res);
     }
 
     let viewer = viewer_id(&call);
@@ -6807,27 +7006,32 @@ async fn web_account_file_update(State(app): State<AppState>, Path((cid, fid)): 
 async fn web_bare_file_destroy(State(app): State<AppState>, Path(fid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, None, fid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, None, fid, wants_json, xhr, activity)).await
 }
 async fn web_course_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Course", cid)), fid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Course", cid)), fid, wants_json, xhr, activity)).await
 }
 async fn web_group_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Group", cid)), fid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Group", cid)), fid, wants_json, xhr, activity)).await
 }
 async fn web_user_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("User", cid)), fid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("User", cid)), fid, wants_json, xhr, activity)).await
 }
 async fn web_account_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Account", cid)), fid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Account", cid)), fid, wants_json, xhr, activity)).await
 }
 async fn web_course_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
@@ -6852,22 +7056,26 @@ async fn web_account_folders_index(State(app): State<AppState>, Path(cid): Path<
 async fn web_course_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Course", cid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Course", cid, wants_json, xhr, activity)).await
 }
 async fn web_group_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Group", cid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Group", cid, wants_json, xhr, activity)).await
 }
 async fn web_user_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "User", cid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "User", cid, wants_json, xhr, activity)).await
 }
 async fn web_account_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Account", cid, wants_json, xhr)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Account", cid, wants_json, xhr, activity)).await
 }
 async fn web_course_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
@@ -6888,22 +7096,30 @@ async fn web_account_folder_show(State(app): State<AppState>, Path((cid, fid)): 
 async fn web_course_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "Course", cid, fid, wants_json, xhr)).await
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    api::serve_json(app, Request::from_parts(parts, body), move |call| w16_b2_folders::web_folder_update(call, "Course", cid, fid, wants_json, xhr, again)).await
 }
 async fn web_group_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "Group", cid, fid, wants_json, xhr)).await
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    api::serve_json(app, Request::from_parts(parts, body), move |call| w16_b2_folders::web_folder_update(call, "Group", cid, fid, wants_json, xhr, again)).await
 }
 async fn web_user_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "User", cid, fid, wants_json, xhr)).await
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    api::serve_json(app, Request::from_parts(parts, body), move |call| w16_b2_folders::web_folder_update(call, "User", cid, fid, wants_json, xhr, again)).await
 }
 async fn web_account_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "Account", cid, fid, wants_json, xhr)).await
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    api::serve_json(app, Request::from_parts(parts, body), move |call| w16_b2_folders::web_folder_update(call, "Account", cid, fid, wants_json, xhr, again)).await
 }
 async fn web_course_folder_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);

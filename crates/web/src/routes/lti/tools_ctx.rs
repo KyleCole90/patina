@@ -24,7 +24,7 @@ fn refuse(call: &Call, json: bool, at: ErrorAt) -> Outcome {
         if call.ctx.login.is_none() {
             return Ok(super::ims_services::with_no_store(call.error(ApiError::Unauthenticated)));
         }
-        return crate::routes::files::web_refuse(call, true, "external_tools refusal");
+        return crate::routes::files::web_refuse(call, true, Default::default());
     }
     // the 401 page is cached `no-cache`, as `discussion_entries#show`'s is
     Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..at }))

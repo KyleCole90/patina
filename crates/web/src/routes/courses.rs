@@ -698,7 +698,7 @@ pub(crate) async fn manually_created_courses_account(
 /// (the login page with nobody logged in).
 pub(crate) fn web_refuse_at(call: &Call, wants_json: bool, at: crate::page::error_pages::ErrorAt) -> Result<Response, Fallback> {
     if wants_json {
-        return crate::routes::files::web_refuse(call, true, "");
+        return crate::routes::files::web_refuse(call, true, Default::default());
     }
     Err(Fallback::unauthorized_at(at))
 }
@@ -707,7 +707,7 @@ pub(crate) fn web_refuse_at(call: &Call, wants_json: bool, at: crate::page::erro
 /// [`crate::routes::files::web_refuse`], HTML `redirect_to_login`.
 pub(crate) fn web_require_user(call: &Call, wants_json: bool) -> Result<Response, Fallback> {
     if wants_json {
-        return crate::routes::files::web_refuse(call, true, "");
+        return crate::routes::files::web_refuse(call, true, Default::default());
     }
     Err(Fallback::LOGIN_REQUIRED)
 }

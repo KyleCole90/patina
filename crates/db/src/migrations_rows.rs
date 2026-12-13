@@ -4566,14 +4566,15 @@ pub async fn migration_selection_external_tools(
     .await
 }
 
+/// `@context.assessment_question_banks.select([:title, :id]).active`, in
+/// Postgres' unordered scan order like Rails' relation.
 pub async fn course_question_banks_active(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title FROM assessment_question_banks \
-         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
-         ORDER BY id ASC",
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -5074,6 +5075,57 @@ pub async fn find_web_zip_export(pool: &PgPool, course_id: i64, id: i64) -> Resu
     )
     .bind(course_id)
     .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Lti::ContextToolFinder.all_tools_for(context, placements:
+/// :migration_selection)` over the context, the course above it (a group's)
+/// and its account chain, in its order:
+/// `best_unicode_collation_key(name)` (`collation`, an ICU collation name
+/// from `api::locale::collation`), then `id`.
+pub async fn migration_selection_tools(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    course_id: Option<i64>,
+    account_ids: &[i64],
+    collation: &'static str,
+) -> Result<Vec<crate::page_env_store::ExternalToolRow>, sqlx::Error> {
+    debug_assert!(collation.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    let sql = format!(
+        "SELECT * FROM (
+           SELECT DISTINCT t.id, t.context_type, t.context_id, t.name, t.url, t.description,
+                  t.settings, t.workflow_state, t.tool_id, t.developer_key_id,
+                  t.is_rce_favorite, t.lti_version
+           FROM public.context_external_tools t
+           JOIN public.context_external_tool_placements p
+             ON p.context_external_tool_id = t.id
+           WHERE t.workflow_state NOT IN ('deleted', 'disabled')
+             AND p.placement_type::text = 'migration_selection'
+             AND (
+               (t.context_type = $1 AND t.context_id = $2)
+               OR (t.context_type = 'Course' AND t.context_id = $4)
+               OR (t.context_type = 'Account' AND t.context_id = ANY($3))
+             )
+         ) t
+         ORDER BY (t.name COLLATE public.\"{collation}\"), t.id"
+    );
+    sqlx::query_as(&sql).bind(context_type).bind(context_id).bind(account_ids).bind(course_id).fetch_all(pool).await
+}
+
+/// `Assignment.find_by(id:)` for a Quizzes 2 retry: its `assignment_group`
+/// (when that row exists) and `position`.
+pub async fn failed_quizzes2_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<(Option<i64>, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.id, a.position FROM public.assignments a
+         LEFT JOIN public.assignment_groups g ON g.id = a.assignment_group_id
+         WHERE a.id = $1",
+    )
+    .bind(assignment_id)
     .fetch_optional(pool)
     .await
 }

@@ -711,7 +711,7 @@ pub fn folder_json(
     origin: &str,
     folder_id: i64,
     can_view_hidden_override: Option<bool>,
-) -> Json {
+) -> Map<String, Value> {
     let f = arows
         .folders
         .get(&folder_id)
@@ -801,7 +801,7 @@ pub fn folder_json(
         "can_upload".into(),
         Value::Bool(p.grants(pf, me, "manage_contents")),
     );
-    Ok(m)
+    m
 }
 
 /// `Attachment.mime_class(content_type)` (`app/models/attachment.rb:1346-1423`).

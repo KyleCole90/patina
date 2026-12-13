@@ -16,7 +16,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Outcome, Perm, encode_hwia, find_migration_plugin, iso8601, not_found, parse_id,
+    Outcome, Perm, encode_hwia, find_migration_plugin, iso8601, not_found, where_param,
     queue_content_migration, require_user, resolve_course, unauthorized,
 };
 use crate::AppState;
@@ -73,8 +73,10 @@ async fn imports_redirect(State(app): State<AppState>, Path(course_id): Path<Str
         }
         // `api_find(Course.active, params[:course_id])`
         let pool = req.ctx.app.db.default_pool();
-        let id = parse_id(&course_id)?;
-        let course = canvas_db::nav_tabs::course(pool, id).await?.filter(|c| c.workflow_state != "deleted");
+        let course = match crate::api::find::course_id_in(&req.ctx, super::strip_json(&course_id)).await? {
+            Some(id) => canvas_db::nav_tabs::course(pool, id).await?.filter(|c| c.workflow_state != "deleted"),
+            None => None,
+        };
         let Some(course) = course else {
             let nf = crate::page::error_pages::NotFound::default();
             return crate::page::error_pages::render_not_found(&req, None, &headers, nf).await;
@@ -205,7 +207,7 @@ async fn status_action(call: Call, course_id_raw: String, id_raw: String) -> Out
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = where_param(&id_raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(cm) = db::find_course_copy_migration(pool, course.id, id).await? else {
         return Ok(not_found(&call));

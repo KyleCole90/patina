@@ -385,6 +385,9 @@ async fn render_raised_page(
         page.crumb_ids.clear();
         page.context_crumbs = 0;
         page.active_tab = action_tab.or_else(|| noted_tab.map(Into::into));
+    } else if page.active_tab.is_none() {
+        // `@active_tab` set before the raise shows without a context too
+        page.active_tab = noted_tab.map(Into::into);
     }
     if error_at.is_some_and(|at| at.feed_user.is_some() && matches!(at.ctx, Some(("User", _)))) {
         page.context_features = Some([false, false]);
@@ -1400,9 +1403,7 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         .await;
     }
     if why == Fallback::NOT_FOUND_MESSAGE.0 {
-        if api {
-            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API 404_message template").await;
-        }
+        // a bare `render template:` renders the HTML page for an API request too
         let headers = parts.headers.clone();
         return crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
             render_404_message_at(&req, &headers, at).await

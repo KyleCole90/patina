@@ -178,6 +178,18 @@ pub(super) async fn web_files_images(
     Ok(res)
 }
 
+/// `can_replace_file?` refuses with `@context = @attachment.context`.
+fn replace_refusal_at(att: &fdb::AttachmentRow) -> crate::page::error_pages::ErrorAt {
+    use crate::page::error_pages::ErrorAt;
+    match (att.context_type.as_deref(), att.context_id) {
+        (Some("Course"), Some(id)) => ErrorAt::new("Course", id, None),
+        (Some("Group"), Some(id)) => ErrorAt::new("Group", id, None),
+        (Some("User"), Some(id)) => ErrorAt::new("User", id, None),
+        (Some("Account"), Some(id)) => ErrorAt::new("Account", id, None),
+        _ => ErrorAt { no_context: true, ..ErrorAt::default() },
+    }
+}
+
 /// `DELETE /files/:id`, `DELETE /{courses,groups,users,accounts}/:id/files/:id` (`files#destroy`).
 pub(super) async fn web_file_destroy(
     call: Call,
@@ -185,14 +197,15 @@ pub(super) async fn web_file_destroy(
     raw_id: String,
     wants_json: bool,
     xhr: bool,
+    activity: Option<crate::activity::ActivitySlot>,
 ) -> Result<Response, Fallback> {
+    // `destroy` skips `require_context` (no `@context_enrollment` activity)
+    // until the HTML answer calls it
+    let pending = activity.as_ref().and_then(|slot| slot.take());
     let me = match &call.ctx.login {
         Some(l) => l.user.id,
-        None => return super::web_refuse(&call, wants_json, "files#destroy unauthenticated HTML"),
+        None => return super::web_refuse(&call, wants_json, Default::default()),
     };
-    if call.params.boolean("replace") {
-        return Err(Fallback("files#destroy replace=true"));
-    }
     let id = parse_numeric_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let nf = |ctx: Option<(&'static str, i64)>| {
@@ -209,6 +222,16 @@ pub(super) async fn web_file_destroy(
     let Some(att) = fdb::attachment_by_id(pool, id).await? else {
         return Err(nf(parsed_ctx));
     };
+    // `value_to_boolean(params[:replace])`: `@context = @attachment.context`
+    if call.params.boolean("replace") {
+        return match super::destroy_content_and_replace(&call, &att).await? {
+            Some(mut res) => {
+                apply_cache_buster(&mut res, xhr);
+                Ok(res)
+            }
+            None => super::web_refuse(&call, wants_json, replace_refusal_at(&att)),
+        };
+    }
     if !wants_json {
         if let Some((k, cid)) = parsed_ctx {
             let exists = match k {
@@ -249,14 +272,37 @@ pub(super) async fn web_file_destroy(
         apply_cache_buster(&mut res, xhr);
         return Ok(res);
     }
-    if att.context_type.as_deref() == Some("Course")
-        && att.context_id.is_some()
-        && matches!(fdb::course_blueprint_status(pool, att.context_id.unwrap()).await?, fdb::BlueprintStatus::Child)
+    // `return render_unauthorized_action if editing_restricted?(@attachment)`
+    if crate::master_courses::is_editing_restricted(
+        pool,
+        att.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Attachment,
+        canvas_db::master_courses::EditType::Any,
+    )
+    .await?
     {
-        return Err(Fallback("files#destroy blueprint child"));
+        // `destroy` skips `require_context`: no `@context`
+        let at = crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() };
+        return super::web_refuse(&call, wants_json, at);
     }
     let now = call.ctx.clock.now_naive();
     fdb::soft_delete_attachment(pool, att.id, now).await?;
+    // `touch_context_if_appropriate`
+    if let (Some(ct), Some(cid)) = (att.context_type.as_deref(), att.context_id)
+        && ct != "ConversationMessage"
+    {
+        fdb::touch_context(pool, ct, cid, now).await.map_err(Fallback::after_write)?;
+    }
+    if canvas_db::master_courses::is_child_content(att.migration_id.as_deref()) {
+        canvas_db::master_courses::mark_downstream_raw(
+            pool,
+            "Attachment",
+            att.id,
+            &["manually_deleted", "deleted_at", "updated_at", "modified_at"],
+            now,
+        )
+        .await?;
+    }
     let mut res = if wants_json {
         let raw = fdb::attachment_row_json(pool, att.id)
             .await?
@@ -275,6 +321,9 @@ pub(super) async fn web_file_destroy(
         }
         call.json(json!({ "attachment": val }))
     } else {
+        if let (Some(slot), Some(p)) = (&activity, pending) {
+            slot.set(p);
+        }
         let (ct, cid) = match ctx_spec {
             Some((k, ref raw_c)) => (
                 k,
@@ -308,7 +357,7 @@ pub(super) async fn web_file_update(
 ) -> Result<Response, Fallback> {
     let me = match &call.ctx.login {
         Some(l) => l.user.id,
-        None => return super::web_refuse(&call, wants_json, "files#update unauthenticated HTML"),
+        None => return super::web_refuse(&call, wants_json, Default::default()),
     };
     let id = parse_numeric_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
@@ -340,14 +389,24 @@ pub(super) async fn web_file_update(
             (ct, cid)
         }
     };
+    // `params.dig(:attachment, :folder_id)` raises on a scalar or list
+    use crate::api::Param;
     let aparams = match call.params.value("attachment") {
-        Some(crate::api::Param::Hash(h)) => h,
-        _ => return Err(Fallback("files#update missing attachment param")),
+        Some(Param::Hash(h)) => Some(h),
+        None | Some(Param::Null) => None,
+        Some(Param::List(_)) => return Err(super::files_raise(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()))),
+        Some(p) => {
+            let class = match p {
+                Param::Str(_) => "String",
+                Param::Num(n) if n.contains(['.', 'e', 'E']) => "Float",
+                Param::Num(_) => "Integer",
+                Param::Bool(true) => "TrueClass",
+                _ => "FalseClass",
+            };
+            return Err(super::files_raise(Fallback::raised("TypeError", format!("{class} does not have #dig method"))));
+        }
     };
-    let ptext = |k: &str| aparams.get(k).and_then(|v| v.text());
-    if ptext("uploaded_data").is_some() || ptext("lock_at").is_some() || ptext("unlock_at").is_some() {
-        return Err(Fallback("files#update upload or lock dates"));
-    }
+    let ptext = |k: &str| aparams.and_then(|a| a.get(k)).and_then(|v| v.text());
     let mut new_folder_id = att.folder_id;
     if let Some(fid_raw) = ptext("folder_id").filter(|s| !s.is_empty()) {
         let fid = parse_numeric_id(fid_raw)?;
@@ -363,6 +422,23 @@ pub(super) async fn web_file_update(
     if !perm.ask(|p| p.grants(&p.facts.files.attachments[&att.id], Some(UserId(me)), "update")).await? {
         return update_refused(&call, wants_json, ct, cid);
     }
+    // `params[:attachment][:just_hide]`
+    if aparams.is_none() {
+        return Err(super::files_raise(Fallback::nil_method("[]")));
+    }
+    // `attachment_params.delete(:uploaded_data) if @context.is_a?(User)`
+    if ct != "User" && ptext("uploaded_data").is_some_and(|v| !v.trim().is_empty()) {
+        return Err(Fallback("files#update uploaded_data"));
+    }
+    // `permit(:lock_at, :unlock_at)`: a given value is cast, blank to nil
+    let lock_at = match aparams.and_then(|a| a.get("lock_at")) {
+        Some(v) => super::parse_optional_datetime(&call, Some(v.text().unwrap_or(""))).await?,
+        None => att.lock_at,
+    };
+    let unlock_at = match aparams.and_then(|a| a.get("unlock_at")) {
+        Some(v) => super::parse_optional_datetime(&call, Some(v.text().unwrap_or(""))).await?,
+        None => att.unlock_at,
+    };
     let new_dn = ptext("display_name")
         .map(str::to_string)
         .unwrap_or_else(|| att.display_name.clone().unwrap_or_default());
@@ -390,8 +466,8 @@ pub(super) async fn web_file_update(
         att.id,
         new_folder_id,
         &new_dn,
-        att.lock_at,
-        att.unlock_at,
+        lock_at,
+        unlock_at,
         locked,
         &file_state,
         vis,
@@ -399,6 +475,14 @@ pub(super) async fn web_file_update(
         now,
     )
     .await?;
+    // `run_after_attachment_saved` schedules `infer_encoding` for text without
+    // an encoding; `touch_context_if_appropriate` touches the context
+    if att.encoding.is_none() && att.content_type.as_deref().is_some_and(|c| c.contains("text")) {
+        let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        crate::file_store::enqueue_infer_encoding(&mut conn, att.id, shard, now).await?;
+    }
+    fdb::touch_context(pool, ct, cid, now).await.map_err(Fallback::after_write)?;
     let mut res = if wants_json {
         let raw = fdb::attachment_row_json(pool, att.id)
             .await?
@@ -421,8 +505,8 @@ pub(super) async fn web_file_update(
         }
         if let Some(obj) = val.as_object_mut() {
             let currently_locked = locked
-                || att.lock_at.is_some_and(|d| d <= now)
-                || att.unlock_at.is_some_and(|d| d > now);
+                || lock_at.is_some_and(|d| d <= now)
+                || unlock_at.is_some_and(|d| d > now);
             let readable = crate::file_store::number_to_human_size(att.size.unwrap_or(0));
             obj.insert("readable_size".into(), json!(readable));
             obj.insert(
@@ -450,7 +534,7 @@ pub(super) async fn web_file_update(
 /// `files#update`'s `authorized_action` refusal in the file's context.
 fn update_refused(call: &Call, wants_json: bool, ct: &str, cid: i64) -> Result<Response, Fallback> {
     if wants_json {
-        return super::web_refuse(call, true, "");
+        return super::web_refuse(call, true, Default::default());
     }
     let kind = match ct {
         "Course" => "Course",

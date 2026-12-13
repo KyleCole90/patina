@@ -50,7 +50,7 @@ pub async fn translate_paragraph(
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
         if wants_json && call.ctx.login.is_none() {
-            let mut res = crate::routes::files::web_refuse(&call, true, "")?;
+            let mut res = crate::routes::files::web_refuse(&call, true, Default::default())?;
             super::w16_b2::apply_cache_buster(&mut res, false);
             return Ok(res);
         }
@@ -88,7 +88,7 @@ async fn translate_action(
         }
     } else if call.ctx.login.is_none() {
         if wants_json {
-            let mut res = crate::routes::files::web_refuse(&call, true, "")?;
+            let mut res = crate::routes::files::web_refuse(&call, true, Default::default())?;
             super::w16_b2::apply_cache_buster(&mut res, false);
             return Ok(res);
         }

@@ -30,7 +30,7 @@ pub(super) async fn reorder(
     facts: crate::rescue::RequestFacts,
 ) -> Result<Response, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return super::web_refuse(&call, wants_json, "files#reorder unauthenticated");
+        return super::web_refuse(&call, wants_json, Default::default());
     };
     let me = login.user.id;
     let cid = parse_numeric_id(&raw_cid)?;
@@ -63,7 +63,7 @@ pub(super) async fn reorder(
     };
     let mut perm = FilePerm::load(&call, scope).await?;
     if !perm.ask(|p| p.file_context_grants(fctx, Some(UserId(me)), "manage_files_edit")).await? {
-        return super::web_refuse(&call, wants_json, "files#reorder unauthorized");
+        return super::web_refuse(&call, wants_json, crate::page::error_pages::ErrorAt::new(ctx_type, cid, None));
     }
     let sub_folders = rdb::has_active_sub_folders(pool, folder.id).await?;
     if sub_folders && !xhr && matches!(ctx_type, "User" | "Account") {

@@ -37,7 +37,7 @@ use super::content_migrations::{
 };
 use super::{
     MigContext, Outcome, Perm, bad_request_msg, encode_hwia, hash_get, hash_set_str, iso8601,
-    load_context, not_found, page_bounds, param_as_str, param_to_boolean, parse_id, parse_yaml_doc,
+    load_context, not_found, page_bounds, param_as_str, param_to_boolean, find_param, where_param, parse_yaml_doc,
     process_copy_params, require_user, resolve_course, unauthorized, uniq_i64, with_links,
     yaml_hash_entries,
 };
@@ -414,7 +414,7 @@ async fn show_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) ->
     let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
         return Ok(not_found(&call));
     };
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(export) =
         db::find_content_export_in_context(pool, ctx.context_type(), ctx.id(), id, true, false)
@@ -499,14 +499,16 @@ pub(super) async fn create_export(
                 .feature_enabled(ContextRef::Account(c.root_account_id), "newquizzes_on_quiz_page")
                 .await?;
             if qn && nqp {
-                if call.params.get("failed_assignment_id").is_some() {
-                    return Err(Fallback("quizzes2_build_assignment failed_assignment_id"));
-                }
                 let Some(src) = canvas_db::quizzes_store::quizzes2_source(pool, c.id, qid).await? else {
                     return Ok(Err(bad_request_msg(call, "Quiz could not be found")));
                 };
                 let prep = crate::routes::assignments::api_crud::prepare_quizzes2_assignment(&call, c.id, c.account_id).await?;
-                quizzes2_build = Some((qid, src, prep));
+                // `Assignment.find_by(id: params[:failed_assignment_id])`
+                let failed = match call.params.get("failed_assignment_id").and_then(crate::api::find::where_id) {
+                    Some(id) => db::failed_quizzes2_assignment(pool, id).await?,
+                    None => None,
+                };
+                quizzes2_build = Some((qid, src, prep, failed));
             }
         }
     }
@@ -654,8 +656,8 @@ pub(super) async fn create_export(
 
     let built_quizzes2 = quizzes2_build.is_some();
     let export = match (quizzes2_build, &ctx) {
-        (Some((qid, src, prep)), MigContext::Course(c)) => {
-            quizzes2_build_assignment(&call, export, settings_yaml_entries, c.id, c.root_account_id, qid, &src, &prep)
+        (Some((qid, src, prep, failed)), MigContext::Course(c)) => {
+            quizzes2_build_assignment(&call, export, settings_yaml_entries, c.id, c.root_account_id, qid, &src, &prep, failed)
                 .await
                 .map_err(crate::api::Fallback::after_write)?
         }
@@ -746,6 +748,7 @@ async fn quizzes2_build_assignment(
     quiz_id: i64,
     src: &canvas_db::quizzes_store::Quizzes2Source,
     prep: &crate::routes::assignments::api_crud::Quizzes2Prep,
+    failed: Option<(Option<i64>, Option<i32>)>,
 ) -> Result<ContentExportRow, Fallback> {
     use crate::routes::assignments::api_crud::{Quizzes2Assignment, create_quizzes2_assignment};
     let pool = call.ctx.app.db.default_pool();
@@ -754,15 +757,22 @@ async fn quizzes2_build_assignment(
     db::update_content_export(pool, export.id, "exporting", export.settings.as_deref(), now).await?;
     db::reset_or_create_progress(pool, "ContentExport", export.id, "content_export", me_id, "running", now).await?;
 
-    let group_id = canvas_db::assignments_store::find_or_create_available_assignment_group(
-        pool,
-        course_id,
-        Some(root_account_id),
-        "Migrated Quizzes",
-        "Migrated Quiz",
-        now,
-    )
-    .await?;
+    // `assignment_group(failed_assignment)`: the failed assignment's group, if any
+    let (failed_group, position) = failed.unwrap_or((None, None));
+    let group_id = match failed_group {
+        Some(g) => g,
+        None => {
+            canvas_db::assignments_store::find_or_create_available_assignment_group(
+                pool,
+                course_id,
+                Some(root_account_id),
+                "Migrated Quizzes",
+                "Migrated Quiz",
+                now,
+            )
+            .await?
+        }
+    };
     let quiz_type = match src.quiz_type.as_deref() {
         Some("survey") => "ungraded_survey",
         Some("graded_survey") => "graded_survey",
@@ -786,6 +796,7 @@ async fn quizzes2_build_assignment(
             unlock_at: src.unlock_at,
             lock_at: src.lock_at,
             assignment_group_id: group_id,
+            position,
             workflow_state: "migrating",
             settings_json: &settings_json,
         },
@@ -912,7 +923,7 @@ async fn update_action(call: Call, course_id_raw: String, id_raw: String) -> Out
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(mut export) =
         db::find_content_export_in_context(pool, "Course", course.id, id, false, true).await?
@@ -1012,7 +1023,7 @@ async fn fail_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) ->
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = find_param(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(mut export) =
         db::find_content_export_in_context(pool, ctx.context_type(), ctx.id(), id, false, false)
@@ -1188,7 +1199,7 @@ async fn web_show_action(call: Call, course_id_raw: String, id_raw: String) -> O
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = where_param(&id_raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(export) =
         db::find_visible_content_export_for_web(pool, "Course", course.id, me_id, true, id).await?
@@ -1325,7 +1336,7 @@ async fn web_destroy_action(call: Call, course_id_raw: String, id_raw: String) -
         return Ok(unauthorized(&call));
     }
 
-    let id = parse_id(&id_raw)?;
+    let id = where_param(&id_raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(export) =
         db::find_visible_content_export_for_web(pool, "Course", course.id, me_id, true, id).await?
@@ -1335,8 +1346,9 @@ async fn web_destroy_action(call: Call, course_id_raw: String, id_raw: String) -
             json!({ "errors": { "base": "Export does not exist" } }),
         )));
     };
-    if export.attachment_id.is_some() {
-        return Err(Fallback("content_export destroy with attachment"));
+    // `ContentExport#destroy`: `attachment&.destroy_permanently_plus`, then `save!`
+    if let Some(att_id) = export.attachment_id {
+        crate::routes::files::purge_generated_attachment(&call, att_id).await?;
     }
     let now = call.ctx.clock.now_naive();
     db::update_content_export(pool, export.id, "deleted", export.settings.as_deref(), now).await?;
@@ -1374,7 +1386,7 @@ async fn web_user_find_action(call: Call, id_raw: String, destroy: bool) -> Outc
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let id = parse_id(&id_raw)?;
+    let id = where_param(&id_raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(export) = db::find_visible_content_export_for_web(pool, "User", me_id, me_id, false, id).await? else {
         return Ok(call.error(ApiError::Json(
@@ -1385,8 +1397,9 @@ async fn web_user_find_action(call: Call, id_raw: String, destroy: bool) -> Outc
     if !destroy {
         return render_web_export(&call, &perm, &export).await;
     }
-    if export.attachment_id.is_some() {
-        return Err(Fallback("content_export destroy with attachment"));
+    // `ContentExport#destroy`: `attachment&.destroy_permanently_plus`, then `save!`
+    if let Some(att_id) = export.attachment_id {
+        crate::routes::files::purge_generated_attachment(&call, att_id).await?;
     }
     let now = call.ctx.clock.now_naive();
     db::update_content_export(pool, export.id, "deleted", export.settings.as_deref(), now).await?;

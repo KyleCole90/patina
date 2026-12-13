@@ -24,7 +24,6 @@ use std::collections::BTreeSet;
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, RubyValue, Value as YVal};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::migrations_rows::{self as db, ContentMigrationRow, MigrationCourseRow};
@@ -159,52 +158,39 @@ pub(crate) fn bad_request_msg(call: &Call, msg: impl Into<String>) -> Response {
     ))
 }
 
+/// An API action's `render status: ...` with no JSON template:
+/// `ActionView::MissingTemplate`, rescued at :info by
+/// `rescue_expected_error_type`, so `rescue_action_in_api` adds no report id.
+pub(crate) fn missing_template_api(call: &Call) -> Response {
+    let body = json!({ "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }] });
+    call.error(ApiError::Json(StatusCode::INTERNAL_SERVER_ERROR, body))
+}
+
 pub(crate) fn strip_json(raw: &str) -> &str {
     raw.strip_suffix(".json").unwrap_or(raw)
 }
 
-pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let clean = strip_json(raw);
-    let Some(id) = GlobalId::parse(clean).map(|g| g.0).or_else(|| crate::api::find::no_row(clean)) else {
-        return Err(Fallback("non-numeric id"));
-    };
-    Ok(id)
+/// `scope.find(params[...])`'s id: [`crate::api::find::NO_ROW`] when no row
+/// can match.
+pub(crate) fn find_param(raw: &str) -> Result<i64, Fallback> {
+    Ok(crate::api::find::find_id(strip_json(raw))?.unwrap_or(crate::api::find::NO_ROW))
 }
 
-pub(crate) fn parse_id_or_self(raw: &str, me: Option<i64>) -> Result<i64, Fallback> {
-    let clean = strip_json(raw);
-    if clean == "self" {
-        return me.ok_or(Fallback("self without user"));
-    }
-    parse_id(clean)
-}
-
-pub(crate) fn parse_course_param(raw: &str) -> CourseRef<'_> {
-    let clean = strip_json(raw);
-    if let Some(sis) = clean.strip_prefix("sis_course_id:") {
-        CourseRef::Sis(sis)
-    } else {
-        CourseRef::Raw(clean)
-    }
-}
-
-pub(crate) enum CourseRef<'a> {
-    Sis(&'a str),
-    Raw(&'a str),
+/// `scope.where(id: params[...])`'s id: [`crate::api::find::NO_ROW`] when no
+/// row can match.
+pub(crate) fn where_param(raw: &str) -> i64 {
+    crate::api::find::where_id(strip_json(raw)).unwrap_or(crate::api::find::NO_ROW)
 }
 
 pub(crate) async fn resolve_course(
     call: &Call,
     raw: &str,
 ) -> Result<Option<MigrationCourseRow>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    match parse_course_param(raw) {
-        CourseRef::Sis(sis) => Ok(db::course_by_sis_id(pool, call.ctx.domain_root_account.id, sis).await?),
-        CourseRef::Raw(clean) => {
-            let id = parse_id(clean)?;
-            Ok(db::course_by_id(pool, id).await?)
-        }
-    }
+    // `api_find(Course, raw)`
+    let Some(id) = crate::api::find::course_id(call, strip_json(raw)).await? else {
+        return Ok(None);
+    };
+    Ok(db::course_by_id(call.ctx.app.db.default_pool(), id).await?)
 }
 
 pub(crate) fn iso8601(t: NaiveDateTime) -> String {
@@ -396,11 +382,8 @@ pub(crate) async fn load_context(
             .filter(|c| c.workflow_state != "deleted")
             .map(MigContext::Course)),
         "Account" => {
-            let clean = strip_json(raw_id);
-            let id = if clean == "self" {
-                call.ctx.domain_root_account.id
-            } else {
-                parse_id(clean)?
+            let Some(id) = crate::api::find::account_id(&call.ctx, strip_json(raw_id)).await? else {
+                return Ok(None);
             };
             Ok(db::account_by_id(pool, id)
                 .await?
@@ -408,14 +391,19 @@ pub(crate) async fn load_context(
                 .map(MigContext::Account))
         }
         "Group" => {
-            let id = parse_id(raw_id)?;
+            let Some(id) = crate::api::find::group_id(&call.ctx, strip_json(raw_id)).await? else {
+                return Ok(None);
+            };
             Ok(db::group_by_id(pool, id)
                 .await?
                 .filter(|g| g.workflow_state != "deleted")
                 .map(MigContext::Group))
         }
         "User" => {
-            let id = parse_id_or_self(raw_id, me)?;
+            let root = call.ctx.domain_root_account.id;
+            let Some(id) = crate::api::find::user_id(pool, root, me, strip_json(raw_id)).await? else {
+                return Ok(None);
+            };
             Ok(db::user_by_id(pool, id)
                 .await?
                 .filter(|u| u.workflow_state != "deleted")
