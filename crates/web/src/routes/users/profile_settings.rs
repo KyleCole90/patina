@@ -21,23 +21,32 @@ use canvas_serializers::{Need, Rows, Unported, View};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
+use crate::redirect::html_escape as html_esc;
+use crate::routes::inbox::address_book::{AddressBook, CommonContexts};
 use crate::api::Fallback;
 use crate::page::error_pages::ErrorAt;
 use crate::page::{self, Crumb, Page, Req, Shell, assets, nav};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::settings_data::{CROWDSOURCED_LOCALES, LOCALES, TIME_ZONES};
 
+/// Resolve only static template text. A user's name, email or service
+/// description can itself contain translation delimiters.
+fn translated(locale: &str, template: &'static str) -> String {
+    crate::i18n::resolve(template, locale).expect("valid profile translation markers")
+}
+
 pub async fn settings(State(app): State<AppState>, req: Request) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| settings_page(r, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| settings_page(r, headers)).await
 }
 
 pub async fn profile_show_self(State(app): State<AppState>, req: Request) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| profile_show_self_page(r, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| profile_show_self_page(r, headers)).await
 }
 
-async fn profile_show_self_page(req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn profile_show_self_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return super::reject_student_view_page(&req, &shell, &headers).await;
@@ -58,7 +67,8 @@ pub async fn profile_show_about(
 }
 
 /// `GET /about/:id` (`ProfileController#show` with `params[:id]`).
-async fn about_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn about_page(mut req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let pool = req.ctx.app.db.default_pool();
     // `require_user_for_private_profile`: `api_find(User, id)`, before any login check
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
@@ -84,24 +94,51 @@ async fn about_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) ->
 /// `ProfileController#show` for another user: `profile_data` without the
 /// owner's edit permissions, so no `ENV.PROFILE` and a read-only form.
 async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsUserRow) -> Result<Response, Fallback> {
-    let form = other_profile_form(&req, &shell, &target, false, None).await?;
+    let Some(common) = profile_contexts(&req, &shell, target.id).await? else {
+        // `render :unauthorized` is the profile's own template, with HTTP 200.
+        let page = Page {
+            title: Some("Private profile".into()),
+            js_env_from_view: true,
+            active_tab: Some("profile".into()),
+            content: "<div class=\"container\">\n  <div class=\"row\">\n    <div class=\"span12\">This profile is private.</div>\n  </div>\n</div>\n".into(),
+            ..Page::default()
+        };
+        return page::render(&req, &shell, page).await;
+    };
+    let form = render_other_profile_form(&req, &shell, &target, common, None).await?;
     let tid = target.id;
     let short_name = target.short_name.clone().or_else(|| target.name.clone()).unwrap_or_default();
     let mut main = String::with_capacity(form.len() + 256);
     main.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
+    if shell.avatars_enabled {
+        let reported = req.ctx.session.as_ref().is_some_and(|s| s.reported_avatars.contains(&tid));
+        let (url, alt) = if reported {
+            ("/images/messages/avatar-50.png".into(), "")
+        } else {
+            let pool = req.ctx.app.db.default_pool();
+            let profile = canvas_db::users::profile(pool, tid).await?.ok_or(Fallback::NOT_FOUND)?;
+            let email = canvas_db::users::email(pool, tid).await?;
+            let url = Shell::avatar_url_for(&req, &shell.root, &shell.root_settings, true, &profile, email.as_deref()).await?;
+            (url, short_name.as_str())
+        };
+        let _ = writeln!(main,
+            "<div class=\"image-block-image profile-avatar-wrapper\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({});width: 128px;height: 128px\"><span class=\"screenreader-only\">{}</span></span>\n</div>",
+            html_esc(&url), html_esc(alt),
+        );
+    }
     main.push_str(&form);
     main.push_str("    </div>\n    <div  class=\"button-area-block\">\n    </div>\n  </div>\n");
-    let content = profile_page_html(&main);
+    let content = profile_page_html(&main, &shell.locale);
 
     let mut env = Map::new();
     env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
     let crumbs = if shell.flag(page::Owner::Root, "instui_nav") {
         vec![
             Crumb::link(short_name, format!("/about/{tid}")),
-            Crumb::text("Profile"),
+            Crumb::text(crate::i18n::t_inferred(&shell.locale, "Profile", &[])),
         ]
     } else {
-        vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{tid}"))]
+        vec![Crumb::link(crate::i18n::t(&shell.locale, "profile.crumbs.settings_frd", "%{user}'s Profile", &[("user", &short_name)]), format!("/about/{tid}"))]
     };
     let page = Page {
         title: Some("User Profile".into()),
@@ -119,37 +156,9 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
     page::render(&req, &shell, page).await
 }
 
-/// `shared/_profile_form` for another user (`profile_data` without edit
-/// rights), from `<form>` to `</form>`: profile#show and the course roster's
-/// profiles page (`context/new_roster_user`) both render it.
-/// `avatars_ok`: the caller renders the avatar block (`service_enabled?(:avatars)`).
-pub(crate) async fn other_profile_form(
-    req: &Req,
-    shell: &Shell,
-    target: &db::ProfileSettingsUserRow,
-    avatars_ok: bool,
-    message_course: Option<i64>,
-) -> Result<String, Fallback> {
-    use crate::routes::inbox::address_book::AddressBook;
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
-    if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
-        return Err(Fallback("profile#show non-default locale"));
-    }
-    if !avatars_ok && service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
-        return Err(Fallback("profile#show avatar block"));
-    }
-    let root_settings = &shell.root_settings;
+async fn profile_contexts(req: &Req, shell: &Shell, tid: i64) -> Result<Option<CommonContexts>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
-    let tid = target.id;
-    let now = req.ctx.clock.now_naive();
-    // `user.user_services.visible`, filtered by feature/service
-    if db::list_user_services(pool, tid, None, true).await?.iter().any(|_| true) {
-        return Err(Fallback("profile#show visible user_services"));
-    }
-
     // `viewer.address_book.known_user(profile_owner)` and its commonality
     let call = crate::api::Call {
         ctx: req.ctx.clone(),
@@ -159,30 +168,52 @@ pub(crate) async fn other_profile_form(
     };
     let mut ab = AddressBook::load(&call, me, &[], &[]).await?;
     let known = ab.load_messageable_users(pool, &[tid], None, None, true).await?;
-    let Some(entry) = known.into_iter().find(|e| e.user.id == tid) else {
-        return Err(Fallback("profile#show unknown user"));
-    };
-    let course_ids: Vec<i64> = entry.common.courses.keys().copied().filter(|&c| c != 0).collect();
-    let group_ids: Vec<i64> = entry.common.groups.keys().copied().collect();
-    // `Course.active.where(id:)` / `Group.active.collaborative` have no ORDER BY
-    if course_ids.len() > 1 || group_ids.len() > 1 {
-        return Err(Fallback("profile#show several common contexts"));
-    }
+    Ok(known.into_iter().find(|e| e.user.id == tid).map(|e| e.common))
+}
+
+/// `shared/_profile_form` for another user (`profile_data` without edit
+/// rights), from `<form>` to `</form>`: profile#show and the course roster's
+/// profiles page (`context/new_roster_user`) both render it.
+/// The roster caller renders its own avatar block.
+pub(crate) async fn other_profile_form(
+    req: &Req,
+    shell: &Shell,
+    target: &db::ProfileSettingsUserRow,
+    _avatars_ok: bool,
+    message_course: Option<i64>,
+) -> Result<String, Fallback> {
+    let common = profile_contexts(req, shell, target.id).await?.unwrap_or_else(CommonContexts::empty);
+    render_other_profile_form(req, shell, target, common, message_course).await
+}
+
+async fn render_other_profile_form(
+    req: &Req,
+    shell: &Shell,
+    target: &db::ProfileSettingsUserRow,
+    common: CommonContexts,
+    message_course: Option<i64>,
+) -> Result<String, Fallback> {
+    let l = shell.locale.as_str();
+    let root_settings = &shell.root_settings;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let tid = target.id;
+    let now = req.ctx.clock.now_naive();
+    let services = profile_services(&req.ctx, tid, true, shell.root.allowed_services.as_deref()).await?;
+
+    let course_ids: Vec<i64> = common.courses.keys().copied().filter(|&c| c != 0).collect();
+    let group_ids: Vec<i64> = common.groups.keys().copied().collect();
     // Course links use HostUrl.context_host. Group links use the request origin.
     // (Rails drops the port: `X-Canvas-Test-Host: h:1234` gives `http://h`)
     let context_origin = format!("http://{}", req.test_host.as_deref().map_or("localhost", |h| h.split(':').next().unwrap_or(h)));
     let mut contexts: Vec<(String, String, String)> = Vec::new();
-    for cid in &course_ids {
-        if let Some(name) = db::active_course_name(pool, *cid).await? {
-            let roles: Vec<&str> = entry.common.courses[cid].iter().map(|t| readable_enrollment_type(t)).collect();
-            contexts.push((roles.join(", "), format!("{context_origin}/courses/{cid}"), name));
-        }
+    for (cid, name) in db::active_course_names(pool, &course_ids).await? {
+        let roles: Vec<String> = common.courses[&cid].iter().map(|t| readable_enrollment_type(&shell.locale, t)).collect();
+        contexts.push((roles.join(", "), format!("{context_origin}/courses/{cid}"), name));
     }
-    for gid in &group_ids {
-        if let Some(name) = db::active_collaborative_group_name(pool, *gid).await? {
-            let roles = entry.common.groups[gid].join(", ");
-            contexts.push((roles, format!("{}/groups/{gid}", req.base_url()), name));
-        }
+    for (gid, name) in db::active_collaborative_group_names(pool, &group_ids).await? {
+        let role = crate::i18n::t(&shell.locale, "group.memeber", "Member", &[]);
+        contexts.push((role, format!("{}/groups/{gid}", req.base_url()), name));
     }
 
     // viewer rights: `:remove_avatar` on the owner, `current_user_is_account_admin`
@@ -253,9 +284,11 @@ pub(crate) async fn other_profile_form(
     o.push_str("  <div class=\"content-block\">\n    <div class=\"profileContent__Block\">\n");
     let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} {pron_html}</h2>\n        <h2 class=\"show-if-editing\">{name} {pron_html}</h2>\n");
     if can_change_pronunciation {
+        let text_name_pronunciation = translated(l, r#"⟦shared.profile_form.name_pronunciation_label⟧Name Pronunciation⟦/⟧"#);
+        let text_pronunciation_tip = translated(l, r#"⟦shared.profile_form.name_pronunciation_label_tip⟧To confirm the correct pronunciation of your name, enter a phonetic pronunciation.⟦/⟧"#);
         let _ = write!(
             o,
-            "        <p class=\"show-if-editing\">\n          <label class=\"ic-Label\">Name Pronunciation\n            <input id=\"name_pronunciation_input\" class=\"ic-Input\" type=\"text\" name=\"user_profile[pronunciation]\" value=\"{}\">\n          </label>\n          <span class=\"profile-tip\">To confirm the correct pronunciation of your name, enter a phonetic pronunciation.</span>\n        </p>\n",
+            "        <p class=\"show-if-editing\">\n          <label class=\"ic-Label\">{text_name_pronunciation}\n            <input id=\"name_pronunciation_input\" class=\"ic-Input\" type=\"text\" name=\"user_profile[pronunciation]\" value=\"{}\">\n          </label>\n          <span class=\"profile-tip\">{text_pronunciation_tip}</span>\n        </p>\n",
             html_esc(pronunciation.unwrap_or("")),
         );
     }
@@ -272,53 +305,49 @@ pub(crate) async fn other_profile_form(
         "      <div class=\"profileDetails\">\n        <span class=\"hide-if-editing\">{title}</span>\n          <span class=\"show-if-editing\">{title}</span>\n      </div>\n"
     );
     if can_remove_avatar {
+        let text_remove_avatar_picture = translated(l, r#"⟦⟧Remove avatar picture⟦/⟧"#);
         let _ = write!(
             o,
-            "          <a id=\"remove_avatar_link\" href=\"{}/images/users/{tid}\">Remove avatar picture</a>\n",
+            "          <a id=\"remove_avatar_link\" href=\"{}/images/users/{tid}\">{text_remove_avatar_picture}</a>\n",
             req.base_url()
         );
     } else if !req.ctx.session.as_ref().is_some_and(|s| s.reported_avatars.contains(&tid)) {
+        let text_report_inappropriate_picture = translated(l, r#"⟦⟧Report inappropriate picture⟦/⟧"#);
         let _ = write!(
             o,
-            "          <a id=\"report_avatar_link\" href=\"{}/images/users/{tid}/report\">Report inappropriate picture</a>\n",
+            "          <a id=\"report_avatar_link\" href=\"{}/images/users/{tid}/report\">{text_report_inappropriate_picture}</a>\n",
             req.base_url()
         );
     } else {
-        o.push_str("          <div id=\"avatar_is_reported\">This image has been reported.</div>\n");
+        o.push_str(&translated(l, "          <div id=\"avatar_is_reported\">⟦⟧This image has been reported.⟦/⟧</div>\n"));
     }
     if show_pronunciation {
-        o.push_str("        <div class=\"hide-if-editing\">\n          <h3 class=\"profileHeader\">Name Pronunciation</h3>\n");
+        o.push_str(&translated(l, "        <div class=\"hide-if-editing\">\n          <h3 class=\"profileHeader\">⟦shared.profile_form.name_pronunciation⟧Name Pronunciation⟦/⟧</h3>\n"));
         match pronunciation.filter(|p| !p.trim().is_empty()) {
             Some(p) => {
                 let _ = write!(o, "            <p id=\"name_pronunciation\">{}</p>\n", html_esc(p));
             }
-            None => o.push_str("            <p id=\"name_pronunciation_empty_message\">No name pronunciation provided</p>\n"),
+            None => o.push_str(&translated(l, "            <p id=\"name_pronunciation_empty_message\">⟦shared.profile_form.no_name_pronunciation⟧No name pronunciation provided⟦/⟧</p>\n")),
         }
         o.push_str("        </div>\n");
     }
-    o.push_str("      <div class=\"show-if-editing edit-contact-methods\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <p>No registered services, you can add some on the <a href=\"/profile/settings\">settings</a> page.</p>\n      </div>\n");
-    o.push_str("      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <ul class=\"social-links\">\n");
-    if is_account_admin {
-        let full_name = target.name.clone().unwrap_or_default();
-        // message_user_path leaves the name raw until the view HTML-escapes the link.
+    let message_url = is_account_admin.then(|| {
+        // message_user_path leaves the name raw until profile_contacts escapes the link.
         let context = message_course.map(|c| format!("course_{c}")).unwrap_or_default();
-        let _ = write!(
-            o,
-            "              <li><a href=\"{}\" class=\"social hide-text message\" title=\"Message\" data-tooltip>Message {name} in Canvas</a></li>\n",
-            html_esc(&format!("/conversations?context_id={context}&user_id={tid}&user_name={full_name}"))
-        );
-    }
-    o.push_str("          </ul>\n      </div>\n");
-    o.push_str("      <div>\n        <div class=\"hide-if-editing\">\n          <h3 id=\"profile_bio_label\" class=\"profileHeader\">Biography</h3>\n");
+        let full_name = target.name.as_deref().unwrap_or_default();
+        format!("/conversations?context_id={context}&user_id={tid}&user_name={full_name}")
+    });
+    profile_contacts(&mut o, l, target, &short_name, &services, message_url.as_deref(), false);
+    o.push_str(&translated(l, "      <div>\n        <div class=\"hide-if-editing\">\n          <h3 id=\"profile_bio_label\" class=\"profileHeader\">⟦shared.profile_form.bio⟧Biography⟦/⟧</h3>\n"));
     match bio.as_deref().filter(|b| !b.is_empty()) {
         Some(b) => {
-            let formatted = format_message_plain(b).ok_or(Fallback("profile#show bio with links"))?;
+            let formatted = crate::user_content::format_message(b, l);
             let _ = write!(o, "            <div id=\"biography\">{formatted}</div>\n");
         }
-        None => o.push_str("            <p id=\"biography_empty_message\">No biography has been added</p>\n"),
+        None => o.push_str(&translated(l, "            <p id=\"biography_empty_message\">⟦shared.profile_form.user_has_no_bio⟧No biography has been added⟦/⟧</p>\n")),
     }
     o.push_str("        </div>\n      </div>\n");
-    o.push_str("      <div>\n          <div class=\"hide-if-editing\">\n            <h3 class=\"profileHeader\">Enrollments</h3>\n              <ul>\n");
+    o.push_str(&translated(l, "      <div>\n          <div class=\"hide-if-editing\">\n            <h3 class=\"profileHeader\">⟦shared.profile_form.user_enrolled⟧Enrollments⟦/⟧</h3>\n              <ul>\n"));
     for (roles, url, cname) in &contexts {
         let _ = write!(
             o,
@@ -331,7 +360,7 @@ pub(crate) async fn other_profile_form(
     o.push_str("              </ul>\n          </div>\n      </div>\n");
     let mut link_list = String::new();
     if links.is_empty() {
-        link_list.push_str("            <p id=\"links_empty_message\">No links have been added</p>\n");
+        link_list.push_str(&translated(l, "            <p id=\"links_empty_message\">⟦shared.profile_form.no_links⟧No links have been added⟦/⟧</p>\n"));
     } else {
         link_list.push_str("            <ul class=\"profileLink\">\n");
         for l in &links {
@@ -344,23 +373,25 @@ pub(crate) async fn other_profile_form(
         }
         link_list.push_str("            </ul>\n");
     }
+    let text_links = translated(l, r#"⟦shared.profile_form.links⟧Links⟦/⟧"#);
     let _ = write!(
         o,
-        "      <div class=\"profile_links\">\n        <h3 class=\"profileHeader\">Links</h3>\n        <div class=\"hide-if-editing\">\n{link_list}        </div>\n          <div class=\"show-if-editing\">\n{link_list}          </div>\n      </div>\n"
+        "      <div class=\"profile_links\">\n        <h3 class=\"profileHeader\">{text_links}</h3>\n        <div class=\"hide-if-editing\">\n{link_list}        </div>\n          <div class=\"show-if-editing\">\n{link_list}          </div>\n      </div>\n"
     );
     o.push_str("    </div>\n  </div>\n</form>\n");
     Ok(o)
 }
 
 /// `Enrollment.readable_type`.
-fn readable_enrollment_type(t: &str) -> &'static str {
-    match t {
+pub(super) fn readable_enrollment_type(locale: &str, t: &str) -> String {
+    let role = match t {
         "TeacherEnrollment" => "Teacher",
         "TaEnrollment" => "TA",
         "DesignerEnrollment" => "Designer",
         "ObserverEnrollment" => "Observer",
         _ => "Student",
-    }
+    };
+    crate::i18n::t(locale, &format!("enrollment.roles.{}", role.to_ascii_lowercase()), role, &[])
 }
 
 /// `ProfileController#show` for the current user (`profile/show.html.erb`
@@ -376,12 +407,6 @@ pub(crate) struct OwnProfile {
 }
 
 pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProfile, Fallback> {
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
-    if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
-        return Err(Fallback("profile#show non-default locale"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let root_id = shell.root.id;
@@ -390,10 +415,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
         return Err(Fallback::NOT_FOUND);
     };
     let pseudonyms = db::list_active_pseudonyms_for_settings(pool, me).await?;
-    // `user.user_services` (all of them, for the owner)
-    if !db::list_user_services(pool, me, None, false).await?.is_empty() {
-        return Err(Fallback("profile#show user_services"));
-    }
+    let services = profile_services(&req.ctx, me, false, shell.root.allowed_services.as_deref()).await?;
     let need = Need { users: vec![me], viewer: Some(me), ..Need::default() };
     let rows = Rows::load(pool, &need, root_id).await?;
     let mut pscope = rows.policy_scope(Some(me), root_id);
@@ -452,7 +474,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
         Some(pr) => db::user_profile_links(pool, pr.id).await?,
         None => Vec::new(),
     };
-    profile.insert("user_services".into(), json!([]));
+    profile.insert("user_services".into(), services_json(&services));
     profile.insert(
         "links".into(),
         Value::Array(links.iter().map(|l| json!({ "url": l.url, "title": l.title })).collect()),
@@ -502,6 +524,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
         title: title.as_deref(),
         bio: bio.as_deref(),
         pronunciation: pronunciation.as_deref(),
+        services: &services,
         links: &links,
         ed: &ed,
         can_manage_root,
@@ -523,14 +546,14 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
     }
     let folder_id = db::get_or_create_profile_pics_folder(pool, me, shell.root.id, now).await?;
     env.insert("folder_id".into(), json!(folder_id));
-    let content = profile_page_html(&main_html);
+    let content = profile_page_html(&main_html, &shell.locale);
     let crumbs = if shell.flag(page::Owner::Root, "instui_nav") {
         vec![
             Crumb::link(short_name, format!("/about/{me}")),
-            Crumb::text("Profile"),
+            Crumb::text(crate::i18n::t_inferred(&shell.locale, "Profile", &[])),
         ]
     } else {
-        vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{me}"))]
+        vec![Crumb::link(crate::i18n::t(&shell.locale, "profile.crumbs.settings_frd", "%{user}'s Profile", &[("user", &short_name)]), format!("/about/{me}"))]
     };
     let page = Page {
         // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
@@ -561,6 +584,7 @@ struct ProfileHtml<'a> {
     title: Option<&'a str>,
     bio: Option<&'a str>,
     pronunciation: Option<&'a str>,
+    services: &'a [db::UserServiceRow],
     links: &'a [db::UserProfileLinkRow],
     ed: &'a DetailsEditable,
     can_manage_root: bool,
@@ -604,9 +628,9 @@ fn render_profile_pronouns_select(
         opts.push(up.to_string());
     }
     let dis = if disabled { " disabled=\"disabled\"" } else { "" };
-    o.push_str("        <label for=\"pronouns\"class=\"show-if-editing ic-Label\">Pronouns</label>\n        <select name=\"pronouns\" id=\"pronouns\" class=\"show-if-editing\"");
+    o.push_str(&translated(l, "        <label for=\"pronouns\"class=\"show-if-editing ic-Label\">⟦⟧Pronouns⟦/⟧</label>\n        <select name=\"pronouns\" id=\"pronouns\" class=\"show-if-editing\""));
     o.push_str(dis);
-    o.push_str("><option value=\"\">None</option>");
+    o.push_str(&translated(l, "><option value=\"\">⟦⟧None⟦/⟧</option>"));
     for opt in opts {
         let sel = if user_pronouns == Some(opt.as_str()) {
             " selected=\"selected\""
@@ -620,12 +644,14 @@ fn render_profile_pronouns_select(
 }
 
 /// `profile/profile.html.erb` around `shared/_profile_main`.
-fn profile_page_html(main: &str) -> String {
-    format!("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n{main}  </div>\n</div>\n")
+fn profile_page_html(main: &str, l: &str) -> String {
+    let heading = html_esc(&crate::i18n::t_inferred(l, "User Profile", &[]));
+    format!("<div class=\"ic-Profile-layout\">\n  <h1>{heading}</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n{main}  </div>\n</div>\n")
 }
 
 /// `shared/_profile_main` for the owner, legacy view.
 fn profile_main_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
+    let l = h.shell.locale.as_str();
     let root_settings = &h.shell.root_settings;
     let name = html_esc(h.short_name);
     let pron = h.pronouns.map(|p| format!("<i>({})</i>", html_esc(p))).unwrap_or_default();
@@ -636,9 +662,13 @@ fn profile_main_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
         let av = html_esc(&h.shell.avatar_url);
         o.push_str("        <div class=\"image-block-image profile-avatar-wrapper\">\n");
         if h.ed.avatar {
+            let change_picture = html_esc(&crate::i18n::t_inferred(
+                l, "Click to change profile picture for %{display_name}", &[("display_name", h.short_name)],
+            ));
+            let text_edit_profile_picture = translated(l, r#"⟦⟧Edit Profile Picture⟦/⟧"#);
             let _ = write!(
                 o,
-                "            <span class=\"fs-exclude avatar profile_pic_link\" style=\"background-image: url({av});width: 128px;height: 128px\"><span class=\"screenreader-only\">{name}</span><i class=\"icon-edit\"></i></span>\n                <button id=\"profile-edit-link\" class=\"btn btn-small profile-edit-link\" aria-label=\"Click to change profile picture for {name}\">\n                    Edit Profile Picture\n                </button>\n                <div id=\"avatar-modal-mount\"></div>\n"
+                "            <span class=\"fs-exclude avatar profile_pic_link\" style=\"background-image: url({av});width: 128px;height: 128px\"><span class=\"screenreader-only\">{name}</span><i class=\"icon-edit\"></i></span>\n                <button id=\"profile-edit-link\" class=\"btn btn-small profile-edit-link\" aria-label=\"{change_picture}\">\n                    {text_edit_profile_picture}\n                </button>\n                <div id=\"avatar-modal-mount\"></div>\n"
             );
         } else {
             let _ = writeln!(
@@ -652,18 +682,22 @@ fn profile_main_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
     o.push_str("  <div class=\"content-block\">\n    <div class=\"profileContent__Block\">\n");
     let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} {pron}</h2>\n");
     if h.ed.name {
+        let text_name = translated(l, r#"⟦shared.profile_form.name⟧Name⟦/⟧"#);
+        let text_this_field_is_required = translated(l, r#"⟦shared.profile_form.is_required⟧This field is required⟦/⟧"#);
         let _ = write!(
             o,
-            "        <label class=\"show-if-editing ic-Label\">Name\n          <span aria-hidden=\"true\" title=\"This field is required\" class=\"required_symbol\"> *</span>\n          <input id=\"name_input\" class=\"ic-Input labeled-error\" type=\"text\" name=\"user[short_name]\" value=\"{name}\" required aria-required=\"true\">\n        </label>\n"
+            "        <label class=\"show-if-editing ic-Label\">{text_name}\n          <span aria-hidden=\"true\" title=\"{text_this_field_is_required}\" class=\"required_symbol\"> *</span>\n          <input id=\"name_input\" class=\"ic-Input labeled-error\" type=\"text\" name=\"user[short_name]\" value=\"{name}\" required aria-required=\"true\">\n        </label>\n"
         );
     } else {
         let _ = write!(o, "        <h2 class=\"show-if-editing\">{name} {pron}</h2>\n");
     }
     let show_pronunciation = root_settings.truthy("enable_name_pronunciation");
     if h.can_change_pronunciation {
+        let text_name_pronunciation = translated(l, r#"⟦shared.profile_form.name_pronunciation_label⟧Name Pronunciation⟦/⟧"#);
+        let text_pronunciation_tip = translated(l, r#"⟦shared.profile_form.name_pronunciation_label_tip⟧To confirm the correct pronunciation of your name, enter a phonetic pronunciation.⟦/⟧"#);
         let _ = write!(
             o,
-            "        <p class=\"show-if-editing\">\n          <label class=\"ic-Label\">Name Pronunciation\n            <input id=\"name_pronunciation_input\" class=\"ic-Input\" type=\"text\" name=\"user_profile[pronunciation]\" value=\"{}\">\n          </label>\n          <span class=\"profile-tip\">To confirm the correct pronunciation of your name, enter a phonetic pronunciation.</span>\n        </p>\n",
+            "        <p class=\"show-if-editing\">\n          <label class=\"ic-Label\">{text_name_pronunciation}\n            <input id=\"name_pronunciation_input\" class=\"ic-Input\" type=\"text\" name=\"user_profile[pronunciation]\" value=\"{}\">\n          </label>\n          <span class=\"profile-tip\">{text_pronunciation_tip}</span>\n        </p>\n",
             html_esc(h.pronunciation.unwrap_or("")),
         );
     }
@@ -674,49 +708,47 @@ fn profile_main_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
     o.push_str("      <div class=\"profileDetails\">\n");
     let _ = write!(o, "        <span class=\"hide-if-editing\">{title}</span>\n");
     if h.ed.title {
+        let text_title = translated(l, r#"⟦shared.profile_form.title⟧Title⟦/⟧"#);
         let _ = write!(
             o,
-            "          <label class=\"show-if-editing ic-Label\">Title\n            <input class=\"ic-Input labeled-error\" type=\"text\" name=\"user_profile[title]\" value=\"{title}\">\n          </label>\n"
+            "          <label class=\"show-if-editing ic-Label\">{text_title}\n            <input class=\"ic-Input labeled-error\" type=\"text\" name=\"user_profile[title]\" value=\"{title}\">\n          </label>\n"
         );
     } else {
         let _ = write!(o, "          <span class=\"show-if-editing\">{title}</span>\n");
     }
     o.push_str("      </div>\n");
     if show_pronunciation {
-        o.push_str("        <div class=\"hide-if-editing\">\n          <h3 class=\"profileHeader\">Name Pronunciation</h3>\n");
+        o.push_str(&translated(l, "        <div class=\"hide-if-editing\">\n          <h3 class=\"profileHeader\">⟦shared.profile_form.name_pronunciation⟧Name Pronunciation⟦/⟧</h3>\n"));
         match h.pronunciation.filter(|p| !p.trim().is_empty()) {
             Some(p) => {
                 let _ = write!(o, "            <p id=\"name_pronunciation\">{}</p>\n", html_esc(p));
             }
-            None => o.push_str("            <p id=\"name_pronunciation_empty_message\">No name pronunciation provided</p>\n"),
+            None => o.push_str(&translated(l, "            <p id=\"name_pronunciation_empty_message\">⟦shared.profile_form.no_name_pronunciation⟧No name pronunciation provided⟦/⟧</p>\n")),
         }
         o.push_str("        </div>\n");
     }
-    let no_services = "<p>No registered services, you can add some on the <a href=\"/profile/settings\">settings</a> page.</p>";
-    let _ = write!(
-        o,
-        "      <div class=\"show-if-editing edit-contact-methods\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          {no_services}\n      </div>\n      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          {no_services}\n      </div>\n"
-    );
-    o.push_str("      <div>\n        <div class=\"hide-if-editing\">\n          <h3 id=\"profile_bio_label\" class=\"profileHeader\">Biography</h3>\n");
+    profile_contacts(&mut o, l, h.user, h.short_name, h.services, None, true);
+    o.push_str(&translated(l, "      <div>\n        <div class=\"hide-if-editing\">\n          <h3 id=\"profile_bio_label\" class=\"profileHeader\">⟦shared.profile_form.bio⟧Biography⟦/⟧</h3>\n"));
     match h.bio.filter(|b| !b.is_empty()) {
         Some(b) => {
-            let formatted = format_message_plain(b).ok_or(Fallback("profile#show bio with links"))?;
+            let formatted = crate::user_content::format_message(b, l);
             let _ = write!(o, "            <div id=\"biography\">{formatted}</div>\n");
         }
-        None => o.push_str("            <p id=\"biography_empty_message\">No biography has been added</p>\n"),
+        None => o.push_str(&translated(l, "            <p id=\"biography_empty_message\">⟦shared.profile_form.user_has_no_bio⟧No biography has been added⟦/⟧</p>\n")),
     }
     o.push_str("        </div>\n");
     if h.ed.bio {
+        let text_biography = translated(l, r#"⟦shared.profile_form.bio⟧Biography⟦/⟧"#);
         let _ = write!(
             o,
-            "          <div class=\"show-if-editing\">\n            <label class=\"ic-Label\">Biography\n              <textarea class=\"ic-Input labeled-error\" id=\"profile_bio\" name=\"user_profile[bio]\" aria-labelledby=\"profile_bio_label\">{}</textarea>\n            </label>\n          </div>\n",
+            "          <div class=\"show-if-editing\">\n            <label class=\"ic-Label\">{text_biography}\n              <textarea class=\"ic-Input labeled-error\" id=\"profile_bio\" name=\"user_profile[bio]\" aria-labelledby=\"profile_bio_label\">{}</textarea>\n            </label>\n          </div>\n",
             html_esc(h.bio.unwrap_or(""))
         );
     }
     o.push_str("      </div>\n      <div>\n      </div>\n");
     let mut link_list = String::new();
     if h.links.is_empty() {
-        link_list.push_str("            <p id=\"links_empty_message\">No links have been added</p>\n");
+        link_list.push_str(&translated(l, "            <p id=\"links_empty_message\">⟦shared.profile_form.no_links⟧No links have been added⟦/⟧</p>\n"));
     } else {
         link_list.push_str("            <ul class=\"profileLink\">\n");
         for l in h.links {
@@ -729,24 +761,28 @@ fn profile_main_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
         }
         link_list.push_str("            </ul>\n");
     }
-    let _ = write!(o, "      <div class=\"profile_links\">\n        <h3 class=\"profileHeader\">Links</h3>\n        <div class=\"hide-if-editing\">\n{link_list}        </div>\n");
+    let text_links = translated(l, r#"⟦shared.profile_form.links⟧Links⟦/⟧"#);
+    let _ = write!(o, "      <div class=\"profile_links\">\n        <h3 class=\"profileHeader\">{text_links}</h3>\n        <div class=\"hide-if-editing\">\n{link_list}        </div>\n");
     if h.ed.links {
-        o.push_str("          <input type=\"hidden\" name=\"delete_links\" value=\"1\">\n          <div class=\"show-if-editing\">\n            <table id=\"edit_links_table\">\n              <thead>\n              <th scope=\"col\">Title</th>\n              <th></th>\n              <th scope=\"col\">URL</th>\n              </thead>\n              <tbody id=\"profile_link_fields\"></tbody>\n            </table>\n            <button data-event=\"addLinkField\" class=\"btn btn-small\">Add another link</button>\n          </div>\n");
+        o.push_str(&translated(l, "          <input type=\"hidden\" name=\"delete_links\" value=\"1\">\n          <div class=\"show-if-editing\">\n            <table id=\"edit_links_table\">\n              <thead>\n              <th scope=\"col\">⟦shared.profile_form.links_title⟧Title⟦/⟧</th>\n              <th></th>\n              <th scope=\"col\">⟦shared.profile_form.links_url⟧URL⟦/⟧</th>\n              </thead>\n              <tbody id=\"profile_link_fields\"></tbody>\n            </table>\n            <button data-event=\"addLinkField\" class=\"btn btn-small\">⟦shared.profile_form.add_link_field⟧Add another link⟦/⟧</button>\n          </div>\n"));
     } else {
         let _ = write!(o, "          <div class=\"show-if-editing\">\n{link_list}          </div>\n");
     }
     o.push_str("      </div>\n");
     if h.ed.profile {
-        o.push_str("        <div class=\"form-actions no-margin-bottom show-if-editing\">\n          <button data-event=\"cancelEditProfile\" class=\"btn\">Cancel</button>\n          <button class=\"btn btn-primary\">Save Profile</button>\n        </div>\n");
+        o.push_str(&translated(l, "        <div class=\"form-actions no-margin-bottom show-if-editing\">\n          <button data-event=\"cancelEditProfile\" class=\"btn\">⟦shared.profile_form.cancel⟧Cancel⟦/⟧</button>\n          <button class=\"btn btn-primary\">⟦shared.profile_form.save_profile⟧Save Profile⟦/⟧</button>\n        </div>\n"));
     }
     o.push_str("    </div>\n  </div>\n</form>\n    </div>\n    <div  class=\"button-area-block\">\n");
     if h.ed.profile && !h.can_manage_root {
-        o.push_str("        <button data-event=\"editProfile\" class=\"hide-if-editing Button \"><i class=\"icon-edit\"></i> Edit Profile</button>\n        <button data-event=\"cancelEditProfile\" class=\"show-if-editing Button\">\n            <i class=\"icon-edit\"></i>\n          Cancel Editing</button>\n");
+        o.push_str(&translated(l, "        <button data-event=\"editProfile\" class=\"hide-if-editing Button \"><i class=\"icon-edit\"></i> ⟦shared.profile_main.edit_profile⟧Edit Profile⟦/⟧</button>\n        <button data-event=\"cancelEditProfile\" class=\"show-if-editing Button\">\n            <i class=\"icon-edit\"></i>\n          ⟦shared.profile_main.cancel_editing⟧Cancel Editing⟦/⟧</button>\n"));
     } else if h.ed.profile {
         // the owner's own profile: no "Act as User" item
+        let text_edit_profile = translated(l, r#"⟦shared.profile_main.edit_profile⟧Edit Profile⟦/⟧"#);
+        let text_cancel_editing = translated(l, r#"⟦shared.profile_main.cancel_editing⟧Cancel Editing⟦/⟧"#);
+        let text_account_details = translated(l, r#"⟦shared.profile_main.links.user_account_details⟧Account Details⟦/⟧"#);
         let _ = write!(
             o,
-            "          <div class=\"al-dropdown__container\">\n            <a class=\"al-trigger btn\" role=\"button\" href=\"#\" id=\"profileDropdown\">\n              <i class=\"icon-more\" role=\"presentation\"></i>\n              <span class=\"screenreader-only\">More</span>\n            </a>\n            <ul aria-labeledby=\"profileDropdown\" class=\"al-options\" role=\"menu\" tabindex=\"0\" aria-hidden=\"true\" aria-expanded=\"false\" >\n              <li class=\"hide-if-editing\"><a data-event=\"editProfile\" role=\"menuitem\">Edit Profile</a></li>\n              <li class=\"show-if-editing\"><a data-event=\"cancelEditProfile\" role=\"menuitem\">Cancel Editing</a></li>\n              <li><a href=\"/users/{}\"role=\"menuitem\">Account Details</a></li>\n            </ul>\n          </div>\n",
+            "          <div class=\"al-dropdown__container\">\n            <a class=\"al-trigger btn\" role=\"button\" href=\"#\" id=\"profileDropdown\">\n              <i class=\"icon-more\" role=\"presentation\"></i>\n              <span class=\"screenreader-only\">More</span>\n            </a>\n            <ul aria-labeledby=\"profileDropdown\" class=\"al-options\" role=\"menu\" tabindex=\"0\" aria-hidden=\"true\" aria-expanded=\"false\" >\n              <li class=\"hide-if-editing\"><a data-event=\"editProfile\" role=\"menuitem\">{text_edit_profile}</a></li>\n              <li class=\"show-if-editing\"><a data-event=\"cancelEditProfile\" role=\"menuitem\">{text_cancel_editing}</a></li>\n              <li><a href=\"/users/{}\"role=\"menuitem\">{text_account_details}</a></li>\n            </ul>\n          </div>\n",
             h.user.id
         );
     }
@@ -763,65 +799,164 @@ fn add_uri_scheme_name(url: &str) -> String {
     if has_scheme { url.to_string() } else { format!("http://{url}") }
 }
 
-/// Text twitter-text might linkify (`format_message` would add `<a>` tags).
-fn may_contain_url(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    if lower.contains("://") || lower.contains("www.") || !s.is_ascii() {
-        return true;
-    }
-    let b = lower.as_bytes();
-    (1..b.len().saturating_sub(1))
-        .any(|i| b[i] == b'.' && b[i - 1].is_ascii_alphanumeric() && b[i + 1].is_ascii_alphanumeric())
+pub(super) async fn service_available(ctx: &crate::ctx::Ctx, name: &str) -> Result<bool, Fallback> {
+    let root = canvas_db::accounts::layout(ctx.app.db.default_pool(), ctx.domain_root_account.id)
+        .await?.ok_or(Fallback::NOT_FOUND)?;
+    let allowed = root.allowed_services.as_deref();
+    let settings = ServiceSettings::load(ctx, allowed).await?;
+    Ok(settings.enabled(allowed, name))
 }
 
-/// `HtmlTextHelper#format_message(text).first` for text with no links.
-fn format_message_plain(s: &str) -> Option<String> {
-    if may_contain_url(s) {
-        return None;
-    }
-    let msg = html_esc(s).replace("\r\n", "\n").replace('\n', "<br/>\r\n");
-    let mut lines: Vec<&str> = msg.split('\n').collect();
-    while lines.last() == Some(&"") {
-        lines.pop();
-    }
-    let clump = |q: &[&str]| {
-        format!(
-            "<div class='quoted_text_holder'><a href='#' class='show_quoted_text_link'>show quoted text</a><div class='quoted_text' style='display: none;'>{}</div></div>",
-            q.join("\n")
-        )
-    };
-    let mut out: Vec<String> = Vec::new();
-    let mut quote: Vec<&str> = Vec::new();
-    for line in lines {
-        if line.starts_with("&gt;") || line.starts_with('>') {
-            quote.push(line);
-        } else {
-            if !quote.is_empty() {
-                out.push(clump(&quote));
-                quote.clear();
+/// `feature_and_service_enabled?` for a user's registered services.
+struct ServiceSettings {
+    google_drive: bool,
+    diigo: bool,
+}
+
+impl ServiceSettings {
+    async fn load(ctx: &crate::ctx::Ctx, allowed: Option<&str>) -> Result<Self, Fallback> {
+        let pool = ctx.app.db.default_pool();
+        let mut services = Self { google_drive: false, diigo: false };
+        for name in ["google_drive", "diigo"] {
+            if !service_enabled(allowed, name) {
+                continue;
             }
-            out.push(line.to_string());
+            let Some(row) = canvas_db::accounts_ext_rows::find_plugin_setting(pool, name)
+                .await
+                .map_err(crate::api::raised::db_err)?
+            else {
+                continue;
+            };
+            if row.disabled == Some(true) || row.settings.is_none() {
+                continue;
+            }
+            if name == "diigo" {
+                services.diigo = true;
+            } else {
+                // PluginSetting marks a setting invalid if decryption failed.
+                let settings = Settings::parse(row.settings.as_deref());
+                services.google_drive = settings.str("client_secret_enc").is_none_or(|enc| {
+                    settings.str("client_secret_salt").is_some_and(|salt| {
+                        canvas_core::security::decrypt_password(enc, salt, "instructure_plugin_setting", &ctx.app.encryption_keys).is_some()
+                    })
+                });
+            }
+        }
+        Ok(services)
+    }
+
+    fn enabled(&self, allowed: Option<&str>, name: &str) -> bool {
+        match name {
+            "google_drive" => self.google_drive,
+            "diigo" => self.diigo,
+            "google_docs_previews" | "avatars" | "account_survey_notifications" => service_enabled(allowed, name),
+            _ => false,
         }
     }
-    if !quote.is_empty() {
-        out.push(clump(&quote));
-    }
-    Some(out.join("\n"))
 }
 
-fn html_esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
+fn service_link(s: &db::UserServiceRow) -> String {
+    match s.service.as_str() {
+        "google_drive" => "https://myaccount.google.com/?pli=1".into(),
+        "diigo" => format!("http://www.diigo.com/user/{}", s.service_user_name.as_deref().unwrap_or("")),
+        _ => "http://www.instructure.com".into(),
     }
-    out
+}
+
+fn service_title(name: &str) -> String {
+    name.split('_').map(|s| {
+        let mut chars = s.chars();
+        chars.next().map_or(String::new(), |first| first.to_ascii_uppercase().to_string() + chars.as_str())
+    }).collect::<Vec<_>>().join(" ")
+}
+
+pub(super) async fn profile_services(
+    ctx: &crate::ctx::Ctx,
+    user_id: i64,
+    visible_only: bool,
+    allowed: Option<&str>,
+) -> Result<Vec<db::UserServiceRow>, Fallback> {
+    let mut rows = db::list_user_services(ctx.app.db.default_pool(), user_id, None, visible_only).await?;
+    if !rows.is_empty() {
+        let services = ServiceSettings::load(ctx, allowed).await?;
+        rows.retain(|row| services.enabled(allowed, &row.service));
+    }
+    Ok(rows)
+}
+
+pub(super) fn services_json(rows: &[db::UserServiceRow]) -> Value {
+    Value::Array(rows.iter().map(|s| json!({
+        "service": s.service,
+        "visible": s.visible,
+        "service_user_link": service_link(s),
+    })).collect())
+}
+
+fn profile_contacts(
+    o: &mut String,
+    l: &str,
+    user: &db::ProfileSettingsUserRow,
+    name: &str,
+    services: &[db::UserServiceRow],
+    message_url: Option<&str>,
+    own: bool,
+) {
+    let empty = crate::i18n::t_wrapped(
+        l, "profile.you_have_no_services", "No registered services, you can add some on the *settings* page.",
+        &[("name", name)], &[r#"<a href="/profile/settings">\1</a>"#],
+    );
+    let message = html_esc(&crate::i18n::t(l, "shared.profile_form.message_title", "Message", &[]));
+    let contact = |service: &str| html_esc(&crate::i18n::t(
+        l, "shared.profile_form.service_contact", "contact %{user} with %{service}", &[("user", name), ("service", service)],
+    ));
+    o.push_str(&translated(l, r#"<div class="show-if-editing edit-contact-methods">
+        <h3 class="profileHeader">⟦profile.ways_to_contact_me⟧Contact⟦/⟧</h3>
+          "#));
+    if services.is_empty() {
+        let _ = write!(o, "<p>{empty}</p>");
+    } else {
+        o.push_str(&translated(l, r#"<ul class="social-links">
+          <li>
+            <label for="social_message" class="social hide-text message ic-Label" title="⟦shared.profile_form.message_title⟧Message⟦/⟧" data-tooltip>⟦shared.profile_form.message_me⟧message me in Canvas⟦/⟧</label>
+          </li>
+"#));
+        for s in services {
+            let service = &s.service;
+            let title = service_title(service);
+            let checked = if s.visible == Some(true) { r#" checked="checked""# } else { "" };
+            let _ = writeln!(o, r#"<li>
+                <label for="social_{service}" class="social hide-text {service} ic-Label" title="{title}" data-tooltip>{}</label>
+                <input class="ic-Input" type="hidden" value="0" name="user_services[{service}">
+                <input type="checkbox" name="user_services[{service}]" id="social_{service}" value="1"{checked} />
+              </li>"#, contact(&title));
+        }
+        o.push_str(&translated(l, r#"</ul>
+          <div class="social-instructions">
+            <p>
+              ⟦shared.profile_form.social_instructions⟧Check the contact methods you&#39;d like to be visible to others on your profile.⟦/⟧<br>
+              <a href="/profile/settings">⟦shared.profile_form.manage_settings⟧Manage Registered Services⟦/⟧</a>
+            </p>
+          </div>"#));
+    }
+    o.push_str(&translated(l, "\n      </div>\n      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">⟦shared.profile_form.ways_to_contact_user⟧Contact⟦/⟧</h3>\n          "));
+    if own && services.is_empty() {
+        let _ = write!(o, "<p>{empty}</p>");
+    } else {
+        o.push_str("<ul class=\"social-links\">\n");
+        if let Some(url) = message_url {
+            let _ = writeln!(o, r#"<li><a href="{}" class="social hide-text message" title="{message}" data-tooltip>{}</a></li>"#,
+                html_esc(url), html_esc(&crate::i18n::t(l, "shared.profile_form.message_user_canvas", "Message %{user} in Canvas", &[("user", name)])));
+        }
+        if user.show_user_services == Some(true) {
+            for s in services.iter().filter(|s| s.visible == Some(true)) {
+                let service = &s.service;
+                let title = service_title(service);
+                let _ = writeln!(o, r#"<li><a href="{}" class="social hide-text {service}" title="{title}" data-tooltip>{}</a></li>"#, html_esc(&service_link(s)), contact(&title));
+            }
+        }
+        o.push_str("</ul>");
+    }
+    o.push_str("\n      </div>\n");
 }
 
 fn service_enabled(allowed_services: Option<&str>, svc: &str) -> bool {
@@ -930,7 +1065,7 @@ fn url_encode_query_val(s: &str) -> String {
 }
 
 pub(crate) async fn settings_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    // the page's strings are in `shell.locale` (`⟦⟧` runs resolved below)
+    // the page's strings are in `shell.locale`
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     settings_page_with_shell(req, shell, headers).await
@@ -940,9 +1075,10 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     if shell.fake_student() {
         return super::reject_student_view_page(&req, &shell, &headers).await;
     }
-    // `require_password_session`
+    // Settings and show check inside the action, so cache_buster still runs.
     if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
-        return super::password_session_redirect(&req, &headers, &shell.locale);
+        let res = super::password_session_redirect(&req, &headers, &shell.locale)?;
+        return Ok(crate::routes::auth::login_redirect::cache_buster(page::error_pages::is_xhr(&headers), res));
     }
 
     let l = shell.locale.clone();
@@ -997,31 +1133,20 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             }
             "optional" => mfa_level = mfa_level.max(1),
             "required_for_admins" => {
-                if p.account_id == root_id || p.account_id == shell.site_admin {
-                    let is_acct_admin = shell.facts.account_users.iter().any(|au| {
-                        au.user == UserId(me)
-                            && au.active
-                            && (au.account == AccountId(p.account_id)
-                                || shell
-                                    .facts
-                                    .accounts
-                                    .get(&au.account)
-                                    .and_then(|a| a.root)
-                                    == Some(AccountId(p.account_id)))
-                    });
-                    mfa_level = mfa_level.max(if is_acct_admin { 2 } else { 1 });
-                } else {
-                    return Err(Fallback("profile#settings cross-account mfa required_for_admins"));
+                if canvas_db::auth_rows::has_account_users_for(pool, me, p.account_id, shell.site_admin)
+                    .await
+                    .map_err(crate::api::raised::db_err)?
+                {
+                    mfa_level = 2;
+                    break;
                 }
+                mfa_level = mfa_level.max(1);
             }
             _ => {}
         }
     }
 
     let user_services = db::list_user_services(pool, me, None, false).await?;
-    if !user_services.is_empty() {
-        return Err(Fallback("profile#settings non-empty user_services"));
-    }
 
     // `_access_token` rows, in `user.access_tokens`' unordered scan order
     let tokens = canvas_db::users_profile_form::settings_tokens(pool, me).await?;
@@ -1094,8 +1219,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     let epub_export_allowed = fa(root_target.clone(), "epub_export").await?;
     let self_service_merge_ff = fe(root_target.clone(), "self_service_user_merge").await?;
     let inbox_opt_out_ff = fe(root_target.clone(), "allow_opt_out_of_inbox").await?;
-    let google_drive_ff = fe(root_target.clone(), "google_drive").await?;
-    let diigo_ff = fe(root_target.clone(), "diigo").await?;
+    let allowed = shell.root.allowed_services.as_deref();
+    let services = ServiceSettings::load(&req.ctx, allowed).await?;
 
     // Permissions via Policy
     let (
@@ -1342,16 +1467,20 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         let mut rs = String::with_capacity(4096);
         let edit_inst_email = shell.root_settings.not_false("edit_institution_email");
         let single_cls = if email_channels.len() <= 1 { "single" } else { "" };
+        let text_ways_to_contact = translated(l, r#"⟦profile.ways_to_contact.headers.ways_to_contact⟧Ways to Contact⟦/⟧"#);
+        let text_email_addresses = translated(l, r#"⟦⟧Email Addresses⟦/⟧"#);
+        let text_set_email_as_default = translated(l, r#"⟦⟧Set Email as Default⟦/⟧"#);
+        let text_email_actions = translated(l, r#"⟦⟧Email Actions⟦/⟧"#);
         let _ = write!(
             rs,
-            r#"<h2>⟦profile.ways_to_contact.headers.ways_to_contact⟧Ways to Contact⟦/⟧</h2>
+            r#"<h2>{text_ways_to_contact}</h2>
 <div>
   <table class="{single_cls} channel_list email_channels ic-Table ic-Table--condensed">
     <thead>
       <tr>
-        <th>⟦⟧Email Addresses⟦/⟧</th>
-        <th><span class="screenreader-only">⟦⟧Set Email as Default⟦/⟧</span></th>
-        <th><span class="screenreader-only">⟦⟧Email Actions⟦/⟧</span></th>
+        <th>{text_email_addresses}</th>
+        <th><span class="screenreader-only">{text_set_email_as_default}</span></th>
+        <th><span class="screenreader-only">{text_email_actions}</span></th>
       </tr>
     </thead>
 "#
@@ -1387,41 +1516,45 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
                     r#"          <p class="path email_channel contact_channel_path ellipsis">{path_esc}</p>"#
                 );
             }
+            let text_set_default_email_address = translated(l, r#"⟦⟧Set default email address⟦/⟧"#);
+            let text_set_email_address_as_default = translated(l, r#"⟦⟧Set email address as default⟦/⟧"#);
             let _ = write!(
                 rs,
                 r#"      </th>
       <td class="email_meta">
-        <a href="{origin}/profile" class="default_link no-hover" aria-label="⟦⟧Set default email address⟦/⟧" >
-          <i class="icon-star standalone-icon" alt="⟦⟧Set email address as default⟦/⟧" aria-hidden="true" title="⟦⟧Set email address as default⟦/⟧"></i>
+        <a href="{origin}/profile" class="default_link no-hover" aria-label="{text_set_default_email_address}" >
+          <i class="icon-star standalone-icon" alt="{text_set_email_address_as_default}" aria-hidden="true" title="{text_set_email_address_as_default}"></i>
 "#,
                 origin = html_esc(&origin),
             );
             if is_default {
-                rs.push_str(r#"            <span class="screenreader-only default_label">⟦⟧This is the default email address⟦/⟧</span>"#);
+                rs.push_str(&translated(l, r#"            <span class="screenreader-only default_label">⟦⟧This is the default email address⟦/⟧</span>"#));
             } else {
-                rs.push_str(r#"            <span class="screenreader-only">⟦⟧Set as default email address⟦/⟧</span>"#);
+                rs.push_str(&translated(l, r#"            <span class="screenreader-only">⟦⟧Set as default email address⟦/⟧</span>"#));
             }
             rs.push('\n');
             if is_unconfirmed {
                 rs.push_str(
-                    r#"            <span class="screenreader-only">⟦⟧This email address is unconfirmed⟦/⟧</span>
+                    &translated(l, r#"            <span class="screenreader-only">⟦⟧This email address is unconfirmed⟦/⟧</span>
             <i class="icon-warning standalone-icon" alt="" aria-hidden="true"></i>
-"#,
+"#),
                 );
             }
             rs.push_str(
-                r#"        </a>
+                &translated(l, r#"        </a>
         <span class="screenreader-only unconfirmed_text">⟦⟧This email address is unconfirmed⟦/⟧</span>
       </td>
       <td class="email_actions">
         <span class="hidden_for_single">
-"#,
+"#),
             );
             if is_unconfirmed && (can_manage_user_details || can_manage_user_details_real) {
                 if let Some(ref code) = c.confirmation_code {
+                    let text_confirm_email_address = translated(l, r#"⟦profile.ways_to_contact.titles.confirm_email_address_aria_label⟧Confirm Email Address⟦/⟧"#);
+                    let text_confirm_email_address_label = translated(l, r#"⟦profile.ways_to_contact.titles.confirm_email_address⟧Confirm Email Address⟦/⟧"#);
                     let _ = writeln!(
                         rs,
-                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover" aria-label="⟦profile.ways_to_contact.titles.confirm_email_address_aria_label⟧Confirm Email Address⟦/⟧"><i class="icon-check standalone-icon" alt="⟦profile.ways_to_contact.titles.confirm_email_address_alt⟧Confirm Email Address⟦/⟧" title="⟦profile.ways_to_contact.titles.confirm_email_address⟧Confirm Email Address⟦/⟧"></i></a>"#,
+                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover" aria-label="{text_confirm_email_address}"><i class="icon-check standalone-icon" alt="{text_confirm_email_address_label}" title="{text_confirm_email_address_label}"></i></a>"#,
                         html_esc(&origin),
                         html_esc(code),
                     );
@@ -1433,23 +1566,26 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
                         .iter()
                         .any(|p| p.id == c.pseudonym_id.unwrap() && p.sis_batch_id.is_some());
                 if edit_inst_email || !is_imported {
+                    let text_remove_email_address = translated(l, r#"⟦⟧Remove email address⟦/⟧"#);
                     let _ = writeln!(
                         rs,
-                        r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover" aria-label="⟦⟧Remove email address⟦/⟧" ><i class="icon-trash standalone-icon" alt="⟦⟧Remove email address⟦/⟧" title="⟦⟧Remove email address⟦/⟧"></i></a>"#,
+                        r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover" aria-label="{text_remove_email_address}" ><i class="icon-trash standalone-icon" alt="{text_remove_email_address}" title="{text_remove_email_address}"></i></a>"#,
                         html_esc(&origin),
                         c.id,
                     );
                 }
                 rs.push_str(
-                    r#"            <span class="screenreader-only cant_delete_default_text">⟦⟧You cannot remove your default email address⟦/⟧</span>
-"#,
+                    &translated(l, r#"            <span class="screenreader-only cant_delete_default_text">⟦⟧You cannot remove your default email address⟦/⟧</span>
+"#),
                 );
             }
             if c.workflow_state == "active" && self_service_merge_ff && c.has_merge_candidates {
                 if let Some(ref code) = c.confirmation_code {
+                    let text_another_user_has_the_same_email = translated(l, r#"⟦profile.ways_to_contact.titles.merge_users_aria_label⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧"#);
+                    let text_another_user_has_the_same_email_label = translated(l, r#"⟦profile.ways_to_contact.titles.merge_users⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧"#);
                     let _ = writeln!(
                         rs,
-                        r#"            <a href="{}/register/{}" class="merge_users_link no-hover" aria-label="⟦profile.ways_to_contact.titles.merge_users_aria_label⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧"><i class="icon-group-new standalone-icon" alt="⟦profile.ways_to_contact.titles.merge_users_alt⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧" title="⟦profile.ways_to_contact.titles.merge_users⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧"></i></a>"#,
+                        r#"            <a href="{}/register/{}" class="merge_users_link no-hover" aria-label="{text_another_user_has_the_same_email}"><i class="icon-group-new standalone-icon" alt="{text_another_user_has_the_same_email_label}" title="{text_another_user_has_the_same_email_label}"></i></a>"#,
                         html_esc(&origin),
                         html_esc(code),
                     );
@@ -1466,16 +1602,17 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             );
             if is_bouncing {
                 rs.push_str(
-                    r#"          <span class="bouncing-channel" data-tooltip="left" title="⟦profile.ways_to_contact.bouncing_email⟧Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.⟦/⟧" aria-label="⟦profile.ways_to_contact.bouncing_email⟧Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.⟦/⟧">
+                    &translated(l, r#"          <span class="bouncing-channel" data-tooltip="left" title="⟦profile.ways_to_contact.bouncing_email⟧Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.⟦/⟧" aria-label="⟦profile.ways_to_contact.bouncing_email⟧Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.⟦/⟧">
             <i class="text text-warning icon-warning"></i>
           </span>
-"#,
+"#),
                 );
             }
             if c.bounce_count > 0 && (can_manage_user_details || can_manage_user_details_real) {
+                let text_reset_bounce_count = translated(l, r#"⟦⟧Reset this email address&#39;s bounce count⟦/⟧"#);
                 let _ = writeln!(
                     rs,
-                    r#"          <a href="{}/api/v1/users/{}/communication_channels/{}/reset_bounce_count" class="reset_bounce_count_link no-hover" aria-label="⟦⟧Reset this email address&#39;s bounce count⟦/⟧"> <i class="icon-refresh standalone-icon" alt="⟦⟧Reset this email address&#39;s bounce count⟦/⟧" title="⟦⟧Reset this email address&#39;s bounce count⟦/⟧"></i></a>"#,
+                    r#"          <a href="{}/api/v1/users/{}/communication_channels/{}/reset_bounce_count" class="reset_bounce_count_link no-hover" aria-label="{text_reset_bounce_count}"> <i class="icon-refresh standalone-icon" alt="{text_reset_bounce_count}" title="{text_reset_bounce_count}"></i></a>"#,
                     html_esc(&origin),
                     c.user_id,
                     c.id,
@@ -1484,6 +1621,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             rs.push_str("      </td>\n    </tr>\n");
         }
         // Blank email template row
+        let text_default_email_address = translated(l, r#"⟦profile.ways_to_contact.titles.default_email_address⟧Default email address⟦/⟧"#);
+        let text_unconfirmed_email = translated(l, r#"⟦⟧This email address is unconfirmed⟦/⟧"#);
         let _ = write!(
             rs,
             r##"  <tr class="channel blank unconfirmed" style="display: none;">
@@ -1491,17 +1630,18 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
       <a href="#" class="path email_channel contact_channel_path ellipsis" title="">&nbsp;</a>
     </th>
     <td class="email_meta">
-      <a href="{origin}/about/{me}" class="default_link no-hover"><i class="icon-star standalone-icon" title="⟦profile.ways_to_contact.titles.default_email_address⟧Default email address⟦/⟧"></i></a>
-      <span class="screenreader-only unconfirmed_text">⟦⟧This email address is unconfirmed⟦/⟧</span>
+      <a href="{origin}/about/{me}" class="default_link no-hover"><i class="icon-star standalone-icon" title="{text_default_email_address}"></i></a>
+      <span class="screenreader-only unconfirmed_text">{text_unconfirmed_email}</span>
     </td>
     <td class="email_actions hidden_for_single">
 "##,
             origin = html_esc(&origin),
         );
         if can_edit_channels {
+            let text_remove_email_address = translated(l, r#"⟦⟧Remove email address⟦/⟧"#);
             let _ = writeln!(
                 rs,
-                r#"        <a href="{}/communication_channels/%7B%7B%20channel_id%20%7D%7D" class="delete_channel_link no-hover" aria-label="⟦⟧Remove email address⟦/⟧"><i class="icon-trash standalone-icon" alt="⟦⟧Remove email address⟦/⟧" title="⟦⟧Remove email address⟦/⟧"></i></a>"#,
+                r#"        <a href="{}/communication_channels/%7B%7B%20channel_id%20%7D%7D" class="delete_channel_link no-hover" aria-label="{text_remove_email_address}"><i class="icon-trash standalone-icon" alt="{text_remove_email_address}" title="{text_remove_email_address}"></i></a>"#,
                 html_esc(&origin),
             );
         }
@@ -1515,16 +1655,16 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         );
         if can_edit_channels {
             rs.push_str(
-                r##"    <tr>
+                &translated(l, r##"    <tr>
       <td colspan="3" style="text-align: center;">
         <a href="#" class="add_email_link icon-add" title="⟦⟧Add Email Address⟦/⟧" aria-label="⟦⟧Add Email Address⟦/⟧">⟦profile.ways_to_contact.links.add_email_address⟧Email Address⟦/⟧</a>
       </td>
     </tr>
-"##,
+"##),
             );
         }
         rs.push_str(
-            r#"</table>
+            &translated(l, r#"</table>
 <div class="content-box-mini">
   <table class="channel_list other_channels ic-Table ic-Table--condensed">
     <thead>
@@ -1534,7 +1674,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
       </tr>
     </thead>
     <tbody>
-"#,
+"#),
         );
         for c in &other_channels {
             let is_unconfirmed = c.workflow_state == "unconfirmed";
@@ -1575,18 +1715,20 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             );
             if is_unconfirmed && (can_manage_user_details || can_manage_user_details_real) {
                 if let Some(ref code) = c.confirmation_code {
+                    let text_confirm_contact_method = translated(l, r#"⟦⟧Confirm contact method⟦/⟧"#);
                     let _ = writeln!(
                         rs,
-                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover"><i class="icon-check standalone-icon" aria-hidden="true" title="⟦⟧Confirm contact method⟦/⟧"></i><span class="screenreader-only">⟦⟧Confirm contact method⟦/⟧</span></a>"#,
+                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover"><i class="icon-check standalone-icon" aria-hidden="true" title="{text_confirm_contact_method}"></i><span class="screenreader-only">{text_confirm_contact_method}</span></a>"#,
                         html_esc(&origin),
                         html_esc(code),
                     );
                 }
             }
             if can_edit_channels && user.otp_communication_channel_id != Some(c.id) {
+                let text_remove_contact_method = translated(l, r#"⟦⟧Remove contact method⟦/⟧"#);
                 let _ = writeln!(
                     rs,
-                    r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover"><i class="icon-trash standalone-icon" title="⟦⟧Remove contact method⟦/⟧" aria-hidden="true"></i><span class="screenreader-only">⟦⟧Remove contact method⟦/⟧</span></a>"#,
+                    r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover"><i class="icon-trash standalone-icon" title="{text_remove_contact_method}" aria-hidden="true"></i><span class="screenreader-only">{text_remove_contact_method}</span></a>"#,
                     html_esc(&origin),
                     c.id,
                 );
@@ -1603,11 +1745,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             );
         }
         rs.push_str(
-            r##"    <tr class="channel blank unconfirmed" style="display: none;">
+            &translated(l, r##"    <tr class="channel blank unconfirmed" style="display: none;">
       <td><a href="#" class="path">&nbsp;</a></td>
       <td><span id="communication_text_type">⟦⟧sms⟦/⟧</span></td>
       <td style="padding: 0; text-align: center;">
-"##,
+"##),
         );
         if can_edit_channels {
             let _ = writeln!(
@@ -1627,14 +1769,14 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         );
         if can_edit_channels {
             rs.push_str(
-                r##"      <tfoot>
+                &translated(l, r##"      <tfoot>
         <tr>
           <td colspan="3" style="text-align: center;">
             <a href="#" class="add_contact_link icon-add" title="⟦⟧Add Contact Method⟦/⟧" aria-label="⟦⟧Add Contact Method⟦/⟧">⟦profile.ways_to_contact.links.add_contact_method⟧Contact Method⟦/⟧</a>
           </td>
         </tr>
       </tfoot>
-"##,
+"##),
             );
         }
         rs.push_str(
@@ -1649,7 +1791,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
 "#,
         );
         if email_channels.is_empty() {
-            rs.push_str("    <option value=\"\">⟦profile.email_select.default_email_option⟧[Select Email]⟦/⟧</option>\n");
+            rs.push_str(&translated(l, "    <option value=\"\">⟦profile.email_select.default_email_option⟧[Select Email]⟦/⟧</option>\n"));
         }
         for c in &email_channels {
             let _ = writeln!(
@@ -1661,13 +1803,13 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             );
         }
         rs.push_str(
-            r#"  <option value="new">⟦profile.email_select.new_email_option⟧New Email Address⟦/⟧</option>
+            &translated(l, r#"  <option value="new">⟦profile.email_select.new_email_option⟧New Email Address⟦/⟧</option>
 </select>
   <select class="sms_select contact_select" name="channel_id">
-"#,
+"#),
         );
         if sms_channels.is_empty() {
-            rs.push_str("      <option value=\"\" class=\"blank_option\">⟦profile.sms_select.default_sms_option⟧[Select Cell]⟦/⟧</option>\n");
+            rs.push_str(&translated(l, "      <option value=\"\" class=\"blank_option\">⟦profile.sms_select.default_sms_option⟧[Select Cell]⟦/⟧</option>\n"));
         }
         for c in &sms_channels {
             let _ = writeln!(
@@ -1679,19 +1821,19 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             );
         }
         rs.push_str(
-            r##"    <option value="new">⟦profile.sms_select.new_sms_option⟧New Cell Number⟦/⟧</option>
+            &translated(l, r##"    <option value="new">⟦profile.sms_select.new_sms_option⟧New Cell Number⟦/⟧</option>
   </select>
 </div>
   <div>
     <hr />
     <a href="#" class="edit_settings_link btn button-sidebar-wide"><i class="icon-edit" aria-hidden="true"></i> ⟦profile.profile.links.edit_settings⟧Edit Settings⟦/⟧</a>
-"##,
+"##),
         );
         if mfa_level > 0 {
             let mfa_label = if has_otp {
-                "⟦profile.profile.links.reconfigure_mfa⟧Reconfigure Multi-Factor Authentication⟦/⟧"
+                translated(l, "⟦profile.profile.links.reconfigure_mfa⟧Reconfigure Multi-Factor Authentication⟦/⟧")
             } else {
-                "⟦profile.profile.links.configure_mfa⟧Set Up Multi-Factor Authentication⟦/⟧"
+                translated(l, "⟦profile.profile.links.configure_mfa⟧Set Up Multi-Factor Authentication⟦/⟧")
             };
             let _ = writeln!(
                 rs,
@@ -1700,19 +1842,19 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         }
         if mfa_level == 1 && has_otp {
             rs.push_str(
-                r#"      <a href="/users/self/mfa" class="btn button-sidebar-wide" id="disable_mfa_link"><i class="icon-unlock" aria-hidden="true"></i> ⟦profile.profile.links.disable_mfa⟧Disable Multi-Factor Authentication⟦/⟧</a>"#,
+                &translated(l, r#"      <a href="/users/self/mfa" class="btn button-sidebar-wide" id="disable_mfa_link"><i class="icon-unlock" aria-hidden="true"></i> ⟦profile.profile.links.disable_mfa⟧Disable Multi-Factor Authentication⟦/⟧</a>"#),
             );
             rs.push('\n');
         }
         if mfa_level > 0 && has_otp {
             rs.push_str(
-                r#"        <a href="/users/self/otps" class="btn button-sidebar-wide" id="otp_backup_codes_link" target="_blank"><i class="icon-lock" aria-hidden="true"></i> ⟦profile.profile.links.otp_backup_codes⟧Multi-Factor Authentication Backup Codes⟦/⟧</a>"#,
+                &translated(l, r#"        <a href="/users/self/otps" class="btn button-sidebar-wide" id="otp_backup_codes_link" target="_blank"><i class="icon-lock" aria-hidden="true"></i> ⟦profile.profile.links.otp_backup_codes⟧Multi-Factor Authentication Backup Codes⟦/⟧</a>"#),
             );
             rs.push('\n');
         }
         rs.push_str(
-            r#"    <a href="/dashboard/data_exports" class="btn button-sidebar-wide"><i class="icon-download" aria-hidden="true"></i> ⟦⟧Download Submissions⟦/⟧</a>
-"#,
+            &translated(l, r#"    <a href="/dashboard/data_exports" class="btn button-sidebar-wide"><i class="icon-download" aria-hidden="true"></i> ⟦⟧Download Submissions⟦/⟧</a>
+"#),
         );
         // Pairing code button
         let has_student = db::user_has_student_enrollment(pool, me).await?;
@@ -1724,9 +1866,9 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         let offline_export = shell.root_settings.truthy("enable_offline_web_export");
         if epub_export_allowed && !offline_export {
             rs.push_str(
-                r#"        <a class="btn button-sidebar-wide" href="/epub_exports">
+                &translated(l, r#"        <a class="btn button-sidebar-wide" href="/epub_exports">
           <i class="icon-download" aria-hidden="true"></i> ⟦⟧Download Course Content⟦/⟧
-</a>"#,
+</a>"#),
             );
         }
         rs.push_str("  </div>\n");
@@ -1789,25 +1931,31 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         String::new()
     };
 
+    let text_full_name = translated(l, r#"⟦:profile.profile.labels.name⟧Full Name⟦/⟧"#);
+    let text_name_hint = translated(l, r#"⟦profile.profile.hints.name⟧This name will be used for grading.⟦/⟧"#);
+    let text_display_name = translated(l, r#"⟦:profile.profile.labels.short_name⟧Display Name⟦/⟧"#);
+    let text_display_name_hint = translated(l, r#"⟦profile.profile.hints.short_name⟧People will see this name in discussions, messages and comments.⟦/⟧"#);
+    let text_sortable_name = translated(l, r#"⟦:profile.profile.labels.sortable_name⟧Sortable Name⟦/⟧"#);
+    let text_sortable_name_hint = translated(l, r#"⟦profile.profile.hints.sortable_name⟧This name appears in sorted lists.⟦/⟧"#);
     let _ = write!(
         out,
         r#"<form class="form-inline" id="update_profile_form" style="margin-bottom: 20px;" action="/profile" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="patch" autocomplete="off" />{csrf_input}
 <table class="profile_table">
   <tr>
-    <th scope="row"><label for="user_name">⟦:profile.profile.labels.name⟧Full Name⟦/⟧</label></th>
+    <th scope="row"><label for="user_name">{text_full_name}</label></th>
     <td><span {name_id}class="full_name {name_cls}">{fn_esc}</span>
-{name_input}      <span id="hints_name" class="edit_or_show_data data_description"><br/>⟦profile.profile.hints.name⟧This name will be used for grading.⟦/⟧</span>
+{name_input}      <span id="hints_name" class="edit_or_show_data data_description"><br/>{text_name_hint}</span>
   </tr>
   <tr>
-    <th scope="row"><label for="user_short_name">⟦:profile.profile.labels.short_name⟧Display Name⟦/⟧</label></th>
+    <th scope="row"><label for="user_short_name">{text_display_name}</label></th>
     <td><span {sn_id}class="short_name {name_cls}">{sn_esc}</span>
-{sn_input}      <span id="hints_short_name" class="edit_or_show_data data_description"><br/>⟦profile.profile.hints.short_name⟧People will see this name in discussions, messages and comments.⟦/⟧</span>
+{sn_input}      <span id="hints_short_name" class="edit_or_show_data data_description"><br/>{text_display_name_hint}</span>
     </td>
   </tr>
   <tr>
-    <th scope="row"><label for="user_sortable_name">⟦:profile.profile.labels.sortable_name⟧Sortable Name⟦/⟧</label></th>
+    <th scope="row"><label for="user_sortable_name">{text_sortable_name}</label></th>
     <td><span {sort_id}class="sortable_name {name_cls}">{sort_esc}</span>
-{sort_input}      <span id="hints_sortable_name" class="edit_or_show_data data_description"><br/>⟦profile.profile.hints.sortable_name⟧This name appears in sorted lists.⟦/⟧</span>
+{sort_input}      <span id="hints_sortable_name" class="edit_or_show_data data_description"><br/>{text_sortable_name_hint}</span>
     </td>
   </tr>
 "#,
@@ -1860,10 +2008,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         };
         let none = crate::i18n::t_inferred(l, "None", &[]);
         let cur_p_disp = user_pronouns.as_deref().unwrap_or(&none);
+        let text_pronouns = translated(l, r#"⟦:profile.profile.labels.pronouns⟧Pronouns⟦/⟧"#);
         let _ = write!(
             out,
             r#"    <tr>
-      <th scope="row"><label for="user_pronouns">⟦:profile.profile.labels.pronouns⟧Pronouns⟦/⟧</label></th>
+      <th scope="row"><label for="user_pronouns">{text_pronouns}</label></th>
       <td>
         <span id="pronouns" class="{}">{}</span>
 "#,
@@ -1872,8 +2021,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         );
         if can_edit_this_pronoun {
             out.push_str(
-                r#"            <span class="edit_data">
-              <select name="user[pronouns]" id="user_pronouns"><option value="">⟦⟧None⟦/⟧</option>"#,
+                &translated(l, r#"            <span class="edit_data">
+              <select name="user[pronouns]" id="user_pronouns"><option value="">⟦⟧None⟦/⟧</option>"#),
             );
             let mut opts: Vec<String> = Vec::new();
             if can_add_pronouns {
@@ -1910,13 +2059,13 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             out.push_str("</select>\n            </span>\n");
         }
         out.push_str(
-            r#"        <span class="edit_or_show_data data_description">
+            &translated(l, r#"        <span class="edit_or_show_data data_description">
           <br/>
           ⟦⟧This pronoun will appear after your name when enabled⟦/⟧
         </span>
       </td>
     </tr>
-"#,
+"#),
         );
     }
 
@@ -1928,10 +2077,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         .collect();
     if active_emails.len() > 1 {
         let def_path = default_email.map(|c| c.path.as_str()).unwrap_or("");
+        let text_default_email = translated(l, r#"⟦:profile.profile.labels.default_email⟧Default Email⟦/⟧"#);
         let _ = write!(
             out,
             r#"    <tr>
-      <th scope="row"><label for="default_email_id">⟦:profile.profile.labels.default_email⟧Default Email⟦/⟧</label></th>
+      <th scope="row"><label for="default_email_id">{text_default_email}</label></th>
       <td>
         <span class="default_email unique_id display_data">{}</span>
         <select id="default_email_id" name="default_email_id" class="default_email edit_data">
@@ -1981,10 +2131,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         Some(code) => html_esc(name_of(code)),
         None => no_language.clone(),
     };
+    let text_language = translated(l, r#"⟦:profile.profile.labels.locale⟧Language⟦/⟧"#);
     let _ = write!(
         out,
         r#"  <tr>
-    <th scope="row"><label for="user_locale">⟦:profile.profile.labels.locale⟧Language⟦/⟧</label></th>
+    <th scope="row"><label for="user_locale">{text_language}</label></th>
     <td>
       <span class="locale display_data">{shown}</span>
       <span class="edit_data"><select class="locale" aria-describedby="hints_language" name="user[locale]" id="user_locale"><option value="">{no_language}</option>"#
@@ -1994,7 +2145,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         let _ = write!(out, "\n<option {sel}value=\"{code}\">{}</option>", html_esc(label));
     }
     out.push_str(
-        r#"</select>
+        &translated(l, r#"</select>
       <i style="display: none;" class="locale-warning icon-warning" data-tooltip='{"tooltipClass":"popover", "position":"right"}'
    data-html-tooltip-title="<div class='popover-title'>⟦shared.locale_warning.crowdsourced_warning_title⟧Crowdsourced Language⟦/⟧</div><div class='popover-content'><p>
     ⟦shared.locale_warning.crowdsourced_warning_message⟧The language you have selected was translated via crowdsourcing.
@@ -2004,7 +2155,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
       </span>
     </td>
   </tr>
-"#,
+"#),
     );
 
     // Time Zone row
@@ -2022,10 +2173,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     };
     let tz_selected = user_tz.or_else(|| crate::time_parse::account_zone_name(root_tz.as_deref())).unwrap_or_default();
     let tz_selected = tz_selected.as_str();
+    let text_time_zone = translated(l, r#"⟦:profile.profile.labels.time_zone⟧Time Zone⟦/⟧"#);
     let _ = write!(
         out,
         r#"  <tr>
-    <th scope="row"><label for="user_time_zone">⟦:profile.profile.labels.time_zone⟧Time Zone⟦/⟧</label></th>
+    <th scope="row"><label for="user_time_zone">{text_time_zone}</label></th>
     <td>
       <span class="time_zone display_data">
           {}
@@ -2063,6 +2215,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         } else {
             ""
         };
+        let text_email_subscription = translated(l, r#"⟦profile.profile.subscribe_to_emails⟧I want to receive information, news and tips from Instructure⟦/⟧"#);
         let _ = write!(
             out,
             r#"    <tr>
@@ -2070,7 +2223,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         <div class="edit_data">
           <label for="user_subscribe_to_emails" class="checkbox">
             <input name="user[subscribe_to_emails]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1"{checked} name="user[subscribe_to_emails]" id="user_subscribe_to_emails" />
-            ⟦profile.profile.subscribe_to_emails⟧I want to receive information, news and tips from Instructure⟦/⟧
+            {text_email_subscription}
           </label>
         </div>
       </td>
@@ -2082,11 +2235,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     // Password change rows
     if !password_pseudonyms.is_empty() {
         out.push_str(
-            r#"  <tr class="edit_data_row select_change_password_row" style="display: none;">
+            &translated(l, r#"  <tr class="edit_data_row select_change_password_row" style="display: none;">
     <th scope="row">⟦:profile.profile.labels.password⟧Password⟦/⟧</th>
     <td><label for="change_password_checkbox" class="checkbox"><input type="checkbox" id="change_password_checkbox" name="pseudonym[change_password]" value="1"/>⟦profile.profile.labels.change_password⟧Change Password⟦/⟧</label></td>
   </tr>
-"#,
+"#),
         );
         for (k, v) in &root_policy_entries {
             match k.as_str() {
@@ -2109,43 +2262,43 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
                 }
                 "require_number_characters" => {
                     out.push_str(
-                        r#"        <tr class="change_password_row" style="display: none;">
+                        &translated(l, r#"        <tr class="change_password_row" style="display: none;">
           <td colspan="2">
             ⟦⟧Must contain a number character (ie: 0...9).⟦/⟧
           </td>
         </tr>
-"#,
+"#),
                     );
                 }
                 "require_symbol_characters" => {
                     out.push_str(
-                        r#"        <tr class="change_password_row" style="display: none;">
+                        &translated(l, r#"        <tr class="change_password_row" style="display: none;">
           <td colspan="2">
             ⟦⟧Must contain a symbol character (ie: ! @ # $ %).⟦/⟧
           </td>
         </tr>
-"#,
+"#),
                     );
                 }
                 _ => {}
             }
         }
         out.push_str(
-            r#"    <tr class="change_password_row" style="display: none;">
+            &translated(l, r#"    <tr class="change_password_row" style="display: none;">
       <td colspan="2">
         ⟦⟧Must not use words or sequences of characters common in passwords (ie: password, 12345, etc...)⟦/⟧
       </td>
     </tr>
-"#,
+"#),
         );
     }
 
     out.push_str(
-        r#"  <tr class="change_password_row" style="display: none;">
+        &translated(l, r#"  <tr class="change_password_row" style="display: none;">
     <th class="nobr" scope="row"><label for="profile_pseudonym_id">⟦:profile.profile.labels.password_for⟧Password For⟦/⟧</label></th>
     <td>
       <select name="pseudonym[password_id]" id="profile_pseudonym_id">
-"#,
+"#),
     );
     for p in &password_pseudonyms {
         let _ = writeln!(
@@ -2156,7 +2309,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         );
     }
     out.push_str(
-        r##"      </select>
+        &translated(l, r##"      </select>
     </td>
   </tr>
   <tr class="change_password_row" style="display: none;">
@@ -2184,7 +2337,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     </td>
   </tr>
 </table>
-</form>"##,
+</form>"##),
     );
 
     let deferred_js_bundles = vec!["profile"];
@@ -2207,22 +2360,27 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
 
     if is_registered {
         // Ways to Log In
-        let login_hide = if pseudonyms.len() > 1 { "" } else { "display: none; " };
+        let login_hide = if pseudonyms.len() > 1 { " " } else { "display: none; " };
+        let text_ways_to_log_in = translated(l, r#"⟦profile.profile.headers.ways_to_log_in⟧Ways to Log In⟦/⟧"#);
+        let text_organization = translated(l, r#"⟦profile.profile.headers.organization⟧Organization⟦/⟧"#);
+        let text_login = translated(l, r#"⟦profile.profile.headers.login⟧Login⟦/⟧"#);
         let _ = write!(
             out,
             r#"<div style="{login_hide}margin-bottom: 20px;">
-<h2>⟦profile.profile.headers.ways_to_log_in⟧Ways to Log In⟦/⟧</h2>
+<h2>{text_ways_to_log_in}</h2>
 <table class="summary pseudonym_list">
   <thead>
     <tr>
-      <th scope="col">⟦profile.profile.headers.organization⟧Organization⟦/⟧</th>
-      <th scope="col">⟦profile.profile.headers.login⟧Login⟦/⟧</th>
+      <th scope="col">{text_organization}</th>
+      <th scope="col">{text_login}</th>
     </tr>
   </thead>
 "#
         );
         for (p, &can_del_p) in pseudonyms.iter().zip(pseudonym_can_delete.iter()) {
             let del_style = if can_del_p { "" } else { "display: none;" };
+            let text_remove_account_from_this_profile = translated(l, r#"⟦profile.profile.titles.remove_account_from_profile⟧Remove account from this profile⟦/⟧"#);
+            let text_remove_account_from_this_profile_label = translated(l, r#"⟦⟧Remove account from this profile⟦/⟧"#);
             let _ = write!(
                 out,
                 r#"  <tr id="pseudonym_{}" class="pseudonym">
@@ -2230,7 +2388,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     <td>
       <div style="display: flex; flex-direction: row; justify-content: space-between;">
         <a style="margin-right: 6px" href="http://{}/login" class="not_external">{}</a>
-        <a class="delete_pseudonym_link no-hover" href="{}/profile/pseudonyms/{}" style="{del_style}" title="⟦profile.profile.titles.remove_account_from_profile⟧Remove account from this profile⟦/⟧"><img alt="⟦⟧Remove account from this profile⟦/⟧" src="{delete_img}" /></a>
+        <a class="delete_pseudonym_link no-hover" href="{}/profile/pseudonyms/{}" style="{del_style}" title="{text_remove_account_from_this_profile}"><img alt="{text_remove_account_from_this_profile_label}" src="{delete_img}" /></a>
       </div>
     </td>
   </tr>
@@ -2244,12 +2402,12 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             );
         }
         out.push_str(
-            r##"</table>
+            &translated(l, r##"</table>
 <div style="text-align: center; display: none;">
   <a href="#" class="add">⟦profile.profile.links.add_account⟧Add Account⟦/⟧</a>
 </div>
 </div>
-"##,
+"##),
         );
 
         if inbox_opt_out_ff {
@@ -2258,12 +2416,14 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             } else {
                 ""
             };
+            let text_conversations_inbox_opt_out = translated(l, r#"⟦profile.profile.headers.inbox_opt_out⟧Conversations Inbox Opt-out⟦/⟧"#);
+            let text_inbox_opt_out_label = translated(l, r#"⟦profile.profile.labels.disable_inbox⟧Disable the Conversation&#39;s Inbox unread messages badge and send all conversation messages and notifications via email, ASAP.⟦/⟧"#);
             let _ = write!(
                 out,
-                r#"<h2>⟦profile.profile.headers.inbox_opt_out⟧Conversations Inbox Opt-out⟦/⟧</h2>
+                r#"<h2>{text_conversations_inbox_opt_out}</h2>
 <p>
   <label for="disable_inbox"><input type="checkbox" id="disable_inbox" {dis_checked}/>
-  ⟦profile.profile.labels.disable_inbox⟧Disable the Conversation&#39;s Inbox unread messages badge and send all conversation messages and notifications via email, ASAP.⟦/⟧</label>
+  {text_inbox_opt_out_label}</label>
 </p>
 "#
             );
@@ -2277,42 +2437,88 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             } else {
                 ""
             };
-            let gd_on = google_drive_ff && service_enabled(shell.root.allowed_services.as_deref(), "google_drive");
-            let diigo_on = diigo_ff && service_enabled(shell.root.allowed_services.as_deref(), "diigo");
+            let gd_on = services.google_drive && !user_services.iter().any(|s| s.service == "google_drive");
+            let diigo_on = services.diigo && !user_services.iter().any(|s| s.service == "diigo");
+            let empty = if user_services.is_empty() {
+                translated(l, "⟦profile.profile.no_registered_services⟧No Registered Services⟦/⟧")
+            } else {
+                String::new()
+            };
+            let mut registered = String::new();
+            for s in user_services.iter().filter(|s| services.enabled(allowed, &s.service)) {
+                let name = &s.service;
+                let title = service_title(name);
+                let link = html_esc(&service_link(s));
+                let icon = asset_manifest.path_to_asset(&format!("images/{name}.png"));
+                let username = if name == "google_drive" {
+                    format!("<span>{}</span>", html_esc(s.service_user_name.as_deref().unwrap_or("")))
+                } else {
+                    String::new()
+                };
+                let text_unregister_service = translated(l, r#"⟦profile.profile.titles.unregister_service⟧Unregister Service⟦/⟧"#);
+                let text_unregister_service_label = translated(l, r#"⟦⟧Unregister Service⟦/⟧"#);
+                let text_view_your_profile = translated(l, r#"⟦profile.profile.links.view_your_profile⟧view your profile⟦/⟧"#);
+                let _ = writeln!(registered, r#"<li class="service clearfix" id="service_{name}">
+            <a href="{origin}/profile/user_services/{}" class="delete_service_link no-hover" style="float: {dir_right}; padding-top: 0.5em; padding-{dir_right}: 10px;" title="{text_unregister_service}"><img alt="{text_unregister_service_label}" src="{delete_circle_img}" /></a>
+            <a href="{link}">
+              <img style="vertical-align: middle; float: {dir_left};" alt="" src="{icon}" />
+            </a>
+            <div style="float: {dir_left}; padding-{dir_left}: 5px;">
+              {title}
+              <div style="font-size: 0.6em; line-height: 0.5em;">
+                  <a href="{link}">
+                    {text_view_your_profile}
+                    {username}
+                  </a>
+              </div>
+            </div>
+            <div class="clear"></div>
+          </li>"#, s.id);
+            }
+            let text_web_services = translated(l, r#"⟦profile.profile.headers.web_services⟧Web Services⟦/⟧"#);
+            let text_services_description = translated(l, r#"⟦profile.profile.web_services⟧Canvas can make your life a lot easier by tying itself in with the web tools
+you already use.  Click any of the services in &quot;Other Services&quot; to see what we mean.⟦/⟧"#);
+            let text_service_visibility = translated(l, r#"⟦profile.profile.labels.show_user_services⟧Let fellow course/group members see which services I&#39;ve linked to my profile⟦/⟧"#);
+            let text_registered_services = translated(l, r#"⟦profile.profile.headers.registered_services⟧Registered Services⟦/⟧"#);
+            let text_unregister_service = translated(l, r#"⟦profile.profile.titles.unregister_service⟧Unregister Service⟦/⟧"#);
+            let text_unregister_service_label = translated(l, r#"⟦⟧Unregister Service⟦/⟧"#);
+            let text_other_services = translated(l, r#"⟦profile.profile.headers.other_services⟧Other Services⟦/⟧"#);
+            let text_register_services = translated(l, r#"⟦:profile.profile.labels.other_services⟧Click any service below to register⟦/⟧"#);
+            let text_google_drive = translated(l, r#"⟦profile.profile.links.google_drive⟧Google Drive⟦/⟧"#);
+            let text_diigo = translated(l, r#"⟦profile.profile.links.diigo⟧Diigo⟦/⟧"#);
             let _ = write!(
                 out,
                 r##"<a name="registered_web_services"></a>
-<h2>⟦profile.profile.headers.web_services⟧Web Services⟦/⟧</h2>
-<p>⟦profile.profile.web_services⟧Canvas can make your life a lot easier by tying itself in with the web tools
-you already use.  Click any of the services in &quot;Other Services&quot; to see what we mean.⟦/⟧</p>
+<h2>{text_web_services}</h2>
+<p>{text_services_description}</p>
 <p>
-<input type="checkbox" id="show_user_services" {show_svc_checked}/> <label for="show_user_services">⟦profile.profile.labels.show_user_services⟧Let fellow course/group members see which services I&#39;ve linked to my profile⟦/⟧</label>
+<input type="checkbox" id="show_user_services" {show_svc_checked}/> <label for="show_user_services">{text_service_visibility}</label>
 </p>
 <table role="presentation" style="width: 100%;"><tr>
   <td class="services-cell">
     <div>
-      <h3>⟦profile.profile.headers.registered_services⟧Registered Services⟦/⟧</h3>
+      <h3>{text_registered_services}</h3>
       <div style="margin-{dir_left}: 20px; margin-bottom: 20px;">
       <ul id="registered_services" class="unstyled_list">
-        <li id="service_blank" class="service clearfix" style="display: none;">
-          <a href="{origin}/profile/user_services/%7B%7B%20id%20%7D%7D" class="delete_service_link no-hover" style="float: {dir_right};" title="⟦profile.profile.titles.unregister_service⟧Unregister Service⟦/⟧"><img alt="⟦⟧Unregister Service⟦/⟧" src="{delete_circle_img}" /></a>
+        {registered}<li id="service_blank" class="service clearfix" style="display: none;">
+          <a href="{origin}/profile/user_services/%7B%7B%20id%20%7D%7D" class="delete_service_link no-hover" style="float: {dir_right};" title="{text_unregister_service}"><img alt="{text_unregister_service_label}" src="{delete_circle_img}" /></a>
           <span class="service">&nbsp;</span>
         </li>
       </ul>
-      ⟦profile.profile.no_registered_services⟧No Registered Services⟦/⟧
+      {empty}
       </div>
     </div>
   </td>
   <td class="services-cell">
-    <h3>⟦profile.profile.headers.other_services⟧Other Services⟦/⟧</h3>
+    <h3>{text_other_services}</h3>
     <div style="margin-{dir_left}: 20px;">
-    ⟦:profile.profile.labels.other_services⟧Click any service below to register⟦/⟧
+    {text_register_services}
     <ul id="unregistered_services" class="unstyled_list">
       <li id="unregistered_service_google_drive" class="service" style="{gd_hide}">
-        <a href="#" class="btn btn-small"><img alt="" src="{gdrive_img}" /> ⟦profile.profile.links.google_drive⟧Google Drive⟦/⟧</a>
+        <a href="#" class="btn btn-small"><img alt="" src="{gdrive_img}" /> {text_google_drive}</a>
       </li>
       <li id="unregistered_service_diigo" class="service" style="{diigo_hide}">
-        <a href="#" class="btn btn-small"><img alt="" src="{diigo_img}" /> ⟦profile.profile.links.diigo⟧Diigo⟦/⟧</a>
+        <a href="#" class="btn btn-small"><img alt="" src="{diigo_img}" /> {text_diigo}</a>
       </li>
     </ul>
     <div id="register_service_mount_point"></div>
@@ -2329,33 +2535,48 @@ you already use.  Click any of the services in &quot;Other Services&quot; to see
         // Approved Integrations
         let disable_attr = if allow_token_creation { "" } else { "disabled" };
         let no_approved = if tokens.is_empty() {
-            "    <div id=\"no_approved_integrations\">⟦profile.profile.no_approved_integrations⟧Third-party applications can request permission to access\nthe Canvas site on your behalf.  As you begin authorizing\napplications you will see them listed here.⟦/⟧</div>\n"
+            translated(l, "    <div id=\"no_approved_integrations\">⟦profile.profile.no_approved_integrations⟧Third-party applications can request permission to access\nthe Canvas site on your behalf.  As you begin authorizing\napplications you will see them listed here.⟦/⟧</div>\n")
         } else {
-            ""
+            String::new()
         };
         let holder_style = if tokens.is_empty() { "display: none;" } else { "" };
+        let text_approved_integrations = translated(l, r#"⟦:profile.profile.labels.headers.approved_integrations⟧Approved Integrations⟦/⟧"#);
+        let text_integrations_description = translated(l, r#"⟦profile.profile.approved_integrations⟧These are the third-party applications you have authorized
+to access the Canvas site on your behalf:⟦/⟧"#);
+        let text_app = translated(l, r#"⟦profile.profile.headers.application_abbrev⟧App⟦/⟧"#);
+        let text_status = translated(l, r#"⟦profile.profile.headers.state⟧Status⟦/⟧"#);
+        let text_purpose = translated(l, r#"⟦profile.profile.headers.purpose⟧Purpose⟦/⟧"#);
+        let text_dates = translated(l, r#"⟦profile.profile.headers.dates⟧Dates⟦/⟧"#);
+        let text_details = translated(l, r#"⟦profile.profile.headers.action⟧Details⟦/⟧"#);
+        let text_remove = translated(l, r#"⟦profile.profile.headers.remove⟧Remove⟦/⟧"#);
+        let text_no_app = translated(l, r#"⟦profile.access_token.default_app_name⟧No App⟦/⟧"#);
+        let text_expires = translated(l, r#"⟦:profile.access_token.labels.token_expires⟧Expires⟦/⟧"#);
+        let text_never = translated(l, r#"⟦profile.access_token.profile.token_never_expires⟧never⟦/⟧"#);
+        let text_last_used = translated(l, r#"⟦:profile.access_token.labels.token_last_used⟧Last Used⟦/⟧"#);
+        let text_details_label = translated(l, r#"⟦profile.access_token.links.token_details⟧details⟦/⟧"#);
+        let text_delete_this_token = translated(l, r#"⟦profile.access_token.titles.delete_this_token⟧Delete this Token⟦/⟧"#);
+        let text_new_access_token = translated(l, r#"⟦profile.profile.buttons.new_access_token⟧New Access Token⟦/⟧"#);
         let _ = write!(
             out,
-            r##"<h2>⟦:profile.profile.labels.headers.approved_integrations⟧Approved Integrations⟦/⟧</h2>
+            r##"<h2>{text_approved_integrations}</h2>
 <div style="margin-{dir_left}: 20px;">
 {no_approved}  <div id="access_tokens_holder" style="{holder_style}">
-    ⟦profile.profile.approved_integrations⟧These are the third-party applications you have authorized
-to access the Canvas site on your behalf:⟦/⟧
+    {text_integrations_description}
 
     <table id="access_tokens" class="summary" style="margin-top: 10px;">
       <thead>
         <tr>
-          <th scope="col">⟦profile.profile.headers.application_abbrev⟧App⟦/⟧</th>
-          <th scope="col">⟦profile.profile.headers.state⟧Status⟦/⟧</th>
-          <th scope="col">⟦profile.profile.headers.purpose⟧Purpose⟦/⟧</th>
-          <th scope="col">⟦profile.profile.headers.dates⟧Dates⟦/⟧</th>
-          <th scope="col">⟦profile.profile.headers.action⟧Details⟦/⟧</th>
-          <th scope="col">⟦profile.profile.headers.remove⟧Remove⟦/⟧</th>
+          <th scope="col">{text_app}</th>
+          <th scope="col">{text_status}</th>
+          <th scope="col">{text_purpose}</th>
+          <th scope="col">{text_dates}</th>
+          <th scope="col">{text_details}</th>
+          <th scope="col">{text_remove}</th>
         </tr>
       </thead>
       <tbody>
         {token_rows}<tr class="access_token blank" style="display: none;">
-  <td class="app_name">⟦profile.access_token.default_app_name⟧No App⟦/⟧</td>
+  <td class="app_name">{text_no_app}</td>
   <td class="workflow_state">
     
   </td>
@@ -2363,19 +2584,19 @@ to access the Canvas site on your behalf:⟦/⟧
   <td class="dates">
     <table class="subtable" role="presentation">
       <tr>
-        <td>⟦:profile.access_token.labels.token_expires⟧Expires⟦/⟧</td>
-        <td class="expires nobr">⟦profile.access_token.profile.token_never_expires⟧never⟦/⟧</td>
+        <td>{text_expires}</td>
+        <td class="expires nobr">{text_never}</td>
       </tr><tr>
-        <td class="nobr">⟦:profile.access_token.labels.token_last_used⟧Last Used⟦/⟧</td>
+        <td class="nobr">{text_last_used}</td>
         <td class="used nobr">--</td>
       </tr>
     </table>
   </td>
   <td>
-    <a href="#" aria-label="{blank_details}" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" class="show_token_link">⟦profile.access_token.links.token_details⟧details⟦/⟧</a>
+    <a href="#" aria-label="{blank_details}" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" class="show_token_link">{text_details_label}</a>
   </td>
   <td class="links">
-      <a href="#" aria-label="{blank_delete}" class="delete_key_link" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" title="⟦profile.access_token.titles.delete_this_token⟧Delete this Token⟦/⟧"><i class="icon-trash" role="presentation"></i></a>
+      <a href="#" aria-label="{blank_delete}" class="delete_key_link" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" title="{text_delete_this_token}"><i class="icon-trash" role="presentation"></i></a>
   </td>
 </tr>
       </tbody>
@@ -2383,7 +2604,7 @@ to access the Canvas site on your behalf:⟦/⟧
   </div>
   <div style="margin-top: 10px;">
     <a href="#" class="btn btn-primary add_access_token_link" {disable_attr} >
-      <i class="icon-plus" aria-hidden="true"></i> ⟦profile.profile.buttons.new_access_token⟧New Access Token⟦/⟧
+      <i class="icon-plus" aria-hidden="true"></i> {text_new_access_token}
     </a>
 "##,
             origin = html_esc(&origin),
@@ -2392,15 +2613,22 @@ to access the Canvas site on your behalf:⟦/⟧
         );
         if !allow_token_creation {
             out.push_str(
-                r#"      <a class="icon-info"
+                &translated(l, r#"      <a class="icon-info"
           tabindex="0"
           data-tooltip='{"tooltipClass":"popover popover-padded", "position":"right"}'
           title="⟦⟧Your Canvas administrators have chosen to limit your ability to generate your own access token. Please reach out to your Canvas administrators to have them generate an access token on your behalf.⟦/⟧">
           <span class="screenreader-only">⟦⟧Why can&#39;t I create an access token?⟦/⟧</span>
       </a>
-"#,
+"#),
             );
         }
+        let text_feature_options = translated(l, r#"⟦⟧Feature Options⟦/⟧"#);
+        let text_select_image_prompt = translated(l, r#"⟦profile.profile.profile_pictures⟧Select the image you&#39;d like to use as your profile pic, or upload a new image:⟦/⟧"#);
+        let text_loading_images = translated(l, r#"⟦profile.profile.headers.loading_images⟧Loading Images...⟦/⟧"#);
+        let text_upload_a_new_image = translated(l, r#"⟦profile.profile.links.upload_new_image⟧Upload a new Image⟦/⟧"#);
+        let text_add_file = translated(l, r#"⟦profile.profile.buttons.add_picture_file⟧Add File⟦/⟧"#);
+        let text_cancel = translated(l, r#"⟦buttons.cancel⟧Cancel⟦/⟧"#);
+        let text_select_image = translated(l, r#"⟦profile.profile.buttons.select_image⟧Select Image⟦/⟧"#);
         let _ = write!(
             out,
             r##"  </div>
@@ -2408,26 +2636,26 @@ to access the Canvas site on your behalf:⟦/⟧
   <div id='new_access_token_mount_point'></div>
 </div>
 
-<h2 aria-hidden=true>⟦⟧Feature Options⟦/⟧</h2>
+<h2 aria-hidden=true>{text_feature_options}</h2>
 <div class="feature-flag-wrapper">
   <!-- this is populated by FeatureFlagAdminView -->
 </div>
 
 <div id="profile_pic_dialog" style="display: none;">
   <a href="{origin}/profile/profile_pictures" class="profile_pics_url" style="display: none;">&nbsp;</a>
-  ⟦profile.profile.profile_pictures⟧Select the image you&#39;d like to use as your profile pic, or upload a new image:⟦/⟧
+  {text_select_image_prompt}
   <div class="profile_pic_list" style="background: #eee; padding: 5px; -moz-border-radius: 5px; margin: 5px 10px;">
-    <h3 style="padding-{dir_left}: 10px; padding-top: 10px;">⟦profile.profile.headers.loading_images⟧Loading Images...⟦/⟧</h3>
+    <h3 style="padding-{dir_left}: 10px; padding-top: 10px;">{text_loading_images}</h3>
     <div class="clear"></div>
   </div>
-  <a href="#" class="add_pic_link add">⟦profile.profile.links.upload_new_image⟧Upload a new Image⟦/⟧</a>
+  <a href="#" class="add_pic_link add">{text_upload_a_new_image}</a>
   <form id="add_pic_form" style="display: none;" enctype="multipart/form-data" action="/users/{me}/files.json" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
     <input type="hidden" name="format" value="text" />
     <input type="file" name="attachment[uploaded_data]" id="attachment_uploaded_data" />
-    <button type="submit" class="btn btn-small">⟦profile.profile.buttons.add_picture_file⟧Add File⟦/⟧</button>
+    <button type="submit" class="btn btn-small">{text_add_file}</button>
 </form>  <div class="form-actions">
-    <button type="button" class="btn cancel_button button-secondary">⟦buttons.cancel⟧Cancel⟦/⟧</button>
-    <button type="button" class="btn select_button btn-primary">⟦profile.profile.buttons.select_image⟧Select Image⟦/⟧</button>
+    <button type="button" class="btn cancel_button button-secondary">{text_cancel}</button>
+    <button type="button" class="btn select_button btn-primary">{text_select_image}</button>
   </div>
 </div>
 "##,
@@ -2437,13 +2665,13 @@ to access the Canvas site on your behalf:⟦/⟧
         // Unregistered user alert
         js_bundles.push("confirm_email");
         let email_str = default_email.map(|c| c.path.as_str()).unwrap_or("");
-        let cc_id = default_email.map(|c| c.id).ok_or(Fallback("profile#settings unreg without cc"))?;
+        let channel = channels.first().map(|c| format!("/{}", c.id)).unwrap_or_default();
         let wrapped = crate::i18n::t_wrapped(
             l,
             "",
             "Before you can edit your profile, you need to verify your email address (%{email}) by clicking the link in the email we sent you.\nIf you don't see it, *click to re-send the email*, and make sure to check your spam box.\n",
             &[("email", "\u{1}")],
-            &[&format!(r#"<a href="/confirmations/{me}/re_send/{cc_id}" class="re_send_confirmation_link">\1</a>"#)],
+            &[&format!(r#"<a href="/confirmations/{me}/re_send{channel}" class="re_send_confirmation_link">\1</a>"#)],
         );
         let _ = write!(
             out,
@@ -2452,11 +2680,6 @@ to access the Canvas site on your behalf:⟦/⟧
         );
     }
 
-    let out = crate::i18n::resolve(&out, l).ok_or(Fallback("profile#settings marked text"))?;
-    let right_side = match right_side {
-        Some(rs) => Some(crate::i18n::resolve(&rs, l).ok_or(Fallback("profile#settings marked text"))?),
-        None => None,
-    };
     let page = Page {
         // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
         // only in hashes, so its `as_json` keeps the integer id
@@ -2652,6 +2875,7 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
     } = c;
     let pool = req.ctx.app.db.default_pool();
     let origin = req.base_url();
+    let active_ps = super::profile_api::profile_login(pool, rows, me, locale).await?;
     let (mut profile_json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = pflags
         .settle(fenv, |flags| {
             let p = Policy::new(facts, flags, now);
@@ -2706,10 +2930,6 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
                     sliced.insert(k.to_string(), v.clone());
                 }
             }
-            let active_ps = rows
-                .pseudonyms
-                .get(&me)
-                .and_then(|list| list.iter().find(|ps| ps.workflow_state != "deleted"));
             Ok::<_, Unported>((
                 sliced,
                 active_ps.map(|ps| ps.unique_id.clone()),

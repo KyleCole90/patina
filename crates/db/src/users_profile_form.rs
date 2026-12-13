@@ -4,8 +4,8 @@ use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool};
 
 /// The columns the form edits that `users_rows::UserRow` doesn't carry.
-pub async fn subscribe_to_emails(pool: &PgPool, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar("SELECT subscribe_to_emails FROM public.users WHERE id = $1")
+pub async fn form_preferences(pool: &PgPool, user_id: i64) -> Result<(Option<bool>, Option<bool>), sqlx::Error> {
+    sqlx::query_as("SELECT subscribe_to_emails, show_user_services FROM public.users WHERE id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -22,6 +22,8 @@ pub async fn update_user(
     locale: Option<&str>,
     pronouns: Option<&str>,
     subscribe_to_emails: Option<bool>,
+    show_user_services: Option<bool>,
+    clear_avatar: bool,
     preferences: &str,
     stuck_sis_fields: Option<&str>,
     now: NaiveDateTime,
@@ -30,7 +32,10 @@ pub async fn update_user(
         "UPDATE public.users
          SET name = $2, short_name = $3, sortable_name = $4, time_zone = $5, locale = $6,
              pronouns = $7, subscribe_to_emails = $8, stuck_sis_fields = $9, updated_at = $10,
-             preferences = $11
+             preferences = $11, show_user_services = $12,
+             avatar_image_source = CASE WHEN $13 THEN 'no_pic' ELSE avatar_image_source END,
+             avatar_image_url = CASE WHEN $13 THEN NULL ELSE avatar_image_url END,
+             avatar_state = CASE WHEN $13 THEN 'approved' ELSE avatar_state END
          WHERE id = $1",
     )
     .bind(user_id)
@@ -44,6 +49,8 @@ pub async fn update_user(
     .bind(stuck_sis_fields)
     .bind(now)
     .bind(preferences)
+    .bind(show_user_services)
+    .bind(clear_avatar)
     .execute(pool)
     .await
     .map(drop)
@@ -138,12 +145,12 @@ pub async fn active_provider_ids(pool: &PgPool, account_id: i64, auth_type: &str
     .await
 }
 
-/// Feature flag rows for a feature, on any account.
-pub async fn feature_flag_rows(pool: &PgPool, feature: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM public.feature_flags WHERE feature = $1")
-        .bind(feature)
-        .fetch_one(pool)
-        .await
+/// Pseudonym#infer_auth_provider saves a newly inferred provider on
+/// successful verification before validating the proposed login changes.
+pub async fn set_inferred_provider(pool: &PgPool, id: i64, provider: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.pseudonyms SET authentication_provider_id = $2, updated_at = $3
+                 WHERE id = $1 AND authentication_provider_id IS NULL")
+        .bind(id).bind(provider).bind(now).execute(pool).await.map(drop)
 }
 
 /// Authlogic's `password=` (new hash and salt, reset persistence token).
@@ -153,12 +160,16 @@ pub async fn set_pseudonym_password(
     crypted: &str,
     salt: &str,
     persistence_token: &str,
+    inferred_provider: Option<i64>,
+    login: Option<(&str, &str)>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.pseudonyms
          SET crypted_password = $2, password_salt = $3, persistence_token = $4,
-             password_auto_generated = false, updated_at = $5
+             password_auto_generated = false, updated_at = $5,
+             authentication_provider_id = COALESCE(authentication_provider_id, $6),
+             unique_id = COALESCE($7, unique_id), unique_id_normalized = COALESCE($8, unique_id_normalized)
          WHERE id = $1",
     )
     .bind(id)
@@ -166,6 +177,9 @@ pub async fn set_pseudonym_password(
     .bind(salt)
     .bind(persistence_token)
     .bind(now)
+    .bind(inferred_provider)
+    .bind(login.map(|l| l.0))
+    .bind(login.map(|l| l.1))
     .execute(pool)
     .await
     .map(drop)

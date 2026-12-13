@@ -266,6 +266,22 @@ impl Ctx {
         }
     }
 
+    /// A course selected by get_context via a query parameter is
+    /// resolved after Ctx::build has inspected the route path.
+    pub(crate) async fn note_course_activity(&self, course_id: i64) -> Result<(), canvas_db::Error> {
+        if let Some(view) = &self.page_view {
+            view.default_context("Course", course_id);
+        }
+        if let (Some(slot), Some(user_id)) = (&self.activity, self.user_id())
+            && let Some(enrollment) = canvas_db::recent_activity::find_context_enrollment(
+                self.app.db.default_pool(), course_id, user_id,
+            ).await?
+        {
+            slot.set(PendingActivity { enrollment, clock: self.clock });
+        }
+        Ok(())
+    }
+
     pub fn user_id(&self) -> Option<i64> {
         self.login.as_ref().map(|l| l.user.id)
     }

@@ -59,7 +59,7 @@ fn cgi_unescape(s: &str) -> String {
 
 /// Whether `URI.parse` (RFC 3986) accepts `url`; it raises
 /// `URI::InvalidURIError` otherwise.
-pub(super) fn ruby_uri_ok(url: &str) -> bool {
+pub(crate) fn ruby_uri_ok(url: &str) -> bool {
     let b = url.as_bytes();
     url.matches('#').count() <= 1
         && b.iter().enumerate().all(|(i, &c)| match c {

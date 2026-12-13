@@ -275,6 +275,81 @@ fn layout_root_settings(
 }
 
 impl Shell {
+    /// `AvatarHelper#avatar_url_for_user` for the viewer or the owner of a displayed profile.
+    pub(crate) async fn avatar_url_for(
+        req: &Req,
+        root: &Layout,
+        root_settings: &Settings,
+        avatars_enabled: bool,
+        user: &Profile,
+        email: Option<&str>,
+    ) -> Result<String, Fallback> {
+        let pool = req.ctx.app.db.default_pool();
+        let me = user.id;
+        let default_avatar = match &req.cdn_host {
+            Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
+            None => format!("{}/images/messages/avatar-50.png", req.base_url()),
+        };
+        Ok(if !avatars_enabled {
+            default_avatar
+        } else {
+            let avatar_setting = match root_settings.get("avatars") {
+                None => "enabled",
+                Some(v) => v
+                    .as_str()
+                    .filter(|s| matches!(*s, "enabled" | "enabled_pending" | "sis_only" | "disabled"))
+                    .ok_or(Fallback("root account setting"))?,
+            };
+            if avatar_setting == "disabled" {
+                default_avatar
+            } else {
+                let info = users::avatar_info(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
+                let approved = info.avatar_state.as_deref() == Some("approved");
+                let use_stored = avatar_setting == "enabled"
+                    || (avatar_setting == "enabled_pending" && approved)
+                    || avatar_setting == "sis_only";
+                let stored = use_stored
+                    .then(|| user.avatar_image_url.as_deref().filter(|s| !s.is_empty()))
+                    .flatten();
+                if let Some(img) = stored {
+                    // `avatar_location`
+                    let img = if matches!(info.avatar_image_source.as_deref(), Some("attachment" | "external"))
+                        && crate::routes::users::profile_api::file_association_access_any_ctx(&req.ctx, me).await?
+                    {
+                        canvas_serializers::avatar::avatar_location(me, img).unwrap_or_else(|| img.to_string())
+                    } else {
+                        img.to_string()
+                    };
+                    // `avatar_url_for_user`: a thumbnail on the root account's own
+                    // domain (`Account.find_by_domain`: `Account.default` for
+                    // `HostUrl.default_host`) loads from the request's
+                    let default_host = req.test_host.as_deref().unwrap_or("localhost");
+                    let same_domain_path = match img.strip_prefix("http://").or_else(|| img.strip_prefix("https://")) {
+                        Some(rest) => match rest.split_once('/') {
+                            Some((host, p)) if !host.is_empty() && host == default_host && p.len() > "images/thumbnails/".len() && p.starts_with("images/thumbnails/") && !p.contains('\n') => {
+                                let default_id = canvas_db::accounts::special(pool, "default").await?.map(|a| a.id);
+                                (default_id == Some(root.id)).then(|| format!("/{p}"))
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    match same_domain_path {
+                        Some(p) => format!("{}{p}", req.base_url()),
+                        None if img.starts_with("http://") || img.starts_with("https://") => img,
+                        None => format!("{}{img}", req.base_url()),
+                    }
+                } else if avatar_setting == "enabled"
+                    && info.avatar_image_source.as_deref() == Some("gravatar")
+                {
+                    canvas_serializers::avatar::gravatar_url(email, 50, Some(&default_avatar), &req.base_url())
+                } else {
+                    default_avatar
+                }
+            }
+        })
+    }
+
     /// `ApplicationHelper#dashboard_url`: the root account's `dashboard_url`
     /// setting when present (`custom_dashboard_url`, with the current user's
     /// id), else the root path.
@@ -631,68 +706,7 @@ impl Shell {
         let email = users::email(pool, me).await?;
         let avatars_enabled = root_service_enabled(root.allowed_services.as_deref(), "avatars");
         let avatar_is_fallback = user.avatar_image_url.is_none();
-        let default_avatar = match &req.cdn_host {
-            Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
-            None => format!("{}/images/messages/avatar-50.png", req.base_url()),
-        };
-        let avatar_url = if !avatars_enabled {
-            default_avatar
-        } else {
-            let avatar_setting = match root_settings.get("avatars") {
-                None => "enabled",
-                Some(v) => v
-                    .as_str()
-                    .filter(|s| matches!(*s, "enabled" | "enabled_pending" | "sis_only" | "disabled"))
-                    .ok_or(Fallback("root account setting"))?,
-            };
-            if avatar_setting == "disabled" {
-                default_avatar
-            } else {
-                let info = users::avatar_info(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
-                let approved = info.avatar_state.as_deref() == Some("approved");
-                let use_stored = avatar_setting == "enabled"
-                    || (avatar_setting == "enabled_pending" && approved)
-                    || avatar_setting == "sis_only";
-                let stored = use_stored
-                    .then(|| user.avatar_image_url.as_deref().filter(|s| !s.is_empty()))
-                    .flatten();
-                if let Some(img) = stored {
-                    // `avatar_location`
-                    let img = if matches!(info.avatar_image_source.as_deref(), Some("attachment" | "external"))
-                        && crate::routes::users::profile_api::file_association_access_any_ctx(&req.ctx, me).await?
-                    {
-                        canvas_serializers::avatar::avatar_location(me, img).unwrap_or_else(|| img.to_string())
-                    } else {
-                        img.to_string()
-                    };
-                    // `avatar_url_for_user`: a thumbnail on the root account's own
-                    // domain (`Account.find_by_domain`: `Account.default` for
-                    // `HostUrl.default_host`) loads from the request's
-                    let default_host = req.test_host.as_deref().unwrap_or("localhost");
-                    let same_domain_path = match img.strip_prefix("http://").or_else(|| img.strip_prefix("https://")) {
-                        Some(rest) => match rest.split_once('/') {
-                            Some((host, p)) if !host.is_empty() && host == default_host && p.len() > "images/thumbnails/".len() && p.starts_with("images/thumbnails/") && !p.contains('\n') => {
-                                let default_id = canvas_db::accounts::special(pool, "default").await?.map(|a| a.id);
-                                (default_id == Some(root.id)).then(|| format!("/{p}"))
-                            }
-                            _ => None,
-                        },
-                        None => None,
-                    };
-                    match same_domain_path {
-                        Some(p) => format!("{}{p}", req.base_url()),
-                        None if img.starts_with("http://") || img.starts_with("https://") => img,
-                        None => format!("{}{img}", req.base_url()),
-                    }
-                } else if avatar_setting == "enabled"
-                    && info.avatar_image_source.as_deref() == Some("gravatar")
-                {
-                    canvas_serializers::avatar::gravatar_url(email.as_deref(), 50, Some(&default_avatar), &req.base_url())
-                } else {
-                    default_avatar
-                }
-            }
-        };
+        let avatar_url = Self::avatar_url_for(req, &root, &root_settings, avatars_enabled, &user, email.as_deref()).await?;
         let google_previews_disabled = !root_service_enabled(root.allowed_services.as_deref(), "google_docs_previews");
         let survey_notifications = root_service_enabled(root.allowed_services.as_deref(), "account_survey_notifications");
         let mut shell = Shell {

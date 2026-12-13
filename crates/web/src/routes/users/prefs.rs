@@ -117,7 +117,9 @@ pub async fn set_text_editor_preference(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| set_text_editor_preference_action(call, id)).await
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    api::serve_json(app, req, move |call| set_text_editor_preference_action(call, id, parts)).await
 }
 
 pub async fn set_files_ui_version_preference(
@@ -481,7 +483,7 @@ async fn put_settings_action(call: Call, id_raw: String) -> Outcome {
 // Text editor preference & Files UI version preference
 // ============================================================================
 
-async fn set_text_editor_preference_action(call: Call, id_raw: String) -> Outcome {
+async fn set_text_editor_preference_action(call: Call, id_raw: String, parts: axum::http::request::Parts) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
@@ -515,7 +517,19 @@ async fn set_text_editor_preference_action(call: Call, id_raw: String) -> Outcom
         _ => {
             // `raise ActiveRecord::RecordInvalid` (with no record) raises NoMethodError in Rails'
             // rescue handler and logs an ErrorReport before rendering 422.
-            return Err(Fallback("set_text_editor_preference invalid value"));
+            api::error_report::capture(
+                &call.ctx,
+                &parts,
+                "NoMethodError",
+                "undefined method 'errors' for nil caused by Record invalid",
+                vec![],
+                None,
+            )
+            .await?;
+            let mut res = Response::new(axum::body::Body::empty());
+            *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+            res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+            return Ok(res);
         }
     };
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;

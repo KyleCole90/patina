@@ -10,7 +10,14 @@ export CANVAS_TEST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/
 export CANVAS_RUST_SERVER_NAME="canvas-rust-test-server-$SLOT"
 export CANVAS_RUST_UPSTREAM="http://canvas-test-server-$SLOT:3000"
 export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro"
-export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w22-users/x86_64-unknown-linux-musl/gate/canvas-server}
+export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w23-users/x86_64-unknown-linux-musl/gate/canvas-server}
+# The in-process BroadcastPolicy notification finder can outlive a
+# database reset. Isolate cases with different notification catalogs.
+case "$1" in
+  notify|confirm|forms|pending|signup)
+    rust/scripts/rails-test-server.sh --stop
+    ;;
+esac
 rust/scripts/rails-test-server.sh >/dev/null
 rust/scripts/rust-test-server.sh >/dev/null
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }

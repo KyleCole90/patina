@@ -269,8 +269,8 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::user_messages).post(custom_data::create_message)),
         )
         .route("/users/{user_id}/messages/{message_id}", ported(get(pages::user_message)))
-        .route("/register", ported(get(pages::register_from_website)))
-        .route("/register_from_website", ported(get(pages::register_from_website)))
+        .route("/register", ported(get(w16_routes::users_new)))
+        .route("/register_from_website", ported(get(w16_routes::users_new)))
         .route(
             "/profile",
             ported(
@@ -405,7 +405,17 @@ pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
     Ok(login.user.id)
 }
 
-/// `render_unauthorized_action`.
+/// A web JSON request that fails require_user doesn't write a new
+/// session, so RequestContext has no log_session_id to send.
+async fn require_web_json_user(call: &Call) -> Result<i64, Fallback> {
+    if call.ctx.login.is_none() && call.ctx.session_cookie.is_none()
+        && let Some(rc) = &call.ctx.request_context
+    {
+        rc.forget_session_id();
+    }
+    require_session_user(call).await
+}
+
 /// Rack::MethodOverride: a POST is a PUT when `_method` (form body) or
 /// `X-HTTP-Method-Override` says so; Rails has no POST route otherwise.
 pub(crate) fn post_is_put(call: &Call, header: Option<&str>) -> bool {
@@ -420,6 +430,39 @@ pub(crate) fn method_override_header(req: &axum::extract::Request) -> Option<Str
         .get("x-http-method-override")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
+}
+
+/// EnrollmentState#recalculate_access for a new or changed state.
+fn restricted_access(course: &canvas_db::enrollments_store::CourseRow, state: &str, kind: &str) -> bool {
+    if !matches!(kind, "StudentEnrollment" | "ObserverEnrollment") {
+        return false;
+    }
+    let settings = canvas_policy::facts::Settings::parse(course.settings.as_deref());
+    match state {
+        "pending_invited" | "pending_active" => settings.truthy("restrict_student_future_view"),
+        "completed" => settings.truthy("restrict_student_past_view"),
+        _ => false,
+    }
+}
+
+/// The after_commit hook on new root UserAccountAssociation rows.
+async fn sync_new_roots(call: &Call, uid: i64, gained: usize) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if gained > 0 && canvas_db::settings::get(pool, "sync_root_account_ids_on_user_records")
+        .await.map_err(Fallback::after_write)?.is_none_or(|v| v == "true")
+    {
+        for _ in 0..gained {
+            merge::enqueue(call, merge::root_ids_job(uid), 5).await.map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(())
+}
+
+fn unknown_user_attribute(key: &str) -> Fallback {
+    Fallback::raised(
+        "ActiveModel::UnknownAttributeError",
+        format!("unknown attribute '{key}' for User. caused by undefined method '{key}=' for an instance of User"),
+    )
 }
 
 pub(crate) fn unauthorized(call: &Call) -> Response {
@@ -834,70 +877,41 @@ async fn action_not_found(state: axum::extract::State<crate::AppState>, req: axu
     res
 }
 
-/// `EmailAddressValidator.valid?` (`Mail::Address.new(v).address == v` with
-/// a domain), for the shapes checked against Mail 2.9 on a 40k-string
-/// corpus: ASCII without quotes, comments, domain literals or escapes.
-/// `None` for the rest, which Mail decides.
-pub(crate) fn email_address_valid(v: &str) -> Option<bool> {
-    const ATEXT: &[u8] = b"!#$%&'*+-/=?^_`{|}~";
-    let atext = |b: u8| b.is_ascii_alphanumeric() || ATEXT.contains(&b);
-    if !v.is_ascii() || v.bytes().any(|b| matches!(b, b'"' | b'(' | b'[' | b'\\')) {
-        return None;
-    }
-    if v.bytes().any(|b| !atext(b) && b != b'.' && b != b'@') {
-        return Some(false);
-    }
-    // `local@domain`: local is dots and atext with one atext at least
-    // (`local_dot_atom_text`); the domain is too, without a trailing dot
-    let mut parts = v.split('@');
-    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Some(false);
-    };
-    Some(local.bytes().any(atext) && domain.bytes().any(atext) && !domain.ends_with('.'))
+/// `EmailAddressValidator.valid?` asks Mail 2.9 for an address with a
+/// domain that renders back to exactly the supplied string. That excludes
+/// display names and comments. Mail accepts UTF-8, consecutive dots and
+/// quoted segments in either part, but no trailing dot in the domain.
+pub(crate) fn email_address_valid(value: &str) -> bool {
+    use std::sync::LazyLock;
+    use regex::Regex;
+
+    static ADDR: LazyLock<Regex> = LazyLock::new(|| {
+        let atom = r"[a-zA-Z0-9!#$%&'*+/=?^_`{|}~\x80-\x{10ffff}-]";
+        let space = r"(?:[ \t]|\r\n[ \t])";
+        let quoted = r#"(?:[^\x00\t\n\r "\\]|\\[\x00-\x7f])"#;
+        let word = format!(r#"(?:{atom}|"(?:{space}*{quoted})+{space}*")"#);
+        // A whole quoted local part, unlike a quoted segment, may be empty.
+        let local = format!(r#"(?:[.]*{word}(?:{word}|[.])*|"(?:{space}|{quoted})*")"#);
+        let literal = r"\[(?:[^\x00\n\r\[\]\\]|\\[\x00-\x7f]|\r\n[ \t])*\]";
+        let domain = format!(r"(?:(?:{word}|[.])*{word}|{literal}|{atom}+(?:{space}*[.]{space}*{atom}+)*)");
+        Regex::new(&format!(r"\A{local}@{domain}\z")).expect("Mail address grammar")
+    });
+    // Mail decodes encoded words when returning the local part or domain.
+    static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)=\?[^?\s]+\?[bq]\?[^?]*\?=").expect("MIME encoded word")
+    });
+    ADDR.is_match(value) && !ENCODED.is_match(value)
 }
 
-/// Mail keeps a quoted local part and a bracketed domain literal intact.
-/// Display names and comments disappear from Address#address, so they
-/// never round-trip through EmailAddressValidator.
+/// Mail keeps a quoted local part and a bracketed domain literal intact;
+/// `email_address_valid` already models that round trip.
 pub(crate) fn mail_address_valid(value: &str) -> bool {
-    if let Some(valid) = email_address_valid(value) {
-        return valid;
-    }
-    fn quoted(inner: &str, reserved: &[u8]) -> bool {
-        let mut escaped = false;
-        for byte in inner.bytes() {
-            if matches!(byte, b'\r' | b'\n' | 0) {
-                return false;
-            }
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if reserved.contains(&byte) {
-                return false;
-            }
-        }
-        !escaped
-    }
-    let Some((local, domain)) = value.rsplit_once('@') else { return false };
-    let atom = |part: &str| {
-        let ascii: String = part.chars().map(|c| if c.is_ascii() { c } else { 'x' }).collect();
-        ascii
-    };
-    let local_ok = match local.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        Some(inner) => quoted(inner, b"\""),
-        None => email_address_valid(&format!("{}@a", atom(local))) == Some(true),
-    };
-    let domain_ok = match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        Some(inner) => quoted(inner, b"[]"),
-        None => email_address_valid(&format!("a@{}", atom(domain))) == Some(true),
-    };
-    local_ok && domain_ok
+    email_address_valid(value)
 }
 
 #[cfg(test)]
 mod email_tests {
-    use super::email_address_valid as v;
+    use super::email_address_valid;
 
     #[test]
     fn mail_round_trips_quoted_and_international_addresses() {
@@ -910,15 +924,16 @@ mod email_tests {
     }
 
     #[test]
-    fn matches_mail_address_on_plain_shapes() {
-        for ok in ["a@b", "a..@b", ".a@.b", "a@b..c", "x+y/z@ex-ample.com", "{a}@b.c"] {
-            assert_eq!(v(ok), Some(true), "{ok}");
+    fn round_trips_through_mail_address() {
+        for ok in ["a@b", "a..@b", ".a@.b", "a@b..c", "x+y/z@ex-ample.com", "{a}@b.c",
+                   "é@b.c", "a@例子.测试", "a@[1.2.3.4]", "a@[IPv6:::1]", r#""a b"@c"#,
+                   r#""a@b"@c"#, r#"""@c"#, r#"a."b"@c"#, "a@x. y"] {
+            assert!(email_address_valid(ok), "{ok}");
         }
-        for bad in ["a", "", "@b.c", "a@", "a@b.", "a@b@c", "a b@c.d", " a@b.c", "<a@b.c>", "a@b.c,", "...@a"] {
-            assert_eq!(v(bad), Some(false), "{bad}");
-        }
-        for unknown in ["\"a b\"@c", "a(x)@b", "a@[1.2.3.4]", "é@b.c"] {
-            assert_eq!(v(unknown), None, "{unknown}");
+        for bad in ["a", "", "@b.c", "a@", "a@b.", "a@b@c", "a b@c.d", " a@b.c", "<a@b.c>",
+                    "a@b.c,", "...@a", "a(x)@b", "a. b@c", "a@[::1", "a@[]x", r#"a@"""#,
+                    "=?UTF-8?Q?sam?=@x"] {
+            assert!(!email_address_valid(bad), "{bad}");
         }
     }
 }

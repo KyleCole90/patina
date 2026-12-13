@@ -392,9 +392,8 @@ async fn create_action(
     }
     if existing.is_none() && matches!(path_type.as_str(), "email" | "personal_email") {
         match crate::routes::users::email_address_valid(&address) {
-            None => return Err(Fallback("email validation by Mail")),
-            Some(false) => errors.push(("email", "is invalid".into(), Some("invalid"))),
-            Some(true) => {
+            false => errors.push(("email", "is invalid".into(), Some("invalid"))),
+            true => {
                 let domain = address.rsplit_once('@').expect("validated email").1.to_ascii_lowercase();
                 for root in db::user_associated_root_account_ids(pool, target_user_id).await? {
                     let Some(raw) = db::find_account(pool, root).await?.and_then(|a| a.settings) else { continue };

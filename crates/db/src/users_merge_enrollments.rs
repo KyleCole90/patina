@@ -1,7 +1,7 @@
 //! `UserMerge#into`'s enrollment steps (`populate_past_lti_ids`,
 //! `move_enrollments`) for a source user whose enrollments are plain
-//! (no observer links) and conflict with the target's in at most one course
-//! section. [`plan`] reads before any write; [`write`] runs inside the merge's
+//! (no observer links) and may conflict with the target in several course
+//! sections. [`plan`] reads before any write. [`write_move`] runs inside the merge's
 //! transaction, issuing Rails' own queries where it reads rows without
 //! ORDER BY, so both see the same heap order.
 
@@ -17,6 +17,7 @@ pub struct Recalc {
     pub state: String,
     pub started_at: Option<NaiveDateTime>,
     pub valid_until: Option<NaiveDateTime>,
+    pub restricted: bool,
 }
 
 /// One duplicate enrollment pair (`handle_conflicts(:user_id)`).
@@ -50,13 +51,11 @@ pub struct Plan {
     pub from_uuid: Option<String>,
     pub from_lti_id: Option<String>,
     pub from_lti_context_id: Option<String>,
-    pub conflict: Option<Conflict>,
+    pub conflicts: Vec<Conflict>,
 }
 
 /// Why the source's enrollments can't merge here, if they can't: observer
-/// links, a course in a sub-account (the association rebuild only knows
-/// root accounts), more than one conflict, or a conflict that isn't one row
-/// per user.
+/// links or enrollment callbacks in other controllers.
 pub async fn blocker(pool: &PgPool, from: i64, target: i64) -> Result<Option<&'static str>, sqlx::Error> {
     let observers: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE associated_user_id IN ($1, $2)
@@ -68,22 +67,6 @@ pub async fn blocker(pool: &PgPool, from: i64, target: i64) -> Result<Option<&'s
     .await?;
     if observers {
         return Ok(Some("user merge observer enrollments"));
-    }
-    // `update_account_associations`: every course sits in a root account
-    // one of the merged logins belongs to
-    let sub: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
-                        WHERE e.user_id IN ($1, $2) AND e.workflow_state <> 'deleted'
-                          AND (c.account_id <> c.root_account_id
-                               OR NOT EXISTS (SELECT 1 FROM public.pseudonyms p WHERE p.user_id IN ($1, $2)
-                                                AND p.workflow_state = 'active' AND p.account_id = c.account_id)))",
-    )
-    .bind(from)
-    .bind(target)
-    .fetch_one(pool)
-    .await?;
-    if sub {
-        return Ok(Some("user merge enrollment account associations"));
     }
     // `Enrollment#destroy` beyond its rows, scores and state
     let side: bool = sqlx::query_scalar(
@@ -129,22 +112,14 @@ const KEEPER: &str = " ORDER BY CASE WHEN workflow_state='active' THEN 1
                           ELSE 8
                           END, updated_at DESC LIMIT 1";
 
-/// The plan, or `Err(reason)`. `recalc` gets the target row of a conflict the
-/// source's row wins, and returns its recalculated state (or a reason).
+/// The caller recalculates each target enrollment the source promotes.
 pub async fn plan(
     pool: &PgPool,
     from: &crate::users_rows::MergeUserRow,
     target: i64,
-) -> Result<Result<(Plan, Option<ConflictRow>), &'static str>, sqlx::Error> {
+) -> Result<Result<Plan, &'static str>, sqlx::Error> {
     if let Some(why) = blocker(pool, from.id, target).await? {
         return Ok(Err(why));
-    }
-    let existing_past: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.user_past_lti_ids WHERE user_id = $1)")
-        .bind(target)
-        .fetch_one(pool)
-        .await?;
-    if existing_past {
-        return Ok(Err("user merge target past LTI ids"));
     }
     if from.uuid.is_none() || from.lti_id.is_none() {
         return Ok(Err("user merge source without LTI ids"));
@@ -157,51 +132,37 @@ pub async fn plan(
     .fetch_all(pool)
     .await?;
     let groups = conflict_groups(pool, from.id, target).await?;
-    let conflict = match groups.as_slice() {
-        [] => None,
-        [(kind, role_id, section_id, 2)] => {
-            let rows: Vec<ConflictRow> = sqlx::query_as(SCOPE)
-                .bind(kind)
-                .bind(role_id)
-                .bind(section_id)
-                .bind(from.id)
-                .bind(target)
-                .fetch_all(pool)
-                .await?;
-            if rows.len() != 2 || rows[0].user_id == rows[1].user_id {
-                return Ok(Err("user merge enrollment conflict shape"));
-            }
-            let keeper: ConflictRow = sqlx::query_as(&format!("{SCOPE}{KEEPER}"))
-                .bind(kind)
-                .bind(role_id)
-                .bind(section_id)
-                .bind(from.id)
-                .bind(target)
-                .fetch_one(pool)
-                .await?;
-            let other = rows.iter().find(|r| r.id != keeper.id).cloned().expect("two rows");
-            Some(Conflict { kind: kind.clone(), role_id: *role_id, section_id: *section_id, keeper, other, recalc: None })
+    let mut conflicts = Vec::with_capacity(groups.len());
+    for (kind, role_id, section_id, _) in &groups {
+        let rows: Vec<ConflictRow> = sqlx::query_as(SCOPE)
+            .bind(kind)
+            .bind(role_id)
+            .bind(section_id)
+            .bind(from.id)
+            .bind(target)
+            .fetch_all(pool)
+            .await?;
+        if rows.len() != 2 || rows[0].user_id == rows[1].user_id {
+            return Ok(Err("user merge enrollment conflict shape"));
         }
-        _ => return Ok(Err("user merge several enrollment conflicts")),
-    };
-    // the target row the source's keeper promotes, for the caller to recalculate
-    let needs_recalc = conflict.as_ref().filter(|c| c.keeper.user_id == from.id).map(|c| c.other.clone());
-    if let Some(t) = &needs_recalc {
-        let k = &conflict.as_ref().expect("conflict").keeper;
-        if t.workflow_state != k.workflow_state {
-            return Ok(Err("user merge enrollment conflict promotes the target's state"));
-        }
+        let keeper: ConflictRow = sqlx::query_as(&format!("{SCOPE}{KEEPER}"))
+            .bind(kind)
+            .bind(role_id)
+            .bind(section_id)
+            .bind(from.id)
+            .bind(target)
+            .fetch_one(pool)
+            .await?;
+        let other = rows.iter().find(|r| r.id != keeper.id).cloned().expect("two rows");
+        conflicts.push(Conflict { kind: kind.clone(), role_id: *role_id, section_id: *section_id, keeper, other, recalc: None });
     }
-    Ok(Ok((
-        Plan {
-            past_lti_courses,
-            from_uuid: from.uuid.clone(),
-            from_lti_id: from.lti_id.clone(),
-            from_lti_context_id: from.lti_context_id.clone(),
-            conflict,
-        },
-        needs_recalc,
-    )))
+    Ok(Ok(Plan {
+        past_lti_courses,
+        from_uuid: from.uuid.clone(),
+        from_lti_id: from.lti_id.clone(),
+        from_lti_context_id: from.lti_context_id.clone(),
+        conflicts,
+    }))
 }
 
 /// `populate_past_lti_ids`: `UserPastLtiId.bulk_insert_objects`.
@@ -209,7 +170,9 @@ pub async fn write_past_lti_ids(conn: &mut PgConnection, plan: &Plan, target: i6
     for course in &plan.past_lti_courses {
         sqlx::query(
             "INSERT INTO public.user_past_lti_ids (user_id, context_id, context_type, user_uuid, user_lti_id, user_lti_context_id)
-             VALUES ($1, $2, 'Course', $3, $4, $5)",
+             SELECT $1, $2, 'Course', $3, $4, $5
+             WHERE NOT EXISTS (SELECT 1 FROM public.user_past_lti_ids
+                                WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2)",
         )
         .bind(target)
         .bind(course)
@@ -246,6 +209,19 @@ async fn records(conn: &mut PgConnection, md: i64, rows: &[(i64, i64, String)]) 
 /// `Enrollment#destroy`: deleted, its state and scores with it.
 async fn destroy_enrollment(conn: &mut PgConnection, e: &ConflictRow, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     use crate::enrollments_store as es;
+    // Enrollment#audit_groups_for_deleted_enrollments drops the
+    // student's memberships when their last section goes away.
+    if !matches!(e.workflow_state.as_str(), "deleted" | "rejected") {
+        let groups: Vec<i64> = sqlx::query_scalar(
+            "UPDATE public.group_memberships m SET workflow_state = 'deleted', updated_at = $4
+             FROM public.groups g WHERE m.group_id = g.id AND m.user_id = $1 AND m.workflow_state = 'accepted'
+               AND g.context_type = 'Course' AND g.context_id = $2 AND g.workflow_state <> 'deleted'
+               AND NOT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $2 AND user_id = $1
+                               AND type = 'StudentEnrollment' AND id <> $3 AND workflow_state NOT IN ('deleted','rejected'))
+             RETURNING m.group_id",
+        ).bind(e.user_id).bind(e.course_id).bind(e.id).bind(now).fetch_all(&mut *conn).await?;
+        crate::groups_collab_store::touch_groups(conn, &groups, now).await?;
+    }
     es::update_enrollment_workflow_state(&mut *conn, e.id, "deleted", None, now).await?;
     es::upsert_enrollment_state(&mut *conn, e.id, e.root_account_id, "deleted", None, None, false, now).await?;
     es::delete_student_allocation_rules(&mut *conn, e.user_id, e.course_id).await?;
@@ -257,7 +233,7 @@ async fn destroy_enrollment(conn: &mut PgConnection, e: &ConflictRow, now: Naive
 /// `move_enrollments` (the `:user_id` pass; the `:associated_user_id` pass
 /// has nothing to do for these users).
 pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64, target: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    if let Some(c) = &plan.conflict {
+    for c in &plan.conflicts {
         let scope: Vec<(i64, i64, String)> = sqlx::query_as(
             "SELECT id, user_id, workflow_state FROM public.enrollments
              WHERE type = $1 AND role_id = $2 AND course_section_id = $3 AND user_id IN ($4, $5) AND associated_user_id IS NULL",
@@ -286,7 +262,7 @@ pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64
             .await?;
             if let Some(r) = &c.recalc {
                 crate::enrollments_store::upsert_enrollment_state(
-                    &mut *conn, r.enrollment_id, r.root_account_id, &r.state, r.started_at, r.valid_until, false, now,
+                    &mut *conn, r.enrollment_id, r.root_account_id, &r.state, r.started_at, r.valid_until, r.restricted, now,
                 )
                 .await?;
             }
@@ -315,10 +291,111 @@ pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64
     Ok(())
 }
 
-/// An enrollment's current `enrollment_states.state`.
-pub async fn current_state(pool: &PgPool, enrollment_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT state FROM public.enrollment_states WHERE enrollment_id = $1")
-        .bind(enrollment_id)
-        .fetch_optional(pool)
-        .await
+/// SplitUsers also moves enrollments created since the merge through a
+/// restored SIS login. Check the related callbacks before splitting anyone.
+pub async fn split_needs_callbacks(pool: &PgPool, md: i64, source: i64, restored: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH records AS (SELECT * FROM public.user_merge_data_records WHERE user_merge_data_id = $1),
+              affected AS (
+                SELECT e.id, e.course_id, e.workflow_state, r.previous_workflow_state
+                FROM public.enrollments e LEFT JOIN records r ON r.context_type = 'Enrollment' AND r.context_id = e.id
+                WHERE r.id IS NOT NULL OR (e.user_id <> $3 AND e.sis_pseudonym_id IN
+                   (SELECT context_id FROM records WHERE context_type = 'Pseudonym')))
+         SELECT EXISTS (
+           SELECT 1 FROM affected a JOIN public.scores s ON a.id = s.enrollment_id
+                     WHERE a.previous_workflow_state <> a.workflow_state
+           UNION ALL SELECT 1 FROM public.submissions s JOIN affected a USING (course_id) WHERE s.user_id = $2
+           UNION ALL SELECT 1 FROM public.quiz_submissions qs JOIN public.quizzes q ON q.id = qs.quiz_id
+                      JOIN affected a ON a.course_id = q.context_id WHERE qs.user_id = $2
+           UNION ALL SELECT 1 FROM records r JOIN public.account_users au ON au.id = r.context_id
+                      WHERE r.context_type = 'AccountUser' AND r.previous_workflow_state <> au.workflow_state)",
+    ).bind(md).bind(source).bind(restored).fetch_one(pool).await
+}
+
+/// The enrollment rows that SplitUsers#restore_workflow_states_from_records
+/// saves after moving the logins, including the target of a merge conflict.
+pub async fn changed_states(pool: &PgPool, md: i64) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.course_id, e.id, r.previous_workflow_state
+         FROM public.user_merge_data_records r JOIN public.enrollments e ON r.context_id = e.id
+         WHERE r.user_merge_data_id = $1 AND r.context_type = 'Enrollment'
+           AND r.previous_workflow_state <> e.workflow_state ORDER BY r.id",
+    ).bind(md).fetch_all(pool).await
+}
+
+/// SplitUsers#move_records_to_old_user, after the submission and workflow
+/// callback checks. Restore old enrollments first so they win conflicts
+/// with rows created through one of the moved logins after the merge.
+pub async fn split(
+    conn: &mut PgConnection, md: i64, source: i64, restored: i64, logins: &[i64], now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let old: Vec<i64> = sqlx::query_scalar(
+        "SELECT context_id FROM public.user_merge_data_records
+         WHERE user_merge_data_id = $1 AND context_type = 'Enrollment' AND previous_user_id = $2",
+    ).bind(md).bind(restored).fetch_all(&mut *conn).await?;
+    for existing in [true, false] {
+        let courses: Vec<i64> = sqlx::query_scalar(
+            "UPDATE public.enrollments e SET user_id = $1, updated_at = $2
+             WHERE user_id <> $1 AND CASE WHEN $3 THEN e.id = ANY($4)
+             ELSE e.id <> ALL($4) AND e.sis_pseudonym_id = ANY($5) END
+             AND NOT EXISTS (SELECT 1 FROM public.enrollments t WHERE t.user_id = $1
+                 AND t.course_section_id = e.course_section_id AND t.type = e.type AND t.role_id = e.role_id)
+             RETURNING course_id",
+        ).bind(restored).bind(now).bind(existing).bind(&old).bind(logins).fetch_all(&mut *conn).await?;
+        if !courses.is_empty() {
+            transfer_enrollment_data(conn, source, restored, &courses).await?;
+        }
+        if existing {
+            sqlx::query(
+                "UPDATE public.enrollments e SET associated_user_id = $3, updated_at = $4
+                 FROM public.user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = 'Enrollment'
+                 AND r.context_id = e.id AND r.previous_user_id NOT IN ($2,$3)
+                 AND e.type = 'ObserverEnrollment' AND e.associated_user_id = $2
+                 AND NOT EXISTS (SELECT 1 FROM public.enrollments t WHERE t.user_id = e.user_id
+                    AND t.course_section_id = e.course_section_id AND t.type = e.type AND t.role_id = e.role_id
+                    AND t.associated_user_id = $3)",
+            ).bind(md).bind(source).bind(restored).bind(now).execute(&mut *conn).await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE public.account_users SET user_id = $2 WHERE user_id <> $2 AND id IN (
+            SELECT context_id FROM public.user_merge_data_records WHERE user_merge_data_id = $1
+            AND context_type = 'AccountUser' AND previous_user_id = $2)",
+    ).bind(md).bind(restored).execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// The scopes in SplitUsers::ENROLLMENT_DATA_UPDATES without submissions
+/// (the preflight above excludes those and their rubric assessments).
+async fn transfer_enrollment_data(
+    conn: &mut PgConnection, source: i64, restored: i64, courses: &[i64],
+) -> Result<(), sqlx::Error> {
+    const COURSE: &str = "context_type = 'Course' AND context_id = ANY($3)";
+    const COURSE_OR_GROUP: &str = "(context_type = 'Course' AND context_id = ANY($3)) OR
+        (context_type = 'Group' AND context_id IN (SELECT id FROM public.groups WHERE context_type = 'Course' AND context_id = ANY($3)))";
+    let entries = format!("discussion_topic_id IN (SELECT id FROM public.discussion_topics WHERE {COURSE_OR_GROUP})");
+    for (table, column, scope) in [
+        ("asset_user_accesses", "user_id", COURSE_OR_GROUP),
+        ("calendar_events", "user_id", COURSE_OR_GROUP),
+        ("collaborations", "user_id", COURSE_OR_GROUP),
+        ("discussion_entries", "user_id", entries.as_str()),
+        ("discussion_entries", "editor_id", entries.as_str()),
+        ("discussion_topics", "user_id", COURSE_OR_GROUP),
+        ("discussion_topics", "editor_id", COURSE_OR_GROUP),
+        ("page_views", "user_id", COURSE),
+        ("submission_comments", "author_id", "context_id = ANY($3)"),
+        ("web_conference_participants", "user_id", "web_conference_id IN (
+             SELECT id FROM public.web_conferences WHERE context_type = 'Course' AND context_id = ANY($3))"),
+        ("web_conferences", "user_id", COURSE),
+        ("wiki_pages", "user_id", "wiki_id IN (SELECT wiki_id FROM public.courses WHERE id = ANY($3))"),
+    ] {
+        sqlx::query(&format!("UPDATE public.{table} SET {column} = $2 WHERE {column} = $1 AND ({scope})"))
+            .bind(source).bind(restored).bind(courses).execute(&mut *conn).await?;
+    }
+    sqlx::query(
+        "UPDATE public.context_module_progressions SET user_id = $2, lock_version = COALESCE(lock_version,0)+1
+         WHERE user_id = $1 AND context_module_id IN (SELECT id FROM public.context_modules WHERE context_id = ANY($3))
+           AND context_module_id NOT IN (SELECT context_module_id FROM public.context_module_progressions WHERE user_id = $2)",
+    ).bind(source).bind(restored).bind(courses).execute(&mut *conn).await?;
+    Ok(())
 }

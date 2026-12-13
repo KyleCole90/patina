@@ -477,12 +477,6 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    if canvas_db::settings::get(pool, "read_from_pv4")
-        .await?
-        .is_some_and(|v| v == "true")
-    {
-        return Err(Fallback("page views pv4"));
-    }
     // `api_find(User, params[:user_id])`
     let found = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &user_id_raw).await?;
     let Some(target_id) = found else {
@@ -509,29 +503,36 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
     let start_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("start_time")).await?;
     let end_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("end_time")).await?;
     let now = call.ctx.clock.now_naive();
-    if html {
-        if start_time.is_some() || end_time.is_some() {
-            return Err(Fallback("page_views HTML with times"));
+    let error = if start_time.is_some_and(|st| st > now) {
+        Some(("start_time_cannot_be_in_the_future_e91be4a9", "start_time cannot be in the future"))
+    } else if matches!((start_time, end_time), (Some(st), Some(et)) if et < st) {
+        Some(("end_time_must_be_after_start_time_84398c82", "end_time must be after start_time"))
+    } else {
+        None
+    };
+    if let Some((key, default)) = error {
+        let message = if html || key.starts_with("end_time") {
+            let locale = super::profile_api::effective_locale(&call).await?;
+            crate::i18n::t(&locale, key, default, &[])
+        } else {
+            default.to_string()
+        };
+        if html {
+            let mut res = (StatusCode::BAD_REQUEST, message).into_response();
+            super::profile_api::sync_fresh_session(&call, &mut res).await?;
+            return Ok(crate::routes::auth::login_redirect::cache_buster(false, res));
         }
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "error": message }))));
+    }
+    if html {
         return Err(Fallback::UNKNOWN_FORMAT);
     }
-    if let Some(st) = start_time {
-        if st > now {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": "start_time cannot be in the future" }),
-            )));
-        }
+    if canvas_db::settings::get(pool, "read_from_pv4")
+        .await?
+        .is_some_and(|v| v == "true")
+    {
+        return Err(Fallback("page views pv4"));
     }
-    if let (Some(st), Some(et)) = (start_time, end_time) {
-        if et < st {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": "end_time must be after start_time" }),
-            )));
-        }
-    }
-
     let allowed_accounts: Option<Vec<i64>> = if me == target_id {
         None
     } else {
@@ -745,12 +746,8 @@ async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: St
         return Err(Fallback::NOT_FOUND);
     };
     let body = match html_opt {
-        Some(html) if !html.trim().is_empty() => {
-            if html.contains("<%") {
-                return Err(Fallback("html_message erb template"));
-            }
-            crate::user_content::sanitize(&html)?
-        }
+        // The sanitizer escapes literal template delimiters in the body.
+        Some(html) if !html.trim().is_empty() => crate::user_content::sanitize(&html)?,
         _ => "\n<span style=\"color: rgb(34, 34, 34); font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 12px;\">\nThe HTML version of this message was not created nor sent\n</span>".to_string(),
     };
     let mut res = (StatusCode::OK, body).into_response();
@@ -758,7 +755,8 @@ async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: St
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    Ok(res)
+    super::profile_api::sync_fresh_session(&call, &mut res).await?;
+    Ok(crate::routes::auth::login_redirect::cache_buster(false, res))
 }
 
 // ============================================================================

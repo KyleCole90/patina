@@ -282,26 +282,34 @@ async fn render_observed_users_json_in(
         ra_map.entry(uid).or_default().push(ra_id.into());
     }
 
-    let want_lti_id = includes.iter().any(|s| s == "lti_id");
-    let want_uuid = includes.iter().any(|s| s == "uuid");
-    let mut lti_ids: HashMap<i64, Option<String>> = HashMap::new();
-    if want_lti_id || want_uuid {
+    let mut extra = HashMap::new();
+    let mut lti_ids = HashMap::new();
+    let mut past_uuids = HashMap::new();
+    let mut includes = includes.to_vec();
+    if in_root_account {
+        if includes.iter().any(|s| s == "confirmation_url")
+            && !perm.ask(|p| p.grants(p.account(AccountId(root_id)), Some(UserId(me)), "manage_user_logins")).await?
+        {
+            includes.retain(|s| s != "confirmation_url");
+        }
         for &uid in users_ids {
-            if rows.users.get(&uid).is_some_and(|u| u.has_past_lti_ids) {
-                return Err(Fallback("user_json past lti_id/uuid"));
+            let user = db::find_user(pool, uid).await?.ok_or(Fallback::NOT_FOUND)?;
+            extra.insert(uid, super::profile_api::load_extra_user_data(
+                call, &mut perm, &rows, me, &user, root_id, &includes,
+            ).await?);
+            if includes.iter().any(|s| s == "lti_id") {
+                let old = canvas_db::lti_rows::find_past_lti_id(pool, uid, "Account", root_id).await?;
+                lti_ids.insert(uid, old.or(user.lti_context_id));
             }
-            if want_lti_id {
-                let u = db::find_user(pool, uid).await?;
-                lti_ids.insert(uid, u.and_then(|r| r.lti_context_id));
+            if includes.iter().any(|s| s == "uuid") && rows.users[&uid].has_past_lti_ids {
+                if let Some(old) = db::user_past_lti_uuid(pool, uid, root_id, "Account").await? {
+                    if Some(&old) != user.uuid.as_ref() {
+                        past_uuids.insert(uid, old);
+                    }
+                }
             }
         }
     }
-    let filtered_includes: Vec<String> = includes
-        .iter()
-        .filter(|s| s.as_str() != "lti_id" && s.as_str() != "uuid")
-        .cloned()
-        .collect();
-    let root_uuid = rows.accounts.get(&root_id).and_then(|a| a.row.uuid.clone());
 
     let origin = call.origin.as_str();
     let res: Result<Vec<Value>, canvas_serializers::Unported> = perm
@@ -314,32 +322,23 @@ async fn render_observed_users_json_in(
                 origin,
             };
             let mut out = Vec::with_capacity(users_ids.len());
-            // in the root account an admin sees login and SIS fields
-            let admin = in_root_account && view.user_json_is_admin_account(root_id);
-            if admin && !filtered_includes.is_empty() {
-                return Err(canvas_serializers::Unported("observer users_json admin includes"));
-            }
             for &uid in users_ids {
-                // otherwise `user_json_is_admin?` is false: no login or SIS fields
-                let mut obj = if admin {
-                    view.user_json_in_account(uid, root_id, &[], &[])?
+                let mut obj = if let Some(data) = extra.get(&uid) {
+                    super::profile_api::build_user_json_full(&view, uid, root_id, &includes, data)?
                 } else {
                     view.user_json(&UserArgs {
                         user: uid,
-                        includes: &filtered_includes,
+                        includes: &[],
                         course: None,
                         enrollments: None,
                         excludes: &[],
                     })?
                 };
-                if want_lti_id {
-                    let v = lti_ids.get(&uid).and_then(|s| s.clone()).map(Value::String).unwrap_or(Value::Null);
-                    obj.insert("lti_id".into(), v);
+                if let Some(lti_id) = lti_ids.get(&uid) {
+                    obj.insert("lti_id".into(), json!(lti_id));
                 }
-                if want_uuid {
-                    let u_uuid = rows.users.get(&uid).and_then(|u| u.uuid.clone()).map(Value::String).unwrap_or(Value::Null);
-                    obj.insert("uuid".into(), u_uuid);
-                    obj.insert("account_uuid".into(), root_uuid.clone().map(Value::String).unwrap_or(Value::Null));
+                if let Some(past) = past_uuids.get(&uid) {
+                    obj.insert("past_uuid".into(), json!(past));
                 }
                 let ra_ids = ra_map.get(&uid).cloned().unwrap_or_default();
                 obj.insert("observation_link_root_account_ids".into(), Value::Array(ra_ids));
@@ -367,6 +366,7 @@ async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {
     };
     let includes = ruby_array(&call.params, "include");
     if includes.iter().any(|s| s == "uuid" || s == "lti_id") {
+        crate::after_write::note_no_context();
         // Rails `UserObserveesController#index` has a NameError bug referencing `users` instead of `observed_users`
         return Err(Fallback::raised(
             "NameError",
@@ -531,35 +531,33 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         Err(res) => return Ok(res),
     };
 
-    // `access_token` and SAML parent registration go to Rails.
     let now = call.ctx.clock.now_naive();
-    let mut pairing_code_id = None;
-    let student_id = if let Some(tok) = call.params.get("access_token") {
+    let (student_id, pairing_code_id) = if let Some(tok) = call.params.get("access_token") {
         // `AccessToken.authenticate(params[:access_token])&.user`
         let hashes: Vec<String> =
             call.ctx.app.encryption_keys.iter().map(|k| canvas_core::token::hashed(tok, k)).collect();
-        let found = db::authenticate_token(pool, &hashes).await?;
-        if found.as_ref().is_some_and(|t| t.crypted_token.as_deref() != hashes.first().map(String::as_str)) {
-            return Err(Fallback("observees create access_token old-key rehash"));
+        let unknown = || call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "errors": [{ "message": "Unknown observee." }] }),
+        ));
+        let Some(token) = canvas_db::respondus_rows::token_by_crypted(pool, &hashes).await? else {
+            return Ok(unknown());
+        };
+        let blocked = crate::routes::lti::dev_key_test_cluster_blocked(pool, token.key_test_cluster_only.unwrap_or(false)).await?;
+        // AccessToken.authenticate rotates the digest before checking
+        // usability, even when the token turns out to have expired.
+        if let Some(hash) = hashes.first().filter(|h| Some(h.as_str()) != token.crypted_token.as_deref()) {
+            canvas_db::respondus_rows::rehash_access_token(pool, token.id, hash, now).await?;
         }
-        if found.as_ref().is_some_and(|t| t.dk_test_cluster_only == Some(true)) {
-            return Err(Fallback("observees create access_token test cluster key"));
-        }
-        let usable = found.filter(|t| {
-            !t.permanent_expires_at.is_some_and(|x| x < now)
-                && t.workflow_state != "pending"
-                && t.dk_workflow_state.as_deref() == Some("active")
-                && !(t.dk_auto_expire_tokens == Some(true) && t.expires_at.is_some_and(|x| x < now))
-        });
-        match usable.and_then(|t| t.user_id) {
-            Some(uid) => uid,
-            None => {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({ "errors": [{ "message": "Unknown observee." }] }),
-                )));
-            }
-        }
+        let usable = !blocked
+            && !token.permanent_expires_at.is_some_and(|x| x < now)
+            && token.workflow_state != "pending"
+            && (token.developer_key_id.is_none() || token.key_workflow_state.as_deref() == Some("active"))
+            && !(token.key_auto_expire_tokens == Some(true) && token.expires_at.is_some_and(|x| x < now));
+        let Some(student) = token.user_id.filter(|_| usable) else {
+            return Ok(unknown());
+        };
+        return link_verified_observee(&call, me, observer_id, student, admin_ras, None).await.map_err(Fallback::after_write);
     } else if let Some(code_str) = call.params.get("pairing_code") {
         let Some(code_row) = db::find_active_pairing_code(pool, code_str, now).await? else {
             return Ok(call.error(ApiError::Json(
@@ -567,12 +565,24 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
                 json!({ "errors": [{ "message": "Invalid pairing code." }] }),
             )));
         };
-        pairing_code_id = Some(code_row.id);
-        code_row.user_id
+        (code_row.user_id, Some(code_row.id))
     } else {
         return observees_create_by_credentials(call, me, observer_id, admin_ras).await;
     };
-    let filter_ra = match resolve_new_link_root_account(&call).await? {
+    link_verified_observee(&call, me, observer_id, student_id, admin_ras, pairing_code_id).await
+}
+
+async fn link_verified_observee(
+    call: &Call,
+    me: i64,
+    observer_id: i64,
+    student_id: i64,
+    admin_ras: Option<Vec<i64>>,
+    pairing_code_id: Option<i64>,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let filter_ra = match resolve_new_link_root_account(call).await? {
         Ok(ra) => ra,
         Err(res) => return Ok(res),
     };
@@ -586,35 +596,15 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
             if let Some(id) = pairing_code_id {
                 db::soft_delete_pairing_code(pool, id, now).await?;
             }
-            return Ok(unauthorized(&call));
+            return Ok(unauthorized(call));
         }
     }
-    // `create_linked_enrollments` for the links this request adds
-    let mut new_roots = Vec::new();
-    for &ra in &common_ras {
-        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
-            new_roots.push(ra);
-        }
-    }
-    if !new_roots.is_empty() && db::student_has_active_or_pending_enrollments(pool, student_id, &new_roots).await? {
-        create_linked_enrollments(&call, observer_id, student_id, &new_roots, now).await?;
-    }
+    add_observation_links(call, observer_id, student_id, &common_ras, now).await?;
     if let Some(id) = pairing_code_id {
-        db::soft_delete_pairing_code(pool, id, now).await?;
-    }
-    let mut updated = false;
-    for &ra in &common_ras {
-        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
-            db::create_or_restore_observation_link(pool, student_id, observer_id, ra, now).await?;
-            db::touch_user(pool, student_id, now).await?;
-            updated = true;
-        }
-    }
-    if updated {
-        db::touch_user(pool, observer_id, now).await?;
+        db::soft_delete_pairing_code(pool, id, now).await.map_err(Fallback::after_write)?;
     }
     let mut data = render_observed_users_json(
-        &call,
+        call,
         me,
         &[student_id],
         &[],
@@ -688,12 +678,17 @@ async fn observees_create_by_credentials(
     let mut accounts = vec![root_id];
     accounts.extend(site_admin.filter(|&sa| sa != root_id));
     let mut matched: Vec<(i64, i64)> = Vec::new();
+    let mut attempts = Vec::new();
     if !unique_id.trim().is_empty() && !password.trim().is_empty() {
         if unique_id.len() > 255 {
             return Ok(unknown());
         }
         for ps in adb::find_pseudonyms_in_accounts_by_unique_id(pool, &accounts, &norm).await? {
             if ps.authentication_provider_type.as_deref().is_some_and(|t| t != "canvas") {
+                continue;
+            }
+            let canvas_ids = canvas_db::users_profile_form::active_provider_ids(pool, ps.account_id, "canvas").await?;
+            if ps.authentication_provider_id.is_none() && canvas_ids.is_empty() {
                 continue;
             }
             let (valid, needs_rehash) = verify_pseudonym_password(
@@ -703,21 +698,31 @@ async fn observees_create_by_credentials(
                 ps.password_auto_generated.unwrap_or(false),
                 password,
             );
-            if valid && needs_rehash {
-                return Err(Fallback("observees create password rehash"));
-            }
+            let provider = if valid && ps.authentication_provider_id.is_none() {
+                super::profile_update::inferred_canvas_provider(&call, ps.account_id, &canvas_ids).await?
+            } else {
+                None
+            };
             let acct = adb::find_account(pool, ps.account_id).await?;
-            let now = call.ctx.clock.now_naive();
-            if crate::routes::auth::audit_login_registry(pool, call.ctx.app.test_mode, &ps, acct.as_ref(), valid, now)
-                .await
-                .is_some()
-            {
-                // the error Symbol is truthy, so Rails links anyway; leave that to it
-                return Err(Fallback::after_write(Fallback("observees create login registry error")));
-            }
-            if valid {
-                matched.push((ps.user_id, ps.account_id));
-            }
+            attempts.push((ps, valid, needs_rehash, provider, acct));
+        }
+    }
+    let now = call.ctx.clock.now_naive();
+    for (ps, valid, needs_rehash, provider, acct) in attempts {
+        if valid && needs_rehash {
+            super::profile_update::save_password(&call, ps.id, password, provider, None).await.map_err(Fallback::after_write)?;
+        } else if let Some(id) = provider {
+            canvas_db::users_profile_form::set_inferred_provider(pool, ps.id, id, now).await.map_err(Fallback::after_write)?;
+        }
+        if crate::routes::auth::audit_login_registry(pool, call.ctx.app.test_mode, &ps, acct.as_ref(), valid, now)
+            .await
+            .is_some()
+        {
+            // Authentication has already updated the registry.
+            return Err(Fallback::after_write(Fallback("observees create login registry error")));
+        }
+        if valid {
+            matched.push((ps.user_id, ps.account_id));
         }
     }
     let one_user = matched.iter().map(|m| m.0).collect::<HashSet<_>>().len() == 1;
@@ -736,38 +741,41 @@ async fn observees_create_by_credentials(
         }
     }
     let now = call.ctx.clock.now_naive();
-    let mut new_roots = Vec::new();
-    for &ra in &common_ras {
-        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
-            new_roots.push(ra);
-        }
-    }
-    if !new_roots.is_empty() && db::student_has_active_or_pending_enrollments(pool, student_id, &new_roots).await? {
-        create_linked_enrollments(&call, observer_id, student_id, &new_roots, now).await?;
-    }
-    let mut updated = false;
-    for &ra in &common_ras {
-        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
-            db::create_or_restore_observation_link(pool, student_id, observer_id, ra, now).await?;
-            db::touch_user(pool, student_id, now).await?;
-            updated = true;
-        }
-    }
-    if updated {
-        db::touch_user(pool, observer_id, now).await?;
-    }
+    add_observation_links(&call, observer_id, student_id, &common_ras, now).await.map_err(Fallback::after_write)?;
     let mut data = render_observed_users_json(&call, me, &[student_id], &[], false, observer_id, admin_ras.as_deref())
         .await.map_err(Fallback::after_write)?;
     Ok(call.json(data.pop().unwrap()))
 }
 
-/// `UserObservationLink#create_linked_enrollments` for new links in
-/// `root_ids`: an observer enrollment mirroring each of the student's active
-/// or pending enrollments, then the observer's account associations. Runs
-/// before any other write of the request, so a `Fallback` leaves the DB as it
-/// was. The port covers enrollments whose state is their workflow state: no
-/// dates anywhere, an available course (or a pending enrollment).
-async fn create_linked_enrollments(
+async fn add_observation_links(
+    call: &Call,
+    observer_id: i64,
+    student_id: i64,
+    roots: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let mut new_roots = Vec::new();
+    for &ra in roots {
+        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
+            new_roots.push(ra);
+        }
+    }
+    if !new_roots.is_empty() {
+        for &ra in &new_roots {
+            db::create_or_restore_observation_link(pool, student_id, observer_id, ra, now)
+                .await.map_err(Fallback::after_write)?;
+            db::touch_user(pool, student_id, now).await.map_err(Fallback::after_write)?;
+        }
+        db::touch_user(pool, observer_id, now).await.map_err(Fallback::after_write)?;
+        create_linked_enrollments(call, observer_id, student_id, &new_roots, now)
+            .await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
+
+/// `UserObservationLink#create_linked_enrollments`, after the links commit.
+pub(super) async fn create_linked_enrollments(
     call: &Call,
     observer_id: i64,
     student_id: i64,
@@ -783,70 +791,70 @@ async fn create_linked_enrollments(
             roots.push(sa);
         }
     }
+    let pending = db::find_active_user(pool, observer_id).await?.is_some_and(|u| u.workflow_state == "creation_pending");
+    let fake = crate::auth::is_fake_student(pool, observer_id).await?;
     let mut todo = Vec::new();
     for e in db::linkable_student_enrollments(pool, student_id, &roots).await? {
-        match db::observer_enrollment_in_section(pool, observer_id, student_id, e.course_section_id).await? {
-            Some(ws) if ws != "deleted" && ws != "inactive" => continue,
-            Some(_) => return Err(Fallback("observees linked enrollment restore")),
-            None => {}
-        }
-        if !db::has_active_login_in(pool, observer_id, e.root_account_id).await? {
-            return Err(Fallback("observees linked enrollment can_be_enrolled_in_course?"));
-        }
-        let state = match (e.workflow_state.as_str(), e.course_workflow_state.as_str()) {
-            ("active" | "invited", "available") => "active",
-            ("creation_pending", _) => "creation_pending",
-            _ => return Err(Fallback("observees linked enrollment state")),
+        let existing = match db::observer_enrollment_in_section(pool, observer_id, student_id, e.course_section_id).await? {
+            Some((_, ws)) if ws != "deleted" && ws != "inactive" => continue,
+            Some((id, _)) => Some(id),
+            None => None,
         };
-        if e.has_dates {
-            return Err(Fallback("observees linked enrollment dates"));
+        if !store::user_has_pseudonym_in_account(pool, observer_id, e.root_account_id).await?
+            && !(pending && store::user_has_enrollment_in_course(pool, observer_id, e.course_id).await?)
+        {
+            continue;
         }
+        let Some(course) = store::course_by_id(pool, e.course_id).await? else { continue };
+        let Some(section) = store::section_by_id(pool, e.course_section_id).await? else { continue };
+        let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+        let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+        let workflow = if e.workflow_state == "invited" { "active" } else { &e.workflow_state };
+        let state = crate::routes::enrollments::api::compute_enrollment_state(
+            workflow, "ObserverEnrollment", e.start_at, e.end_at, &course, &section, term.as_ref(), &overrides, now,
+        );
         let role = store::built_in_role(pool, "ObserverEnrollment", e.root_account_id)
-            .await?
-            .ok_or(Fallback("observees linked enrollment role"))?;
-        todo.push((e, state, role.id));
-    }
-    // a new association syncs root_account_ids after commit: leave that to Rails
-    let course_ids: Vec<i64> = todo.iter().map(|(e, _, _)| e.course_id).collect();
-    if db::courses_add_account_associations(pool, observer_id, &course_ids).await? {
-        return Err(Fallback("observees create linked enrollments new account association"));
+            .await?.ok_or_else(|| Fallback::nil_method("id"))?;
+        let restricted = super::restricted_access(&course, &state.0, "ObserverEnrollment");
+        todo.push((e, existing, role.id, state, restricted));
     }
     let mut tx = pool.begin().await?;
-    for (e, state, role_id) in &todo {
-        let uuid = super::profile_api::securish_uuid();
-        let id = store::insert_enrollment(
-            &mut *tx,
-            &store::NewEnrollment {
-                user_id: observer_id,
-                course_id: e.course_id,
-                kind: "ObserverEnrollment",
-                uuid: &uuid,
-                workflow_state: state,
-                course_section_id: e.course_section_id,
-                root_account_id: e.root_account_id,
-                role_id: *role_id,
-                associated_user_id: Some(student_id),
-                self_enrolled: None,
-                limit_privileges_to_course_section: false,
-                start_at: None,
-                end_at: None,
-                temporary_enrollment_source_user_id: None,
-                temporary_enrollment_pairing_id: None,
-            },
-            now,
-        )
-        .await?;
-        // created, then saved once more by its own callbacks: lock_version 1
-        for _ in 0..2 {
-            store::upsert_enrollment_state(&mut *tx, id, e.root_account_id, state, None, None, false, now).await?;
+    for (e, existing, role_id, (state, started_at, valid_until), restricted) in todo {
+        let workflow = if e.workflow_state == "invited" { "active" } else { &e.workflow_state };
+        let id = if let Some(id) = existing {
+            db::restore_observer_enrollment(&mut tx, id, &e, workflow, now).await?;
+            id
+        } else {
+            store::insert_enrollment(
+                &mut tx,
+                &store::NewEnrollment {
+                    user_id: observer_id,
+                    course_id: e.course_id,
+                    kind: "ObserverEnrollment",
+                    uuid: &super::profile_api::securish_uuid(),
+                    workflow_state: workflow,
+                    course_section_id: e.course_section_id,
+                    root_account_id: e.root_account_id,
+                    role_id,
+                    associated_user_id: Some(student_id),
+                    self_enrolled: None,
+                    limit_privileges_to_course_section: false,
+                    start_at: e.start_at,
+                    end_at: e.end_at,
+                    temporary_enrollment_source_user_id: None,
+                    temporary_enrollment_pairing_id: None,
+                },
+                now,
+            ).await?
+        };
+        // A new enrollment also saves the state in its create callback.
+        for _ in 0..if existing.is_some() { 1 } else { 2 } {
+            store::upsert_enrollment_state(&mut tx, id, e.root_account_id, &state, started_at, valid_until, restricted, now).await?;
         }
     }
-    if !canvas_db::courses_rows::update_account_associations(&mut *tx, &[observer_id]).await? {
-        tx.rollback().await?;
-        return Err(Fallback("observees create linked enrollments account associations"));
-    }
+    let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, observer_id, fake, now).await?;
     tx.commit().await?;
-    Ok(())
+    super::sync_new_roots(call, observer_id, gained).await
 }
 
 async fn observees_update_action(call: Call, user_id_raw: String, observee_id_raw: String) -> Outcome {
@@ -872,23 +880,9 @@ async fn observees_update_action(call: Call, user_id_raw: String, observee_id_ra
             Some(v) if v.is_empty() => return Ok(unauthorized(&call)),
             Some(v) => v,
         };
-    if db::student_has_active_or_pending_enrollments(pool, student_id, &root_accounts).await? {
-        return Err(Fallback("observees update linked enrollments"));
-    }
-    let now = call.ctx.clock.now_naive();
-    let mut updated = false;
-    for &ra in &root_accounts {
-        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
-            db::create_or_restore_observation_link(pool, student_id, observer_id, ra, now).await?;
-            db::touch_user(pool, student_id, now).await?;
-            updated = true;
-        }
-    }
-    if updated {
-        db::touch_user(pool, observer_id, now).await?;
-    }
+    add_observation_links(&call, observer_id, student_id, &root_accounts, call.ctx.clock.now_naive()).await?;
     let admin_ras = if observer_id != me {
-        common_root_accounts_with_perms(&call, me, &[observer_id], None).await?
+        common_root_accounts_with_perms(&call, me, &[observer_id], None).await.map_err(Fallback::after_write)?
     } else {
         None
     };
@@ -933,23 +927,22 @@ async fn observees_destroy_action(call: Call, user_id_raw: String, observee_id_r
         let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
         let mut roots: Vec<i64> = Vec::new();
         for r in db::observation_link_roots(pool, observer_id, student_id, admin_ras.as_deref()).await? {
-            let Some(r) = r else { return Err(Fallback("observees destroy link without root account")) };
+            let r = r.ok_or_else(|| Fallback::nil_method("id"))?;
             roots.push(r);
             if let Some(sa) = site_admin.filter(|&sa| sa != r) {
                 roots.push(sa);
             }
         }
         let enrollments = db::linked_observer_enrollments(pool, observer_id, student_id, &roots).await?;
+        let fake = crate::auth::is_fake_student(pool, observer_id).await?;
         let mut tx = pool.begin().await?;
         for &(id, root) in &enrollments {
             store::update_enrollment_workflow_state(&mut *tx, id, "deleted", None, now).await?;
             store::upsert_enrollment_state(&mut *tx, id, root, "deleted", None, None, false, now).await?;
         }
-        if !canvas_db::courses_rows::update_account_associations(&mut *tx, &[observer_id]).await? {
-            tx.rollback().await?;
-            return Err(Fallback("observees destroy linked enrollments account associations"));
-        }
+        let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, observer_id, fake, now).await?;
         tx.commit().await?;
+        super::sync_new_roots(&call, observer_id, gained).await?;
     }
     let deleted = db::soft_delete_observation_links(
         pool,
@@ -1009,7 +1002,14 @@ async fn observer_alert_json(
         (Some("AccountNotification"), _) => (Value::Null, false),
         (Some(ct), Some(cid)) => {
             let Some((course_id, assign_id)) = db::resolve_alert_context_course(pool, ct, cid).await? else {
-                return Err(Fallback("observer alert unknown context"));
+                crate::after_write::note_no_context();
+                return Err(match ct {
+                    "DiscussionTopic" | "Assignment" => Fallback::nil_method("context_id"),
+                    "Submission" => Fallback::nil_method("assignment"),
+                    "Course" => Fallback::raised("ActionController::UrlGenerationError",
+                        "No route matches {action: \"show\", controller: \"courses\", id: nil}, missing required keys: [:id]".into()),
+                    _ => Fallback::NOT_FOUND,
+                });
             };
             let url = match ct {
                 "DiscussionTopic" => format!("{}/courses/{course_id}/discussion_topics/{cid}", call.origin),
@@ -1024,7 +1024,7 @@ async fn observer_alert_json(
                     call.origin,
                     assign_id.unwrap_or(cid)
                 ),
-                _ => return Err(Fallback("observer alert unsupported context_type")),
+                _ => unreachable!("only course-backed contexts resolve to a course"),
             };
             // Check `alert.context.grants_right?(observer, :read)`.
             let locked = match ct {
@@ -1063,7 +1063,7 @@ async fn observer_alert_json(
                     )
                     .await?;
                     if !perm.facts.coursework.assignments.contains_key(&cid) {
-                        return Err(Fallback("observer alert missing Assignment policy row"));
+                        return Err(Fallback::nil_method("context_id"));
                     }
                     let can_read = perm
                         .ask(|p| {
@@ -1077,9 +1077,7 @@ async fn observer_alert_json(
                     !can_read
                 }
                 "Submission" => {
-                    let Some(aid) = assign_id else {
-                        return Err(Fallback("observer alert submission missing assignment_id"));
-                    };
+                    let aid = assign_id.ok_or_else(|| Fallback::nil_method("context_id"))?;
                     let scope = GroupScope {
                         users: vec![UserId(observer_id)],
                         courses: vec![CourseId(course_id)],
@@ -1097,7 +1095,7 @@ async fn observer_alert_json(
                     )
                     .await?;
                     if !perm.facts.coursework.submissions.contains_key(&cid) {
-                        return Err(Fallback("observer alert missing Submission policy row"));
+                        return Err(Fallback::nil_method("assignment"));
                     }
                     let can_read = perm
                         .ask(|p| {
@@ -1127,7 +1125,7 @@ async fn observer_alert_json(
                     )
                     .await?;
                     if !perm.facts.coursework.discussion_topics.contains_key(&cid) {
-                        return Err(Fallback("observer alert missing DiscussionTopic policy row"));
+                        return Err(Fallback::nil_method("context_id"));
                     }
                     let can_read = perm
                         .ask(|p| {
@@ -1206,10 +1204,9 @@ async fn alerts_by_student_action(call: Call, user_id_raw: String, student_id_ra
                 }
                 (Some("AccountNotification"), None) => kept.push(alert),
                 (Some(ct @ ("DiscussionTopic" | "Assignment" | "Submission" | "Course")), Some(cid)) => {
-                    if let Some((course_id, _)) = db::resolve_alert_context_course(pool, ct, cid).await? {
-                        if enrolled_courses.contains(&course_id) {
-                            kept.push(alert);
-                        }
+                    let (course_id, _) = db::resolve_alert_context_course(pool, ct, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+                    if enrolled_courses.contains(&course_id) {
+                        kept.push(alert);
                     }
                 }
                 _ => {}
@@ -1292,16 +1289,12 @@ async fn alerts_update_action(
         "dismissed" => "dismissed",
         _ => alert.workflow_state.as_str(),
     };
-    // Verify we can serialize the alert before writing to DB (so fallback doesn't leave a mutation)
-    let preview = db::ObserverAlertRow {
-        workflow_state: new_state.to_string(),
-        ..alert.clone()
-    };
-    let body = observer_alert_json(&call, observer_id, &preview).await?;
+    // Rails saves the state even if a vanished context then fails URL generation.
     if new_state != alert.workflow_state {
         db::update_observer_alert_state(pool, alert.id, new_state, call.ctx.clock.now_naive()).await?;
         alert.workflow_state = new_state.to_string();
     }
+    let body = observer_alert_json(&call, observer_id, &alert).await.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 

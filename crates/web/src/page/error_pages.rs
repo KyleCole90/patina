@@ -1107,7 +1107,13 @@ async fn render_bad_request_at(
     let shell = load_shell(req).await?;
     let layout = context_layout(req, &shell, headers, at).await?;
     let nf = NotFound { layout, active_tab: at.tab, ..NotFound::default() };
-    render_unreported(req, Some(&shell), headers, nf, StatusCode::BAD_REQUEST).await
+    let json = request_format(req) == Some("json");
+    let mut res = render_unreported(req, Some(&shell), headers, nf, StatusCode::BAD_REQUEST).await?;
+    if json {
+        // The non-XHR rescue renders an HTML template with the requested MIME type.
+        res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
+    }
+    Ok(res)
 }
 
 /// The unreported 500 page (`ActionView::MissingTemplate` from `render status: :forbidden`)

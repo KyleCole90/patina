@@ -20,6 +20,7 @@ mod asset_processor;
 mod asset_processor_eula;
 mod public_jwk;
 mod authorize;
+pub(crate) use authorize::dev_key_test_cluster_blocked;
 mod data_services;
 mod deep_linking_response;
 pub mod crypto;

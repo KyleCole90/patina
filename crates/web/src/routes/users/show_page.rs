@@ -1,11 +1,5 @@
 //! `GET /users/:id` (`users#show`, HTML), rendering `users/show.html.erb`
 //! with `_name`, `_logins`, `_observers` and `_enrollment`.
-//!
-//! Served with no context params, for a target the viewer may see in full
-//! whose logins all live in the domain root account. Rails keeps: deleted
-//! users, avatars, pronouns, login history, SSO or other-root logins, MFA,
-//! observers, groups, admin accounts, split merges, outcomes, temporary
-//! enrollments, course nicknames, and enrollments whose date state is stale.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -30,8 +24,7 @@ use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::pages::course_roles_json;
 
 pub async fn show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    let headers = req.headers().clone();
-    page::serve(app, req, move |r| show_page(r, id, None, headers)).await
+    serve_show(app, req, id, None).await
 }
 
 /// `GET /accounts/:account_id/users/:id`: the same page inside the account's shell.
@@ -40,8 +33,14 @@ pub async fn show_in_account(
     Path((account_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let headers = req.headers().clone();
-    page::serve(app, req, move |r| show_page(r, id, Some(account_id), headers)).await
+    serve_show(app, req, id, Some(account_id)).await
+}
+
+async fn serve_show(app: AppState, req: Request, id: String, account_id: Option<String>) -> Response {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers.clone();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    crate::routes::auth::login_redirect::serve_user(app, Request::from_parts(parts, body), move |r| show_page(r, id, account_id, headers, facts)).await
 }
 
 /// `I18nTimeZone.all` as `{ name, name_with_hour_offset }` (en).
@@ -203,14 +202,21 @@ fn type_rank(t: &str) -> Option<u8> {
 }
 
 /// `render_unauthorized_action` before `@context ||= @user`: the account
-/// from the route, or no context.
+/// or course from get_context, or no context.
 async fn unauthorized(
     req: &Req,
     shell: &Shell,
     headers: &axum::http::HeaderMap,
     account_id: Option<i64>,
+    course: Option<page::CourseShell>,
 ) -> Result<Response, Fallback> {
     use crate::routes::groups_collab::pages as gp;
+    if let Some(course) = course {
+        use crate::routes::discussions::pages::{CourseUnauthOpts, render_course_unauthorized};
+        return render_course_unauthorized(
+            req, shell, course, headers, CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
+        ).await;
+    }
     match account_id {
         Some(id) => gp::render_unauthorized_in_account(req, shell, headers, id, None).await,
         None => gp::render_unauthorized_no_context(req, shell, headers).await,
@@ -232,22 +238,60 @@ async fn show_page(
     raw_id: String,
     account_raw: Option<String>,
     headers: axum::http::HeaderMap,
+    facts: crate::rescue::RequestFacts,
 ) -> Result<Response, Fallback> {
-    if ["account_id", "course_id", "group_id"].iter().any(|k| req.params.has(k)) {
-        return Err(Fallback("users#show with context params"));
-    }
     let include_deleted = req.params.value("include_deleted_users").is_some_and(super::param_to_bool);
     // the page reads the viewer's course nicknames itself (`long_name`)
     let shell = Shell::load_k5_nicknames(&req).await?;
-    let target_id = super::api_find_user(&req.ctx, &raw_id).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let root_id = shell.root.id;
     let now = req.ctx.clock.now_naive();
-    // `get_context`: the user must be one of the account's `all_users` (or `pseudonym_users` when `include_deleted_users`)
-    let account_id = match account_raw.as_deref() {
-        None => None,
-        Some(raw) => {
+    // get_context checks course, then account, then group. Only Course
+    // and Account implement the all_users association used by show.
+    let account = account_raw.as_deref().or_else(|| req.params.get("account_id"));
+    let course = if let Some(raw) = req.params.get("course_id") {
+        let id = match crate::routes::courses::page_course_id(&req, raw, &headers, None).await? {
+            Ok(id) => id,
+            Err(res) => return Ok(res),
+        };
+        req.ctx.note_course_activity(id).await?;
+        let opts = page::LoadOpts { any_root: true, k5: true, horizon: true, ..Default::default() };
+        Some(page::CourseShell::load_opts(&req, &shell, id, &[], opts).await?)
+    } else {
+        None
+    };
+    if course.is_none() && account.is_none() && let Some(raw) = req.params.get("group_id") {
+        let Some(id) = crate::api::find::group_id(&req.ctx, raw).await? else {
+            return page::error_pages::not_found_page(&req, &headers, None).await;
+        };
+        if canvas_db::groups_collab_store::find_active_group(pool, id).await?.is_none() {
+            return page::error_pages::not_found_page(&req, &headers, None).await;
+        }
+        let group = page::GroupShell::load_any_root(&req, &shell, id, &[]).await?;
+        let act = crate::rescue::Action {
+            controller: "users", action: "show", path_params: &[("id", &raw_id)],
+            format_json: false, context: Some(("Group", id)),
+        };
+        let raised = crate::rescue::Raised {
+            class: "NoMethodError", message: "undefined method 'all_users' for an instance of Group",
+        };
+        // The exception clears the breadcrumbs. The sidebar and js_env
+        // still identify the group selected by get_context.
+        let mut page = group.page(Page::default());
+        page.crumbs.clear();
+        return crate::rescue::server_error(&req, &shell, &facts, &act, &raised, page).await;
+    }
+    let target_id = super::api_find_user(&req.ctx, &raw_id).await?;
+    let account_id = match (&course, account) {
+        (Some(c), _) => {
+            if !canvas_db::modules_rows::user_has_any_enrollment_in_course(pool, c.course.id, target_id).await? {
+                return unauthorized(&req, &shell, &headers, None, course).await;
+            }
+            None
+        }
+        (None, None) => None,
+        (None, Some(raw)) => {
             // `get_context`: `api_find(Account.active, ...)`
             let id = crate::api::find::account_id(&req.ctx, raw)
                 .await?
@@ -258,14 +302,15 @@ async fn show_page(
                 canvas_db::accounts_ext_rows::user_associated_with_account(pool, id, target_id).await?
             };
             if !in_scope {
-                return unauthorized(&req, &shell, &headers, Some(id)).await;
+                return unauthorized(&req, &shell, &headers, Some(id), None).await;
             }
             Some(id)
         }
     };
+    let user_context = account_id.is_none() && course.is_none();
     let context_account_id = account_id.unwrap_or(root_id);
     let Some(user) = sdb::show_user(pool, target_id).await? else {
-        return unauthorized(&req, &shell, &headers, account_id).await;
+        return unauthorized(&req, &shell, &headers, account_id, course).await;
     };
     let enrollments = sdb::show_enrollments(pool, target_id).await?;
     let logins = cdb::login_pseudonyms(pool, target_id).await?;
@@ -455,7 +500,7 @@ async fn show_page(
         .await?;
     let ur = |r: &str| rights.user[USER_RIGHTS.iter().position(|x| *x == r).expect("user right")];
     if !ur("read_full_profile") {
-        return unauthorized(&req, &shell, &headers, account_id).await;
+        return unauthorized(&req, &shell, &headers, account_id, course).await;
     }
     // `users/_logins` for a site admin login manager: every root account's
     // password policy and an account picker
@@ -512,7 +557,7 @@ async fn show_page(
     let zone = shell.zone()?;
     // `@context` is the user: `CONTEXT_TIMEZONE` is `User#time_zone`, when set
     let context_zone = match user.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
-        Some(z) if account_id.is_none() => {
+        Some(z) if user_context => {
             crate::page::layout::preflight_zone(&z.iana)?;
             Some(z.iana)
         }
@@ -590,12 +635,8 @@ async fn show_page(
     let pairing = ur("generate_observer_pairing_code")
         && canvas_db::calendar_rows::user_has_student_enrollment(pool, target_id).await?
         && sdb::account_has_self_registration(pool, context_root_id).await?;
-    let pv_mode = canvas_db::page_views::mode(pool).await?;
-    let show_page_views = match pv_mode {
-        canvas_db::page_views::PageViewMode::Disabled => false,
-        canvas_db::page_views::PageViewMode::Db => ur("view_statistics"),
-        canvas_db::page_views::PageViewMode::Unsupported => return Err(Fallback("users#show page views mode")),
-    };
+    // The page only renders the link. The storage backend matters on read.
+    let show_page_views = canvas_db::page_views::config(pool).await?.enabled && ur("view_statistics");
 
     // enrollments: visibility, date state, removal right, order
     let mut views = Vec::new();
@@ -734,7 +775,7 @@ async fn show_page(
             }
             None => false,
         };
-        if can_remove {
+        if can_remove && course.is_none() {
             let acct_name = login_accts
                 .get(&context_root_id)
                 .and_then(|a| a.name.as_deref())
@@ -835,7 +876,8 @@ async fn show_page(
         links.push("<a href=\"#\" class=\"edit_user_link\">Edit</a>".into());
     }
     if can_masquerade {
-        links.push(format!("<a href=\"{base}/?become_user_id={target_id}\"> Act as User</a>"));
+        let path = course.as_ref().map(|c| format!("/courses/{}", c.course.id)).unwrap_or_else(|| format!("{base}/"));
+        links.push(format!("<a href=\"{path}?become_user_id={target_id}\"> Act as User</a>"));
     }
     if ur("merge") {
         let mut merge = format!("<a class=\"merge_user_link\" href=\"{base}/users/{target_id}/admin_merge\">Merge with Another User</a>");
@@ -977,10 +1019,11 @@ async fn show_page(
     o.push_str("</div>\n");
 
     // sidebar
+    let context = course.as_ref().map(|c| format!("course_{}", c.course.id)).unwrap_or_default();
     let mut right = format!(
         "<div>\n<a href=\"{}\" class=\"btn button-sidebar-wide\">\n<i class=\"icon-email\"></i>\nMessage {}\n</a>\n<div id=\"dsr-modal-mount-point\"></div>\n<div id=\"manage-temp-enrollments-mount-point\"></div>\n",
         // `message_user_path`: the name goes in unescaped, then the view's `h`
-        esc(&format!("/conversations?context_id=&user_id={target_id}&user_name={name}")),
+        esc(&format!("/conversations?context_id={context}&user_id={target_id}&user_name={name}")),
         // `context_user_name_display`
         esc(&match &pronouns {
             Some(p) => format!("{short} ({p})"),
@@ -1022,9 +1065,8 @@ async fn show_page(
             perms.insert(key.into(), json!(acct.can(right)));
         }
     }
-    // in an account context the layout's `current_context` is the account;
-    // outside one, `ApplicationController` sets it only when `@context` grants `:read` or `:read_as_admin`.
-    if account_id.is_none() && (ur("read") || ur("read_as_admin")) {
+    // Course and account shells supply their own current_context.
+    if user_context && (ur("read") || ur("read_as_admin")) {
         env.insert(
             "current_context".into(),
             // `ApplicationController#user_url` is the profile URL for the current user
@@ -1071,7 +1113,7 @@ async fn show_page(
         crumbs: vec![Crumb::link(format!("{short}'s profile"), crumb_url)],
         context_asset: Some(format!("user_{target_id}")),
         context_in_env: true,
-        extra_features: if account_id.is_none() {
+        extra_features: if user_context {
             vec![("canvas_k6_theme", json!(false)), ("lti_asset_processor_course", json!(false))]
         } else {
             vec![]
@@ -1080,12 +1122,13 @@ async fn show_page(
         right_side: Some(right),
         ..Page::default()
     };
-    let page = match account_id {
-        Some(id) => AccountShell::load(&req, &shell, id, &[])
+    let page = match (course, account_id) {
+        (Some(course), _) => course.page(page),
+        (None, Some(id)) => AccountShell::load(&req, &shell, id, &[])
             .await
             .map_err(crate::api::Fallback::after_write)?
             .page(page),
-        None => page,
+        (None, None) => page,
     };
     let mut res = page::render(&req, &shell, page)
         .await

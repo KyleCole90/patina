@@ -660,6 +660,16 @@ impl<'a> Policy<'a> {
         user: Option<UserId>,
         target_user: UserId,
     ) -> bool {
+        self.visible_student_enrollments(c, user).any(|e| e.user == target_user)
+    }
+
+    /// Course#apply_enrollment_visibility for all_student_enrollments.
+    /// Keep individual enrollment ids for users in multiple sections.
+    pub fn visible_student_enrollments(
+        &self,
+        c: &Course,
+        user: Option<UserId>,
+    ) -> impl Iterator<Item = &'a Enrollment> {
         let visibilities = self.gf_section_visibilities_for(c, user);
         let level = self.gf_enrollment_visibility_level_for(c, user, &visibilities, true);
         let can_see_student_view = level == VisibilityLevel::Full
@@ -667,8 +677,8 @@ impl<'a> Policy<'a> {
                 .iter()
                 .any(|v| v.kind.admin() || v.kind == EnrollmentType::StudentView);
 
-        self.course_enrollment_rows(c.id).any(|e| {
-            if e.user != target_user || e.deleted() {
+        self.course_enrollment_rows(c.id).filter(move |e| {
+            if e.deleted() {
                 return false;
             }
             if !matches!(

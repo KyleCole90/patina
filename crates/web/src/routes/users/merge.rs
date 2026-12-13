@@ -1,7 +1,5 @@
 //! `UserMerge#into` (`users#merge_into`) and `SplitUsers#split_users`
-//! (`users#split`) for users whose data is only logins and communication
-//! channels in one shard. Anything else UserMerge would move, a channel both
-//! users have, avatars, and LTI ids that can't move stay in Rails.
+//! (`users#split`) for single-shard moves. Each split is its own transaction.
 
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::users_rows as db;
@@ -32,7 +30,7 @@ fn prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
     }
 }
 
-async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i32) -> Result<(), Fallback> {
+pub(super) async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i32) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
     let opts = RubyOptions {
@@ -47,7 +45,7 @@ async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i32) -> Resu
     Ok(())
 }
 
-fn root_ids_job(user: i64) -> PerformableMethod {
+pub(super) fn root_ids_job(user: i64) -> PerformableMethod {
     PerformableMethod::on_record("User", user, "update_root_account_ids").sender(Sender::SelfObject)
 }
 
@@ -59,7 +57,7 @@ fn recompute_job(user: i64) -> PerformableMethod {
 
 /// `UserMerge.from(from).into(target, merger: me)` then the `user_json`
 /// `users#merge_into` renders.
-pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, dest_account: i64) -> Result<Value, Fallback> {
+pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i64, from_id: i64, target_id: i64, dest_account: i64) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     if from_id == target_id {
@@ -75,31 +73,54 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
             matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "fake_student")
                 && !matches!(v, Yaml::Nil | Yaml::Bool(false))
         }) {
-            return Err(Fallback("user merge fake student"));
+            // UserMerge captures the failed merge, then re-raises for
+            // rescue_action_in_api to record its own error report.
+            let message = "cannot merge a test student";
+            crate::api::error_report::capture(
+                &call.ctx, parts, "RuntimeError", message,
+                vec![
+                    (Yaml::Str("type".into()), Yaml::Symbol("user_merge".into())),
+                    (Yaml::Str("merge_data_id".into()), Yaml::Nil),
+                    (Yaml::Str("from_user_id".into()), Yaml::Int(from_id)),
+                    (Yaml::Str("target_user_id".into()), Yaml::Int(target_id)),
+                ],
+                None,
+            ).await?;
+            return Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "RuntimeError", message: message.into(),
+            }));
         }
     }
-    if from.workflow_state == "deleted" {
-        return Err(Fallback("user merge deleted user"));
+    if let Some(table) = db::merge_blocker(pool, from_id, target_id).await? {
+        tracing::info!(table, "user merge needs additional model callbacks");
+        return Err(Fallback("user merge dependent model callbacks"));
     }
-    if let Some(table) = db::merge_blocker(pool, from_id).await? {
-        let _ = table;
-        return Err(Fallback("user merge data beyond logins and channels"));
-    }
-    let avatar_none = |s: &Option<String>| s.as_deref().is_none_or(|s| s == "none");
-    if avatar_none(&target.avatar_state) && !avatar_none(&from.avatar_state) {
-        return Err(Fallback("user merge avatar"));
-    }
-    if db::merge_channel_conflict(pool, from_id, target_id).await? {
-        return Err(Fallback("user merge shared channel"));
-    }
-    // `can_move_lti_ids?` (the source's past LTI ids are a blocker above);
-    // otherwise `populate_past_lti_ids`
-    let move_lti =
-        !(target.lti_context_id.as_deref().is_some_and(|c| !c.is_empty()) || target.has_enrollment || target.has_account_user);
-    let enrollments = if from.has_enrollment { Some(plan_enrollments(call, &from, target_id, now).await?) } else { None };
+    let has_avatar = |u: &db::MergeUserRow| {
+        matches!(u.avatar_state.as_deref(), Some("submitted" | "approved" | "locked" | "reported" | "re_reported"))
+    };
+    let move_avatar = !has_avatar(&target) && has_avatar(&from);
+    let id_items = db::merge_id_items(pool, from_id).await?;
+    let move_lti = !target.lti_context_id.as_deref().is_some_and(|c| !c.is_empty())
+        && !target.has_enrollment && !target.has_account_user
+        && !id_items.iter().any(|(key, _)| *key == "user_past_lti_id_ids");
+    let enrollments = if from.has_enrollment { Some(plan_enrollments(call, &from, target_id).await?) } else { None };
 
     // items, in order
     let mut items: Vec<(i64, &str, String)> = vec![(target_id, "logs", yaml_str(&format!("{{merger_id: {me}, source: nil}}")))];
+    if move_avatar {
+        for (attr, value) in [
+            ("avatar_image_source", &from.avatar_image_source),
+            ("avatar_image_url", &from.avatar_image_url),
+        ] {
+            if let Some(v) = value {
+                items.push((from_id, attr, yaml_str(v)));
+            }
+        }
+        if let Some(date) = from.avatar_image_updated_at {
+            items.push((from_id, "avatar_image_updated_at", yaml::encode_ruby(&canvas_jobs::ruby::naive_utc_to_time_with_zone(date))));
+        }
+        items.push((from_id, "avatar_state", yaml_opt(from.avatar_state.as_deref())));
+    }
     items.push((from_id, "user_name", yaml_opt(from.name.as_deref())));
     items.push((target_id, "user_name", yaml_opt(target.name.as_deref())));
     let prefs_item = |raw: &Option<String>| match raw.as_deref().filter(|r| !r.trim().is_empty()) {
@@ -108,6 +129,10 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
     };
     items.push((from_id, "user_preferences", prefs_item(&from.preferences)));
     items.push((target_id, "user_preferences", prefs_item(&target.preferences)));
+    for (key, ids) in id_items {
+        let data = Yaml::Array(ids.into_iter().map(Yaml::Int).collect());
+        items.push((from_id, key, yaml::encode(&data)));
+    }
     if move_lti {
         items.push((target_id, "lti_id", yaml_opt(target.lti_id.as_deref())));
         items.push((target_id, "uuid", yaml_opt(target.uuid.as_deref())));
@@ -123,7 +148,7 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
             None => merged.push((k, v)),
         }
     }
-    let target_preferences = (merged != before).then(|| yaml::encode(&Yaml::Hash(merged)));
+    let target_preferences = (merged != before || target.preferences.is_none()).then(|| yaml::encode(&Yaml::Hash(merged)));
 
     let gained = db::perform_merge(
         pool,
@@ -132,6 +157,7 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
             target: &target,
             items,
             target_preferences,
+            move_avatar,
             move_lti: move_lti.then(|| (canvas_slug(None, 40), canvas_db::submissions_grading::generate_uuid_v4())),
             enrollments,
             now,
@@ -147,60 +173,59 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
         1,
     )
     .await?;
-    for _ in 0..gained {
-        enqueue(call, root_ids_job(target_id), 5).await?;
-    }
+    super::sync_new_roots(call, target_id, gained).await?;
     enqueue(call, root_ids_job(target_id), 5).await?;
     // the target was read before the writes; only a concurrent delete misses it
-    render(call, me, target_id, dest_account).await?.ok_or(Fallback::AFTER_WRITE)
+    render(call, me, target_id, dest_account).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)
 }
 
 /// `move_enrollments`, planned before any write. A conflict the source's row
 /// wins hands the target's row the keeper's state, and
 /// `EnrollmentState.force_recalculation` recomputes it (inline, as Rails'
-/// `delay_if_production` runs it outside production); a recomputed state that
-/// differs (and would touch the user) stays on Rails.
+/// `delay_if_production` runs it outside production).
 async fn plan_enrollments(
     call: &Call,
     from: &db::MergeUserRow,
     target: i64,
-    now: chrono::NaiveDateTime,
 ) -> Result<canvas_db::users_merge_enrollments::Plan, Fallback> {
-    use canvas_db::enrollments_store as es;
     let pool = call.ctx.app.db.default_pool();
-    let (mut plan, recalc) = canvas_db::users_merge_enrollments::plan(pool, from, target).await?.map_err(Fallback)?;
-    if let Some(row) = recalc {
-        let e = es::enrollment_in_course(pool, row.course_id, row.id).await?.ok_or(Fallback("user merge enrollment row"))?;
-        let course = es::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        let sec = es::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("user merge section row"))?;
-        let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
-        let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;
-        let (state, started_at, valid_until) = crate::routes::enrollments::api::compute_enrollment_state(
-            &e.workflow_state,
-            &e.kind,
-            e.start_at,
-            e.end_at,
-            &course,
-            &sec,
-            term.as_ref(),
-            &overrides,
-            now,
-        );
-        let current: Option<String> = canvas_db::users_merge_enrollments::current_state(pool, e.id).await?;
-        if current.as_deref() != Some(state.as_str()) || state != "active" {
-            return Err(Fallback("user merge enrollment state change"));
-        }
-        if let Some(c) = plan.conflict.as_mut() {
-            c.recalc = Some(canvas_db::users_merge_enrollments::Recalc {
-                enrollment_id: e.id,
-                root_account_id: e.root_account_id,
-                state,
-                started_at,
-                valid_until,
-            });
-        }
+    let mut plan = canvas_db::users_merge_enrollments::plan(pool, from, target).await?.map_err(Fallback)?;
+    for c in plan.conflicts.iter_mut().filter(|c| c.keeper.user_id == from.id) {
+        c.recalc = Some(enrollment_state(call, c.other.course_id, c.other.id, &c.keeper.workflow_state).await?);
     }
     Ok(plan)
+}
+
+async fn enrollment_state(
+    call: &Call, course_id: i64, id: i64, workflow: &str,
+) -> Result<canvas_db::users_merge_enrollments::Recalc, Fallback> {
+    use canvas_db::enrollments_store as es;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let e = es::enrollment_for_restore(pool, course_id, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let course = es::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let sec = es::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let (state, started_at, valid_until) = crate::routes::enrollments::api::compute_enrollment_state(
+        workflow,
+        &e.kind,
+        e.start_at,
+        e.end_at,
+        &course,
+        &sec,
+        term.as_ref(),
+        &overrides,
+        now,
+    );
+    Ok(canvas_db::users_merge_enrollments::Recalc {
+        enrollment_id: e.id,
+        root_account_id: e.root_account_id,
+        restricted: super::restricted_access(&course, &state, &e.kind),
+        state,
+        started_at,
+        valid_until,
+    })
 }
 
 /// `user_json(into_user, @current_user, session, %w[locale], destination_account)`.
@@ -215,27 +240,106 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
     let now = call.ctx.clock.now_naive();
     let days = canvas_db::settings::get(pool, "user_merge_to_split_time").await?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(180);
     let datas = db::splitable_merge_data(pool, uid, now - chrono::Duration::days(days)).await?;
-    let [md] = datas.as_slice() else {
-        return Err(Fallback("users#split several merges"));
-    };
     if db::any_switchman_shard(pool).await? {
         return Err(Fallback("users#split across shards"));
     }
+    // UserMergeData.active.splitable.order(created_at: :desc).uniq(&:from_user_id).
+    // Check every record type before the first commit. A later failure must
+    // leave earlier splits intact without replaying them through Rails.
+    let mut seen = std::collections::HashSet::new();
+    let mut plans = Vec::new();
+    for md in datas {
+        if !seen.insert(md.from_user_id) {
+            continue;
+        }
+        let items = db::merge_items(pool, md.id).await?;
+        let records = db::merge_records(pool, md.id).await?;
+        let changes = canvas_db::users_merge_enrollments::changed_states(pool, md.id).await?;
+        if records.iter().any(|(t, _, _, _)| !matches!(t.as_str(), "CommunicationChannel" | "Pseudonym" | "AccountUser" | "Enrollment" | "UserObservationLink" | "UserObserver"))
+            || (!changes.is_empty() && (canvas_db::users_merge_enrollments::blocker(pool, uid, md.from_user_id).await?.is_some()
+                || canvas_db::users_merge_enrollments::blocker(pool, md.from_user_id, uid).await?.is_some()))
+            || canvas_db::users_merge_enrollments::split_needs_callbacks(pool, md.id, uid, md.from_user_id).await?
+        {
+            return Err(Fallback("users#split dependent model callbacks"));
+        }
+        let mut id_items = Vec::new();
+        for (_, ty, data) in &items {
+            if ty == "conversation_ids" {
+                return Err(Fallback("users#split conversation participants"));
+            }
+            if let Some(&(key, _, _)) = db::ID_ITEMS.iter().find(|(item, _, _)| *item == ty.as_str()) {
+                // UserMerge records conversation_messages_ids (plural).
+                // SplitUsers looks for conversation_message_ids (singular).
+                if key == "conversation_messages_ids" {
+                    continue;
+                }
+                if let Some(raw) = data {
+                    let values = crate::api::raised::yaml(raw)?;
+                    let ids = values.as_array().unwrap_or_default().iter().filter_map(Yaml::as_i64).collect();
+                    id_items.push((key, ids));
+                }
+            }
+        }
+        let mut states = Vec::with_capacity(changes.len());
+        for (course, id, workflow) in changes {
+            let state = enrollment_state(call, course, id, &workflow).await?;
+            states.push((workflow, state));
+        }
+        plans.push((md, items, id_items, states));
+    }
+    let mut ids = Vec::new();
+    for (md, items, id_items, states) in plans {
+        let restored = md.from_user_id;
+        let result = split_one(call, uid, md, items, id_items, states).await;
+        if ids.is_empty() {
+            result?;
+        } else {
+            result.map_err(Fallback::after_write)?;
+        }
+        ids.retain(|id| *id != uid);
+        ids.splice(0..0, [restored, uid]);
+    }
+    // `users.sort_by(&:short_name).map { |u| user_json(u, @current_user, session) }`
+    let mut out = Vec::new();
+    for id in ids {
+        let u = db::user_basics(pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
+        let short = u.short_name.clone().or(u.name.clone()).unwrap_or_default();
+        out.push((
+            short.clone(),
+            json!({
+                "id": id,
+                "name": u.name,
+                "created_at": super::model_json::ts(u.created_at),
+                "sortable_name": u.sortable_name,
+                "short_name": short,
+            }),
+        ));
+    }
+    // string keys: Ruby's sort is stable here (`core::ruby_sort`), as is this
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Value::Array(out.into_iter().map(|(_, v)| v).collect()))
+}
+
+async fn split_one(
+    call: &Call,
+    uid: i64,
+    md: db::MergeDataRow,
+    items: Vec<(i64, String, Option<String>)>,
+    id_items: Vec<(&'static str, Vec<i64>)>,
+    enrollment_states: Vec<(String, canvas_db::users_merge_enrollments::Recalc)>,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
     let restored = md.from_user_id;
-    let items = db::merge_items(pool, md.id).await?;
-    const ITEM_TYPES: &[&str] = &["logs", "user_name", "user_preferences", "lti_id", "uuid"];
-    if items.iter().any(|(_, t, _)| !ITEM_TYPES.contains(&t.as_str())) {
-        return Err(Fallback("users#split merge items"));
-    }
-    let records = db::merge_records(pool, md.id).await?;
-    if records.iter().any(|(t, _, _, _)| t != "CommunicationChannel" && t != "Pseudonym") {
-        return Err(Fallback("users#split merge records"));
-    }
-    if records.iter().any(|(_, _, prev, _)| *prev != restored) {
-        return Err(Fallback("users#split records of a third user"));
-    }
-    if db::merge_channel_conflict(pool, uid, restored).await? {
-        return Err(Fallback("users#split shared channel"));
+    let mut duplicate_channels = Vec::new();
+    for (id, other, state, record) in db::split_channel_conflicts(pool, md.id, uid, restored).await? {
+        if !matches!(state.as_str(), "retired" | "unconfirmed") {
+            return Err(Fallback::raised(
+                "SplitUsers::UnsafeSplitError",
+                format!("Unsafe to decide automatically which CC to delete (for now): ( {id} , {other} ) from merge record {record}"),
+            ));
+        }
+        duplicate_channels.push(other);
     }
     let item = |user_is_source: bool, ty: &str| {
         items
@@ -249,12 +353,12 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
             Some(r) => match crate::api::raised::yaml(&r)? {
                 Yaml::Str(s) => Ok(Some(s)),
                 Yaml::Nil => Ok(None),
-                _ => Err(Fallback("users#split non-string item")),
+                other => crate::api::raised::yaml_key(&other).map(Some),
             },
         }
     };
     let source = db::merge_user(pool, uid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let restored_row = db::merge_user(pool, restored).await?.ok_or(Fallback::NOT_FOUND)?;
+    db::merge_user(pool, restored).await?.ok_or(Fallback::NOT_FOUND)?;
 
     // `restore_source_user`: its name and its own `accepted_terms`
     let source_name = decode_str(item(true, "user_name"))?;
@@ -282,18 +386,20 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
     // `restore_users`
     let restored_name = match decode_str(item(false, "user_name"))? {
         Some(n) => n,
-        None => return Err(Fallback("users#split restored name")),
+        None => db::split_first_login(pool, md.id).await?.unwrap_or_else(|| "restored user".into()),
     };
     let restored_prefs = item(false, "user_preferences");
     let lti = match (decode_str(item(true, "lti_id"))?, decode_str(item(true, "uuid"))?) {
         (Some(l), Some(u)) => Some((l, u, source.lti_id.clone(), source.uuid.clone(), source.lti_context_id.clone())),
         _ => None,
     };
-    let _ = restored_row;
     let gained = db::perform_split(
         pool,
         &db::SplitWrite {
+            enrollment_states,
             md: md.id,
+            duplicate_channels,
+            id_items,
             source: uid,
             restored,
             source_name: source_name.as_deref(),
@@ -305,29 +411,9 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
         },
     )
     .await?;
-    enqueue(call, recompute_job(uid), 1).await?;
-    enqueue(call, recompute_job(restored), 1).await?;
-    for _ in 0..gained {
-        enqueue(call, root_ids_job(restored), 5).await?;
-    }
-
-    // `users.sort_by(&:short_name).map { |u| user_json(u, @current_user, session) }`
-    let mut out = Vec::new();
-    for id in [restored, uid] {
-        let u = db::user_basics(pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let short = u.short_name.clone().or(u.name.clone()).unwrap_or_default();
-        out.push((
-            short.clone(),
-            json!({
-                "id": id,
-                "name": u.name,
-                "created_at": super::model_json::ts(u.created_at),
-                "sortable_name": u.sortable_name,
-                "short_name": short,
-            }),
-        ));
-    }
-    // string keys: Ruby's sort is stable here (`core::ruby_sort`), as is this
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Value::Array(out.into_iter().map(|(_, v)| v).collect()))
+    // Moving pseudonyms restores their account associations before
+    // SplitUsers calls recompute_due_dates.
+    super::sync_new_roots(call, restored, gained).await?;
+    enqueue(call, recompute_job(uid), 1).await.map_err(Fallback::after_write)?;
+    enqueue(call, recompute_job(restored), 1).await.map_err(Fallback::after_write)
 }

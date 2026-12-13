@@ -5439,18 +5439,58 @@ pub async fn course_enrollment_state_by_uuid(
 /// write (a new association, whose `after_commit` syncs the user's
 /// `root_account_ids`, or a student view user).
 pub async fn update_account_associations(conn: &mut PgConnection, user_ids: &[i64]) -> Result<bool, sqlx::Error> {
-    Ok(rebuild_account_associations(conn, user_ids, None).await?.is_some())
+    Ok(reconcile_associations(conn, user_ids, None, false).await?.is_some())
 }
 
 /// Recalculate associations from the current enrollment, pseudonym and
 /// account-user rows. Pass a timestamp to insert missing rows and return
-/// the users whose root account ids need syncing after commit. Without
-/// one, a required insert returns None before any write.
+/// the users who gained rows. Without one, a required insert returns None
+/// before any write. A student view user always returns None.
 pub async fn rebuild_account_associations(
     conn: &mut PgConnection,
     user_ids: &[i64],
     create_at: Option<NaiveDateTime>,
 ) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    let fake: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.users WHERE id = ANY($1) AND preferences LIKE '%fake_student%')",
+    )
+    .bind(user_ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    if fake {
+        return Ok(None);
+    }
+    let insert = create_at.map(|now| (now, false));
+    Ok(reconcile_associations(conn, user_ids, insert, false).await?.map(|(_, users)| users))
+}
+
+/// User#update_account_associations. Return the number of root rows
+/// created for the caller's after-commit update_root_account_ids jobs.
+pub async fn sync_user_account_associations(
+    conn: &mut PgConnection,
+    user_id: i64,
+    fake_student: bool,
+    now: NaiveDateTime,
+) -> Result<usize, sqlx::Error> {
+    reconcile_associations(conn, &[user_id], Some((now, fake_student)), false).await?.map(|(gained, _)| gained).ok_or(sqlx::Error::RowNotFound)
+}
+
+/// perform_sis_reactivation runs update_account_associations with the
+/// registered state set in memory, before saving the user.
+pub(crate) async fn sync_reactivated_associations(
+    conn: &mut PgConnection,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<usize, sqlx::Error> {
+    reconcile_associations(conn, &[user_id], Some((now, false)), true).await?.map(|(gained, _)| gained).ok_or(sqlx::Error::RowNotFound)
+}
+
+async fn reconcile_associations(
+    conn: &mut PgConnection,
+    user_ids: &[i64],
+    insert: Option<(NaiveDateTime, bool)>,
+    reactivating: bool,
+) -> Result<Option<(usize, Vec<i64>)>, sqlx::Error> {
     use std::collections::{BTreeMap, HashMap};
     let mut ids = user_ids.to_vec();
     ids.sort_unstable();
@@ -5460,7 +5500,7 @@ pub async fn rebuild_account_associations(
             .bind(&ids)
             .fetch_all(&mut *conn)
             .await?;
-    if users.iter().any(|(_, _, p)| p.as_deref().is_some_and(|p| p.contains("fake_student"))) {
+    if insert.is_none() && users.iter().any(|(_, _, p)| p.as_deref().is_some_and(|p| p.contains("fake_student"))) {
         return Ok(None);
     }
     // enrollments (through the section's course and its non-xlisted
@@ -5493,7 +5533,7 @@ pub async fn rebuild_account_associations(
     let mut desired: HashMap<i64, BTreeMap<i64, i32>> = HashMap::new();
     for (uid, state, _) in &users {
         let entry = desired.entry(*uid).or_default();
-        if matches!(state.as_str(), "creation_pending" | "deleted") {
+        if (!reactivating && matches!(state.as_str(), "creation_pending" | "deleted")) || insert.is_some_and(|(_, fake)| fake) {
             continue;
         }
         for &(_, aid) in mappings.iter().filter(|(u, _)| u == uid) {
@@ -5531,28 +5571,34 @@ pub async fn rebuild_account_associations(
             None => to_delete.push(*id),
         }
     }
+    let mut gained_roots = 0;
     let mut inserted = Vec::new();
-    for uid in &ids {
-        let Some(accounts) = desired.get(uid) else { continue };
+    for &uid in &ids {
+        let Some(accounts) = desired.get(&uid) else { continue };
         for (&aid, &depth) in accounts {
-            if current.iter().any(|(_, user, account, _)| user == uid && *account == aid) {
+            if current.iter().any(|(_, u, a, _)| *u == uid && *a == aid) {
                 continue;
             }
-            let Some(now) = create_at else { return Ok(None) };
-            sqlx::query(
-                "INSERT INTO public.user_account_associations
-                     (user_id, account_id, root_account_id, depth, created_at, updated_at)
+            let Some((now, _)) = insert else { return Ok(None) };
+            let root = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
                  SELECT $1, id, COALESCE(NULLIF(root_account_id, 0), id), $3, $4, $4 FROM public.accounts WHERE id = $2
-                 ON CONFLICT (user_id, account_id) DO UPDATE SET depth = excluded.depth",
+                 ON CONFLICT (user_id, account_id) DO NOTHING RETURNING root_account_id",
             )
             .bind(uid)
             .bind(aid)
             .bind(depth)
             .bind(now)
-            .execute(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            if inserted.last() != Some(uid) {
-                inserted.push(*uid);
+            if root.is_some() && inserted.last() != Some(&uid) {
+                inserted.push(uid);
+            }
+            if root == Some(aid) {
+                gained_roots += 1;
+            } else if root.is_none() {
+                sqlx::query("UPDATE public.user_account_associations SET depth = $3 WHERE user_id = $1 AND account_id = $2 AND depth > $3")
+                    .bind(uid).bind(aid).bind(depth).execute(&mut *conn).await?;
             }
         }
     }
@@ -5569,7 +5615,7 @@ pub async fn rebuild_account_associations(
             .execute(&mut *conn)
             .await?;
     }
-    Ok(Some(inserted))
+    Ok(Some((gained_roots, inserted)))
 }
 
 /// `Course#update_enrolled_users` for a deleted course: the course's

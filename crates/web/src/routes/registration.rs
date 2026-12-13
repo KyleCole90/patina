@@ -293,8 +293,7 @@ async fn login_to_confirm(req: &Req, nonce: &str, headers: &HeaderMap) -> Result
 
 /// `confirm`'s `failed = true` before it loads anything: no unretired,
 /// non-push channel has the nonce, or it's an email channel whose path
-/// `EmailAddressValidator` rejects. An address only Mail can decide goes on
-/// to `plain_email`, which refuses it.
+/// `EmailAddressValidator` rejects.
 async fn channel_fails(ctx: &crate::Ctx, nonce: &str) -> Result<bool, Fallback> {
     let Some(cc) = db::channel_by_code(ctx.app.db.default_pool(), nonce).await? else {
         return Ok(true);
@@ -302,7 +301,7 @@ async fn channel_fails(ctx: &crate::Ctx, nonce: &str) -> Result<bool, Fallback> 
     if cc.path_type != "email" {
         return Ok(false);
     }
-    Ok(super::users::email_address_valid(&cc.path) == Some(false))
+    Ok(!super::users::email_address_valid(&cc.path))
 }
 
 /// `image_tag("login/canvas-logo@2x.png")`'s fingerprinted path.

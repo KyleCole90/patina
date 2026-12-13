@@ -10,6 +10,7 @@
 
 mod auth_providers_page;
 mod cas;
+pub(crate) use cas::ruby_uri_ok;
 mod cc_extra;
 pub(crate) use cc_extra::delete_platform_endpoint;
 pub(crate) use sns::creds as sns_credentials;

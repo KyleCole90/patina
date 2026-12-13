@@ -18,7 +18,7 @@ pub async fn communication(State(app): State<AppState>, req: Request) -> Respons
 }
 
 pub async fn past_global_announcements(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, past_global_announcements_page).await
+    crate::routes::auth::login_redirect::serve_user(app, req, past_global_announcements_page).await
 }
 
 /// `Notification::ALLOWED_PUSH_NOTIFICATION_CATEGORIES`.
@@ -34,17 +34,20 @@ pub(super) async fn notification_options(pool: &canvas_db::PgPool, shell: &Shell
     let l = shell.locale.as_str();
     let grading = canvas_db::notifications::first_in_category(pool, "Grading").await?;
     let send_scores = match grading {
-        Some(id) if !shell.anonymous && shell.root_settings.not_false("allow_sending_scores_in_emails") => json!({
-            "name": "send_scores_in_emails",
-            "value": yaml_scalar(&shell.prefs, "send_scores_in_emails")?,
-            "label": crate::i18n::t(
-                l,
-                "include_scores_when_alerting_about_grades_if_your__b221c2c8",
-                "Include scores when alerting about grades.\nIf your email is not an institution email this means sensitive content will be sent outside of the institution.",
-                &[],
-            ),
-            "id": format!("cat_{id}_option"),
-        }),
+        Some(id) if !shell.anonymous && shell.root_settings.not_false("allow_sending_scores_in_emails") => {
+            let prefs = shell.user.preferences.as_deref().map(crate::api::raised::yaml).transpose()?;
+            json!({
+                "name": "send_scores_in_emails",
+                "value": yaml_scalar(prefs.as_ref(), "send_scores_in_emails")?,
+                "label": crate::i18n::t(
+                    l,
+                    "include_scores_when_alerting_about_grades_if_your__b221c2c8",
+                    "Include scores when alerting about grades.\nIf your email is not an institution email this means sensitive content will be sent outside of the institution.",
+                    &[],
+                ),
+                "id": format!("cat_{id}_option"),
+            })
+        }
         _ => Value::Null,
     };
     Ok((categories, send_scores))
@@ -69,16 +72,15 @@ async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Res
     let pool = req.ctx.app.db.default_pool();
     // `@current_user.used_feature(:cc_prefs)` saves the user the first time
     let used = shell.user.features_used.as_deref().unwrap_or("");
-    let mut features: Vec<&str> = used.split(',').filter(|f| !f.is_empty()).collect();
-    if !features.contains(&"cc_prefs") {
-        features.push("cc_prefs");
-        let list = features.join(",");
-        let now = req.ctx.clock.now_naive();
-        // write-safety: nothing written when false; Rails' rerun finds it set
-        if !canvas_db::users::set_features_used(pool, shell.user.id, &list, now).await? {
-            return Err(Fallback("used_feature save with callbacks"));
+    let mut features = Vec::new();
+    for feature in used.trim_end_matches(',').split_terminator(',').chain(["cc_prefs"]) {
+        if !features.contains(&feature) {
+            features.push(feature);
         }
     }
+    let features = features.join(",");
+    let prefs = shell.user.preferences.as_deref().map(crate::api::raised::yaml).transpose()?;
+    let settings = shell.root.settings.as_deref().map(crate::api::raised::yaml).transpose()?;
     let l = shell.locale.as_str();
     let (categories, send_scores) = notification_options(pool, &shell).await?;
     let login_account = canvas_db::users::first_login_account(pool, shell.user.id).await?.unwrap_or(0);
@@ -97,8 +99,8 @@ async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Res
             // 6pm in the user's zone, America/Denver for a user without one
             "daily_notification_time": crate::i18n::time_string(l, daily_dt),
             "weekly_notification_range": { "weekday": weekday, "start_time": start, "end_time": end },
-            "read_privacy_info": yaml_scalar(&shell.prefs, "read_notification_privacy_info")?,
-            "account_privacy_notice": yaml_scalar(&shell.root_settings, "external_notification_warning")?,
+            "read_privacy_info": yaml_scalar(prefs.as_ref(), "read_notification_privacy_info")?,
+            "account_privacy_notice": yaml_scalar(settings.as_ref(), "external_notification_warning")?,
         }),
     );
     let short_name = shell.user.short_name().to_string();
@@ -122,7 +124,20 @@ async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Res
         instui_topnav: true,
         ..Page::default()
     };
-    page::render(&req, &shell, page).await
+    // Finish every fallible render before committing the feature save.
+    let response = page::render(&req, &shell, page).await?;
+    if features != used {
+        use crate::routes::users::profile_api::{random_uuid_v4, saved_name, securish_uuid};
+        let name = saved_name(pool, shell.user.id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let sortable = canvas_serializers::user::last_name_first(Some(&name), None, true);
+        canvas_db::users_rows::apply_user_save_defaults(
+            pool, shell.user.id, &sortable, &random_uuid_v4(), &securish_uuid(),
+            req.ctx.clock.now_naive(), Some((&name, &features)),
+        )
+        .await
+        .map_err(crate::api::raised::db_err)?;
+    }
+    Ok(response)
 }
 
 async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallback> {
@@ -170,44 +185,11 @@ async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallba
 }
 
 /// A preference or setting the page prints as is, through `to_json`.
-fn yaml_scalar(s: &canvas_policy::facts::Settings, key: &str) -> Result<Value, Fallback> {
-    match s.get(key) {
+fn yaml_scalar(s: Option<&canvas_core::yaml::Value>, key: &str) -> Result<Value, Fallback> {
+    match s.and_then(|v| v.get(key)) {
         None => Ok(Value::Null),
-        Some(v) => yaml_json(v).ok_or(Fallback("preference value")),
+        Some(v) => crate::api::raised::yaml_as_json(v),
     }
-}
-
-/// `as_json` of a loaded YAML value (symbol keys lose their `:`); `None`
-/// for a float whose `Float#to_s` serde wouldn't print the same.
-fn yaml_json(v: &yaml_rust2::Yaml) -> Option<Value> {
-    use yaml_rust2::Yaml;
-    Some(match v {
-        Yaml::Null => Value::Null,
-        Yaml::Boolean(b) => json!(b),
-        Yaml::String(v) => json!(v),
-        Yaml::Integer(i) => json!(i),
-        Yaml::Real(r) => {
-            let f = r.parse::<f64>().ok()?;
-            if f != 0.0 && !(1e-4..1e16).contains(&f.abs()) {
-                return None;
-            }
-            json!(f)
-        }
-        Yaml::Array(a) => Value::Array(a.iter().map(yaml_json).collect::<Option<_>>()?),
-        Yaml::Hash(h) => {
-            let mut m = serde_json::Map::new();
-            for (k, v) in h {
-                let k = match k {
-                    Yaml::String(k) => k.strip_prefix(':').unwrap_or(k).to_string(),
-                    Yaml::Integer(i) => i.to_string(),
-                    _ => return None,
-                };
-                m.insert(k, yaml_json(v)?);
-            }
-            Value::Object(m)
-        }
-        _ => return None,
-    })
 }
 
 /// `User#weekly_notification_bucket`: the account's 6-hour window, then the

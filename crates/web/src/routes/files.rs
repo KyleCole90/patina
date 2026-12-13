@@ -974,25 +974,43 @@ async fn render_attachment_list(
     only: &[String],
     omit_verifier_in_app: bool,
 ) -> Result<Value, Fallback> {
-    if atts.is_empty() {
-        return Ok(Value::Array(vec![]));
+    let ids = atts.iter().map(|a| a.id).collect();
+    let opts = AttachmentOpts {
+        includes,
+        only,
+        can_view_hidden_files: can_view_hidden,
+        omit_verifier_in_app,
+        in_app: in_app(call),
+        blueprint_course_id,
+        encryption_key: call.ctx.app.encryption_keys.first().map(String::as_str),
+        ..AttachmentOpts::default()
+    };
+    Ok(Value::Array(render_attachment_ids(call, ids, viewer_id(call), &opts).await?))
+}
+
+/// Load a batch of attachments, preserving the caller's order and
+/// evaluating attachment_json as the supplied viewer (the owner for avatars).
+pub(super) async fn render_attachment_ids(
+    call: &Call,
+    ids: Vec<i64>,
+    viewer: Option<i64>,
+    opts: &AttachmentOpts<'_>,
+) -> Result<Vec<Value>, Fallback> {
+    if ids.is_empty() {
+        return Ok(vec![]);
     }
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
-    let viewer = viewer_id(call);
     let now = call.ctx.clock.now_naive();
-    let ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
     let need = AttachmentNeed {
         attachments: ids.clone(),
-        include_users: includes.iter().any(|s| s == "user"),
-        include_canvadoc_id: includes.iter().any(|s| s == "canvadoc_document_id"),
+        include_users: opts.includes.iter().any(|s| s == "user"),
+        include_canvadoc_id: opts.includes.iter().any(|s| s == "canvadoc_document_id"),
         now: Some(now),
         ..AttachmentNeed::default()
     };
     let arows = AttachmentRows::load(pool, &need, domain_root).await?;
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
-    let in_app_flag = in_app(call);
-    let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
     let mut out = Vec::with_capacity(ids.len());
     for aid in ids {
         let obj = perm
@@ -1005,23 +1023,14 @@ async fn render_attachment_list(
                     &call.origin,
                     aid,
                     &AttachmentUrlOpts::default(),
-                    &AttachmentOpts {
-                        includes,
-                        only,
-                        can_view_hidden_files: can_view_hidden,
-                        omit_verifier_in_app,
-                        in_app: in_app_flag,
-                        blueprint_course_id,
-                        encryption_key: enc_key,
-                        ..AttachmentOpts::default()
-                    },
+                    opts,
                 )
             })
             .await?
             .map_err(|u| Fallback(u.0))?;
         out.push(Value::Object(obj));
     }
-    Ok(Value::Array(out))
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

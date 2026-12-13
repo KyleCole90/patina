@@ -243,7 +243,15 @@ pub(crate) async fn v2(
                 }
             }
             let mut out = Vec::new();
-            for cc in db::user_list_v2_ccs(pool, &sms_paths, &email_paths, unconfirmed).await? {
+            let channels = db::user_list_v2_ccs(pool, &sms_paths, &email_paths, unconfirmed).await?;
+            let ids: Vec<_> = channels.iter().map(|cc| cc.user_id).collect();
+            let users: std::collections::HashMap<_, _> = canvas_db::serializer_rows::users(pool, &ids)
+                .await?
+                .into_iter()
+                .map(|u| (u.id, u))
+                .collect();
+            for cc in channels {
+                let Some(user) = users.get(&cc.user_id) else { continue };
                 let Some(p) = trusted_pseudonym(pool, cc.user_id, root_id, trusted).await? else {
                     continue;
                 };
@@ -260,9 +268,9 @@ pub(crate) async fn v2(
                 out.push(db::UserListMatchRow {
                     address,
                     user_id: cc.user_id,
-                    user_uuid: cc.user_uuid,
+                    user_uuid: user.uuid.clone().unwrap_or_default(),
                     account_id: p.account_id,
-                    user_name: cc.user_name,
+                    user_name: user.name.clone(),
                     account_name: p.account_name,
                 });
             }
@@ -270,19 +278,13 @@ pub(crate) async fn v2(
         }
     };
 
-    // `add_rows`: `rows.uniq! { |r| r[1] }` keeps a user's first row in the
-    // query's unordered result; which one is unknowable when they differ
-    let mut seen: std::collections::HashMap<i64, (String, i64)> = std::collections::HashMap::new();
+    // `add_rows`: rows.uniq! { |r| r[1] } keeps the first match per user.
+    let mut seen = std::collections::HashSet::new();
     let mut all = Vec::new();
     for r in rows {
-        let key = (r.address.clone(), r.account_id);
-        if let Some(first) = seen.get(&r.user_id) {
-            if *first != key {
-                return Err(Fallback("user_list v2 one user in several rows"));
-            }
+        if !seen.insert(r.user_id) {
             continue;
         }
-        seen.insert(r.user_id, key);
         let mut m = Map::new();
         m.insert("address".into(), json!(r.address));
         m.insert("user_id".into(), json!(r.user_id));

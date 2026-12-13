@@ -52,14 +52,12 @@ async fn clear_cache_action(call: Call, raw: String) -> Outcome {
     };
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    let fake = crate::auth::is_fake_student(pool, target).await?;
     let mut tx = pool.begin().await?;
-    // `clear_caches`: `clear_cache_key` (Redis) and `touch`
     canvas_db::enrollments_store::touch_user(&mut tx, target, now).await?;
-    if !canvas_db::courses_rows::update_account_associations(&mut tx, &[target]).await? {
-        let _ = tx.rollback().await;
-        return Err(Fallback("users#clear_cache account associations"));
-    }
+    let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, target, fake, now).await?;
     tx.commit().await?;
+    super::sync_new_roots(&call, target, gained).await?;
     Ok(call.json(json!({ "status": "ok" })))
 }
 
@@ -86,8 +84,7 @@ async fn destroy_action(call: Call, raw: String) -> Outcome {
         canvas_db::fuc_tail3_rows::delete_user_enrollments_and_memberships(&mut tx, target, now).await?;
     }
     for p in &scope.pseudonyms {
-        let mut raw = [0u8; 15];
-        getrandom::fill(&mut raw).map_err(|_| Fallback("random token"))?;
+        let raw = crate::routes::auth::crypto::random_bytes::<15>();
         let token = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw);
         canvas_db::accounts_ext_rows::delete_pseudonym_for_removal(&mut tx, p.0, &token, now).await?;
     }
@@ -113,24 +110,37 @@ async fn destroy_action(call: Call, raw: String) -> Outcome {
     Ok(call.json(json!({ "deleted": true, "status": "ok" })))
 }
 
-/// `GET /oauth` (`users#oauth`). Only `google_drive` with its plugin off is
-/// ported: `feature_and_service_enabled?` is false, so the flash error and a
-/// redirect to the profile.
+/// `UsersController#oauth` checks the plugin and the root's service
+/// settings before starting authorization. Only Drive has an OAuth flow.
 pub async fn oauth(State(app): State<AppState>, req: Request) -> Response {
-    crate::routes::auth::login_redirect::serve_user(app, req, move |r| async move {
-        if r.params.get("service") != Some("google_drive") {
-            return Err(Fallback("users#oauth service other than google_drive"));
-        }
-        let pool = r.ctx.app.db.default_pool();
-        if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "google_drive").await? {
-            return Err(Fallback("users#oauth google_drive plugin enabled"));
+    use axum::response::IntoResponse;
+    use crate::routes::auth::login_redirect;
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    login_redirect::serve_user(app, req, move |r| async move {
+        let name = match r.params.value("service") {
+            Some(api::Param::Str(name)) => name.as_str(),
+            Some(p) => return Err(Fallback::no_method_on("to_sym", p)),
+            None => return Err(Fallback::nil_method("to_sym")),
+        };
+        if super::profile_settings::service_available(&r.ctx, name).await? {
+            if name == "google_drive" {
+                return Err(Fallback("users#oauth google_drive plugin enabled"));
+            }
+            // No template or explicit response for the other services.
+            if !xhr && r.html_format {
+                return Err(Fallback::UNKNOWN_FORMAT);
+            }
+            let mut res = axum::http::StatusCode::NO_CONTENT.into_response();
+            super::profile_api::sync_fresh_session_ctx(&r.ctx, &mut res).await?;
+            return Ok(login_redirect::cache_buster(xhr, res));
         }
         let me = r.ctx.login.as_ref().map(|l| l.user.id).expect("serve_user requires a login");
+        let locale = crate::api::locale::infer(&r.ctx, crate::api::locale::Context::Account(r.ctx.domain_root_account.id)).await?;
+        let msg = crate::i18n::t(&locale, "users.service_not_enabled", "That service has not been enabled", &[]);
         let res = crate::redirect::found(&format!("{}/about/{me}", r.base_url()));
-        let res = crate::routes::auth::session_cookie::with_flash(&r.ctx, res, "error", "That service has not been enabled");
-        Ok(crate::routes::auth::login_redirect::no_cache(res))
-    })
-    .await
+        let res = crate::routes::auth::session_cookie::with_flash(&r.ctx, res, "error", &msg);
+        Ok(login_redirect::cache_buster(xhr, res))
+    }).await
 }
 
 /// `GET /oauth_success` (`users#oauth_success`, skips `require_user`).

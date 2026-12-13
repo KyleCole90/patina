@@ -212,7 +212,7 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
         Some(s) => format!("{s}, {given}").trim().to_string(),
         None => given,
     };
-    db::apply_user_save_defaults(pool, target_id, &sortable, &random_uuid_v4(), &securish_uuid(), now)
+    db::apply_user_save_defaults(pool, target_id, &sortable, &random_uuid_v4(), &securish_uuid(), now, None)
         .await?;
     let root_settings = Settings::parse(
         canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
@@ -234,7 +234,7 @@ pub(crate) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
 /// The name `User#infer_defaults` leaves on a save, when it leaves it
 /// unchanged: a name of "User" is cleared and refilled from `short_name`,
 /// then the email address, then "User" again.
-async fn saved_name(pool: &canvas_db::PgPool, user_id: i64) -> Result<Option<String>, Fallback> {
+pub(crate) async fn saved_name(pool: &canvas_db::PgPool, user_id: i64) -> Result<Option<String>, Fallback> {
     let Some(row) = db::find_user(pool, user_id).await? else { return Ok(None) };
     let name = match row.name.as_deref() {
         Some(n) if !n.is_empty() && n != "User" => n.to_string(),
@@ -288,7 +288,7 @@ async fn report_avatar_image_action(call: Call, user_id: String, headers: axum::
             Some(s) => format!("{s}, {given}").trim().to_string(),
             None => given,
         };
-        db::apply_user_save_defaults(pool, target_id, &sortable, &random_uuid_v4(), &securish_uuid(), now)
+        db::apply_user_save_defaults(pool, target_id, &sortable, &random_uuid_v4(), &securish_uuid(), now, None)
             .await?;
         sess.set(&key, SessionVal::Bool(true));
         let cookie = sess.to_set_cookie(cookie_key, now_ts);
@@ -325,7 +325,7 @@ pub async fn grades_for_student(State(app): State<AppState>, req: Request) -> Re
 // Rich `user_json` builder for Account context (`api_show`, `api_index`, `api_update`, `user_for_merge`)
 // ============================================================================
 
-struct ExtraUserData {
+pub(super) struct ExtraUserData {
     last_login: Option<NaiveDateTime>,
     confirmation_url: Option<String>,
     can_update_name: bool,
@@ -376,7 +376,7 @@ fn service_enabled(allowed_services: Option<&str>, name: &str) -> bool {
     enabled
 }
 
-fn build_user_json_full(
+pub(super) fn build_user_json_full(
     view: &View<'_>,
     user_id: i64,
     context_account_id: i64,
@@ -574,7 +574,7 @@ pub(super) fn stored_zone(tz: &str) -> Option<String> {
     crate::time_parse::rails_zone_exists(tz).then(|| tz.to_string())
 }
 
-async fn load_extra_user_data(
+pub(super) async fn load_extra_user_data(
     call: &Call,
     perm: &mut Perm<'_>,
     rows: &Rows,
@@ -678,18 +678,12 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    // A user merged away has no account associations or logins of its own:
-    // `check_accounts` asks `active_merged_into_user`'s accounts instead.
-    let merged = match user.merged_into_user_id {
-        Some(_) if user.workflow_state == "deleted" => {
-            if db::has_account_associations(pool, target_id).await?
-                || ruby_array(&call.params, "include").iter().any(|i| i == "avatar_state")
-            {
-                return Err(Fallback("deleted merged user api_show"));
-            }
-            Some(db::active_merged_into_accounts(pool, target_id).await?.unwrap_or_default())
-        }
-        _ => None,
+    // `User#check_accounts` follows the merge chain only after the
+    // original user has lost all their own account associations.
+    let merged = if user.merged_into_user_id.is_some() && !db::has_account_associations(pool, target_id).await? {
+        db::active_merged_into_accounts(pool, target_id).await?.unwrap_or_default()
+    } else {
+        Vec::new()
     };
     let root_id = call.ctx.domain_root_account.id;
     let need = Need {
@@ -699,21 +693,16 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
     };
     let rows = Rows::load(pool, &need, root_id).await?;
     let mut pscope = rows.policy_scope(Some(me), root_id);
-    if let Some(accounts) = &merged {
-        pscope.accounts.extend(accounts.iter().copied().map(AccountId));
-    }
+    pscope.accounts.extend(merged.iter().copied().map(AccountId));
     let mut perm = Perm::load(&call, &pscope).await?;
-    let merged_accounts: Vec<i64> = merged.unwrap_or_default();
+    // Use the same accounts for the visibility check, permitted includes
+    // and serialized permissions. Only membership matters for check_accounts.
+    perm.facts.user_accounts.extend(merged.into_iter().map(|id| (UserId(target_id), AccountId(id), 0)));
     let (can_show, can_manage_details, can_manage_logins) = perm
         .ask(|p| {
             let u = &p.facts.users[&UserId(target_id)];
-            // `check_accounts_right?(user, :manage_user_logins | :read_roster)`
-            let via_merge = merged_accounts.iter().filter(|&&a| p.facts.accounts.contains_key(&AccountId(a))).any(|&a| {
-                p.grants(p.account(AccountId(a)), Some(UserId(me)), "manage_user_logins")
-                    || p.grants(p.account(AccountId(a)), Some(UserId(me)), "read_roster")
-            });
             (
-                p.grants(u, Some(UserId(me)), "api_show_user") || via_merge,
+                p.grants(u, Some(UserId(me)), "api_show_user"),
                 p.grants(u, Some(UserId(me)), "manage_user_details"),
                 p.grants(p.account(AccountId(root_id)), Some(UserId(me)), "manage_user_logins"),
             )
@@ -790,7 +779,8 @@ pub(crate) async fn user_json_value_by_id(
         ..Need::default()
     };
     let rows = Rows::load(pool, &need, root_id).await?;
-    let pscope = rows.policy_scope(Some(me), root_id);
+    let mut pscope = rows.policy_scope(Some(me), root_id);
+    pscope.accounts.push(AccountId(context_account_id));
     let mut perm = Perm::load(call, &pscope).await?;
     let extra = load_extra_user_data(call, &mut perm, &rows, me, &user, context_account_id, includes).await?;
     let origin = call.origin.as_str();
@@ -879,20 +869,21 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     // an address `EmailAddressValidator` plainly rejects fails `@user.email=`
     // inside the update's transaction: 400, nothing saved
     let mut email_errors: Option<Value> = None;
-    let new_email = match user_hash.get("email") {
-        Some(p) if can_manage_details => {
-            let e = p.text().ok_or(Fallback("users#update non-text email"))?;
-            if !super::email_address_valid(e).ok_or(Fallback("users#update email validation"))? {
-                let invalid = json!([{ "attribute": "email", "message": "is invalid", "type": "invalid" }]);
-                email_errors = Some(if e.is_empty() {
-                    json!({ "path": [{ "attribute": "path", "message": "can't be blank", "type": "blank" }], "email": invalid })
-                } else {
-                    json!({ "email": invalid })
-                });
-            }
-            Some(e.to_string())
+    let update_email = can_manage_details && user_hash.get("email").is_some_and(|p| !matches!(p, Param::Null | Param::Bool(false)));
+    // Strong parameters drop a non-scalar after the permissions check.
+    let new_email = if update_email {
+        let e = user_hash.get("email").and_then(Param::text).unwrap_or_default();
+        if !super::email_address_valid(e) {
+            let invalid = json!([{ "attribute": "email", "message": "is invalid", "type": "invalid" }]);
+            email_errors = Some(if e.is_empty() {
+                json!({ "path": [{ "attribute": "path", "message": "can't be blank", "type": "blank" }], "email": invalid })
+            } else {
+                json!({ "email": invalid })
+            });
         }
-        _ => None,
+        Some(e.to_string())
+    } else {
+        None
     };
 
     let root_settings = &rows.accounts[&root_id].settings;
@@ -963,7 +954,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     if can_manage_details {
         managed.insert("event");
     }
-    if new_email.is_some() {
+    if update_email {
         managed.insert("email");
     }
     if can_update_profile {
@@ -1109,7 +1100,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     }
 
     let avatar_param = if can_update_avatar {
-        avatar_image_param(&call, pool, target_id, user_hash.get("avatar")).await?
+        avatar_image_param(&call, target_id, user_hash.get("avatar")).await?
     } else {
         None
     };
@@ -1277,9 +1268,12 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         (Some(_), Some("attachment" | "external")) => Some(file_association_access_any(&call, target_id).await?),
         _ => None,
     };
+    if can_update_avatar && matches!(user_hash.get("avatar"), Some(Param::Hash(h)) if h.get("token").and_then(Param::text).is_some()) {
+        db::get_or_create_profile_pics_folder(pool, target_id, root_id, now).await?;
+    }
     if let Some(ev) = event.as_deref().filter(|e| matches!(*e, "suspend" | "unsuspend")) {
         if target_id != me {
-            suspend_pseudonyms(&call, me, target_id, ev, now).await?;
+            suspend_pseudonyms(&call, me, target_id, ev, now).await.map_err(Fallback::after_write)?;
         }
     }
     if let Some(a) = &avatar_cols {
@@ -1356,8 +1350,8 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
             };
             build_user_json_full(&view, target_id, root_id, &includes, &extra)
         })
-        .await?
-        .map_err(|u| Fallback(u.0))?;
+        .await.map_err(Fallback::after_write)?
+        .map_err(|u| Fallback::after_write(Fallback(u.0)))?;
     Ok(call.json(Value::Object(json)))
 }
 
@@ -1413,18 +1407,11 @@ async fn account_users_index_action(
 
     // `UserSearch.for_user_in_context` skips a blank term but searches the raw one
     let search_term = call.params.get("search_term").filter(|s| !s.trim().is_empty());
-    if let Some(st) = search_term {
-        // `SearchTermHelper.validate_search_term` counts the untrimmed term
-        let raw_len = call.params.get("search_term").map_or(0, |r| r.chars().count());
-        if raw_len < 2 {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "errors": [{ "field": "search_term", "code": "invalid", "message": "2 or more characters is required" }] }),
-            )));
-        }
-        if st.len() > 255 {
-            return Err(Fallback("account users search_term length validation"));
-        }
+    if search_term.is_some_and(|term| term.chars().count() < 2) {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": [{ "field": "search_term", "code": "invalid", "message": "2 or more characters is required" }] }),
+        )));
     }
     let role_filter_id: Option<i64> = match call.params.get("role_filter_id").filter(|s| !s.is_empty()) {
         None => None,
@@ -1434,8 +1421,7 @@ async fn account_users_index_action(
     let temp_providers = call.params.boolean("temporary_enrollment_providers");
     // `UserSearch.order_scope`: a sort it doesn't name is the default order
     let sort = match call.params.get("sort").unwrap_or("") {
-        s @ ("" | "username" | "name" | "email" | "last_login" | "id" | "sis_id" | "integration_id") => s,
-        "login_id" => return Err(Fallback("account users unsupported sort")),
+        s @ ("" | "username" | "name" | "email" | "last_login" | "id" | "sis_id" | "integration_id" | "login_id") => s,
         field @ ("total_activity_time" | "last_activity_at" | "section_name" | "role") => {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -1457,20 +1443,6 @@ async fn account_users_index_action(
     // `BookmarkedCollection.wrap(Plannable::Bookmarker.new(User, desc, :id))`
     let bookmarked = sort == "id" && !in_app && !ui_invoked;
     let include_deleted = call.params.boolean("include_deleted_users");
-    if include_deleted {
-        let plain = role_filter_id.is_none()
-            && !temp_recipients
-            && !temp_providers
-            && sort.is_empty()
-            && ruby_array(&call.params, "uuids").is_empty()
-            && call.params.get("enrollment_type").is_none_or(str::is_empty);
-        if !plain {
-            return Err(Fallback("account users include_deleted_users"));
-        }
-        let search = search_term.map(|st| DeletedSearch { term: st, root_id, include_login, include_sis, include_email });
-        return include_deleted_users(&call, &raw, account_id, search).await;
-    }
-
     // `UserSearch.roles_scope`: `validate_enrollment_types` runs while the
     // scope is built (before the `uuids` check), and only without a role filter
     let enrollment_types: Option<Vec<String>> = match call.params.get("enrollment_type") {
@@ -1501,6 +1473,15 @@ async fn account_users_index_action(
         )));
     }
 
+    // The query is evaluated only after enrollment and UUID validation.
+    // Order and filter clauses don't change the failing account predicate.
+    if include_deleted {
+        let search = search_term.map(|term| DeletedSearch { term, root_id, include_login, include_sis, include_email });
+        if let Some(error) = deleted_search_error(&call, &raw, account_id, search, sort).await? {
+            return Ok(error);
+        }
+    }
+
     let mut includes: Vec<String> = raw_includes
         .into_iter()
         .filter(|s| matches!(s.as_str(), "avatar_url" | "email" | "last_login" | "time_zone" | "uuid"))
@@ -1509,6 +1490,20 @@ async fn account_users_index_action(
         includes.push("last_login".into());
     }
 
+    let viewer_locale = effective_locale(&call).await?;
+    let desc = call.params.get("order") == Some("desc");
+    let login_order = match sort {
+        "login_id" => Some(db::LoginField::Login),
+        "sis_id" => Some(db::LoginField::Sis),
+        "integration_id" => Some(db::LoginField::Integration),
+        _ => None,
+    }
+    .map(|sort| db::LoginOrder {
+        root_id: acc.root_account_id.filter(|&id| id > 0).unwrap_or(account_id),
+        sort,
+        collation: api::locale::collation(&viewer_locale),
+        desc,
+    });
     let mut list = if let Some(st) = search_term {
         db::account_users_search(
             pool,
@@ -1521,6 +1516,8 @@ async fn account_users_index_action(
             (!uuids_list.is_empty()).then_some(&uuids_list),
             enrollment_types.as_deref(),
             role_filter_id,
+            include_deleted,
+            login_order.as_ref(),
         )
         .await?
     } else if role_filter_id.is_some() {
@@ -1535,15 +1532,18 @@ async fn account_users_index_action(
             (!uuids_list.is_empty()).then_some(&uuids_list),
             enrollment_types.as_deref(),
             role_filter_id,
+            include_deleted,
+            login_order.as_ref(),
         )
         .await?
     } else {
         db::account_users_base(
             pool,
             account_id,
-            false,
+            include_deleted,
             (!uuids_list.is_empty()).then_some(&uuids_list),
             enrollment_types.as_deref(),
+            login_order.as_ref(),
         )
         .await?
     };
@@ -1571,7 +1571,6 @@ async fn account_users_index_action(
         }
     }
 
-    let desc = call.params.get("order") == Some("desc");
     match sort {
         "" | "username" => {
             let use_desc = sort == "username" && desc;
@@ -1620,35 +1619,6 @@ async fn account_users_index_action(
             if desc {
                 list.sort_by(|a, b| b.id.cmp(&a.id));
             }
-        }
-        "sis_id" | "integration_id" => {
-            // `ORDER BY sis_user_id` (or `integration_id`) in the database
-            // collation, NULLs last; only `desc` breaks ties by id
-            let ids: Vec<i64> = list.iter().map(|u| u.id).collect();
-            let rows = db::root_login_sis_ids(pool, root_id, &ids).await?;
-            if rows.iter().any(|r| r.1 > 1) {
-                return Err(Fallback("account users sis sort with several logins"));
-            }
-            let key: HashMap<i64, Option<String>> = rows
-                .into_iter()
-                .map(|(uid, _, sis, int)| (uid, if sort == "sis_id" { sis } else { int }))
-                .collect();
-            let val = |id: i64| key.get(&id).cloned().flatten();
-            // ascending ties (several NULLs or equal values) have no defined order
-            let mut seen = HashSet::new();
-            if !desc && list.len() > 1 && list.iter().any(|u| !seen.insert(val(u.id))) {
-                return Err(Fallback("account users sis sort ties"));
-            }
-            let values: Vec<String> = list.iter().filter_map(|u| val(u.id)).collect();
-            let rank: HashMap<String, usize> =
-                db::collation_order(pool, &values).await?.into_iter().enumerate().map(|(i, v)| (v, i)).collect();
-            list.sort_by(|a, b| match (val(a.id), val(b.id)) {
-                (Some(x), Some(y)) if desc => rank[&y].cmp(&rank[&x]).then(b.id.cmp(&a.id)),
-                (Some(x), Some(y)) => rank[&x].cmp(&rank[&y]),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => b.id.cmp(&a.id),
-            });
         }
         _ => {}
     }
@@ -1731,7 +1701,6 @@ async fn account_users_index_action(
     } else {
         None
     };
-    let viewer_locale = effective_locale(&call).await?;
     let origin = call.origin.as_str();
     let mut out = Vec::with_capacity(page_user_ids.len());
     for &uid in &page_user_ids {
@@ -1819,6 +1788,24 @@ async fn account_users_index_action(
 // GET /api/v1/users/:user_id/profile (`profile#settings` JSON)
 // ============================================================================
 
+/// Profile contexts have no preferred root. Resolve ties across the
+/// viewer's loaded pseudonyms only when there is more than one live login.
+pub(super) async fn profile_login<'a>(
+    pool: &canvas_db::PgPool,
+    rows: &'a Rows,
+    user: i64,
+    locale: &str,
+) -> Result<Option<&'a canvas_db::serializer_rows::Pseudonym>, Fallback> {
+    let Some(list) = rows.pseudonyms.get(&user) else { return Ok(None) };
+    let mut live = list.iter().filter(|ps| ps.workflow_state != "deleted");
+    let first = live.next();
+    if live.next().is_none() {
+        return Ok(first);
+    }
+    let id = db::profile_login_id(pool, user, api::locale::collation(locale)).await?;
+    Ok(list.iter().find(|p| Some(p.id) == id))
+}
+
 /// `user_profile_json` for `user_id_raw`, its includes read from
 /// `params[include_key]` (`include` in the API, `includes` in profile#update_profile).
 pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include_key: &str) -> Outcome {
@@ -1832,7 +1819,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
         return Ok(unauthorized(&call));
     }
     let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
-    let Some(user) = db::find_user(pool, target_id).await? else {
+    let Some(mut user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let root_id = call.ctx.domain_root_account.id;
@@ -1860,13 +1847,18 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     }
 
     let includes = ruby_array(&call.params, include_key);
+    let mut observed = None;
     let (k5_user, use_classic_font_in_k5) = if target_id == me {
         let k5_roots = canvas_db::dashboard_rows::k5_root_account_settings(pool).await?;
         if k5_roots.is_empty() {
             (false, false)
         } else {
             if canvas_db::dashboard_rows::has_linked_observer_enrollments(pool, me).await? {
-                return Err(Fallback("user_profile k5 observer"));
+                // user_profile_json reads k5_user? before use_classic_font?
+                // selects the observed user, so only the font follows the picker.
+                observed = Some(crate::routes::dashboard::page_views::observed_dashboard(
+                    &call, me, call.ctx.observed_user_cookie_header.as_deref(),
+                ).await?);
             }
             let mut k5_ids: Vec<i64> = Vec::new();
             let mut classic_ids: Vec<i64> = Vec::new();
@@ -1916,7 +1908,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
             };
             let is_k5 = has_k5 && !disabled;
             let classic = is_k5 && assoc.iter().any(|id| classic_ids.contains(id));
-            (is_k5, classic)
+            (is_k5, observed.as_ref().map_or(classic, |state| state.classic))
         }
     } else {
         (false, false)
@@ -1928,6 +1920,8 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     } else {
         None
     };
+    let viewer_locale = effective_locale(&call).await?;
+    let active_ps = profile_login(pool, &rows, target_id, &viewer_locale).await?;
     let (mut json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = perm
         .ask(|p| {
             let view = View {
@@ -1975,11 +1969,6 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                     sliced.insert(k.to_string(), v.clone());
                 }
             }
-            // Implicit pseudonym for `SisPseudonym.for(user, nil, type: :implicit, require_sis: false)`
-            let active_ps = rows
-                .pseudonyms
-                .get(&target_id)
-                .and_then(|list| list.iter().find(|ps| ps.workflow_state != "deleted"));
             Ok::<_, Unported>((
                 sliced,
                 active_ps.map(|ps| ps.unique_id.clone()),
@@ -1990,7 +1979,6 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
         .await?
         .map_err(|u| Fallback(u.0))?;
 
-    let viewer_locale = effective_locale(&call).await?;
     if json.contains_key("pronouns") {
         let can_add = rows.accounts[&root_id].settings.truthy("can_add_pronouns");
         let translated = user
@@ -2042,13 +2030,15 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     let loc = user.locale.as_deref().filter(|l| crate::api::locale::available(l));
     json.insert("locale".into(), loc.map_or(Value::Null, |l| Value::String(l.to_string())));
 
+    // `User#uuid` assigns and saves a missing UUID on first read.
+    // Defer the save until all fallible serialization has completed.
+    let assign_uuid = user.uuid.is_none() && (target_id == me || has(&includes, "uuid"));
+    if assign_uuid {
+        user.uuid = Some(securish_uuid());
+    }
     if target_id == me {
         json.insert("effective_locale".into(), Value::String(viewer_locale));
-        let feed_code = user
-            .uuid
-            .as_deref()
-            .map(|u| format!("user_{u}"))
-            .ok_or(Fallback("user without uuid for feed_code"))?;
+        let feed_code = format!("user_{}", user.uuid.as_deref().expect("assigned user UUID"));
         json.insert(
             "calendar".into(),
             json!({ "ics": format!("{}/feeds/calendars/{feed_code}.ics", call.origin) }),
@@ -2061,25 +2051,9 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     }
 
     if has(&includes, "user_services") {
-        // `services.select { |s| feature_and_service_enabled?(s.service) }`:
-        // diigo and google_drive need their plugin configured (a
-        // plugin_settings row), the other allowable services render nothing
-        // the port models, and any other service is never enabled.
-        let services = db::list_user_services(pool, target_id, None, target_id != me).await?;
-        for svc in &services {
-            match svc.service.as_str() {
-                "diigo" | "google_drive" => {
-                    if db::plugin_setting_exists(pool, &svc.service).await? {
-                        return Err(Fallback("user_profile include user_services configured plugin"));
-                    }
-                }
-                "google_docs_previews" | "avatars" | "account_survey_notifications" => {
-                    return Err(Fallback("user_profile include user_services allowable service"));
-                }
-                _ => {}
-            }
-        }
-        json.insert("user_services".into(), Value::Array(Vec::new()));
+        let allowed = rows.accounts.get(&root_id).and_then(|a| a.row.allowed_services.as_deref());
+        let services = super::profile_settings::profile_services(&call.ctx, target_id, target_id != me, allowed).await?;
+        json.insert("user_services".into(), super::profile_settings::services_json(&services));
     }
     if has(&includes, "links") {
         let links = match &profile_row {
@@ -2108,7 +2082,23 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
         json.insert("uuid".into(), user.uuid.clone().map_or(Value::Null, Value::String));
     }
 
-    Ok(call.json(Value::Object(json)))
+    if assign_uuid {
+        let name = saved_name(pool, target_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let sortable = canvas_serializers::user::last_name_first(Some(&name), None, true);
+        db::apply_user_save_defaults(
+            pool, target_id, &sortable, &random_uuid_v4(), user.uuid.as_deref().expect("assigned user UUID"),
+            call.ctx.clock.now_naive(), None,
+        ).await.map_err(crate::api::raised::db_err)?;
+        // The UUID save autosaves the profile built by User#profile.
+        if profile_row.is_none() {
+            canvas_db::page_views::user_profile_id(pool, target_id).await.map_err(Fallback::after_write)?;
+        }
+    }
+    let res = call.json(Value::Object(json));
+    Ok(match observed {
+        Some(state) => state.apply_cookie(res),
+        None => res,
+    })
 }
 
 // ============================================================================
@@ -2119,10 +2109,11 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
-        let Some(login) = &call.ctx.login else {
-            return Err(Fallback::LOGIN_REQUIRED);
+        let me = if wants_json || xhr {
+            super::require_web_json_user(&call).await?
+        } else {
+            super::require_session_user(&call).await?
         };
-        let me = login.user.id;
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
             return super::registration_incomplete(&call, wants_json, xhr);
@@ -2141,20 +2132,10 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
         if !allowed {
             return Err(Fallback::UNAUTHORIZED);
         }
-        if db::user_has_profile_pic_attachments(pool, me).await? {
-            return Err(Fallback("avatar attachment_json"));
-        }
-        // `@user.profile_pics_folder` creates "my files" and "profile pictures"
-        canvas_db::users_rows::get_or_create_profile_pics_folder(pool, me, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
-        let key = call.ctx.app.encryption_keys[0].as_str();
-        let email = canvas_db::users::email(pool, me).await?;
-        let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
-        let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
-        let avatars = vec![
-            Value::Object(avatar_url_json(me, grav, "gravatar", "gravatar pic", None, false, key)),
-            Value::Object(avatar_url_json(me, no_pic, "no_pic", "no pic", None, false, key)),
-        ];
+        let avatars = avatars_for_user(&call, me, false).await?;
+        db::get_or_create_profile_pics_folder(pool, me, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
         let mut res = call.json(Value::Array(avatars));
+        sync_fresh_session(&call, &mut res).await.map_err(Fallback::after_write)?;
         if !xhr {
             res.headers_mut().insert(
                 axum::http::header::CACHE_CONTROL,
@@ -2202,19 +2183,8 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
     if !allowed {
         return Ok(unauthorized(&call));
     }
-    if db::user_has_profile_pic_attachments(pool, target_id).await? {
-        return Err(Fallback("avatar attachment_json"));
-    }
-    // `@user.profile_pics_folder` creates "my files" and "profile pictures"
-    canvas_db::users_rows::get_or_create_profile_pics_folder(pool, target_id, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
-    let key = call.ctx.app.encryption_keys[0].as_str();
-    let email = canvas_db::users::email(pool, target_id).await?;
-    let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
-    let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
-    let avatars = vec![
-        Value::Object(avatar_url_json(target_id, grav, "gravatar", "gravatar pic", None, true, key)),
-        Value::Object(avatar_url_json(target_id, no_pic, "no_pic", "no pic", None, true, key)),
-    ];
+    let avatars = avatars_for_user(&call, target_id, true).await?;
+    db::get_or_create_profile_pics_folder(pool, target_id, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
     Ok(call.json(Value::Array(avatars)))
 }
 
@@ -2222,24 +2192,62 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
 // GET /images/users/:user_id (`users#avatar_image`)
 // ============================================================================
 
+/// Api::V1::Avatar#avatars_json_for_user. Load all fallible data before
+/// creating the user's default folders, including on an avatar token lookup.
+async fn avatars_for_user(call: &Call, user: i64, api: bool) -> Result<Vec<Value>, Fallback> {
+    use canvas_serializers::attachment::{AttachmentOpts, is_thumbnailable};
+    let pool = call.ctx.app.db.default_pool();
+    let ids = db::profile_picture_candidates(pool, user).await?.into_iter()
+        .filter_map(|(id, ty)| is_thumbnailable(ty.as_deref()).then_some(id))
+        .collect();
+    let key = call.ctx.app.encryption_keys[0].as_str();
+    let options = AttachmentOpts {
+        thumbnail_url_only: true,
+        encryption_key: Some(key),
+        ..Default::default()
+    };
+    let pics = crate::routes::files::render_attachment_ids(call, ids, Some(user), &options).await?;
+    let email = canvas_db::users::email(pool, user).await?;
+    let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
+    let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
+    let mut avatars = Vec::with_capacity(pics.len() + 2);
+    avatars.push(Value::Object(avatar_url_json(user, grav, "gravatar", "gravatar pic", None, api, key)));
+    for mut pic in pics {
+        let url = pic["url"].as_str().unwrap_or_default();
+        let token = canvas_serializers::avatar::construct_token(user, "attachment", url, key);
+        pic["type"] = json!("attachment");
+        pic["token"] = json!(token);
+        if !api {
+            pic["pending"] = Value::Bool(false);
+        }
+        avatars.push(pic);
+    }
+    avatars.push(Value::Object(avatar_url_json(user, no_pic, "no_pic", "no pic", None, api, key)));
+    Ok(avatars)
+}
+
 /// Write `_normandy_session` when a logged-in non-API session request arrived
 /// without a session cookie (e.g. `X-Canvas-Test-Pseudonym` / fresh session).
 pub(crate) async fn sync_fresh_session(call: &Call, res: &mut Response) -> Result<(), Fallback> {
-    if let Some(l) = &call.ctx.login
+    sync_fresh_session_ctx(&call.ctx, res).await
+}
+
+pub(super) async fn sync_fresh_session_ctx(ctx: &crate::ctx::Ctx, res: &mut Response) -> Result<(), Fallback> {
+    if let Some(l) = &ctx.login
         && matches!(l.source, crate::auth::Source::Session)
-        && call.ctx.session_cookie.is_none()
+        && ctx.session_cookie.is_none()
         && !res
             .headers()
             .get_all(header::SET_COOKIE)
             .iter()
             .any(|v| v.as_bytes().starts_with(b"_normandy_session="))
     {
-        let pool = call.ctx.app.db.default_pool();
+        let pool = ctx.app.db.default_pool();
         let base = crate::session_sync::global_base(pool).await?;
         let gid = base + l.real.as_ref().map_or(l.user.id, |r| r.user.id);
-        let key = &call.ctx.app.cookie_key;
-        let now_ts = call.ctx.clock.now().timestamp();
-        let mut sess = crate::routes::auth::session_cookie::SessionHash::from_ctx(&call.ctx);
+        let key = &ctx.app.cookie_key;
+        let now_ts = ctx.clock.now().timestamp();
+        let mut sess = crate::routes::auth::session_cookie::SessionHash::from_ctx(ctx);
         sess.set_i64("user_id", gid);
         res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     }
@@ -2400,50 +2408,34 @@ fn no_cache(mut res: Response) -> Response {
 }
 
 async fn services_action(call: Call) -> Outcome {
-    let me = super::require_session_user(&call).await?;
+    let me = super::require_web_json_user(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let types_str = call
         .params
         .get("service_types")
         .or_else(|| call.params.get("service_type"));
-    let types_vec: Option<Vec<String>> = types_str.map(|s| s.split(',').map(str::to_string).collect());
-    // Note: Ruby `UserService.of_type(array)` does `where(type: array.to_s)` (bug/quirk in Canvas!)
-    // When there are no rows (99% of calls), both return `[]`. If rows exist with a filter, check carefully!
-    let rows = db::list_user_services(pool, me, None, false).await?;
-    if rows.is_empty() {
-        return Ok(no_cache(call.json(Value::Array(vec![]))));
-    }
-    if types_vec.is_some() {
-        return Err(Fallback("non-empty user_services with service_type filter"));
-    }
-    // Canvas sets ActiveRecord `include_root_in_json = true`, so `s.as_json(only: ...)` wraps by STI model name.
-    let out: Vec<Value> = rows
-        .into_iter()
-        .map(|s| {
-            let root_key = match s.r#type.as_deref() {
-                Some("DocumentService") => "document_service",
-                Some("BookmarkService") => "bookmark_service",
-                _ => "user_service",
-            };
-            let mut inner = Map::new();
-            inner.insert("id".into(), s.id.into());
-            inner.insert("service".into(), Value::String(s.service));
-            inner.insert("service_user_id".into(), Value::String(s.service_user_id));
-            inner.insert(
-                "service_user_name".into(),
-                s.service_user_name.map_or(Value::Null, Value::String),
-            );
-            inner.insert(
-                "service_user_url".into(),
-                s.service_user_url.map_or(Value::Null, Value::String),
-            );
-            inner.insert("type".into(), s.r#type.map_or(Value::Null, Value::String));
-            let mut wrap = Map::new();
-            wrap.insert(root_key.into(), Value::Object(inner));
-            Value::Object(wrap)
-        })
-        .collect();
-    Ok(no_cache(call.json(Value::Array(out))))
+    // `UserService.of_type` compares the STI column to the string
+    // representation of the entire array returned by String#split.
+    let filter = types_str.map(|raw| {
+        let mut types: Vec<_> = raw.split(',').map(|s| Param::Str(s.to_string())).collect();
+        while types.last().and_then(Param::text) == Some("") {
+            types.pop();
+        }
+        [Param::List(types).ruby_to_s()]
+    });
+    let rows = db::list_user_services(pool, me, filter.as_ref().map(|a| a.as_slice()), false).await?;
+    // STI subclasses serialize under the base model's root key.
+    let out = rows.into_iter().map(|s| json!({ "user_service": {
+        "id": s.id,
+        "service": s.service,
+        "service_user_id": s.service_user_id,
+        "service_user_name": s.service_user_name,
+        "service_user_url": s.service_user_url,
+        "type": s.r#type,
+    }})).collect();
+    let mut res = no_cache(call.json(Value::Array(out)));
+    sync_fresh_session(&call, &mut res).await?;
+    Ok(res)
 }
 
 // ============================================================================
@@ -2451,10 +2443,10 @@ async fn services_action(call: Call) -> Outcome {
 // ============================================================================
 
 async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
-    let me = super::require_session_user(&call).await?;
+    let me = super::require_web_json_user(&call).await?;
     let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(user) = db::find_user(pool, target_id).await? else {
+    let Some(_) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     // `params[:course].try(:[], :name) || params[:term]`, used when `present?`.
@@ -2464,7 +2456,6 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
         .or(call.params.get("term"))
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let _ = user.time_zone.as_deref();
 
     let scope = GroupScope {
         users: vec![UserId(me), UserId(target_id)],
@@ -2475,74 +2466,35 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "manage"))
         .await?;
     if !allowed {
-        return Err(Fallback::UNAUTHORIZED);
+        let mut res = super::unauthorized(&call);
+        sync_fresh_session(&call, &mut res).await?;
+        let locale = effective_locale(&call).await?;
+        return api::locale::localized(res, Some(&locale)).await;
     }
 
-    if let Some(ccid_raw) = call.params.get("current_course_id").filter(|s| !s.is_empty()) {
-        let ccid = super::where_id(ccid_raw);
-        if db::course_locale(pool, ccid).await?.is_some() {
-            return Err(Fallback("manageable_courses current_course locale"));
-        }
-    }
-
+    let course_locale = match call.params.get("current_course_id").filter(|s| !s.trim().is_empty()) {
+        Some(raw) => db::course_locale(pool, super::where_id(raw)).await?.filter(|l| !l.trim().is_empty()),
+        None => None,
+    };
+    let locale = effective_locale(&call).await?;
     let include_concluded = ruby_array(&call.params, "include").iter().any(|s| s == "concluded");
-    let now = call.ctx.clock.now_naive();
-    let mut courses = match &query {
-        None => db::manageable_courses(pool, target_id, include_concluded, now).await?,
-        Some(q) => {
-            let pattern = wildcard_pattern(q);
-            let id = ruby_to_i(q);
-            let found = db::manageable_courses_matching(
-                pool,
-                target_id,
-                include_concluded,
-                now,
-                Some((&pattern, id)),
-            )
-            .await?;
-            // Rails applies `LIMIT 50` after an ICU-collated ORDER BY.
-            if found.len() > 50 {
-                return Err(Fallback("manageable_courses query over 50 matches"));
-            }
-            found
-        }
+    let query = query.map(|q| (wildcard_pattern(&q), ruby_to_i(&q)));
+    let mut courses = db::manageable_courses(
+        pool,
+        target_id,
+        include_concluded,
+        call.ctx.clock.now_naive(),
+        api::locale::collation(&locale),
+        query.as_ref().map(|(pattern, id)| (pattern.as_str(), *id)),
+    )
+    .await?;
+    // Preserve the database's locale-aware name order within each term.
+    courses.sort_by_key(|c| (!c.is_default_term, c.term_start_at));
+    let tz = crate::time_parse::request_zone(&call.ctx).await?;
+    let verbose = |dt: Option<NaiveDateTime>, lang: Option<&str>| {
+        dt.zip(lang).map(|(dt, lang)| crate::i18n::datetime_string_verbose(lang, tz.utc_to_local(dt)))
     };
-    // `datetime_string(.., :verbose)` runs in the request's `Time.zone` and locale
-    let tz = if courses.iter().any(|c| c.start_at.is_some() || c.conclude_at.is_some()) {
-        let me_row = db::find_user(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
-        let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
-            .await?
-            .ok_or(Fallback::NOT_FOUND)?;
-        let english = |l: Option<&str>| l.is_none_or(|l| l.is_empty() || l == "en");
-        if !english(me_row.locale.as_deref()) || !english(root.default_locale.as_deref()) {
-            return Err(Fallback("manageable_courses verbose datetime locale"));
-        }
-        Some(crate::routes::calendar::tz::CalTz::for_request(
-            me_row.time_zone.as_deref(),
-            root.default_time_zone.as_deref(),
-        )?)
-    } else {
-        None
-    };
-    let verbose = |dt: Option<NaiveDateTime>| -> Value {
-        match (dt, &tz) {
-            (Some(dt), Some(tz)) => verbose_datetime(tz.utc_to_local(dt)).into(),
-            _ => Value::Null,
-        }
-    };
-
-    // Default term first (`!a.is_default_term` => false < true), then
-    // `term_start_at` (None first via CanvasSort::First), then
-    // `Canvas::ICU.collation_key(name)`.
-    crate::routes::calendar::collate_by(
-        &mut courses,
-        |c| c.name.as_str(),
-        |a, b| a.name.cmp(&b.name),
-        false,
-        "manageable_courses ICU sort key",
-    )?;
-    courses.sort_by(|a, b| (!a.is_default_term).cmp(&(!b.is_default_term)).then_with(|| a.term_start_at.cmp(&b.term_start_at)));
-    courses.truncate(100);
+    let default_term = crate::i18n::t(&locale, "account.default_term_name", "Default Term", &[]);
 
     let course_ids: Vec<i64> = courses.iter().map(|c| c.id).collect();
     if !course_ids.is_empty() {
@@ -2602,19 +2554,21 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
                 "id": c.id,
                 "course_code": c.course_code,
                 "sis_id": c.sis_source_id,
-                "term": c.term_name,
+                "term": if c.is_default_term { Some(default_term.as_str()) } else { c.term_name.as_deref() },
                 "enrollment_start": opt_time(c.term_start_at),
                 "account_name": c.account_name,
                 "account_id": c.term_root_account_id,
-                "start_at": verbose(c.start_at),
-                "end_at": verbose(c.conclude_at),
+                "start_at": verbose(c.start_at, Some(&locale)),
+                "end_at": verbose(c.conclude_at, Some(&locale)),
                 "blueprint": blueprints.contains(&c.id),
-                "start_at_locale": Value::Null,
-                "end_at_locale": Value::Null,
+                "start_at_locale": verbose(c.start_at, course_locale.as_deref()),
+                "end_at_locale": verbose(c.conclude_at, course_locale.as_deref()),
             })
         })
         .collect();
-    Ok(no_cache(call.json(Value::Array(out))))
+    let mut res = no_cache(call.json(Value::Array(out)));
+    sync_fresh_session(&call, &mut res).await?;
+    Ok(res)
 }
 
 // ============================================================================
@@ -2634,7 +2588,7 @@ fn readable_enrollment_type(kind: &str) -> &'static str {
 }
 
 async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
-    let me = super::require_session_user(&call).await?;
+    let me = super::require_web_json_user(&call).await?;
     let target_id = super::find_id(&user_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
@@ -2709,7 +2663,7 @@ async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
 // ============================================================================
 
 async fn grades_for_student_action(call: Call) -> Outcome {
-    let me = super::require_session_user(&call).await?;
+    let me = super::require_web_json_user(&call).await?;
     let Some(eid_raw) = call.params.get("enrollment_id").filter(|s| !s.is_empty()) else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -3015,7 +2969,7 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext, xhr: bo
         "temporary_enrollments",
     )
     .await?;
-    let (ctx_root_id, allowed, can_read_sis, has_sa_pseudonym) = match ctx_kind {
+    let (ctx_root_id, allowed, can_read_sis, has_sa_pseudonym, context) = match ctx_kind {
         UserListContext::Course(raw) => {
             let cid = super::api_find_course(&call.ctx, raw.trim_end_matches(".json")).await?;
             let Some((acct_id, c_root_id)) = db::course_root_account_id(pool, cid).await? else {
@@ -3044,7 +2998,7 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext, xhr: bo
                     (ok, sis, sa_ps)
                 })
                 .await?;
-            (c_root_id, ok, sis, sa_ps)
+            (c_root_id, ok, sis, sa_ps, ("Course", cid))
         }
         UserListContext::Account(raw) => {
             let aid = match raw.trim_end_matches(".json") {
@@ -3079,7 +3033,7 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext, xhr: bo
                     (ok, sis, sa_ps)
                 })
                 .await?;
-            (a_root_id, ok, sis, sa_ps)
+            (a_root_id, ok, sis, sa_ps, ("Account", aid))
         }
     };
     if !allowed {
@@ -3112,9 +3066,8 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext, xhr: bo
         "unique_id" => super::user_list::SearchType::UniqueId,
         "sis_user_id" => super::user_list::SearchType::SisUserId,
         "cc_path" => super::user_list::SearchType::CcPath,
-        // `UserListV2::ParameterError` (`response_status` 400): Rails' error
-        // page and report at 400, which the shared rescue doesn't render
-        _ => return Err(Fallback("user_lists v2 search_type ParameterError")),
+        // ParameterError has response_status 400 and no error report.
+        _ => return Err(Fallback::parameter_missing_at(crate::page::error_pages::ErrorAt::new(context.0, context.1, None))),
     };
     if search_type == "sis_user_id" && !can_read_sis {
         return Ok(unauthorized(&call));
@@ -3123,7 +3076,9 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext, xhr: bo
     let trusted: Vec<i64> = site_admin_id.filter(|&sa| sa != ctx_root_id).into_iter().collect();
     let body = super::user_list::v2(pool, ctx_root_id, &trusted, search, can_read_sis, unretired, &account_ids, call.params.value("user_list"))
         .await?;
-    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, call.json(body)))
+    let mut res = crate::routes::auth::login_redirect::cache_buster(xhr, call.json(body));
+    sync_fresh_session(&call, &mut res).await?;
+    Ok(res)
 }
 
 async fn pandata_events_token_action(call: Call) -> Outcome {
@@ -3195,7 +3150,7 @@ fn ruby_to_i(s: &str) -> i64 {
 }
 
 /// `SecureRandom.uuid`.
-fn random_uuid_v4() -> String {
+pub(crate) fn random_uuid_v4() -> String {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).expect("OS randomness");
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -3205,21 +3160,13 @@ fn random_uuid_v4() -> String {
 }
 
 /// `CanvasSlug.generate_securish_uuid`: 40 random alphanumerics.
-pub(super) fn securish_uuid() -> String {
+pub(crate) fn securish_uuid() -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut buf = [0u8; 40];
     getrandom::fill(&mut buf).expect("OS randomness");
     buf.iter().map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char).collect()
 }
 
-
-/// `datetime_string(local, :verbose)` in English: `"%b %-d, %Y at %l:%M%P"`,
-/// with `:%M` dropped on the hour (`TimePresenter`).
-fn verbose_datetime(local: NaiveDateTime) -> String {
-    use chrono::Timelike;
-    let time = if local.minute() == 0 { local.format("%-l%P") } else { local.format("%-l:%M%P") };
-    format!("{} at {time}", local.format("%b %-d, %Y"))
-}
 
 /// `JSONToken.encode([id])`, the Plannable bookmark for an `:id` column.
 fn encode_id_bookmark(id: i64) -> String {
@@ -3275,7 +3222,6 @@ struct AvatarParam {
 
 async fn avatar_image_param(
     call: &Call,
-    pool: &canvas_db::PgPool,
     target_id: i64,
     avatar: Option<&Param>,
 ) -> Result<Option<AvatarParam>, Fallback> {
@@ -3294,17 +3240,15 @@ async fn avatar_image_param(
     let mut out = None;
     if let Some(token) = text("token") {
         // `avatar_for_token`: the `avatars_json_for_user` entry whose HMAC matches
-        if db::user_has_profile_pic_attachments(pool, target_id).await? {
-            return Err(Fallback("users#update avatar token with attachments"));
-        }
-        let key = &call.ctx.app.encryption_keys[0];
-        let email = canvas_db::users::email(pool, target_id).await?;
-        let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
-        let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
-        for (kind, url) in [("gravatar", grav), ("no_pic", no_pic)] {
-            let expected = canvas_core::token::hashed(&format!("{target_id}::{kind}::{url}"), key);
+        for avatar in avatars_for_user(call, target_id, true).await? {
+            let expected = avatar["token"].as_str().unwrap_or_default();
             if crate::routes::auth::crypto::secure_compare(expected.as_bytes(), token.as_bytes()) {
-                out = Some(AvatarParam { kind: Some(kind.into()), url: Some(url), state: None });
+                out = Some(AvatarParam {
+                    kind: avatar["type"].as_str().map(str::to_string),
+                    url: avatar["url"].as_str().map(str::to_string),
+                    state: None,
+                });
+                break;
             }
         }
     } else if let Some(url) = text("url") {
@@ -3369,11 +3313,18 @@ impl AvatarCols {
         let url = v.url.as_deref();
         let external = match url {
             Some(u) => {
-                // `Setting.get("avatar_external_url_patterns", default)`
-                if canvas_db::settings::get(pool, "avatar_external_url_patterns").await?.is_some() {
-                    return Err(Fallback("users#update custom avatar_external_url_patterns"));
+                if let Some(raw) = canvas_db::settings::get(pool, "avatar_external_url_patterns").await? {
+                    let mut matched = false;
+                    for pattern in raw.trim_end_matches(',').split_terminator(',') {
+                        // Regexp.new uses line anchors even without /m.
+                        let re = regex::RegexBuilder::new(pattern).multi_line(true).build()
+                            .map_err(|_| Fallback("users#update Ruby-specific avatar URL regex"))?;
+                        matched |= re.is_match(u);
+                    }
+                    matched
+                } else {
+                    host_url_matches(u, &["https://"], ".instructure.com/")
                 }
-                host_url_matches(u, &["https://"], ".instructure.com/")
             }
             None => false,
         };
@@ -3482,27 +3433,34 @@ pub(crate) async fn file_association_access_any_ctx(ctx: &crate::ctx::Ctx, user_
 /// `UserSearch` with `include_deleted_users`: the pagination count Rails
 /// runs first filters on `users.delete_me_frd`. Where Postgres rejects it,
 /// `ActiveRecord::StatementInvalid` is the 500 and its ErrorReport.
-async fn include_deleted_users(
+async fn deleted_search_error(
     call: &Call,
     raw: &crate::routes::raw_request::RawRequest,
     account_id: i64,
     search: Option<DeletedSearch<'_>>,
-) -> Outcome {
+    sort: &str,
+) -> Result<Option<Response>, Fallback> {
+    // `User.with_last_login` joins pseudonyms only without a search.
+    let logins = if search.is_none() && sort == "last_login" {
+        r#" LEFT OUTER JOIN "public"."pseudonyms" ON pseudonyms.user_id = users.id"#
+    } else {
+        ""
+    };
     let from = match &search {
         None => "\"public\".\"users\"".to_string(),
         Some(s) => format!("({}) AS users", s.union_sql()),
     };
     let sql = format!(
-        "WITH \"user_scope\" AS (WITH inner_user_scope AS MATERIALIZED ( SELECT \"user_account_associations\".\"user_id\" FROM \"public\".\"user_account_associations\" WHERE \"user_account_associations\".\"account_id\" = {account_id} UNION SELECT \"pseudonyms\".\"user_id\" FROM \"public\".\"pseudonyms\" WHERE \"pseudonyms\".\"account_id\" = {account_id} ) SELECT user_id FROM inner_user_scope) SELECT COUNT(*) FROM {from} INNER JOIN user_scope ON users.id = user_scope.user_id WHERE \"users\".\"delete_me_frd\" != TRUE"
+        "WITH \"user_scope\" AS (WITH inner_user_scope AS MATERIALIZED ( SELECT \"user_account_associations\".\"user_id\" FROM \"public\".\"user_account_associations\" WHERE \"user_account_associations\".\"account_id\" = {account_id} UNION SELECT \"pseudonyms\".\"user_id\" FROM \"public\".\"pseudonyms\" WHERE \"pseudonyms\".\"account_id\" = {account_id} ) SELECT user_id FROM inner_user_scope) SELECT COUNT(*) FROM {from} INNER JOIN user_scope ON users.id = user_scope.user_id{logins} WHERE \"users\".\"delete_me_frd\" != TRUE"
     );
     let pool = call.ctx.app.db.default_pool();
     let Err(pg) = canvas_db::pg_raw::count(pool, &sql).await? else {
-        return Err(Fallback("account users include_deleted_users"));
+        return Ok(None);
     };
-    let class = super::pg_error::pg_class(&pg.code).ok_or(Fallback("account users include_deleted_users"))?;
+    let class = crate::pg_classes::pg_class(&pg.code);
     let severity = if pg.is_error { "ERROR" } else { "WARNING" };
     let text = super::pg_error::libpq_message(severity, &pg.message, &sql, pg.position);
-    let message = format!("{class}: {text} caused by {text}");
+    let message = format!("PG::{class}: {text} caused by {text}");
     raw.raised(
         call,
         "unknown",
@@ -3512,7 +3470,7 @@ async fn include_deleted_users(
         "internal_server_error",
         Some(("Account", account_id)),
     )
-    .await
+    .await.map(Some)
 }
 
 /// `e.camelize`, plus `Enrollment` unless it already ends so

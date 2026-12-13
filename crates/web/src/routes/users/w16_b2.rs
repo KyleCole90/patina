@@ -194,10 +194,9 @@ pub async fn create_user_service(State(app): State<AppState>, req: Request) -> R
 pub async fn communication_update(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| async move {
-        let Some(me) = call.ctx.user_id() else {
-            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
-        };
+        let me = super::require_session_user(&call).await?;
         let pool = call.ctx.app.db.default_pool();
         let root_id = call.ctx.domain_root_account.id;
         let scope = GroupScope {
@@ -209,6 +208,11 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
         if perm.ask(|p| p.fake_student(UserId(me))).await? {
             // `reject_student_view_student`
             return crate::routes::modules::web_unauthorized(&call, wants_json);
+        }
+        if call.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
+            let locale = super::profile_api::effective_locale(&call).await?;
+            let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
+            return super::password_session_redirect_call(&call, &headers, referer, &locale);
         }
         if let Some(Param::Hash(user_prefs)) = call.params.value("user") {
             let Some(user) = db::find_user(pool, me).await? else {

@@ -24,7 +24,7 @@ use crate::policy_flags::PolicyFlags;
 
 pub async fn content_shares(State(app): State<AppState>, req: Request) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| content_shares_page(r, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| content_shares_page(r, headers)).await
 }
 
 pub async fn admin_merge(
@@ -33,7 +33,7 @@ pub async fn admin_merge(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| admin_merge_page(r, user_id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| admin_merge_page(r, user_id, headers)).await
 }
 
 pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
@@ -72,7 +72,7 @@ pub async fn user_messages(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| user_messages_page(r, user_id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| user_messages_page(r, user_id, headers)).await
 }
 
 /// `GET /users/:user_id/messages/:id` (`messages#show`): the index page
@@ -83,11 +83,7 @@ pub async fn user_message(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| user_messages_page_for(r, user_id, Some(id), headers)).await
-}
-
-pub async fn register_from_website(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, register_from_website_page).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| user_messages_page_for(r, user_id, Some(id), headers)).await
 }
 
 async fn content_shares_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
@@ -499,9 +495,6 @@ async fn grades_page(
         for e in active_enrolls.iter().filter(|e| e.r#type == "ObserverEnrollment") {
             let Some(student) = e.associated_user_id else { continue };
             let rows = db::active_student_enrollments_in_course(pool, student, e.course_id).await?;
-            if rows.len() > 1 {
-                return Err(Fallback("grades observed student with several enrollments"));
-            }
             if let Some(r) = rows.into_iter().next() {
                 if !observed.iter().any(|o| o.id == r.id) {
                     observed.push(r);
@@ -531,6 +524,7 @@ async fn grades_page(
             axum::http::header::PRAGMA,
             axum::http::HeaderValue::from_static("no-cache"),
         );
+        super::profile_api::sync_fresh_session_ctx(&req.ctx, &mut res).await?;
         return Ok(res);
     }
 
@@ -578,8 +572,7 @@ async fn grades_page(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let root_target = canvas_flags::Target::account(&fenv, shell.root.id).await?;
-    let rqd_flag = fenv.feature_enabled(&root_target, "restrict_quantitative_data").await?;
+    let mut root_flags = HashMap::new();
     // `Course#restrict_quantitative_data?(@current_user)` and, where it holds,
     // `Course#score_to_grade` with `grading_standard_or_default`.
     let mut rqd_standard: HashMap<i64, canvas_db::submissions_grading::GradingStandardData> = HashMap::new();
@@ -588,14 +581,19 @@ async fn grades_page(
             continue;
         }
         let cset = Settings::parse(e.course_settings.as_deref());
-        // the flag on the course's root, which is the domain root here
-        let rqd = rqd_flag
-            && e.course_root_account_id == shell.root.id
-            && cset.truthy("restrict_quantitative_data")
-            && !account_manages(pool, &fenv, &req.ctx.app.flags, e.course_account_id, me, now).await?;
-        if rqd_flag && e.course_root_account_id != shell.root.id && cset.truthy("restrict_quantitative_data") {
-            return Err(Fallback("grades restrict_quantitative_data other root"));
+        if !cset.truthy("restrict_quantitative_data") {
+            continue;
         }
+        let root = e.course_root_account_id;
+        let enabled = if let Some(&flag) = root_flags.get(&root) {
+            flag
+        } else {
+            let target = canvas_flags::Target::account(&fenv, root).await?;
+            let flag = fenv.feature_enabled(&target, "restrict_quantitative_data").await?;
+            root_flags.insert(root, flag);
+            flag
+        };
+        let rqd = enabled && !account_manages(pool, &fenv, &req.ctx.app.flags, e.course_account_id, me, now).await?;
         if rqd {
             let gs = db::course_grading_standard_or_default(pool, e, now)
                 .await?
@@ -847,7 +845,7 @@ async fn user_messages_page(req: Req, user_id_raw: String, headers: axum::http::
     user_messages_page_for(req, user_id_raw, None, headers).await
 }
 
-async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<String>, _headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<String>, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let target_id = super::api_find_user(&req.ctx, &user_id_raw).await?;
@@ -894,35 +892,6 @@ async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<
     let Some(target) = db::find_user(pool, target_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    let messages = if let Some(raw) = show.as_deref() {
-        // `@context.messages.find(params[:id])`
-        let id = super::find_id(raw)?;
-        let Some(m) = db::user_message(pool, target_id, id).await? else {
-            return Err(Fallback::NOT_FOUND);
-        };
-        vec![m]
-    } else {
-        if req.params.get("page").is_some_and(|p| p != "1") {
-            return Err(Fallback("messages#index paginated page"));
-        }
-        // `paginate(per_page: 20)`; `will_paginate` renders nothing for one page
-        let messages = db::user_messages_page(pool, target_id, 21).await?;
-        if messages.len() > 20 {
-            return Err(Fallback("messages#index will_paginate"));
-        }
-        if messages.windows(2).any(|w| w[0].created_at == w[1].created_at) {
-            return Err(Fallback("messages#index created_at ties"));
-        }
-        messages
-    };
-    let l = shell.locale.as_str();
-    let user_name = html_escape(target.name.as_deref().unwrap_or(""));
-    let mut content = format!(
-        "<div id=\"messages_mount_point\" data-user-name=\"{user_name}\"></div>\n\n"
-    );
-    for m in &messages {
-        content.push_str(&message_partial(&req, l, m)?);
-    }
     // `get_context` makes the user the context: its crumb and `current_context`
     let target_name = target.name.clone().unwrap_or_default();
     let mut env = Map::new();
@@ -938,6 +907,48 @@ async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<
             "url": format!("{}/users/{target_id}", req.base_url()),
         }),
     );
+    let not_found = || page::error_pages::not_found_in_context(&req, &shell, &headers, Page {
+        context_asset: Some(format!("user_{target_id}")),
+        context_in_env: true,
+        env: env.clone(),
+        extra_features: vec![("canvas_k6_theme", json!(false)), ("lti_asset_processor_course", json!(false))],
+        ..Page::default()
+    });
+    let mut pagination = String::new();
+    let messages = if let Some(raw) = show.as_deref() {
+        // `@context.messages.find(params[:id])`
+        let id = super::find_id(raw)?;
+        let Some(m) = db::user_message(pool, target_id, id).await? else {
+            return not_found().await;
+        };
+        vec![m]
+    } else {
+        let count = db::user_message_count(pool, target_id).await?;
+        let Some(page) = crate::api::paginate::Page::from_params(&req.params, count as usize)
+            .map(|p| crate::api::paginate::Page { per_page: 20, ..p })
+            .filter(|p| p.current == 1 || p.current <= p.last())
+        else {
+            return not_found().await;
+        };
+        let current = page.current as i64;
+        let defaults = [("context_id", target_id.to_string()), ("context_type", "User".to_string())];
+        pagination = crate::page::will_paginate::render(
+            current,
+            page.last() as i64,
+            |p| crate::page::will_paginate::href(&format!("/users/{user_id_raw}/messages"), &req.params, &defaults, p),
+            None,
+        );
+        db::user_messages_page(pool, target_id, (current - 1) * 20).await?
+    };
+    let l = shell.locale.as_str();
+    let user_name = html_escape(target.name.as_deref().unwrap_or(""));
+    let mut content = format!(
+        "<div id=\"messages_mount_point\" data-user-name=\"{user_name}\"></div>\n\n"
+    );
+    for m in &messages {
+        content.push_str(&message_partial(&req, l, m));
+    }
+    content.push_str(&pagination);
     let msgs_title = crate::i18n::t_inferred(l, "Messages", &[]);
     let (title, crumbs) = match show.as_deref() {
         None => (msgs_title.clone(), vec![Crumb::link(target_name.clone(), user_url.clone()), Crumb::text(msgs_title)]),
@@ -969,54 +980,8 @@ async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<
     page::render(&req, &shell, page).await
 }
 
-/// `GET /register` & `GET /register_from_website` (`users#new`, 8 check-suite reqs).
-async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
-    // `require_self_registration`: `manage_user_logins` on the root account,
-    // or `self_registration_allowed_for?(params[:user][:initial_enrollment_type])`
-    if req.params.has("user") {
-        return Err(Fallback("users#new user params"));
-    }
-    let pool = req.ctx.app.db.default_pool();
-    let root_id = req.ctx.domain_root_account.id;
-    let self_reg = db::canvas_auth_provider_self_registration(pool, root_id).await?;
-    let allowed = matches!(&self_reg, Some((true, t)) if t.as_deref().is_none_or(|t| t == "all"));
-    if req.ctx.login.is_some() {
-        if !allowed {
-            return Err(Fallback("users#new logged in without self registration"));
-        }
-        let mut resp = crate::redirect::found(&format!("{}/", req.base_url()));
-        resp.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        );
-        resp.headers_mut().insert(
-            axum::http::header::PRAGMA,
-            axum::http::HeaderValue::from_static("no-cache"),
-        );
-        return Ok(resp);
-    }
-    if !allowed {
-        let locale = crate::api::locale::infer(&req.ctx, crate::api::locale::Context::Account(root_id)).await?;
-        let msg = crate::i18n::t(&locale, "users.no_self_registration", "Self registration has not been enabled for this account", &[]);
-        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &format!("{}/", req.base_url()), "error", &msg, false);
-    }
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    let fenv = canvas_flags::Env {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id,
-        domain_root_account_id: Some(root_id),
-        local: req.ctx.app.test_mode,
-    };
-    let root = canvas_flags::Target::account(&fenv, root_id).await?;
-    if fenv.feature_enabled(&root, "login_registration_ui_identity").await? {
-        return Ok(crate::redirect::found(&format!("{}/login/canvas/register", req.base_url())));
-    }
-    registration_form(req, root_id).await
-}
-
 /// `users/new.html.erb` on the bare layout, for nobody logged in.
-async fn registration_form(mut req: Req, root_id: i64) -> Result<Response, Fallback> {
+pub(super) async fn registration_form(mut req: Req, root_id: i64) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load_anonymous(&req).await?;
     if req.ctx.login.is_none() && req.ctx.session_cookie.is_none() {
@@ -1148,16 +1113,15 @@ fn ruby_time_utc(t: NaiveDateTime) -> String {
 }
 
 /// `messages/_message.html.erb`.
-fn message_partial(req: &Req, l: &str, m: &db::UserMessageRow) -> Result<String, Fallback> {
-    if m.context_type.as_deref() == Some("ErrorReport") {
-        return Err(Fallback("messages#index ErrorReport reply address"));
-    }
+fn message_partial(req: &Req, l: &str, m: &db::UserMessageRow) -> String {
     let key = &req.ctx.app.encryption_keys[0];
     // `IncomingMail::ReplyToAddress`: the pool is the test server's outgoing address
     let mut secure_id = canvas_core::token::hashed(&m.id.to_string(), key);
     secure_id.truncate(16);
     let address = if m.path_type.as_deref() == Some("sms") {
         String::new()
+    } else if m.context_type.as_deref() == Some("ErrorReport") {
+        m.sender.clone().unwrap_or_default()
     } else {
         format!(
             "notifications+{secure_id}-{}-{}@unknowndomain.example.com",
@@ -1166,7 +1130,7 @@ fn message_partial(req: &Req, l: &str, m: &db::UserMessageRow) -> Result<String,
         )
     };
     let e = |s: &Option<String>| html_escape(s.as_deref().unwrap_or(""));
-    let uid = m.user_id.ok_or(Fallback("message without user"))?;
+    let uid = m.user_id;
     let html_url = format!("/users/{uid}/messages/{}/html_message", m.id);
     let open_link = if m.html_body.as_deref().is_some_and(|b| !b.trim().is_empty()) {
         format!("\n                <a target=\"_blank\" class=\"icon-off small\" href=\"{html_url}\">Open in new window</a>")
@@ -1186,7 +1150,7 @@ fn message_partial(req: &Req, l: &str, m: &db::UserMessageRow) -> Result<String,
     let path_lbl = t("messages.message.titles.path_type", "Path type");
     let notif_lbl = t("messages.message.titles.notification_name", "Notification Name");
     let body_title = html_escape(&crate::i18n::t_inferred(l, "Message Body", &[]));
-    Ok(format!(
+    format!(
         r##"<div
   style="display: none;"
   class="message list-view border border-trbl"
@@ -1265,7 +1229,7 @@ fn message_partial(req: &Req, l: &str, m: &db::UserMessageRow) -> Result<String,
         path_type = e(&m.path_type),
         notification = e(&m.notification_name),
         body = e(&m.body),
-    ))
+    )
 }
 
 pub async fn teacher_activity_course(
@@ -1274,29 +1238,7 @@ pub async fn teacher_activity_course(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| teacher_activity_page(req, user_id, course_id, headers)).await
-}
-
-/// `course.apply_enrollment_visibility(scope, teacher)` for a teacher whose
-/// visible enrollments (`section_visibilities_for`) are all instructor
-/// types: `None` at `:full` (the scope as is), else the teacher's sections
-/// when every one is limited to its section (`:sections`). Student view
-/// rows stay either way, since an instructor visibility is an admin one.
-async fn teacher_visible_sections(
-    pool: &canvas_db::PgPool,
-    course_id: i64,
-    teacher_id: i64,
-    kinds: &[(String, String, bool)],
-) -> Result<Option<Vec<i64>>, Fallback> {
-    let visible: Vec<&(String, String, bool)> = kinds.iter().filter(|k| !matches!(k.1.as_str(), "rejected" | "inactive")).collect();
-    let instructor = |k: &&(String, String, bool)| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
-    if visible.is_empty() || !visible.iter().all(instructor) {
-        return Err(Fallback("teacher_activity visibility beyond instructors"));
-    }
-    if !visible.iter().all(|k| k.2) {
-        return Ok(None);
-    }
-    Ok(Some(db::visibility_section_ids(pool, course_id, teacher_id).await?))
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| teacher_activity_page(req, user_id, course_id, headers)).await
 }
 
 /// `users#teacher_activity` for `course_id` (`users/teacher_activity.html.erb`).
@@ -1353,22 +1295,25 @@ async fn teacher_activity_page(
     if !kinds.iter().any(|k| instructor(&k)) {
         let msg = crate::i18n::t(&shell.locale, "users.errors.user_not_teacher", "That user is not a teacher in this course", &[]);
         let target = crate::redirect::back_or(&headers, &req.base_url(), format!("{}/", req.base_url()))
-            .ok_or(Fallback("teacher_activity referer"))?;
+            .unwrap_or_else(|| req.base_url().to_string());
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &target, "error", &msg, true);
     }
     if !course_ok {
         return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
-    let sections = teacher_visible_sections(pool, course_id, teacher_id, &kinds).await?;
+    let visible: std::collections::HashSet<i64> = flags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            p.visible_student_enrollments(&p.facts.courses[&CourseId(course_id)], Some(UserId(teacher_id)))
+                .map(|e| e.id)
+                .collect()
+        })
+        .await?;
     let me_instructor = me == teacher_id
         || db::user_course_enrollment_kinds(pool, course_id, me).await?.iter().any(|k| instructor(&k));
 
     let mut students = db::teacher_activity_students(pool, course_id).await?;
-    if let Some(sections) = sections {
-        let ids: Vec<i64> = students.iter().map(|s| s.enrollment_id).collect();
-        let by_id: HashMap<i64, i64> = db::enrollment_section_ids(pool, &ids).await?.into_iter().collect();
-        students.retain(|s| by_id.get(&s.enrollment_id).is_some_and(|sec| sections.contains(sec)));
-    }
+    students.retain(|s| visible.contains(&s.enrollment_id));
     let order: HashMap<i64, usize> = db::all_student_enrollment_ids_rails_order(pool, course_id)
         .await?
         .into_iter()
@@ -1435,9 +1380,6 @@ async fn teacher_activity_report(
     let mut ungraded: HashMap<i64, Vec<(i64, Option<String>, Option<NaiveDateTime>)>> = HashMap::new();
     for (uid, aid, title, at) in db::ungraded_course_submissions(pool, course_id, &ids).await? {
         let list = ungraded.entry(uid).or_default();
-        if list.last().is_some_and(|l| l.2 == at) {
-            return Err(Fallback("teacher_activity submitted_at ties"));
-        }
         list.push((aid, title, at));
     }
 
@@ -1598,7 +1540,7 @@ pub async fn teacher_activity_student(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| teacher_activity_student_page(req, user_id, student_id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| teacher_activity_student_page(req, user_id, student_id, headers)).await
 }
 
 /// `users#teacher_activity` for `student_id`: one block per active
@@ -1646,11 +1588,8 @@ async fn teacher_activity_student_page(
     }
     let enrollments = db::active_student_enrollment_courses(pool, student_id).await?;
     let course_ids: Vec<i64> = enrollments.iter().map(|e| e.1).collect();
-    if course_ids.len() != course_ids.iter().collect::<std::collections::HashSet<_>>().len() {
-        return Err(Fallback("teacher_activity several enrollments per course"));
-    }
     let scope = GroupScope {
-        users: vec![UserId(me)],
+        users: vec![UserId(me), UserId(teacher_id)],
         courses: course_ids.iter().map(|c| CourseId(*c)).collect(),
         ..GroupScope::default()
     };
@@ -1665,11 +1604,13 @@ async fn teacher_activity_student_page(
     let course_ok: Vec<Option<bool>> = PolicyFlags::new(&req.ctx.app.flags)
         .settle(&fenv, |f| {
             let p = Policy::new(&facts, f, now);
-            course_ids
+            enrollments
                 .iter()
-                .map(|cid| {
+                .map(|(id, cid)| {
                     p.facts.courses.get(&CourseId(*cid)).map(|c| {
-                        p.grants(c, Some(UserId(me)), "read_reports") && p.grants(c, Some(UserId(me)), "view_all_grades")
+                        p.grants(c, Some(UserId(me)), "read_reports")
+                            && p.grants(c, Some(UserId(me)), "view_all_grades")
+                            && p.visible_student_enrollments(c, Some(UserId(teacher_id))).any(|e| e.id == *id)
                     })
                 })
                 .collect()
@@ -1685,7 +1626,9 @@ async fn teacher_activity_student_page(
         &[("teacher", teacher.name.as_deref().unwrap_or(""))],
     );
     let _ = write!(o, "<h1>{}</h1>\n\n", html_escape(&h1));
-    let mut any = false;
+    // Rails assigns @courses[course] after the visibility check. A
+    // later visible enrollment replaces the value in its original slot.
+    let mut visible = indexmap::IndexMap::new();
     let instructor = |k: &(String, String, bool)| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment");
     for ((enrollment_id, course_id), ok) in enrollments.iter().zip(course_ok) {
         let Some(ok) = ok else {
@@ -1695,13 +1638,9 @@ async fn teacher_activity_student_page(
         if !kinds.iter().any(instructor) || !ok {
             continue;
         }
-        // `apply_enrollment_visibility(...).where(id: enrollment).first`
-        if let Some(sections) = teacher_visible_sections(pool, *course_id, teacher_id, &kinds).await? {
-            let sec = db::enrollment_section_ids(pool, &[*enrollment_id]).await?.first().map(|r| r.1);
-            if !sec.is_some_and(|s| sections.contains(&s)) {
-                continue;
-            }
-        }
+        visible.insert(*course_id, *enrollment_id);
+    }
+    for (course_id, enrollment_id) in &visible {
         let Some((course_name, st)) = db::teacher_activity_enrollment(pool, *enrollment_id).await? else {
             return Err(Fallback::NOT_FOUND);
         };
@@ -1709,12 +1648,11 @@ async fn teacher_activity_student_page(
             me == teacher_id || db::user_course_enrollment_kinds(pool, *course_id, me).await?.iter().any(instructor);
         let report = teacher_activity_report(pool, *course_id, teacher_id, vec![st]).await?;
         teacher_activity_course_html(&mut o, l, now, &base, *course_id, &course_name, me_instructor, &report, Some(teacher_id));
-        any = true;
     }
-    if !any {
+    if visible.is_empty() {
         let msg = crate::i18n::t(l, "users.errors.no_teacher_courses", "There are no courses shared between this teacher and student", &[]);
         let target = crate::redirect::back_or(&headers, &req.base_url(), format!("{}/", req.base_url()))
-            .ok_or(Fallback("teacher_activity referer"))?;
+            .unwrap_or_else(|| req.base_url().to_string());
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &target, "error", &msg, true);
     }
     let page = Page {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate 1 driver for users-w20 (from hits-auth): multi-step flows (a cookie jar per side).
+"""Gate 1 driver for users and profile: multi-step flows (a cookie jar per side).
 Usage: flows.py CASESET RAILS_URL RUST_URL SEED_CMD DB RAILS_CONTAINER
 Each flow runs on a restored snapshot of the seeded DB, once per side, and
 compares every step's status, headers and body, plus the full DB diff.
@@ -11,10 +11,7 @@ sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
 import gate_db
 import cases as C
-try:
-    from served import served_by
-except Exception:
-    served_by = None
+from served import served_by
 
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
 NOW = os.environ.get("TEST_NOW", "2026-12-05T12:00:00.000000Z")
@@ -22,7 +19,7 @@ HEADERS = ["content-type", "location", "cache-control", "pragma", "content-dispo
 
 
 def seed():
-    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
+    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=None)
     return json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
 
 
@@ -56,12 +53,20 @@ TABLE_MASK = {"context_module_progressions": {"created_at", "updated_at"}}
 def masked(cols, lines, table=""):
     names = [c.strip().strip('"') for c in cols.split(",")]
     idx = [i for i, n in enumerate(names) if n in MASK or n in TABLE_MASK.get(table, ())]
+    if table.startswith("auditor_pseudonym_records_") and "hostname" in names:
+        idx.append(names.index("hostname"))
     out = []
     for l in lines:
         f = l.split("\t")
         for i in idx:
             if i < len(f):
                 f[i] = "M"
+        # UserMerge#into updates login positions with the database clock,
+        # outside the frozen Rails clock. Require a current timestamp.
+        if table == "pseudonyms" and name.startswith(("merge into ", "combine ", "split ")):
+            i = names.index("updated_at")
+            if f[i].startswith(time.strftime("%Y-%m-%d ", time.gmtime())):
+                f[i] = "DB NOW"
         if "data" in names:
             i = names.index("data")
             if i < len(f):
@@ -71,6 +76,27 @@ def masked(cols, lines, table=""):
 
 
 LIM = 100 if os.environ.get("DUMP") else 3
+
+
+def registration_links(db):
+    """Match a random registration URL only to the code saved on its channel."""
+    def rows(table):
+        cols, lines = db.get(table, ("", []))
+        names = [c.strip().strip('"') for c in cols.split(",")]
+        for line in lines:
+            yield dict(zip(names, line.split("\t"))), line
+
+    codes = {c["id"]: c["confirmation_code"] for c, _ in rows("communication_channels")}
+    for table in db:
+        if not table.startswith("messages_"):
+            continue
+        normalized = []
+        for msg, line in rows(table):
+            code = codes.get(msg.get("communication_channel_id"), "")
+            if re.fullmatch(r"[a-zA-Z0-9_-]{4}|[a-zA-Z0-9_-]{25}", code):
+                line = line.replace("/register/" + code, f"/register/CODE{len(code)}")
+            normalized.append(line)
+        db[table] = (db[table][0], normalized)
 
 
 def full_diff(ta, tb):
@@ -192,7 +218,7 @@ def compare(name, a, b):
     if x != y:
         i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
         probs.append(f"body\n      R: {x[max(0, i - 150):i + 250]}\n      S: {y[max(0, i - 150):i + 250]}")
-    who = f" ({served_by(b[1])})" if served_by else ""
+    who = f" ({served_by(b[1])})"
     return probs, who
 
 
@@ -204,17 +230,49 @@ snap = snapshot_db()
 ok = 0
 for name, flow in flows:
     runs = {}
-    for side, base in (("rails", RAILS), ("rust", RUST)):
+    probs = []
+    sides = (("rails", RAILS), ("rust", RUST))
+    for side, base in sides * int(os.environ.get("REPEAT", "1")):
         restore_db(snap)
         sd = Side(base, s)
         flow(sd)
-        runs[side] = (sd.log, dump_tables())
+        db = dump_tables()
+        registration_links(db)
+        if caseset == "linked" and name.startswith("observe credentials "):
+            # The random digest and salt cannot be compared literally. Only
+            # a successful verification upgrades the legacy login to scrypt.
+            cols, rows = db["pseudonyms"]
+            fields = [c.strip().strip('"') for c in cols.split(",")]
+            login = next(row.split("\t") for row in rows if row.split("\t")[fields.index("id")] == str(s["s1_p"]))
+            upgraded = login[fields.index("crypted_password")].startswith("4000$8$1$")
+            if upgraded != (sd.log[-1][1][0] == 200):
+                probs.append(f"{side} wrong password migration outcome")
+        if name == "calendar no uuid s2":
+            # User#uuid lazily generates and persists the calendar identifier.
+            cols, rows = db["users"]
+            fields = [c.strip().strip('"') for c in cols.split(",")]
+            row = next(r.split("\t") for r in rows if r.split("\t")[fields.index("id")] == str(s["s2"]))
+            uuid = row[fields.index("uuid")]
+            step, (status, headers, body) = sd.log[-1]
+            if not re.fullmatch(r"[a-zA-Z0-9]{40}", uuid) or f"user_{uuid}.ics" not in body:
+                probs.append(f"{side} calendar URL does not contain the persisted UUID")
+            else:
+                sd.log[-1] = (step, (status, headers, body.replace(uuid, "UUID")))
+        if side in runs:
+            first, first_db = runs[side]
+            if len(sd.log) != len(first):
+                probs.append(f"{side} repeated step count differs")
+            for (step, ra), (_, rb) in zip(first, sd.log):
+                differences, _ = compare(step, ra, rb)
+                probs.extend(f"{side} repeated [{step}] {diff}" for diff in differences)
+            probs.extend(f"{side} repeated {diff}" for diff in full_diff(first_db, db))
+        else:
+            runs[side] = (sd.log, db)
         if os.environ.get("DUMP"):
             d = os.path.join(os.environ["DUMP"], re.sub(r'\W+', '_', name))
             os.makedirs(d, exist_ok=True)
             for i, (step, res) in enumerate(sd.log):
                 open(f"{d}/{i}-{side}.html", "w").write(f"{step}\n{res[0]} {json.dumps(res[1])}\n\n{res[2]}")
-    probs = []
     served = []
     (la, ta), (lb, tb) = runs["rails"], runs["rust"]
     if len(la) != len(lb):
@@ -222,6 +280,8 @@ for name, flow in flows:
     for (step, ra), (_, rb) in zip(la, lb):
         p, who = compare(step, ra, rb)
         served.append(f"{ra[0]}{who}")
+        if served_by(rb[1]) != "rust":
+            probs.append(f"[{step}] Rust server did not handle the request")
         probs += [f"[{step}] {x}" for x in p]
     probs += full_diff(ta, tb)
     print(("SAME " if not probs else "DIFF ") + name + "  " + " ".join(served), flush=True)

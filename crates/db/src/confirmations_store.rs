@@ -3,7 +3,7 @@
 //! one Registration message `BroadcastPolicy` sends to the channel itself
 //! (`p.to { self }`), staged with its `MessageDispatcher::DeliverWorker` job.
 
-use chrono::{Datelike, Duration, NaiveDateTime};
+use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool};
 
 /// The user facts `send_confirmation!` and its broadcast read.
@@ -11,13 +11,15 @@ use sqlx::{FromRow, PgPool};
 pub struct ConfirmUser {
     pub id: i64,
     pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub otp_communication_channel_id: Option<i64>,
     pub workflow_state: String,
     pub locale: Option<String>,
     pub root_account_ids: Option<Vec<i64>>,
 }
 
 pub async fn user(pool: &PgPool, id: i64) -> Result<Option<ConfirmUser>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, workflow_state, locale, root_account_ids FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT id, name, short_name, otp_communication_channel_id, workflow_state, locale, root_account_ids FROM public.users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -65,86 +67,138 @@ pub async fn path_taken(pool: &PgPool, cc: &ConfirmChannel, user_id: i64) -> Res
     )
     .bind(&cc.path)
     .bind(user_id)
-    .bind(&cc.path_type)
+    .bind(if cc.path_type == "personal_email" { "email" } else { &cc.path_type })
     .bind(cc.id)
     .fetch_one(pool)
     .await
 }
 
+/// `asset.pseudonym || asset.user.pseudonym` in confirm_registration.
+pub async fn registration_settings(pool: &PgPool, user: i64, path: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT a.settings FROM public.pseudonyms p JOIN public.accounts a ON p.account_id = a.id
+          WHERE p.user_id = $1 AND (LOWER(p.unique_id) = LOWER($2) OR p.workflow_state <> 'deleted')
+          ORDER BY (LOWER(p.unique_id) = LOWER($2)) DESC NULLS LAST, p.position, p.id LIMIT 1",
+    )
+    .bind(user)
+    .bind(path)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
+}
+
 /// One staged message to the channel.
 #[derive(Clone, Debug)]
 pub struct ConfirmMessage {
-    pub notification_id: i64,
-    pub notification_name: String,
-    pub delay_for: i32,
+    pub notification: crate::notify_store::Notification,
     pub path_type: &'static str,
-    pub subject: String,
-    pub body: String,
-    pub html_body: Option<String>,
-    pub url: Option<String>,
-    pub from_name: String,
+    pub rendered: crate::notify_store::Rendered,
     pub root_account_id: i64,
 }
 
-/// The save, then the message and its job. Returns the message id.
+impl ConfirmMessage {
+    /// Broadcast directly to this channel, bypassing notification preferences.
+    pub async fn stage(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        user_id: i64,
+        cc: &ConfirmChannel,
+        pseudonym_id: Option<i64>,
+        now: NaiveDateTime,
+    ) -> Result<(), sqlx::Error> {
+        use crate::notify_store::{Delivery, Plan, write_on};
+        let plan = Plan {
+            deliveries: vec![Delivery { user_id, channel_id: cc.id, to: cc.path.clone() }],
+            ..Plan::default()
+        };
+        let (kind, id) = match pseudonym_id {
+            Some(id) => {
+                // Pseudonym#send_confirmation! and #send_registration_notification!
+                // save the login, including an existing pending registration.
+                sqlx::query("UPDATE public.pseudonyms SET updated_at = $2 WHERE id = $1 AND updated_at IS DISTINCT FROM $2")
+                    .bind(id).bind(now).execute(&mut *conn).await?;
+                ("Pseudonym", id)
+            },
+            None => ("CommunicationChannel", cc.id),
+        };
+        write_on(
+            conn, &self.notification, &plan, kind, id, Some(self.root_account_id),
+            std::slice::from_ref(&self.rendered), self.path_type, now,
+        ).await?;
+        Ok(())
+    }
+}
+
+/// The channel save, its optional login and the message and its job.
+/// Returns whether the user gained a root account association.
 pub async fn send(
     pool: &PgPool,
     user: &ConfirmUser,
     cc: &ConfirmChannel,
     msg: Option<&ConfirmMessage>,
+    login: Option<&crate::auth_rows::NewPseudonym<'_>>,
     now: NaiveDateTime,
-) -> Result<Option<i64>, sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let mut gained = false;
+    if let Some(p) = login {
+        crate::auth_rows::insert_pseudonym_on(&mut tx, p).await?;
+        if !matches!(user.workflow_state.as_str(), "creation_pending" | "deleted") {
+            gained = crate::auth_rows::ensure_user_account_association_on(&mut tx, p.account_id, user.id, now).await?;
+        }
+    }
     sqlx::query(
-        "UPDATE public.communication_channels SET confirmation_sent_count = $2, root_account_ids = $3, updated_at = $4 \
+        "UPDATE public.communication_channels SET confirmation_sent_count = $2, root_account_ids = $3, updated_at = $4, confirmation_code = $5, \
+                build_pseudonym_on_confirm = CASE WHEN $6 THEN FALSE ELSE build_pseudonym_on_confirm END \
          WHERE id = $1",
     )
     .bind(cc.id)
     .bind(cc.confirmation_sent_count + 1)
     .bind(user.root_account_ids.clone().unwrap_or_default())
     .bind(now)
+    .bind(&cc.confirmation_code)
+    .bind(login.is_some())
     .execute(&mut *tx)
     .await?;
-    let Some(m) = msg else {
-        tx.commit().await?;
-        return Ok(None);
-    };
-    let iso = now.date().iso_week();
-    let table = format!("messages_{}_{:02}", iso.year(), iso.week());
-    let dispatch_at = now + Duration::seconds(m.delay_for as i64);
-    let id: i64 = sqlx::query_scalar(&format!(
-        "INSERT INTO public.{table} (id, \"to\", subject, delay_for, dispatch_at, workflow_state, notification_id, \
-           communication_channel_id, context_id, context_type, user_id, created_at, updated_at, notification_name, \
-           url, path_type, from_name, to_email, root_account_id, body, html_body) \
-         VALUES (nextval('public.messages_id_seq'), $1, $2, $3, $4, 'staged', $5, $6, $6, 'CommunicationChannel', $7, $8, $8, \
-           $9, $10, $11, $12, true, $13, $14, $15) RETURNING id"
-    ))
-    .bind(&cc.path)
-    .bind(&m.subject)
-    .bind(m.delay_for)
-    .bind(dispatch_at)
-    .bind(m.notification_id)
-    .bind(cc.id)
-    .bind(user.id)
-    .bind(now)
-    .bind(&m.notification_name)
-    .bind(&m.url)
-    .bind(m.path_type)
-    .bind(&m.from_name)
-    .bind(m.root_account_id)
-    .bind(&m.body)
-    .bind(&m.html_body)
-    .fetch_one(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO public.delayed_jobs (priority, attempts, handler, queue, run_at, created_at, updated_at, tag, max_attempts) \
-         VALUES (25, 0, $1, 'canvas_queue', $2, $3, $3, 'MessageDispatcher::DeliverWorker#perform', 15)",
-    )
-    .bind(format!("--- !ruby/struct:MessageDispatcher::DeliverWorker\nmessage: !ruby/ActiveRecord:Message {id}\n"))
-    .bind(dispatch_at)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+    if let Some(m) = msg {
+        m.stage(&mut tx, user.id, cc, None, now).await?;
+    }
     tx.commit().await?;
-    Ok(Some(id))
+    Ok(gained)
+}
+
+/// The enrollment is looked up on the active shard by both id and user,
+/// before checking whether the sender may add a user in this role.
+#[derive(FromRow)]
+pub struct Invitation {
+    pub id: i64,
+    pub kind: String,
+    pub state: String,
+    pub self_enrolled: Option<bool>,
+    pub course_id: i64,
+    pub course: String,
+    pub account: String,
+    pub template: Option<bool>,
+    pub root: i64,
+    pub role: Option<String>,
+    pub uuid: Option<String>,
+    pub login: Option<String>,
+}
+
+pub async fn invitation(pool: &PgPool, id: i64, user: i64) -> Result<Option<Invitation>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.type AS kind, e.workflow_state AS state, e.self_enrolled,
+                e.course_id, c.name AS course, a.name AS account, c.template, c.root_account_id AS root,
+                CASE WHEN r.workflow_state <> 'built_in' THEN r.name END AS role, e.uuid,
+                (SELECT p.unique_id FROM public.pseudonyms p WHERE p.user_id = e.user_id
+                    AND p.workflow_state <> 'deleted' ORDER BY p.position, p.id LIMIT 1) AS login
+           FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
+           JOIN public.accounts a ON c.root_account_id = a.id
+           LEFT JOIN public.roles r ON r.id = e.role_id
+          WHERE e.id = $1 AND e.user_id = $2",
+    )
+    .bind(id)
+    .bind(user)
+    .fetch_optional(pool)
+    .await
 }

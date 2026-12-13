@@ -186,6 +186,12 @@ pub(crate) fn layout(base: &str, inner: &str, footer_link: Option<&str>) -> Stri
 /// Localized [`layout`]: sets `dir` (`rtl`/`ltr`), `lang`, and translates the
 /// notification settings link text.
 pub(crate) fn layout_loc(base: &str, locale: &str, inner: &str, footer_link: Option<&str>) -> String {
+    layout_with_profile(base, locale, inner, footer_link, true)
+}
+
+/// `remove_profile_url_in_layout` suppresses the settings link on an
+/// enrollment registration message sent before the user has a login.
+pub(crate) fn layout_with_profile(base: &str, locale: &str, inner: &str, footer_link: Option<&str>, profile: bool) -> String {
     let dir = if crate::i18n::rtl(locale) { "rtl" } else { "ltr" };
     let head = if locale == "en" {
         std::borrow::Cow::Borrowed(LAYOUT_HEAD)
@@ -215,7 +221,15 @@ pub(crate) fn layout_loc(base: &str, locale: &str, inner: &str, footer_link: Opt
     let tail = LAYOUT_TAIL
         .replace("{profile}", &format!("{base}/profile/communication"))
         .replace("Update your notification settings", &html_escape(&settings_label));
-    s.push_str(&tail);
+    if profile {
+        s.push_str(&tail);
+    } else {
+        for line in LAYOUT_TAIL.split_inclusive('\n') {
+            if !line.contains("{profile}") {
+                s.push_str(line);
+            }
+        }
+    }
     s
 }
 
@@ -225,7 +239,7 @@ pub(crate) fn with_footer(base: &str, body: &str) -> String {
 }
 
 /// Localized [`with_footer`]: renders `_email_footer.email.erb` in `locale`.
-fn with_footer_loc(base: &str, locale: &str, body: &str) -> String {
+pub(crate) fn with_footer_loc(base: &str, locale: &str, body: &str) -> String {
     let profile = format!("{base}/profile/communication");
     let footer = if locale == "en" {
         format!(

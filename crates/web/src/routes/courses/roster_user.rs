@@ -1166,7 +1166,7 @@ async fn profiles_view(
     let read_grades = me == target
         || ((ctx.can("manage_grades") || ctx.can("view_all_grades")) && has_admin)
         || facts.viewer_observes_target;
-    if read_grades && membership.kind == "StudentEnrollment" {
+    if read_grades && matches!(membership.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment") {
         right.push_str(&format!(
             "<a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/grades/{target}\">\n<i class=\"icon-check-plus\" aria-hidden=\"true\"></i>\nStudent Grades\n</a>\n"
         ));

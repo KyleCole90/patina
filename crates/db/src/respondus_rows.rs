@@ -10,6 +10,7 @@ use sqlx::{FromRow, PgPool};
 #[derive(Debug, Clone, FromRow)]
 pub struct SoapToken {
     pub id: i64,
+    pub developer_key_id: Option<i64>,
     pub crypted_token: Option<String>,
     pub user_id: Option<i64>,
     pub workflow_state: String,
@@ -23,7 +24,7 @@ pub struct SoapToken {
 
 pub async fn token_by_crypted(pool: &PgPool, hashes: &[String]) -> Result<Option<SoapToken>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT t.id, t.crypted_token, t.user_id, t.workflow_state, t.expires_at,
+        "SELECT t.id, t.developer_key_id, t.crypted_token, t.user_id, t.workflow_state, t.expires_at,
                 t.permanent_expires_at, t.last_used_at,
                 k.workflow_state AS key_workflow_state,
                 k.auto_expire_tokens AS key_auto_expire_tokens,

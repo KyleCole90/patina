@@ -5,6 +5,9 @@
 //! resolves the file links it finds against the database and the viewer's
 //! permissions. Anything it can't reproduce returns a named [`Fallback`].
 
+mod message;
+pub use message::format_message;
+
 use std::collections::{HashMap, HashSet};
 
 use canvas_a11y::user_content::{

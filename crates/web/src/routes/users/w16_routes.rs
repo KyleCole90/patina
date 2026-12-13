@@ -258,7 +258,7 @@ pub async fn account_media_download(
     extra_actions::media_download_for(app, "account_id", account_id, req).await
 }
 
-/// `GET /users/new` (`users#new`).
+/// `GET /users/new`, `/register` and `/register_from_website` (`users#new`).
 pub async fn users_new(State(app): State<AppState>, req: Request) -> Response {
     users_new_inner(app, None, req).await
 }
@@ -278,6 +278,8 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
     let accept = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let wants_json = crate::routes::inbox::wants_json(&req)
         && (xhr || req.uri().path().ends_with(".json") || !crate::routes::files::browser_like_accept(accept));
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve(app, req, move |call| async move {
         let root_id = match &account_raw {
             Some(raw) => {
@@ -309,14 +311,21 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
         let can_manage = perm
             .ask(|p| p.grants(p.account(AccountId(root_id)), viewer.map(UserId), "manage_user_logins"))
             .await?;
-        let self_reg = perm
-            .ask(|p| {
-                let acct = p.account(AccountId(root_id));
-                let v = acct.settings.str("self_registration").unwrap_or("none");
-                !matches!(v, "" | "none" | "false")
-            })
-            .await?;
-        if !can_manage && !self_reg {
+        let provider = db::canvas_auth_provider_self_registration(call.ctx.app.db.default_pool(), root_id).await?;
+        let self_reg = if can_manage {
+            true
+        } else {
+            let kind = match call.params.value("user") {
+                None | Some(api::Param::Null | api::Param::Bool(false)) => None,
+                Some(api::Param::Hash(h)) => h.get("initial_enrollment_type").and_then(api::Param::text),
+                Some(api::Param::List(_) | api::Param::Str(_)) => {
+                    return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+                }
+                Some(other) => return Err(Fallback::no_method_on("[]", other)),
+            };
+            super::create::self_registration_allowed(&provider, kind)
+        };
+        if !self_reg {
             // `flash[:error]` first, in the root account's locale
             let locale = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::Account(root_id)).await?;
             let msg = crate::i18n::t(&locale, "users.no_self_registration", "Self registration has not been enabled for this account", &[]);
@@ -335,11 +344,13 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
         if viewer.is_some() {
             let mut res = crate::redirect::found(&format!("{}/", call.origin));
             apply_cache_buster(&mut res, xhr);
+            super::profile_api::sync_fresh_session(&call, &mut res).await?;
             return Ok(res);
         }
+        let domain_root = call.ctx.domain_root_account.id;
         let target = canvas_flags::Target::load(
             &perm.env,
-            canvas_db::feature_flags::ContextRef::Account(root_id),
+            canvas_db::feature_flags::ContextRef::Account(domain_root),
         )
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
@@ -348,11 +359,15 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
             .feature_enabled(&target, "login_registration_ui_identity")
             .await?
         {
-            let mut res = crate::redirect::found(&format!("{}/register", call.origin));
+            let mut res = crate::redirect::found(&format!("{}/login/canvas/register", call.origin));
             apply_cache_buster(&mut res, xhr);
             return Ok(res);
         }
-        Err(Fallback("users#new bare registration HTML"))
+        if wants_json {
+            return Err(Fallback::UNKNOWN_FORMAT);
+        }
+        let page = Req::from_parts(call.ctx, &parts);
+        super::pages::registration_form(page, domain_root).await
     })
     .await
 }

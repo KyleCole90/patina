@@ -306,9 +306,6 @@ pub async fn plan_full(
             None
         };
         for c in active {
-            if c.path_type != "email" {
-                return Ok(Err("notification: non-email channel"));
-            }
             // `channel.set_root_account_ids(persist_changes: true)`
             if c.root_account_ids != u.root_account_ids {
                 return Ok(Err("notification: channel root_account_ids"));
@@ -317,6 +314,9 @@ pub async fn plan_full(
                 return Ok(Err("notification: bouncing channel"));
             }
             if is_registration {
+                if c.path_type != "email" {
+                    return Ok(Err("notification: non-email channel"));
+                }
                 out.deliveries.push(Delivery { user_id: uid, channel_id: c.id, to: c.path.clone() });
                 continue;
             }
@@ -346,6 +346,11 @@ pub async fn plan_full(
                 }
                 None => (None, None),
             };
+            // An active secondary channel with no effective policy
+            // (or frequency never) doesn't need a message template.
+            if c.path_type != "email" && !matches!(freq, None | Some("never")) {
+                return Ok(Err("notification: non-email channel"));
+            }
             // not immediate for a pre_registered user: `build_delayed_message_for`
             let summary = match freq {
                 Some("immediately") if u.workflow_state != "pre_registered" => {
@@ -618,6 +623,26 @@ pub async fn write(
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let ids = write_on(&mut tx, n, plan, context_type, context_id, root_account_id, rendered, "email", now).await?;
+    tx.commit().await?;
+    Ok(ids)
+}
+
+/// Stage messages and their dispatcher in the caller's transaction.
+/// Registration broadcasts addressed directly to a channel have no policy
+/// and can also be plain-text SMS or Slack deliveries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_on(
+    conn: &mut sqlx::PgConnection,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    path_type: &str,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
     for (cc, freq) in &plan.policies {
         sqlx::query(
             "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at) \
@@ -627,9 +652,9 @@ pub async fn write(
         .bind(cc)
         .bind(freq)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        burn_duplicate_policy_id(&mut *tx, n, freq).await?;
+        burn_duplicate_policy_id(&mut *conn, n, freq).await?;
     }
     let iso = now.date().iso_week();
     let table = format!("messages_{}_{:02}", iso.year(), iso.week());
@@ -641,7 +666,7 @@ pub async fn write(
                communication_channel_id, context_id, context_type, user_id, created_at, updated_at, notification_name, \
                url, path_type, from_name, to_email, root_account_id, body, html_body, reply_to_name) \
              VALUES (nextval('public.messages_id_seq'), $1, $2, $3, $4, 'staged', $5, $6, $7, $8, $9, $10, $10, $11, \
-               $12, 'email', $13, true, $14, $15, $16, $17) RETURNING id"
+               $12, $18, $13, CASE WHEN $18 IN ('sms','email') THEN true END, $14, $15, $16, $17) RETURNING id"
         ))
         .bind(&d.to)
         .bind(&r.subject)
@@ -658,9 +683,10 @@ pub async fn write(
         .bind(&r.from_name)
         .bind(root_account_id)
         .bind(&r.body)
-        .bind(&r.html_body)
+        .bind((path_type == "email").then_some(&r.html_body))
         .bind(&r.reply_to_name)
-        .fetch_one(&mut *tx)
+        .bind(path_type)
+        .fetch_one(&mut *conn)
         .await?;
         ids.push(id);
     }
@@ -694,10 +720,9 @@ pub async fn write(
         .bind(dispatch_at)
         .bind(now)
         .bind(tag)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
-    tx.commit().await?;
     Ok(ids)
 }
 

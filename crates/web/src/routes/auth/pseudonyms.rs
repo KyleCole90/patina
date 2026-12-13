@@ -50,7 +50,7 @@ const RECOGNIZED_LOGIN_KEYS: &[&str] = &[
     "declared_user_type",
 ];
 
-const LEGACY_AUTH_TYPES: &[&str] = &["canvas", "cas", "ldap", "saml"];
+pub(crate) const LEGACY_AUTH_TYPES: &[&str] = &["canvas", "cas", "ldap", "saml"];
 
 const DEFAULT_COMMON_PASSWORDS: &[&str] = &[
     "123456", "password", "12345678", "qwerty", "123456789", "12345", "1234", "111111", "1234567",
@@ -568,7 +568,7 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
             persistence_token: &persistence,
             single_access_token: &single_access,
             perishable_token: &perishable,
-            password_auto_generated: auto_generated,
+            password_auto_generated: Some(auto_generated),
             sis_user_id: sis_user_id.as_deref(),
             integration_id: integration_id.as_deref(),
             authentication_provider_id: auth_provider.as_ref().map(|ap| ap.id),
@@ -1564,7 +1564,7 @@ pub(crate) async fn validate_password_policy(
     }
 }
 
-pub(super) const TAKEN: &str = "ID already in use for this account and authentication provider";
+pub(crate) const TAKEN: &str = "ID already in use for this account and authentication provider";
 
 /// `validates :unique_id, format: /\A[[:print:]]+\z/, length: 1..100`
 /// for an ASCII `unique_id`.

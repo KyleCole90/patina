@@ -2875,6 +2875,41 @@ async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Out
         return Err(Fallback("K5 multi-shard"));
     }
 
+    let state = observed_dashboard(&call, me, cookie_hdr.as_deref()).await?;
+    let res = call.json(json!({
+        "show_k5_dashboard": state.show,
+        "use_classic_font": state.classic,
+    }));
+    Ok(state.apply_cookie(res))
+}
+
+pub(crate) struct ObservedDashboard {
+    pub show: bool,
+    pub classic: bool,
+    delete_obs_cookie: Option<String>,
+}
+
+impl ObservedDashboard {
+    pub fn apply_cookie(&self, mut res: Response) -> Response {
+        if let Some(cname) = &self.delete_obs_cookie {
+            if let Ok(hv) = HeaderValue::from_str(&format!(
+                "{cname}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT"
+            )) {
+                res.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
+        res
+    }
+}
+
+/// `observed_users` selects the user for the K5 checks and expires the
+/// picker cookie when that selection is the default.
+pub(crate) async fn observed_dashboard(
+    call: &Call,
+    me: i64,
+    cookie_hdr: Option<&str>,
+) -> Result<ObservedDashboard, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
@@ -2899,7 +2934,7 @@ async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Out
         }
         user_ids.extend(observed.into_iter().map(|(id, _)| id));
         let cookie_name = format!("k5_observed_user_for_{me}");
-        let cookie_val = cookie_value(cookie_hdr.as_deref(), &cookie_name);
+        let cookie_val = cookie_value(cookie_hdr, &cookie_name);
         selected_observed_user = cookie_val
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|id| user_ids.contains(id))
@@ -2918,20 +2953,7 @@ async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Out
         )
     });
 
-    let finish = |show_k5: bool, use_classic: bool| -> Outcome {
-        let mut res = call.json(json!({
-            "show_k5_dashboard": show_k5,
-            "use_classic_font": use_classic,
-        }));
-        if let Some(cname) = &delete_obs_cookie {
-            if let Ok(hv) = HeaderValue::from_str(&format!(
-                "{cname}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT"
-            )) {
-                res.headers_mut().append(header::SET_COOKIE, hv);
-            }
-        }
-        Ok(res)
-    };
+    let finish = |show, classic| Ok(ObservedDashboard { show, classic, delete_obs_cookie });
 
     if (is_admin || is_teacher) && !currently_observing {
         let user = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;

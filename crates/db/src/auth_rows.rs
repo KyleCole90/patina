@@ -93,6 +93,15 @@ pub async fn ensure_user_account_association(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
+    ensure_user_account_association_on(&mut *pool.acquire().await?, root_account_id, user_id, now).await
+}
+
+pub async fn ensure_user_account_association_on(
+    conn: &mut sqlx::PgConnection,
+    root_account_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
     let inserted = sqlx::query(
         "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
          VALUES ($1, $2, $2, 0, $3, $3)
@@ -101,7 +110,7 @@ pub async fn ensure_user_account_association(
     .bind(user_id)
     .bind(root_account_id)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?
     .rows_affected()
         > 0;
@@ -109,7 +118,7 @@ pub async fn ensure_user_account_association(
         sqlx::query("UPDATE public.user_account_associations SET depth = 0 WHERE user_id = $1 AND account_id = $2 AND depth > 0")
             .bind(user_id)
             .bind(root_account_id)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
     }
     Ok(inserted)
@@ -935,7 +944,7 @@ pub struct NewPseudonym<'a> {
     pub persistence_token: &'a str,
     pub single_access_token: &'a str,
     pub perishable_token: &'a str,
-    pub password_auto_generated: bool,
+    pub password_auto_generated: Option<bool>,
     pub sis_user_id: Option<&'a str>,
     pub integration_id: Option<&'a str>,
     pub authentication_provider_id: Option<i64>,
@@ -949,11 +958,22 @@ pub async fn insert_pseudonym(
     pool: &PgPool,
     new: &NewPseudonym<'_>,
 ) -> Result<AuthPseudonymRow, sqlx::Error> {
+    let id = insert_pseudonym_on(&mut *pool.acquire().await?, new).await?;
+    find_pseudonym_by_id(pool, id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// The same insert in a model callback's enclosing transaction.
+pub async fn insert_pseudonym_on(
+    conn: &mut sqlx::PgConnection,
+    new: &NewPseudonym<'_>,
+) -> Result<i64, sqlx::Error> {
     let next_pos: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM public.pseudonyms WHERE user_id = $1",
     )
     .bind(new.user_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
 
     let id: i64 = sqlx::query_scalar(
@@ -984,12 +1004,10 @@ pub async fn insert_pseudonym(
     .bind(new.authentication_provider_id)
     .bind(new.declared_user_type)
     .bind(new.now)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
 
-    find_pseudonym_by_id(pool, id)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)
+    Ok(id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1397,7 +1415,8 @@ pub async fn insert_comm_channel(
     .fetch_one(pool)
     .await?;
 
-    sqlx::query_as(&format!(
+    let mut tx = pool.begin().await?;
+    let cc: AuthCommChannelRow = sqlx::query_as(&format!(
         "INSERT INTO public.communication_channels
            (user_id, path, path_type, position, bounce_count, workflow_state,
             confirmation_code, build_pseudonym_on_confirm, confirmation_sent_count,
@@ -1414,8 +1433,13 @@ pub async fn insert_comm_channel(
     .bind(build_pseudonym_on_confirm)
     .bind(root_account_ids)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    if workflow_state == "active" {
+        crate::registration_rows::build_policies_for_channel(&mut tx, cc.id, now).await?;
+    }
+    tx.commit().await?;
+    Ok(cc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1429,7 +1453,8 @@ pub async fn update_comm_channel_reactivate(
     root_account_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<AuthCommChannelRow, sqlx::Error> {
-    sqlx::query_as(&format!(
+    let mut tx = pool.begin().await?;
+    let cc: AuthCommChannelRow = sqlx::query_as(&format!(
         "UPDATE public.communication_channels
          SET path = $2,
              workflow_state = $3,
@@ -1447,8 +1472,13 @@ pub async fn update_comm_channel_reactivate(
     .bind(build_pseudonym_on_confirm)
     .bind(root_account_ids)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    if workflow_state == "active" {
+        crate::registration_rows::build_policies_for_channel(&mut tx, cc.id, now).await?;
+    }
+    tx.commit().await?;
+    Ok(cc)
 }
 
 pub async fn retire_comm_channel(

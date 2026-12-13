@@ -1343,6 +1343,21 @@ const ENROLLMENT_COLS: &str = "id, user_id, course_id, type, workflow_state, cou
     start_at, end_at, completed_at, sis_batch_id, sis_pseudonym_id,
     temporary_enrollment_source_user_id, temporary_enrollment_pairing_id";
 
+/// An enrollment identified by a merge record may already be deleted.
+pub async fn enrollment_for_restore(
+    pool: &PgPool,
+    course_id: i64,
+    id: i64,
+) -> Result<Option<EnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {ENROLLMENT_COLS} FROM public.enrollments WHERE course_id = $1 AND id = $2"
+    ))
+    .bind(course_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn enrollment_in_course(
     pool: &PgPool,
     course_id: i64,

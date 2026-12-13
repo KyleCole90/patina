@@ -1114,10 +1114,36 @@ fn flash_notices(req: &Req, flash_now: &[(&'static str, String)], cleared: &[&'s
     Value::Array(out)
 }
 
+/// Oj.optimize_rails prints integral doubles in signed long range
+/// with a decimal point, and other doubles with 16 significant digits.
+struct RailsJson;
+
+impl serde_json::ser::Formatter for RailsJson {
+    fn write_f64<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: f64) -> std::io::Result<()> {
+        if value.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&value) {
+            return write!(writer, "{}.0", value as i64);
+        }
+        let scientific = format!("{value:.15e}");
+        let (mantissa, exponent) = scientific.split_once('e').expect("finite float");
+        let exponent = exponent.parse::<i32>().expect("decimal exponent");
+        if !(-4..16).contains(&exponent) {
+            let digits = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return write!(writer, "{digits}e{exponent:+03}");
+        }
+        let precision = (15 - exponent) as usize;
+        let decimal = format!("{value:.precision$}");
+        let digits = if precision == 0 { &decimal } else { decimal.trim_end_matches('0').trim_end_matches('.') };
+        writer.write_all(digits.as_bytes())
+    }
+}
+
 /// `to_json` as ActiveSupport writes it into a page: `<`, `>`, `&`, and the
 /// JS line separators escaped.
 pub(crate) fn json_for_html(v: &Value) -> String {
-    let raw = v.to_string();
+    use serde::Serialize;
+    let mut buf = Vec::new();
+    v.serialize(&mut serde_json::Serializer::with_formatter(&mut buf, RailsJson)).expect("serialize page JSON");
+    let raw = String::from_utf8(buf).expect("JSON is UTF-8");
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -1214,6 +1240,12 @@ mod tests {
         let u = uuid_v4();
         assert_eq!(u.len(), 36);
         assert_eq!(&u[14..15], "4");
+    }
+
+    #[test]
+    fn json_matches_oj_for_notification_preferences() {
+        assert_eq!(json_for_html(&json!([1e-5, 1e18, 1e19, 1.25, 1e-4, -0.0, 0.12345678901234568])),
+                   "[1e-05,1000000000000000000.0,1e+19,1.25,0.0001,0.0,0.1234567890123457]");
     }
 
     #[test]

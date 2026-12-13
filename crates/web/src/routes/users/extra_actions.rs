@@ -37,8 +37,9 @@ pub async fn api_account_users_create(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
+    let peer = crate::remote_ip::peer(&req);
     api::serve_json(app, req, move |call| {
-        super::create::create(call, headers, super::create::Target { account_raw: Some(account_id), is_api: true })
+        super::create::create(call, headers, super::create::Target { peer, account_raw: Some(account_id), is_api: true })
     })
     .await
 }
@@ -49,19 +50,21 @@ pub async fn api_self_registration_create(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
+    let peer = crate::remote_ip::peer(&req);
     // `create_self_registered_user` is `create_user` with `load_user`
     // skipped, so the caller always registers as nobody
     api::serve_json(app, req, move |mut call| {
         call.ctx.login = None;
-        super::create::create(call, headers, super::create::Target { account_raw: Some(account_id), is_api: true })
+        super::create::create(call, headers, super::create::Target { peer, account_raw: Some(account_id), is_api: true })
     })
     .await
 }
 
 pub async fn web_users_create(State(app): State<AppState>, req: Request) -> Response {
     let headers = req.headers().clone();
+    let peer = crate::remote_ip::peer(&req);
     api::serve_json(app, req, move |call| {
-        super::create::create(call, headers, super::create::Target { account_raw: None, is_api: false })
+        super::create::create(call, headers, super::create::Target { peer, account_raw: None, is_api: false })
     })
     .await
 }
@@ -72,8 +75,9 @@ pub async fn web_account_users_create(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
+    let peer = crate::remote_ip::peer(&req);
     api::serve_json(app, req, move |call| {
-        super::create::create(call, headers, super::create::Target { account_raw: Some(account_id), is_api: false })
+        super::create::create(call, headers, super::create::Target { peer, account_raw: Some(account_id), is_api: false })
     })
     .await
 }
@@ -253,8 +257,10 @@ pub async fn merge_into(
     Path((id, dest_user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve_json(app, req, move |call| {
-        merge_into_action(call, id, None, dest_user_id)
+        merge_into_action(call, parts, id, None, dest_user_id)
     })
     .await
 }
@@ -264,8 +270,10 @@ pub async fn merge_into_account(
     Path((id, dest_account_id, dest_user_id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve_json(app, req, move |call| {
-        merge_into_action(call, id, Some(dest_account_id), dest_user_id)
+        merge_into_action(call, parts, id, Some(dest_account_id), dest_user_id)
     })
     .await
 }
@@ -466,6 +474,7 @@ async fn masquerade_action(
 
 async fn merge_into_action(
     call: Call,
+    parts: axum::http::request::Parts,
     raw_id: String,
     dest_account_raw: Option<String>,
     dest_user_raw: String,
@@ -491,13 +500,19 @@ async fn merge_into_action(
         .ask(|p| p.grants(&p.facts.users[&UserId(src_id)], Some(UserId(me)), "merge"))
         .await?;
     if !can_merge_src {
-        return Ok(unauthorized(&call));
+        let locale = super::profile_api::effective_locale(&call).await?;
+        return crate::api::locale::localized(unauthorized(&call), Some(&locale)).await;
     }
-    // `Account.find_by_domain(id) || Account.find(id)`, numeric ids only
+    // `Account.find_by_domain` matches only HostUrl.default_host in Canvas.
     let dest_account = match dest_account_raw.as_deref() {
         None => domain_root,
+        Some(raw) if crate::routes::modules::default_host(&call.ctx).as_deref() == Some(raw) => {
+            canvas_db::accounts::special(pool, "default").await?.ok_or(Fallback::NOT_FOUND)?.id
+        }
         Some(raw) => {
-            let id = crate::api::find::find_id(raw)?.ok_or(Fallback("users#merge_into destination_account by domain"))?;
+            let Some(id) = crate::api::find::find_id(raw)? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
             match canvas_db::accounts_rows::find_account(pool, id).await? {
                 Some(a) => a.id,
                 None => return Ok(call.error(ApiError::NotFound)),
@@ -523,9 +538,10 @@ async fn merge_into_action(
         .ask(|p| p.grants(&p.facts.users[&UserId(dst_id)], Some(UserId(me)), "merge"))
         .await?;
     if !can_merge_dst {
-        return Ok(unauthorized(&call));
+        let locale = super::profile_api::effective_locale(&call).await?;
+        return crate::api::locale::localized(unauthorized(&call), Some(&locale)).await;
     }
-    Ok(call.json(super::merge::merge(&call, me, src_id, dst_id, dest_account).await?))
+    Ok(call.json(super::merge::merge(&call, &parts, me, src_id, dst_id, dest_account).await?))
 }
 
 /// `api_find(User, id, account:)` for an id, `self`, `sis_user_id:`, `sis_login_id:`, `uuid:`, `hex:`.
@@ -578,10 +594,7 @@ async fn split_user_action(call: Call, raw_id: String) -> Outcome {
 // ============================================================================
 
 async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(u) => u,
-        Err(res) => return Ok(res),
-    };
+    let me = super::require_web_json_user(&call).await?;
     let cid = super::api_find_course(&call.ctx, &raw_course).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some((acct_id, root_id)) = db::course_root_account_id(pool, cid).await? else {
@@ -604,7 +617,9 @@ async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outco
         })
         .await?;
     if !course_ok {
-        return Ok(unauthorized(&call));
+        let mut res = unauthorized(&call);
+        super::profile_api::sync_fresh_session(&call, &mut res).await?;
+        return Ok(res);
     }
     let (_, settings_raw) = db::account_root_and_settings(pool, root_id)
         .await?
@@ -624,7 +639,9 @@ async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outco
         })
         .unwrap_or(false);
     if !open_reg && !can_manage_logins {
-        return Ok(unauthorized(&call));
+        let mut res = unauthorized(&call);
+        super::profile_api::sync_fresh_session(&call, &mut res).await?;
+        return Ok(res);
     }
     // `User.token(id, uuid)`
     fn token(id: i64, uuid: &str) -> String {
@@ -646,6 +663,7 @@ async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outco
     // every fallback runs before the first user is saved
     enum Plan {
         Missing,
+        InvalidChannel,
         Existing(Vec<(String, i64, Option<String>, i64, Option<String>, Option<String>)>, bool),
         Create(String, String, String),
     }
@@ -673,29 +691,24 @@ async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outco
             plans.push(Plan::Missing);
             continue;
         };
-        // an invalid address fails the new channel's validation
-        if super::email_address_valid(email) != Some(true) {
-            return Err(Fallback("users#invite_users email validation"));
-        }
-        let lower = email.to_ascii_lowercase();
+        let lower = email.to_lowercase();
         let rows = db::invite_existing_rows(pool, root_id, &lower).await?;
-        if rows.len() > 1 {
-            return Err(Fallback("users#invite_users several matching logins"));
-        }
         if !rows.is_empty() {
             let unconfirmed = db::invite_unconfirmed_exists(pool, root_id, &lower).await?;
             plans.push(Plan::Existing(rows, unconfirmed));
             continue;
         }
-        let name = match h.get("name") {
-            None | Some(crate::api::Param::Null) => email.to_string(),
-            Some(crate::api::Param::Str(s)) => s.clone(),
-            Some(_) => return Err(Fallback("users#invite_users non-string name")),
-        };
-        // `User#infer_defaults`: `User.last_name_first(name, nil)`
-        if !name.is_ascii() || name.trim().is_empty() {
-            return Err(Fallback("users#invite_users new user name parts"));
+        // Validation runs on save, after checking for existing matches.
+        if !super::email_address_valid(email) {
+            plans.push(Plan::InvalidChannel);
+            continue;
         }
+        // `User.new(name: user_hash[:name] || email)` casts the value to a string.
+        let name = match h.get("name") {
+            None | Some(crate::api::Param::Null | crate::api::Param::Bool(false)) => email.to_string(),
+            Some(crate::api::Param::Bool(true)) => "t".to_string(),
+            Some(value) => value.ruby_to_s(),
+        };
         let sortable = canvas_serializers::user::last_name_first(Some(&name), None, false);
         plans.push(Plan::Create(email.to_string(), name, sortable));
     }
@@ -706,6 +719,12 @@ async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outco
         match plan {
             Plan::Missing => {
                 obj.insert("error".into(), json!("email required"));
+                errored.push(serde_json::Value::Object(obj));
+            }
+            Plan::InvalidChannel => {
+                obj.insert("errors".into(), json!({ "communication_channels": [{
+                    "attribute": "communication_channels", "message": "is invalid", "type": "invalid",
+                }] }));
                 errored.push(serde_json::Value::Object(obj));
             }
             Plan::Existing(rows, unconfirmed) => {
@@ -751,7 +770,8 @@ async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outco
             }
         }
     }
-    let res = call.json(json!({ "invited_users": invited, "errored_users": errored }));
+    let mut res = call.json(json!({ "invited_users": invited, "errored_users": errored }));
+    super::profile_api::sync_fresh_session(&call, &mut res).await.map_err(Fallback::after_write)?;
     Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
 }
 

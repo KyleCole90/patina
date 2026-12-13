@@ -232,7 +232,7 @@ pub async fn confirm_registered_channel(
 
 /// `NotificationPolicy.build_policies_for_channel` when a channel goes active:
 /// a default policy per notification (`Notification.all`), unless it has any.
-async fn build_policies_for_channel(
+pub(crate) async fn build_policies_for_channel(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     cc_id: i64,
     now: NaiveDateTime,
