@@ -1798,6 +1798,62 @@ pub async fn duplicate_assignment_rubric(
     Ok(())
 }
 
+/// `Rubric#update_association_count`'s `destroy if cnt == 0 &&
+/// rubric_associations.none? && !public`: `Rubric#destroy` soft-deletes the
+/// rubric, drops its criteria and its outcome alignment tags.
+/// `courses.locale` and `account_id`, for the LLM shell rubric's title.
+pub async fn course_locale_and_account(pool: &PgPool, course_id: i64) -> Result<(Option<String>, i64), Error> {
+    sqlx::query_as("SELECT locale, account_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// The LLM shell rubric saves without a title outside test.
+pub async fn clear_rubric_title(pool: &PgPool, rubric_id: i64) -> Result<(), Error> {
+    sqlx::query("UPDATE public.rubrics SET title = NULL WHERE id = $1")
+        .bind(rubric_id)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+pub async fn destroy_rubric_if_unused(pool: &PgPool, rubric_id: i64, now: NaiveDateTime) -> Result<bool, Error> {
+    let unused: Option<bool> = sqlx::query_scalar(
+        "SELECT NOT COALESCE(public, false) AND NOT EXISTS(SELECT 1 FROM public.rubric_associations \
+           WHERE rubric_id = $1 AND workflow_state = 'active') \
+         FROM public.rubrics WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(rubric_id)
+    .fetch_optional(pool)
+    .await?;
+    if unused != Some(true) {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.rubrics SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(rubric_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM public.rubric_criteria WHERE rubric_id = $1")
+        .bind(rubric_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE public.content_tags SET workflow_state = 'deleted', updated_at = $2 \
+         WHERE content_type = 'Rubric' AND content_id = $1 \
+           AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted'",
+    )
+    .bind(rubric_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+
 pub async fn update_rubric_association_count(
     pool: &PgPool,
     rubric_id: i64,

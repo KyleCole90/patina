@@ -614,7 +614,8 @@ async fn replace_other_grading_associations(
         }
     }
     for rid in rubric_ids {
-        writes::update_rubric_association_count(pool, rid, now).await?;
+        writes::update_rubric_association_count(pool, rid, now).await.map_err(Fallback::after_write)?;
+        writes::destroy_rubric_if_unused(pool, rid, now).await.map_err(Fallback::after_write)?;
     }
     Ok(())
 }
@@ -1429,20 +1430,27 @@ async fn create_or_update(
 
     // Decide whether to build a brand new rubric or update existing
     let rubric_param = call.params.value("rubric");
-    if rubric_param.is_some_and(|p| value_to_bool(p.get("criteria_via_llm")))
+    // `Rubric#generate_criteria` hands `criteria_via_llm` to RubricLLMService
+    // when `Rubric.ai_rubrics_enabled?(context)`
+    let via_llm = rubric_param.is_some_and(|p| value_to_bool(p.get("criteria_via_llm")))
         && ct == "Course"
         && perm.course_feature_enabled(cid, "enhanced_rubrics").await?
-        && perm.course_feature_enabled(cid, "ai_rubrics").await?
-    {
-        // RubricLLMService invokes the configured rubric_create provider.
-        // Check before creating the shell rubric.
-        if assoc_target.as_ref().and_then(AssocTarget::assignment).is_none() {
-            return Err(Fallback::raised(
-                "RuntimeError",
-                "LLM generation is only available for rubrics associated with an Assignment".into(),
+        && perm.course_feature_enabled(cid, "ai_rubrics").await?;
+    const LLM_NEEDS_ASSIGNMENT: &str = "LLM generation is only available for rubrics associated with an Assignment";
+    if let (true, Some(r), Some(rparam)) = (via_llm, &existing_rubric, rubric_param) {
+        // `will_change_with_update?` runs first for a found rubric: unless the
+        // free-form flag changes, its `generate_criteria(params)` has no
+        // association object
+        let ff_changes = rparam
+            .get("free_form_criterion_comments")
+            .filter(|p| !matches!(p, Param::Null))
+            .is_some_and(|ff| r.free_form_criterion_comments.unwrap_or(false) != (ff.text() == Some("1")));
+        if !ff_changes {
+            return Err(crate::after_write::page_exception(
+                crate::after_write::RubyError { class: "RuntimeError", message: LLM_NEEDS_ASSIGNMENT.into() },
+                crate::page::error_pages::ErrorAt::new(ct, cid, Some("rubrics")),
             ));
         }
-        return Err(Fallback("rubric criteria_via_llm"));
     }
     let mut creating_new = existing_rubric.is_none();
     let mut original_rubric_id: Option<i64> = None;
@@ -1517,7 +1525,50 @@ async fn create_or_update(
     let mut generated_specs: Option<Vec<CriterionSpec>> = None;
 
     if let (Some(rparam), true) = (rubric_param, can_update_target) {
-        if creating_new {
+        if creating_new && via_llm {
+            // `update_with_association`: the free-form flag, then the shell's
+            // `without_versioning(&:save)` with no title; under test,
+            // `populate_rubric_title` names it for the course
+            let ff = rparam
+                .get("free_form_criterion_comments")
+                .filter(|p| !matches!(p, Param::Null))
+                .map(|p| p.text() == Some("1"));
+            let (course_locale, course_account): (Option<String>, i64) =
+                writes::course_locale_and_account(pool, cid).await.map_err(crate::api::raised::db_err)?;
+            let locale = crate::api::locale::infer(
+                &call.ctx,
+                crate::api::locale::Context::Course(course_locale.as_deref(), course_account),
+            )
+            .await?;
+            let test_title = crate::i18n::t(&locale, "rubric.context_name_rubric", "%{course_name} Rubric", &[("course_name", ctx.name())]);
+            let deduped = deduplicate_title(pool, ct, cid, &test_title, None).await?;
+            let shell = writes::insert_rubric(
+                pool,
+                &NewRubric {
+                    user_id: Some(user_id),
+                    rubric_id: original_rubric_id,
+                    context_id: cid,
+                    context_type: ct,
+                    context_code: &context_code,
+                    root_account_id,
+                    title: &deduped,
+                    data: None,
+                    points_possible: None,
+                    free_form_criterion_comments: ff,
+                    hide_score_total: None,
+                    hide_points: false,
+                    rating_order: "descending",
+                    button_display: "numeric",
+                    workflow_state: "active",
+                    now,
+                },
+            )
+            .await?;
+            if !call.ctx.app.test_mode {
+                writes::clear_rubric_title(pool, shell.id).await.map_err(Fallback::after_write)?;
+            }
+            existing_rubric = Some(shell);
+        } else if creating_new {
             // Insert initial shell row so we have an ID for `unique_item_id` (matches `without_versioning(&:save)`).
             let init_title = rparam
                 .get("title")
@@ -1549,6 +1600,19 @@ async fn create_or_update(
             )
             .await?;
             existing_rubric = Some(shell);
+        }
+        if via_llm {
+            // `RubricLLMService#generate_criteria_via_llm`, after a new
+            // rubric's shell save; OSS `CedarClient` has no `.conversation`
+            let err = if assoc_target.as_ref().and_then(AssocTarget::assignment).is_some() {
+                crate::after_write::RubyError {
+                    class: "NoMethodError",
+                    message: "undefined method 'conversation' for class CedarClient".into(),
+                }
+            } else {
+                crate::after_write::RubyError { class: "RuntimeError", message: LLM_NEEDS_ASSIGNMENT.into() }
+            };
+            return Err(crate::after_write::page_exception(err, crate::page::error_pages::ErrorAt::new(ct, cid, Some("rubrics"))));
         }
         let cur = existing_rubric.as_ref().unwrap();
         let (saved, criteria, outcome_ids) = match save_criteria(&call, &ctx, cur, rparam, ra_param, Some(user_id), creating_new)
@@ -2361,10 +2425,33 @@ pub(crate) struct AssociationDestroy {
     context_type: String,
     context_id: i64,
     assignment: Option<writes::RaDestroyAssignment>,
+    /// `assert_uniqueness`: the other grading associations it replaces
+    replaced: Vec<(i64, i64)>,
+    /// `update_assignment_points`: the rubric's points when they differ
+    points: Option<f64>,
 }
 
 impl AssociationDestroy {
+    /// For Assignment#destroy (quiz deletion). Rails folds the rubric's
+    /// points into the assignment's own destroy save there (one version,
+    /// no submission touch), which that caller doesn't model yet.
     pub(crate) async fn prepare(
+        pool: &canvas_db::PgPool,
+        assoc: &writes::RubricAssociationFullRow,
+        rubric: &writes::RubricFullRow,
+    ) -> Result<Self, Fallback> {
+        let plan = Self::plan(pool, assoc, rubric).await?;
+        if plan.points.is_some() {
+            return Err(Fallback("rubric_association destroy updates assignment points"));
+        }
+        if !plan.replaced.is_empty() {
+            return Err(Fallback("rubric_association destroy assert_uniqueness"));
+        }
+        Ok(plan)
+    }
+
+    /// `RubricAssociation#destroy`'s callbacks, resolved before the save.
+    pub(crate) async fn plan(
         pool: &canvas_db::PgPool,
         assoc: &writes::RubricAssociationFullRow,
         rubric: &writes::RubricFullRow,
@@ -2374,26 +2461,19 @@ impl AssociationDestroy {
         } else {
             None
         };
-        if let Some(a) = &asgn {
-            // `update_assignment_points` saves the assignment
-            if assoc.use_for_grading == Some(true)
-                && rubric.points_possible.is_some()
-                && a.points_possible != rubric.points_possible
-            {
-                return Err(Fallback("rubric_association destroy updates assignment points"));
-            }
-        }
-        if assoc.purpose == "grading"
-            && !writes::other_grading_rubric_associations(pool, &assoc.association_type, assoc.association_id, Some(assoc.id))
+        let points = asgn.as_ref().and_then(|a| {
+            rubric.points_possible.filter(|p| assoc.use_for_grading == Some(true) && a.points_possible != Some(*p))
+        });
+        let replaced = if assoc.purpose == "grading" {
+            writes::other_grading_rubric_associations(pool, &assoc.association_type, assoc.association_id, Some(assoc.id))
                 .await?
-                .is_empty()
-        {
-            return Err(Fallback("rubric_association destroy assert_uniqueness"));
-        }
+        } else {
+            vec![]
+        };
         Ok(Self {
             assoc_id: assoc.id, rubric_id: rubric.id,
             context_type: assoc.context_type.clone(), context_id: assoc.context_id,
-            assignment: asgn,
+            assignment: asgn, replaced, points,
         })
     }
 
@@ -2401,7 +2481,7 @@ impl AssociationDestroy {
         let pool = call.ctx.app.db.default_pool();
         let now = call.ctx.clock.now_naive();
         let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
-        let Self { assoc_id, rubric_id, context_type, context_id: cid, assignment: asgn } = self;
+        let Self { assoc_id, rubric_id, context_type, context_id: cid, assignment: asgn, replaced, points } = self;
         let ct = context_type.as_str();
         // Auditable assignment deletion audit event (`before_destroy :record_deletion_audit_event`)
         // plus `before_save :record_save_audit_event` inside `SoftDeletable#destroy`'s `save!`.
@@ -2409,27 +2489,23 @@ impl AssociationDestroy {
             .as_ref()
             .is_some_and(|a| a.anonymous_grading == Some(true) || a.moderated_grading == Some(true));
         if let (true, Some(a), Some(uid)) = (is_auditable, &asgn, me_id) {
-            let existing_rid = writes::assignment_active_grading_rubric_id(pool, a.id).await?;
-            writes::insert_rubric_audit_event(
-                pool,
-                a.id,
-                uid,
-                "rubric_deleted",
-                &json!({ "id": rubric_id }).to_string(),
-                now,
-            )
-            .await?;
-            let (save_ev, save_payload) = match existing_rid {
-                Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric_id] })),
-                None => ("rubric_created", json!({ "id": rubric_id })),
-            };
-            writes::insert_rubric_audit_event(pool, a.id, uid, save_ev, &save_payload.to_string(), now).await?;
+            SaveAudit::destroy(pool, a.id, uid, rubric_id, now).await?;
         }
         writes::ra_soft_delete(pool, assoc_id, now).await?;
+        if !replaced.is_empty() {
+            let perm = Perm::load(call, canvas_policy::enrollment_facts::GroupScope::default(), &OutcomesRubricsScope::default())
+                .await
+                .map_err(Fallback::after_write)?;
+            replace_other_grading_associations(&perm, pool, &replaced, rubric_id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
         if let Some(a) = &asgn {
             // `update_alignments` (deleted: no outcomes) and `touch_association`
             writes::sync_content_outcome_alignments(pool, "Assignment", a.id, ct, cid, root, &[], now).await?;
-            writes::update_assignment_points_and_touch(pool, a.id, None, now).await?;
+            writes::update_assignment_points_and_touch(pool, a.id, points, now)
+                .await
+                .map_err(Fallback::after_write)?;
         }
         writes::update_rubric_association_count(pool, rubric_id, now).await?;
         let count = writes::ra_active_grading_count_in_context(pool, rubric_id, ct, cid).await?;
@@ -2438,22 +2514,7 @@ impl AssociationDestroy {
                 let extra_auditable =
                     writes::rubric_auditable_assignment_ids_in_context(pool, rubric_id, ct, cid).await?;
                 for extra_aid in extra_auditable {
-                    let existing_rid = writes::assignment_active_grading_rubric_id(pool, extra_aid).await?;
-                    writes::insert_rubric_audit_event(
-                        pool,
-                        extra_aid,
-                        uid,
-                        "rubric_deleted",
-                        &json!({ "id": rubric_id }).to_string(),
-                        now,
-                    )
-                    .await?;
-                    let (save_ev, save_payload) = match existing_rid {
-                        Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric_id] })),
-                        None => ("rubric_created", json!({ "id": rubric_id })),
-                    };
-                    writes::insert_rubric_audit_event(pool, extra_aid, uid, save_ev, &save_payload.to_string(), now)
-                        .await?;
+                    SaveAudit::destroy(pool, extra_aid, uid, rubric_id, now).await?;
                 }
             }
             writes::destroy_rubric_for_context(pool, rubric_id, ct, cid, now).await?;
@@ -2490,54 +2551,8 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     if !perm.context_grants(&ctx, me, "manage_rubrics").await? {
         return Err(unauthorized_in(&ctx, None));
     }
-    let me_id = me.map(|u| u.0);
-    let asgn = if assoc.association_type == "Assignment" {
-        writes::ra_destroy_assignment(pool, assoc.association_id).await?
-    } else {
-        None
-    };
-    let replaced = if assoc.purpose == "grading" {
-        writes::other_grading_rubric_associations(pool, &assoc.association_type, assoc.association_id, Some(assoc.id))
-            .await?
-    } else {
-        vec![]
-    };
-    let now = call.ctx.clock.now_naive();
-    // Auditable assignment deletion audit event (`before_destroy :record_deletion_audit_event`)
-    // plus `before_save :record_save_audit_event` inside `SoftDeletable#destroy`'s `save!`.
-    let is_auditable = asgn
-        .as_ref()
-        .is_some_and(|a| a.anonymous_grading == Some(true) || a.moderated_grading == Some(true));
-    if let (true, Some(a), Some(uid)) = (is_auditable, &asgn, me_id) {
-        SaveAudit::destroy(pool, a.id, uid, rubric.id, now).await?;
-    }
-    writes::ra_soft_delete(pool, assoc.id, now).await?;
-    replace_other_grading_associations(&perm, pool, &replaced, rubric.id, now)
-        .await
-        .map_err(Fallback::after_write)?;
-    if let Some(a) = &asgn {
-        // `update_alignments` (deleted: no outcomes) and `touch_association`
-        let root = ctx.root_account_id(call.ctx.domain_root_account.id);
-        writes::sync_content_outcome_alignments(pool, "Assignment", a.id, ct, cid, root, &[], now).await?;
-        let points = rubric
-            .points_possible
-            .filter(|p| assoc.use_for_grading == Some(true) && a.points_possible != Some(*p));
-        writes::update_assignment_points_and_touch(pool, a.id, points, now)
-            .await
-            .map_err(Fallback::after_write)?;
-    }
-    writes::update_rubric_association_count(pool, rubric.id, now).await?;
-    let count = writes::ra_active_grading_count_in_context(pool, rubric.id, ct, cid).await?;
-    if !writes::ra_active_bookmark_exists(pool, rubric.id).await? && count == 0 {
-        if let Some(uid) = me_id {
-            let extra_auditable =
-                writes::rubric_auditable_assignment_ids_in_context(pool, rubric.id, ct, cid).await?;
-            for extra_aid in extra_auditable {
-                SaveAudit::destroy(pool, extra_aid, uid, rubric.id, now).await?;
-            }
-        }
-        writes::destroy_rubric_for_context(pool, rubric.id, ct, cid, now).await?;
-    }
+    let root = ctx.root_account_id(call.ctx.domain_root_account.id);
+    AssociationDestroy::plan(pool, &assoc, &rubric).await?.apply(&call, root).await?;
     let row = writes::find_rubric_association_in_context(pool, ct, cid, assoc.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
