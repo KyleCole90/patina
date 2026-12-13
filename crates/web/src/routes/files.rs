@@ -4856,7 +4856,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
 
 /// `Attachment#public_url` for a serializer that has already authorized
 /// its parent resource. No download request or delegated viewer is involved.
-pub(super) async fn attachment_public_url(call: &Call, att: &AttachmentRow) -> Result<String, Fallback> {
+pub(crate) async fn attachment_public_url(call: &Call, att: &AttachmentRow) -> Result<String, Fallback> {
     let mut scope = FilesScope::default();
     if let Some(root) = att.root_account_id {
         scope.accounts.push(AccountId(root));

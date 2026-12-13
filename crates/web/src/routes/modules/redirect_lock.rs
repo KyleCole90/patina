@@ -92,7 +92,7 @@ pub(super) async fn nobody_touches_on_unlock(
 }
 
 /// Enqueues `assignment.delay(run_at: unlock_at, singleton: ...).touch_assignment_and_submittable`.
-pub(super) async fn enqueue_touch_on_unlock(
+pub(crate) async fn enqueue_touch_on_unlock(
     call: &crate::api::Call,
     jobs: &[(i64, NaiveDateTime)],
 ) -> Result<(), Fallback> {

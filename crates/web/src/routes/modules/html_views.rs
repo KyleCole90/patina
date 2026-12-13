@@ -2083,7 +2083,7 @@ async fn resolve_module_show_setting(
     Ok(val.filter(|&v| v != 0))
 }
 
-async fn load_mod_perm_from_req<'a>(
+pub(crate) async fn load_mod_perm_from_req<'a>(
     req: &'a Req,
     shell: &Shell,
     course_id: i64,
@@ -2111,7 +2111,7 @@ async fn load_mod_perm_from_req<'a>(
     })
 }
 
-async fn visible_tags_for_course(
+pub(crate) async fn visible_tags_for_course(
     pool: &canvas_db::PgPool,
     perm: &mut ModPerm<'_>,
     course: &mdb::CourseRow,
@@ -2132,7 +2132,7 @@ async fn visible_tags_for_course(
     Ok(tags)
 }
 
-async fn build_module_file_details(
+pub(crate) async fn build_module_file_details(
     pool: &canvas_db::PgPool,
     visible_tags: &[mdb::ContentTagRow],
 ) -> Result<Value, Fallback> {
