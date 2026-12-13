@@ -6955,3 +6955,22 @@ pub async fn ensure_course_wiki_in_tx(
         .await?;
     Ok(wid)
 }
+
+/// `course.course_paces.find_each`: every pace (the association has no
+/// scope, so deleted ones too), by id.
+pub async fn course_pace_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.course_paces WHERE course_id = $1 ORDER BY id")
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// `wiki.wiki_pages.any? { |p| p.editing_roles == roles }` (every page,
+/// deleted ones included).
+pub async fn wiki_has_pages_with_roles(pool: &PgPool, wiki_id: i64, roles: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.wiki_pages WHERE wiki_id = $1 AND editing_roles = $2)")
+        .bind(wiki_id)
+        .bind(roles)
+        .fetch_one(pool)
+        .await
+}

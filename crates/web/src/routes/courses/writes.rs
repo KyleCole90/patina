@@ -285,9 +285,8 @@ async fn run_course_update(
 
     // `params[:offer]` sets `params[:course][:event] = :offer`
     let top_offer = params.has("offer") && param_to_bool(params.value("offer"))?;
-    if params.has("update_default_pages") {
-        return Err(Fallback("course update special top-level param"));
-    }
+    // `if params[:update_default_pages]`: any value but nil
+    let update_default_pages = params.value("update_default_pages").is_some_and(|v| !matches!(v, Param::Null));
     // `params.key?(:override_sis_stickiness) && !value_to_boolean(...)`:
     // `params_for_update.except(*@course.stuck_sis_fields)`
     let keep_stuck = params.has("override_sis_stickiness") && !param_to_bool(params.value("override_sis_stickiness"))?;
@@ -850,7 +849,16 @@ async fn run_course_update(
             fields.default_wiki_editing_roles = next;
         }
     }
-    // `update_default_pages` went to Rails at the top of this function
+    // `@course.wiki.update_default_wiki_page_roles(new, was || "teachers")`
+    // re-saves each page still on the old roles; those saves stay in Rails
+    let wiki_roles_was = course.default_wiki_editing_roles.clone().unwrap_or_else(|| "teachers".into());
+    if update_default_pages
+        && fields.default_wiki_editing_roles.as_deref() != Some(wiki_roles_was.as_str())
+        && let Some(wid) = course.wiki_id
+        && cdb::wiki_has_pages_with_roles(pool_early, wid, &wiki_roles_was).await?
+    {
+        return Err(Fallback("course update default wiki page roles"));
+    }
 
     // `sis_course_id` (API only) / `sis_source_id`
     if (api_req && cm.contains_key("sis_course_id")) || cm.contains_key("sis_source_id") {
@@ -1041,11 +1049,12 @@ async fn run_course_update(
     }
     let availability_changed = start_changed || end_changed || restrict_changed;
     let mut invalidate_enrollment_states = false;
-    if (availability_changed || (term_changed && term_param_sent))
-        && cdb::course_has_course_paces(pool, course.id).await?
-    {
-        return Err(Fallback("course update republish course paces"));
-    }
+    // `@course.course_paces.find_each(&:create_publish_progress)`, before the save
+    let republish_paces = if availability_changed || (term_changed && term_param_sent) {
+        cdb::course_pace_ids(pool, course.id).await?
+    } else {
+        Vec::new()
+    };
     if (restrict_changed || term_changed || (effective_restrict && (start_changed || end_changed)))
         && cdb::course_has_any_enrollments(pool, course.id).await?
     {
@@ -1282,8 +1291,21 @@ async fn run_course_update(
         }
     }
     // `can_sync_with_homeroom?` after the save starts the homeroom sync job
-    if fields.sync_enrollments_from_homeroom {
-        return Err(Fallback("course update complex field homeroom"));
+    // and re-saves the course from the homeroom's dates
+    if fields.sync_enrollments_from_homeroom && !fields.homeroom_course && course.sis_batch_id.is_none() {
+        let linked = match fields.homeroom_course_id {
+            Some(hid) => cdb::course_by_id(pool, hid).await?,
+            None => None,
+        };
+        if linked.is_some_and(|h| h.homeroom_course && h.workflow_state != "deleted") {
+            let account = course.account_id;
+            let k5 = perm
+                .ask(|p| p.inherited_setting(AccountId(account), "enable_as_k5_account", false).0)
+                .await?;
+            if k5 {
+                return Err(Fallback("course update homeroom sync"));
+            }
+        }
     }
     if cm.contains_key("indexed") && can_manage_visibility {
         let b = param_to_bool(cm.get("indexed"))?;
@@ -1590,6 +1612,10 @@ async fn run_course_update(
             json!([{ "attribute": "locale", "message": "is not included in the list", "type": "inclusion" }]),
         );
     }
+    if !errors.is_empty() && !republish_paces.is_empty() {
+        // Rails queued the publish jobs before the save failed
+        return Err(Fallback("course update republish course paces then fail"));
+    }
     if !errors.is_empty() {
         if !api_req && !accept_json {
             return render_web_update_redirect(
@@ -1621,6 +1647,7 @@ async fn run_course_update(
     // `Course.settings_options` whose raw stored value changed, in order
     let settings_keys = super::settings::COURSE_SETTINGS_ORDER;
     audit_changes.retain(|k, _| !settings_keys.contains(&k.as_str()));
+    order_by_assignment(&mut audit_changes, cm, api_req);
     for key in settings_keys {
         let old_v = super::settings::yaml_to_json(get_yaml_val(&old_entries, key));
         let new_v = super::settings::yaml_to_json(get_yaml_val(&yaml_entries, key));
@@ -1717,6 +1744,22 @@ async fn run_course_update(
         apply_blueprint(&mut tx, &course, bp, now).await?;
     }
 
+    if !republish_paces.is_empty() {
+        let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+        let interval: i64 = canvas_db::settings::get(pool, "course_pace_publish_interval")
+            .await
+            .map_err(Fallback::after_write)?
+            .map_or(300, |s| crate::api::paginate::ruby_to_i(&s));
+        let run_at = now + chrono::TimeDelta::seconds(interval);
+        for &pace_id in &republish_paces {
+            let progress = progress::create(&mut tx, "course_pace_publish", "CoursePace", pace_id, None, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            crate::routes::pacing::run_publish_progress(&mut tx, shard, &progress, pace_id, None, run_at, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
     let nothing_changed = {
         let mut f = fields.clone();
         f.updated_at = unchanged_fields.updated_at;
@@ -1744,6 +1787,13 @@ async fn run_course_update(
             .map_err(Fallback::after_write)?;
     }
 
+    if update_default_pages {
+        // `@course.wiki` creates the wiki it reads the pages from
+        let name = fields.name.as_deref().unwrap_or("");
+        cdb::ensure_course_wiki_in_tx(&mut tx, course.id, name, course.root_account_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     remove_empty_changes(&mut audit_changes);
     if !audit_changes.is_empty() {
         // ActiveSupport JSON escapes HTML entities
@@ -3988,6 +4038,40 @@ fn set_course_setting(yaml_entries: &mut Vec<(YamlVal, YamlVal)>, key: &str, val
         }
     } else if let Some(v) = val {
         yaml_entries.push((YamlVal::Symbol(key.to_string()), v));
+    }
+}
+
+/// `@course.changes` lists the columns `@course.attributes = params_for_update`
+/// sets in the request's param order (the API's `end_at`, moved to
+/// `conclude_at`, goes last). Columns the action assigns itself, before
+/// that, keep their places.
+fn order_by_assignment(changes: &mut Map<String, Value>, cm: &indexmap::IndexMap<String, Param>, api_req: bool) {
+    const EXPLICIT: &[&str] = &[
+        "account_id", "root_account_id", "enrollment_term_id", "grading_standard_id", "storage_quota",
+        "group_weighting_scheme", "sis_source_id", "sis_course_id", "syllabus_body",
+    ];
+    let position = |k: &str| -> Option<usize> {
+        if EXPLICIT.contains(&k) {
+            return None;
+        }
+        if k == "conclude_at" && api_req && cm.contains_key("end_at") {
+            return Some(usize::MAX);
+        }
+        cm.get_index_of(k)
+    };
+    let keys: Vec<String> = changes.keys().cloned().collect();
+    let slots: Vec<usize> = (0..keys.len()).filter(|&i| position(&keys[i]).is_some()).collect();
+    let mut assigned: Vec<&String> = slots.iter().map(|&i| &keys[i]).collect();
+    assigned.sort_by_key(|k| position(k));
+    let mut order = keys.clone();
+    for (slot, key) in slots.iter().zip(assigned) {
+        order[*slot] = key.clone();
+    }
+    let mut old = std::mem::take(changes);
+    for k in order {
+        if let Some(v) = old.remove(&k) {
+            changes.insert(k, v);
+        }
     }
 }
 

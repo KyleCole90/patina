@@ -205,7 +205,20 @@ pc = root.courses.create!(name: "Paces", workflow_state: "available")
 pc.enroll_teacher(teacher, enrollment_state: "active")
 pc.update!(enable_course_paces: true)
 
+pc.course_paces.create!(workflow_state: "active")
+pc.course_paces.create!(workflow_state: "deleted")
+wk = root.courses.create!(name: "Wiki Roles", workflow_state: "available")
+wk.enroll_teacher(teacher, enrollment_state: "active")
+wk.wiki_pages.create!(title: "P1", editing_roles: "teachers")
+wk2 = root.courses.create!(name: "Wiki Other", workflow_state: "available")
+wk2.enroll_teacher(teacher, enrollment_state: "active")
+wk2.wiki_pages.create!(title: "P2", editing_roles: "teachers,students")
+hr = root.courses.create!(name: "Homeroom", workflow_state: "available")
+hr.update!(homeroom_course: true)
+hr.enroll_teacher(teacher, enrollment_state: "active")
+
 puts({
+  wk: wk.id, wk2: wk2.id, hr: hr.id,
   bn: bn.id, tcs: tcs, pc: pc.id,
   lk: lk.id, lk_topics: lk_topics.map(&:id), lk_asgs: lk_asgs.map(&:id), lk_soon: lk_soon.id, lk_far: lk_far.id, lk_over: lk_over.id,
   st: st.id, sq: sq.id, st_img: st_img.id, st_gone: st_gone.id, st_att: st_att.id, md: md.id, md_att: md_att.id,

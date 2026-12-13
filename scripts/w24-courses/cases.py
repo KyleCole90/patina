@@ -86,6 +86,18 @@ def writes(s):
                        ("image both", {"course[image_url]": "u", "course[image_id]": str(s["st_img"])}),
                        ("image url", {"course[image_url]": "https://example.org/x.png"})]:
         out.append(j("admin update " + name, up, "admin", "PUT", form))
+    for name, form in [
+        ("dates", {"course[start_at]": "2026-03-01T00:00:00Z", "course[restrict_enrollments_to_course_dates]": "true"}),
+        ("dates bad", {"course[start_at]": "2026-03-01T00:00:00Z", "course[restrict_enrollments_to_course_dates]": "true",
+                       "course[course_color]": "zz"}),
+    ]:
+        out.append(j("update paces " + name, f"/api/v1/courses/{pc}", "teacher", "PUT", form))
+    for cid in ["wk", "wk2", "st"]:
+        for roles in ["teachers,students", "teachers"]:
+            out.append(j(f"update default pages {cid} {roles}", f"/api/v1/courses/{s[cid]}", "teacher", "PUT",
+                         {"course[default_wiki_editing_roles]": roles, "update_default_pages": "0"}))
+    out.append(j("update homeroom sync", up, "teacher", "PUT",
+                 {"course[sync_enrollments_from_homeroom]": "true", "course[homeroom_course_id]": str(s["hr"])}))
     out.append(j("update paces off", f"/api/v1/courses/{pc}", "teacher", "PUT", {"course[enable_course_paces]": "false"}))
     out.append(j("update image student", up, "student", "PUT", {"course[image_id]": str(s["st_img"])}))
     out.append(j("update image logged out", up, None, "PUT", {"course[image_id]": str(s["st_img"])}))
