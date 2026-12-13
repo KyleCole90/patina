@@ -3,7 +3,6 @@
 //! `AuthenticationMethods::InstAccessToken` (`lib/authentication_methods/inst_access_token.rb`).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
@@ -114,15 +113,6 @@ async fn load_config(pool: Option<&PgPool>, test_mode: bool) -> Option<Arc<InstA
     built
 }
 
-fn canvas_root() -> PathBuf {
-    PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()))
-}
-
-fn load_yaml_file(path: &std::path::Path) -> Option<Yaml> {
-    let text = std::fs::read_to_string(path).ok()?;
-    YamlLoader::load_from_str(&text).ok()?.into_iter().next()
-}
-
 /// Loads `Rails.application.credentials.inst_access_signature`:
 /// `config/credentials.<env>.yml` (in test) merged with `Canvas::Vault.read("<kv_mount>/data/secrets")[:data]`.
 fn load_credentials_section(test_mode: bool) -> Option<Yaml> {
@@ -145,54 +135,10 @@ pub(crate) fn vault_over_http(root: &std::path::Path, test_mode: bool) -> bool {
     addr.is_some_and(|a| a != "file")
 }
 
-/// `Rails.application.credentials.<key>` from the sources this port reads:
-/// `config/credentials.<env>.yml` (in test) and a file-backed Vault.
+/// `Rails.application.credentials.<key>` ([`crate::vault::credential`]);
+/// `None` where loading them raised.
 pub(crate) fn credentials_section(key: &str, test_mode: bool) -> Option<Yaml> {
-    let root = canvas_root();
-    let env = dynamic_settings::rails_env(test_mode);
-    let mut conf: Option<Yaml> = None;
-
-    if env == "test"
-        && let Some(doc) = load_yaml_file(&root.join(format!("config/credentials.{env}.yml")))
-    {
-        let sec = &doc[key];
-        if !sec.is_badvalue() && !sec.is_null() {
-            conf = Some(sec.clone());
-        }
-    }
-
-    // Check file-backed Vault (`config/vault.yml` absent or addr nil/"file" -> `config/vault_contents.yml`).
-    let vault_cfg = load_yaml_file(&root.join("config/vault.yml")).and_then(|d| {
-        let s = d[env.as_str()].clone();
-        (!s.is_badvalue() && !s.is_null()).then_some(s)
-    });
-    let kv_mount = vault_cfg
-        .as_ref()
-        .and_then(|c| c["kv_mount"].as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("app-canvas");
-    let addr = vault_cfg
-        .as_ref()
-        .and_then(|c| {
-            c["addr_path"]
-                .as_str()
-                .and_then(|p| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()))
-                .or_else(|| c["addr"].as_str().map(str::to_string))
-        })
-        .or_else(|| std::env::var("VAULT_ADDR").ok().filter(|s| !s.is_empty()));
-
-    if addr.is_none() || addr.as_deref() == Some("file") {
-        let key_path = format!("{kv_mount}/data/secrets");
-        if let Some(vc) = load_yaml_file(&root.join("config/vault_contents.yml")) {
-            let env_sec = &vc[env.as_str()];
-            let vault_sec = &env_sec[key_path.as_str()]["data"][key];
-            if !vault_sec.is_badvalue() && !vault_sec.is_null() {
-                conf = Some(vault_sec.clone());
-            }
-        }
-    }
-
-    conf
+    crate::vault::credential(key, test_mode).ok().flatten()
 }
 
 async fn build_config(pool: Option<&PgPool>, test_mode: bool) -> Option<InstAccessConfig> {

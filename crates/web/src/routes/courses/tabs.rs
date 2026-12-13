@@ -184,6 +184,7 @@ async fn user_tabs_action(
         tabs.push(Tab {
             id: TabId::Tool(t.tool_id),
             label: t.label,
+            raw_label: t.raw_label,
             css_class: format!("context_external_tool_{}", t.tool_id),
             href,
             target: t.blank.then(|| "_blank".to_string()),
@@ -520,6 +521,7 @@ async fn account_tabs_action(
             .any(|p| rights[p]),
         eportfolios_deprecated: root_settings.get("enable_eportfolios").and_then(|v| v.as_bool()) == Some(true)
             && flag_enabled(&call, ContextRef::Account(root), "eportfolio_deprecation_notice").await?,
+        release_notes: false,
         tools,
     };
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
@@ -1018,7 +1020,7 @@ fn tab_to_json(
         tab.visibility.as_deref().unwrap_or("public")
     };
     m.insert("visibility".into(), json!(vis));
-    m.insert("label".into(), json!(tab.label));
+    m.insert("label".into(), tab.raw_label.clone().unwrap_or_else(|| json!(tab.label)));
     m.insert("type".into(), json!(if tab.external { "external" } else { "internal" }));
     if tab.external {
         if let TabId::Tool(tool_id) = tab.id {

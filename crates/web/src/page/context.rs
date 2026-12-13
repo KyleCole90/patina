@@ -4,6 +4,7 @@
 //! rights with `can`, and hands its [`Page`] to `page` for the tabs, crumbs
 //! and context `ENV`. See rust/docs/page-shell.md.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use canvas_db::feature_flags::ContextRef;
@@ -293,7 +294,12 @@ impl CourseShell {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
-        // `Course.active`; other root accounts only for handlers that opt in
+        // `get_context`: `Course.active` unless the request has an access token
+        let token = matches!(req.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Token(_)));
+        if course.workflow_state == "deleted" && !token {
+            return Err(Fallback::NOT_FOUND);
+        }
+        // other root accounts only for handlers that opt in
         if course.workflow_state == "deleted" || (!any_root && course.root_account_id != shell.root.id) {
             return Err(Fallback("course state or root"));
         }
@@ -371,7 +377,8 @@ impl CourseShell {
         };
         let analytics_2 = gate.analytics;
         let granted = |p: &str| canvas_policy::facts::Course::right(p).is_some_and(|r| rights[r]);
-        let mut tools = tool_tabs(&shell.tools, "course_navigation", gate.clone(), &shell.locale, false, granted, in_chain)?;
+        let mut tools = tool_tabs(&shell.tools, "course_navigation", gate.clone(), &shell.locale, false, granted, in_chain)
+            .map_err(raised_in_layout)?;
         if !borderless {
             tools.extend(lti2_tabs(pool, "Course", id, &account_chain, "course_navigation").await?);
         }
@@ -388,7 +395,7 @@ impl CourseShell {
             in_chain(t) && t.placements.iter().any(|p| p == "conference_selection")
                 && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
         });
-        content.smart_search = flags.get(ctx, "smart_search").await? && bedrock_client_present()?;
+        content.smart_search = flags.get(ctx, "smart_search").await? && bedrock_client_present(req).await?;
         content.youtube_migration = flags.get(ctx, "youtube_migration").await? && shell.tools.iter().any(|t| {
             in_chain(t) && t.domain.as_deref() == Some("arc.instructure.com")
                 && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
@@ -765,8 +772,9 @@ impl AccountShell {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let account = db::account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
-        if account.workflow_state != "active" {
-            return Err(Fallback("account state"));
+        // `get_context`'s `Account.active` (a page never sends `account[event]=restore`)
+        if account.workflow_state == "deleted" {
+            return Err(Fallback::NOT_FOUND);
         }
         let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
         if (!any_root && root != shell.root.id) || (id == shell.site_admin) != site_admin {
@@ -816,7 +824,8 @@ impl AccountShell {
             analytics: flags.get(ctx, "admin_analytics").await?,
         };
         let granted = |p: &str| canvas_policy::facts::Account::right(p).is_some_and(|r| rights[r]);
-        let mut tools = tool_tabs(&shell.tools, "account_navigation", gate.clone(), &shell.locale, !is_root, granted, in_chain)?;
+        let mut tools = tool_tabs(&shell.tools, "account_navigation", gate.clone(), &shell.locale, !is_root, granted, in_chain)
+            .map_err(raised_in_layout)?;
         if !borderless {
             tools.extend(lti2_tabs(pool, "Account", id, &account_chain, "account_navigation").await?);
         }
@@ -848,6 +857,7 @@ impl AccountShell {
                 .iter()
                 .any(|p| manageable(&facts, &flags, id, is_root, p) && can(p)),
             eportfolios_deprecated,
+            release_notes: site_admin && crate::release_note::enabled(&req.ctx).await,
             tools,
         };
         let links = if flags.get(rootc, "nav_menu_links").await? {
@@ -873,10 +883,8 @@ impl AccountShell {
         let mut crumb_ids = vec![];
         if !is_root {
             let mut readable: Vec<(i64, String)> = vec![];
-            for &aid in &account_chain {
-                let Some(acc) = facts.accounts.get(&AccountId(aid)) else {
-                    return Err(Fallback("sub-account ancestor facts"));
-                };
+            // `load` adds every scope account's parent chain
+            for (aid, acc) in account_chain.iter().filter_map(|&aid| Some((aid, facts.accounts.get(&AccountId(aid))?))) {
                 let can_read = if aid == id {
                     can("read")
                 } else {
@@ -1084,23 +1092,24 @@ impl GroupShell {
         extra: &[&'static str],
         any_root: bool,
     ) -> Result<GroupShell, Fallback> {
+        // `Group#time_zone` (`delegate :time_zone, to: :context`) with no context row
+        let context_nil = || {
+            Fallback::raised("Module::DelegationError", "Group#time_zone delegated to context.time_zone, but context is nil".into())
+        };
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
-        let group = db::group(pool, id).await?.ok_or(Fallback("group row"))?;
-        if group.workflow_state == "deleted" || (!any_root && group.root_account_id != shell.root.id) {
-            return Err(Fallback("group state or root"));
+        // `get_context`'s `Group.active`
+        let group = db::group(pool, id).await?.filter(|g| g.workflow_state != "deleted").ok_or(Fallback::NOT_FOUND)?;
+        if !any_root && group.root_account_id != shell.root.id {
+            return Err(Fallback("group outside the domain root"));
         }
         // `Group#time_zone` delegates to the group's context
         let time_zone;
         let (parent_course, parent_account, account_id, parent_ctx_ref, parent_crumb) =
             match group.context_type.as_str() {
                 "Course" => {
-                    let c = db::course(pool, group.context_id)
-                        .await?
-                        .ok_or(Fallback("group parent course"))?;
-                    if c.workflow_state == "deleted" {
-                        return Err(Fallback("group parent course state"));
-                    }
+                    // a deleted course is still the group's context
+                    let c = db::course(pool, group.context_id).await?.ok_or_else(context_nil)?;
                     time_zone = course_time_zone(pool, shell, c.time_zone.as_deref(), c.root_account_id).await?;
                     let crumb = Crumb::link(
                         c.course_code.clone().unwrap_or_default(),
@@ -1111,12 +1120,7 @@ impl GroupShell {
                     (Some(c), None, aid, cref, Some(crumb))
                 }
                 "Account" => {
-                    let a = db::account(pool, group.context_id)
-                        .await?
-                        .ok_or(Fallback("group parent account"))?;
-                    if a.workflow_state != "active" {
-                        return Err(Fallback("group parent account state"));
-                    }
+                    let a = db::account(pool, group.context_id).await?.ok_or_else(context_nil)?;
                     let a_root = a.root_account_id.filter(|&r| r != 0).unwrap_or(a.id);
                     time_zone = account_time_zone(pool, shell, a.default_time_zone.as_deref(), a_root == a.id, a_root).await?;
                     let crumb = Crumb::link(
@@ -1127,7 +1131,8 @@ impl GroupShell {
                     let cref = ContextRef::Account(a.id);
                     (None, Some(a), aid, cref, Some(crumb))
                 }
-                _ => return Err(Fallback("group parent context")),
+                // `belongs_to :context` only allows a course or an account
+                _ => return Err(context_nil()),
             };
         super::layout::preflight_zone(&time_zone)?;
 
@@ -1158,7 +1163,7 @@ impl GroupShell {
             },
         )
         .await?;
-        let pg = facts.group_facts.groups.get(&id).ok_or(Fallback("group facts"))?;
+        let pg = facts.group_facts.groups.get(&id).ok_or(Fallback::NOT_FOUND)?;
 
         let env = flag_env(req, shell);
         let mut flags = Flags::new(&env).await?;
@@ -1548,54 +1553,94 @@ impl<'a> ToolSettings<'a> {
         self.placement_value(k).filter(truthy).or_else(|| self.s.get(k).filter(truthy))
     }
 
-    pub(super) fn str(&self, k: &str) -> Result<Option<&str>, Fallback> {
-        match self.get(k) {
+    /// A string setting, for a key the caller only compares (`visibility`
+    /// is validated to a string; others just don't match).
+    pub(super) fn str(&self, k: &str) -> Option<&str> {
+        self.get(k).and_then(Yaml::as_str)
+    }
+
+    /// `extension_setting(placement, :required_permissions)`, which callers
+    /// `split(",")`.
+    pub(super) fn required_permissions(&self) -> Result<Option<&str>, Fallback> {
+        match self.get("required_permissions") {
             None => Ok(None),
             Some(Yaml::String(v)) => Ok(Some(v)),
-            Some(_) => Err(Fallback("tool setting not a string")),
+            Some(v) => Err(Fallback::raised("NoMethodError", super::ruby_yaml::no_method("split", v))),
         }
     }
 
-    /// `labels[lang] || labels[lang.split("-").first]` of a `labels` hash.
-    fn label_in(labels: Option<&Yaml>, lang: &str) -> Result<Option<String>, Fallback> {
-        let Some(Yaml::Hash(h)) = labels else {
-            return match labels {
-                None | Some(Yaml::Null) => Ok(None),
-                Some(_) => Err(Fallback("tool labels not a hash")),
-            };
+    /// `value[key]` for a Ruby value read from the settings: `None` for nil.
+    fn index<'y>(v: &'y Yaml, key: &str, symbol: bool) -> Result<Option<Cow<'y, Yaml>>, Fallback> {
+        match v {
+            Yaml::Null | Yaml::BadValue => Ok(None),
+            Yaml::Hash(h) => {
+                let found = if symbol {
+                    h.get(&Yaml::String(format!(":{key}"))).or_else(|| h.get(&Yaml::String(key.into())))
+                } else {
+                    h.get(&Yaml::String(key.into()))
+                };
+                Ok(found.map(Cow::Borrowed))
+            }
+            // `String#[](str)`: the substring when it occurs
+            Yaml::String(s) if !symbol => Ok(s.contains(key).then(|| Cow::Owned(Yaml::String(key.into())))),
+            Yaml::String(_) | Yaml::Integer(_) | Yaml::Array(_) => Err(Fallback::raised(
+                "TypeError",
+                format!("no implicit conversion of {} into Integer", if symbol { "Symbol" } else { "String" }),
+            )),
+            other => Err(Fallback::raised("NoMethodError", super::ruby_yaml::no_method("[]", other))),
+        }
+    }
+
+    /// `(labels && labels[lang]) || (labels && labels[lang.split("-").first])`.
+    fn label_in(labels: Option<&Yaml>, lang: &str) -> Result<Option<Yaml>, Fallback> {
+        let Some(labels) = labels.filter(|v| !matches!(v, Yaml::Null | Yaml::Boolean(false))) else {
+            return Ok(None);
         };
         for l in [lang, lang.split('-').next().unwrap_or(lang)] {
-            match h.get(&Yaml::String(l.into())) {
-                None | Some(Yaml::Null) | Some(Yaml::Boolean(false)) => {}
-                Some(Yaml::String(v)) => return Ok(Some(v.clone())),
-                Some(_) => return Err(Fallback("tool label not a string")),
+            match Self::index(labels, l, false)?.as_deref() {
+                None | Some(Yaml::Null | Yaml::Boolean(false)) => {}
+                Some(v) => return Ok(Some(v.clone())),
             }
         }
         Ok(None)
     }
 
-    /// `ContextExternalTool#label_for(placement, lang)`.
-    pub(super) fn label(&self, lang: &str) -> Result<String, Fallback> {
-        let present = |v: Option<&Yaml>| match v {
-            Some(Yaml::String(t)) if !t.trim().is_empty() => Ok(Some(t.clone())),
-            None | Some(Yaml::Null) | Some(Yaml::String(_)) => Ok(None),
-            Some(_) => Err(Fallback("tool text not a string")),
+    /// `ContextExternalTool#label_for(placement, lang)`: the settings'
+    /// value, which need not be a String.
+    pub(super) fn label(&self, lang: &str) -> Result<Yaml, Fallback> {
+        let present = |v: Option<&Yaml>| v.and_then(super::ruby_yaml::presence).cloned();
+        // `settings[key] && settings[key][:labels]`
+        let placement = self.s.get(self.placement).filter(|v| !matches!(v, Yaml::Null | Yaml::Boolean(false)));
+        let labels = match placement {
+            Some(p) => Self::index(p, "labels", true)?,
+            None => None,
         };
-        let key = |k: &str| self.placement_value(k);
-        if let Some(l) = Self::label_in(key("labels"), lang)? {
+        if let Some(l) = Self::label_in(labels.as_deref(), lang)? {
             return Ok(l);
         }
-        if let Some(t) = present(key("text"))? {
+        // `settings.dig(key, :text)`: `dig` raises on a value without `dig`
+        let text = match placement {
+            Some(Yaml::Hash(_)) => Self::index(placement.unwrap(), "text", true)?,
+            Some(Yaml::Array(_)) => {
+                return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+            }
+            Some(_) => {
+                let class = super::ruby_yaml::class_name(placement.unwrap());
+                return Err(Fallback::raised("TypeError", format!("{class} does not have #dig method")));
+            }
+            None => None,
+        };
+        if let Some(t) = present(text.as_deref()) {
             return Ok(t);
         }
         // `default_label`
         if let Some(l) = Self::label_in(self.s.get("labels"), lang)? {
             return Ok(l);
         }
-        if let Some(t) = present(self.s.get("text"))? {
+        if let Some(t) = present(self.s.get("text")) {
             return Ok(t);
         }
-        Ok(self.tool.name.clone())
+        Ok(Yaml::String(self.tool.name.clone()))
     }
 }
 
@@ -1604,7 +1649,7 @@ impl<'a> ToolSettings<'a> {
 pub(crate) fn tool_permissions<M: Model>(tools: &[NavTool], placement: &str, scope: impl Fn(&NavTool) -> bool) -> Vec<&'static str> {
     let mut out = vec![];
     for t in tools.iter().filter(|t| scope(t) && t.placements.iter().any(|p| p == placement)) {
-        if let Ok(Some(perms)) = ToolSettings::new(t, placement).str("required_permissions") {
+        if let Ok(Some(perms)) = ToolSettings::new(t, placement).required_permissions() {
             out.extend(perms.split(',').filter_map(M::right));
         }
     }
@@ -1623,6 +1668,13 @@ impl ToolScope<'_> {
         (t.context_type == "Course" && Some(t.context_id) == self.course)
             || (t.context_type == "Account" && self.chain.contains(&t.context_id))
     }
+}
+
+/// A tool whose settings raise while its tab is listed. Rails lists the
+/// tabs as the layout renders, after the action's writes; a page shell
+/// lists them before the action runs, so Rails answers the request.
+pub(super) fn raised_in_layout(f: Fallback) -> Fallback {
+    if f.0 == Fallback::RAISED.0 { Fallback("tool tab settings that raise in the layout") } else { f }
 }
 
 /// The rights `required_permissions` names on the scope's `placement`
@@ -1685,7 +1737,7 @@ pub(crate) fn tool_tabs(
         }
         let ts = ToolSettings::new(t, placement);
         // `permission_given?`: every comma-separated right (no trimming)
-        if let Some(perms) = ts.str("required_permissions")? {
+        if let Some(perms) = ts.required_permissions()? {
             if !perms.split(',').all(&granted) {
                 continue;
             }
@@ -1702,12 +1754,14 @@ pub(crate) fn tool_tabs(
                 continue;
             }
         }
+        let label = ts.label(locale)?;
         out.push(ToolTab {
             tool_id: t.id,
-            label: ts.label(locale)?,
-            visibility: ts.str("visibility")?.map(str::to_string),
-            hidden: ts.str("default")? == Some("disabled"),
-            blank: ts.str("windowTarget")? == Some("_blank"),
+            label: super::ruby_yaml::to_s(&label),
+            raw_label: (!matches!(label, Yaml::String(_))).then(|| super::ruby_yaml::as_json(&label)),
+            visibility: ts.str("visibility").map(str::to_string),
+            hidden: ts.str("default") == Some("disabled"),
+            blank: ts.str("windowTarget") == Some("_blank"),
             lti2: false,
         });
     }
@@ -1742,7 +1796,7 @@ pub async fn sis_grade_export_enabled(req: &Req, shell: &Shell, course_id: Optio
     let pool = req.ctx.app.db.default_pool();
     let root_first: Vec<i64> =
         canvas_db::page_env_store::account_chain_settings(pool, account_id).await?.iter().map(|a| a.id).collect();
-    let root = *root_first.first().ok_or(Fallback("account chain"))?;
+    let root = *root_first.first().ok_or_else(|| Fallback::nil_method("account_chain"))?;
     let tools: Vec<&NavTool> = shell
         .tools
         .iter()
@@ -1782,7 +1836,7 @@ async fn lti2_tabs(
     let apps = db::lti2_nav_apps(pool, context_type, id, account_chain, placement, false).await?;
     Ok(apps
         .into_iter()
-        .map(|(mh, label)| ToolTab { tool_id: mh, label, visibility: None, hidden: false, blank: false, lti2: true })
+        .map(|(mh, label)| ToolTab { tool_id: mh, label, raw_label: None, visibility: None, hidden: false, blank: false, lti2: true })
         .collect())
 }
 
@@ -1904,7 +1958,8 @@ async fn blueprint_ui(
         "course": this,
     });
     if is_master {
-        let account = facts.accounts.get(&AccountId(course.account_id)).ok_or(Fallback("course account facts"))?;
+        // the course load's scope has the course's account
+        let account = &facts.accounts[&AccountId(course.account_id)];
         let can_manage = flags.rights(facts, account, me, &["manage_master_courses"], now).await?["manage_master_courses"];
         let pairs = |rows: Vec<(i64, Option<String>)>| -> Vec<serde_json::Value> {
             rows.into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect()
@@ -1967,16 +2022,16 @@ mod tests {
     #[test]
     fn tool_label_follows_label_for() {
         let symbol = nav_tool(3, "---\n:course_navigation:\n  :text: Label\n", &["course_navigation"]);
-        assert_eq!(ToolSettings::new(&symbol, "course_navigation").label("en").unwrap(), "Label");
+        assert_eq!(ToolSettings::new(&symbol, "course_navigation").label("en").unwrap().as_str(), Some("Label"));
         let t = nav_tool(1, "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess\ntext: Top\nlabels:\n  es: Arriba\ncourse_navigation: !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n  text: ' '\n  labels:\n    en: Course EN\n", &["course_navigation"]);
         let ts = ToolSettings::new(&t, "course_navigation");
-        assert_eq!(ts.label("en").unwrap(), "Course EN");
-        assert_eq!(ts.label("en-GB").unwrap(), "Course EN");
+        assert_eq!(ts.label("en").unwrap().as_str(), Some("Course EN"));
+        assert_eq!(ts.label("en-GB").unwrap().as_str(), Some("Course EN"));
         // a blank placement text falls through to the tool's labels, then text
-        assert_eq!(ts.label("es").unwrap(), "Arriba");
-        assert_eq!(ts.label("fr").unwrap(), "Top");
+        assert_eq!(ts.label("es").unwrap().as_str(), Some("Arriba"));
+        assert_eq!(ts.label("fr").unwrap().as_str(), Some("Top"));
         let bare = nav_tool(2, "--- {}\n", &["course_navigation"]);
-        assert_eq!(ToolSettings::new(&bare, "course_navigation").label("en").unwrap(), "Tool 2");
+        assert_eq!(ToolSettings::new(&bare, "course_navigation").label("en").unwrap().as_str(), Some("Tool 2"));
     }
 
     #[test]
@@ -2033,35 +2088,28 @@ mod tests {
 
 }
 
-/// `SmartSearch.bedrock_client.present?`: credentials from `bedrock.yml`'s
-/// vault path, else the `bedrock_creds` Rails credential (the unencrypted
-/// `credentials.test.yml` only under `Rails.env.test?`). A vault path or an
-/// encrypted credentials file is read the way only Rails can, so it falls back.
-fn bedrock_client_present() -> Result<bool, Fallback> {
-    static PRESENT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let found = *PRESENT.get_or_init(|| {
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        let read = |name: &str| std::fs::read_to_string(format!("{root}/config/{name}")).ok();
-        let bedrock_yml = read("dynamic_settings.yml")
-            .unwrap_or_default()
-            .lines()
-            .any(|l| !l.trim_start().starts_with('#') && l.contains("bedrock.yml"));
-        let encrypted = std::path::Path::new(&format!("{root}/config/credentials.yml.enc")).exists();
-        if bedrock_yml || encrypted {
-            return None;
-        }
-        let env = std::env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
-        if env != "test" {
-            return Some(false);
-        }
-        let Some(raw) = read("credentials.test.yml") else { return Some(false) };
-        let docs = yaml_rust2::YamlLoader::load_from_str(&raw).ok()?;
-        let creds = docs.first().map(|d| &d["bedrock_creds"]);
-        Some(creds.is_some_and(|c| {
-            !c["aws_access_key_id"].is_badvalue() && !c["aws_secret_access_key"].is_badvalue()
-        }))
-    });
-    found.ok_or(Fallback("smart_search bedrock credentials"))
+/// `SmartSearch.bedrock_client.present?`: `Canvas::AwsCredentialProvider`
+/// over `bedrock.yml`'s vault path, else the `bedrock_creds` credential.
+async fn bedrock_client_present(req: &Req) -> Result<bool, Fallback> {
+    let test = req.ctx.app.test_mode;
+    let raw = crate::dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(req.ctx.app.db.default_pool()), test, "bedrock.yml")
+        .await;
+    let settings = raw
+        .as_deref()
+        .and_then(|r| yaml_rust2::YamlLoader::load_from_str(r).ok())
+        .and_then(|d| d.into_iter().next())
+        .unwrap_or(Yaml::Null);
+    let path = &settings["vault_credential_path"];
+    if !path.is_badvalue() && !path.is_null() {
+        // `Aws::Credentials#set?`
+        let (key, secret, _) = crate::vault::aws_credentials(&super::ruby_yaml::to_s(path), test)?;
+        return Ok(key.is_some_and(|k| !k.is_empty()) && secret.is_some_and(|s| !s.is_empty()));
+    }
+    let creds = crate::vault::credential("bedrock_creds", test)?;
+    let has = |k: &str| creds.as_ref().and_then(Yaml::as_hash).is_some_and(|h| h.contains_key(&Yaml::String(k.into())));
+    Ok(has("aws_access_key_id") && has("aws_secret_access_key"))
 }
 
 /// `set_badge_counts_for`, for a user: Rails creates the row on a first visit
@@ -2139,7 +2187,7 @@ async fn account_time_zone(
     let root_tz = if root_id == shell.root.id {
         shell.root.default_time_zone.clone()
     } else {
-        canvas_db::accounts::layout(pool, root_id).await?.ok_or(Fallback("root account row"))?.default_time_zone
+        canvas_db::accounts::layout(pool, root_id).await?.ok_or_else(|| Fallback::nil_method("default_time_zone"))?.default_time_zone
     };
     Ok(crate::time_parse::account_zone(root_tz.as_deref()).iana)
 }

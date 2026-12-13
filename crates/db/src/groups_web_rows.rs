@@ -66,6 +66,23 @@ pub async fn group_context(pool: &PgPool, group_id: i64) -> Result<Option<(Strin
         .await
 }
 
+/// `groups#show`'s `@group.deleted?`, `non_collaborative?` and
+/// `@group.context` (its type and id, when that row exists).
+pub async fn group_show_state(pool: &PgPool, group_id: i64) -> Result<Option<(String, bool, Option<(String, i64)>)>, sqlx::Error> {
+    let row: Option<(String, bool, String, i64, bool)> = sqlx::query_as(
+        "SELECT g.workflow_state, COALESCE(g.non_collaborative, false), g.context_type, g.context_id,
+                CASE g.context_type
+                  WHEN 'Course' THEN EXISTS (SELECT 1 FROM public.courses c WHERE c.id = g.context_id)
+                  WHEN 'Account' THEN EXISTS (SELECT 1 FROM public.accounts a WHERE a.id = g.context_id)
+                  ELSE false END
+         FROM public.groups g WHERE g.id = $1",
+    )
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(state, non_collab, t, id, exists)| (state, non_collab, exists.then_some((t, id)))))
+}
+
 /// Active account and the first account user for `@context_membership.feed_code`.
 pub async fn account_membership(pool: &PgPool, account_id: i64, user_id: i64) -> Result<(bool, Option<i64>), sqlx::Error> {
     sqlx::query_as(

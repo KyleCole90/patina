@@ -126,11 +126,22 @@ async fn log_exception(
     html_xhr: bool,
 ) -> Result<i64, Fallback> {
     // `request.request_parameters`: a form or JSON body's params
+    // Rails parses only form, multipart and JSON bodies; any other is `{}`
+    let ct = f.header("content-type");
+    let media = ct.unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let parsed = matches!(
+        media.as_str(),
+        "" | "application/x-www-form-urlencoded" | "multipart/related" | "multipart/form-data" | "text/x-json"
+            | "application/jsonrequest" | "application/problem+json"
+    ) || media.starts_with("application/json");
     let request_parameters = match (&f.body, f.has_body) {
         (_, false) => "{}".to_string(),
-        (Some(b), true) => crate::api::error_report::inspect_body(f.header("content-type").as_deref(), b)
+        _ if !parsed => "{}".to_string(),
+        // a body the handler didn't read, or one Rails fails to parse
+        (body, true) => body
+            .as_deref()
+            .and_then(|b| crate::api::error_report::inspect_body(ct, b))
             .ok_or(Fallback("rescue request_parameters"))?,
-        _ => return Err(Fallback("rescue request_parameters")),
     };
     let mut meta = format!("{}o={};n={};", token_meta(ctx).await?, act.controller, act.action);
     if let Some((t, i)) = act.context {
@@ -215,13 +226,14 @@ pub(crate) async fn server_error(
     // embeds its id in JSON, while the HTML form gets it from the session.
     let xhr = f.xhr() || format == "text";
     let mut res = if xhr {
-        let csp = HeaderValue::from_str(&format!("frame-ancestors 'self' {};", shell.default_host))
-            .map_err(|_| Fallback("rescue header"))?;
         let mut res = StatusCode::INTERNAL_SERVER_ERROR.into_response();
         let hd = res.headers_mut();
         hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
         hd.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        hd.insert(header::CONTENT_SECURITY_POLICY, csp);
+        // as `page::frame_ancestors`: a host no header can carry gets none
+        if let Ok(csp) = HeaderValue::from_str(&format!("frame-ancestors 'self' {};", shell.default_host)) {
+            hd.insert(header::CONTENT_SECURITY_POLICY, csp);
+        }
         for (k, v) in [
             ("x-content-type-options", "nosniff"),
             ("x-xss-protection", "1; mode=block"),

@@ -25,6 +25,8 @@ struct State {
     who: Option<(Option<i64>, i64)>,
     /// `exception.class.name` and the report's message.
     raised: Option<(String, String)>,
+    /// A second exception, raised while the 500 page rendered.
+    nested: Option<(String, String)>,
     /// Api.paginate may have set Link before serialization raised.
     link: Option<String>,
     /// A web exception with a rescue page, after a committed write.
@@ -125,8 +127,15 @@ pub(crate) fn note_error(e: &dyn Any, debug: &dyn std::fmt::Debug) {
         let mut s = s.borrow_mut();
         if s.raised.is_none() {
             s.raised = Some(describe(e, debug));
+        } else if s.nested.is_none() {
+            s.nested = Some(describe(e, debug));
         }
     });
+}
+
+/// The exception the 500 page raised after the action's own.
+pub(crate) fn take_nested() -> Option<(String, String)> {
+    STATE.try_with(|s| s.borrow_mut().nested.take()).ok().flatten()
 }
 
 /// A Ruby exception Rails raises on the same input, by class and message,

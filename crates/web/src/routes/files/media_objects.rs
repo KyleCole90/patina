@@ -1366,6 +1366,7 @@ async fn immersive_view_action(
         shell.locale = "en".into();
         if shell.root_settings.get("help_link_name").is_none() {
             shell.help_link_name = "Help".into();
+            shell.help_link_name_json = "Help".into();
         }
         let l = shell.locale.as_str();
         let nf_title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);

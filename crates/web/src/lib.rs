@@ -38,6 +38,10 @@ pub mod stringex;
 mod session_sync;
 mod throttle;
 pub mod time_parse;
+mod vault;
+mod aws_sigv4;
+mod dynamodb;
+mod release_note;
 
 use std::sync::Arc;
 

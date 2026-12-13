@@ -209,8 +209,8 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("CAREER_THEME_URL", Value::Null);
     put("CAREER_DARK_THEME_URL", Value::Null);
     put("k12", json!(s.k12()));
-    put("help_link_name", json!(s.help_link_name));
-    put("help_link_icon", json!(s.help_link_icon));
+    put("help_link_name", s.help_link_name_json.clone());
+    put("help_link_icon", s.help_link_icon.clone());
     put("ADA_CHATBOT_ENABLED", json!(s.flag(Owner::Root, "ada_chatbot")));
     put("use_high_contrast", json!(hc));
     put("auto_show_cc", json!(user_flag("auto_show_cc")));

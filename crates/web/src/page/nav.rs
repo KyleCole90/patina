@@ -40,6 +40,8 @@ pub enum TabId {
 pub struct Tab {
     pub id: TabId,
     pub label: String,
+    /// A tool's label that isn't a String, as the API writes it.
+    pub raw_label: Option<serde_json::Value>,
     pub css_class: String,
     pub href: String,
     /// `windowTarget: _blank`.
@@ -69,6 +71,7 @@ impl Tab {
         Tab {
             id: TabId::Builtin(id),
             label: label.into(),
+            raw_label: None,
             css_class: css_class.into(),
             href: href.into(),
             target: None,
@@ -312,8 +315,10 @@ pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
 #[derive(Clone, Debug)]
 pub struct ToolTab {
     pub tool_id: i64,
-    /// `label_for(placement)`.
+    /// `label_for(placement)`, as `to_s`.
     pub label: String,
+    /// The label when it isn't a String, as JSON.
+    pub raw_label: Option<serde_json::Value>,
     pub visibility: Option<String>,
     /// `default: disabled`.
     pub hidden: bool,
@@ -330,6 +335,7 @@ impl ToolTab {
             return Tab {
                 id: TabId::MessageHandler(id),
                 label: self.label.clone(),
+                raw_label: None,
                 css_class: format!("lti/message_handler_{id}"),
                 href: format!("/{context}/{context_id}/lti/basic_lti_launch_request/{id}?resource_link_fragment=nav"),
                 target: None,
@@ -342,6 +348,7 @@ impl ToolTab {
         Tab {
             id: TabId::Tool(id),
             label: self.label.clone(),
+            raw_label: self.raw_label.clone(),
             css_class: format!("context_external_tool_{id}"),
             href: format!(
                 "/{context}/{context_id}/external_tools/{id}{}",
@@ -378,6 +385,8 @@ pub struct AccountFacts {
     /// `can_see_admin_tools_tab?`.
     pub admin_tools: bool,
     pub eportfolios_deprecated: bool,
+    /// `ReleaseNote.enabled?`, read on site admin only.
+    pub release_notes: bool,
     /// The account chain's `account_navigation` tools the user may see.
     pub tools: Vec<ToolTab>,
 }
@@ -404,6 +413,7 @@ pub mod rights {
         "manage_developer_keys", "view_analytics_hub", "manage_lti_registrations",
         "moderate_user_content", "manage", "undelete_courses", "view_course_changes",
         "view_grade_changes", "view_notifications", "manage_site_settings", "view_jobs",
+        "manage_release_notes",
     ];
 
     /// Every right `course_tabs` asks for.
@@ -447,7 +457,7 @@ pub(super) fn account_tabs_with_links(a: &AccountFacts, can: &dyn Fn(&str) -> bo
         add(manage_settings, 3, "Sub-Accounts", "sub_accounts", p("/sub_accounts"));
         add(a.root && manage_settings, 5, "Authentication", "authentication", p("/authentication_providers"));
         add(a.root && can("manage_site_settings"), 14, "Plugins", "plugins", "/plugins".into());
-        // `ReleaseNote.enabled?` is false without its dynamic settings
+        add(a.root && a.release_notes && can("manage_release_notes"), 17, "Release Notes", "release_notes", p("/release_notes"));
         add(can("manage_rate_limiting"), 24, "Rate Limiting", "rate_limiting", p("/rate_limiting"));
         add(a.root && can("view_jobs"), 15, "Jobs", "jobs", "/jobs".into());
     } else {
@@ -1524,7 +1534,7 @@ mod tests {
             template: false,
             allow_student_discussion_topics: true,
             content: canvas_db::nav_tabs::CourseContent { assignments: true, ..Default::default() },
-            tools: vec![ToolTab { tool_id: 9, label: "Tool".into(), visibility: None, hidden: false, blank: false, lti2: false }],
+            tools: vec![ToolTab { tool_id: 9, label: "Tool".into(), raw_label: None, visibility: None, hidden: false, blank: false, lti2: false }],
         }
     }
 
@@ -1569,7 +1579,7 @@ mod tests {
             t.html(None),
             r#"<li class="section section-hidden"><a id="pages-link" href="/courses/7/wiki" aria-label="Pages. Disabled. Not visible to students" class="pages" data-tooltip="" data-html-tooltip-title="Disabled. Not visible to students">Pages<i class="nav-icon icon-off" aria-hidden="true" role="presentation"></i></a></li>"#
         );
-        let tool = ToolTab { tool_id: 5, label: "T".into(), visibility: None, hidden: false, blank: true, lti2: false }.tab("courses", 7);
+        let tool = ToolTab { tool_id: 5, label: "T".into(), raw_label: None, visibility: None, hidden: false, blank: true, lti2: false }.tab("courses", 7);
         assert_eq!(
             tool.html(Some("x")),
             r#"<li class="section"><a id="context_external_tool_5-link" href="/courses/7/external_tools/5?display=borderless" class="context_external_tool_5" rel="opener" target="_blank">T</a></li>"#

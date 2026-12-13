@@ -163,7 +163,7 @@ async fn mathman_base(call: &Call) -> Result<Option<String>, Fallback> {
     let base = crate::dynamic_settings::find(Some("math-man"))
         .fetch(Some(pool), call.ctx.app.test_mode, "base_url", None)
         .await
-        .map_err(|_| Fallback("mathman consul error"))?
+        .map_err(crate::dynamic_settings::ConsulError::raised)?
         .ok_or_else(|| Fallback::raised("MathMan::InvalidConfigurationError", "MathMan::InvalidConfigurationError".into()))?;
     // Joining a relative path ("svg") replaces both query and fragment.
     let pre = base.split(['?', '#']).next().unwrap_or_default();

@@ -250,10 +250,13 @@ pub async fn rich_content_context(
     ctx_asset: Option<&str>,
 ) -> Result<(Option<&'static str>, Option<String>, bool, bool), Fallback> {
     let pool = ctx.app.db.default_pool();
-    Ok(match ctx_asset {
-        Some(s) if s.starts_with("course_") => {
-            // write-safety: the context the page loaded (asset string, row, group parent)
-            let cid: i64 = s["course_".len()..].parse().map_err(|_| Fallback("rcs course_id"))?;
+    // `@context.asset_string`, as the page built it
+    let asset = ctx_asset.and_then(|s| {
+        let (kind, id) = s.rsplit_once('_')?;
+        Some((kind, id.parse::<i64>().ok()?))
+    });
+    Ok(match asset {
+        Some(("course", cid)) => {
             let course = db::course_env(pool, cid)
                 .await?
                 // write-safety: the context the page loaded (asset string, row, group parent)
@@ -307,21 +310,17 @@ pub async fn rich_content_context(
             };
             (Some("Course"), Some(cid.to_string()), usage_rights, can_create_pages)
         }
-        Some(s) if s.starts_with("account_") => {
-            // write-safety: the context the page loaded (asset string, row, group parent)
-            let aid: i64 = s["account_".len()..].parse().map_err(|_| Fallback("rcs account_id"))?;
+        Some(("account", aid)) => {
             let chain = db::account_chain_settings(pool, aid).await?;
             let usage_rights = account_inherited_bool(&chain, "usage_rights_required", false);
             (Some("Account"), Some(aid.to_string()), usage_rights, false)
         }
-        Some(s) if s.starts_with("group_") => {
-            // write-safety: the context the page loaded (asset string, row, group parent)
-            let gid: i64 = s["group_".len()..].parse().map_err(|_| Fallback("rcs group_id"))?;
+        Some(("group", gid)) => {
             let (group_ctx_type, group_ctx_id, wiki_id): (Option<String>, Option<i64>, Option<i64>) =
                 db::group_context_wiki(pool, gid)
                     .await?
                     // write-safety: the context the page loaded (asset string, row, group parent)
-                    .ok_or(Fallback("rcs group row"))?;
+                    .ok_or(Fallback::NOT_FOUND)?;
             // `tool_context = context.is_a?(Group) ? context.context : context`
             let mut accounts = vec![AccountId(root_id), AccountId(site_admin)];
             let mut courses = vec![];
@@ -342,7 +341,8 @@ pub async fn rich_content_context(
                     account_inherited_bool(&chain, "usage_rights_required", false)
                 }
                 // write-safety: the context the page loaded (asset string, row, group parent)
-                _ => return Err(Fallback("rcs group context type")),
+                // `belongs_to :context` allows only these: `nil.usage_rights_required?`
+                _ => return Err(Fallback::nil_method("usage_rights_required?")),
             };
             // `context.wiki_id && context.wiki.grants_right?(user, :create_page)`
             let can_create_pages = match wiki_id {
@@ -893,8 +893,8 @@ async fn postmessage_origin(
     if !has_postmessage_scope(pool, tool.developer_key_id).await? {
         return Ok(None);
     }
-    let target = if tool.lti_version == "1.3" { settings.str("target_link_uri")? } else { None };
-    let url = match target.or(settings.str("url")?) {
+    let target = if tool.lti_version == "1.3" { settings.str("target_link_uri") } else { None };
+    let url = match target.or(settings.str("url")) {
         Some(url) => url.to_owned(),
         None => {
             let mut tools = canvas_db::lti_rows::find_external_tools_by_ids(pool, &[tool.id]).await?;
@@ -926,13 +926,12 @@ pub(super) async fn top_navigation_tools(
             continue;
         }
         let settings = super::context::ToolSettings::new(tool, "top_navigation");
-        if !tool_visible(settings.str("visibility")?, &granted)
-            || settings.str("required_permissions")?.is_some_and(|p| !p.split(',').all(&granted))
+        if !tool_visible(settings.str("visibility"), &granted)
+            || settings.required_permissions()?.is_some_and(|p| !p.split(',').all(&granted))
         {
             continue;
         }
-        let key = canvas_core::icu_collation::collation_key(&tool.name)
-            .ok_or(Fallback("top_navigation tool name collation"))?;
+        let key = canvas_core::icu_collation::sort_key(&tool.name);
         tools.push((key, tool, settings));
     }
     // `Lti::ContextToolFinder.all_tools_for` sorts by name, then id.
@@ -941,7 +940,7 @@ pub(super) async fn top_navigation_tools(
     for (_, tool, settings) in tools {
         let mut h = Map::new();
         h.insert("id".into(), json!(tool.id));
-        h.insert("title".into(), json!(settings.label(&shell.locale)?));
+        h.insert("title".into(), super::ruby_yaml::as_json(&settings.label(&shell.locale)?));
         h.insert("base_url".into(), json!(format!(
             "{}/{}/{}/external_tools/{}?launch_type=top_navigation",
             shell.base_url, context.url_segment(), context.id(), tool.id,

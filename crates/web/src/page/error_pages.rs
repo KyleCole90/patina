@@ -332,6 +332,9 @@ async fn render_raised_page(
         return Ok(res);
     }
     let routed = crate::api::error_report::route_path_parameters(&parts2);
+    // a stale second raise from the action itself is not the page's
+    let _ = crate::after_write::take_nested();
+    let rendered: Result<Response, Fallback> = async {
     req.html_format = html_request(&req, &parts2.headers);
     let shell = match req.ctx.login {
         Some(_) => crate::page::Shell::load(&req).await?,
@@ -404,6 +407,9 @@ async fn render_raised_page(
         };
         res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static(mime));
     }
+    Ok(res)
+    }
+    .await;
     // the page is rendered (it never shows the id): write the report
     let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
         routed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
@@ -420,6 +426,28 @@ async fn render_raised_page(
         json: json_request,
     };
     let rcid = crate::api::error_report::request_context_id();
+    let mut res = match rendered {
+        Ok(res) => res,
+        // The 500 page raised too: Rails' outer handler writes a second
+        // report, with the first as its cause and no user, and answers an
+        // empty 500.
+        Err(f) if f.0 == Fallback::RAISED.0 => {
+            let Some((class2, message2)) = crate::after_write::take_nested() else {
+                return Err(Fallback::AFTER_WRITE);
+            };
+            let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
+            crate::api::error_report::capture(
+                &req.ctx, &parts2, &class2, &format!("{message2} caused by {message}"), vec![], None,
+            ).await.map_err(Fallback::after_write)?;
+            let mut res = Response::new(Body::empty());
+            *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/html"));
+            // `session[:last_error_id]` was set before the template raised
+            finish_error_session(&req.ctx, &mut res, Some(id));
+            return Ok(res);
+        }
+        Err(f) => return Err(f),
+    };
     let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
     finish_error_session(&req.ctx, &mut res, Some(id));
     Ok(res)
@@ -725,7 +753,7 @@ async fn render_404_message_at(req: &crate::page::Req, headers: &axum::http::Hea
             "Course" => "courses",
             "Group" => "groups",
             "Account" => "accounts",
-            _ => return Err(Fallback("404_message crumb outside a known context")),
+            _ => return Err(unknown_context_kind(kind)),
         };
         crumbs.push(crate::page::Crumb::link(crate::i18n::t(l, c.key, c.default, &[]), format!("/{base}/{id}/{}", c.path)));
     }
@@ -1048,12 +1076,13 @@ pub(crate) async fn render_unauthorized(
         Some(("User", id)) => {
             let pool = req.ctx.app.db.default_pool();
             let Some(user) = canvas_db::users::profile(pool, id).await? else {
-                return Err(Fallback("files unauthorized page missing user"));
+                // `get_context`'s `api_find(User.active, ..)`
+                return Err(Fallback::NOT_FOUND);
             };
             gp::render_unauthorized_in_user(req, &shell, headers, id, user.short_name(), tab).await
         }
         Some(("Account", id)) => gp::render_unauthorized_in_account(req, &shell, headers, id, tab).await,
-        Some(_) => Err(Fallback("files unauthorized page outside a known context")),
+        Some((kind, _)) => Err(unknown_context_kind(kind)),
     }?;
     if page_no_cache && res.status() == StatusCode::UNAUTHORIZED {
         let h = res.headers_mut();
@@ -1243,6 +1272,18 @@ pub(crate) async fn load_shell(req: &crate::page::Req) -> Result<crate::page::Sh
     }
 }
 
+/// A state Rails can't reach, so a Rust bug: answered with Rails' 500 page
+/// and its `ErrorReport`, like a template error.
+pub(crate) fn rust_bug(what: String) -> Fallback {
+    let e = minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, what);
+    Fallback::template_error("rust", &e)
+}
+
+/// A handler noted an [`ErrorAt`] context kind no error page renders.
+fn unknown_context_kind(kind: &str) -> Fallback {
+    rust_bug(format!("error page in a {kind} context"))
+}
+
 /// `@context`'s layout for an error page at `at`.
 pub(crate) async fn context_layout(
     req: &crate::page::Req,
@@ -1305,7 +1346,7 @@ pub(crate) async fn context_layout(
                 }
             }))
         }
-        Some(_) => return Err(Fallback("error page outside a known context")),
+        Some((kind, _)) => return Err(unknown_context_kind(kind)),
     })
 }
 

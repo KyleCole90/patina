@@ -1860,25 +1860,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                     &call, me, call.ctx.observed_user_cookie_header.as_deref(),
                 ).await?);
             }
-            let mut k5_ids: Vec<i64> = Vec::new();
-            let mut classic_ids: Vec<i64> = Vec::new();
-            for raw in &k5_roots {
-                let s = canvas_policy::facts::Settings::parse(Some(raw.as_str()));
-                if let Some(yaml_rust2::Yaml::Array(arr)) = s.get("k5_accounts") {
-                    for v in arr {
-                        if let Some(id) = v.as_i64() {
-                            k5_ids.push(id);
-                        }
-                    }
-                }
-                if let Some(yaml_rust2::Yaml::Array(arr)) = s.get("k5_classic_font_accounts") {
-                    for v in arr {
-                        if let Some(id) = v.as_i64() {
-                            classic_ids.push(id);
-                        }
-                    }
-                }
-            }
+            let (k5_ids, classic_ids) = crate::page::k5_account_lists(pool).await?;
             let assoc = canvas_db::dashboard_rows::user_k5_associated_account_ids(pool, me).await?;
             let has_k5 = assoc.iter().any(|id| k5_ids.contains(id));
             let prefs = canvas_policy::facts::Settings::parse(user.preferences.as_deref());

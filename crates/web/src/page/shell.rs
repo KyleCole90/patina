@@ -14,6 +14,7 @@ use canvas_flags::{Env, Lookup, Target};
 use canvas_policy::facts::{EnrollmentType, Facts, Settings};
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope, load};
+use yaml_rust2::Yaml;
 
 use super::Req;
 use crate::api::Fallback;
@@ -68,15 +69,17 @@ pub struct Shell {
     pub open_registration: bool,
     /// `ApplicationController#show_career_switch?` before rendering.
     pub show_career_switch: bool,
-    /// `ApplicationHelper#help_link_name`.
+    /// `ApplicationHelper#help_link_name`, as `to_s`, and as js_env
+    /// writes it.
     pub help_link_name: String,
+    pub help_link_name_json: serde_json::Value,
     /// `I18n.locale` once the localizer ran ([`super::locale::infer`]):
     /// `en` unless the handler set [`crate::ctx::Ctx::localized`].
     pub locale: String,
     /// The home crumb's locale: the localizer's pass before `get_context`.
     pub crumb_locale: String,
-    /// js_env receives the configured icon name and the header renders the SVG.
-    pub help_link_icon: String,
+    /// js_env receives the configured icon setting and the header renders the SVG.
+    pub help_link_icon: serde_json::Value,
     pub help_link_svg: &'static str,
     /// Every active LTI tool; [`super::context`] reads their tabs.
     pub tools: Vec<canvas_db::nav_tabs::NavTool>,
@@ -144,6 +147,10 @@ pub struct GlobalNavTool {
     pub new_tab: bool,
     /// `current_page?(tool_path)`.
     pub active: bool,
+    /// `tool_label.gsub`'s message for a label that isn't a String: the
+    /// partial raises when the layout renders it.
+    #[serde(skip)]
+    pub label_raise: Option<String>,
 }
 
 /// What the layout shows while `@real_current_user` acts as `@current_user`.
@@ -230,18 +237,29 @@ fn layout_root_settings(
     root_settings: &Settings,
     locale: &str,
     k12: bool,
-) -> Result<(String, String, &'static str), Fallback> {
-    use yaml_rust2::Yaml;
-    const UNMODELED: Fallback = Fallback("root account setting");
-    let name = match root_settings.get("help_link_name") {
-        None | Some(Yaml::Null | Yaml::Boolean(false)) => crate::i18n::t_inferred(locale, "Help", &[]),
-        Some(v) => v.as_str().ok_or(UNMODELED)?.to_string(),
+) -> Result<HelpLink, Fallback> {
+    let setting = |key| match root_settings.get(key) {
+        None | Some(Yaml::Null | Yaml::Boolean(false)) => None,
+        Some(v) => Some(v),
     };
-    let icon = match root_settings.get("help_link_icon") {
-        None | Some(Yaml::Null | Yaml::Boolean(false)) => "help",
-        Some(v) => v.as_str().ok_or(UNMODELED)?,
+    let name = match setting("help_link_name") {
+        None => Yaml::String(crate::i18n::t_inferred(locale, "Help", &[])),
+        Some(v) => v.clone(),
     };
-    Ok((name, icon.to_owned(), super::layout::help_icon(icon, k12).ok_or(UNMODELED)?))
+    let icon = setting("help_link_icon").cloned().unwrap_or(Yaml::String("help".into()));
+    let icon_json = super::ruby_yaml::as_json(&icon);
+    let icon = super::ruby_yaml::to_s(&icon);
+    // `svg_icon` retries without `k12/`, then the missing partial raises
+    // with the deployment's view paths in its message
+    let svg = super::layout::help_icon(&icon, k12).ok_or(Fallback("help_link_icon without an svg partial"))?;
+    Ok(HelpLink { name: super::ruby_yaml::to_s(&name), name_json: super::ruby_yaml::as_json(&name), icon: icon_json, svg })
+}
+
+struct HelpLink {
+    name: String,
+    name_json: serde_json::Value,
+    icon: serde_json::Value,
+    svg: &'static str,
 }
 
 impl Shell {
@@ -268,12 +286,14 @@ impl Shell {
         Ok(if !avatars_enabled {
             default_avatar
         } else {
+            // `settings[:avatars] || "enabled"`; any other value takes none
+            // of `User#avatar_url`'s branches, so the fallback
             let avatar_setting = match root_settings.get("avatars") {
-                None => "enabled",
+                None | Some(Yaml::Null | Yaml::Boolean(false)) => "enabled",
                 Some(v) => v
                     .as_str()
                     .filter(|s| matches!(*s, "enabled" | "enabled_pending" | "sis_only" | "disabled"))
-                    .ok_or(Fallback("root account setting"))?,
+                    .unwrap_or("other"),
             };
             if avatar_setting == "disabled" {
                 default_avatar
@@ -494,9 +514,14 @@ impl Shell {
         if let Some(real) = login.real.as_ref() {
             let (prefs, has_student_view) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
             let student_view_course = if has_student_view && Settings::parse(prefs.as_deref()).truthy("fake_student") {
-                match canvas_db::auth_rows::all_course_ids(pool, me).await?.as_slice() {
-                    [c] => Some(*c),
-                    _ => return Err(Fallback("student view user course")),
+                // `all_courses.first`: the lowest course id; with none the
+                // masquerade bar's `course_test_student_path(nil)` raises
+                match canvas_db::auth_rows::all_course_ids(pool, me).await?.first() {
+                    Some(c) => Some(*c),
+                    None => {
+                        let m = "No route matches {action: \"reset_test_student\", controller: \"courses\", course_id: nil}, missing required keys: [:course_id]";
+                        return Err(Fallback::raised("ActionView::Template::Error", format!("{m} caused by {m}")));
+                    }
                 }
             } else {
                 None
@@ -631,7 +656,7 @@ impl Shell {
         let avatar_url = Self::avatar_url_for(req, &root, &root_settings, avatars_enabled, &user, email.as_deref()).await?;
         let google_previews_disabled = !root_service_enabled(root.allowed_services.as_deref(), "google_docs_previews");
         let survey_notifications = root_service_enabled(root.allowed_services.as_deref(), "account_survey_notifications");
-        let (help_link_name, help_link_icon, help_link_svg) = layout_root_settings(&root_settings, &locale, flags[&(Owner::Root, "k12")])?;
+        let help = layout_root_settings(&root_settings, &locale, flags[&(Owner::Root, "k12")])?;
         let mut shell = Shell {
             app: ctx.app.clone(),
             user,
@@ -661,9 +686,10 @@ impl Shell {
             has_groups,
             open_registration,
             show_career_switch,
-            help_link_name,
-            help_link_icon,
-            help_link_svg,
+            help_link_name: help.name,
+            help_link_name_json: help.name_json,
+            help_link_icon: help.icon,
+            help_link_svg: help.svg,
             locale,
             crumb_locale,
             tools,
@@ -743,7 +769,7 @@ impl Shell {
             let has_cookie = obs_hdr.is_some_and(|hdr| {
                 hdr.split(';').any(|p| p.trim().split_once('=').is_some_and(|(k, _)| k.trim() == cookie_name))
             });
-            let k5_lists = Self::load_k5_account_lists(pool).await?;
+            let k5_lists = k5_account_lists(pool).await?;
             if has_cookie || !k5_lists.0.is_empty() {
                 let (sel_id, clear_cookie_name) = shell
                     .selected_observed_user_and_clear(pool, None, obs_hdr)
@@ -840,7 +866,7 @@ impl Shell {
         let brand_preview = session_brand.is_some();
         let brand_account = root.id;
         let theme = super::brand::resolve(ctx, brand_account, site_admin, false, flags[&(Owner::Root, "k12")]).await?;
-        let (help_link_name, help_link_icon, help_link_svg) = layout_root_settings(&root_settings, &locale, flags[&(Owner::Root, "k12")])?;
+        let help = layout_root_settings(&root_settings, &locale, flags[&(Owner::Root, "k12")])?;
         let mut shell = Shell {
             app: ctx.app.clone(),
             user,
@@ -870,9 +896,10 @@ impl Shell {
             has_groups: false,
             open_registration,
             show_career_switch: false,
-            help_link_name,
-            help_link_icon,
-            help_link_svg,
+            help_link_name: help.name,
+            help_link_name_json: help.name_json,
+            help_link_icon: help.icon,
+            help_link_svg: help.svg,
             locale,
             crumb_locale,
             tools,
@@ -900,29 +927,10 @@ impl Shell {
         Ok(shell)
     }
 
-    async fn load_k5_account_lists(
-        pool: &canvas_db::PgPool,
-    ) -> Result<(Vec<i64>, Vec<i64>), Fallback> {
-        let mut k5 = Vec::new();
-        let mut classic = Vec::new();
-        for raw in canvas_db::dashboard_rows::k5_root_account_settings(pool).await? {
-            let settings = Settings::parse(Some(&raw));
-            for (key, out) in [("k5_accounts", &mut k5), ("k5_classic_font_accounts", &mut classic)] {
-                if let Some(list) = settings.get(key) {
-                    let list = list.as_vec().ok_or(Fallback("k5 account list"))?;
-                    for v in list {
-                        out.push(v.as_i64().ok_or(Fallback("k5 account list"))?);
-                    }
-                }
-            }
-        }
-        Ok((k5, classic))
-    }
-
     /// `K5::UserService#k5_user?(check_disabled: false)` and
     /// `#use_classic_font?` when not observing another student.
     async fn k5_state(&self, pool: &canvas_db::PgPool) -> Result<(bool, bool), Fallback> {
-        let (k5, classic) = Self::load_k5_account_lists(pool).await?;
+        let (k5, classic) = k5_account_lists(pool).await?;
         if k5.is_empty() {
             return Ok((false, false));
         }
@@ -938,7 +946,7 @@ impl Shell {
         pool: &canvas_db::PgPool,
         observed_uid: i64,
     ) -> Result<(bool, bool), Fallback> {
-        let (k5, classic) = Self::load_k5_account_lists(pool).await?;
+        let (k5, classic) = k5_account_lists(pool).await?;
         if k5.is_empty() {
             return Ok((false, false));
         }
@@ -973,8 +981,7 @@ impl Shell {
         if obs_rows.len() > 1 {
             let mut keyed = Vec::with_capacity(obs_rows.len());
             for (uid, sname) in obs_rows.drain(..) {
-                let k = crate::routes::calendar::collation_key(sname.as_deref().unwrap_or(""))
-                    .ok_or(Fallback("observed user ICU sort key"))?;
+                let k = canvas_core::icu_collation::sort_key(sname.as_deref().unwrap_or(""));
                 keyed.push((k, uid, sname));
             }
             keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1243,7 +1250,8 @@ async fn user_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<super::nav::Tool
             .await?
     };
     let can = |p: &str| canvas_policy::facts::Account::right(p).is_some_and(|r| granted.get(r).copied().unwrap_or(false));
-    let mut tabs = super::context::tool_tabs(&shell.tools, "user_navigation", gate, &shell.locale, false, can, in_root)?;
+    let mut tabs = super::context::tool_tabs(&shell.tools, "user_navigation", gate, &shell.locale, false, can, in_root)
+        .map_err(super::context::raised_in_layout)?;
     if tabs.iter().any(|t| t.visibility.as_deref() == Some("admins"))
         && !canvas_db::nav_tabs::admin_role(pool, shell.user.id, root, shell.site_admin).await?
     {
@@ -1259,7 +1267,6 @@ async fn user_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<super::nav::Tool
 /// each with the permissions it requires on `@context`.
 async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<(GlobalNavTool, Option<Vec<String>>)>, Fallback> {
     use super::nav::esc;
-    use yaml_rust2::Yaml;
     let root = shell.root.id;
     if !shell.tools.iter().any(|t| t.context_type == "Account" && t.context_id == root && t.placements.iter().any(|p| p == "global_navigation")) {
         return Ok(vec![]);
@@ -1285,7 +1292,7 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<(GlobalNavTool
         // ContextExternalTool#use_environment_overrides? is always false.
         let p = ts.placement_hash().cloned().unwrap_or_default();
         let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null()).cloned();
-        let label = ts.label(&shell.locale)?;
+        let label = ts.label(&shell.locale).map_err(super::context::raised_in_layout)?;
         parsed.push((t, get("visibility"), label, ts.get("windowTarget").cloned(), ts.get("icon_svg_path_64").cloned(), ts.get("icon_url").cloned(), required));
     }
     // `global_navigation_granted_permissions`: admin-only tools need a granular
@@ -1324,14 +1331,17 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<(GlobalNavTool
         }
         let str_of = |v: Option<&Yaml>| v.and_then(Yaml::as_str).map(str::to_string);
         let new_tab = str_of(window_target.as_ref()).as_deref() == Some("_blank");
-        let svg_path = match svg {
-            None => None,
-            Some(v) => Some(v.as_str().ok_or(Fallback("global_navigation icon"))?.to_string()),
-        };
+        // `<%= svg_path %>`
+        let svg_path = svg.as_ref().map(super::ruby_yaml::to_s);
+        // `extension_setting(:global_navigation, :icon_url)`: `URI.parse`
+        // refuses a value that isn't a string, so nil
         let icon_url = match icon {
-            None => String::new(),
-            Some(v) => v.as_str().ok_or(Fallback("global_navigation icon"))?.to_string(),
+            Some(Yaml::String(v)) => v,
+            _ => String::new(),
         };
+        // `tool_label.gsub(' ', '-')`
+        let label_raise = (!matches!(label, Yaml::String(_))).then(|| super::ruby_yaml::no_method("gsub", &label));
+        let label = super::ruby_yaml::to_s(&label);
         let tool_id = format!("{}-{}", label.replace(' ', "-").to_lowercase(), t.id);
         let base = format!("/accounts/{root}/external_tools/{}", t.id);
         let mut query = vec![];
@@ -1351,6 +1361,7 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<(GlobalNavTool
                 name: esc(&t.name),
                 svg_path: svg_path.map(|x| esc(&x)),
                 icon_url: esc(&icon_url),
+                label_raise,
                 new_tab,
                 active,
             },
@@ -1596,6 +1607,32 @@ async fn resolve_visited_tabs(
         }
         other => Ok(extract(other)),
     }
+}
+
+/// `K5::UserService#global_k5_account_ids` and
+/// `#global_classic_font_account_ids`: each root account's `k5_accounts`
+/// and `k5_classic_font_accounts` through `Shard.global_id_for`.
+pub(crate) async fn k5_account_lists(pool: &canvas_db::PgPool) -> Result<(Vec<i64>, Vec<i64>), Fallback> {
+    let mut k5 = Vec::new();
+    let mut classic = Vec::new();
+    for raw in canvas_db::dashboard_rows::k5_root_account_settings(pool).await? {
+        let settings = Settings::parse(Some(&raw));
+        for (key, out) in [("k5_accounts", &mut k5), ("k5_classic_font_accounts", &mut classic)] {
+            // `settings[key]&.each { |id| Shard.global_id_for(id) }`: an
+            // id that isn't integral can't match an account
+            match settings.get(key) {
+                None | Some(Yaml::Null) => {}
+                Some(Yaml::Array(list)) => out.extend(list.iter().filter_map(|v| match v {
+                    Yaml::Integer(i) => Some(*i),
+                    Yaml::String(s) => s.parse().ok(),
+                    _ => None,
+                })),
+                Some(Yaml::Hash(_)) => {}
+                Some(other) => return Err(Fallback::raised("NoMethodError", super::ruby_yaml::no_method("each", other))),
+            }
+        }
+    }
+    Ok((k5, classic))
 }
 
 #[cfg(test)]

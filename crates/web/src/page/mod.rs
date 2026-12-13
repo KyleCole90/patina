@@ -19,8 +19,10 @@ pub(crate) mod locale;
 pub mod nav;
 pub mod csp;
 pub mod rce;
+pub(crate) mod ruby_yaml;
 pub mod services_jwt;
 mod shell;
+pub(crate) use shell::k5_account_lists;
 pub mod wiki_env;
 pub mod will_paginate;
 

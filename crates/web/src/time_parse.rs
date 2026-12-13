@@ -131,17 +131,6 @@ pub async fn course_zone(pool: &canvas_db::PgPool, stored: Option<&str>, root_ac
     Ok(account_zone(root.and_then(|r| r.default_time_zone).as_deref()))
 }
 
-/// For a course view that still formats its times in UTC: refuses a
-/// non-UTC `Time.zone` or course zone (`datetime_string`'s course tooltip).
-pub async fn utc_course_only(ctx: &crate::ctx::Ctx, stored: Option<&str>, root_account_id: i64) -> Result<(), crate::api::Fallback> {
-    let pool = ctx.app.db.default_pool();
-    if request_zone(ctx).await?.is_utc() && course_zone(pool, stored, root_account_id).await?.is_utc() {
-        Ok(())
-    } else {
-        Err(crate::api::Fallback("course view formats times in UTC, a zone isn't"))
-    }
-}
-
 /// `account.default_time_zone&.name`: the Rails name, `None` for a name
 /// `ActiveSupport::TimeZone[]` doesn't know.
 pub fn account_zone_name(stored: Option<&str>) -> Option<String> {

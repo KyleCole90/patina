@@ -75,41 +75,18 @@ macro_rules! authed {
     };
 }
 
-/// `ReleaseNote.enabled?`: `release_notes.yml` in the private dynamic settings
-/// (`ddb_table_name` present). With none, every user's note list is empty.
-async fn release_notes_enabled(call: &Call) -> bool {
-    let Some(raw) = crate::dynamic_settings::find(None)
-        .tree("private")
-        .get_failsafe(Some(call.ctx.app.db.default_pool()), call.ctx.app.test_mode, "release_notes.yml")
-        .await
-    else {
-        return false;
-    };
-    let Some(doc) = yaml_rust2::YamlLoader::load_from_str(&raw).ok().and_then(|d| d.into_iter().next()) else {
-        return false;
-    };
-    let tbl = &doc["ddb_table_name"];
-    !tbl.is_badvalue() && !tbl.is_null()
-}
-
 pub async fn release_notes_unread_count(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
-        authed!(call);
-        if release_notes_enabled(&call).await {
-            return Err(Fallback("ReleaseNote.enabled?"));
-        }
-        Ok(call.json(json!({ "unread_count": 0 })))
+        let user = authed!(call).user.id;
+        super::release_notes::unread_count(&call, user).await
     })
     .await
 }
 
 pub async fn release_notes_latest(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
-        authed!(call);
-        if release_notes_enabled(&call).await {
-            return Err(Fallback("ReleaseNote.enabled?"));
-        }
-        Ok(call.json(json!([])))
+        let user = authed!(call).user.id;
+        super::release_notes::latest(&call, user).await
     })
     .await
 }
@@ -1099,11 +1076,7 @@ fn truncate_ruby(s: &str, max: usize, omission: &str) -> String {
 /// CaptchaValidation#validate_captcha uses the credential, not the
 /// unrelated captcha_type setting. The caller skips authenticated users.
 async fn captcha_errors(ctx: &Ctx, parts: &Parts, params: &Params) -> Result<Option<Value>, Fallback> {
-    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
-    if root.join("config/credentials.yml.enc").exists() || crate::inst_access::vault_over_http(&root, ctx.app.test_mode) {
-        return Err(Fallback("reCAPTCHA keys in encrypted credentials or HTTP Vault"));
-    }
-    let Some(keys) = crate::inst_access::credentials_section("recaptcha_keys", ctx.app.test_mode) else {
+    let Some(keys) = crate::vault::credential("recaptcha_keys", ctx.app.test_mode)? else {
         return Ok(None);
     };
     let Some(key) = keys["server_key"].as_str().filter(|s| !s.trim().is_empty()) else {

@@ -731,6 +731,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let collapse_global_nav = shell.collapse_global_nav();
     let show_fixed_bottom = shell.acting_as().is_some() && (!page.no_headers || page.outer_frame);
     let content_only = req.params.boolean("content_only");
+    // the header renders `external_tools/_global_nav_menu_items` for a user
+    if !page.no_headers && !content_only && !shell.anonymous
+        && let Some(m) = page_global_nav_tools(shell, page.context.as_ref(), viewer_nav).iter().find_map(|t| t.label_raise.as_deref())
+    {
+        return Err(Fallback::raised("ActionView::Template::Error", format!("{m} caused by {m}")));
+    }
     let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
     if page.mobile_embed {
         if shell.flag(Owner::User, "underline_all_links") {

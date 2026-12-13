@@ -50,6 +50,22 @@ impl std::fmt::Display for ConsulError {
 
 impl std::error::Error for ConsulError {}
 
+impl ConsulError {
+    /// What `PrefixProxy#fetch` re-raises once its retries fail and no
+    /// stale value or failsafe answers: Diplomat's error for a tripped
+    /// breaker or a bad response, Faraday's for a connection.
+    pub fn raised(self) -> crate::api::Fallback {
+        let class = if self.0.starts_with("consul connect") || self.0.starts_with("consul tls") || self.0.starts_with("consul write")
+            || self.0.starts_with("consul read")
+        {
+            "Faraday::ConnectionFailed"
+        } else {
+            "Diplomat::UnknownStatus"
+        };
+        crate::api::Fallback::raised(class, self.0)
+    }
+}
+
 #[derive(Clone)]
 struct CacheEntry {
     value: Option<String>,

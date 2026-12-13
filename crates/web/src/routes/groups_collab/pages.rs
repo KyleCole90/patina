@@ -783,6 +783,25 @@ async fn group_show_page(
 ) -> Result<Response, Fallback> {
     let course_path = path_context == Some("Course");
     let raw_id = crate::api::format::html_id(&raw_id, "groups#show non-html format suffix")?.to_string();
+    // `find_group` takes a deleted group too: `head :unauthorized` for a
+    // non-collaborative one, else a notice and its context's page
+    if req.ctx.login.is_some()
+        && let Some(id) = crate::api::find::group_id(&req.ctx, &raw_id).await?
+        && let Some((state, non_collaborative, context)) =
+            canvas_db::groups_web_rows::group_show_state(req.ctx.app.db.default_pool(), id).await?
+        && state == "deleted"
+    {
+        if non_collaborative {
+            return Ok(axum::http::StatusCode::UNAUTHORIZED.into_response());
+        }
+        if let Some((kind, id)) = context {
+            req.ctx.localized = true;
+            let shell = Shell::load_k5_nicknames(&req).await?;
+            let path = if kind == "Course" { "courses" } else { "accounts" };
+            let msg = crate::i18n::t(&shell.locale, "groups.notices.already_deleted", "That group has been deleted", &[]);
+            return redirect_with_flash(&req, &headers, &format!("{}/{path}/{id}", shell.base_url), "notice", &msg);
+        }
+    }
     let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_id, &headers).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),

@@ -3158,26 +3158,9 @@ pub(crate) async fn observed_dashboard(
         }
     }
 
-    let raw_settings_list = db::k5_root_account_settings(pool).await?;
-    let mut k5_ids: HashSet<i64> = HashSet::new();
-    let mut classic_ids: HashSet<i64> = HashSet::new();
-    for raw in &raw_settings_list {
-        let parsed = decode_prefs_hash(Some(raw))?;
-        if let Some(Yaml::Array(arr)) = pref_hash_get(&parsed, "k5_accounts") {
-            for v in arr {
-                if let Yaml::Int(id) = v {
-                    k5_ids.insert(*id);
-                }
-            }
-        }
-        if let Some(Yaml::Array(arr)) = pref_hash_get(&parsed, "k5_classic_font_accounts") {
-            for v in arr {
-                if let Yaml::Int(id) = v {
-                    classic_ids.insert(*id);
-                }
-            }
-        }
-    }
+    let (k5, classic) = crate::page::k5_account_lists(pool).await?;
+    let k5_ids: HashSet<i64> = k5.into_iter().collect();
+    let mut classic_ids: HashSet<i64> = classic.into_iter().collect();
     classic_ids.retain(|id| k5_ids.contains(id));
 
     if k5_ids.is_empty() {

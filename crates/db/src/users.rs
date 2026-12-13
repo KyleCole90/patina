@@ -115,11 +115,6 @@ const QUIET_SAVE: &str = "id = $1 AND name IS NOT NULL AND short_name IS DISTINC
 
 /// `user.update_attribute(:browser_locale, locale)`. `false` when the save
 /// wouldn't be quiet (see `QUIET_SAVE`) and nothing was written.
-///
-/// One loud save is ported: a default-named user (`User`, no short name)
-/// with an email gets renamed to that email by `infer_defaults`, and the
-/// sortable name follows. Only for an email with no space or comma, whose
-/// sortable form is itself.
 pub async fn set_browser_locale(
     pool: &PgPool,
     id: i64,
@@ -128,30 +123,42 @@ pub async fn set_browser_locale(
 ) -> Result<bool, sqlx::Error> {
     // `serialize :preferences`: a NULL column loads as `{}`, which the save
     // writes back as YAML
-    let sql = format!(
-        "UPDATE public.users SET browser_locale = $2, updated_at = $3,
-                preferences = COALESCE(preferences, E'--- {{}}\\n') WHERE {QUIET_SAVE}"
-    );
-    let done = sqlx::query(&sql).bind(id).bind(locale).bind(now).execute(pool).await?;
+    save_column(pool, id, "browser_locale = $2, preferences = COALESCE(preferences, E'--- {}\\n')", locale, now).await
+}
+
+/// `user.save!` after a change to `preferences` (the YAML given). `false`
+/// when the save wouldn't be quiet (see `QUIET_SAVE`) and nothing was written.
+pub async fn set_preferences(pool: &PgPool, id: i64, yaml: &str, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    save_column(pool, id, "preferences = $2", yaml, now).await
+}
+
+/// `User#save` setting `assign` (with `$2` bound to `value`).
+///
+/// One loud save is ported: a default-named user (`User`, no short name)
+/// with an email gets renamed to that email by `infer_defaults`, and the
+/// sortable name follows. Only for an email with no space or comma, whose
+/// sortable form is itself.
+async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    let sql = format!("UPDATE public.users SET {assign}, updated_at = $3 WHERE {QUIET_SAVE}");
+    let done = sqlx::query(&sql).bind(id).bind(value).bind(now).execute(pool).await?;
     if done.rows_affected() == 1 {
         return Ok(true);
     }
-    let renamed = sqlx::query(
+    let renamed = sqlx::query(&format!(
         "WITH email AS (
            SELECT path FROM public.communication_channels
            WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
            ORDER BY position, id LIMIT 1)
-         UPDATE public.users SET browser_locale = $2, updated_at = $3,
-                preferences = COALESCE(preferences, E'--- {}\\n'),
+         UPDATE public.users SET {assign}, updated_at = $3,
                 name = (SELECT path FROM email), sortable_name = (SELECT path FROM email)
          WHERE id = $1 AND name = 'User' AND short_name IS NULL AND sortable_name = 'User'
            AND (SELECT path FROM email) !~ '[[:space:],]'
            AND lti_id IS NOT NULL AND reminder_time_for_due_dates IS NOT NULL
            AND reminder_time_for_grading IS NOT NULL
-           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE",
-    )
+           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE"
+    ))
     .bind(id)
-    .bind(locale)
+    .bind(value)
     .bind(now)
     .execute(pool)
     .await?;
@@ -161,9 +168,9 @@ pub async fn set_browser_locale(
     // Bulk-created users (e.g. `create_users` factory) skip `before_save :infer_defaults`,
     // leaving `short_name`, `sortable_name`, `lti_id`, and reminder defaults NULL while
     // `name` and `uuid` are populated. Fill the exact `infer_defaults` values for clean names.
-    let inferred = sqlx::query(
+    let inferred = sqlx::query(&format!(
         "UPDATE public.users SET
-           browser_locale = $2,
+           {assign},
            updated_at = $3,
            short_name = COALESCE(NULLIF(short_name, ''), name),
            sortable_name = COALESCE(NULLIF(sortable_name, ''),
@@ -178,12 +185,12 @@ pub async fn set_browser_locale(
            AND uuid IS NOT NULL
            AND name IS NOT NULL AND btrim(name) <> '' AND name <> 'User'
            AND name !~ ','
-           AND btrim(name) !~ '[[:space:]]{2,}'
+           AND btrim(name) !~ '[[:space:]]{{2,}}'
            AND btrim(name) !~* '[[:space:]](sn?r\\.?|senior|jn?r\\.?|junior|ii|iii|iv|v|vi|esq\\.?|esquire)$'
-           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE",
-    )
+           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE"
+    ))
     .bind(id)
-    .bind(locale)
+    .bind(value)
     .bind(now)
     .execute(pool)
     .await?;

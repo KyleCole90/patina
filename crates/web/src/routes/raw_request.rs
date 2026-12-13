@@ -65,7 +65,10 @@ impl RawRequest {
         let get = |key: &str| path.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         let mut meta = match (get("controller"), get("action")) {
             (Some(c), Some(a)) => format!("o={c};n={a};"),
-            _ => return Err(Fallback("BadRequest error report outside the route table")),
+            // an overridden method no route takes: the router's 404 comes first
+            _ if parts.method != self.parts.method => return Err(Fallback::NO_ROUTE),
+            // the request reached a Rust handler for a Rails route
+            _ => return Err(crate::page::error_pages::rust_bug(format!("{} {} outside the route table", parts.method, parts.uri.path()))),
         };
         if let Some((t, i)) = context {
             meta.push_str(&format!("t={t};i={i};"));
