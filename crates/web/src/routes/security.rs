@@ -180,8 +180,9 @@ const KEY_NAMES: [&str; 3] = ["jwk-past.json", "jwk-present.json", "jwk-future.j
 /// `KeyStorage::MAX_CACHE_AGE`: 10 days.
 const MAX_CACHE_AGE: &str = "864000";
 
-/// `KeyStorage#retrieve_keys` without the nil ones: each stored private JWK.
-async fn private_keys(call: &Call, prefix: &str) -> Result<Vec<Map<String, Value>>, Fallback> {
+/// `KeyStorage#retrieve_keys` without the nil ones: each stored private
+/// JWK, as `JSON::JWK.new(JSON.parse(value))` holds it.
+async fn private_keys(call: &Call, prefix: &str) -> Result<Vec<Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let proxy = crate::dynamic_settings::find(Some(prefix)).tree("store");
     let mut keys = Vec::new();
@@ -189,44 +190,298 @@ async fn private_keys(call: &Call, prefix: &str) -> Result<Vec<Map<String, Value
         let raw = proxy
             .fetch(Some(pool), call.ctx.app.test_mode, name, None)
             .await
-            .map_err(|_| Fallback("jwks consul error"))?;
+            .map_err(|e| Fallback::raised("Diplomat::UnknownStatus", e.0))?;
         // `get_key`: `JSON::JWK.new(JSON.parse(value)) if value.present?`
         let Some(raw) = raw.filter(|v| !v.trim().is_empty()) else { continue };
-        let Ok(Value::Object(jwk)) = serde_json::from_str::<Value>(&raw) else {
-            return Err(Fallback("jwks stored key is not a JSON object"));
-        };
+        // Oj's message for bad JSON is its parser's own; Rust doesn't model it
+        let jwk = serde_json::from_str::<Value>(&raw).map_err(|_| Fallback("stored JWK that isn't JSON"))?;
         keys.push(jwk);
     }
     Ok(keys)
 }
 
-/// `private_jwk.to_key.public_key.to_jwk.merge(private_jwk.slice("alg", "use", "kid"))`:
-/// json-jwt's public RSA JWK is `kty, e, n` plus a thumbprint `kid`, which
-/// the stored `kid` replaces in place.
-fn public_jwk(private: &Map<String, Value>) -> Result<Value, Fallback> {
-    if private.get("kty").and_then(Value::as_str) != Some("RSA") {
-        return Err(Fallback("jwks non-RSA key"));
+/// How Ruby names a value of a `JSON::JWK` (a `HashWithIndifferentAccess`,
+/// whose nested hashes convert too) in a `NoMethodError`.
+fn jwk_receiver(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "nil",
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::Number(n) if n.is_f64() => "an instance of Float",
+        Value::Number(_) => "an instance of Integer",
+        Value::String(_) => "an instance of String",
+        Value::Array(_) => "an instance of Array",
+        Value::Object(_) => "an instance of ActiveSupport::HashWithIndifferentAccess",
     }
-    let (Some(e), Some(n)) = (private.get("e"), private.get("n")) else {
-        return Err(Fallback("jwks key without e or n"));
-    };
-    // JSON::JWK#calculate_default_kid hashes the normalized public fields
-    // in RFC 7638 order before the key is converted to an OpenSSL key.
-    let kid = private.get("kid").filter(|v| **v != false && !api::Param::from_json((*v).clone()).blank()).cloned().unwrap_or_else(|| {
-        let canonical = json!({"e": e, "kty": "RSA", "n": n}).to_string();
-        json!(URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes())))
-    });
-    let mut out = Map::new();
-    out.insert("kty".into(), json!("RSA"));
-    out.insert("e".into(), e.clone());
-    out.insert("n".into(), n.clone());
-    out.insert("kid".into(), kid);
-    for k in ["alg", "use"] {
-        if let Some(v) = private.get(k) {
-            out.insert(k.into(), v.clone());
+}
+
+fn no_method(method: &str, v: &Value) -> Fallback {
+    Fallback::raised("NoMethodError", format!("undefined method '{method}' for {}", jwk_receiver(v)))
+}
+
+/// A JWK field. A JSON value that isn't an object becomes the
+/// `HashWithIndifferentAccess`'s default (`Hash.new(value)`), so every
+/// field reads as that value.
+fn field<'a>(jwk: &'a Value, key: &str) -> Option<&'a Value> {
+    match jwk {
+        Value::Object(m) => m.get(key),
+        Value::Null => None,
+        // `JSON::JWK.new(String)` is `{k: value, kty: :oct}`
+        Value::String(_) if key == "k" => Some(jwk),
+        Value::String(_) => None,
+        other => Some(other),
+    }
+    .filter(|v| !v.is_null())
+}
+
+/// `self[key]&.to_sym`.
+fn sym<'a>(jwk: &'a Value, key: &str) -> Result<Option<&'a str>, Fallback> {
+    if let Value::String(_) = jwk
+        && key == "kty"
+    {
+        return Ok(Some("oct"));
+    }
+    match field(jwk, key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(no_method("to_sym", other)),
+    }
+}
+
+/// `Base64.urlsafe_decode64(self[key]) if self[key]`.
+fn decoded(jwk: &Value, key: &str) -> Result<Option<Vec<u8>>, Fallback> {
+    use base64::engine::general_purpose::STANDARD;
+    match field(jwk, key) {
+        None | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::String(s)) => {
+            let std = if !s.ends_with('=') && s.len() % 4 != 0 {
+                format!("{s}{}", "=".repeat(4 - s.len() % 4)).replace('-', "+").replace('_', "/")
+            } else {
+                s.replace('-', "+").replace('_', "/")
+            };
+            STANDARD.decode(std).map(Some).map_err(|_| Fallback::raised("ArgumentError", "invalid base64".into()))
+        }
+        Some(other) => Err(no_method("end_with?", other)),
+    }
+}
+
+/// `private_jwk.to_key.public_key.to_jwk.merge(private_jwk.slice("alg", "use", "kid"))`.
+/// Only an RSA key has a public JWK: json-jwt answers an EC key's
+/// `public_key` (an `EC::Point`) with no `to_jwk`, and an `oct` key is a
+/// string. RSA's `e` and `n` come back through `OpenSSL::BN`, so without
+/// leading zero bytes; the stored `kid` replaces the thumbprint in place.
+fn public_jwk(private: &Value) -> Result<Value, Fallback> {
+    let kty = sym(private, "kty")?;
+    if kty == Some("RSA") {
+        let mut ints = Vec::new();
+        for key in ["e", "n", "d", "p", "q", "dp", "dq", "qi"] {
+            ints.push(decoded(private, key)?);
+        }
+        let (Some(e), Some(n)) = (ints[0].take(), ints[1].take()) else {
+            return Err(Fallback::raised("TypeError", "Can't convert nil into Integer".into()));
+        };
+        let unsigned = |b: &[u8]| URL_SAFE_NO_PAD.encode(&b[b.iter().take_while(|x| **x == 0).count()..]);
+        let (e, n) = (unsigned(&e), unsigned(&n));
+        let Value::Object(fields) = private else { unreachable!("a non-hash JWK has no RSA kty") };
+        // `JSON::JWK#calculate_default_kid` hashes the stored public fields
+        // in RFC 7638 order when the stored `kid` is blank.
+        let kid = fields.get("kid").filter(|v| **v != false && !api::Param::from_json((*v).clone()).blank()).cloned().unwrap_or_else(|| {
+            let canonical = json!({"e": fields["e"], "kty": fields["kty"], "n": fields["n"]}).to_string();
+            json!(URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes())))
+        });
+        let mut out = Map::new();
+        out.insert("kty".into(), json!("RSA"));
+        out.insert("e".into(), json!(e));
+        out.insert("n".into(), json!(n));
+        out.insert("kid".into(), kid);
+        for k in ["alg", "use"] {
+            if let Some(v) = fields.get(k) {
+                out.insert(k.into(), v.clone());
+            }
+        }
+        return Ok(Value::Object(out));
+    }
+    if sym(private, "kty")? == Some("EC") {
+        let curve = ec_curve(sym(private, "crv")?)
+            .ok_or_else(|| Fallback::raised("JSON::JWK::UnknownAlgorithm", "Unknown EC Curve".into()))?;
+        let x = decoded(private, "x")?;
+        let y = decoded(private, "y")?;
+        decoded(private, "d")?;
+        let x = x.ok_or_else(|| Fallback::nil_method("unpack"))?;
+        let y = y.ok_or_else(|| Fallback::nil_method("unpack"))?;
+        let point_error = |m: &str| Fallback::raised("OpenSSL::PKey::EC::Point::Error", format!("EC_POINT_bn2point: {m}"));
+        match curve.on_curve(&[x, y].concat()) {
+            None => return Err(point_error("invalid encoding")),
+            Some(false) => return Err(point_error("point is not on curve")),
+            Some(true) => {}
+        }
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'to_jwk' for an instance of OpenSSL::PKey::EC::Point".into(),
+        ));
+    }
+    if kty == Some("oct") {
+        return Err(match field(private, "k") {
+            Some(k) => no_method("public_key", k),
+            None => Fallback::nil_method("public_key"),
+        });
+    }
+    Err(Fallback::raised("JSON::JWK::UnknownAlgorithm", "Unknown Key Type".into()))
+}
+
+/// The curves `JSON::JWK#to_ec_key` names: `y^2 = x^3 + ax + b (mod p)`.
+struct Curve {
+    p: &'static str,
+    a: &'static str,
+    b: &'static str,
+}
+
+fn ec_curve(crv: Option<&str>) -> Option<Curve> {
+    Some(match crv? {
+        "P-256" => Curve {
+            p: "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+            a: "ffffffff00000001000000000000000000000000fffffffffffffffffffffffc",
+            b: "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+        },
+        "P-384" => Curve {
+            p: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+            a: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffc",
+            b: "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+        },
+        "P-521" => Curve {
+            p: "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            a: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc",
+            b: "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+        },
+        "secp256k1" => Curve {
+            p: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f",
+            a: "00",
+            b: "07",
+        },
+        _ => return None,
+    })
+}
+
+impl Curve {
+    /// `EC_POINT_bn2point` on `04 || xy`: `None` for an encoding OpenSSL
+    /// refuses (the wrong length, or a coordinate not below `p`).
+    fn on_curve(&self, xy: &[u8]) -> Option<bool> {
+        use rsa::BigUint;
+        let int = |h: &str| BigUint::parse_bytes(h.as_bytes(), 16).expect("curve constants are hex");
+        let (p, a, b) = (int(self.p), int(self.a), int(self.b));
+        let len = p.to_bytes_be().len();
+        if xy.len() != 2 * len {
+            return None;
+        }
+        let x = BigUint::from_bytes_be(&xy[..len]);
+        let y = BigUint::from_bytes_be(&xy[len..]);
+        if x >= p || y >= p {
+            return None;
+        }
+        Some((&y * &y) % &p == (&x * &x * &x + &a * &x + &b) % &p)
+    }
+}
+
+/// `response.set_header("Cache-Control", value)` as
+/// `ActionDispatch::Http::Cache::Response#merge_and_normalize_cache_control!`
+/// rewrites it when the response commits. `None` where that raises: Rails
+/// then renders through `ExceptionsApp`, which Rust doesn't model.
+fn normalized_cache_control(value: &str) -> Option<String> {
+    const SPECIAL: [&str; 6] = ["no-store", "no-cache", "max-age", "public", "private", "must-revalidate"];
+    /// `cache_control[:extras]`: the list, or what an `extras` directive put there.
+    enum Extras<'a> {
+        List(Vec<&'a str>),
+        Text(String),
+        True,
+    }
+    let squeezed = value.replace(' ', "");
+    let mut segments: Vec<&str> = squeezed.split(',').collect();
+    // Ruby's `split` drops trailing empty fields
+    while segments.last() == Some(&"") {
+        segments.pop();
+    }
+    let mut control: std::collections::HashMap<&str, Option<&str>> = std::collections::HashMap::new();
+    let mut extras = Extras::List(Vec::new());
+    for segment in segments {
+        let (directive, argument) = match segment.split_once('=') {
+            Some((d, a)) => (d, Some(a)),
+            None => (segment, None),
+        };
+        if directive == "extras" {
+            extras = argument.map_or(Extras::True, |a| Extras::Text(a.to_string()));
+        } else if SPECIAL.contains(&directive) {
+            control.insert(directive, argument);
+        } else {
+            match &mut extras {
+                Extras::List(list) => list.push(segment),
+                Extras::Text(text) => text.push_str(segment),
+                // NoMethodError: undefined method '<<' for true
+                Extras::True => return None,
+            }
         }
     }
-    Ok(Value::Object(out))
+    let extras = |options: &mut Vec<String>| match &extras {
+        Extras::List(list) => {
+            options.extend(list.iter().map(|s| s.to_string()));
+            Some(())
+        }
+        // TypeError: no implicit conversion of String (or true) into Array
+        Extras::Text(_) | Extras::True => None,
+    };
+    let mut options: Vec<String> = Vec::new();
+    if control.contains_key("no-store") {
+        if control.contains_key("private") {
+            options.push("private".into());
+        }
+        options.push("no-store".into());
+    } else if control.contains_key("no-cache") {
+        if control.contains_key("public") {
+            options.push("public".into());
+        }
+        options.push("no-cache".into());
+        extras(&mut options)?;
+    } else {
+        if let Some(max_age) = control.get("max-age") {
+            // NoMethodError: undefined method 'to_i' for true
+            let max_age = (*max_age)?;
+            options.push(format!("max-age={}", ruby_to_i(max_age)));
+        }
+        options.push(if control.contains_key("public") { "public" } else { "private" }.into());
+        if control.contains_key("must-revalidate") {
+            options.push("must-revalidate".into());
+        }
+        extras(&mut options)?;
+    }
+    Some(options.join(", "))
+}
+
+/// Ruby's `String#to_i`, digits kept as text (a Bignum prints in full).
+fn ruby_to_i(s: &str) -> String {
+    let s = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, rest) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let mut digits = String::new();
+    let mut prev_digit = false;
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            prev_digit = true;
+        } else if c == '_' && prev_digit && chars.peek().is_some_and(char::is_ascii_digit) {
+            prev_digit = false;
+        } else {
+            break;
+        }
+    }
+    let digits = digits.trim_start_matches('0');
+    match digits {
+        "" => "0".into(),
+        d if negative => format!("-{d}"),
+        d => d.into(),
+    }
 }
 
 async fn jwks(call: Call, prefix: &'static str, xhr: bool) -> Outcome {
@@ -266,10 +521,15 @@ async fn jwks(call: Call, prefix: &'static str, xhr: bool) -> Outcome {
         .await?
         .unwrap_or_else(|| MAX_CACHE_AGE.to_string());
     let mut res = call.json(json!({ "keys": public }));
-    if call.ctx.api {
-        let value = HeaderValue::from_str(&format!("max-age={age}, private")).map_err(|_| Fallback("jwks cache age header"))?;
+    // `cache_buster` replaces the header outside the API unless it's an XHR
+    if call.ctx.api || xhr {
+        let value = normalized_cache_control(&format!("max-age={age}"))
+            .ok_or(Fallback("Cache-Control the response commit raises on"))?;
+        // Rack refuses a header value with a newline before it reaches the client
+        let value = HeaderValue::from_str(&value)
+            .map_err(|_| Fallback::raised("ArgumentError", format!("invalid header value: {value:?}")))?;
         res.headers_mut().insert(header::CACHE_CONTROL, value);
-    } else if !xhr {
+    } else {
         no_store(&mut res);
     }
     Ok(res)
