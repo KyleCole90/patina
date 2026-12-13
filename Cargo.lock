@@ -362,9 +362,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "stringprep",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "unicode-normalization",
  "yaml-rust2",
 ]
 
