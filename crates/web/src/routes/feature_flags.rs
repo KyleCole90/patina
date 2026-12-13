@@ -182,7 +182,7 @@ async fn authorize_right<'a>(
     let facts = load(env.pool, &FactScope { users, accounts, courses }).await?;
     let now = call.ctx.clock.now_naive();
     let me = Some(UserId(user));
-    let granted = PolicyFlags::new(env.registry)
+    let Some(granted) = PolicyFlags::new(env.registry)
         .settle(&env, |flags| {
             let p = Policy::new(&facts, flags, now);
             match target.context {
@@ -191,8 +191,9 @@ async fn authorize_right<'a>(
                 ContextRef::User(id) => facts.users.get(&UserId(id)).map(|u| p.grants(u, me, right)),
             }
         })
-        .await?
-        .ok_or(Fallback("context outside the loaded facts"))?;
+        .await? else {
+        return Ok(Err(ApiError::NotFound));
+    };
     if !granted {
         return Ok(Err(ApiError::Unauthorized));
     }
@@ -375,19 +376,17 @@ async fn environment_inner(call: Call, mobile_ua: bool) -> Outcome {
         root_layout.as_ref().and_then(|l| l.allowed_services.as_deref()),
     );
 
-    // If a user is logged in, `brand_config_account` may resolve to a sub-account of
-    // `domain_root_account`. Only fall back if any sub-account of `root_id` overrides
-    // one of `JS_ENV_BRAND_ACCOUNT_FEATURES`.
-    if call.ctx.login.is_some()
-        && canvas_db::feature_flag_writes::any_subaccount_flag(
+    let brand_target = match &call.ctx.login {
+        Some(login) if canvas_db::feature_flag_writes::any_subaccount_flag(
             pool,
             root_id,
             JS_ENV_BRAND_ACCOUNT_FEATURES,
-        )
-        .await?
-    {
-        return Err(Fallback("brand account below the root"));
-    }
+        ).await? => {
+            let id = crate::page::resolve_brand_account(pool, login.user.id, root_id).await?;
+            Target::account(&env, id).await?
+        }
+        _ => root_target.clone(),
+    };
 
     let mut out = Map::new();
     for &f in JS_ENV_SITE_ADMIN_FEATURES {
@@ -398,7 +397,7 @@ async fn environment_inner(call: Call, mobile_ua: bool) -> Outcome {
     }
     out.insert("account_survey_notifications".into(), json!(survey_enabled));
     for &f in JS_ENV_BRAND_ACCOUNT_FEATURES {
-        out.insert(f.to_string(), json!(env.feature_enabled(&root_target, f).await?));
+        out.insert(f.to_string(), json!(env.feature_enabled(&brand_target, f).await?));
     }
     Ok(call.json(Value::Object(out)))
 }
@@ -498,10 +497,14 @@ async fn flag_json(a: &Authorized<'_>, def: &Definition, flag: &Resolved) -> Res
             h.insert("state".into(), json!(flag.state()));
         }
         _ => {
-            let fc = flag.context().ok_or(Fallback("flag on an unknown context type"))?;
+            let (id, kind) = match flag {
+                Resolved::Row(row) => (row.context_id, row.context_type.as_str()),
+                Resolved::Virtual { context, .. } => (context.id(), context.type_name()),
+                Resolved::Default(_) => unreachable!(),
+            };
             h.insert("feature".into(), json!(def.feature));
-            h.insert("context_id".into(), json!(fc.id()));
-            h.insert("context_type".into(), json!(fc.type_name()));
+            h.insert("context_id".into(), json!(id));
+            h.insert("context_type".into(), json!(kind));
             h.insert("state".into(), json!(flag.state()));
             h.insert("locking_account_id".into(), Value::Null);
         }

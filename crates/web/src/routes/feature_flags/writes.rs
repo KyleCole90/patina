@@ -146,10 +146,7 @@ async fn audit_for(a: &Authorized<'_>, conn: &mut canvas_db::PgConnection, now: 
     }
     let root = a.target.root_account.as_ref().ok_or(Fallback::NOT_FOUND)?;
     let at = now.with_nanosecond(0).expect("whole seconds");
-    let table = auditors::partition(auditors::FEATURE_FLAG_TABLE, at);
-    if !auditors::partition_exists(conn, &table).await? {
-        return Err(Fallback("audit partition missing"));
-    }
+    auditors::ensure_flag_audit_partition(conn, at).await?;
     Ok(Some(Audit { root_account_id: root.id, at }))
 }
 
@@ -215,7 +212,15 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
                 );
                 return Ok(call.error(message(StatusCode::FORBIDDEN, &msg)));
             }
-            return Err(Fallback("early access program check"));
+            // account_settings_url reuses the request's route keys.
+            // A course has no :account_id for the account settings route.
+            let course = params.first().map(|(_, id)| id.as_str()).unwrap_or_default();
+            return Err(Fallback::raised(
+                "ActionController::UrlGenerationError",
+                format!(
+                    r#"No route matches {{action: "settings", controller: "accounts", course_id: {course:?}, feature: {feature:?}, format: "json"}}, missing required keys: [:account_id]"#,
+                ),
+            ));
         }
     }
     if current.is_none() && def.hidden() {
@@ -225,9 +230,6 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
         prior = Some("hidden".into());
     }
     if let Some(state) = state {
-        if prior.is_none() && def.custom_transition.is_some() {
-            return Err(Fallback("custom transition from no state"));
-        }
         let transitions = a.env.transitions(def, Some(a.user), &a.target, prior.as_deref().unwrap_or("")).await?;
         if transitions.get(state).and_then(|t| t.get("locked")).and_then(|l| l.as_bool()) == Some(true) {
             return Ok(call.error(message(StatusCode::FORBIDDEN, "state change not allowed")));
@@ -244,9 +246,6 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
         const INVALID: &str = "is not valid in context";
         let error = json!({ "attribute": "state", "message": INVALID, "type": INVALID });
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": { "state": [error] } }))));
-    }
-    if prior.as_deref() != Some(new_state.as_str()) && !hook_is_noop(&a, def).await? {
-        return Err(Fallback("after_state_change_proc"));
     }
     let now = call.ctx.clock.now_naive();
     let mut tx = a.env.pool.begin().await?;
@@ -278,6 +277,9 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
         }
     };
     tx.commit().await?;
+    if prior.as_deref() != Some(saved.state.as_str()) {
+        after_change(&a, def, &saved.state, now).await.map_err(Fallback::after_write)?;
+    }
     Ok(call.json(
         flag_json(&a, def, &Resolved::Row(saved))
             .await
@@ -304,9 +306,6 @@ async fn destroy(call: Call, scope: Scope, params: Vec<(String, String)>) -> Out
     let Some(flag) = own.into_iter().next() else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if !hook_is_noop(&a, def).await? {
-        return Err(Fallback("after_state_change_proc"));
-    }
     let now = call.ctx.clock.now_naive();
     let mut tx = a.env.pool.begin().await?;
     let audit = audit_for(&a, &mut tx, now).await?;
@@ -318,40 +317,109 @@ async fn destroy(call: Call, scope: Scope, params: Vec<(String, String)>) -> Out
     tx.commit().await?;
     // the hook's `current_state`: `lookup_feature_flag(..).state`, nil for a
     // hidden feature with no flag left
-    let nil_state = match def.after_state_change {
-        // the target's flags were loaded before the delete
-        Some(_) => match canvas_flags::Target::load(&a.env, a.target.context).await.map_err(Fallback::after_write)? {
-            Some(t) => a.env.lookup(&t, feature, Lookup::default()).await.map_err(Fallback::after_write)?.is_none(),
-            None => true,
-        },
-        None => false,
-    };
-    if nil_state {
-        return Err(Fallback::after_write(crate::after_write::RubyError {
-            class: "NoMethodError",
-            message: "undefined method 'state' for nil".into(),
-        }));
+    if def.after_state_change.is_some() {
+        let target = canvas_flags::Target::load(&a.env, a.target.context).await.map_err(Fallback::after_write)?;
+        let flag = match target {
+            Some(t) => a.env.lookup(&t, feature, Lookup::default()).await.map_err(Fallback::after_write)?,
+            None => None,
+        };
+        let current = flag.ok_or_else(|| Fallback::after_write(Fallback::nil_method("state")))?;
+        after_change(&a, def, current.state(), now).await.map_err(Fallback::after_write)?;
     }
     Ok(call.json(flag_json(&a, def, &Resolved::Row(flag)).await.map_err(Fallback::after_write)?))
 }
 
-/// Whether the definition's `after_state_change_proc` (`FeatureFlags::Hooks`)
-/// does nothing here: none, a statsd counter, `sync_with_salesforce` (no
-/// context defines it), or an outcomes service hook with no account
-/// provisioned for it.
-async fn hook_is_noop(a: &Authorized<'_>, def: &Definition) -> Result<bool, Fallback> {
+/// OutcomesService::Service.delay_if_production. Use the provisioned
+/// root even when a feature was changed in a subaccount.
+async fn toggle_outcomes(
+    a: &Authorized<'_>, root: i64, flag: &str, enabled: bool, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_core::yaml::RubyValue;
+    use canvas_jobs::queue::{priority, Strand};
+    use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
     let pool = a.env.pool;
-    Ok(match def.after_state_change.as_deref() {
-        None | Some("log_modernized_speedgrader_metrics" | "sync_with_salesforce") => true,
-        Some("mastery_scales_after_change_hook") => match (&a.target.kind, &a.target.root_account) {
-            (Kind::Account { .. }, Some(root)) => !root.settings.as_deref().is_some_and(|s| s.contains("provision")),
-            _ => !matches!(a.target.kind, Kind::Account { .. }),
-        },
-        Some("archive_outcomes_after_change_hook") => {
-            !rows::other_roots_provisioned(pool, a.target.context.id()).await?
+    let Some(settings) = crate::routes::assignments::outcomes_service_settings(pool, root).await? else {
+        return Ok(());
+    };
+    if !a.env.local {
+        let shard = canvas_db::default_shard_id(pool).await?;
+        let gid = shard * canvas_core::id::IDS_PER_SHARD + root;
+        let job = PerformableMethod::on_class("OutcomesService::Service", "toggle_feature_flag")
+            .arg(RubyValue::ActiveRecord { class: "Account".into(), id: root })
+            .arg(RubyValue::Str(flag.into()))
+            .arg(RubyValue::Bool(enabled));
+        let options = RubyOptions {
+            priority: priority::LOW,
+            strand: Strand::N(format!("outcomes_service_toggle_{flag}_feature_flag"), Some(gid.to_string())),
+            shard_id: ruby::shard_id_from_default(shard),
+            ..Default::default()
+        };
+        let mut conn = pool.acquire().await?;
+        ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &options, now).await.map_err(Fallback::after_write)?;
+    } else {
+        let field = |key: &str| settings.get(key).and_then(|s| s.as_str()).unwrap_or_default();
+        let domain = field("domain");
+        let claims = json!({
+            "host": domain, "consumer_key": field("consumer_key"), "scope": "features.manage",
+            "exp": now.and_utc().timestamp() + 86400,
+        });
+        let token = crate::routes::files::hs512(&claims, field("jwt_secret"));
+        let protocol = std::env::var("OUTCOMES_SERVICE_PROTOCOL").unwrap_or_else(|_| "http".into());
+        let action = if enabled { "enable" } else { "disable" };
+        let url = format!("{protocol}://{domain}/api/features/{action}");
+        let body = format!("feature_flag={flag}");
+        let response = crate::canvas_http::request_authorized("POST", &url, 3, true, Some(&token), Some(&body))
+            .await.map_err(Fallback::after_write)?;
+        if response.status != 204 {
+            tracing::warn!(status = response.status, "Unexpected response from Outcomes Service toggling feature flag");
         }
-        Some(_) => false,
-    })
+    }
+    Ok(())
+}
+
+/// The analytics hook invalidates Rails' LTI navigation cache. Rust
+/// reads navigation from the database, so there is no cache to evict.
+async fn after_change(a: &Authorized<'_>, def: &Definition, state: &str, now: NaiveDateTime) -> Result<(), Fallback> {
+    let id = a.target.context.id();
+    let pool = a.env.pool;
+    match def.after_state_change.as_deref() {
+        Some("mastery_scales_after_change_hook") if matches!(a.target.kind, Kind::Account { .. }) => {
+            let root = a.target.root_account.as_ref().map_or(id, |r| r.id);
+            toggle_outcomes(a, root, "context_proficiencies", state == "on", now).await.map_err(Fallback::after_write)?;
+        }
+        Some("archive_outcomes_after_change_hook") => {
+            for root in rows::other_roots_provisioned(pool, id).await? {
+                toggle_outcomes(a, root, "archive_outcomes", state == "on", now).await.map_err(Fallback::after_write)?;
+            }
+        }
+        Some("rollback_assignments_state") if state == "off" => rows::rollback_assignments(pool, id).await?,
+        Some("provision_ai_experience_after_change_hook") => {
+            use canvas_core::yaml::RubyValue;
+            use canvas_jobs::queue::OnConflict;
+            use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
+            let uuid = canvas_db::accounts::uuid(pool, id).await?.unwrap_or_default();
+            let shard = canvas_db::default_shard_id(pool).await?;
+            let job = PerformableMethod::on_class(
+                "AiExperiences::Jobs::AiExperienceProvisionJob",
+                "provision_account_for_ai_experiences",
+            )
+            .arg(RubyValue::ActiveRecord { class: "Account".into(), id })
+            .sender(ruby::Sender::Other);
+            let options = RubyOptions {
+                run_at: Some(now + chrono::Duration::seconds(10)),
+                singleton: Some(format!("ai_experience_provision:{uuid}")),
+                on_conflict: Some(OnConflict::Overwrite),
+                max_attempts: 3,
+                shard_id: ruby::shard_id_from_default(shard),
+                ..Default::default()
+            };
+            let mut conn = pool.acquire().await?;
+            ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &options, now)
+                .await.map_err(Fallback::after_write)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// What `settings[:early_access_program] = { value: true }` serializes to

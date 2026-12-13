@@ -76,15 +76,15 @@ pub async fn account_settings(pool: &PgPool, account: i64) -> Result<Option<Stri
         .await
 }
 
-/// Whether any active root account other than `excluding` has settings
+/// Active root accounts other than `excluding` with settings
 /// naming `provision` (outcomes service credentials live there).
-pub async fn other_roots_provisioned(pool: &PgPool, excluding: i64) -> Result<bool, sqlx::Error> {
+pub async fn other_roots_provisioned(pool: &PgPool, excluding: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.accounts WHERE workflow_state <> 'deleted'
-           AND parent_account_id IS NULL AND id <> $1 AND settings LIKE '%provision%')",
+        "SELECT id FROM public.accounts WHERE workflow_state <> 'deleted'
+           AND parent_account_id IS NULL AND id <> $1 AND settings LIKE '%provision%'",
     )
     .bind(excluding)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
 }
 
@@ -119,4 +119,18 @@ pub async fn any_subaccount_flag(
     .bind(features)
     .fetch_one(pool)
     .await
+}
+
+/// Account#all_courses restricts the rollback to the root account.
+pub async fn rollback_assignments(pool: &PgPool, account: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET workflow_state = 'unpublished'
+         WHERE workflow_state IN ('outcome_alignment_cloning', 'failed_to_clone_outcome_alignment')
+           AND context_type = 'Course'
+           AND context_id IN (SELECT id FROM public.courses WHERE root_account_id = $1)",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
