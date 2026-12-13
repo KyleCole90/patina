@@ -58,7 +58,7 @@ pub(crate) async fn anon_can_read_course(req: &Req, course_id: i64) -> Result<bo
     anon_course_grants(req, course_id, "read").await
 }
 
-/// `@context.grants_right?(nil, right)` for a course of the domain root account.
+/// `@context.grants_right?(nil, right)`.
 pub(crate) async fn anon_course_grants(req: &Req, course_id: i64, right: &str) -> Result<bool, Fallback> {
     use canvas_policy::Policy;
     use canvas_policy::ids::{AccountId, CourseId};
@@ -66,12 +66,11 @@ pub(crate) async fn anon_course_grants(req: &Req, course_id: i64, right: &str) -
     let pool = req.ctx.app.db.default_pool();
     let root = req.ctx.domain_root_account.id;
     let facts = load(pool, &Scope { users: vec![], accounts: vec![AccountId(root)], courses: vec![CourseId(course_id)] }).await?;
+    // the caller found the course; the policy reads its own state and settings,
+    // whatever its root account
     let Some(course) = facts.courses.get(&CourseId(course_id)) else {
-        return Err(Fallback("anonymous course page without a course"));
+        return Ok(false);
     };
-    if course.root_account != AccountId(root) || course.state == canvas_policy::facts::CourseState::Deleted {
-        return Err(Fallback("anonymous course page course state or root"));
-    }
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let env = canvas_flags::Env {
         pool,
@@ -111,10 +110,10 @@ pub(crate) fn cache_buster(xhr: bool, res: Response) -> Response {
 }
 
 /// Outside `/api` a `RecordNotFound` renders the HTML 404 page whatever the
-/// format: a read-only action's 404 goes to Rails for it.
+/// format: the rescue layer renders it.
 pub(crate) fn web_not_found(res: Response) -> Result<Response, crate::api::Fallback> {
     if res.status() == axum::http::StatusCode::NOT_FOUND {
-        return Err(crate::api::Fallback("404 page outside /api"));
+        return Err(crate::api::Fallback::NOT_FOUND);
     }
     Ok(res)
 }
@@ -157,21 +156,15 @@ pub(crate) fn ms_office_page(ctx: &crate::ctx::Ctx) -> Response {
 }
 
 fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Response, Fallback> {
-    if req.ctx.login.is_some() {
-        return Err(Fallback("redirect_to_login with a login"));
-    }
     if ms_office(req.user_agent.as_deref()) {
         return Ok(ms_office_page(&req.ctx));
     }
     let key = &req.ctx.app.cookie_key;
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("login redirect with session state"));
-    }
     let now = req.ctx.clock.now().timestamp();
-    let mut sess = match (req.ctx.session.as_ref(), cookie) {
+    let mut sess = match (req.ctx.session.as_ref(), cookie.and_then(|c| HeaderValue::from_str(c).ok())) {
         (Some(_), Some(c)) => {
             let mut h = HeaderMap::new();
-            h.insert(header::COOKIE, HeaderValue::from_str(c).map_err(|_| Fallback("cookie header"))?);
+            h.insert(header::COOKIE, c);
             SessionHash::from_headers_with_expiry(key, &h, now, req.ctx.session_expire_after)
         }
         _ => SessionHash::default(),

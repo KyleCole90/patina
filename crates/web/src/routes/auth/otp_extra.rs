@@ -19,7 +19,7 @@ use crate::api::{self, ApiError, Encoding, Fallback, Params};
 use crate::ctx::Ctx;
 use crate::redirect;
 use crate::routes::auth::Outcome;
-use crate::routes::auth::crypto::normalize_unique_id_ascii;
+use crate::routes::auth::crypto::normalize_unique_id;
 use crate::routes::auth::session_cookie::{
     SessionHash, SessionVal, fresh_csrf_cookie, marshal_hash,
 };
@@ -472,8 +472,8 @@ pub async fn external_auth_observer_redirect_login(
             }),
             Some(other) => return Err(Fallback::no_method_on("[]", other)),
         };
-        if let Some(raw_uid) = ps_uid
-            && let Some(norm) = normalize_unique_id_ascii(raw_uid)
+        let ps_norm = ps_uid.map(normalize_unique_id).transpose()?;
+        if let Some(norm) = ps_norm
             && db::exists_active_pseudonym_by_unique_id(pool, ctx.domain_root_account.id, &norm)
                 .await
                 .map_err(api::raised::db_err)?
@@ -495,7 +495,7 @@ pub async fn external_auth_observer_redirect_login(
             }),
             Some(other) => return Err(Fallback::no_method_on("[]", other)),
         };
-        let obs_exists = match obs_uid.and_then(normalize_unique_id_ascii) {
+        let obs_exists = match obs_uid.map(normalize_unique_id).transpose()? {
             Some(norm) => db::exists_active_pseudonym_by_unique_id(pool, ctx.domain_root_account.id, &norm)
                 .await
                 .map_err(api::raised::db_err)?,

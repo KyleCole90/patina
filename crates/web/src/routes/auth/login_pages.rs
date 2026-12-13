@@ -332,7 +332,8 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         .await
         .map_err(crate::api::raised::db_err)?
     else {
-        return Err(Fallback("missing domain root account"));
+        // the domain root account row went away mid-request
+        return Err(Fallback::NOT_FOUND);
     };
 
     login_form(ctx, &parts, auth_type, &params, &root_row, None).await
@@ -361,9 +362,8 @@ async fn login_form(
     if error.is_none() && ctx.voided_session {
         let cookie_key = &ctx.app.cookie_key;
         // `invalidate_session` (`destroy_session`): a fresh session
-        if super::session_cookie::has_remember_me_cookie(&parts.headers) {
-            return Err(Fallback("voided session with remember me"));
-        }
+        // `@pseudonym_session.destroy` also clears a remember-me cookie,
+        // once the page has rendered (see `clear_voided_remember_me`)
         outgoing_session_cookie = Some(SessionHash::default().to_set_cookie(cookie_key, now_ts));
     } else if error.is_none() {
         let cookie_key = &ctx.app.cookie_key;
@@ -527,10 +527,12 @@ async fn login_form(
         };
         let mut res = page::render(&req, &shell, page).await?;
         save_missing_terms(&req, missing).await?;
+        let clear_remember = clear_voided_remember_me(&req.ctx, &parts.headers, error).await;
         if error.is_some() {
             *res.status_mut() = StatusCode::BAD_REQUEST;
         }
         let h = res.headers_mut();
+        h.extend(clear_remember.map(|c| (header::SET_COOKIE, c)));
         if error.is_none() && outgoing_session_cookie.is_none() && req.ctx.session_cookie.is_none()
             && let Some(rc) = &req.ctx.request_context
         {
@@ -587,6 +589,9 @@ async fn login_form(
         };
         let mut res = super::mobile_login::render(&req, &shell, form).await?;
         save_missing_terms(&req, terms).await?;
+        if let Some(c) = clear_voided_remember_me(&req.ctx, &parts.headers, error).await {
+            res.headers_mut().append(header::SET_COOKIE, c);
+        }
         match outgoing_session_cookie {
             Some(c) => {
                 res.headers_mut().append(header::SET_COOKIE, c);
@@ -659,14 +664,26 @@ async fn login_form(
     };
     let mut res = page::render(&req, &shell, page).await?;
     save_missing_terms(&req, terms).await?;
+    let clear_remember = clear_voided_remember_me(&req.ctx, &parts.headers, error).await;
     if error.is_some() {
         *res.status_mut() = StatusCode::BAD_REQUEST;
     }
     let h = res.headers_mut();
+    h.extend(clear_remember.map(|c| (header::SET_COOKIE, c)));
     if let Some(c) = outgoing_session_cookie {
         h.append(header::SET_COOKIE, c);
     }
     Ok(super::login::login_page_cache(&parts.headers, res))
+}
+
+/// `invalidate_session`'s `@pseudonym_session.destroy`: a voided session
+/// also drops the remember-me token. Runs after every fallible step, since
+/// it writes.
+async fn clear_voided_remember_me(ctx: &Ctx, headers: &axum::http::HeaderMap, error: Option<&str>) -> Option<HeaderValue> {
+    if error.is_some() || !ctx.voided_session {
+        return None;
+    }
+    super::login::destroy_remember_me_cookie(ctx.app.db.default_pool(), headers, None).await
 }
 
 fn session_val_to_json(v: &SessionVal) -> Option<Value> {
@@ -1195,8 +1212,9 @@ async fn oauth2_confirm_page(
     let Some(key) = db::find_developer_key(pool, key_id)
         .await
         .map_err(crate::api::raised::db_err)?
-        .filter(|k| k.workflow_state == "active")
     else {
+        // `DeveloperKey.find_cached` finds deleted and inactive keys too;
+        // only a hard-deleted row is missing (the view then calls nil)
         return Err(Fallback("oauth2 confirm missing developer key"));
     };
 
@@ -1237,10 +1255,7 @@ async fn oauth2_confirm_page(
     // `special_confirm_message`: the Commons key's data residency notice
     let special_message = match canvas_db::settings::get(pool, "commons_developer_key_id").await? {
         Some(commons_id) if !commons_id.is_empty() && commons_id == shell.global_id(key.id).to_string() => {
-            if l != "en" {
-                return Err(Fallback("oauth2 confirm commons residency in locale"));
-            }
-            Some(commons_residency_message(&redirect_uri))
+            Some(commons_residency_message(l, &redirect_uri))
         }
         _ => None,
     };
@@ -1462,7 +1477,7 @@ mod tests {
 
 /// `OAuth2ProviderController#special_confirm_message` for the Commons key:
 /// the region its redirect URI names, else the US (`mt` renders the link).
-fn commons_residency_message(redirect_uri: &str) -> String {
+fn commons_residency_message(locale: &str, redirect_uri: &str) -> String {
     let has = |host: &str| redirect_uri.contains(host);
     let any_env = |site: &str| ["prod", "beta"].iter().any(|e| redirect_uri.contains(&format!("commons-{site}-{e}.instructure.com")));
     let (region, place) = if has("commons.ca-central.canvaslms.com") || any_env("yul") {
@@ -1476,7 +1491,10 @@ fn commons_residency_message(redirect_uri: &str) -> String {
     } else {
         ("the US", "the United States")
     };
-    format!(
-        "Instructure hosts Canvas Commons in the region chosen by your institution, which is {region}. This means that when you use Canvas Commons your personal data will be stored and processed in {place}. These personal data elements include: name, email address, Canvas User ID, Canvas login name, Canvas Avatar, IP Address, Canvas Commons resources favorited by you, and comments you make to any resources in Canvas Commons. You can find more information about Instructure\u{2019}s privacy practices <a href=\"https://www.instructure.com/policies/privacy\">here</a>."
-    )
+    let default = format!(
+        "Instructure hosts Canvas Commons in the region chosen by your institution, which is {region}. This means that when you use Canvas Commons your personal data will be stored and processed in {place}. These personal data elements include: name, email address, Canvas User ID, Canvas login name, Canvas Avatar, IP Address, Canvas Commons resources favorited by you, and comments you make to any resources in Canvas Commons. You can find more information about Instructure\u{2019}s privacy practices [here](%{{url}})."
+    );
+    let key = crate::i18n::inferred_key(&default).unwrap_or_default();
+    let url = "https://www.instructure.com/policies/privacy";
+    crate::i18n::mt_literal(locale, &key, &default, &[("url", url)]).unwrap_or_default()
 }

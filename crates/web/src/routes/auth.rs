@@ -451,11 +451,11 @@ pub async fn resolve_account(
     Ok(acct)
 }
 
-/// A logged-out API request gets Rails' 401 before the lookup raises, which
-/// the callers' `None` (a 404) can't answer: Rails takes it.
+/// A logged-out request gets `require_user`'s answer (the API's 401, a
+/// page's login redirect) before the lookup raises.
 fn not_found(ctx: &Ctx) -> Result<Option<AuthAccountRow>, Fallback> {
     if ctx.login.is_none() {
-        return Err(Fallback("account lookup miss while logged out"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     Ok(None)
 }

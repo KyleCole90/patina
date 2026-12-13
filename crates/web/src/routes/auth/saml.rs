@@ -150,8 +150,7 @@ fn plain_bad_request(ctx: &Ctx, msg: &str) -> Result<Response, Fallback> {
     let masked = crate::session::masked_csrf_token(&ctx.csrf.token);
     h.append(
         header::SET_COOKIE,
-        HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked))
-            .map_err(|_| Fallback("csrf cookie"))?,
+        HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("url-encoded token"),
     );
     Ok(res)
 }

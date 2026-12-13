@@ -138,51 +138,12 @@ async fn action(call: Call, raw_user: String, raw_id: Option<String>, json: bool
     // CommunicationChannel#consider_building_pseudonym copies the
     // first active login's credentials, or generates an initial password.
     let now = call.ctx.clock.now_naive();
-    let (normalized, crypted, salt, persistence, single_access, perishable);
-    let login = if cc.build_pseudonym_on_confirm == Some(true) && cc.workflow_state == "active" {
-        use crate::routes::auth::crypto::{authlogic_hex_token, friendly_token, normalize_unique_id_ascii, scrypt_encrypt};
-        use canvas_db::auth_rows as auth;
-        let account = canvas_db::accounts::special(pool, "default").await?.ok_or(Fallback::NOT_FOUND)?;
-        normalized = normalize_unique_id_ascii(&cc.path).unwrap_or_else(|| cc.path.to_lowercase());
-        if normalized.is_empty() || cc.path.chars().count() > 100
-            || auth::exists_pseudonym_unique_id(pool, account.id, &normalized, None, true, None).await?
-        {
-            return Err(Fallback::RECORD_INVALID);
-        }
-        let old = auth::list_pseudonyms_for_user(pool, user.id).await?.into_iter()
-            .find(|p| p.account_id == account.id && p.workflow_state == "active");
-        let generated = old.is_none();
-        if let Some(p) = old {
-            salt = p.password_salt;
-            crypted = p.crypted_password;
-        } else {
-            salt = friendly_token(20);
-            crypted = scrypt_encrypt(&friendly_token(20), &salt);
-        }
-        persistence = authlogic_hex_token();
-        single_access = friendly_token(20);
-        perishable = friendly_token(20);
-        Some(auth::NewPseudonym {
-            user_id: user.id,
-            account_id: account.id,
-            workflow_state: "active",
-            unique_id: &cc.path,
-            unique_id_normalized: &normalized,
-            crypted_password: &crypted,
-            password_salt: &salt,
-            persistence_token: &persistence,
-            single_access_token: &single_access,
-            perishable_token: &perishable,
-            password_auto_generated: generated.then_some(true),
-            sis_user_id: None,
-            integration_id: None,
-            authentication_provider_id: None,
-            declared_user_type: None,
-            now,
-        })
+    let built = if cc.build_pseudonym_on_confirm == Some(true) && cc.workflow_state == "active" {
+        Some(crate::routes::auth::pseudonyms::ChannelLogin::build(pool, user.id, &cc.path).await?)
     } else {
         None
     };
+    let login = built.as_ref().map(|b| b.new_pseudonym(now));
     let gained = db::send(pool, &user, &cc, msg.as_ref(), login.as_ref(), now).await?;
     super::sync_new_roots(&call, user.id, usize::from(gained)).await?;
     let mut res = sent();

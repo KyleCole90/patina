@@ -91,7 +91,8 @@ async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<O
     // account.feature_enabled?(:notification_service)` picks the service
     let via_sms = canvas_db::settings::get(pool, "mfa_via_sms").await?.is_none_or(|v| v == "true");
     if via_sms && e164(&cc.path) {
-        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("site admin"))?;
+        // the site admin account always exists
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback::NOT_FOUND)?;
         let env = canvas_flags::Env {
             pool,
             registry: &ctx.app.flags,
@@ -127,7 +128,7 @@ async fn authenticator_page(req: crate::page::Req, parts: axum::http::request::P
     use crate::page::{Page, Shell};
     let shell = Shell::load(&req).await?;
     let a = crate::page::assets::get().map_err(Fallback)?;
-    let logo = a.url_for("images/login/canvas-logo@2x.png").ok_or(Fallback("asset login logo"))?;
+    let logo = a.url_for("images/login/canvas-logo@2x.png").ok_or(Fallback::TEMPLATE_ERROR)?;
     // `form_for` emits a token only while forgery protection is on
     let csrf_input = if req.ctx.csrf.protect {
         let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);

@@ -917,8 +917,12 @@ async fn token_action(
             ));
         }
 
-        let Some(user_id) = code_json.get("user").and_then(Value::as_i64) else {
-            return Err(Fallback("oauth2 code missing user"));
+        // `User.find(code_data["user"])`: nil or unknown raise RecordNotFound
+        let Some(user_id) = code_json
+            .get("user")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+        else {
+            return Err(Fallback::NOT_FOUND);
         };
         let real_user_id_raw = code_json.get("real_user").and_then(Value::as_i64);
         let real_user_id = real_user_id_raw.filter(|&rid| rid != user_id);
@@ -944,7 +948,7 @@ async fn token_action(
         let user = db::find_user(pool, user_id)
             .await
             .map_err(crate::api::raised::db_err)?
-            .ok_or(Fallback("oauth2 user not found"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let real_user = if let Some(rid) = real_user_id {
             db::find_user(pool, rid)
                 .await
@@ -1201,55 +1205,47 @@ async fn destroy_action(
     params: Params,
     _origin: String,
 ) -> Outcome {
-    if params.get("expire_sessions").is_some() {
-        return Err(Fallback("oauth2 destroy with expire_sessions"));
-    }
     let pool = ctx.app.db.default_pool();
-    // Look up bearer/query access_token (OAuth2 `/login/oauth2/token` is not under `/api/`,
-    // so `Ctx` didn't run `token_login` for it; authenticate the token directly here!)
-    let raw_tok = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|a| a.split_once(' '))
-        .filter(|(scheme, _)| *scheme == "Bearer")
-        .map(|(_, tok)| tok.to_string())
-        .or_else(|| params.get("access_token").map(str::to_string));
-
-    let Some(raw_tok) = raw_tok.filter(|s| !s.is_empty()) else {
-        return Ok(api_json::Encoding::default().render(
-            StatusCode::BAD_REQUEST,
-            json!({ "message": "can't delete OAuth access token when not using an OAuth access token" }),
-        ));
+    // `Ctx` ran `load_pseudonym_from_access_token` for this action
+    let tok = match ctx.login.as_ref().map(|l| &l.source) {
+        Some(crate::Source::Token(t)) => Some(t.clone()),
+        _ => None,
     };
+    let login = ctx.login.as_ref().map(|l| (l.user.id, l.pseudonym.as_ref().map(|p| (p.id, p.account_id))));
 
-    let hashes: Vec<String> = ctx
-        .app
-        .encryption_keys
-        .iter()
-        .map(|k| core_token::hashed(&raw_tok, k))
-        .collect();
-    let Some(tok) = canvas_db::access_tokens::find_by_crypted(pool, &hashes)
-        .await
-        .map_err(crate::api::raised::db_err)?
-        .filter(|t| t.workflow_state != "deleted")
-    else {
-        return Ok(api_json::Encoding::default().render(
-            StatusCode::BAD_REQUEST,
-            json!({ "message": "can't delete OAuth access token when not using an OAuth access token" }),
-        ));
+    // `logout_current_user_for_idp`'s redirect, as `forward_url`
+    let mut forward_url = None;
+    let mut cookies = Vec::new();
+    if params.get("expire_sessions").is_some() {
+        let (redirect, set) = super::login::logout_current_user_for_idp(&ctx, &parts, &_origin, login).await?;
+        forward_url = redirect;
+        cookies = set;
+    }
+    let with_cookies = |mut res: Response| {
+        for c in &cookies {
+            res.headers_mut().append(header::SET_COOKIE, c.clone());
+        }
+        res
     };
-    let Some(uid) = tok.user_id else {
-        return Ok(api_json::Encoding::default().render(
+    let Some((tok, uid)) = tok.and_then(|t| Some((t.id, t.user_id?))) else {
+        return Ok(with_cookies(api_json::Encoding::default().render(
             StatusCode::BAD_REQUEST,
             json!({ "message": "can't delete OAuth access token when not using an OAuth access token" }),
-        ));
+        )));
     };
     let now = ctx.clock.now_naive();
-    let _ = db::soft_delete_access_token(pool, tok.id, uid, now)
+    let _ = db::soft_delete_access_token(pool, tok, uid, now)
         .await
         .map_err(crate::api::Fallback::after_write)?;
-    Ok(api_json::Encoding::default().render(StatusCode::OK, json!({})))
+    let body = match forward_url {
+        Some(url) => json!({ "forward_url": url }),
+        None => json!({}),
+    };
+    let xhr = parts.headers.get("x-requested-with").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let mut res = super::login_redirect::cache_buster(xhr, with_cookies(api_json::Encoding::default().render(StatusCode::OK, body)));
+    let rc = ctx.request_context.clone();
+    crate::routes::misc::ensure_web_session_cookie(&ctx, &parts.headers, rc.as_ref(), &mut res).await;
+    Ok(res)
 }
 
 #[allow(clippy::too_many_arguments)]

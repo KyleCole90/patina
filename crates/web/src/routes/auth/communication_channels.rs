@@ -101,9 +101,12 @@ pub(super) async fn reject_fake_student(call: &Call) -> Result<i64, Result<Respo
         .await
         .map_err(|e| Err(crate::api::raised::db_err(e)))?;
     if is_fake {
-        // `reject_student_view_student`: the JSON 401; a web page goes to Rails
+        // `reject_student_view_student`: `render_unauthorized_action` with its message
         if !call.ctx.api {
-            return Err(Err(Fallback("reject_student_view_student web")));
+            return Err(Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                reject_student_view: true,
+                ..crate::page::error_pages::ErrorAt::default()
+            })));
         }
         return Err(Ok(crate::routes::accounts::unauthorized(call)));
     }
@@ -351,19 +354,13 @@ async fn create_action(
         && !matches!(call.params.value("build_pseudonym"), None | Some(Param::Null | Param::Bool(false)));
     let build_pseudonym = check_login && call.params.boolean("build_pseudonym");
     if check_login {
-        let Some(id) = super::crypto::normalize_unique_id_ascii(&address) else {
-            return Err(Fallback("non-ASCII unique_id normalization"));
-        };
+        let id = super::crypto::normalize_unique_id(&address)?;
         if db::exists_pseudonym_unique_id(pool, call.ctx.domain_root_account.id, &id, None, false, None).await? {
             return Ok(super::pseudonyms::model_errors(&call, vec![("unique_id", super::pseudonyms::TAKEN.into(), Some("taken"))]));
         }
         let errors = super::pseudonyms::unique_id_errors(&address);
         if !errors.is_empty() {
             return Ok(super::pseudonyms::model_errors(&call, errors));
-        }
-        if build_pseudonym && skip_confirmation {
-            // `consider_building_pseudonym` saves a second model in this transaction.
-            return Err(Fallback("active channel with a new pseudonym"));
         }
     }
 
@@ -424,6 +421,8 @@ async fn create_action(
     let root_account_ids = canvas_db::feature_flag_writes::user_root_account_ids(pool, target_user_id)
         .await
         .map_err(crate::api::raised::db_err)?;
+    // `push_endpoint` may have saved an endpoint before the channel saves
+    let pushed = push.is_some();
     if let Some((tok, sns_arn)) = push
         && let Some(res) = push_endpoint(&call, tok, &sns_arn, cc_param.get("token").and_then(Param::text), raw).await?
     {
@@ -444,6 +443,30 @@ async fn create_action(
     };
     let now = call.ctx.clock.now_naive();
     let conf_code = random_hex(20);
+    // `consider_building_pseudonym` (before_save): an active channel saves its
+    // login first and clears the flag
+    let login = match build_pseudonym && workflow_state == "active" {
+        true => Some(
+            super::pseudonyms::ChannelLogin::build(pool, target_user_id, &address)
+                .await
+                .map_err(|e| if pushed { Fallback::after_write(e) } else { e })?,
+        ),
+        false => None,
+    };
+    let mut gained = false;
+    if let Some(login) = &login {
+        db::insert_pseudonym(pool, &login.new_pseudonym(now)).await.map_err(Fallback::after_write)?;
+        if !db::find_user(pool, target_user_id)
+            .await
+            .map_err(Fallback::after_write)?
+            .is_some_and(|u| matches!(u.workflow_state.as_str(), "creation_pending" | "deleted"))
+        {
+            gained = db::ensure_user_account_association(pool, login.account_id(), target_user_id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
+    let build_pseudonym = build_pseudonym && login.is_none();
 
     let saved = match existing {
         // an active push channel saves with nothing changed: no write
@@ -493,6 +516,9 @@ async fn create_action(
         let _ = db::increment_cc_confirmation_sent_count(pool, saved.id, now).await;
     }
 
+    crate::routes::users::sync_new_roots(&call, target_user_id, usize::from(gained))
+        .await
+        .map_err(Fallback::after_write)?;
     let show_bounce = can_read_bounce_details(&call.ctx, actor_id)
         .await
         .map_err(crate::api::Fallback::after_write)?;

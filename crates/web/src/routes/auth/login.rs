@@ -30,7 +30,7 @@ use crate::ctx::{Ctx, CtxError};
 use crate::proxy;
 use crate::redirect;
 use crate::routes::auth::crypto::{
-    canvas_slug, friendly_token, normalize_unique_id_ascii, random_uuid, scrypt_encrypt,
+    canvas_slug, friendly_token, normalize_unique_id, random_uuid, scrypt_encrypt,
     verify_pseudonym_password,
 };
 use crate::routes::auth::login_pages;
@@ -201,7 +201,7 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
         let masked = crate::session::masked_csrf_token(&ctx.csrf.token);
         h.append(
             header::SET_COOKIE,
-            axum::http::HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("cookie"))?,
+            axum::http::HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("url-encoded token"),
         );
         Ok(res)
     })
@@ -543,12 +543,19 @@ async fn login_new_action(
     {
         // a relative URL gets the request's host; a delegated message is
         // appended as `message=`
-        let mut url = setting.ok_or(Fallback("login discovery redirect"))?;
-        if let Some(msg) = sess
+        let delegated = sess
             .get("flash")
             .and_then(|flash| hash_get(flash, "flashes"))
-            .and_then(|flashes| hash_get_str(flashes, "delegated_message"))
-        {
+            .and_then(|flashes| hash_get_str(flashes, "delegated_message"));
+        // `URI.parse(5)`: no `to_str`
+        if delegated.is_some() && !matches!(setting, Yaml::Str(_)) {
+            return Err(Fallback::raised(
+                "URI::InvalidURIError",
+                format!("bad URI (is not URI?): {}", crate::api::raised::ruby_inspect_yaml(&setting)),
+            ));
+        }
+        let mut url = discovery_redirect_target(setting)?;
+        if let Some(msg) = delegated {
             if !super::cas::ruby_uri_ok(&url) {
                 return Err(Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {url:?}")));
             }
@@ -665,20 +672,17 @@ pub(super) fn cache_busted_redirect(ctx: &Ctx, url: &str, session_cookie: Option
     if let Some(cookie) = session_cookie {
         h.append(header::SET_COOKIE, cookie);
     }
-    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-    getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
-    let masked: String = form_urlencoded::byte_serialize(canvas_core::csrf::mask(&ctx.csrf.token, pad).as_bytes()).collect();
+    let masked = crate::session::masked_csrf_token(&ctx.csrf.token);
     h.append(
         header::SET_COOKIE,
-        axum::http::HeaderValue::from_str(&format!("_csrf_token={masked}; path=/"))
-            .map_err(|_| Fallback("csrf cookie"))?,
+        axum::http::HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("url-encoded token"),
     );
     Ok(res)
 }
 
-/// `settings[:auth_discovery_url]`: `None` when unset or nil; `Some(None)`
-/// for a value other than a plain string (Rails would still redirect).
-fn auth_discovery_url(settings: Option<&str>) -> Result<Option<Option<String>>, Fallback> {
+/// `settings[:auth_discovery_url]` when truthy. The SSO settings API
+/// stores JSON scalars as given, so it can be a number or `true`.
+fn auth_discovery_url(settings: Option<&str>) -> Result<Option<Yaml>, Fallback> {
     let Some(raw) = settings else {
         return Ok(None);
     };
@@ -696,13 +700,43 @@ fn auth_discovery_url(settings: Option<&str>) -> Result<Option<Option<String>>, 
     for (k, v) in entries {
         if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "auth_discovery_url") {
             return Ok(match v {
-                Yaml::Nil => None,
-                Yaml::Str(s) => Some(Some(s)),
-                _ => Some(None),
+                Yaml::Nil | Yaml::Bool(false) => None,
+                v => Some(v),
             });
         }
     }
     Ok(None)
+}
+
+/// `redirect_to setting`: anything but a String goes through `url_for`'s
+/// `handle_model_call`, which calls `to_model` on it.
+fn discovery_redirect_target(setting: Yaml) -> Result<String, Fallback> {
+    match setting {
+        Yaml::Str(s) => Ok(s),
+        other => Err(no_to_model(&yaml_scalar_json(&other))),
+    }
+}
+
+/// The JSON a `forward_url` renders for the setting.
+fn yaml_scalar_json(v: &Yaml) -> Value {
+    match v {
+        Yaml::Str(s) => Value::String(s.clone()),
+        Yaml::Int(i) => json!(i),
+        Yaml::Float(f) => json!(f),
+        Yaml::Bool(b) => json!(b),
+        other => Value::String(crate::api::raised::ruby_inspect_yaml(other)),
+    }
+}
+
+/// `NoMethodError` for `value.to_model` (Ruby 3.4 wording).
+fn no_to_model(v: &Value) -> Fallback {
+    let receiver = match v {
+        Value::Bool(true) => "true".to_string(),
+        Value::Number(n) if n.is_f64() => "an instance of Float".to_string(),
+        Value::Number(_) => "an instance of Integer".to_string(),
+        _ => "an instance of String".to_string(),
+    };
+    Fallback::raised("NoMethodError", format!("undefined method 'to_model' for {receiver}"))
 }
 
 // ============================================================================
@@ -724,7 +758,8 @@ async fn canvas_create_action(
             .await
             .map_err(crate::api::raised::db_err)?
     else {
-        return Err(Fallback("no active canvas authentication provider"));
+        // `take!` raises RecordNotFound before `create` checks the CSRF token
+        return not_found_page(ctx, &parts).await;
     };
 
     let cookie_key = &ctx.app.cookie_key;
@@ -813,9 +848,7 @@ async fn canvas_create_action(
         .await;
     }
 
-    let Some(unique_id_norm) = normalize_unique_id_ascii(&unique_id_raw) else {
-        return Err(Fallback("non-ASCII unique_id login"));
-    };
+    let unique_id_norm = normalize_unique_id(&unique_id_raw)?;
 
     // If LDAP providers are active on this root account, defer non-Canvas matches to Rails
     let has_ldap = db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, "ldap")
@@ -1029,11 +1062,20 @@ async fn canvas_create_action(
             .and_then(|c| canvas_core::cookie::rack_unescape(&c));
         otp_remember_me_valid(pool, &ctx.app.encryption_keys, user.id, cookie.as_deref(), ip.as_deref(), ctx.clock.now()).await?
     };
-    let pending_otp = !otp_passed && mfa_required_at_login(pool, &user, login_aac_id, &canvas_aac).await?;
+    // `successful_login` raises after the login's writes and audit record,
+    // so an error here waits for them (`raised_after_login`)
+    let mut raised_after_login: Option<Fallback> = None;
+    let pending_otp = !otp_passed
+        && mfa_required_at_login(pool, &user, login_aac_id, &canvas_aac)
+            .await
+            .unwrap_or_else(|e| {
+                raised_after_login = Some(e);
+                false
+            });
     // `redirect_if_wrong_account`: a pseudonym of another root account
     // either goes home, or logs in here with a notice
     let mut wrong_account: Option<Result<String, String>> = None;
-    if !pending_otp && ps.account_id != ctx.domain_root_account.id {
+    if raised_after_login.is_none() && !pending_otp && ps.account_id != ctx.domain_root_account.id {
         let root = ctx.domain_root_account.id;
         let return_to = sess.get("return_to").and_then(SessionVal::as_str);
         let oauth2_blank = match sess.get("oauth2") {
@@ -1065,10 +1107,15 @@ async fn canvas_create_action(
             ))
         });
     }
-    let require_terms = if pending_otp || matches!(wrong_account, Some(Ok(_))) {
+    let require_terms = if raised_after_login.is_some() || pending_otp || matches!(wrong_account, Some(Ok(_))) {
         false
     } else {
-        check_require_acceptance_of_terms(pool, ctx.domain_root_account.id, root_row.as_ref(), &user).await?
+        check_require_acceptance_of_terms(pool, ctx.domain_root_account.id, root_row.as_ref(), &user)
+            .await
+            .unwrap_or_else(|e| {
+                raised_after_login = Some(e);
+                false
+            })
     };
 
     // 8. `login_assertions_for_user` + persistence_token + optional scrypt rehash
@@ -1158,6 +1205,9 @@ async fn canvas_create_action(
         now,
     )
     .await;
+    if let Some(e) = raised_after_login {
+        return Err(e);
+    }
 
     // 10. Persist session cookie + rotate CSRF cookie
     sess.set_str("pseudonym_credentials", &ps.persistence_token);
@@ -1372,21 +1422,22 @@ async fn mfa_required_at_login(
         return Ok(false);
     }
     // `Account#mfa_settings`: the setting, else :disabled; 3 is
-    // `:required_for_admins`
-    let mfa_of = |account_settings: Option<&str>| -> Result<u8, Fallback> {
+    // `:required_for_admins`. Any other symbol is `None`, matching no
+    // `case` branch (an admin can save any string).
+    let mfa_of = |account_settings: Option<&str>| -> Option<u8> {
         match crate::routes::auth::account_setting_str(account_settings, "mfa_settings").as_deref().map(|v| v.trim_start_matches(':')) {
-            None | Some("disabled") => Ok(0),
-            Some("optional") => Ok(1),
-            Some("required") => Ok(2),
-            Some("required_for_admins") => Ok(3),
-            Some(_) => Err(Fallback("unknown mfa_settings")),
+            None | Some("disabled") => Some(0),
+            Some("optional") => Some(1),
+            Some("required") => Some(2),
+            Some("required_for_admins") => Some(3),
+            Some(_) => None,
         }
     };
     // `AuthenticationProvider#mfa_required?`
     let provider_mfa_required = |provider: Option<&str>, provider_account: Option<&str>| -> Result<bool, Fallback> {
-        Ok(match mfa_of(provider_account)? {
-            0 => false,
-            2 => true,
+        Ok(match mfa_of(provider_account) {
+            Some(0) => false,
+            Some(2) => true,
             _ => flag(provider, "mfa_required"),
         })
     };
@@ -1401,15 +1452,17 @@ async fn mfa_required_at_login(
         }
     }
     if setting.is_none() {
+        // the `case` results `.max` compares, `nil` included
+        let mut levels: Vec<Option<u8>> = Vec::new();
         let mut seen = Vec::new();
         for r in rows.iter().filter(|r| r.active_root) {
             if seen.contains(&r.account_id) {
                 continue;
             }
             seen.push(r.account_id);
-            let level = match mfa_of(r.account_settings.as_deref())? {
+            let level = match mfa_of(r.account_settings.as_deref()) {
                 // an admin anywhere under this root or site admin: required
-                3 => {
+                Some(3) => {
                     let site_admin = canvas_db::accounts::special(pool, "site_admin")
                         .await
                         .map_err(crate::api::raised::db_err)?
@@ -1421,14 +1474,18 @@ async fn mfa_required_at_login(
                         setting = Some(2);
                         break;
                     }
-                    1
+                    Some(1)
                 }
                 n => n,
             };
-            setting = setting.max(Some(level));
-            if level == 2 {
+            if level == Some(2) {
+                setting = Some(2);
                 break;
             }
+            levels.push(level);
+        }
+        if setting.is_none() {
+            setting = ruby_max(&levels)?;
         }
     }
     let login_provider_account = db::find_auth_provider_account_settings(pool, login_aac_id)
@@ -1440,6 +1497,28 @@ async fn mfa_required_at_login(
         1 => user.otp_secret_key_enc.is_some() || login_provider_required,
         _ => false,
     })
+}
+
+/// `Array#max` over `Integer`s and `nil`s: mixing them raises the way
+/// Ruby compares the next element against the max so far.
+fn ruby_max(levels: &[Option<u8>]) -> Result<Option<u8>, Fallback> {
+    let mut iter = levels.iter().copied();
+    let Some(mut max) = iter.next() else {
+        return Ok(None);
+    };
+    for level in iter {
+        max = match (max, level) {
+            (Some(m), Some(n)) => Some(m.max(n)),
+            (None, None) => None,
+            (Some(m), None) => {
+                return Err(Fallback::raised("ArgumentError", format!("comparison of NilClass with {m} failed")));
+            }
+            (None, Some(_)) => {
+                return Err(Fallback::raised("ArgumentError", "comparison of Integer with nil failed".into()));
+            }
+        };
+    }
+    Ok(max)
 }
 
 /// Exact port of `Account#terms_required?` + `Account#require_acceptance_of_terms?(user)`.
@@ -1478,10 +1557,15 @@ pub(crate) async fn check_require_acceptance_of_terms(
         .ok()
         .flatten()
     {
-        chrono::DateTime::parse_from_rfc3339(&raw)
-            .map(|dt| dt.naive_utc())
-            .or_else(|_| chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%d %H:%M:%S"))
-            .map_err(|_| Fallback("custom SOC2_start_date format"))?
+        // `Setting.get(...).to_time`; `created_at < nil` raises
+        let parsed = crate::time_parse::string_to_time(&raw, chrono::Utc::now().naive_utc())
+            .map_err(|e| match e {
+                crate::time_parse::Invalid::Raised(m) => Fallback::raised("ArgumentError", m),
+                crate::time_parse::Invalid::Unmodeled => Fallback::raised("ArgumentError", "argument out of range".into()),
+            })?;
+        parsed.ok_or_else(|| {
+            Fallback::raised("ArgumentError", "comparison of ActiveSupport::TimeWithZone with nil failed".into())
+        })?
     } else {
         chrono::NaiveDate::from_ymd_opt(2015, 5, 16)
             .expect("valid date")
@@ -1587,6 +1671,38 @@ async fn logout_destroy_action(
         res.extensions_mut().insert(crate::session_sync::Filters::Halted);
         return Ok(res);
     }
+    let login = ctx.login.as_ref().map(|l| (l.user.id, l.pseudonym.as_ref().map(|p| (p.id, p.account_id))));
+    let (redirect_url, cookies) = logout_current_user_for_idp(&ctx, &parts, &origin, login).await?;
+    let target = match redirect_url {
+        None => format!("{origin}/login"),
+        Some(Value::String(url)) => url,
+        // `redirect_to 5` raises after the logout's writes
+        Some(other) => return Err(no_to_model(&other)),
+    };
+    let mut res = redirect::found(&target);
+    let is_xhr = header_str(&parts.headers, "x-requested-with")
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    if !is_xhr {
+        res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        res.headers_mut().insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+    }
+    for c in cookies {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    Ok(res)
+}
+
+/// `Login::Shared#logout_current_user_for_idp` for the user (and login) a
+/// request authenticated as: the provider's logout redirect, and the
+/// cookies `logout_current_user` sets (a fresh session, the cleared
+/// remember-me cookie, a new CSRF token).
+pub(super) async fn logout_current_user_for_idp(
+    ctx: &Ctx,
+    parts: &axum::http::request::Parts,
+    origin: &str,
+    login: Option<(i64, Option<(i64, i64)>)>,
+) -> Result<(Option<Value>, Vec<axum::http::HeaderValue>), Fallback> {
+    let origin = origin.to_string();
     let cookie_key = &ctx.app.cookie_key;
     let pool = ctx.app.db.default_pool();
     let now_dt = ctx.clock.now();
@@ -1600,7 +1716,7 @@ async fn logout_destroy_action(
     );
 
     // `Login::Shared#logout_current_user_for_idp`: compute IdP logout redirect.
-    let mut redirect_url: Option<String> = None;
+    let mut redirect_url: Option<Value> = None;
     if let Some(aac_id) = incoming.get_i64("login_aac")
         && let Some(ap) = db::find_auth_provider_by_id_any(pool, aac_id)
             .await
@@ -1614,17 +1730,17 @@ async fn logout_destroy_action(
                 let has_discovery = auth_discovery_url(
                     root_row.as_ref().and_then(|a| a.settings.as_deref()),
                 )?
-                .is_some_and(|u| u.as_deref().is_none_or(|s| !s.is_empty()));
+                .is_some_and(|u| !matches!(&u, Yaml::Str(s) if s.is_empty()));
                 if !has_discovery {
                     let suffix = if ap.auth_type.as_deref() == Some("ldap") {
                         "/login/ldap"
                     } else {
                         "/login/canvas"
                     };
-                    redirect_url = Some(format!("{origin}{suffix}"));
+                    redirect_url = Some(Value::String(format!("{origin}{suffix}")));
                 }
             }
-            Some(_) => redirect_url = Some(delegated_logout_redirect(&ctx, &incoming, &ap, &origin).await?),
+            Some(_) => redirect_url = Some(delegated_logout_redirect(ctx, &incoming, &ap, &origin).await?),
             // the base class has no `user_logout_redirect`
             None => {}
         }
@@ -1633,8 +1749,8 @@ async fn logout_destroy_action(
     // `session[:just_logged_out] = Time.now.utc if
     // @current_pseudonym&.account&.feature_enabled?(:force_login_after_logout)`
     let mut just_logged_out = false;
-    if let Some(ps) = ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()) {
-        let site_admin = crate::site_admin::id(&ctx).await?;
+    if let Some((_, Some((_, ps_account_id)))) = login {
+        let site_admin = crate::site_admin::id(ctx).await?;
         let env = canvas_flags::Env {
             pool,
             registry: &ctx.app.flags,
@@ -1642,14 +1758,14 @@ async fn logout_destroy_action(
             domain_root_account_id: Some(ctx.domain_root_account.id),
             local: ctx.app.test_mode,
         };
-        let account = canvas_flags::Target::account(&env, ps.account_id).await?;
+        let account = canvas_flags::Target::account(&env, ps_account_id).await?;
         if env.feature_enabled(&account, "force_login_after_logout").await? {
             just_logged_out = true;
         }
     }
-    if let Some(ref login) = ctx.login {
-        let _ = db::update_user_last_logged_out(pool, login.user.id, now).await;
-        if let Some(ref ps) = login.pseudonym {
+    if let Some((user_id, ps)) = login {
+        let _ = db::update_user_last_logged_out(pool, user_id, now).await;
+        if let Some((ps_id, ps_account_id)) = ps {
             let auth_uuid = random_uuid();
             let req_id = header_str(&parts.headers, "x-request-id")
                 .map(str::to_string)
@@ -1657,11 +1773,11 @@ async fn logout_destroy_action(
             let _ = db::insert_authentication_audit(
                 pool,
                 &auth_uuid,
-                ps.account_id,
+                ps_account_id,
                 "logout",
-                ps.id,
+                ps_id,
                 &req_id,
-                login.user.id,
+                user_id,
                 now,
             )
             .await;
@@ -1682,20 +1798,10 @@ async fn logout_destroy_action(
     let sess_cookie = out_sess.to_set_cookie(cookie_key, now_ts);
     let (_, csrf_cookie) = fresh_csrf_cookie();
 
-    let target = redirect_url.unwrap_or_else(|| format!("{origin}/login"));
-    let mut res = redirect::found(&target);
-    let is_xhr = header_str(&parts.headers, "x-requested-with")
-        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    if !is_xhr {
-        res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
-        res.headers_mut().insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
-    }
-    res.headers_mut().append(header::SET_COOKIE, sess_cookie);
-    if let Some(c) = clear_remember {
-        res.headers_mut().append(header::SET_COOKIE, c);
-    }
-    res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
-    Ok(res)
+    let mut cookies = vec![sess_cookie];
+    cookies.extend(clear_remember);
+    cookies.push(csrf_cookie);
+    Ok((redirect_url, cookies))
 }
 
 /// `user_logout_redirect` for an `AuthenticationProvider::Delegated` (every
@@ -1705,15 +1811,15 @@ async fn delegated_logout_redirect(
     sess: &SessionHash,
     ap: &canvas_db::auth_rows::AuthProviderRow,
     origin: &str,
-) -> Result<String, Fallback> {
+) -> Result<Value, Fallback> {
     let blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
     match ap.auth_type.as_deref() {
-        Some("cas") => return super::cas::logout_url(ap.auth_base.as_deref(), &format!("{origin}/login/cas/{}", ap.id)),
+        Some("cas") => return super::cas::logout_url(ap.auth_base.as_deref(), &format!("{origin}/login/cas/{}", ap.id)).map(Value::String),
         Some("openid_connect") if !blank(ap.log_out_url.as_deref()) => {
             let id_token = sess.get("oidc_id_token").and_then(SessionVal::as_str);
             let endpoint = ap.log_out_url.as_deref().unwrap_or_default();
             if let Some(url) = super::oidc::end_session_url(endpoint, ap.entity_id.as_deref(), &format!("{origin}/login"), id_token) {
-                return Ok(url);
+                return Ok(Value::String(url));
             }
         }
         // `idp_metadata.identity_providers.first.single_logout_services`:
@@ -1731,15 +1837,15 @@ async fn delegated_logout_redirect(
     let pool = ctx.app.db.default_pool();
     let account = db::find_account(pool, ap.account_id).await.map_err(crate::api::raised::db_err)?;
     match auth_discovery_url(account.as_ref().and_then(|a| a.settings.as_deref()))? {
-        Some(Some(url)) => return Ok(crate::redirect::location(origin, &url)),
-        Some(None) => return Err(Fallback("auth_discovery_url not a String")),
+        Some(Yaml::Str(url)) => return Ok(Value::String(crate::redirect::location(origin, &url))),
+        Some(other) => return Ok(yaml_scalar_json(&other)),
         None => {}
     }
     let primary = db::list_active_auth_providers(pool, ap.account_id).await.map_err(crate::api::raised::db_err)?;
-    Ok(match primary.first().and_then(|p| p.auth_type.as_deref()) {
+    Ok(Value::String(match primary.first().and_then(|p| p.auth_type.as_deref()) {
         Some("canvas" | "ldap") => format!("{origin}/login"),
         _ => format!("{origin}/logout"),
-    })
+    }))
 }
 
 /// `PseudonymSession#destroy_cookie`: deletes the `SessionPersistenceToken`

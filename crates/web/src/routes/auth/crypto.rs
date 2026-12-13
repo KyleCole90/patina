@@ -295,8 +295,100 @@ pub fn verify_pseudonym_password(
     (false, false)
 }
 
+/// `Pseudonym.normalize` raised `Net::IMAP::StringPrep::ProhibitedCodepoint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProhibitedCodepoint(pub &'static str);
+
+impl ProhibitedCodepoint {
+    /// Ruby's exception, raised before any write.
+    pub fn raised(&self) -> crate::api::Fallback {
+        crate::api::Fallback::raised(
+            "Net::IMAP::StringPrep::ProhibitedCodepoint",
+            format!("String contains a prohibited codepoint: {}", self.0),
+        )
+    }
+}
+
+impl From<ProhibitedCodepoint> for crate::api::Fallback {
+    fn from(e: ProhibitedCodepoint) -> Self {
+        e.raised()
+    }
+}
+
+/// `Pseudonym.normalize`: `Net::IMAP::StringPrep.stringprep` with the RFC 4518
+/// "Nothings" and "Spaces" maps and B.2 case folding, NFKC, the A.1, C.3,
+/// C.4, C.5 and U+FFFD prohibitions, then `FOLD_SPACES_REGEX` and
+/// `TRIM_REGEX`.
+pub fn normalize_unique_id(unique_id: &str) -> Result<String, ProhibitedCodepoint> {
+    use stringprep::tables;
+    use unicode_normalization::UnicodeNormalization;
+    if let Some(ascii) = normalize_unique_id_ascii(unique_id) {
+        return Ok(ascii);
+    }
+    // `MAP_TO_NOTHING`
+    let nothing = |c: char| {
+        matches!(c,
+            '\u{00ad}' | '\u{1806}' | '\u{034f}' | '\u{180b}'..='\u{180d}' | '\u{fe00}'..='\u{fe0f}' | '\u{fffc}'
+            | '\u{0000}'..='\u{0008}' | '\u{000e}'..='\u{001f}' | '\u{007f}'..='\u{0084}' | '\u{0086}'..='\u{009f}'
+            | '\u{06dd}' | '\u{070f}' | '\u{180e}' | '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2063}' | '\u{206a}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{200b}')
+    };
+    // `MAP_TO_SPACE`
+    let space = |c: char| {
+        matches!(c,
+            '\u{0009}'..='\u{000d}' | '\u{0085}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'..='\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
+    };
+    // each map runs over the whole string in turn
+    let mapped: String = unique_id.chars().filter(|&c| !nothing(c)).map(|c| if space(c) { ' ' } else { c }).collect();
+    let mapped: String = mapped.chars().flat_map(tables::case_fold_for_nfkc).collect();
+    let s: String = mapped.nfkc().collect();
+    // the first prohibited table, in the order given
+    let checks: [(&'static str, fn(char) -> bool); 5] = [
+        ("Unassigned code points in Unicode 3.2 [A.1]", tables::unassigned_code_point),
+        ("Private use [C.3]", tables::private_use),
+        ("Non-character code points [C.4]", tables::non_character_code_point),
+        ("Surrogate codes [C.5]", tables::surrogate_code),
+        ("(?-mix:\\ufffd)", |c| c == '\u{fffd}'),
+    ];
+    if let Some((table, _)) = checks.iter().find(|(_, f)| s.chars().any(f)) {
+        return Err(ProhibitedCodepoint(table));
+    }
+    // `FOLD_SPACES_REGEX`: a run of spaces, each not followed by a combining
+    // mark that Unicode 3.2 had (with RFC 4518 Appendix A's changes), is one space
+    let mark = |c: char| {
+        !matches!(c, '\u{05bd}' | '\u{1885}' | '\u{1886}')
+            && !tables::unassigned_code_point(c)
+            && (unicode_normalization::char::is_combining_mark(c) || matches!(c, '\u{06de}' | '\u{094e}' | '\u{094f}'))
+    };
+    let chars: Vec<char> = s.chars().collect();
+    let mut folded = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let foldable = |j: usize| chars[j] == ' ' && !chars.get(j + 1).is_some_and(|&n| mark(n));
+        if foldable(i) {
+            while i < chars.len() && foldable(i) {
+                i += 1;
+            }
+            folded.push(' ');
+        } else {
+            folded.push(chars[i]);
+            i += 1;
+        }
+    }
+    // `TRIM_REGEX = /\A ?([^ ].*?) ?\z/`
+    let body = folded.strip_prefix(' ').unwrap_or(&folded);
+    if !body.starts_with(' ') && !body.is_empty() {
+        let body = body.strip_suffix(' ').filter(|b| !b.is_empty()).unwrap_or(body);
+        return Ok(body.to_string());
+    }
+    Ok(folded)
+}
+
 /// `Pseudonym.normalize` for printable ASCII strings (returns `None` if non-ASCII
-/// Unicode normalization / RFC 4518 stringprep is needed, so the caller can fall back).
+/// Unicode normalization / RFC 4518 stringprep is needed; [`normalize_unique_id`]
+/// does both).
 pub fn normalize_unique_id_ascii(unique_id: &str) -> Option<String> {
     if !unique_id.is_ascii() {
         return None;

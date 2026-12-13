@@ -447,15 +447,27 @@ pub async fn list_user_generated_tokens(
     user_id: i64,
     default_dev_key_id: i64,
 ) -> Result<Vec<AuthAccessTokenRow>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    list_user_generated_tokens_page(pool, user_id, default_dev_key_id, None).await
+}
+
+/// [`list_user_generated_tokens`] with folio's `LIMIT`/`OFFSET`: Postgres
+/// rejects a negative limit the way it does for Rails.
+pub async fn list_user_generated_tokens_page(
+    pool: &PgPool,
+    user_id: i64,
+    default_dev_key_id: i64,
+    limit_offset: Option<(i64, i64)>,
+) -> Result<Vec<AuthAccessTokenRow>, sqlx::Error> {
+    let page = if limit_offset.is_some() { " LIMIT $3 OFFSET $4" } else { "" };
+    let (limit, offset) = limit_offset.unwrap_or_default();
+    let sql = format!(
         "{ACCESS_TOKEN_SELECT}
          WHERE t.user_id = $1 AND t.developer_key_id = $2
-         ORDER BY t.created_at ASC, t.id ASC"
-    ))
-    .bind(user_id)
-    .bind(default_dev_key_id)
-    .fetch_all(pool)
-    .await
+         ORDER BY t.created_at ASC, t.id ASC{page}"
+    );
+    let q = sqlx::query_as(&sql).bind(user_id).bind(default_dev_key_id);
+    let q = if limit_offset.is_some() { q.bind(limit).bind(offset) } else { q };
+    q.fetch_all(pool).await
 }
 
 /// `access_token.activate!`: `pending` to `active`.

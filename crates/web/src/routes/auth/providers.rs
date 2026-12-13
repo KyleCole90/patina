@@ -2147,6 +2147,8 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
     let lang = crate::routes::courses::accept_language(&req);
+    let req_headers = req.headers().clone();
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve(app, req, move |call| async move {
         crate::routes::courses::english(&call, lang.as_deref()).await?;
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
@@ -2164,55 +2166,88 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
         let providers = db::list_active_auth_providers(pool, account.id).await.map_err(crate::api::raised::db_err)?;
         let mut results = Vec::new();
         for p in providers.iter().filter(|p| p.auth_type.as_deref() == Some("ldap")) {
-            let (Some(host), Some(port)) = (p.auth_host.clone(), p.auth_port) else {
-                return Err(Fallback("ldap provider without host or port"));
-            };
-            let error = ldap_connect_error(&host, port, timeout).await?;
+            let error = ldap_connect_error(p.auth_host.as_deref(), p.auth_port, timeout).await;
             results.push(json!({
                 "account_authorization_config_id": p.id,
                 "ldap_connection_test": error.is_none(),
                 "errors": error.map(|e| vec![json!({ "ldap_connection_test": e })]).unwrap_or_default(),
             }));
         }
-        Ok(call.json(Value::Array(results)))
+        let mut res = super::login_redirect::cache_buster(xhr, call.json(Value::Array(results)));
+        let rc = call.ctx.request_context.clone();
+        crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        Ok(res)
     })
     .await
 }
 
 /// `AuthenticationProvider::LDAP#test_ldap_connection`'s error message, or
-/// `None` when the connection opened.
-async fn ldap_connect_error(host: &str, port: i32, timeout_secs: u64) -> Result<Option<String>, Fallback> {
-    let port = u16::try_from(port).map_err(|_| Fallback("ldap port"))?;
+/// `None` when the connection opened: `TCPSocket.open(auth_host, auth_port)`.
+async fn ldap_connect_error(host: Option<&str>, port: Option<i32>, timeout_secs: u64) -> Option<String> {
+    let unknown = || Some(format!("Unknown host: {}", host.unwrap_or_default()));
+    // `getaddrinfo` reads a nil port as 0 and keeps the low 16 bits of a
+    // larger one; a negative one doesn't resolve (`SocketError`)
+    // `getaddrinfo(NULL, NULL)` fails outright
+    if host.is_none() && port.is_none() {
+        return unknown();
+    }
+    let port_num = match port {
+        None => 0,
+        Some(p) if p < 0 => return unknown(),
+        Some(p) => (p as u32 & 0xffff) as u16,
+    };
+    // `SystemCallError#message` names the host as Ruby inspects it
+    let shown_host = host.map_or_else(|| "nil".to_string(), |h| format!("{h:?}"));
+    let shown_port = port.map(|p| p.to_string()).unwrap_or_default();
     // `Timeout.timeout(0)` never times out
     let deadline = if timeout_secs == 0 { Duration::from_secs(3600) } else { Duration::from_secs(timeout_secs) };
     let attempt = tokio::time::timeout(deadline, async {
-        // `SocketError` (`Socket::ResolutionError`) when the host doesn't resolve
-        let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host, port)).await {
-            Ok(a) => a.collect(),
-            Err(_) => return Ok(Some(format!("Unknown host: {host}"))),
+        // a nil or empty host is the loopback address
+        let lookup = match host.filter(|h| !h.is_empty()) {
+            Some(h) => tokio::net::lookup_host((h, port_num)).await.map(|a| a.collect::<Vec<_>>()),
+            None => Ok(vec![
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port_num)),
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port_num)),
+            ]),
         };
+        // `SocketError` (`Socket::ResolutionError`) when the host doesn't resolve
+        let Ok(addrs) = lookup else { return unknown() };
         let mut last = None;
         for addr in addrs {
             match tokio::net::TcpStream::connect(addr).await {
-                Ok(_) => return Ok(None),
+                Ok(_) => return None,
                 Err(e) => last = Some(e),
             }
         }
-        let Some(e) = last else { return Ok(Some(format!("Unknown host: {host}"))) };
-        // `SystemCallError#message`: the errno text, then the call
-        let text = match e.kind() {
-            std::io::ErrorKind::ConnectionRefused => "Connection refused",
-            std::io::ErrorKind::HostUnreachable => "No route to host",
-            std::io::ErrorKind::NetworkUnreachable => "Network is unreachable",
-            _ => return Err(Fallback("ldap connect error kind")),
-        };
-        Ok(Some(format!("{text} - connect(2) for \"{host}\" port {port}")))
+        let Some(e) = last else { return unknown() };
+        Some(format!("{} - connect(2) for {shown_host} port {shown_port}", glibc_strerror(&e)))
     })
     .await;
-    match attempt {
-        Ok(r) => r,
-        Err(_) => Ok(Some("Timeout when connecting".to_string())),
-    }
+    attempt.unwrap_or_else(|_| Some("Timeout when connecting".to_string()))
+}
+
+/// The C library's `strerror` text Ruby (on glibc) puts in a
+/// `SystemCallError`; this binary's own libc may word them differently.
+fn glibc_strerror(e: &std::io::Error) -> String {
+    let text = match e.raw_os_error() {
+        Some(libc::ECONNREFUSED) => "Connection refused",
+        Some(libc::EHOSTUNREACH) => "No route to host",
+        Some(libc::ENETUNREACH) => "Network is unreachable",
+        Some(libc::ETIMEDOUT) => "Connection timed out",
+        Some(libc::ECONNRESET) => "Connection reset by peer",
+        Some(libc::ECONNABORTED) => "Software caused connection abort",
+        Some(libc::EADDRNOTAVAIL) => "Cannot assign requested address",
+        Some(libc::EADDRINUSE) => "Address already in use",
+        Some(libc::ENETDOWN) => "Network is down",
+        Some(libc::EHOSTDOWN) => "Host is down",
+        Some(libc::EACCES) => "Permission denied",
+        Some(libc::EPERM) => "Operation not permitted",
+        Some(libc::EAFNOSUPPORT) => "Address family not supported by protocol",
+        Some(libc::EINVAL) => "Invalid argument",
+        Some(n) => return format!("Unknown error {n}"),
+        None => return e.to_string(),
+    };
+    text.to_string()
 }
 
 // Additions to `rust/crates/web/src/routes/auth/providers.rs`:

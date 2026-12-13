@@ -1438,7 +1438,20 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
                     crate::redirect::found(&format!("{}{path}", req.base_url()))
                 }
                 _ => {
-                    let mut response = if format == Some("json") {
+                    let mut response = if format == Some("json") && at.reject_student_view && req.ctx.login.is_some() {
+                        // `render_json_unauthorized` with `reject_student_view_student`'s message
+                        let locale = crate::api::locale::infer(&req.ctx, crate::api::locale::Context::None).await?;
+                        let msg = crate::i18n::t(
+                            locale.as_str(),
+                            "application.errors.student_view_unauthorized",
+                            "You cannot access this functionality in student view.",
+                            &[],
+                        );
+                        json_unauthorized_headers(enc.render(
+                            StatusCode::UNAUTHORIZED,
+                            serde_json::json!({ "status": "unauthorized", "errors": [{ "message": msg }] }),
+                        ))
+                    } else if format == Some("json") {
                         json_unauthorized(enc, req.ctx.login.is_some(), false)
                     } else {
                         crate::routes::auth::login_redirect::no_cache(

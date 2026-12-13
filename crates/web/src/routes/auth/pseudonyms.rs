@@ -22,7 +22,7 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::redirect;
 use crate::routes::auth::crypto::{
-    authlogic_hex_token, friendly_token, normalize_unique_id_ascii, random_hex, random_uuid,
+    authlogic_hex_token, friendly_token, normalize_unique_id, random_hex, random_uuid,
     scrypt_encrypt, verify_pseudonym_password,
 };
 use crate::routes::auth::redis_client::RedisClient;
@@ -309,6 +309,9 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     let Some(target_user_id) = get_target_user(call, web_user_id.as_deref(), actor_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    // the web form's account comes from `Account.root_accounts.find`, which
+    // keeps deleted ones; the API's from `api_find`
+    let mut web_account = None;
     let account_raw = match &raw_account_id {
         Some(raw) => raw.clone(),
         None => {
@@ -330,17 +333,24 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
                 Some(v) => {
                     let id = api::find::find_id(v.text().unwrap_or_default())?.ok_or(Fallback::NOT_FOUND)?;
                     let row = canvas_db::auth_rows::find_account(pool, id).await.map_err(crate::api::raised::db_err)?;
+                    // `root_accounts` keeps deleted ones
                     match row {
-                        Some(a) if a.is_root_account() && a.workflow_state != "deleted" => id.to_string(),
-                        Some(a) if a.is_root_account() => return Err(Fallback("pseudonyms#create in a deleted root account")),
+                        Some(a) if a.is_root_account() => {
+                            web_account = Some(a);
+                            id.to_string()
+                        }
                         _ => return Err(Fallback::NOT_FOUND),
                     }
                 }
             }
         }
     };
-    let Some(account) = resolve_account(&call.ctx, &account_raw).await? else {
-        return Ok(call.error(ApiError::NotFound));
+    let account = match web_account {
+        Some(a) => a,
+        None => match resolve_account(&call.ctx, &account_raw).await? {
+            Some(a) => a,
+            None => return Ok(call.error(ApiError::NotFound)),
+        },
     };
     if !web && !account.is_root_account() {
         return Ok(call.error(ApiError::Json(
@@ -479,9 +489,7 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
 
     // `Pseudonym`'s before_validation callbacks abort on their first error;
     // its validations then collect every error (`render json: @pseudonym.errors`)
-    let Some(unique_id_normalized) = normalize_unique_id_ascii(&unique_id) else {
-        return Err(Fallback("non-ASCII unique_id normalization"));
-    };
+    let unique_id_normalized = normalize_unique_id(&unique_id)?;
     // `invalid_email?` reads `Account#email_pseudonyms`, an `attr_accessor`
     // nothing sets for a request: never a `not_email` error here
     let legacy_filter = auth_provider
@@ -875,10 +883,7 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
     }
 
     // before_validation aborts, then every validation error (see create)
-    let Some(new_norm)
- = normalize_unique_id_ascii(&new_unique_id) else {
-        return Err(Fallback("non-ASCII unique_id normalization"));
-    };
+    let new_norm = normalize_unique_id(&new_unique_id)?;
     let legacy_filter = cur_ap_type
         .as_deref()
         .is_some_and(|t| LEGACY_AUTH_TYPES.contains(&t));
@@ -1186,7 +1191,8 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
                 ccs.push(cc);
             }
         }
-        if let Some(norm) = normalize_unique_id_ascii(em) {
+        {
+            let norm = normalize_unique_id(em)?;
             for ps in db::find_pseudonyms_in_accounts_by_unique_id(pool, &[root_id], &norm)
                 .await
                 .map_err(crate::api::raised::db_err)?
@@ -1264,6 +1270,13 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
         }
     }
 
+    // the action never reads the session: no new session id to log
+    if !is_api
+        && call.ctx.session_cookie.is_none()
+        && let Some(rc) = &call.ctx.request_context
+    {
+        rc.forget_session_id();
+    }
     if is_api {
         Ok(call.json(json!({ "requested": true })))
     } else {
@@ -1566,11 +1579,14 @@ pub(crate) async fn validate_password_policy(
 
 pub(crate) const TAKEN: &str = "ID already in use for this account and authentication provider";
 
-/// `validates :unique_id, format: /\A[[:print:]]+\z/, length: 1..100`
-/// for an ASCII `unique_id`.
+/// `validates :unique_id, format: /\A[[:print:]]+\z/, length: 1..100`.
+/// Onigmo's Unicode `[[:print:]]` is `Graph` plus `Space_Separator`: no
+/// control, surrogate, unassigned, or non-`Zs` whitespace character.
 pub(crate) fn unique_id_errors(unique_id: &str) -> Vec<(&'static str, String, Option<&'static str>)> {
+    static PRINT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let print = PRINT.get_or_init(|| regex::Regex::new(r"\A(?:\p{Zs}|[^\p{White_Space}\p{Cc}\p{Cn}])+\z").expect("print class"));
     let mut out = Vec::new();
-    if unique_id.is_empty() || !unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+    if !print.is_match(unique_id) {
         out.push(("unique_id", "is invalid".to_string(), Some("invalid")));
     }
     if unique_id.is_empty() {
@@ -2090,3 +2106,83 @@ async fn confirm_change_password_action(
     Ok(super::login_redirect::cache_buster(xhr, res))
 }
 
+
+/// The login `CommunicationChannel#consider_building_pseudonym` saves when a
+/// channel that asked for one becomes active: in `Account.default`, with the
+/// user's first active login's password there, or a generated one
+/// (`infer_defaults`). Its validations raise `RecordInvalid`.
+pub(crate) struct ChannelLogin {
+    user_id: i64,
+    account_id: i64,
+    unique_id: String,
+    normalized: String,
+    crypted: String,
+    salt: String,
+    persistence: String,
+    single_access: String,
+    perishable: String,
+    generated: bool,
+}
+
+impl ChannelLogin {
+    pub(crate) async fn build(pool: &canvas_db::PgPool, user_id: i64, path: &str) -> Result<ChannelLogin, Fallback> {
+        let account = canvas_db::accounts::special(pool, "default").await?.ok_or(Fallback::NOT_FOUND)?;
+        let normalized = normalize_unique_id(path)?;
+        if normalized.is_empty()
+            || path.chars().count() > 100
+            || db::exists_pseudonym_unique_id(pool, account.id, &normalized, None, true, None).await?
+        {
+            return Err(Fallback::RECORD_INVALID);
+        }
+        let old = db::list_pseudonyms_for_user(pool, user_id)
+            .await?
+            .into_iter()
+            .find(|p| p.account_id == account.id && p.workflow_state == "active");
+        let generated = old.is_none();
+        let (salt, crypted) = match old {
+            Some(p) => (p.password_salt, p.crypted_password),
+            None => {
+                let salt = friendly_token(20);
+                let crypted = super::crypto::scrypt_encrypt(&friendly_token(20), &salt);
+                (salt, crypted)
+            }
+        };
+        Ok(ChannelLogin {
+            user_id,
+            account_id: account.id,
+            unique_id: path.to_string(),
+            normalized,
+            crypted,
+            salt,
+            persistence: authlogic_hex_token(),
+            single_access: friendly_token(20),
+            perishable: friendly_token(20),
+            generated,
+        })
+    }
+
+    pub(crate) fn account_id(&self) -> i64 {
+        self.account_id
+    }
+
+    pub(crate) fn new_pseudonym(&self, now: chrono::NaiveDateTime) -> db::NewPseudonym<'_> {
+        db::NewPseudonym {
+            user_id: self.user_id,
+            account_id: self.account_id,
+            workflow_state: "active",
+            unique_id: &self.unique_id,
+            unique_id_normalized: &self.normalized,
+            crypted_password: &self.crypted,
+            password_salt: &self.salt,
+            persistence_token: &self.persistence,
+            single_access_token: &self.single_access,
+            perishable_token: &self.perishable,
+            password_auto_generated: self.generated.then_some(true),
+            sis_user_id: None,
+            integration_id: None,
+            authentication_provider_id: None,
+            declared_user_type: None,
+            now,
+        }
+    }
+}

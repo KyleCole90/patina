@@ -113,12 +113,15 @@ pub async fn load_user(
 ) -> Result<Option<Login>, CtxError> {
     let pool = app.db.default_pool();
     // `load_pseudonym_from_access_token` also runs for `login#session_token`
-    let session_token = !req.api && req.method == "GET" && req.path == "/login/session_token";
+    // and `oauth2_provider#destroy`
+    let session_token = !req.api
+        && ((req.method == "GET" && req.path == "/login/session_token")
+            || (req.method == "DELETE" && req.path == "/login/oauth2/token"));
     let mut login = match req.access_token().filter(|_| req.api || session_token) {
         Some(tok) if session_token => match token_login(app, pool, clock, root, &tok, req).await {
             Ok(l) => Some(l),
             // `AccessTokenError` outside the API
-            Err(_) => return Err(CtxError::Unsupported("session_token with a token Rails refuses")),
+            Err(_) => return Err(CtxError::Unsupported("session_token or oauth2 destroy with a token Rails refuses")),
         },
         Some(tok) => match crate::inst_access::load_login(app, clock, root, &tok).await? {
             Some(l) => Some(l),
@@ -127,7 +130,7 @@ pub async fn load_user(
                 None => Some(token_login(app, pool, clock, root, &tok, req).await?),
             },
         },
-        None => session_login(pool, clock, root, session, req.test_pseudonym).await?,
+        None => session_login(pool, clock, root, session, req.test_pseudonym, req.allow_voided).await?,
     };
     finish_session_login(app, clock, root, session, req, login).await
 }
@@ -409,6 +412,7 @@ async fn session_login(
     root: &Account,
     session: Option<&Session>,
     test_pseudonym: Option<i64>,
+    allow_voided: bool,
 ) -> Result<Option<Login>, CtxError> {
     let pseudonym = match (test_pseudonym, session.and_then(|s| s.credentials.as_ref())) {
         // the test header stands in for a logged-in session record, as the
@@ -449,6 +453,12 @@ async fn session_login(
             && let Some(refreshed) = chrono::DateTime::from_timestamp(session.refreshed_at, 0).map(|r| r.naive_utc())
             && refreshed < out
         {
+            // Authlogic set `last_request_at` while finding the session,
+            // before Canvas voids it; only a handler that answers the void
+            // itself may write
+            if allow_voided && test_pseudonym.is_none() {
+                pseudonyms::touch_last_request_at(pool, pseudonym.id, clock.now_naive()).await?;
+            }
             return Err(CtxError::VoidedSession);
         }
     }

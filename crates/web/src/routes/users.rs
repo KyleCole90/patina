@@ -446,7 +446,7 @@ fn restricted_access(course: &canvas_db::enrollments_store::CourseRow, state: &s
 }
 
 /// The after_commit hook on new root UserAccountAssociation rows.
-async fn sync_new_roots(call: &Call, uid: i64, gained: usize) -> Result<(), Fallback> {
+pub(crate) async fn sync_new_roots(call: &Call, uid: i64, gained: usize) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if gained > 0 && canvas_db::settings::get(pool, "sync_root_account_ids_on_user_records")
         .await.map_err(Fallback::after_write)?.is_none_or(|v| v == "true")

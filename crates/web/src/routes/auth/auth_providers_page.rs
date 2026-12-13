@@ -128,6 +128,60 @@ fn ensure_csrf_token(cookie_hdr: Option<&HeaderValue>) -> (String, Option<Header
     (masked, Some(set_cookie))
 }
 
+/// `AuthenticationProvider::X.globally_configured?`: its plugin
+/// (`Canvas::Plugin#enabled?`) has a setting whose settings load
+/// (`valid_settings?`: present, every encrypted one decrypts) and is
+/// not disabled.
+async fn globally_configured(ctx: &crate::ctx::Ctx, auth_type: &str) -> Result<bool, Fallback> {
+    let (plugin, encrypted) = match auth_type {
+        "apple" => ("apple", None),
+        "clever" => ("clever", Some("client_secret")),
+        "facebook" => ("facebook", Some("app_secret")),
+        "github" => ("github", Some("client_secret")),
+        "google" => ("google_drive", Some("client_secret")),
+        "linkedin" => ("linked_in", Some("client_secret")),
+        "microsoft" => ("microsoft", Some("application_secret")),
+        _ => return Ok(false),
+    };
+    let pool = ctx.app.db.default_pool();
+    let Some((_, Some(settings), disabled)) = canvas_db::public_feeds_rows::plugin_setting_row(pool, plugin)
+        .await
+        .map_err(crate::api::raised::db_err)?
+    else {
+        return Ok(false);
+    };
+    if disabled == Some(true) {
+        return Ok(false);
+    }
+    let settings = crate::api::raised::yaml(&settings)?;
+    let get = |name: &str| match &settings {
+        Yaml::Hash(e) => e.iter().find_map(|(k, v)| match k {
+            Yaml::Symbol(s) | Yaml::Str(s) if s == name => Some(v.clone()),
+            _ => None,
+        }),
+        _ => None,
+    };
+    if matches!(settings, Yaml::Nil) {
+        return Ok(false);
+    }
+    let Some(key) = encrypted else { return Ok(true) };
+    let Some(enc) = get(&format!("{key}_enc")).filter(|v| !matches!(v, Yaml::Nil | Yaml::Bool(false))) else {
+        return Ok(true);
+    };
+    let salt = get(&format!("{key}_salt"));
+    let decrypts = match (&enc, &salt) {
+        (Yaml::Str(enc), Some(Yaml::Str(salt))) => canvas_core::security::decrypt_password(
+            enc,
+            salt,
+            "instructure_plugin_setting",
+            &ctx.app.encryption_keys,
+        )
+        .is_some(),
+        _ => false,
+    };
+    Ok(decrypts)
+}
+
 fn display_name(auth_type: &str) -> &'static str {
     match auth_type {
         "apple" => "Apple",
@@ -371,29 +425,46 @@ async fn index_page(
         })
         .collect();
 
-    // `globally_configured?` providers hide their credential fields and
-    // read settings from the plugin
-    for plugin in ["apple", "clever", "facebook", "github", "google_drive", "linked_in", "microsoft"] {
-        if canvas_db::modules_rows::plugin_setting_enabled(pool, plugin).await? {
-            return Err(Fallback("auth_providers globally configured plugin"));
+    // `globally_configured?` providers hide their credential fields
+    let mut global = Vec::new();
+    for t in ["apple", "clever", "facebook", "github", "google", "linkedin", "microsoft"] {
+        if globally_configured(&req.ctx, t).await? {
+            global.push(t);
         }
     }
-    // `saml_default_entity_id_for_account(persist: true)` saves the account
-    // for an existing SAML provider (written once the page has rendered)
-    let saml_setting = super::account_setting_str(account.settings.as_deref(), "saml_entity_id");
-    let persist_saml = saml_setting.is_none() && configs.iter().any(|c| c.auth_type.as_deref() == Some("saml"));
-    if persist_saml {
-        // a blank stored value is truthy in Ruby: nothing is saved
-        let plain = match account.settings.as_deref().map(yaml::decode) {
-            None => true,
-            Some(Ok(Yaml::Hash(e))) => !e.iter().any(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "saml_entity_id")),
-            Some(_) => false,
-        };
-        if !plain {
-            return Err(Fallback("auth_providers saml entity id persist"));
+    // `saml_default_entity_id_for_account`: `unless account.settings[:saml_entity_id]`
+    // the default, which an existing SAML provider's `entity_id` saves
+    // (written once the page has rendered); a stored value is shown as `to_s`
+    let settings_hash = match account.settings.as_deref() {
+        None => Vec::new(),
+        Some(raw) => match crate::api::raised::yaml(raw)? {
+            Yaml::Hash(e) => e,
+            _ => Vec::new(),
+        },
+    };
+    let stored = settings_hash
+        .iter()
+        .find(|(k, _)| matches!(k, Yaml::Symbol(s) if s == "saml_entity_id"))
+        .map(|(_, v)| v.clone());
+    let (saml_entity_id, persist_saml) = match stored {
+        None | Some(Yaml::Nil | Yaml::Bool(false)) => (
+            format!("http://{}/saml2", shell.default_host),
+            configs.iter().any(|c| c.auth_type.as_deref() == Some("saml")),
+        ),
+        Some(Yaml::Str(s)) => (s, false),
+        // `link_to(aac.entity_id, aac.entity_id)` in `_saml_fields`: `url_for`
+        // calls `to_model` on anything but a String (a Symbol names a route
+        // helper on an anonymous class, whose address can't be matched)
+        Some(v) if configs.iter().any(|c| c.auth_type.as_deref() == Some("saml")) => {
+            let m = match &v {
+                Yaml::Bool(true) => "undefined method 'to_model' for true".to_string(),
+                Yaml::Symbol(s) => format!("undefined method '{s}_path' for an instance of #<Class:0x0000000000000000>"),
+                other => format!("undefined method 'to_model' for an instance of {}", ruby_class(other)),
+            };
+            return Err(Fallback::raised("ActionView::Template::Error", format!("{m} caused by {m}")));
         }
-    }
-    let saml_entity_id = saml_setting.unwrap_or_else(|| format!("http://{}/saml2", shell.default_host));
+        Some(_) => (String::new(), false),
+    };
 
     let sso_options: Vec<Value> = new_auth_types
         .iter()
@@ -497,15 +568,15 @@ async fn index_page(
         account.id
     ));
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_handle_name\">Login Label</label>\n          <input placeholder=\"Login\" class=\"ic-Input\" aria-describedby=\"login_handle_name_description\" type=\"text\" {}name=\"sso_settings[login_handle_name]\" id=\"sso_settings_login_handle_name\" />\n          <div class=\"ic-Form-help-text\" id=\"login_handle_name_description\">The label used for unique login identifiers. Examples: Login, Username, Student ID, etc.</div>\n        </div>\n",
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_handle_name\">Login Label</label>\n          <input placeholder=\"Login\" class=\"ic-Input\" aria-describedby=\"login_handle_name_description\" type=\"text\" {}name=\"sso_settings[login_handle_name]\" id=\"sso_settings_login_handle_name\" />\n          <div class=\"ic-Form-help-text\" id=\"login_handle_name_description\">\n            The label used for unique login identifiers. Examples: Login, Username, Student ID, etc.\n          </div>\n        </div>\n",
         value_attr(login_handle.as_deref())
     ));
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_change_password_url\">Forgot Password URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"change_password_url_description\" type=\"text\" {}name=\"sso_settings[change_password_url]\" id=\"sso_settings_change_password_url\" />\n          <div class=\"ic-Form-help-text\" id=\"change_password_url_description\">Leave blank for default Canvas behavior</div>\n        </div>\n",
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_change_password_url\">Forgot Password URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"change_password_url_description\" type=\"text\" {}name=\"sso_settings[change_password_url]\" id=\"sso_settings_change_password_url\" />\n          <div class=\"ic-Form-help-text\" id=\"change_password_url_description\">\n            Leave blank for default Canvas behavior\n          </div>\n        </div>\n",
         value_attr(change_pw_url.as_deref())
     ));
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_auth_discovery_url\">Discovery URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"auth_discovery_url_description\" type=\"text\" {}name=\"sso_settings[auth_discovery_url]\" id=\"sso_settings_auth_discovery_url\" />\n          <div class=\"ic-Form-help-text\" id=\"auth_discovery_url_description\">Enter an external URL where users can choose how to log in. This page should direct users to a specific Canvas authentication provider (e.g., /login/saml/3). If left blank, Canvas defaults to your first listed authentication method.</div>\n        </div>\n",
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_auth_discovery_url\">Discovery URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"auth_discovery_url_description\" type=\"text\" {}name=\"sso_settings[auth_discovery_url]\" id=\"sso_settings_auth_discovery_url\" />\n          <div class=\"ic-Form-help-text\" id=\"auth_discovery_url_description\">\n            Enter an external URL where users can choose how to log in. This page should direct users to a specific Canvas authentication provider (e.g., /login/saml/3). If left blank, Canvas defaults to your first listed authentication method.\n          </div>\n        </div>\n",
         value_attr(discovery_url.as_deref())
     ));
     if discovery_allowed {
@@ -515,12 +586,12 @@ async fn index_page(
     }
     if needs_unknown_user_url {
         content.push_str(&format!(
-            "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_unknown_user_url\">Unknown User URL</label>\n          <input placeholder=\"{base_url}/login\" class=\"ic-Input\" aria-describedby=\"unknown_user_url_description\" type=\"text\" {}name=\"sso_settings[unknown_user_url]\" id=\"sso_settings_unknown_user_url\" />\n          <div class=\"ic-Form-help-text\" id=\"unknown_user_url_description\">The url to redirect to when an authenticated user is not found in Canvas.</div>\n        </div>\n",
+            "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_unknown_user_url\">Unknown User URL</label>\n          <input placeholder=\"{base_url}/login\" class=\"ic-Input\" aria-describedby=\"unknown_user_url_description\" type=\"text\" {}name=\"sso_settings[unknown_user_url]\" id=\"sso_settings_unknown_user_url\" />\n          <div class=\"ic-Form-help-text\" id=\"unknown_user_url_description\">\n            The url to redirect to when an authenticated user is not found in Canvas.\n          </div>\n        </div>\n",
             value_attr(unknown_user_url.as_deref())
         ));
     }
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_help_url\">Login Help URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"login_help_url_description\" type=\"text\" {}name=\"sso_settings[login_help_url]\" id=\"sso_settings_login_help_url\" />\n          <div class=\"ic-Form-help-text\" id=\"login_help_url_description\">A URL to help users who are having trouble logging in. If set, a &#39;Trouble logging in?&#39; link will appear on the login page.</div>\n        </div>\n",
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_help_url\">Login Help URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"login_help_url_description\" type=\"text\" {}name=\"sso_settings[login_help_url]\" id=\"sso_settings_login_help_url\" />\n          <div class=\"ic-Form-help-text\" id=\"login_help_url_description\">\n            A URL to help users who are having trouble logging in. If set, a &#39;Trouble logging in?&#39; link will appear on the login page.\n          </div>\n        </div>\n",
         value_attr(login_help_url.as_deref())
     ));
     content.push_str(
@@ -571,6 +642,7 @@ async fn index_page(
                 verify_ldap_certs,
                 ldap_help_text.as_deref(),
                 current_ps_aac_id,
+                &global,
             );
         }
     }
@@ -591,6 +663,7 @@ async fn index_page(
             verify_ldap_certs,
             ldap_help_text.as_deref(),
             current_ps_aac_id,
+            &global,
         );
     }
 
@@ -621,10 +694,14 @@ async fn index_page(
         res.headers_mut().append(header::SET_COOKIE, c);
     }
     if persist_saml {
-        let settings = super::providers::update_account_yaml_settings(
-            &account,
-            &[("saml_entity_id", Some(Yaml::Str(saml_entity_id.clone())))],
-        );
+        // `settings[:saml_entity_id] =` keeps a nil key where it is
+        let mut entries = settings_hash;
+        let value = Yaml::Str(saml_entity_id.clone());
+        match entries.iter_mut().find(|(k, _)| matches!(k, Yaml::Symbol(s) if s == "saml_entity_id")) {
+            Some(entry) => entry.1 = value,
+            None => entries.push((Yaml::Symbol("saml_entity_id".into()), value)),
+        }
+        let settings = yaml::encode(&Yaml::Hash(entries));
         db::update_account_settings(pool, account.id, &settings, req.ctx.clock.now_naive())
             .await
             .map_err(Fallback::after_write)?;
@@ -647,8 +724,11 @@ fn render_aac_form(
     verify_ldap_certs: bool,
     ldap_help_text: Option<&str>,
     current_ps_aac_id: Option<i64>,
+    global: &[&str],
 ) {
     let t = ap.auth_type.as_deref().unwrap_or("");
+    // `unless AuthenticationProvider::X.globally_configured?`
+    let own = !global.contains(&t);
     let suffix = if is_new {
         t.to_string()
     } else {
@@ -740,18 +820,22 @@ fn render_aac_form(
         }
         "openid_connect" => render_oidc_fields(out, ap, &suffix, &settings, base_url),
         "apple" => {
-            out.push_str(&format!(
-                "        <p>You will need to create a Service ID <a href=\"https://developer.apple.com/account/resources/identifiers/list/serviceId\">Apple Developer Console</a>. Enable Sign in with Apple, and add {base_url}/login/oauth2/callback as a return URL. Enter the Identifier here.</p>\n"
-            ));
-            text_field(out, "Service ID", "client_id", &suffix, s_opt(&settings, "client_id"), "");
+            if own {
+                out.push_str(&format!(
+                    "        <p>You will need to create a Service ID <a href=\"https://developer.apple.com/account/resources/identifiers/list/serviceId\">Apple Developer Console</a>. Enable Sign in with Apple, and add {base_url}/login/oauth2/callback as a return URL. Enter the Identifier here.</p>\n"
+                ));
+                text_field(out, "Service ID", "client_id", &suffix, s_opt(&settings, "client_id"), "");
+            }
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "clever" => {
-            out.push_str(&format!(
-                "        <p>You will need to <a href=\"http://apps.clever.com/signup\">register an application on Clever</a>. You should configure {base_url}/login/clever/callback as the Redirect URL. After you create your app, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
-            ));
-            render_oauth2_fields(out, &settings, &suffix);
+            if own {
+                out.push_str(&format!(
+                    "        <p>You will need to <a href=\"http://apps.clever.com/signup\">register an application on Clever</a>. You should configure {base_url}/login/clever/callback as the Redirect URL. After you create your app, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
+                ));
+                render_oauth2_fields(out, &settings, &suffix);
+            }
             out.push_str("        <p>To restrict to users from a specific Clever district, enter the district&#39;s Clever ID here. This is required for Clever Instant Login to work in a multi-tenant environment.</p>\n");
             text_field(out, "District ID", "district_id", &suffix, s_opt(&settings, "district_id"), "");
             out.push_str("        <p>Note that some attributes may not be populated for all users at Clever.</p>\n");
@@ -759,6 +843,7 @@ fn render_aac_form(
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "facebook" => {
+            if own {
             out.push_str(&format!(
                 "        <p>You will need to create a <a href=\"https://developers.facebook.com/\">new app on Facebook</a>, and enable Client OAuth Login in Advanced Settings. You should configure {base_url}/login/oauth2/callback as the Valid OAuth redirect URI. After you save your app, make a note of the App ID and App Secret, and enter them here.</p>\n"
             ));
@@ -766,33 +851,40 @@ fn render_aac_form(
             out.push_str(&format!(
                 "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"app_secret_{suffix}\">App Secret</label>\n          <input class=\"ic-Input\" id=\"app_secret_{suffix}\" type=\"password\" name=\"authentication_provider[app_secret]\" />\n        </div>\n"
             ));
+            }
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "github" => {
+            if own {
             out.push_str(&format!(
                 "        <p>You will need to <a href=\"https://github.com/settings/developers\">register an application on GitHub</a>. You should configure {base_url}/login/oauth2/callback as the Authorization callback URL. After you create your app, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
             ));
             text_field(out, "Domain", "domain", &suffix, s_opt(&settings, "domain"), "placeholder=\"github.com\" ");
             render_oauth2_fields(out, &settings, &suffix);
+            }
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "google" => {
+            if own {
             out.push_str(&format!(
                 "        <p>You will need to create a web application in the <a href=\"https://console.developers.google.com/\">Google Developer Console</a>. You should add {base_url}/login/oauth2/callback as a redirect URI. After you create your app, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
             ));
             render_oauth2_fields(out, &settings, &suffix);
+            }
             out.push_str("        <p>To restrict to users from specific Google Apps domains, enter the domain(s) here as a comma separated list. To restrict to a Google Apps user in general, you can enter &#39;*&#39;.</p>\n");
             text_field(out, "Google Apps Domain", "hosted_domain", &suffix, s_opt(&settings, "hosted_domain"), "placeholder=\"school.edu\" ");
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "linkedin" => {
+            if own {
             out.push_str(&format!(
                 "        <p>You will need to <a href=\"https://www.linkedin.com/secure/developer\">register an application on LinkedIn</a>. You should add {base_url}/login/oauth2/callback as an OAuth 2.0 authorized redirect URL, and set the Application Status to Live After you create your application, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
             ));
             render_oauth2_fields(out, &settings, &suffix);
+            }
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
@@ -807,6 +899,7 @@ fn render_aac_form(
                         .join(",")
                 })
                 .unwrap_or_default();
+            if own {
             out.push_str(&format!(
                 "        <p>You will need to register a <a href=\"https://portal.azure.com/\">new app with Microsoft</a> under <code>App registrations</code>. You should configure {base_url}/login/oauth2/callback as the Redirect URI. After you save your app, make a note of the Application ID and Secret, and enter them here.</p>\n"
             ));
@@ -814,6 +907,7 @@ fn render_aac_form(
             out.push_str(&format!(
                 "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"application_secret_{suffix}\">Application Secret</label>\n          <input class=\"ic-Input\" id=\"application_secret_{suffix}\" type=\"password\" name=\"authentication_provider[application_secret]\" />\n        </div>\n"
             ));
+            }
             out.push_str("        <p>To restrict to users of specific Entra ID instances, enter the tenant GUID(s) here, separated by commas. You can specify <code>microsoft</code> to allow personal Microsoft accounts. If your Entra ID is configured to allow guest users from other tenants, you can specify <code>guests</code> to allow them without specifically naming their tenant.</p>\n");
             out.push_str(&format!(
                 "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"tenants_{suffix}\">Tenants</label>\n          <input class=\"ic-Input\" id=\"tenants_{suffix}\" value=\"{}\" placeholder=\"00000000-0000-0000-0000-000000000000,11111111-1111-1111-1111-111111111111\" type=\"text\" name=\"authentication_provider[tenants]\" />\n        </div>\n",
@@ -1268,4 +1362,19 @@ fn text_field(out: &mut String, label: &str, attr: &str, suffix: &str, value: Op
         "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"{attr}_{suffix}\">{label}</label>\n          <input {extra}class=\"ic-Input\" id=\"{attr}_{suffix}\" type=\"text\" {}name=\"authentication_provider[{attr}]\" />\n        </div>\n",
         value_attr(value)
     ));
+}
+
+/// The Ruby class a YAML scalar loads as.
+fn ruby_class(v: &Yaml) -> &'static str {
+    match v {
+        Yaml::Int(_) => "Integer",
+        Yaml::Float(_) => "Float",
+        Yaml::BigDecimal(_) => "BigDecimal",
+        Yaml::Date(_) => "Date",
+        Yaml::Time(_) | Yaml::DateTime(_) => "Time",
+        Yaml::Array(_) => "Array",
+        Yaml::Hash(_) => "Hash",
+        Yaml::HashWithIndifferentAccess(_) => "ActiveSupport::HashWithIndifferentAccess",
+        _ => "String",
+    }
 }

@@ -234,6 +234,21 @@ pub fn zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Optio
     parts_to_time(zone, &parts, now_utc).map(Some)
 }
 
+/// ActiveSupport's `String#to_time` (`:local`, the process zone being
+/// UTC): nil when `Date._parse` finds no date or time field; a missing day
+/// is today's, unlike `Time.zone.parse`.
+pub fn string_to_time(s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
+    let mut p = date_parse(s)?;
+    let used = [p.year, p.mon, p.mday, p.hour, p.min, p.sec].iter().any(Option::is_some)
+        || p.sec_fraction.is_some()
+        || p.offset.is_some();
+    if !used {
+        return Ok(None);
+    }
+    p.mday = p.mday.or(Some(now_utc.day() as i64));
+    parts_to_time(&CalTz::utc(), &p, now_utc).map(Some)
+}
+
 /// `CanvasTime.try_parse(s)`: `Time.zone.parse` with any error as nil.
 pub fn try_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
     match zone_parse(zone, s, now_utc) {

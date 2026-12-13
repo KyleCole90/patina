@@ -267,9 +267,36 @@ async fn user_generated_tokens_action(call: Call, rq: Rq, raw_user_id: String) -
     // relation, so `Api.paginate` numbers the pages. `per_page` is
     // `params[:per_page]&.to_i || 10`, which `per_page_for` doesn't clamp.
     let per_page = call.params.get("per_page").map_or(10, api::paginate::ruby_to_i);
+    // `api_v1_user_generated_tokens_path`: no host
+    let base = format!(
+        "/api/v1/users/{}/user_generated_tokens",
+        crate::routes::pages::json::escape_url_segment(&raw_user_id)
+    );
     if per_page < 1 {
-        // folio divides by it: 0 never ends, a negative one raises
-        return Err(Fallback("user_generated_tokens per_page below 1"));
+        let Some(page) = api::paginate::Page::from_params(&call.params, 0) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        // A negative `LIMIT` raises in Postgres for Rails too
+        let offset = i64::try_from((page.current - 1).saturating_mul(i128::from(per_page))).unwrap_or(i64::MIN);
+        let rows = db::list_user_generated_tokens_page(pool, target_user_id, default_key.id, Some((per_page, offset)))
+            .await
+            .map_err(crate::api::raised::db_err)?;
+        debug_assert!(rows.is_empty());
+        // folio with `per_page` 0: no page count, so no `last`, and `next` always
+        let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
+        let base = if query.is_empty() { format!("{base}?") } else { format!("{base}?{query}&") };
+        let n = page.current;
+        let mut rels = vec![("current", n), ("next", n + 1)];
+        if n > 1 {
+            rels.push(("prev", n - 1));
+        }
+        rels.push(("first", 1));
+        let link = rels
+            .iter()
+            .map(|(r, p)| format!("<{base}page={p}&per_page=0>; rel=\"{r}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Ok(api::with_link(call.json(Value::Array(Vec::new())), &link));
     }
     let tokens = db::list_user_generated_tokens(pool, target_user_id, default_key.id)
         .await
@@ -282,11 +309,6 @@ async fn user_generated_tokens_action(call: Call, rq: Rq, raw_user_id: String) -
     let now = call.ctx.clock.now_naive();
     let json_tokens: Vec<Value> = page.slice(&tokens).iter().map(|t| token_json(t, default_key.id, None, now)).collect();
 
-    // `api_v1_user_generated_tokens_path`: no host
-    let base = format!(
-        "/api/v1/users/{}/user_generated_tokens",
-        crate::routes::pages::json::escape_url_segment(&raw_user_id)
-    );
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(json_tokens)), &link))
 }
