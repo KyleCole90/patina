@@ -5928,11 +5928,12 @@ async fn recompute_slm(
     }
     tx.commit().await?;
 
+    // `admin_visible_student_enrollments`: no rejected, completed or deleted ones
     let visible_students: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT user_id FROM public.enrollments
          WHERE course_id = $1
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
-           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive')
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted')
            AND ($2::int8[] IS NULL OR user_id = ANY($2))",
     )
     .bind(course_id)

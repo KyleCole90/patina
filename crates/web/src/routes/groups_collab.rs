@@ -16,6 +16,7 @@ pub(crate) mod conf_writes;
 mod groups;
 mod inflect;
 mod memberships;
+pub(crate) use memberships::{due_date_assignments, remove_membership};
 mod microsoft_sync;
 pub(crate) mod pages;
 mod web_extra;

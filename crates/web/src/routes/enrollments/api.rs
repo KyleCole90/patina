@@ -1752,15 +1752,6 @@ pub async fn create(
         if params.get("enrollment[self_enrollment_code]").is_some() {
             return create_self_enrollment(&call, &course, section).await;
         }
-        if params.get("root_account").is_some_and(|s| !s.is_empty()) {
-            let sis = params.get("enrollment[sis_user_id]").filter(|s| !s.is_empty());
-            let int = params.get("enrollment[integration_id]").filter(|s| !s.is_empty());
-            if sis.is_none() && int.is_none() {
-                errors.push("Can't create an enrollment without a sis_user_id or integration_id when root_account is provided");
-            } else {
-                return Err(Fallback("cross-root-account enrollment via trusted_account"));
-            }
-        }
         let mut kind = params
             .get("enrollment[type]")
             .filter(|s| !s.is_empty())
@@ -1803,9 +1794,12 @@ pub async fn create(
             errors.push("Invalid role");
         }
 
-        if params.get("root_account").is_none_or(|s| s.is_empty())
-            && params.get("enrollment[user_id]").is_none_or(|s| s.is_empty())
-        {
+        // `@trusted_account` is never set, so a `root_account` with a SIS or
+        // integration id still finds the user by `enrollment[user_id]`
+        let blank = |k: &str| params.get(k).is_none_or(|s| s.trim().is_empty());
+        if !blank("root_account") && blank("enrollment[sis_user_id]") && blank("enrollment[integration_id]") {
+            errors.push("Can't create an enrollment without a sis_user_id or integration_id when root_account is provided");
+        } else if blank("root_account") && blank("enrollment[user_id]") {
             errors.push("Can't create an enrollment without a user. Include enrollment[user_id] to create an enrollment");
         }
     }
@@ -1952,10 +1946,6 @@ pub async fn create(
     if params.boolean("enrollment[notify]") && store::enrollment_notifications_exist(pool).await? {
         return Err(Fallback("enroll_user with notify=true"));
     }
-    if store::has_enrollment_write_side_effects(pool, course.id, target_user.id).await? {
-        return Err(Fallback("enroll_user with assignments/observers/conferences/favorites/scores"));
-    }
-
     let sec = match section {
         Some(s) => s,
         None => match store::default_section(pool, course.id).await? {
@@ -2028,6 +2018,7 @@ pub async fn create(
     )
     .await?;
 
+    let was = existing.as_ref().map(|ex| ex.workflow_state.clone());
     let (enrollment_id, final_wf_state) = if let Some(ex) = existing {
         let mut wf = ex.workflow_state.clone();
         let mut sec_id = ex.course_section_id;
@@ -2100,17 +2091,11 @@ pub async fn create(
         &term_overrides,
         now,
     );
-    store::upsert_enrollment_state(
-        &mut *tx,
-        enrollment_id,
-        course.root_account_id,
-        &es_state,
-        es_start,
-        es_until,
-        false,
-        now,
-    )
-    .await?;
+    // a new enrollment's create callback saves a blank state row first
+    for _ in 0..if was.is_none() { 2 } else { 1 } {
+        store::upsert_enrollment_state(&mut *tx, enrollment_id, course.root_account_id, &es_state, es_start, es_until, false, now)
+            .await?;
+    }
 
     if course.workflow_state == "created" && is_admin_type {
         store::claim_course(&mut *tx, course.id, now).await?;
@@ -2120,7 +2105,16 @@ pub async fn create(
     if let Some(aid) = associated_user_id {
         store::touch_user(&mut *tx, aid, now).await?;
     }
+    // `restore_submissions_and_scores` (the transaction rolls back)
+    if was.as_deref() == Some("deleted")
+        && final_wf_state == "completed"
+        && matches!(resolved_type.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
+    {
+        return Err(Fallback("enroll_user restores a deleted enrollment as completed"));
+    }
     tx.commit().await?;
+    // write-safety: after_enrollment_saved returns only AFTER_WRITE errors
+    super::callbacks::after_enrollment_saved(pool, &course, enrollment_id, was.as_deref(), now).await?;
 
     let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
@@ -2235,13 +2229,16 @@ async fn create_self_enrollment(
         )));
     }
 
-    if store::has_enrollment_write_side_effects(pool, course.id, me).await?
-        || !store::user_has_pseudonym_in_account(pool, me, course.root_account_id).await?
-    {
-        return Err(Fallback("create_self_enrollment with side effects or new pseudonym"));
+    // `find_or_initialize_pseudonym_for_account` copies a login into the root account
+    if !store::user_has_pseudonym_in_account(pool, me, course.root_account_id).await? {
+        return Err(Fallback("create_self_enrollment new pseudonym"));
     }
 
+    if accepted_broadcast(pool).await? {
+        return Err(Fallback("self enrollment Enrollment Accepted notification"));
+    }
     let enrollment_id = self_enroll_student(pool, course, section, me, now).await?;
+    store::save_user_default_preferences(pool, me).await.map_err(Fallback::after_write)?;
 
     let mut list =
         render_enrollments_json(call, &[enrollment_id], Some(course.id), &[], false, None)
@@ -2417,26 +2414,13 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
         return Ok(unauthorized(&call));
     }
 
-    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
-        return Err(Fallback("enrollment destroy/conclude/deactivate with side effects"));
-    }
-
-    let now = call.ctx.clock.now_naive();
-    let (new_wf, completed_at) = match task {
-        "delete" => ("deleted", None),
-        "deactivate" | "inactivate" => ("inactive", None),
-        _ => ("completed", Some(Some(now))),
+    use super::callbacks::Event;
+    let event = match task {
+        "delete" => Event::Destroy,
+        "deactivate" | "inactivate" => Event::Deactivate,
+        _ => Event::Conclude,
     };
-
-    let mut tx = pool.begin().await?;
-    store::update_enrollment_workflow_state(&mut *tx, e.id, new_wf, completed_at, now).await?;
-    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, new_wf, None, None, false, now).await?;
-    store::delete_student_allocation_rules(&mut *tx, e.user_id, course.id).await?;
-    if task == "delete" {
-        store::soft_delete_enrollment_scores(&mut *tx, e.id, now).await?;
-    }
-    store::touch_user(&mut *tx, e.user_id, now).await?;
-    tx.commit().await?;
+    super::callbacks::transition(pool, &course, &e, event, call.ctx.clock.now_naive()).await?;
 
     let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
@@ -2499,23 +2483,30 @@ pub(crate) async fn plan_invitation(
         now,
     );
 
-    use canvas_db::groups_collab_store as groups;
-    let mut conferences = Vec::new();
-    if es_state == "active" && e.kind != "StudentViewEnrollment" {
-        // `web_conferences.active`: every web_conferencing plugin's type, enabled or not
-        let types = ["BigBlueButton".to_owned(), "Wimba".to_owned()];
-        for conf in groups::list_context_conferences(pool, "Course", course.id, &types, None).await? {
-            let settings = canvas_policy::facts::Settings::parse(conf.settings.as_deref());
-            if settings.truthy("invite_all") &&
-                !(settings.truthy("remove_observers") && e.kind == "ObserverEnrollment")
-            {
-                conferences.push(conf.id);
-            }
-        }
-    }
+    let conferences = if es_state == "active" && e.kind != "StudentViewEnrollment" {
+        invite_all_conference_ids(pool, course.id, &e.kind).await?
+    } else {
+        Vec::new()
+    };
     Ok(Some(store::InvitationAcceptance {
         enrollment: e, state: es_state, started_at: es_start, valid_until: es_until, conferences,
     }))
+}
+
+/// `sync_to_invite_all_conferences`: the course's active conferences with
+/// `invite_all` that take an enrollment of `kind`.
+pub(crate) async fn invite_all_conference_ids(pool: &canvas_db::PgPool, course_id: i64, kind: &str) -> Result<Vec<i64>, Fallback> {
+    use canvas_db::groups_collab_store as groups;
+    // `web_conferences.active`: every web_conferencing plugin's type, enabled or not
+    let types = ["BigBlueButton".to_owned(), "Wimba".to_owned()];
+    let mut out = Vec::new();
+    for conf in groups::list_context_conferences(pool, "Course", course_id, &types, None).await? {
+        let settings = canvas_policy::facts::Settings::parse(conf.settings.as_deref());
+        if settings.truthy("invite_all") && !(settings.truthy("remove_observers") && kind == "ObserverEnrollment") {
+            out.push(conf.id);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) async fn finish_invitation(
@@ -2606,23 +2597,9 @@ pub(crate) async fn reject_invited_enrollment(
     if cur_es != "invited" {
         return Ok(false);
     }
-    if store::has_enrollment_reject_side_effects(pool, course.id, e.user_id).await? {
-        return Err(Fallback("enrollment reject with side effects"));
-    }
-
-    let mut tx = pool.begin().await?;
-    store::update_enrollment_workflow_state(&mut *tx, e.id, "rejected", None, now).await?;
-    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, "rejected", None, None, false, now).await?;
-    store::touch_user(&mut *tx, e.user_id, now).await?;
-    tx.commit().await?;
-
-    // `set_update_cached_due_dates` / `update_cached_due_dates` (after_commit)
-    if e.kind == "StudentEnrollment" || e.kind == "StudentViewEnrollment" {
-        let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, course.id).await?;
-        canvas_db::modules_rows::recompute_slm_for_users(pool, course.id, course.root_account_id, &ids, &[e.user_id], now)
-            .await?;
-    }
-
+    // an invitation isn't restorable, so no observer link is created and
+    // no root association is gained
+    super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reject, now).await?;
     Ok(true)
 }
 
@@ -2688,31 +2665,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
     if e.workflow_state != "inactive" {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "enrollment not inactive"}))));
     }
-    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
-        return Err(Fallback("enrollment reactivate with side effects"));
-    }
-
-    let now = call.ctx.clock.now_naive();
-    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
-    let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
-    let (es_state, es_start, es_until) = compute_enrollment_state(
-        "active",
-        &e.kind,
-        e.start_at,
-        e.end_at,
-        &course,
-        &sec,
-        term.as_ref(),
-        &overrides,
-        now,
-    );
-
-    let mut tx = pool.begin().await?;
-    store::update_enrollment_workflow_state(&mut *tx, e.id, "active", None, now).await?;
-    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &es_state, es_start, es_until, false, now).await?;
-    store::touch_user(&mut *tx, e.user_id, now).await?;
-    tx.commit().await?;
+    super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reactivate, call.ctx.clock.now_naive()).await?;
 
     let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
@@ -2900,10 +2853,16 @@ fn _keep() {
     let _ = unauthorized_with_no_cache;
 }
 
-/// `Course#self_enroll_student` for a course without enrollment side
-/// effects (the caller checks): an active, self-enrolled StudentEnrollment
-/// in `section` or the default section, its enrollment state, and the
-/// user's account associations.
+/// `self_enroll_student`'s `accept` broadcasts `enrollment_accepted` to the
+/// course admins when that notification exists.
+pub(crate) async fn accepted_broadcast(pool: &canvas_db::PgPool) -> Result<bool, Fallback> {
+    Ok(canvas_db::notify_store::notification_by_name(pool, "Enrollment Accepted").await?.is_some())
+}
+
+/// `Course#self_enroll_student` without the login copy (the caller checks):
+/// an active, self-enrolled StudentEnrollment in `section` or the default
+/// section, its enrollment state, the user's account associations, the save
+/// callbacks, and `accept`'s final score recompute.
 pub(crate) async fn self_enroll_student(
     pool: &canvas_db::PgPool,
     course: &CourseRow,
@@ -2937,6 +2896,7 @@ pub(crate) async fn self_enroll_student(
         None,
     )
     .await?;
+    let was = existing.as_ref().map(|ex| ex.workflow_state.clone());
     let enrollment_id = if let Some(ex) = existing {
         store::update_enrollment_reused(
             &mut *tx,
@@ -2992,21 +2952,22 @@ pub(crate) async fn self_enroll_student(
         &term_overrides,
         now,
     );
-    store::upsert_enrollment_state(
-        &mut *tx,
-        enrollment_id,
-        course.root_account_id,
-        &es_state,
-        es_start,
-        es_until,
-        false,
-        now,
-    )
-    .await?;
+    // a new enrollment's create callback saves a blank state row first, then
+    // the save and `accept` each recalculate it
+    for _ in 0..if was.is_none() { 3 } else { 1 } {
+        store::upsert_enrollment_state(&mut *tx, enrollment_id, course.root_account_id, &es_state, es_start, es_until, false, now)
+            .await?;
+    }
     store::ensure_user_account_associations(&mut *tx, me, &chain, course.root_account_id, now)
         .await?;
     store::touch_user(&mut *tx, me, now).await?;
     tx.commit().await?;
+    // write-safety: after_enrollment_saved returns only AFTER_WRITE errors
+    super::callbacks::after_enrollment_saved(pool, course, enrollment_id, was.as_deref(), now).await?;
+    // `accept(force: true)`: `Enrollment.recompute_final_score_in_singleton`
+    canvas_db::grade_calculator::recompute_final_score(pool, &[me], course.id, now, Default::default())
+        .await
+        .map_err(Fallback::after_write)?;
     Ok(enrollment_id)
 }
 

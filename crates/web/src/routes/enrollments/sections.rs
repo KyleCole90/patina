@@ -986,9 +986,11 @@ async fn update_in(
     let dates_changed = new_start != section.start_at
         || new_end != section.end_at
         || new_restrict != section.restrict_enrollments_to_section_dates;
-    if dates_changed && store::course_has_course_paces(pool, course.id).await? {
-        return Err(Fallback("section date change with course paces"));
-    }
+    // `republish_course_pace_if_needed` watches `conclude_at`, which sections
+    // don't have, so an end date change alone republishes nothing
+    let republish = (new_start != section.start_at
+        || new_restrict != section.restrict_enrollments_to_section_dates)
+        && canvas_policy::facts::Settings::parse(course.settings.as_deref()).truthy("enable_course_paces");
 
     let now = call.ctx.clock.now_naive();
     let term = if dates_changed {
@@ -1029,6 +1031,7 @@ async fn update_in(
         sorted.sort();
         sorted.join(",")
     });
+    let mut expired = Vec::new();
     let mut tx = pool.begin().await?;
     let mut updated = store::update_section(
         &mut *tx,
@@ -1050,7 +1053,7 @@ async fn update_in(
     }
     if dates_changed {
         let enrollments = store::section_enrollments_for_recalc(&mut *tx, section.id).await?;
-        recalculate_section_enrollment_states(
+        expired = recalculate_section_enrollment_states(
             &mut *tx,
             &course,
             &updated,
@@ -1062,8 +1065,18 @@ async fn update_in(
         .await?;
         store::touch_section_enrollments_and_users(&mut *tx, section.id, now).await?;
     }
-    store::touch_course(&mut *tx, course.id, now).await?;
+    // `@context.touch`: the section itself on `/sections/:id`, saved just above
+    if raw_course.is_some() {
+        store::touch_course(&mut *tx, course.id, now).await?;
+    }
     tx.commit().await?;
+    for id in expired {
+        super::current_state::ensure_current(pool, id, now).await.map_err(Fallback::after_write)?;
+    }
+    if republish {
+        let paces = store::section_published_pace_ids(pool, section.id).await.map_err(Fallback::after_write)?;
+        super::create_publish_progresses(&call, &paces).await?;
+    }
 
     let mut res = if !is_api && !accept_json {
         // an action's redirect: `cache_buster` runs
@@ -1563,7 +1576,10 @@ async fn recalculate_section_enrollment_states(
     overrides: &[store::TermOverrideRow],
     enrollments: &[store::SectionEnrollmentForRecalc],
     now: NaiveDateTime,
-) -> Result<(), Fallback> {
+) -> Result<Vec<i64>, Fallback> {
+    // temporary enrollments past their end: their ending runs after the
+    // caller's transaction (`ensure_current` on the invalidated state)
+    let mut expired = Vec::new();
     let restrict_future = course_setting_bool(course, "restrict_student_future_view");
     let restrict_past = course_setting_bool(course, "restrict_student_past_view");
     for e in enrollments {
@@ -1588,8 +1604,12 @@ async fn recalculate_section_enrollment_states(
             now,
         );
         if e.temporary_enrollment_pairing_id.is_some() && es_state == "completed" {
-            return Err(Fallback("section date change temporary enrollment expiry"));
+            store::invalidate_enrollment_state(&mut *conn, e.id).await?;
+            expired.push(e.id);
+            continue;
         }
+        // `invalidate_states` (update_all), then the recalculation's save
+        store::invalidate_enrollment_state(&mut *conn, e.id).await?;
         let view_restrictable = matches!(e.kind.as_str(), "StudentEnrollment" | "ObserverEnrollment");
         let restricted_access = if view_restrictable {
             if matches!(es_state.as_str(), "pending_invited" | "pending_active") {
@@ -1614,7 +1634,7 @@ async fn recalculate_section_enrollment_states(
         )
         .await?;
     }
-    Ok(())
+    Ok(expired)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1629,11 +1649,6 @@ async fn move_section_full(
     me: Option<i64>,
     is_api: bool,
 ) -> Result<SectionRow, Fallback> {
-    let has_enrollments = store::section_has_enrollments(pool, section.id).await?;
-    if has_enrollments && store::course_has_active_assignments(pool, target_course.id).await? {
-        return Err(Fallback("crosslist with enrollments and target assignments"));
-    }
-
     let now = call.ctx.clock.now_naive();
     let term = store::term_by_id(pool, target_course.root_account_id, target_course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[target_course.enrollment_term_id]).await?;
@@ -1663,6 +1678,8 @@ async fn move_section_full(
     };
 
     let mut effective_target = target_course.clone();
+    let mut crosslist_expired = Vec::new();
+    let mut slm_users = Vec::new();
     let mut tx = pool.begin().await?;
     if restore_deleted {
         store::restore_deleted_course_claimed(&mut *tx, target_course.id, now).await?;
@@ -1695,6 +1712,8 @@ async fn move_section_full(
         }
     }
 
+    // `maybe_touch_all_enrollments` (before_save, on the course change)
+    store::touch_section_enrollments_and_users(&mut *tx, section.id, now).await?;
     let updated = store::move_section_to_course(
         &mut *tx,
         section.id,
@@ -1721,6 +1740,7 @@ async fn move_section_full(
         let mut user_ids: Vec<i64> = enrollments.iter().map(|e| e.user_id).collect();
         user_ids.sort_unstable();
         user_ids.dedup();
+        slm_users = user_ids.clone();
         store::carry_over_and_auto_add_favorites(
             &mut *tx,
             &user_ids,
@@ -1730,7 +1750,7 @@ async fn move_section_full(
             now,
         )
         .await?;
-        recalculate_section_enrollment_states(
+        crosslist_expired = recalculate_section_enrollment_states(
             &mut *tx,
             &effective_target,
             &updated,
@@ -1758,6 +1778,14 @@ async fn move_section_full(
     }
     store::touch_course_assignments(&mut *tx, old_course.id, target_course.id, now).await?;
     tx.commit().await?;
+    for id in crosslist_expired {
+        super::current_state::ensure_current(pool, id, now).await.map_err(Fallback::after_write)?;
+    }
+    // `SubmissionLifecycleManager.recompute_users_for_course(user_ids, course, update_grades: true)`
+    let aids = canvas_db::courses_rows::course_active_assignment_ids(pool, target_course.id).await.map_err(Fallback::after_write)?;
+    canvas_db::modules_rows::recompute_slm_for_users_with_grades(pool, target_course.id, target_course.root_account_id, &aids, &slm_users, now)
+        .await
+        .map_err(Fallback::after_write)?;
     Ok(updated)
 }
 

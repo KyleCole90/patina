@@ -889,13 +889,16 @@ pub async fn recompute_final_score(
     };
 
     for chunk in uids.chunks(100) {
-        let Some(batch) = load_batch_data(pool, &shared, chunk).await? else {
-            continue;
-        };
-
         let gp = opts
             .grading_period_id
             .and_then(|gid| shared.periods.iter().find(|p| p.id == gid).cloned());
+        let Some(batch) = load_batch_data(pool, &shared, chunk).await? else {
+            // `compute_and_save_scores` saves nothing, then `update_score_statistics`
+            if gp.is_none() && opts.ignore_muted && shared.score_statistics {
+                crate::score_statistics::update(pool, shared.course.id, shared.now).await?;
+            }
+            continue;
+        };
 
         let update_all_gp = gp.is_none() && opts.update_all_grading_period_scores;
         let update_course = gp.is_some() && opts.update_course_score;

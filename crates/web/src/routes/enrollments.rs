@@ -6,6 +6,7 @@
 
 pub(crate) mod api;
 pub(crate) use api::compute_enrollment_state;
+pub(crate) mod callbacks;
 pub(crate) mod current_state;
 mod pairings;
 mod sections;
@@ -621,6 +622,31 @@ pub(self) async fn check_english_course(call: &Call, course: &CourseRow) -> Resu
 
 pub(self) fn unauthorized_with_no_cache(call: &Call) -> Response {
     unauthorized(call)
+}
+
+/// `CoursePace#create_publish_progress` for each pace: a `course_pace_publish`
+/// progress whose publish job runs `course_pace_publish_interval` seconds out.
+/// Runs after the caller's save committed, so every error is after a write.
+pub(self) async fn create_publish_progresses(call: &Call, pace_ids: &[i64]) -> Result<(), Fallback> {
+    create_publish_progresses_at(call.ctx.app.db.default_pool(), call.ctx.clock.now_naive(), pace_ids).await
+}
+
+/// [`create_publish_progresses`] outside a request.
+pub(self) async fn create_publish_progresses_at(pool: &canvas_db::PgPool, now: chrono::NaiveDateTime, pace_ids: &[i64]) -> Result<(), Fallback> {
+    if pace_ids.is_empty() {
+        return Ok(());
+    }
+    let secs: i64 = canvas_db::settings::get(pool, "course_pace_publish_interval")
+        .await
+        .map_err(Fallback::after_write)?
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(300);
+    for &id in pace_ids {
+        crate::routes::pacing::enqueue_course_pace_publish(pool, id, None, now + chrono::TimeDelta::seconds(secs), now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    Ok(())
 }
 
 pub(self) fn strip_json_suffix(raw: &str) -> Result<&str, Fallback> {

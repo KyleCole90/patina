@@ -4200,10 +4200,6 @@ pub async fn notifications_exist(pool: &PgPool, names: &[&str]) -> Result<bool, 
         .await
 }
 
-pub async fn course_has_enrollment_side_effects(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
-    crate::enrollments_store::has_enrollment_write_side_effects(pool, course_id, 0).await
-}
-
 pub struct NewUser<'a> {
     pub existing: Option<(i64, i64)>,
     pub reactivated: bool,

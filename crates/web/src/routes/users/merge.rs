@@ -31,7 +31,10 @@ fn prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
 }
 
 pub(super) async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i32) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    enqueue_at(call.ctx.app.db.default_pool(), call.ctx.clock.now_naive(), job, max_attempts).await
+}
+
+pub(super) async fn enqueue_at(pool: &canvas_db::PgPool, now: chrono::NaiveDateTime, job: PerformableMethod, max_attempts: i32) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
     let opts = RubyOptions {
         max_attempts,
@@ -39,7 +42,7 @@ pub(super) async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i
         ..RubyOptions::default()
     };
     let mut conn = pool.acquire().await?;
-    canvas_jobs::ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &opts, call.ctx.clock.now_naive())
+    canvas_jobs::ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &opts, now)
         .await
         .map_err(Fallback::after_write)?;
     Ok(())

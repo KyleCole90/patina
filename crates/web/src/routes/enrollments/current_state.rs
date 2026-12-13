@@ -114,14 +114,18 @@ pub(crate) async fn current(
 /// Compute the state without saving it while a caller is still rendering.
 pub(crate) async fn preview_current(pool: &PgPool, enrollment_id: i64, now: NaiveDateTime) -> Result<Current, Fallback> {
     let e = rows::enrollment_with_state(pool, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    Ok(recalculate(pool, &e, now, false).await?.0)
+    Ok(recalculate(pool, &e, now, false, false).await?.0)
 }
 
+/// `expire` runs a temporary enrollment's ending (`conclude`, `deactivate`
+/// or `destroy` by its pairing) when its dates have passed; without it the
+/// state is the one that ending leaves.
 async fn recalculate(
     pool: &PgPool,
     e: &rows::EnrollmentWithState,
     now: NaiveDateTime,
     force: bool,
+    expire: bool,
 ) -> Result<(Current, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
     let stored = Stored {
         state: e.state.as_deref(),
@@ -141,6 +145,7 @@ async fn recalculate(
     let course = store::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let restrictable = matches!(e.kind.as_str(), "StudentEnrollment" | "ObserverEnrollment");
     let mut access_is_current = !force && e.access_is_current == Some(true);
+    let mut expired = false;
     let state_stale = force || e.state.is_none() || e.state_is_current != Some(true)
         || e.state_valid_until.is_some_and(|until| until < now);
     if state_stale {
@@ -158,13 +163,14 @@ async fn recalculate(
             &overrides,
             now,
         );
+        let mut state = state;
         if e.temporary_enrollment_source_user_id.is_some()
             && state == "completed"
             && course.workflow_state != "completed"
             && matches!(e.workflow_state.as_str(), "invited" | "active")
         {
-            // concludes, deactivates or destroys the enrollment by its pairing
-            return Err(Fallback("temporary enrollment past its end"));
+            state = expire_temporary(pool, &course, e.id, expire, now).await?.to_string();
+            expired = expire;
         }
         if restrictable && e.state.as_deref() != Some(state.as_str()) {
             access_is_current = false;
@@ -173,17 +179,47 @@ async fn recalculate(
         (started, until) = (s0, s1);
     }
     if !access_is_current {
+        // after a temporary enrollment's ending, nothing may proxy
+        let answered = |f: Fallback| if expired { Fallback::after_write(f) } else { f };
         cur.restricted_access = if !restrictable {
             false
         } else if matches!(cur.state.as_str(), "pending_active" | "pending_invited" | "creation_pending") {
-            restrict_view(pool, &course, "restrict_student_future_view").await?
+            restrict_view(pool, &course, "restrict_student_future_view").await.map_err(answered)?
         } else if cur.state == "completed" {
-            restrict_view(pool, &course, "restrict_student_past_view").await?
+            restrict_view(pool, &course, "restrict_student_past_view").await.map_err(answered)?
         } else {
             false
         };
     }
     Ok((cur, started, until))
+}
+
+// write-safety: a rerun finds the enrollment ended and its state current
+/// `calculate_state_based_on_dates` for a temporary enrollment past its
+/// end: its pairing's `ending_enrollment_state` concludes, deactivates or
+/// destroys it (when `expire`). Returns the state that leaves.
+async fn expire_temporary(
+    pool: &PgPool,
+    course: &store::CourseRow,
+    enrollment_id: i64,
+    expire: bool,
+    now: NaiveDateTime,
+) -> Result<&'static str, Fallback> {
+    use super::callbacks::Event;
+    let e = store::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let ending = match e.temporary_enrollment_pairing_id {
+        Some(id) => store::find_pairing(pool, e.root_account_id, id).await?.and_then(|p| p.ending_enrollment_state),
+        None => None,
+    };
+    let (event, state) = match ending.as_deref() {
+        Some("completed") => (Event::Conclude, "completed"),
+        Some("inactive") => (Event::Deactivate, "inactive"),
+        _ => (Event::Destroy, "deleted"),
+    };
+    if expire {
+        super::callbacks::transition(pool, course, &e, event, now).await?;
+    }
+    Ok(state)
 }
 
 /// `EnrollmentState#ensure_current_state`: recalculate the state and the
@@ -192,7 +228,15 @@ async fn recalculate(
 pub(crate) async fn ensure_current(pool: &PgPool, enrollment_id: i64, now: NaiveDateTime) -> Result<Current, Fallback> {
     let mut e = rows::enrollment_with_state(pool, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     for attempt in 0..5 {
-        let (cur, started, until) = recalculate(pool, &e, now, attempt > 0).await?;
+        let (cur, started, until) = recalculate(pool, &e, now, attempt > 0, true).await?;
+        if e.workflow_state != "deleted" && matches!(cur.state.as_str(), "completed" | "inactive" | "deleted") {
+            // a temporary enrollment's ending saved the enrollment (and its
+            // state row) inside this recalculation; save over that
+            let fresh = rows::enrollment_with_state(pool, enrollment_id).await.map_err(Fallback::after_write)?;
+            if let Some(fresh) = fresh.filter(|f| f.workflow_state != e.workflow_state) {
+                e = fresh;
+            }
+        }
         let state_changed = e.state.as_deref() != Some(cur.state.as_str());
         let new = NewState {
             state: &cur.state,
@@ -223,7 +267,10 @@ pub(crate) async fn ensure_current(pool: &PgPool, enrollment_id: i64, now: Naive
             return Ok(cur);
         }
         // `StaleObjectError`: reload after each conflict, even the last.
-        e = rows::enrollment_with_state(pool, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        e = rows::enrollment_with_state(pool, enrollment_id)
+            .await
+            .map_err(Fallback::after_write)?
+            .ok_or(Fallback::after_write(Fallback::NOT_FOUND))?;
     }
     Ok(Current { state: e.state.unwrap_or_default(), restricted_access: e.restricted_access == Some(true) })
 }

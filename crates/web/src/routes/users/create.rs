@@ -475,10 +475,8 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         None
     };
     let message_sent: Value = if dispatches { json!(is_self_registration || send_confirmation) } else { Value::Null };
-    if let Some(cid) = self_enroll_course {
-        if cdb::course_has_enrollment_side_effects(pool, cid).await? {
-            return Err(Fallback("users#create self enrollment with side effects"));
-        }
+    if self_enroll_course.is_some() && crate::routes::enrollments::api::accepted_broadcast(pool).await? {
+        return Err(Fallback("users#create self enrollment Enrollment Accepted notification"));
     }
     // destination (`_routes.recognize_path` and the request's host and port)
     // URI::InvalidURIError and ActionController::RoutingError both leave
@@ -590,7 +588,9 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     }
     if let Some(cid) = self_enroll_course {
         let course = canvas_db::enrollments_store::course_by_id(pool, cid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        crate::routes::enrollments::api::self_enroll_student(pool, &course, None, created.user_id, now).await?;
+        crate::routes::enrollments::api::self_enroll_student(pool, &course, None, created.user_id, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some((student, code_id)) = observee {
         cdb::link_observer(pool, student, created.user_id, root_id, code_id, now).await?;

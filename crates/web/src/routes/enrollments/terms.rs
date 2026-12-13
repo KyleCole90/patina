@@ -651,15 +651,10 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
     } else {
         vec![]
     };
-    // terms#update republishes paced courses after a term date change
-    if term_dates_changed
-        && courses.iter().any(|(_, settings, restrict)| {
-            *restrict != Some(true) && settings.as_deref().is_some_and(|s| s.contains("enable_course_paces: true"))
-        })
-    {
-        return Err(Fallback("term date change with paced courses"));
+    // the course recalculation below doesn't end temporary enrollments
+    if !courses.is_empty() && store::term_has_temporary_enrollments(pool, term.id).await? {
+        return Err(Fallback("term dates with temporary enrollments"));
     }
-
     let mut new_sis = term.sis_source_id.clone();
     if let Some(val) = sis_param {
         if manage_sis {
@@ -713,6 +708,11 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
                 crate::routes::courses::recalculate_course_enrollment_states_of(pool, *course_id, kind, now).await.map_err(crate::api::Fallback::after_write)?;
             }
         }
+    }
+    // terms#update republishes paced courses after a term date change
+    if term_dates_changed {
+        let paces = store::term_paced_course_pace_ids(pool, term.id).await.map_err(Fallback::after_write)?;
+        super::create_publish_progresses(&call, &paces).await?;
     }
     let mut all_overrides = store::term_overrides(pool, &[term.id]).await?;
     // the overrides this request saved render their in-memory stuck set: the

@@ -447,12 +447,16 @@ fn restricted_access(course: &canvas_db::enrollments_store::CourseRow, state: &s
 
 /// The after_commit hook on new root UserAccountAssociation rows.
 pub(crate) async fn sync_new_roots(call: &Call, uid: i64, gained: usize) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    sync_new_roots_at(call.ctx.app.db.default_pool(), call.ctx.clock.now_naive(), uid, gained).await
+}
+
+/// [`sync_new_roots`] outside a request.
+pub(crate) async fn sync_new_roots_at(pool: &canvas_db::PgPool, now: chrono::NaiveDateTime, uid: i64, gained: usize) -> Result<(), Fallback> {
     if gained > 0 && canvas_db::settings::get(pool, "sync_root_account_ids_on_user_records")
         .await.map_err(Fallback::after_write)?.is_none_or(|v| v == "true")
     {
         for _ in 0..gained {
-            merge::enqueue(call, merge::root_ids_job(uid), 5).await.map_err(Fallback::after_write)?;
+            merge::enqueue_at(pool, now, merge::root_ids_job(uid), 5).await.map_err(Fallback::after_write)?;
         }
     }
     Ok(())

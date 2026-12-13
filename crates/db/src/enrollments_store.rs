@@ -160,15 +160,31 @@ pub async fn course_has_assignments(pool: &PgPool, course_id: i64) -> Result<boo
     .await
 }
 
-pub async fn course_has_course_paces(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+/// `section.course_paces.published.find_each`: the section's paces that
+/// `CourseSection#republish_course_pace_if_needed` republishes.
+pub async fn section_published_pace_ids(pool: &PgPool, section_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (
-           SELECT 1 FROM public.course_paces
-           WHERE course_id = $1 AND workflow_state <> 'deleted'
-         )",
+        "SELECT id FROM public.course_paces
+         WHERE course_section_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
+         ORDER BY id",
     )
-    .bind(course_id)
-    .fetch_one(pool)
+    .bind(section_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// terms#update after a date change: `term.courses.where("restrict_enrollments_to_course_dates
+/// IS NOT TRUE AND settings LIKE ?", "%enable_course_paces: true%")`, then each
+/// course's `course_paces.find_each` in any state.
+pub async fn term_paced_course_pace_ids(pool: &PgPool, term_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT p.id FROM public.courses c JOIN public.course_paces p ON p.course_id = c.id
+         WHERE c.enrollment_term_id = $1 AND c.restrict_enrollments_to_course_dates IS NOT TRUE
+           AND c.settings LIKE '%enable_course_paces: true%'
+         ORDER BY c.id, p.id",
+    )
+    .bind(term_id)
+    .fetch_all(pool)
     .await
 }
 
@@ -703,13 +719,6 @@ pub async fn soft_delete_section(
     .bind(now)
     .fetch_one(conn)
     .await
-}
-
-pub async fn section_has_enrollments(pool: &PgPool, section_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_section_id = $1)")
-        .bind(section_id)
-        .fetch_one(pool)
-        .await
 }
 
 pub async fn section_html_counts(pool: &PgPool, section_id: i64) -> Result<(i64, i64, i64, i64), sqlx::Error> {
@@ -1690,26 +1699,6 @@ impl InvitationAcceptance {
     }
 }
 
-/// What `Enrollment#reject!` does beyond its own rows that Rust doesn't port:
-/// observers' linked enrollments (`update_linked_enrollments`) and
-/// `audit_groups_for_deleted_enrollments` on the user's course groups.
-pub async fn has_enrollment_reject_side_effects(
-    pool: &PgPool,
-    course_id: i64,
-    user_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT
-           EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $2 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.group_memberships gm JOIN public.groups g ON g.id = gm.group_id
-                      WHERE gm.user_id = $2 AND g.context_type = 'Course' AND g.context_id = $1)",
-    )
-    .bind(course_id)
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-}
-
 pub struct NewEnrollment<'a> {
     pub user_id: i64,
     pub course_id: i64,
@@ -1905,8 +1894,9 @@ pub async fn ensure_user_account_associations(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    // `calculate_account_associations_from_accounts`: depth counts up from the leaf
     for (idx, &account_id) in account_chain.iter().enumerate() {
-        let depth = (account_chain.len() - 1 - idx) as i32;
+        let depth = idx as i32;
         sqlx::query(
             "INSERT INTO public.user_account_associations
                (user_id, account_id, depth, root_account_id, created_at, updated_at)
@@ -2888,22 +2878,6 @@ pub async fn touch_course_assignments(
     .map(drop)
 }
 
-pub async fn course_has_active_assignments(
-    pool: &PgPool,
-    course_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-           SELECT 1 FROM public.assignments
-           WHERE context_type = 'Course' AND context_id = $1
-             AND workflow_state <> 'deleted'
-         )",
-    )
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
-}
-
 pub async fn sync_section_account_associations(
     conn: &mut PgConnection,
     section_id: i64,
@@ -3021,4 +2995,427 @@ pub async fn ensure_default_term_id(
     .bind(now)
     .fetch_one(pool)
     .await
+}
+
+// ---------------------------------------------------------------------------
+// Enrollment save callbacks (`routes/enrollments/callbacks.rs`)
+// ---------------------------------------------------------------------------
+
+/// `enrollment.observers`: `user.linked_observers.active.linked_through_root_account(root_account)`
+/// (`trusted_account_ids` is site admin's id for any other root account).
+pub async fn linked_observer_ids(
+    pool: &PgPool,
+    student_id: i64,
+    root_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.id FROM public.user_observers l JOIN public.users u ON u.id = l.observer_id
+         WHERE l.user_id = $1 AND l.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted'
+           AND (l.root_account_id IS NULL OR l.root_account_id = ANY($2))
+         ORDER BY u.id",
+    )
+    .bind(student_id)
+    .bind(root_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `linked_enrollment_for(observer)`: the observer's enrollment for the
+/// student in the section, any state, by id.
+pub async fn linked_observer_enrollment(
+    pool: &PgPool,
+    observer_id: i64,
+    student_id: i64,
+    section_id: i64,
+) -> Result<Option<EnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {ENROLLMENT_COLS} FROM public.enrollments
+         WHERE user_id = $1 AND type = 'ObserverEnrollment' AND associated_user_id = $2 AND course_section_id = $3
+         ORDER BY id LIMIT 1"
+    ))
+    .bind(observer_id)
+    .bind(student_id)
+    .bind(section_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Enrollment#update_from(other)` on a linked observer enrollment: the
+/// student's course, section, root account, dates and state; the batch only
+/// when the row had one. A changed date sticks (`are_sis_sticky`).
+#[allow(clippy::too_many_arguments)]
+pub async fn update_linked_from(
+    conn: &mut PgConnection,
+    id: i64,
+    course_id: i64,
+    section_id: i64,
+    root_account_id: i64,
+    workflow_state: &str,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+    sis_batch_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollments
+         SET course_id = $2, course_section_id = $3, root_account_id = $4, workflow_state = $5,
+             start_at = $6, end_at = $7, sis_batch_id = CASE WHEN sis_batch_id IS NOT NULL THEN $8 END,
+             stuck_sis_fields = CASE WHEN start_at IS DISTINCT FROM $6 OR end_at IS DISTINCT FROM $7 THEN
+                 array_to_string(ARRAY(
+                     SELECT DISTINCT f COLLATE \"C\" FROM unnest(string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY[
+                         CASE WHEN end_at IS DISTINCT FROM $7 THEN 'end_at' END,
+                         CASE WHEN start_at IS DISTINCT FROM $6 THEN 'start_at' END
+                     ]) f WHERE f <> '' ORDER BY 1
+                 ), ',') ELSE stuck_sis_fields END,
+             updated_at = $9
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(course_id)
+    .bind(section_id)
+    .bind(root_account_id)
+    .bind(workflow_state)
+    .bind(start_at)
+    .bind(end_at)
+    .bind(sis_batch_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+/// `course.current_enrollments.where(user_id:).exists?`
+pub async fn user_has_current_enrollment(conn: &mut PgConnection, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive'))",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(conn)
+    .await
+}
+
+/// `Enrollment#cancel_future_appointments`' update:
+/// `course.appointment_participants.active.current.for_context_codes(user.asset_string)`
+/// (`update_all`, no timestamps).
+pub async fn cancel_future_appointments(
+    conn: &mut PgConnection,
+    course_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.calendar_events SET workflow_state = 'deleted'
+         WHERE effective_context_code = $1 AND workflow_state = 'locked' AND parent_calendar_event_id IS NOT NULL
+           AND workflow_state <> 'deleted' AND end_at >= $3 AND context_code = $2",
+    )
+    .bind(format!("course_{course_id}"))
+    .bind(format!("user_{user_id}"))
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+/// `Enrollment#add_to_favorites`: the course becomes a favorite only while
+/// the user has a current or invited enrollment in some favorite course.
+pub async fn add_to_favorites(pool: &PgPool, user_id: i64, course_id: i64, root_account_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.favorites (user_id, context_id, context_type, root_account_id, created_at, updated_at)
+         SELECT $1, $2, 'Course', $3, $4, $4
+         WHERE EXISTS (
+           SELECT 1 FROM public.enrollments JOIN public.courses ON courses.id = enrollments.course_id
+           WHERE enrollments.user_id = $1
+             AND enrollments.course_id IN (SELECT context_id FROM public.favorites WHERE user_id = $1 AND context_type = 'Course')
+             AND ((enrollments.workflow_state = 'active' AND (courses.workflow_state = 'available' OR courses.workflow_state IN ('created', 'claimed') AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')))
+               OR (enrollments.workflow_state = 'invited' AND (courses.workflow_state = 'available' OR courses.workflow_state <> 'deleted' AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment'))))
+         )
+         ON CONFLICT (user_id, context_id, context_type) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `Enrollment.active.where(user_id:, course_id:).exists?` (`active` is
+/// every state but deleted).
+pub async fn other_active_enrollment_exists(pool: &PgPool, course_id: i64, user_id: i64, except: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments
+                         WHERE course_id = $1 AND user_id = $2 AND id <> $3 AND workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(except)
+    .fetch_one(pool)
+    .await
+}
+
+/// `update_assignment_overrides_if_needed` on delete: the user's override
+/// students for the course's assignments (any state), by id.
+pub async fn course_override_students_for_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_override_id, s.workflow_state FROM public.assignment_override_students s
+         WHERE s.user_id = $2 AND s.assignment_id IN
+           (SELECT id FROM public.assignments WHERE context_type = 'Course' AND context_id = $1)
+         ORDER BY s.id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `remove_user_as_final_grader?` and its assignments.
+pub async fn final_grader_assignment_ids(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND final_grader_id = $2 ORDER BY id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `other_enrollments_of_type(types).exists?`: the user's other enrollments
+/// of the types in the course, any state but deleted.
+pub async fn other_enrollment_of_types_exists(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    enrollment_id: i64,
+    types: &[&str],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND id <> $3
+           AND type = ANY($4) AND workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(enrollment_id)
+    .bind(types)
+    .fetch_one(pool)
+    .await
+}
+
+/// `audit_groups_for_deleted_enrollments`: the user's memberships (not
+/// deleted) in the course's groups, by group id, with the group kind and
+/// whether its category restricts self signup.
+pub async fn course_group_memberships_for_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(i64, i64, bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.id, g.id, COALESCE(g.non_collaborative, FALSE), COALESCE(c.self_signup = 'restricted', FALSE)
+         FROM public.group_memberships m JOIN public.groups g ON g.id = m.group_id
+         LEFT JOIN public.group_categories c ON c.id = g.group_category_id
+         WHERE m.user_id = $2 AND m.workflow_state <> 'deleted' AND g.context_type = 'Course' AND g.context_id = $1
+         ORDER BY g.id, m.id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `other_section_enrollment_exists?`: another of the user's
+/// `course.student_enrollments` (not rejected, completed, deleted or inactive).
+pub async fn other_section_enrollment_exists(pool: &PgPool, course_id: i64, user_id: i64, enrollment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND id <> $3
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive'))",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(enrollment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The group's members besides the user (`group.users.where.not(id:)`), and
+/// whether every member has an active student enrollment in the section
+/// (`section.common_to_users?(group.users)`).
+pub async fn group_section_commonality(
+    pool: &PgPool,
+    group_id: i64,
+    user_id: i64,
+    section_id: i64,
+) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.group_memberships m JOIN public.users u ON u.id = m.user_id
+                   WHERE m.group_id = $1 AND m.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted' AND m.user_id <> $2),
+           NOT EXISTS (SELECT 1 FROM public.group_memberships m JOIN public.users u ON u.id = m.user_id
+                   WHERE m.group_id = $1 AND m.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted'
+                     AND NOT EXISTS (SELECT 1 FROM public.enrollments e WHERE e.course_section_id = $3 AND e.user_id = m.user_id
+                                     AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                                     AND e.workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')))",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .bind(section_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `AssignmentOverride#destroy_if_empty_set` after the user's override
+/// student goes: an ADHOC override with no other active student.
+pub async fn adhoc_override_left_empty(pool: &PgPool, override_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT o.set_type = 'ADHOC' AND NOT EXISTS (
+           SELECT 1 FROM public.assignment_override_students s
+           WHERE s.assignment_override_id = o.id AND s.workflow_state <> 'deleted' AND s.user_id <> $2)
+         FROM public.assignment_overrides o WHERE o.id = $1",
+    )
+    .bind(override_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map(|v: Option<Option<bool>>| v.flatten().unwrap_or(false))
+}
+
+/// `copy_scores_from_existing_enrollment` when `need_to_copy_scores?`: the
+/// active scores of the first other enrollment of the same type (not
+/// deleted) that has any, duplicated onto `e` (`dup` resets timestamps).
+pub async fn copy_scores_from_other_enrollment(conn: &mut PgConnection, e: &EnrollmentRow, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let source: Option<i64> = sqlx::query_scalar(
+        "SELECT e.id FROM public.enrollments e
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.type = $3 AND e.id <> $4 AND e.workflow_state <> 'deleted'
+           AND EXISTS (SELECT 1 FROM public.scores s WHERE s.enrollment_id = e.id AND s.workflow_state = 'active')
+         ORDER BY e.id LIMIT 1",
+    )
+    .bind(e.course_id)
+    .bind(e.user_id)
+    .bind(&e.kind)
+    .bind(e.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(source) = source else { return Ok(()) };
+    sqlx::query("DELETE FROM public.scores WHERE enrollment_id = $1").bind(e.id).execute(&mut *conn).await?;
+    sqlx::query(
+        "INSERT INTO public.scores (enrollment_id, grading_period_id, workflow_state, current_score, final_score,
+           created_at, updated_at, assignment_group_id, course_score, unposted_current_score, unposted_final_score,
+           current_points, unposted_current_points, final_points, unposted_final_points, override_score,
+           root_account_id, custom_grade_status_id)
+         SELECT $2, grading_period_id, workflow_state, current_score, final_score, $3, $3, assignment_group_id,
+           course_score, unposted_current_score, unposted_final_score, current_points, unposted_current_points,
+           final_points, unposted_final_points, override_score, $4, custom_grade_status_id
+         FROM public.scores WHERE enrollment_id = $1 AND workflow_state = 'active' ORDER BY id",
+    )
+    .bind(source)
+    .bind(e.id)
+    .bind(now)
+    .bind(e.root_account_id)
+    .execute(&mut *conn)
+    .await
+    .map(drop)
+}
+
+/// Soft deletes one `assignment_override_students` row.
+pub async fn soft_delete_override_student(conn: &mut PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignment_override_students SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// Marks one enrollment's state stale (`EnrollmentState#state_invalidated!`).
+pub async fn invalidate_enrollment_state(conn: &mut PgConnection, enrollment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollment_states SET lock_version = COALESCE(lock_version, 0) + 1, state_is_current = FALSE
+         WHERE enrollment_id = $1",
+    )
+    .bind(enrollment_id)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+/// `StudentEnrollment#republish_course_pace_if_needed`'s pace: the section's
+/// last published pace, else the student's, else the course's primary one.
+pub async fn student_pace_id(pool: &PgPool, course_id: i64, section_id: i64, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.course_paces
+          WHERE course_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
+            AND (course_section_id = $2 OR user_id = $3 OR (course_section_id IS NULL AND user_id IS NULL))
+          ORDER BY CASE WHEN course_section_id = $2 THEN 0 WHEN user_id = $3 THEN 1 ELSE 2 END,
+                   CASE WHEN course_section_id = $2 THEN -id ELSE id END
+          LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(section_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `StudentEnrollment#republish_base_pace_if_needed`'s pace: the last
+/// published pace of a section the student still has an enrollment in,
+/// else the course's primary one.
+pub async fn base_pace_id(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.course_paces
+          WHERE course_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
+            AND (course_section_id IN (SELECT course_section_id FROM public.enrollments
+                                        WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted')
+                 OR (course_section_id IS NULL AND user_id IS NULL))
+          ORDER BY (course_section_id IS NULL), CASE WHEN course_section_id IS NULL THEN id ELSE -id END
+          LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `StudentEnrollment#evaluate_modules`: `mark_as_outdated!` on the user's
+/// progressions in the course's modules (`update_all`, which bumps the lock).
+pub async fn mark_course_progressions_outdated(pool: &PgPool, course_id: i64, user_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_module_progressions
+            SET current = FALSE, lock_version = COALESCE(lock_version, 0) + 1
+          WHERE user_id = $2
+            AND context_module_id IN (SELECT id FROM public.context_modules WHERE context_type = 'Course' AND context_id = $1)",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Whether the term's courses hold a live temporary enrollment, whose
+/// recalculated state can end it (`calculate_state_based_on_dates`).
+pub async fn term_has_temporary_enrollments(pool: &PgPool, term_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
+                         WHERE c.enrollment_term_id = $1 AND e.temporary_enrollment_pairing_id IS NOT NULL
+                           AND e.workflow_state NOT IN ('deleted', 'completed', 'inactive', 'rejected'))",
+    )
+    .bind(term_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `@current_user.save` of a user whose serialized `preferences` was never
+/// written: the save writes the empty hash.
+pub async fn save_user_default_preferences(pool: &PgPool, user_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET preferences = E'--- {}\\n' WHERE id = $1 AND preferences IS NULL")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map(drop)
 }
