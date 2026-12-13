@@ -56,38 +56,6 @@ pub async fn folder_full_name(pool: &PgPool, folder_id: i64) -> Result<Option<St
         .map(Option::flatten)
 }
 
-/// Active folders named `name` under `parent` (`None` = the context's root folders).
-pub async fn active_folders_named(
-    pool: &PgPool,
-    ctx_type: &str,
-    ctx_id: i64,
-    parent: Option<i64>,
-    name: &str,
-) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders
-         WHERE context_type = $1 AND context_id = $2 AND workflow_state <> 'deleted'
-           AND parent_folder_id IS NOT DISTINCT FROM $3 AND name = $4",
-    )
-    .bind(ctx_type)
-    .bind(ctx_id)
-    .bind(parent)
-    .bind(name)
-    .fetch_all(pool)
-    .await
-}
-
-/// `folder.visible_file_attachments`.
-pub async fn visible_files_in_folder(pool: &PgPool, folder_id: i64) -> Result<Vec<FileRow>, sqlx::Error> {
-    sqlx::query_as::<_, FileRow>(&format!(
-        "SELECT {COLS} FROM public.attachments
-         WHERE folder_id = $1 AND file_state IN ('available', 'public')"
-    ))
-    .bind(folder_id)
-    .fetch_all(pool)
-    .await
-}
-
 /// `Course#is_public_to_auth_users?` (a boolean `add_setting`, stored in the
 /// YAML `settings` column as `:is_public_to_auth_users: true`).
 pub async fn course_public_to_auth_users(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {

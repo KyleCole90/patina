@@ -394,7 +394,7 @@ pub(super) async fn apply(pool: &canvas_db::PgPool, plan: &Plan, now: NaiveDateT
                     recips,
                     now,
                     crate::routes::graphql::StreamTimes::Assignment,
-                    false,
+                    None,
                 )
                 .await
                 .map_err(Fallback::after_write)?;

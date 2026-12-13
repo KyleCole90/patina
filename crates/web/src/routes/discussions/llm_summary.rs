@@ -22,9 +22,9 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::api::{Call, Fallback};
+use crate::api::{Call, Fallback, raised};
 use crate::canvas_http;
-use crate::routes::auth::redis_client::RedisClient;
+use crate::routes::auth::redis_client::{RedisClient, Resp};
 use crate::routes::courses::Outcome;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -93,6 +93,7 @@ struct LlmConfig {
     name: String,
     model_id: String,
     limit: Option<i64>,
+    daily_limit: bool,
     template: String,
     options: Map<String, Value>,
 }
@@ -101,68 +102,53 @@ fn canvas_root() -> String {
     std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into())
 }
 
-fn yaml_to_json_value(y: &yaml_rust2::Yaml) -> Value {
-    match y {
-        yaml_rust2::Yaml::Null | yaml_rust2::Yaml::BadValue => Value::Null,
-        yaml_rust2::Yaml::Boolean(b) => json!(b),
-        yaml_rust2::Yaml::Integer(i) => json!(i),
-        yaml_rust2::Yaml::Real(s) => s.parse::<f64>().map_or_else(|_| json!(s), |f| json!(f)),
-        yaml_rust2::Yaml::String(s) => json!(s),
-        yaml_rust2::Yaml::Array(a) => Value::Array(a.iter().map(yaml_to_json_value).collect()),
-        yaml_rust2::Yaml::Hash(h) => {
-            let mut m = Map::new();
-            for (k, v) in h {
-                if let Some(ks) = k.as_str() {
-                    m.insert(ks.to_string(), yaml_to_json_value(v));
-                }
-            }
-            Value::Object(m)
-        }
-        _ => Value::Null,
-    }
-}
-
 /// `LLMConfigs.config_for(name)`: `config/llm_configs/<name>.yml`, or nil.
 fn llm_config(name: &str) -> Result<Option<LlmConfig>, Fallback> {
     let Ok(raw) = std::fs::read_to_string(format!("{}/config/llm_configs/{name}.yml", canvas_root())) else {
         return Ok(None);
     };
-    let docs = yaml_rust2::YamlLoader::load_from_str(&raw).map_err(|_| Fallback("LLM config YAML"))?;
-    let doc = docs.first().ok_or(Fallback("LLM config YAML"))?;
-    let cfg_name = doc["name"].as_str().ok_or(Fallback("LLM config YAML"))?.to_string();
-    let model_id = doc["model_id"].as_str().ok_or(Fallback("LLM config YAML"))?.to_string();
-    let template = doc["template"].as_str().unwrap_or("").to_string();
-    let limit = match &doc["rate_limit"] {
-        yaml_rust2::Yaml::BadValue | yaml_rust2::Yaml::Null => None,
-        r if r["period"].as_str() == Some("day") => Some(r["limit"].as_i64().ok_or(Fallback("LLM config rate limit"))?),
-        _ => return Err(Fallback("LLM config rate limit period")),
+    let doc = raised::yaml_json(&raised::yaml(&raw)?)?;
+    let invalid = |message: &str| {
+        Fallback::raised("ArgumentError", format!("Error in LLM config {name}: {message}"))
     };
-    let options = match yaml_to_json_value(&doc["options"]) {
-        Value::Object(m) => m,
-        _ => Map::new(),
+    let cfg_name = doc["name"].as_str().ok_or_else(|| invalid("Name must be a string"))?.to_owned();
+    let model_id = doc["model_id"].as_str().ok_or_else(|| invalid("Model ID must be a string"))?.to_owned();
+    let (limit, daily_limit) = match &doc["rate_limit"] {
+        Value::Null => (None, false),
+        Value::Object(r) if r.keys().map(String::as_str).eq(["limit", "period"]) => {
+            (r["limit"].as_i64(), r["period"] == "day")
+        }
+        _ => return Err(invalid("Rate limit must be either nil, or hash with :limit and :period keys")),
     };
-    Ok(Some(LlmConfig { name: cfg_name, model_id, limit, template, options }))
+    let template = doc["template"].as_str().ok_or_else(|| invalid("Template must be a string"))?.to_owned();
+    let options = match &doc["options"] {
+        Value::Object(m) => m.clone(),
+        Value::Null | Value::Bool(false) => Map::new(),
+        _ => return Err(invalid("Options must be a hash")),
+    };
+    Ok(Some(LlmConfig { name: cfg_name, model_id, limit, daily_limit, template, options }))
 }
 
 impl LlmConfig {
     /// `LLMConfig#generate_prompt_and_options(substitutions:)`.
-    fn generate_prompt_and_options(&self, subs: &[(&str, &str)]) -> Result<(String, Map<String, Value>), Fallback> {
+    fn generate_prompt_and_options(&self, subs: &[(&str, &str)]) -> Result<(String, Map<String, Value>), String> {
         let mut prompt = self.template.clone();
         for (k, v) in subs {
             prompt = prompt.replace(&format!("<{k}_PLACEHOLDER>"), v);
         }
         let placeholder_re = placeholder_regex();
-        if placeholder_re.is_match(&prompt) {
-            return Err(Fallback("LLM prompt unresolved placeholder"));
+        if let Some(remaining) = placeholder_re.find(&prompt) {
+            return Err(format!("Template still contains placeholder: {}", remaining.as_str()));
         }
         let mut opts = self.options.clone();
         for val in opts.values_mut() {
             if let Value::String(s) = val {
-                for (k, v) in subs {
+                // The Ruby loop always starts from the original option value.
+                if let Some(&(k, v)) = subs.last() {
                     *s = s.replace(&format!("<{k}_PLACEHOLDER>"), v);
                 }
-                if placeholder_re.is_match(s) {
-                    return Err(Fallback("LLM options unresolved placeholder"));
+                if let Some(remaining) = placeholder_re.find(s) {
+                    return Err(format!("Options still contain placeholder: {}", remaining.as_str()));
                 }
             }
         }
@@ -234,12 +220,9 @@ fn load_bedrock_creds() -> Result<CredsLookup, Fallback> {
     let Some(raw) = read(creds_file) else {
         return Ok(CredsLookup::Missing);
     };
-    let docs = yaml_rust2::YamlLoader::load_from_str(&raw).map_err(|_| Fallback("credentials YAML"))?;
-    let Some(doc) = docs.first() else {
-        return Ok(CredsLookup::Missing);
-    };
+    let doc = raised::yaml_json(&raised::yaml(&raw)?)?;
     let bc = &doc["bedrock_creds"];
-    if bc.is_badvalue() || bc.is_null() {
+    if bc.is_null() {
         return Ok(CredsLookup::Missing);
     }
     let access_key_id = bc["aws_access_key_id"].as_str().unwrap_or("").to_string();
@@ -754,12 +737,13 @@ async fn capture_summary_error(call: &Call, message: &str) -> Result<(), Fallbac
     use canvas_core::yaml::Value as Y;
     let pool = call.ctx.app.db.default_pool();
     let s = |v: &str| Y::Str(v.to_string());
+    let rc = call.ctx.request_context.as_ref();
     let data = Y::Hash(vec![
         (s("inst.team"), s("vice")),
         (s("type"), s("discussion_summary")),
-        (s("request_id"), s(&crate::api::error_report::request_context_id())),
-        (s("session_id"), call.ctx.session.as_ref().and_then(|x| x.session_id.clone()).map_or(Y::Nil, Y::Str)),
-        (s("meta_headers"), s("o=discussion_topics_api;n=find_or_create_summary;")),
+        (s("request_id"), rc.map_or(Y::Nil, |rc| Y::Str(rc.id()))),
+        (s("session_id"), rc.and_then(|rc| rc.session_id()).map_or(Y::Nil, Y::Str)),
+        (s("meta_headers"), rc.map_or(Y::Nil, |rc| Y::Str(rc.meta()))),
         (s("exception_message"), s(message)),
         (s("hostname"), s(&std::env::var("HOSTNAME").unwrap_or_default())),
         (s("pid"), Y::Int(std::process::id().into())),
@@ -780,9 +764,16 @@ async fn run_llm_step(
     cfg: &LlmConfig,
     user_uuid: &str,
     use_cedar: bool,
-    prompt: &str,
-    options: &Map<String, Value>,
+    substitutions: &[(&str, &str)],
 ) -> Result<GenOutcome, Fallback> {
+    let (prompt, options) = match cfg.generate_prompt_and_options(substitutions) {
+        Ok(result) => result,
+        Err(message) => {
+            capture_summary_error(call, &message).await?;
+            return Ok(GenOutcome::Response(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE)));
+        }
+    };
+    let mut creds = None;
     let mut redis_key: Option<String> = None;
     let mut redis_opt: Option<RedisClient> = None;
 
@@ -792,22 +783,39 @@ async fn run_llm_step(
         let mut redis = match RedisClient::open(call.ctx.app.test_mode) {
             Ok(r) => r,
             Err(e) => {
-                let message = e.rails_message().ok_or(Fallback("rate limit without Redis"))?;
+                let message = e.rails_message().unwrap_or_else(|| e.to_string());
                 capture_summary_error(call, &message).await?;
                 return Ok(GenOutcome::Response(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE)));
             }
         };
-        let day = call.ctx.clock.now().format("%Y%m%d");
-        let key = format!("inst_llm_helper/rate_limit/{user_uuid}/{}/{day}", cfg.name);
-        let current: i64 = redis.get(&key).ok().flatten().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if !cfg.daily_limit {
+            return Err(Fallback::raised("NotImplementedError", "Only 'day' is supported as a rate limit period.".to_owned()));
+        }
+        let key = rate_key(call, user_uuid, cfg);
+        let current = match redis.cmd(&["GET", &key]) {
+            Ok(Resp::Error(message)) | Err(message) => {
+                capture_summary_error(call, &message).await?;
+                return Ok(GenOutcome::Response(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE)));
+            }
+            Ok(value) => value.into_i64().unwrap_or(0),
+        };
         if current >= limit {
             let msg = format!(
                 "Sorry, you have reached the maximum number of summary generations allowed ({limit}) for now. Please try again later."
             );
             return Ok(GenOutcome::Response(error_json(call, StatusCode::TOO_MANY_REQUESTS, &msg)));
         }
-        redis.cmd(&["INCR", &key]).map_err(|_| Fallback("rate limit Redis"))?;
-        redis.expire(&key, 86_400).map_err(|_| Fallback("rate limit Redis"))?;
+        // Resolve credentials before INCR. A credential provider the
+        // server cannot use must not consume a limit twice on a retry.
+        if !use_cedar {
+            creds = Some(load_bedrock_creds()?);
+        }
+        for args in [&["INCR", key.as_str()][..], &["EXPIRE", key.as_str(), "86400"][..]] {
+            if let Ok(Resp::Error(message)) | Err(message) = redis.cmd(args) {
+                capture_summary_error(call, &message).await.map_err(Fallback::after_write)?;
+                return Ok(GenOutcome::Response(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE)));
+            }
+        }
         redis_key = Some(key);
         redis_opt = Some(redis);
     }
@@ -825,7 +833,7 @@ async fn run_llm_step(
         return Ok(GenOutcome::Response(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE)));
     }
 
-    let creds = match load_bedrock_creds()? {
+    let creds = match if let Some(c) = creds { c } else { load_bedrock_creds()? } {
         CredsLookup::Missing => {
             decr(&mut redis_opt, &redis_key);
             capture_summary_error(call, "undefined method '[]' for nil").await?;
@@ -835,7 +843,7 @@ async fn run_llm_step(
     };
 
     let started = std::time::Instant::now();
-    let res = invoke_bedrock(&creds, &cfg.model_id, prompt, options).await;
+    let res = invoke_bedrock(&creds, &cfg.model_id, &prompt, &options).await;
     let elapsed = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
 
     match res {
@@ -882,18 +890,65 @@ async fn run_llm_step(
     }
 }
 
+async fn raw_dynamic_content(
+    pool: &canvas_db::PgPool,
+    topic: &TopicForLlm,
+    course_id: i64,
+    focus: &str,
+) -> Result<(String, String), Fallback> {
+    let enrollments = ldb::active_course_enrollments(pool, course_id).await?;
+    let entries = ldb::active_topic_entries(pool, topic.id).await?;
+    let content = content_for_summary(topic, &enrollments, &entries);
+    let dynamic = active_support_json_object(&[("CONTENT", &content), ("FOCUS", focus)]);
+    Ok((content, sha256_hex(dynamic.as_bytes())))
+}
+
+fn rate_key(call: &Call, uuid: &str, config: &LlmConfig) -> String {
+    let day = call.ctx.clock.now().format("%Y%m%d");
+    format!("inst_llm_helper/rate_limit/{uuid}/{}/{day}", config.name)
+}
+
+fn summary_usage(call: &Call, uuid: &str, config: &LlmConfig) -> Result<i64, Fallback> {
+    let key = rate_key(call, uuid, config);
+    let test_mode = call.ctx.app.test_mode;
+    let count = RedisClient::connect_or_raise(test_mode)?
+        .get(&key)
+        .map_err(|_| crate::routes::auth::redis_client::unreachable(test_mode))?;
+    Ok(count.and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+pub(super) async fn find(call: &Call, topic_id: i64, course_id: i64, me: i64) -> Outcome {
+    let (Some(raw), Some(refined)) = (llm_config(RAW_CONFIG)?, llm_config(REFINED_CONFIG)?) else {
+        return Ok(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let uuid = canvas_db::users::profile(pool, me).await?.and_then(|u| u.uuid).unwrap_or_default();
+    let current_count = summary_usage(call, &uuid, &raw)?;
+    let latest = canvas_db::discussions_store::find_latest_discussion_summary(pool, topic_id, me, &refined.name).await?;
+    let Some(summary) = latest.filter(|s| s.raw_hash.is_some()) else {
+        return Ok(error_json(call, StatusCode::NOT_FOUND, "No summary found."));
+    };
+    let topic = ldb::topic_for_llm(pool, topic_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let focus = focus_for_summary(summary.user_input.as_deref());
+    let (_, hash) = raw_dynamic_content(pool, &topic, course_id, &focus).await?;
+    Ok(call.json(json!({
+        "id": summary.id,
+        "text": summary.summary,
+        "userInput": summary.user_input,
+        "obsolete": summary.raw_hash.as_ref() != Some(&hash),
+        "usage": { "currentCount": current_count, "limit": raw.limit },
+    })))
+}
+
 /// From the point where `find_or_create_summary` has authorized the viewer.
-pub(super) async fn generate(call: &Call, topic_id: i64, root_account_id: i64, me: i64) -> Outcome {
+pub(super) async fn generate(call: &Call, topic_id: i64, course_id: i64, root_account_id: i64, me: i64) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     // `unless !!llm_config_raw && !!llm_config_refined`
     let (Some(raw_cfg), Some(ref_cfg)) = (llm_config(RAW_CONFIG)?, llm_config(REFINED_CONFIG)?) else {
         return Ok(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE));
     };
-    if matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Token(_))) {
-        return Err(Fallback("discussion summary error report token meta"));
-    }
     let Some(topic) = ldb::topic_for_llm(pool, topic_id).await? else {
-        return Err(Fallback("discussion summary topic missing"));
+        return Err(Fallback::NOT_FOUND);
     };
     let use_cedar = crate::routes::groups_collab::feature_enabled(
         call,
@@ -908,18 +963,15 @@ pub(super) async fn generate(call: &Call, topic_id: i64, root_account_id: i64, m
 
     let user_input = call.params.get("userInput").map(str::to_string);
     let focus = focus_for_summary(user_input.as_deref());
-    let enrollments = ldb::active_course_enrollments(pool, topic.context_id).await?;
-    let entries = ldb::active_topic_entries(pool, topic_id).await?;
-    let raw_content = content_for_summary(&topic, &enrollments, &entries);
-    let raw_hash = sha256_hex(active_support_json_object(&[("CONTENT", &raw_content), ("FOCUS", &focus)]).as_bytes());
+    let (raw_content, raw_hash) = raw_dynamic_content(pool, &topic, course_id, &focus).await?;
     let user_uuid = canvas_db::users::profile(pool, me).await?.and_then(|u| u.uuid).unwrap_or_default();
 
     // 1. Fetch or create raw summary
     let raw_summary = if let Some(existing) = ldb::find_matching_summary(pool, topic_id, &raw_cfg.name, &raw_hash, None).await? {
         existing
     } else {
-        let (prompt, opts) = raw_cfg.generate_prompt_and_options(&[("CONTENT", &raw_content), ("FOCUS", &focus)])?;
-        match run_llm_step(call, &raw_cfg, &user_uuid, use_cedar, &prompt, &opts).await? {
+        let subs = [("CONTENT", raw_content.as_str()), ("FOCUS", focus.as_str())];
+        match run_llm_step(call, &raw_cfg, &user_uuid, use_cedar, &subs).await? {
             GenOutcome::Response(resp) => return Ok(resp),
             GenOutcome::Generated { text, input_tokens, output_tokens, generation_time } => {
                 let now = call.ctx.clock.now_naive();
@@ -960,12 +1012,8 @@ pub(super) async fn generate(call: &Call, topic_id: i64, root_account_id: i64, m
     {
         existing
     } else {
-        let (prompt, opts) = ref_cfg.generate_prompt_and_options(&[
-            ("CONTENT", &refined_content),
-            ("FOCUS", &focus),
-            ("LOCALE", pretty),
-        ])?;
-        match run_llm_step(call, &ref_cfg, &user_uuid, use_cedar, &prompt, &opts)
+        let subs = [("CONTENT", refined_content.as_str()), ("FOCUS", focus.as_str()), ("LOCALE", pretty)];
+        match run_llm_step(call, &ref_cfg, &user_uuid, use_cedar, &subs)
             .await
             .map_err(crate::api::Fallback::after_write)?
         {
@@ -1002,14 +1050,7 @@ pub(super) async fn generate(call: &Call, topic_id: i64, root_account_id: i64, m
         ldb::enable_topic_summary(pool, topic_id, now).await?;
     }
 
-    // `current_count = Canvas.redis.get(cache_key).to_i`
-    let day = call.ctx.clock.now().format("%Y%m%d");
-    let cache_key = format!("inst_llm_helper/rate_limit/{user_uuid}/{}/{day}", raw_cfg.name);
-    let current_count: i64 = RedisClient::connect(call.ctx.app.test_mode)
-        .ok()
-        .and_then(|mut r| r.get(&cache_key).ok().flatten())
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
+    let current_count = summary_usage(call, &user_uuid, &raw_cfg).map_err(Fallback::after_write)?;
 
     Ok(call.json(json!({
         "id": refined_summary.id,
@@ -1032,7 +1073,7 @@ pub(super) async fn insight_processing(
     insight_id: i64,
 ) -> Result<(bool, Vec<String>), Fallback> {
     let Some(topic) = ldb::topic_for_llm(pool, topic_id).await? else {
-        return Err(Fallback("discussion_topic#insight missing topic"));
+        return Err(Fallback::NOT_FOUND);
     };
     let entries = ldb::insight_candidate_entries(pool, topic_id, course_id).await?;
     let locale = ldb::course_locale(pool, course_id).await?.unwrap_or_else(|| "en".into());

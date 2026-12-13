@@ -15,8 +15,6 @@ use crate::routes::modules::progression::{evaluate_existing, evaluate_for};
 pub(crate) enum ModuleAction {
     Read,
     Contributed,
-    /// A deleted entry's save: no requirement matches, the progression is only evaluated.
-    Deleted,
 }
 
 impl ModuleAction {
@@ -25,7 +23,6 @@ impl ModuleAction {
         match self {
             ModuleAction::Read => &["must_view"],
             ModuleAction::Contributed => &["must_view", "must_contribute"],
-            ModuleAction::Deleted => &[],
         }
     }
 }

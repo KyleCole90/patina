@@ -68,27 +68,9 @@ fn unreadable_redirect(
     group_id: i64,
     announcement: bool,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let key = &req.ctx.app.cookie_key;
-    let (msg, list) = if announcement {
-        ("You do not have access to the requested announcement.", "announcements")
-    } else {
-        ("You do not have access to the requested discussion.", "discussion_topics")
-    };
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers(key, headers, now);
-    let error = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
-    sess.set(
-        "flash",
-        marshal_hash(vec![
-            ("discard", SessionVal::Array(Vec::new())),
-            ("flashes", marshal_hash(vec![("error", error)])),
-        ]),
-    );
-    let cookie = sess.to_set_cookie(key, now);
-    let mut res =
-        crate::routes::modules::redirect_302(&format!("{base_url}/groups/{group_id}/{list}"), true)?;
-    res.headers_mut().append(header::SET_COOKIE, cookie);
+    let list = if announcement { "announcements" } else { "discussion_topics" };
+    let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/groups/{group_id}/{list}"), true)?;
+    super::pages::flash_unreadable(req, headers, &mut res, announcement);
     Ok(res)
 }
 
@@ -99,28 +81,23 @@ pub(crate) async fn group_topic_show_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_group)?;
-    let (raw_id, non_html) = super::pages::show_id(&raw_id)?;
+    let (raw_id, non_html) = super::pages::show_id(&raw_id, req.html_format)?;
     // `layout: (params[:embed] == "true") ? "mobile_embed" : true`
     let is_mobile_embed = req.params.get("embed") == Some("true");
-    if non_html && (req.ctx.login.is_none() || is_mobile_embed) {
-        return Err(Fallback("discussion_topics#show non-html logged out or embedded"));
+    req.html_format = !non_html;
+    if non_html && req.ctx.login.is_none() {
+        return Err(Fallback::UNAUTHORIZED);
     }
-    let group_id = parse_local_id(&raw_group, "group_id")?;
-    let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    let group_id = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    let topic_id = parse_local_id(&raw_id)?;
     req.ctx.localized = true;
     let shell = if is_mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load(&req).await? };
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
     if non_html {
-        if !ctx.can("read") {
-            return Err(Fallback("discussion_topics#show non-html unauthorized"));
-        }
         // the 406 comes after the read-state writes: nothing it can't render may follow them
         crate::page::error_pages::not_acceptable_unported(&req, &headers, Some(&shell))?;
     }
     if !ctx.can("read") {
-        if is_mobile_embed {
-            return Err(Fallback("discussion_topics#show group mobile_embed unauthorized"));
-        }
         return super::pages::render_group_unauthorized(
             &req,
             &shell,
@@ -140,9 +117,6 @@ pub(crate) async fn group_topic_show_inner(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, "Group", group_id, topic_id, false).await? else {
-        if non_html {
-            return Err(Fallback("discussion_topics#show non-html not found"));
-        }
         return super::pages::group_topic_not_found(&req, &shell, ctx, &headers).await;
     };
     if topic.workflow_state == "deleted" {
@@ -156,9 +130,6 @@ pub(crate) async fn group_topic_show_inner(
                 .await?
                 .ok_or(Fallback("discussion_topics#show group graded topic"))?;
             if a.has_sub_assignments
-                || a.only_visible_to_overrides
-                || a.unlock_at.is_some()
-                || a.lock_at.is_some()
                 || a.course_may_be_concluded
                 || Some(a.context_id) != course_id
             {
@@ -168,38 +139,10 @@ pub(crate) async fn group_topic_show_inner(
         }
         None => None,
     };
-    if topic.is_section_specific || topic.only_visible_to_overrides {
-        return Err(Fallback("discussion_topics#show section/override visibility"));
-    }
-    if topic.group_category_id.is_some() && topic.root_topic_id.is_none() {
-        return Err(Fallback("discussion_topics#show group root topic"));
-    }
-    // an account group's topics have no course root topic or assignment
-    let root = match (topic.root_topic_id, course_id) {
-        (Some(rt), Some(cid)) => {
-            let r = ddb::find_topic(pool, "Course", cid, rt, false)
-                .await?
-                .ok_or(Fallback("discussion_topics#show root topic row"))?;
-            if r.assignment_id != topic.assignment_id || r.is_section_specific || r.only_visible_to_overrides {
-                return Err(Fallback("discussion_topics#show group graded topic"));
-            }
-            Some(r)
-        }
-        _ => None,
-    };
-    if topic.could_be_locked || root.as_ref().is_some_and(|r| r.could_be_locked) {
-        return Err(Fallback("discussion_topics#show module lock"));
-    }
-    let sequence_tag =
-        ddb::find_topic_module_tag(pool, topic.id, topic.root_topic_id, None, None).await?;
-    if sequence_tag.is_some() || req.params.has("module_item_id") {
-        return Err(Fallback("discussion_topics#show group module item"));
-    }
-    let mut topic_ids = vec![topic.id];
-    topic_ids.extend(topic.root_topic_id);
-    if ddb::topics_have_overrides(pool, &topic_ids).await? {
-        return Err(Fallback("group topic overrides"));
-    }
+    let preferred = req.params.get("module_item_id").and_then(|s| s.parse::<i64>().ok());
+    let sequence_tag = ddb::find_topic_module_tag(
+        pool, topic.id, topic.root_topic_id, topic.assignment_id, preferred,
+    ).await?;
 
     let fenv = flag_env(&req, &shell);
     let gscope = GroupScope {
@@ -214,12 +157,13 @@ pub(crate) async fn group_topic_show_inner(
         pool,
         &mut facts,
         &CourseworkScope {
-            discussion_topics: topic_ids.clone(),
+            discussion_topics: vec![topic.id],
             assignments: topic.assignment_id.into_iter().collect(),
             ..Default::default()
         },
     )
     .await?;
+    super::pages::load_topic_modules(&req, &mut facts, me).await?;
     let (can_read, can_attach_topic, topic_admin, course_admin, can_reply, can_update_asg, course_grader) =
         PolicyFlags::new(&req.ctx.app.flags)
         .settle(&fenv, |features| {
@@ -229,7 +173,7 @@ pub(crate) async fn group_topic_show_inner(
             let c = course_id.map(|cid| &facts.courses[&CourseId(cid)]);
             let a = topic.assignment_id.and_then(|aid| facts.coursework.assignments.get(&aid));
             (
-                p.grants(dt, u, "read"),
+                p.grants(dt, u, "read") && p.topic_visible(dt, u),
                 p.grants(dt, u, "attach"),
                 p.grants(dt, u, "read_as_admin"),
                 c.is_some_and(|c| p.grants(c, u, "read_as_admin")),
@@ -245,15 +189,13 @@ pub(crate) async fn group_topic_show_inner(
         && !ctx.can("manage")
         && !ctx.can("read_as_admin")
         && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
-    if !can_read || ann_hidden_by_date {
-        if is_mobile_embed {
-            return Err(Fallback("discussion_topics#show group mobile_embed unauthorized"));
-        }
-        if non_html {
-            // `flash[:error]` is set before `respond_to` raises
-            return Err(Fallback("discussion_topics#show non-html unreadable"));
-        }
-        return unreadable_redirect(&req, &headers, &shell.base_url, group_id, topic.is_announcement());
+    let readable = can_read && !ann_hidden_by_date;
+    if !readable && !non_html {
+        ddb::log_asset_access(
+            pool, me, "Group", group_id, topic.root_account_id, &format!("discussion_topic_{}", topic.id),
+            "topics", "topics", topic.title.as_deref(), ctx.has_membership_row.then_some("GroupMembership"), now,
+        ).await?;
+        return unreadable_redirect(&req, &headers, &shell.base_url, group_id, topic.is_announcement()).map_err(Fallback::after_write);
     }
 
     let course_env = match course_id {
@@ -267,23 +209,8 @@ pub(crate) async fn group_topic_show_inner(
     let course_settings = Settings::parse(course_env.as_ref().and_then(|c| c.settings.as_deref()));
     let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-    if course_settings.truthy("enable_course_paces") && root.is_some() {
-        return Err(Fallback("group topic course paces"));
-    }
-
-    // `@locked` without `can_view` (unlock/delayed post in the future) skips the read state.
-    let future_unlock = |t: &ddb::TopicRow| t.effective_delayed_post_at().is_some_and(|x| x > now);
-    let past_lock = |t: &ddb::TopicRow| t.lock_at.is_some_and(|x| x < now);
-    let (locked_no_view, date_locked) = if topic_admin {
-        (false, future_unlock(&topic) || past_lock(&topic))
-    } else {
-        let own = future_unlock(&topic);
-        let root_no_view = !own
-            && !past_lock(&topic)
-            && !topic.locked
-            && root.as_ref().is_some_and(|r| future_unlock(r));
-        (own || root_no_view, future_unlock(&topic) || past_lock(&topic))
-    };
+    let lock = super::pages::topic_lock(&req, &shell, &facts, topic.id, !topic_admin).await?;
+    let locked_no_view = !readable || (!topic_admin && lock.blocks_view());
 
     let root_target = Target::existing(&fenv, ContextRef::Account(ctx.group.root_account_id)).await?;
     // `Group#feature_enabled?` and `discussion_checkpoints_enabled?` defer to the context
@@ -302,12 +229,20 @@ pub(crate) async fn group_topic_show_inner(
     .await?;
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin)).await?;
 
-    let unfiled_folder_id =
-        canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, 0, now).await?.id;
+    let unfiled_folder_id = if readable {
+        Some(canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, 0, now).await?.id)
+    } else {
+        None
+    };
 
     let existing_part =
         ddb::topic_participants_for_user(pool, &[topic.id], me).await?.into_iter().next();
     let cur_state = existing_part.as_ref().map(|p| p.workflow_state.as_str()).unwrap_or("unread");
+    if let Some(cid) = course_id.filter(|_| !locked_no_view) {
+        super::module_action::topic_module_action(
+            &req.ctx, cid, me, &topic, super::module_action::ModuleAction::Read,
+        ).await?;
+    }
     if cur_state != "read" && !locked_no_view {
         // write-safety: Rails' rerun finds it read (a stream item's `asset_type`
         // is the base class, for announcements too)
@@ -344,16 +279,24 @@ pub(crate) async fn group_topic_show_inner(
         let l = shell.locale.as_str();
         let title = crate::i18n::join_title(l, &[&crate::i18n::t(l, "titles.topic", "Topic", &[]), &topic_title]);
         let active_tab = if topic.is_announcement() { "announcements" } else { "discussions" };
+        let announcement = topic.is_announcement();
         let layout = move |p: Page| {
             let mut p = ctx.page(Page { title: Some(title), instui_topnav: true, ..p });
-            p.js_bundles.insert(0, "discussion_topics_post");
-            p.css_bundles = vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"];
+            if readable {
+                p.js_bundles.insert(0, "discussion_topics_post");
+                p.css_bundles = vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"];
+            } else {
+                p.flash_now.push(("error", super::pages::unreadable_message(announcement).to_owned()));
+            }
             p
         };
         let nf = crate::page::error_pages::NotFound { layout: Some(Box::new(layout)), active_tab: Some(active_tab), ..Default::default() };
-        return crate::page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf)
-            .await
-            .map_err(|f| Fallback::after_write(f.0));
+        let mut response = crate::page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf)
+            .await.map_err(|f| Fallback::after_write(f.0))?;
+        if !readable {
+            super::pages::flash_unreadable(&req, &headers, &mut response, topic.is_announcement());
+        }
+        return Ok(response);
     }
 
     // `asset_string` names the base class: an Announcement is a discussion_topic
@@ -430,6 +373,14 @@ pub(crate) async fn group_topic_show_inner(
     if let Some(dl) = deep_link_val {
         env.insert("discussions_deep_link".into(), dl);
     }
+    if let (Some((kind, id)), Some(cid)) = (sequence_tag, course_id) {
+        env.insert("SEQUENCE".into(), json!({
+            "ASSET_TYPE": if kind == "Assignment" { "Assignment" } else { "Discussion" },
+            "ASSET_ID": id,
+            "COURSE_ID": cid,
+        }));
+    }
+
     // `allows_speed_grader?` and `can_view_speed_grader_link?` (course not concluded)
     if let (Some((aid, a)), Some(cid)) = (&asg, course_id) {
         if a.workflow_state == "published" && course_grader && ddb::course_allows_speed_grader(pool, cid).await? {
@@ -442,7 +393,7 @@ pub(crate) async fn group_topic_show_inner(
 
     // an account doesn't respond to `allow_student_forum_attachments`
     let allow_student_att = course_id.is_some() && course_settings.not_false("allow_student_forum_attachments");
-    let available_for = topic.published() && !topic.locked && !date_locked;
+    let available_for = topic.published() && lock == super::pages::TopicLock::Open;
     let can_attach_entries =
         can_attach_topic || (allow_student_att && ctx.can("post_to_forum") && available_for);
     let disc_checkpoints = fenv.feature_enabled(&course_account_target, "discussion_checkpoints").await?;
@@ -577,10 +528,12 @@ pub(crate) async fn group_topic_show_inner(
     }
 
     let mut head_extra = String::new();
-    let feed = if ctx.has_membership_row {
-        let uuid = ddb::user_group_membership_uuid(pool, group_id, me)
-            .await?
-            .ok_or(Fallback("group membership uuid"))?;
+    let membership_uuid = if ctx.has_membership_row {
+        ddb::user_group_membership_uuid(pool, group_id, me).await?
+    } else {
+        None
+    };
+    let feed = if let Some(uuid) = membership_uuid {
         Some(format!("group_membership_{uuid}"))
     } else if ctx.group.workflow_state == "available" {
         Some(format!("group_{}", ctx.group.uuid))

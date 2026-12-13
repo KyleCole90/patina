@@ -28,6 +28,7 @@ struct State {
     /// Api.paginate may have set Link before serialization raised.
     link: Option<String>,
     page: Option<Box<crate::page::Page>>,
+    committed_page_ctx: Option<Box<crate::ctx::Ctx>>,
     /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
     error_at: Option<crate::page::error_pages::ErrorAt>,
     /// `@context` when the action doesn't take it from the route: `""`
@@ -91,6 +92,12 @@ pub(crate) fn note_team(team: &'static str) {
 
 pub(crate) fn note_link(link: &str) {
     let _ = STATE.try_with(|s| s.borrow_mut().link = Some(link.to_owned()));
+}
+
+/// A web action failed after committing. Keep its existing authentication
+/// for the normal exception template without running request filters again.
+pub(crate) fn note_committed_page(ctx: &crate::ctx::Ctx) {
+    let _ = STATE.try_with(|s| s.borrow_mut().committed_page_ctx = Some(Box::new(ctx.clone())));
 }
 
 /// The first error behind a request's `AFTER_WRITE`.
@@ -297,6 +304,19 @@ pub(crate) async fn respond(app: &AppState, parts: &Parts, body: Body) -> Respon
         .unwrap_or(false);
     tracing::error!(method = %parts.method, path = parts.uri.path(), "500 after a write");
     let api = parts.uri.path().starts_with("/api/");
+    let ctx = STATE.try_with(|s| s.borrow_mut().committed_page_ctx.take()).ok().flatten();
+    let body = if let Some(ctx) = ctx.filter(|_| !api && !bad_request) {
+        let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+        if let Some(raise) = page_raise(parts) {
+            match Box::pin(crate::page::error_pages::committed_error(*ctx, parts, &bytes, raise)).await {
+                Ok(res) => return res,
+                Err(e) => tracing::error!(error = ?e, "rendering error page after a write"),
+            }
+        }
+        Body::from(bytes)
+    } else {
+        body
+    };
     let id = match report(app, parts, body, if bad_request { 400 } else { 500 }).await {
         Ok(id) => id,
         Err(e) => {

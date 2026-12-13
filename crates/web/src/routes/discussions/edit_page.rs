@@ -155,6 +155,71 @@ pub(crate) fn assignment_secure_params_jwt(jwt_key: &str) -> String {
     format!("{signing_input}.{sig}")
 }
 
+pub(super) fn handle_assignment_edit_params(req: &Req, attrs: &mut Map<String, Value>, can_create_asg: bool) {
+    if let Some(title) = req.params.get("title") {
+        attrs.insert("title".into(), json!(title));
+    }
+    let p_due = req.params.get("due_at");
+    let p_pts = req.params.get("points_possible");
+    let p_ag = req.params.get("assignment_group_id");
+    if p_due.is_some() || p_pts.is_some() || p_ag.is_some() {
+        if !attrs.contains_key("assignment") && can_create_asg {
+            attrs.insert("assignment".into(), Value::Object(Map::new()));
+        }
+        if let Some(asg_obj) = attrs.get_mut("assignment").and_then(Value::as_object_mut) {
+            if let Some(d) = p_due {
+                let val = if d.is_empty() || d == "null" {
+                    Value::Null
+                } else {
+                    json!(d)
+                };
+                asg_obj.insert("due_at".into(), val);
+            }
+            if let Some(pts) = p_pts {
+                asg_obj.insert("points_possible".into(), json!(pts));
+            }
+            if let Some(ag) = p_ag {
+                asg_obj.insert("assignment_group_id".into(), json!(ag));
+            }
+        }
+    }
+}
+
+pub(super) async fn grading_periods(
+    req: &Req,
+    shell: &Shell,
+    course_id: i64,
+    course: Option<&CourseShell>,
+) -> Result<Option<Vec<Value>>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let term_id = ddb::course_enrollment_term_id(pool, course_id).await?;
+    if !ddb::course_has_grading_periods(pool, course_id, term_id).await? {
+        return Ok(None);
+    }
+    // A group uses its parent course for GradingPeriod.json_for.
+    let parent;
+    let ctx = match course {
+        Some(ctx) => ctx,
+        None => {
+            let opts = LoadOpts { defer_badge: true, ..LoadOpts::default() };
+            parent = CourseShell::load_opts(req, shell, course_id, &["read", "manage"], opts).await?;
+            &parent
+        }
+    };
+    let (group, rows) =
+        canvas_db::gradebook_rows::course_grading_periods(pool, course_id, term_id.unwrap_or(0)).await?;
+    let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
+        pool,
+        &flag_env(req, shell),
+        shell,
+        ctx,
+        group.as_ref(),
+        &rows,
+        req.ctx.clock.now_naive(),
+    ).await?;
+    Ok(Some(periods))
+}
+
 /// Shared implementation for `DiscussionTopicsController#new` (`raw_id: None`)
 /// and `#edit` (`raw_id: Some(id)`).
 pub(crate) async fn course_topic_edit_or_new_inner(
@@ -168,12 +233,19 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         crate::api::format::segment(id)?;
     }
     let is_mobile_embed = req.params.get("embed") == Some("true");
-    let course_id = parse_local_id(&raw_course, "course_id")?;
+    let course_id = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     let topic_id = match raw_id {
-        Some(ref s) => Some(parse_local_id(s, "topic_id")?),
+        Some(ref s) => Some(parse_local_id(s)?),
         None => None,
     };
 
+    if req.ctx.login.is_none() {
+        if !req.html_format {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie);
+    }
     req.ctx.localized = true;
     let shell = if is_mobile_embed {
         Shell::load_allow_embed(&req).await?
@@ -183,7 +255,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, EDIT_EXTRA_RIGHTS, opts).await?;
     if !ctx.can("read") {
-        return super::pages::render_course_unauthorized(
+        return super::pages::course_denied(
             &req,
             &shell,
             ctx,
@@ -216,7 +288,10 @@ pub(crate) async fn course_topic_edit_or_new_inner(
                 return super::pages::course_topic_not_found(&req, &shell, ctx, &headers, false).await;
             };
             if t.root_topic_id.is_some() && t.group_category_id.is_some() {
-                return Err(Fallback("discussion_topics#edit root_topic redirect"));
+                // The redirect assumes a Group. A Course has no context_id.
+                let env = super::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+                crate::after_write::note_page(Page { env, instui_topnav: true, ..Page::default() });
+                return Err(Fallback::raised("NoMethodError", "undefined method 'context_id' for an instance of Course".into()));
             }
             Some(t)
         }
@@ -265,26 +340,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         "default_due_time",
     )
     .filter(|t| !t.is_empty());
-    let term_id = ddb::course_enrollment_term_id(pool, course_id).await?;
-    let has_grading_periods = ddb::course_has_grading_periods(pool, course_id, term_id).await?;
-    // `GradingPeriod.json_for(@context, @current_user)`
-    let active_grading_periods = if has_grading_periods {
-        let (gp_group, gp_rows) =
-            canvas_db::gradebook_rows::course_grading_periods(pool, course_id, term_id.unwrap_or(0)).await?;
-        let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
-            pool,
-            &fenv,
-            &shell,
-            &ctx,
-            gp_group.as_ref(),
-            &gp_rows,
-            req.ctx.clock.now_naive(),
-        )
-        .await?;
-        Some(periods)
-    } else {
-        None
-    };
+    let active_grading_periods = grading_periods(&req, &shell, course_id, Some(&ctx)).await?;
     let sis = SisAssignmentSettings::load(
         fenv.feature_enabled(&account_target, "new_sis_integrations").await?,
         &account_chain,
@@ -292,12 +348,6 @@ pub(crate) async fn course_topic_edit_or_new_inner(
 
     // Check authorization (`:create` for new, `:update` for existing) and `visible_for?`
     let (can_action, can_attach, is_visible) = if let Some(ref topic) = existing_topic {
-        if topic.is_section_specific || topic.only_visible_to_overrides {
-            // Section-specific visibility check — safe for managers/admins/author
-            if topic.user_id != Some(me) && !ctx.can("manage") && !ctx.can("read_as_admin") {
-                return Err(Fallback("discussion_topics#edit section/override visibility"));
-            }
-        }
         let gscope = GroupScope {
             users: vec![UserId(me)],
             accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
@@ -316,21 +366,14 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         )
         .await?;
         let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-        let (cu, ca) = pflags
+        let (cu, ca, vis) = pflags
             .settle(&fenv, |fl| {
                 let p = Policy::new(&facts, fl, now);
                 let dt = &facts.coursework.discussion_topics[&topic.id];
-                (p.grants(dt, Some(UserId(me)), "update"), p.grants(dt, Some(UserId(me)), "attach"))
+                let user = Some(UserId(me));
+                (p.grants(dt, user, "update"), p.grants(dt, user, "attach"), p.topic_visible(dt, user))
             })
             .await?;
-        let vis = topic.user_id == Some(me)
-            || ctx.can("manage")
-            || ctx.can("read_as_admin")
-            || (if topic.is_announcement() {
-                ctx.can("read_announcements")
-            } else {
-                ctx.can("read_forum")
-            } && topic.published());
         (cu, ca, vis)
     } else {
         // Unsaved new topic policy (`DiscussionTopic#set_policy` + `Announcement#set_policy`)
@@ -358,7 +401,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
 
     if !can_action || !is_visible {
         let env = super::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
-        return super::pages::render_course_unauthorized(
+        return super::pages::course_denied(
             &req,
             &shell,
             ctx,
@@ -373,9 +416,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     }
 
     // (read before the write below) `user_is_admin? || account_membership_allows || !visibility_limited_to_course_sections?`
-    let limited = ddb::course_visibility_limited_to_sections(pool, course_id, me)
-        .await?
-        .ok_or(Fallback("discussion_topics#edit temporary enrollment"))?;
+    let limited = ddb::course_visibility_limited_to_sections(pool, course_id, me).await?;
 
     // Side effect: `@context.try(:require_assignment_group) unless @topic.is_announcement`
     if !is_announcement {
@@ -436,6 +477,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     );
 
     let course_published = course_env.workflow_state == "available";
+    let mut assignment_unlocked = false;
     let mut attrs: Map<String, Value> = if let Some(ref topic) = existing_topic {
         let drows = DiscussionRows::load(
             pool,
@@ -465,10 +507,14 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             load_groups(pool, &gs).await?
         };
         load_coursework(pool, &mut facts, &cw).await?;
-        if topic.could_be_locked {
+        if topic.could_be_locked || topic.assignment_id.is_some() {
+            let mut items = vec![("DiscussionTopic", topic.id)];
+            if let Some(aid) = topic.assignment_id {
+                items.push(("Assignment", aid));
+            }
             facts.wiki.module_locks = canvas_policy::module_lock::load_module_locks(
                 pool,
-                &[("DiscussionTopic", topic.id)],
+                &items,
                 &[UserId(me)],
             )
             .await?;
@@ -508,72 +554,19 @@ pub(crate) async fn course_topic_edit_or_new_inner(
                     .discussion_topic_api_json(topic.id, &targs)
                     .map_err(|e| Fallback(e.0))?;
                 let ovs_json = if let Some(aid) = topic.assignment_id {
-                    let mod_ids: Vec<i64> = drows
-                        .assignments
-                        .module_tags
-                        .get(&("Assignment".to_string(), aid))
-                        .map(|tags| tags.iter().map(|t| t.context_module_id).collect())
-                        .unwrap_or_default();
-                    let active_ovs: Vec<_> = drows
-                        .assignments
-                        .overrides
-                        .iter()
-                        .filter(|o| {
-                            o.workflow_state == "active"
-                                && (o.assignment_id == Some(aid)
-                                    || o.context_module_id
-                                        .is_some_and(|mid| mod_ids.contains(&mid)))
-                        })
-                        .collect();
-                    if active_ovs.is_empty() {
-                        Some(vec![])
-                    } else if ctx.can("read_as_admin") {
-                        let current_enrolled_users: std::collections::HashSet<i64> = facts
-                            .coursework
-                            .cw_enrollments
-                            .iter()
-                            .filter(|e| {
-                                e.course_id == CourseId(course_id)
-                                    && matches!(
-                                        e.workflow_state.as_str(),
-                                        "active" | "invited" | "creation_pending"
-                                    )
-                                    && vis_sec_ids
-                                        .as_ref()
-                                        .is_none_or(|secs| secs.contains(&e.course_section_id))
-                            })
-                            .map(|e| e.user_id.0)
-                            .collect();
-                        let filtered: Vec<_> = active_ovs
-                            .into_iter()
-                            .filter(|o| match o.set_type.as_deref() {
-                                Some("CourseSection") => vis_sec_ids
-                                    .as_ref()
-                                    .is_none_or(|secs| o.set_id.is_some_and(|s| secs.contains(&s))),
-                                Some("Group" | "Noop" | "Course") => true,
-                                Some("ADHOC") => drows
-                                    .assignments
-                                    .override_students
-                                    .get(&o.id)
-                                    .is_some_and(|us| {
-                                        us.iter().any(|u| current_enrolled_users.contains(u))
-                                    }),
-                                _ => false,
-                            })
-                            .collect();
-                        let av = AssignmentView {
-                            view: &v,
-                            rows: &drows.assignments,
-                            encryption_key: enc_key,
-                            jwt_key,
-                        };
-                        Some(
-                            av.assignment_overrides_json(&filtered)
-                                .map_err(|e| Fallback(e.0))?,
-                        )
-                    } else {
-                        return Err(Fallback("discussion_topics#edit assignment_overrides non-admin"));
-                    }
+                    let viewer = Some(UserId(me));
+                    assignment_unlocked = facts.coursework.assignments.get(&aid).is_some_and(|a| {
+                        !p.assignment_locked_for(a, viewer, true)
+                    });
+                    let av = AssignmentView {
+                        view: &v,
+                        rows: &drows.assignments,
+                        encryption_key: enc_key,
+                        jwt_key,
+                    };
+                    let overrides = av.overrides_for_viewer(aid, me)
+                        .ok_or(Fallback("discussion_topics#edit assignment_overrides observer"))?;
+                    Some(av.assignment_overrides_json(&overrides).map_err(|e| Fallback(e.0))?)
                 } else {
                     None
                 };
@@ -585,6 +578,11 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         obj.insert("has_threaded_replies".into(), json!(has_threaded));
 
         if let Some(aid) = topic.assignment_id {
+            if assignment_unlocked && !ctx.can("read_as_admin") {
+                assignment_unlocked = crate::routes::modules::progression::item_locked(
+                    &req.ctx, &facts.wiki.module_locks, "Assignment", aid, me, true,
+                ).await?.is_none();
+            }
             let has_subs = ddb::assignment_has_student_submissions(pool, aid).await?;
             if let Some(asg_obj) = obj.get_mut("assignment").and_then(Value::as_object_mut) {
                 asg_obj.insert(
@@ -611,34 +609,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     attrs.insert("can_group".into(), json!(can_group));
     attrs.insert("course_published".into(), json!(course_published));
 
-    // `handle_assignment_edit_params(hash[:ATTRIBUTES])`
-    if let Some(title) = req.params.get("title") {
-        attrs.insert("title".into(), json!(title));
-    }
-    let p_due = req.params.get("due_at");
-    let p_pts = req.params.get("points_possible");
-    let p_ag = req.params.get("assignment_group_id");
-    if p_due.is_some() || p_pts.is_some() || p_ag.is_some() {
-        if !attrs.contains_key("assignment") && can_create_asg {
-            attrs.insert("assignment".into(), Value::Object(Map::new()));
-        }
-        if let Some(asg_obj) = attrs.get_mut("assignment").and_then(Value::as_object_mut) {
-            if let Some(d) = p_due {
-                let val = if d.is_empty() || d == "null" {
-                    Value::Null
-                } else {
-                    json!(d)
-                };
-                asg_obj.insert("due_at".into(), val);
-            }
-            if let Some(pts) = p_pts {
-                asg_obj.insert("points_possible".into(), json!(pts));
-            }
-            if let Some(ag) = p_ag {
-                asg_obj.insert("assignment_group_id".into(), json!(ag));
-            }
-        }
-    }
+    handle_assignment_edit_params(&req, &mut attrs, can_create_asg);
     hash.insert("ATTRIBUTES".into(), Value::Object(attrs));
 
     let is_anonymous = existing_topic.as_ref().is_some_and(|t| t.anonymous());
@@ -689,11 +660,8 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         .and_then(|v| v.get("sis_name").and_then(|x| x.as_str()).map(str::to_string))
         .unwrap_or_else(|| "SIS".to_string());
 
-    let query_suffix = req
-        .fullpath
-        .split_once('?')
-        .map(|(_, q)| format!("?{q}"))
-        .unwrap_or_default();
+    let query = req.params.to_query(&[]);
+    let query_suffix = if query.is_empty() { query } else { format!("?{query}") };
     let cancel_to = if let Some(ref t) = existing_topic {
         if t.is_announcement() {
             format!("{}/courses/{course_id}/announcements/{}{query_suffix}", shell.base_url, t.id)
@@ -740,7 +708,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     env.insert("GROUP_CATEGORIES".into(), Value::Array(group_categories));
     env.insert("ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(), json!(assign_to_tags));
     env.insert("CAN_MANAGE_DIFFERENTIATION_TAGS".into(), json!(can_manage_tags));
-    env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(active_grading_periods.is_some()));
     env.insert("ANNOUNCEMENTS_LOCKED".into(), json!(lock_all_ann || homeroom));
     env.insert(
         "CREATE_ANNOUNCEMENTS_UNLOCKED".into(),
@@ -935,20 +903,14 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     .await?;
     // `ConditionalRelease::Service.env_for(context, user, assignment: @topic.assignment)`:
     // the assignment's attributes lead the env when it isn't locked for the editor
-    if let (Some(aid), Some(Value::Object(cyoe))) = (asg_id, env.get("CONDITIONAL_RELEASE_ENV").cloned()) {
-        if !ctx.can("read_as_admin") {
-            return Err(Fallback("discussion_topics#edit conditional release assignment"));
-        }
-        let a = ddb::cr_assignment_attributes_row(pool, aid)
-            .await?
-            .ok_or(Fallback("discussion_topics#edit conditional release assignment"))?;
-        // `grading_scheme` of a custom grading standard isn't ported
-        if a.grading_standard_id.is_some()
-            || ddb::course_grading_standard_id(pool, course_id).await?.is_some()
-            || canvas_db::assignments_store::account_chain_has_default_grading_standard(pool, &account_ids).await?
-        {
-            return Err(Fallback("discussion_topics#edit conditional release assignment"));
-        }
+    if let (Some(aid), Some(Value::Object(cyoe))) = (
+        asg_id.filter(|_| assignment_unlocked), env.get("CONDITIONAL_RELEASE_ENV").cloned(),
+    ) {
+        use canvas_db::submissions_grading as grading;
+        let a = ddb::cr_assignment_attributes_row(pool, aid).await?.ok_or(Fallback::NOT_FOUND)?;
+        let assignment = grading::load_grading_assignment(pool, aid).await?.ok_or(Fallback::NOT_FOUND)?;
+        let course = grading::load_grading_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let scheme = grading::resolve_grading_standard_or_default(pool, &assignment, &course, now).await?;
         let mut m = Map::new();
         m.insert(
             "assignment".into(),
@@ -959,9 +921,10 @@ pub(crate) async fn course_topic_edit_or_new_inner(
                 "points_possible": a.points_possible,
                 "grading_type": a.grading_type,
                 "submission_types": a.submission_types,
-                "grading_scheme": DEFAULT_GRADING_SCHEME
-                    .iter()
-                    .map(|(label, bound)| ((*label).to_string(), json!(bound)))
+                // GradingStandardData stores bounds in millionths.
+                "grading_scheme": scheme.ordered_scheme
+                    .into_iter()
+                    .map(|(label, bound)| (label, json!(bound as f64 / 1_000_000.0)))
                     .collect::<Map<String, Value>>(),
             }),
         );
@@ -1010,6 +973,27 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         (false, false) => crate::i18n::t(l, "title.edit_topic", "Edit Discussion Topic", &[]),
     };
 
+    // respond_to can choose HTML via */* while js_env still sees the
+    // original JSON XHR format.
+    if !req.html_format && !crate::api::format::negotiated_accept(&headers)
+        .is_some_and(crate::api::format::browser_like_accept)
+    {
+        let shell_ref = &shell;
+        let layout = move |p: Page| {
+            let mut p = ctx.page_k5_mode(shell_ref, Page { title: Some(page_title), instui_topnav: true, ..p });
+            p.js_bundles.insert(0, "discussion_topic_edit_v2");
+            p.css_bundles = vec!["discussions_index", "learning_outcomes", "conditional_release_editor"];
+            p
+        };
+        let nf = page::error_pages::NotFound {
+            layout: Some(Box::new(layout)),
+            active_tab: (!active_tab.is_empty()).then_some(active_tab),
+            ..Default::default()
+        };
+        return page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf)
+            .await
+            .map_err(Fallback::after_write);
+    }
     let page = ctx.page_k5_mode(
         &shell,
         Page {
@@ -1032,24 +1016,8 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             ..Page::default()
         },
     );
-    page::render(&req, &shell, page).await
+    super::pages::render_editor(&req, &shell, page, &headers).await
 }
-
-/// `GradingStandard.default_grading_standard` (`Canvas::Plugin` default scheme).
-const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
-    ("A", 0.94),
-    ("A-", 0.9),
-    ("B+", 0.87),
-    ("B", 0.84),
-    ("B-", 0.8),
-    ("C+", 0.77),
-    ("C", 0.74),
-    ("C-", 0.7),
-    ("D+", 0.67),
-    ("D", 0.64),
-    ("D-", 0.61),
-    ("F", 0.0),
-];
 
 pub(crate) fn parse_mc_restrictions(raw: Option<&str>) -> Map<String, Value> {
     let mut out = Map::new();

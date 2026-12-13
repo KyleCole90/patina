@@ -2145,13 +2145,12 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
         user_ids_can_see,
         attachment,
         times,
-        false,
+        None,
     )
 }
 
-/// `build_topic_stream_item_yaml_ext`; `updated` leads with `context_id`,
-/// `unlock_at` and `lock_at`, the attributes a REST update reads before the
-/// save, which `attributes` then lists first.
+/// A REST save leads with the attributes the controller and callbacks
+/// have already touched. The remaining keys follow database column order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_topic_stream_item_yaml_keyed(
     topic: &gdisc::DiscussionTopicFullRow,
@@ -2162,7 +2161,7 @@ pub(crate) fn build_topic_stream_item_yaml_keyed(
     user_ids_can_see: Option<&[i64]>,
     attachment: Option<(i64, Option<&str>)>,
     times: StreamTimes<'_>,
-    updated: bool,
+    update: Option<&crate::api::Params>,
 ) -> String {
     // An assignment save touches these before serializing its topic.
     const ASSIGNMENT: &[&str] = &[
@@ -2170,13 +2169,67 @@ pub(crate) fn build_topic_stream_item_yaml_keyed(
         "reply_to_entry_required_count", "context_type", "context_code", "discussion_type",
         "old_assignment_id", "lock_at", "delayed_post_at", "unlock_at", "edited_at",
     ];
-    let leading: &[&str] = match (times, updated) {
-        (StreamTimes::Assignment, _) => ASSIGNMENT,
-        (_, true) => &["context_id", "unlock_at", "lock_at"],
-        _ => &[],
+    let leading = match (times, update) {
+        (StreamTimes::Assignment, _) => ASSIGNMENT.to_vec(),
+        (_, Some(params)) => update_leading(topic.is_announcement(), params),
+        _ => Vec::new(),
     };
     topic_stream_yaml_ordered(topic, extra, total_root_entries, entries, context_short_name,
-        user_ids_can_see, attachment, times, leading)
+        user_ids_can_see, attachment, times, &leading)
+}
+
+/// The attributes a REST topic update touches before its save, in the
+/// order `attributes` lists them.
+fn update_leading(announcement: bool, params: &crate::api::Params) -> Vec<&'static str> {
+    let changed_sections = params.has("specific_sections");
+    let changed_lock = announcement && params.has("lock_at");
+    let activated = announcement
+        && !params.has("title")
+        && !params.has("message")
+        && (params.has("delayed_post_at") || params.has("unlock_at"));
+    let mut lead = vec!["context_id"];
+    if changed_sections {
+        lead.push("is_section_specific");
+    }
+    if announcement {
+        lead.push("editor_id");
+    }
+    if changed_lock {
+        lead.push("lock_at");
+    }
+    lead.push("unlock_at");
+    if announcement {
+        lead.push("delayed_post_at");
+    }
+    if activated {
+        lead.extend(["workflow_state", "locked"]);
+    }
+    if !changed_lock {
+        lead.push("lock_at");
+    }
+    if activated {
+        lead.push("reply_to_entry_required_count");
+    }
+    if announcement && !activated {
+        if changed_lock {
+            lead.extend(["workflow_state", "locked"]);
+        }
+        if params.has("title") {
+            lead.push("title");
+        }
+        if params.has("message") {
+            lead.push("message");
+        }
+        if !changed_lock {
+            lead.push("workflow_state");
+        }
+        lead.extend(["reply_to_entry_required_count", "context_code", "discussion_type", "message",
+            "assignment_id", "edited_at", "context_type", "title", "id"]);
+    }
+    // a key listed twice keeps its first position
+    let mut seen = std::collections::HashSet::new();
+    lead.retain(|k| seen.insert(*k));
+    lead
 }
 
 /// Active Record emits attributes accessed before the save first, then
@@ -3007,7 +3060,7 @@ async fn create_discussion_entry_as(
             root_topic_id: topic.root_topic_id,
             user_id: req.user_id,
             root_account_id: topic.root_account_id,
-            message: &cleaned_message,
+            message: Some(&cleaned_message),
             parent_id: parent_entry_id,
             root_entry_id,
             depth,

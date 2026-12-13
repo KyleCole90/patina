@@ -8,7 +8,6 @@ use canvas_db::discussions_uploads as du;
 use canvas_db::files_store as fdb;
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_wave7 as gw7;
-use canvas_db::graphql_wave10 as gw10;
 use canvas_db::graphql_w12_writes as gw12;
 use canvas_db::submissions_grading as sg;
 use canvas_policy::coursework_facts::{CourseworkScope, DiscussionEntry as PolicyEntry};
@@ -35,7 +34,7 @@ pub(crate) async fn create_entry(
     me: i64,
     upload: Option<UploadedFile>,
 ) -> Outcome {
-    let raw = call.params.get("message").unwrap_or("");
+    let raw = call.params.get("message");
     let (entry_id, has_mentions) = match save_entry(call, ctx, topic_id, parent, me, upload, raw).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
@@ -75,17 +74,14 @@ pub(crate) async fn save_entry(
     parent: Option<Parent>,
     me: i64,
     upload: Option<UploadedFile>,
-    raw: &str,
+    raw: Option<&str>,
 ) -> Result<Result<(i64, bool), axum::response::Response>, Fallback> {
-    if call.params.has("attachment") {
-        return Err(Fallback("discussion_entry#add_entry attachment"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     // stream items serialize times in the request's `Time.zone`
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let Some(topic) = gdisc::find_topic(pool, topic_id).await? else {
-        return Err(Fallback("discussion_entry#add_entry topic row"));
+        return Err(Fallback::NOT_FOUND);
     };
 
     // `authorized_action(@entry, @current_user, :create)` on the unsaved entry
@@ -122,26 +118,62 @@ pub(crate) async fn save_entry(
         return Ok(Err(unauthorized(call)));
     }
 
-    let disc_type = topic.discussion_type.as_deref().unwrap_or("not_threaded");
-    if disc_type == "flat" || (disc_type != "threaded" && parent.is_some()) {
-        return Err(Fallback("discussion_entry#add_entry topic discussion_type"));
-    }
-    let (root_entry_id, depth) = match &parent {
-        Some(p) => {
-            let Some((pid, proot, pdepth)) = gw7::find_entry_for_parent(pool, topic.id, p.id).await? else {
-                return Err(Fallback("discussion_entry#add_reply parent row"));
-            };
-            let d = pdepth.unwrap_or(0) + 1;
-            (Some(proot.unwrap_or(pid)), d)
+    // An ungraded entry checks the user's existing usage, not the
+    // incoming file size. Rails skips the check for files of at most 1 KiB.
+    let invalid_upload = if call.ctx.api {
+        use crate::api::Param;
+        match call.params.value("attachment") {
+            None | Some(Param::Null | Param::Bool(false)) => None,
+            Some(v @ (Param::Bool(true) | Param::Num(_))) => return Err(Fallback::no_method_on("empty?", v)),
+            Some(v) if !can_attach || v.blank() => None,
+            Some(v @ Param::Hash(_)) if assignment_id.is_none() => return Err(Fallback::no_method_on("size", v)),
+            Some(v) => Some(v),
         }
-        None => (None, 1),
+    } else {
+        super::entries::entry_upload(call)?
     };
+    let upload = match upload.filter(|f| !f.bytes.is_empty() && can_attach) {
+        Some(f) => {
+            if assignment_id.is_none() && f.bytes.len() > 1024 {
+                let site_admin = crate::site_admin::id(&call.ctx).await?;
+                let (quota, used) = fdb::get_quota(pool, "User", me, Some(site_admin)).await?;
+                if used > quota {
+                    return Ok(Err(call.enc.render(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "errors": { "base": "User storage quota exceeded" } }),
+                    )));
+                }
+            }
+            Some(plan_upload(call, f)?)
+        }
+        None => None,
+    };
+
+    // The model sets depth before validation. Only after validation does
+    // infer_root_entry_id drop the parent (flat) or collapse it to its root.
+    let mut parent_id = parent.map(|p| p.id);
+    let parent = match parent_id {
+        Some(id) => gdisc::find_entry(pool, id).await?,
+        None => None,
+    };
+    let depth = parent.as_ref().and_then(|p| p.depth).unwrap_or(0).saturating_add(1);
+    let disc_type = topic.discussion_type.as_deref().unwrap_or("not_threaded");
+    if disc_type == "flat" {
+        parent_id = None;
+    } else if parent_id.is_some() && disc_type != "threaded"
+        && !canvas_db::discussions_store::topic_has_threaded_replies(pool, topic.id).await?
+    {
+        parent_id = parent.as_ref().map(|p| p.root_entry_id.unwrap_or(p.id));
+    }
+    let root_entry_id = parent_id.and_then(|_| parent.as_ref().map(|p| p.root_entry_id.unwrap_or(p.id)));
 
     // `process_incoming_html_content`, then `DiscussionEntry`'s sanitize on save, which
     // strips `id` attributes (except `a.instructure_inline_media_comment`);
     // `parse_and_create_mentions` scans `[data-mention]`.
     let (message, message_too_long) =
-        super::topics::sanitize_entry_message_html(call, raw, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?;
+        super::topics::sanitize_entry_message_html(
+            call, raw.unwrap_or_default(), !call.ctx.api && super::entries::plaintext_entry(call),
+        ).await?;
     // the model's validations fail the save: `render json: @entry.errors`
     let mut model_errors = serde_json::Map::new();
     if message_too_long {
@@ -156,6 +188,12 @@ pub(crate) async fn save_entry(
                 "type": "Maximum entry depth reached",
             }]),
         );
+    }
+    if parent.as_ref().is_some_and(|p| p.discussion_topic_id != Some(topic.id)) {
+        let msg = "Parent entry must belong to the same discussion topic";
+        model_errors.insert("parent_id".into(), serde_json::json!([{
+            "attribute": "parent_id", "message": msg, "type": msg
+        }]));
     }
     if !model_errors.is_empty() {
         return Ok(Err(call.enc.render(
@@ -188,9 +226,8 @@ pub(crate) async fn save_entry(
     )
     .await?;
 
-    // Graded topics: students with an active `discussion_topic` submission only sync
-    // `attachment_ids`; a first submission (`ensure_submission`) isn't ported.
-    let mut graded_sub: Option<(i64, Option<String>)> = None;
+    // Only the first entry submits. Later saves synchronize attachments.
+    let mut graded_sub = None;
     let mut first_submission: Option<i64> = None;
     if let Some(aid) = assignment_id {
         if gdisc::assignment_has_lti_asset_processors(pool, aid).await? {
@@ -214,20 +251,14 @@ pub(crate) async fn save_entry(
                 return Err(Fallback("discussion_entry#add_entry graded topic"));
             }
             match gw7::find_active_submission_for_user(pool, aid, me).await? {
-                Some((sid, Some(st), ws, att)) if st == "discussion_topic" && ws != "unsubmitted" => {
-                    graded_sub = Some((sid, att));
+                Some((sid, Some(st), ws, _)) if st == "discussion_topic" && ws != "unsubmitted" => {
+                    graded_sub = Some(sid);
                 }
                 // `ensure_particular_submission`: the first entry submits.
                 _ => {
-                    if gw12::user_entry_stats(pool, topic.id, me).await?.1 {
-                        return Err(Fallback("discussion_entry#add_entry graded topic attachments"));
-                    }
-                    let meta = sg::load_assignment_submit_meta(pool, aid)
-                        .await?
-                        .ok_or(Fallback("discussion_entry#add_entry graded topic"))?;
-                    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
-                        return Err(Fallback("discussion_entry#add_entry graded topic plagiarism"));
-                    }
+                    canvas_db::module_events::collect(sg::submit_homework_precheck(pool, aid, me, now))
+                        .await.0.map_err(|_| Fallback("discussion_entry#add_entry graded topic submit_homework"))?;
+                    crate::routes::submissions::sub_encryption_key(call)?;
                     first_submission = Some(aid);
                 }
             }
@@ -271,68 +302,11 @@ pub(crate) async fn save_entry(
         },
     )
     .await?;
-    if canvas_db::discussions_store::find_materialized_view(pool, topic.id).await?.is_none() {
-        return Err(Fallback("discussion_entry#add_entry missing materialized view"));
-    }
-
-    // `DiscussionEntry#create_stream_item` for a top-level entry on a recent topic
-    let (course, group) = match ctx {
-        ResolvedContext::Course(c) => (gdisc::find_course_meta(pool, c.id).await?, None),
-        ResolvedContext::Group(g) => (
-            if g.context_type == "Course" { gdisc::find_course_meta(pool, g.context_id).await? } else { None },
-            gdisc::find_group_context(pool, g.id).await?,
-        ),
-    };
-    let stream_recipients: Option<Vec<i64>> = if root_entry_id.is_none() {
-        if topic.workflow_state != "active"
-            || (now - topic.created_at).num_days() >= 14
-            || topic.delayed_post_at.is_some_and(|d| d > now)
-            || topic.unlock_at.is_some_and(|d| d > now)
-            || topic.lock_at.is_some_and(|d| d < now)
-            || gw7::has_active_overrides_for_topic(pool, topic.id).await?
-        {
-            return Err(Fallback("discussion_entry#add_entry complex stream item"));
-        }
-        let mut recips = match ctx {
-            ResolvedContext::Course(_) => {
-                let c = course.as_ref().ok_or(Fallback::NOT_FOUND)?;
-                if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
-                    return Err(Fallback("discussion_entry#add_entry inactive course stream"));
-                }
-                let base = gw7::active_course_participant_ids(pool, c.id, now).await?;
-                if topic.is_section_specific {
-                    let sids = gw7::topic_section_visibility_ids(pool, topic.id).await?;
-                    gw10::filter_users_with_section_visibility(pool, c.id, &sids, &base).await?
-                } else {
-                    base
-                }
-            }
-            ResolvedContext::Group(_) => {
-                let g = group.as_ref().ok_or(Fallback("discussion_entry#add_entry group row"))?;
-                if topic.is_section_specific || g.workflow_state != "available" {
-                    return Err(Fallback("discussion_entry#add_entry complex stream item"));
-                }
-                if let Some(c) = &course {
-                    if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
-                        return Err(Fallback("discussion_entry#add_entry inactive course stream"));
-                    }
-                }
-                gw7::active_group_participant_ids(pool, g.id, course.as_ref().map(|c| c.id), now).await?
-            }
-        };
-        recips.extend(topic.user_id);
-        recips.sort_unstable();
-        recips.dedup();
-        Some(recips)
+    let stream_recipients = if root_entry_id.is_none() {
+        Some(super::topic_stream::entry_recipients(pool, ctx, &topic, me, now).await?)
     } else {
         None
     };
-    // `has_attachment`: a non-empty file the user may `:attach`
-    let upload = match upload.filter(|f| !f.bytes.is_empty() && can_attach) {
-        Some(f) => Some(plan_upload(call, f, assignment_id)?),
-        None => None,
-    };
-
     let entry_id = gw7::insert_discussion_entry(
         pool,
         &gw7::CreateEntryInput {
@@ -340,8 +314,8 @@ pub(crate) async fn save_entry(
             root_topic_id: topic.root_topic_id,
             user_id: me,
             root_account_id: topic.root_account_id,
-            message: &message,
-            parent_id: parent.as_ref().map(|p| p.id),
+            message: raw.map(|_| message.as_str()),
+            parent_id,
             root_entry_id,
             depth,
             attachment_id: None,
@@ -351,7 +325,25 @@ pub(crate) async fn save_entry(
             now,
         },
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        // insert_discussion_entry rolled back its transaction. The normal
+        // controller rescue runs before respond_to sets the JSON format.
+        if !call.ctx.api {
+            use crate::page::error_pages::ErrorAt;
+            crate::after_write::note_error_at(ErrorAt {
+                before_format: true,
+                ..ErrorAt::new(ctx.context_type(), ctx.id(), None)
+            });
+        }
+        let error = crate::api::raised::db_err(e);
+        if error.0 == Fallback::AFTER_WRITE.0 {
+            // write-safety: the failed INSERT rolled back. Render the error locally.
+            Fallback::RAISED
+        } else {
+            error
+        }
+    })?;
     associations.apply(&ucreq, entry_id).await?;
     if !mentioned_user_ids.is_empty() {
         gw7::insert_mentions(pool, entry_id, &mentioned_user_ids, topic.root_account_id, now).await?;
@@ -371,11 +363,15 @@ pub(crate) async fn save_entry(
         now,
     )
     .await?;
-    if let Some((sid, att)) = graded_sub {
-        gw7::sync_discussion_submission_attachments(pool, topic.id, me, sid, att.as_deref(), now).await?;
-    }
+    // DiscussionEntry registers its materialized view callback before
+    // ensure_submission registers Submission's after-save jobs.
+    enqueue_create_materialized_view(pool, topic.id, now).await?;
     if let Some(aid) = first_submission {
-        submit_first_entry(call, topic.id, topic.context_id, aid, me, now).await.map_err(crate::api::Fallback::after_write)?;
+        graded_sub = Some(submit_first_entry(call, topic.id, topic.context_id, aid, me, now)
+            .await.map_err(Fallback::after_write)?);
+    }
+    if let Some(sid) = graded_sub {
+        sync_entry_attachments(pool, topic.id, me, sid, topic.root_account_id, now).await?;
     }
     if let Some(course_id) = module_course.filter(|_| !module_tags.is_empty()) {
         super::module_action::context_module_action(
@@ -399,7 +395,7 @@ pub(crate) async fn save_entry(
         };
         let short_name = match ctx {
             ResolvedContext::Course(_) => course_code.as_deref().unwrap_or(""),
-            ResolvedContext::Group(_) => group.as_ref().and_then(|g| g.name.as_deref()).unwrap_or(""),
+            ResolvedContext::Group(g) => g.name.as_deref().unwrap_or(""),
         };
         let can_see = if topic.require_initial_post {
             let cid = matches!(ctx, ResolvedContext::Course(_)).then_some(topic.context_id);
@@ -465,15 +461,19 @@ pub(crate) async fn save_entry(
         }
     }
 
-    // `after_transaction_commit { update_materialized_view }`: after
-    // `@entry.save`'s transaction, so a failure here keeps the rows above
-    enqueue_create_materialized_view(pool, topic.id, now).await?;
-    // `has_a_broadcast_policy`'s `after_transaction_commit`, registered after the
-    // materialized view's
     if let Some(b) = broadcast {
         b.send(pool, &crate::notifications::base_url(&call.ctx), entry_id, now)
             .await
             .map_err(Fallback::after_write)?;
+    }
+
+    if let Some(value) = invalid_upload {
+        // A failed request never reaches the page-view callback that
+        // flushes the participation log, but the entry has been saved.
+        if assignment_id.is_some() {
+            submissions_folder(pool, ctx, me, now).await.map_err(Fallback::after_write)?;
+        }
+        return Err(upload_error(call, value));
     }
 
     // `log_asset_access(@topic, "topics", "topics", "participate")`
@@ -482,10 +482,27 @@ pub(crate) async fn save_entry(
     if let Some(plan) = upload {
         let mut touched = vec![topic.id];
         touched.extend(topic.root_topic_id);
-        attach_upload(call, plan, entry_id, &touched, me, now).await?;
+        attach_upload(call, plan, entry_id, &touched, me, assignment_id.and(Some(ctx)), now)
+            .await.map_err(Fallback::after_write)?;
+        // The second entry save sees the file the first one could not.
+        if let Some(sid) = graded_sub {
+            sync_entry_attachments(pool, topic.id, me, sid, topic.root_account_id, now).await?;
+        }
     }
 
     Ok(Ok((entry_id, !mentioned_user_ids.is_empty())))
+}
+
+/// Attachment#uploaded_data= calls rewind after the controller saves
+/// the entry. Unlike the topic controller, there is no outer transaction.
+pub(super) fn upload_error(call: &Call, value: &crate::api::Param) -> Fallback {
+    if !call.ctx.api {
+        crate::after_write::note_committed_page(&call.ctx);
+    }
+    Fallback::after_write(crate::after_write::RubyError {
+        class: "NoMethodError",
+        message: format!("undefined method 'rewind' for {}", crate::api::raised::receiver(value)),
+    })
 }
 
 /// An uploaded `attachment` as `Attachment#uploaded_data=` reads it, checked
@@ -498,35 +515,28 @@ struct UploadPlan {
     content_type: String,
 }
 
-fn plan_upload(call: &Call, file: UploadedFile, assignment_id: Option<i64>) -> Result<UploadPlan, Fallback> {
-    if assignment_id.is_some() {
-        // `create_attachment` files it in the user's submissions folder
-        return Err(Fallback("discussion_entry#add_entry attachment on a graded topic"));
-    }
-    if file.bytes.len() > 1024 {
-        return Err(Fallback("discussion_entry#add_entry attachment quota check"));
-    }
+fn plan_upload(call: &Call, file: UploadedFile) -> Result<UploadPlan, Fallback> {
     let original = file.filename.clone().unwrap_or_default();
     // `Attachment#filename=`: the display name keeps the original name, the
     // filename is `attachment_fu`'s `sanitize_filename`
-    let filename = sanitize_upload_filename(&original);
-    // `assert_file_extension` appends one when Ruby's `split(".")` (trailing
-    // empties dropped) has fewer than two pieces
-    let mut pieces: Vec<&str> = filename.split('.').collect();
-    while pieces.last() == Some(&"") {
-        pieces.pop();
-    }
-    if pieces.len() < 2 {
-        return Err(Fallback("discussion_entry#add_entry attachment filename without extension"));
-    }
+    let mut filename = sanitize_upload_filename(&original);
     let display_name = file_store::truncate_filename(&original, 255);
-    // `detect_mimetype`
-    let content_type = match file.content_type.as_deref().map(str::trim) {
-        Some(ct) if !ct.is_empty() && ct != "application/octet-stream" => ct.to_string(),
-        _ => file_store::mimetype(&original).to_string(),
+    let mut content_type = match file.content_type.as_deref().map(str::trim) {
+        Some(ct) if !ct.is_empty()
+            && !matches!(ct, "application/octet-stream" | "application/x-unknown" | "unknown/unknown")
+            && !ct.contains("ERROR") => ct.to_owned(),
+        _ => file_store::mimetype(&original).to_owned(),
     };
-    if content_type == "unknown/unknown" || content_type == "application/x-unknown" || content_type.contains("ERROR") {
-        return Err(Fallback("discussion_entry#add_entry attachment content type"));
+    // Attachment#assert_file_extension and #extension. A trailing dot
+    // counts as an unknown extension and is left as is.
+    if !filename.contains('.') {
+        if content_type.contains("zip") {
+            content_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into();
+            filename.push_str(".docx");
+        } else if let Some(ext) = file_store::extension_for_mime(&content_type) {
+            filename.push('.');
+            filename.push_str(ext);
+        }
     }
     // thumbnails (`create_thumbnail_size`) and media objects
     if content_type.starts_with("image") || content_type.starts_with("video") || content_type.starts_with("audio") || content_type == "application/x-flash-video" {
@@ -544,6 +554,19 @@ fn sanitize_upload_filename(name: &str) -> String {
     leaf.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect()
 }
 
+async fn submissions_folder(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let name = match ctx {
+        ResolvedContext::Course(c) => canvas_db::submissions_rows::course_name(pool, c.id).await?,
+        ResolvedContext::Group(g) => g.name.clone(),
+    };
+    Ok(sg::get_or_create_submissions_folder(pool, "User", me, 0, ctx.id(), name.as_deref().unwrap_or_default(), now).await?)
+}
+
 /// `create_attachment` then the second `@entry.save`: a user file in
 /// `my files/unfiled` (linked to an existing root with the same md5, else
 /// written to the store), renamed past duplicates, set on the entry.
@@ -553,6 +576,7 @@ async fn attach_upload(
     entry_id: i64,
     topic_ids: &[i64],
     me: i64,
+    submission_context: Option<&ResolvedContext>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -566,7 +590,10 @@ async fn attach_upload(
             break;
         }
     }
-    let (folder, _) = du::user_unfiled_folder(pool, me, now).await?;
+    let folder_id = match submission_context {
+        Some(ctx) => submissions_folder(pool, ctx, me, now).await?,
+        None => du::user_unfiled_folder(pool, me, now).await?.0.id,
+    };
     let uuid = file_store::generate_uuid();
     let att = fdb::insert_attachment(
         pool,
@@ -574,7 +601,7 @@ async fn attach_upload(
             context_type: "User",
             context_id: me,
             root_account_id: root_account,
-            folder_id: Some(folder.id),
+            folder_id: Some(folder_id),
             user_id: None,
             filename: root.as_ref().map_or(plan.filename.as_str(), |(_, f)| f.as_str()),
             display_name: &plan.display_name,
@@ -624,6 +651,39 @@ async fn attach_upload(
     Ok(())
 }
 
+/// `ensure_submission` updates the current submission version in place
+/// when the sorted entry attachment ids change.
+pub(super) async fn sync_entry_attachments(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    user_id: i64,
+    sid: i64,
+    root_account_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let sub = sg::load_submission_by_id(pool, sid).await?.ok_or(Fallback::AFTER_WRITE)?;
+    let ids = gw7::user_entry_attachment_ids(pool, topic_id, user_id).await?;
+    let csv = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    if sub.attachment_ids.as_deref() == Some(csv.as_str()) {
+        return Ok(());
+    }
+    gw7::sync_discussion_submission_attachments(pool, topic_id, user_id, sid, sub.attachment_ids.as_deref(), now).await?;
+    gw7::ensure_submission_attachment_associations(pool, sid, root_account_id, &ids, now).await?;
+    refresh_submission_version(pool, sid, &["attachment_ids"]).await
+}
+
+pub(super) async fn refresh_submission_version(
+    pool: &canvas_db::PgPool,
+    sid: i64,
+    leading: &[&str],
+) -> Result<(), Fallback> {
+    if let Some((id, _)) = canvas_db::modules_rows::latest_version(pool, "Submission", sid).await? {
+        let sub = sg::load_submission_by_id(pool, sid).await?.ok_or(Fallback::AFTER_WRITE)?;
+        canvas_db::modules_rows::set_version_yaml(pool, id, &sub.to_loaded_version_yaml(leading)).await?;
+    }
+    Ok(())
+}
+
 /// `DiscussionTopic#ensure_particular_submission` for a student's first entry:
 /// `assignment.submit_homework(user, submission_type: "discussion_topic", submitted_at:
 /// <earliest active entry>)`, then the submission save jobs.
@@ -634,7 +694,7 @@ async fn submit_first_entry(
     assignment_id: i64,
     user_id: i64,
     now: chrono::NaiveDateTime,
-) -> Result<(), Fallback> {
+) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let (submitted_at, _) = gw12::user_entry_stats(pool, topic_id, user_id).await?;
     let (due_at, post_manually) = gw12::assignment_due_and_post_manually(pool, assignment_id)
@@ -651,18 +711,14 @@ async fn submit_first_entry(
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let acct = canvas_flags::Target::account(&env, course.account_id)
-        .await
-        .map_err(|_| Fallback("discussion_entry#add_entry flag eval"))?;
-    let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
+    let acct = canvas_flags::Target::account(&env, course.account_id).await?;
+    let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await?;
     let ek = crate::routes::submissions::sub_encryption_key(call)?.to_string();
     let opts = sg::SubmitHomeworkOpts {
         submission_type: Some("discussion_topic"),
         body: None,
         url: None,
-        // `ensure_submission` then sets the entries' attachment ids (none on a first
-        // entry: the caller falls back otherwise), `""`
-        attachment_ids: Some(Vec::new()),
+        attachment_ids: Some(gw7::user_entry_attachment_ids(pool, topic_id, user_id).await?),
         media_comment_id: None,
         media_comment_type: None,
         submitted_at,
@@ -680,7 +736,10 @@ async fn submit_first_entry(
     let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, assignment_id, user_id, &opts, now))
         .await?
         .map_err(|_| Fallback::after_write(Fallback("discussion_entry#add_entry submit_homework")))?;
-    crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
+    // ensure_particular_submission saves the attachment list after
+    // submit_homework. The second save also schedules the singleton jobs.
+    crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await?;
+    Ok(res.primary_sub_id)
 }
 
 /// `DiscussionEntry` `after_save :update_materialized_view` (as `CreateDiscussionEntry` enqueues it).
@@ -689,34 +748,18 @@ pub(crate) async fn enqueue_create_materialized_view(
     topic_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let default_shard_id = canvas_db::default_shard_id(pool).await?;
-    // `ActiveRecord::Base.current_xlog_location`: the primary's WAL position
-    let xlog = canvas_db::discussions_store::current_xlog_location(pool).await?;
-    let xlog = canvas_jobs::ruby::RubyValue::Str(xlog);
-    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-        canvas_jobs::ruby::PerformableMethod::on_record(
-            "DiscussionTopic::MaterializedView",
-            topic_id,
-            "update_materialized_view",
-        )
-        // `handle_asynchronously`: `delay(sender:).update_materialized_view(synchronous: true,
-        // xlog_location: current_xlog_location)`, called from `DiscussionTopic`
-        .kwargs(vec![
-            ("synchronous".into(), canvas_jobs::ruby::RubyValue::Bool(true)),
-            ("xlog_location".into(), xlog),
-        ])
-        .sender(canvas_jobs::ruby::Sender::Other),
-    );
-    let opts = canvas_jobs::ruby::RubyOptions {
-        singleton: Some(format!("materialized_discussion:{topic_id}")),
-        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
-        ..canvas_jobs::ruby::RubyOptions::default()
-    };
-    let mut conn = pool.acquire().await?;
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+    // MaterializedView.for creates the row before scheduling the job.
+    if canvas_db::discussions_store::find_materialized_view(pool, topic_id)
         .await
-        .map_err(Fallback::after_write)?;
-    Ok(())
+        .map_err(Fallback::after_write)?
+        .is_none() {
+        canvas_db::discussions_store::create_materialized_view_row(pool, topic_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    super::entries::enqueue_materialized_view_update(pool, topic_id, canvas_jobs::ruby::Sender::Other, now)
+        .await
+        .map_err(Fallback::after_write)
 }
 
 /// `Nokogiri::HTML.fragment(message).search("[data-mention]").pluck("data-mention")`,
@@ -729,44 +772,13 @@ pub(super) fn extract_data_mention_ids(sanitized_html: &str) -> Result<Vec<i64>,
         .map_err(|_| Fallback("discussion_entry mention parse"))?;
     let mut ids = Vec::new();
     for v in values {
-        if v.contains('~') {
-            return Err(Fallback("discussion_entry mention shard id"));
-        }
-        if let Some(uid) = ruby_integer_cast(&v) {
+        if let Some(uid) = crate::api::find::where_id(&v) {
             if !ids.contains(&uid) {
                 ids.push(uid);
             }
         }
     }
     Ok(ids)
-}
-
-fn ruby_integer_cast(s: &str) -> Option<i64> {
-    let t = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    let (neg, t) = match t.as_bytes().first() {
-        Some(b'-') => (true, &t[1..]),
-        Some(b'+') => (false, &t[1..]),
-        _ => (false, t),
-    };
-    let b = t.as_bytes();
-    if !b.first().is_some_and(u8::is_ascii_digit) {
-        return None;
-    }
-    let mut digits = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_digit() {
-            digits.push(b[i] as char);
-            i += 1;
-        } else if b[i] == b'_' && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let val: i128 = digits.parse().ok()?;
-    let signed = if neg { -val } else { val };
-    i64::try_from(signed).ok()
 }
 
 /// `Mention`'s `on_create_send_to_streams { user }`: creates/updates the

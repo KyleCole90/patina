@@ -71,11 +71,18 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         crate::api::format::segment(id)?;
     }
     let is_mobile_embed = req.params.get("embed") == Some("true");
-    let group_id = parse_local_id(&raw_group, "group_id")?;
+    let group_id = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
     let topic_id = match raw_id {
-        Some(ref s) => Some(parse_local_id(s, "topic_id")?),
+        Some(ref s) => Some(parse_local_id(s)?),
         None => None,
     };
+    if req.ctx.login.is_none() {
+        if !req.html_format {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie);
+    }
     req.ctx.localized = true;
     let shell = if is_mobile_embed {
         Shell::load_allow_embed(&req).await?
@@ -145,18 +152,11 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     let root_target = Target::existing(&fenv, ContextRef::Account(shell.root.id)).await?;
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin)).await?;
 
-    if let (Some(cid), Some(cc)) = (course_id, &course_chain) {
-        let course_ids: Vec<i64> = cc.iter().map(|a| a.id).collect();
-        if fenv.feature_enabled(&course_target, "post_grades").await?
-            || ddb::course_has_post_grades_lti_tool(pool, cid, &course_ids).await?
-        {
-            return Err(Fallback("discussion_topics#edit group post_to_sis"));
-        }
-        let term_id = ddb::course_enrollment_term_id(pool, cid).await?;
-        if ddb::course_has_grading_periods(pool, cid, term_id).await? {
-            return Err(Fallback("discussion_topics#edit grading_periods"));
-        }
-    }
+    let post_to_sis = page::sis_grade_export_enabled(&req, &shell, course_id, ctx.account_id).await?;
+    let active_grading_periods = match course_id {
+        Some(cid) => super::edit_page::grading_periods(&req, &shell, cid, None).await?,
+        None => None,
+    };
     let sis = super::edit_page::SisAssignmentSettings::load(
         fenv.feature_enabled(&course_account_target, "new_sis_integrations").await?,
         &account_chain,
@@ -191,24 +191,14 @@ pub(crate) async fn group_topic_edit_or_new_inner(
             &CourseworkScope { discussion_topics: vec![topic.id], ..Default::default() },
         )
         .await?;
-        let (cu, ca) = PolicyFlags::new(&req.ctx.app.flags)
+        let (cu, ca, vis) = PolicyFlags::new(&req.ctx.app.flags)
             .settle(&fenv, |fl| {
                 let p = Policy::new(&facts, fl, now);
                 let dt = &facts.coursework.discussion_topics[&topic.id];
-                (p.grants(dt, Some(UserId(me)), "update"), p.grants(dt, Some(UserId(me)), "attach"))
+                let user = Some(UserId(me));
+                (p.grants(dt, user, "update"), p.grants(dt, user, "attach"), p.topic_visible(dt, user))
             })
             .await?;
-        if topic.is_section_specific || topic.only_visible_to_overrides {
-            return Err(Fallback("discussion_topics#edit section/override visibility"));
-        }
-        let vis = topic.user_id == Some(me)
-            || ctx.can("manage")
-            || ctx.can("read_as_admin")
-            || (if topic.is_announcement() {
-                ctx.can("read_announcements")
-            } else {
-                ctx.can("read_forum")
-            } && topic.published());
         (cu, ca, vis)
     } else if is_announcement {
         let mod_ann = ctx.can("read_announcements") && ctx.can("moderate_forum");
@@ -349,13 +339,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     attrs.insert("can_group".into(), json!(can_group));
     let course_published = course_env.as_ref().map_or(true, |ce| ce.workflow_state == "available");
     attrs.insert("course_published".into(), json!(course_published));
-    if req.params.has("title")
-        || req.params.has("due_at")
-        || req.params.has("points_possible")
-        || req.params.has("assignment_group_id")
-    {
-        return Err(Fallback("discussion_topics#edit group assignment params"));
-    }
+    super::edit_page::handle_assignment_edit_params(&req, &mut attrs, false);
     hash.insert("ATTRIBUTES".into(), Value::Object(attrs));
 
     let sis_name = account_chain
@@ -364,11 +348,8 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         .and_then(|raw| canvas_core::yaml::decode(raw).ok())
         .and_then(|v| v.get("sis_name").and_then(|x| x.as_str()).map(str::to_string))
         .unwrap_or_else(|| "SIS".to_string());
-    let query_suffix = req
-        .fullpath
-        .split_once('?')
-        .map(|(_, q)| format!("?{q}"))
-        .unwrap_or_default();
+    let query = req.params.to_query(&[]);
+    let query_suffix = if query.is_empty() { query } else { format!("?{query}") };
     let base = &shell.base_url;
     let cancel_to = match &existing_topic {
         Some(t) if t.is_announcement() => {
@@ -397,7 +378,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
         json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
     );
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(active_grading_periods.is_some()));
     env.insert("ANNOUNCEMENTS_LOCKED".into(), json!(false));
     env.insert(
         "CREATE_ANNOUNCEMENTS_UNLOCKED".into(),
@@ -441,13 +422,23 @@ pub(crate) async fn group_topic_edit_or_new_inner(
                 .await?
         ),
     );
-    env.insert("ANNOUNCEMENTS_COMMENTS_DISABLED".into(), json!(false));
+    let comments_disabled = match &course_chain {
+        Some(chain) => crate::page::env_helpers::course_inherited_bool(
+            course_env.as_ref().and_then(|c| c.settings.as_deref()), chain, "lock_all_announcements", false,
+        ),
+        None => account_inherited_bool(&account_chain, "lock_all_announcements", false),
+    };
+    env.insert("ANNOUNCEMENTS_COMMENTS_DISABLED".into(), json!(comments_disabled));
     env.insert("DISCUSSION_DEFAULT_EXPAND_ENABLED".into(), json!(true));
     env.insert("DISCUSSION_DEFAULT_SORT_ENABLED".into(), json!(true));
     env.insert("DISCUSSION_CONTENT_LOCKED".into(), json!(false));
     env.insert("DEFAULT_DISCUSSION_SETTINGS".into(), Value::Null);
     env.insert("SECTION_LIST".into(), json!([]));
-    env.insert("POST_TO_SIS".into(), json!(false));
+    env.insert("POST_TO_SIS".into(), json!(post_to_sis));
+    if post_to_sis && is_new {
+        let default = account_inherited_bool(&account_chain, "sis_default_grade_export", false);
+        env.insert("POST_TO_SIS_DEFAULT".into(), json!(default));
+    }
     env.insert(
         "STUDENT_PLANNER_ENABLED".into(),
         json!(
@@ -460,6 +451,9 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     sis.insert(&mut env);
     env.insert("SIS_NAME".into(), json!(sis_name));
     env.insert("CANCEL_TO".into(), json!(cancel_to));
+    if let Some(periods) = active_grading_periods {
+        env.insert("active_grading_periods".into(), Value::Array(periods));
+    }
     if ctx.can("read") {
         env.insert("context_id".into(), json!(group_id));
         env.insert("context_type".into(), json!("Group"));
@@ -523,8 +517,27 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         (false, true) => crate::i18n::t(l, "title.new_topic", "New Discussion Topic", &[]),
         (false, false) => crate::i18n::t(l, "title.edit_topic", "Edit Discussion Topic", &[]),
     };
+    // respond_to can choose HTML via */* while js_env still sees the
+    // original JSON XHR format.
+    if !req.html_format && !crate::api::format::negotiated_accept(&headers)
+        .is_some_and(crate::api::format::browser_like_accept)
+    {
+        let layout = move |p: Page| {
+            let mut p = ctx.page(Page { title: Some(page_title), instui_topnav: true, ..p });
+            p.js_bundles.insert(0, "discussion_topic_edit_v2");
+            p.css_bundles = vec!["discussions_index", "learning_outcomes", "conditional_release_editor"];
+            p
+        };
+        let nf = page::error_pages::NotFound {
+            layout: Some(Box::new(layout)),
+            active_tab: (!active_tab.is_empty()).then_some(active_tab),
+            ..Default::default()
+        };
+        return page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf).await;
+    }
     let page = ctx.page(Page {
         title: Some(page_title),
+        context_crumbs: 1,
         js_bundles: vec!["discussion_topic_edit_v2"],
         css_bundles: vec!["discussions_index", "learning_outcomes", "conditional_release_editor"],
         env,
@@ -536,5 +549,5 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         content: String::new(),
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    super::pages::render_editor(&req, &shell, page, &headers).await
 }

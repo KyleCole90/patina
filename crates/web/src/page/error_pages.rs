@@ -240,18 +240,8 @@ async fn raised_page(
     with_context: bool,
     error_at: Option<ErrorAt>,
 ) -> Response {
-    let crate::after_write::PageRaise { class, message, meta_headers, team, in_context } = raise;
-    let bad_request = class == "ActionController::BadRequest";
-    let status = if bad_request { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
-    let title_key = if bad_request { "shared.errors.400_message.title" } else { "shared.errors.500_message.title" };
-    let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    let is_text = h("accept").is_some_and(|a| a.starts_with("text/plain"))
-        || parts.uri.path().ends_with(".txt");
     let parts2 = parts.clone();
-    let request_parameters =
-        crate::api::error_report::inspect_body(h("content-type").as_deref(), &body).unwrap_or_else(|| "{}".into());
-    let before_format = error_at.is_some_and(|a| a.before_format);
+    let bytes = body.clone();
     // The exception page reloads the session. Preserve the action's
     // anonymous principal when the controller skipped load_user.
     let anonymous = crate::after_write::who_user() == Some(None);
@@ -260,111 +250,54 @@ async fn raised_page(
             req.ctx.login = None;
             crate::after_write::note_who(None, req.ctx.domain_root_account.id);
         }
-        if let Some(user) = error_at.and_then(|a| a.feed_user) {
-            super::feed_problem::set_user(&mut req, user).await?;
-        }
-        // a registered path extension (`.atom`) decides the format before Accept
-        let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
-        if xhr || is_text {
-            // `render_xhr_exception`: the report's id in a JSON body
-            let routed = crate::api::error_report::route_path_parameters(&parts2);
-            let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
-                routed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
-            } else {
-                path_parameters.to_vec()
-            };
-            let raised = crate::api::error_report::Raised {
-                class: &class,
-                message: &message,
-                response_code: status.as_u16(),
-                meta_headers: &meta_headers,
-                path_parameters: &path_parameters,
-                request_parameters: &request_parameters,
-                json: json_request,
-            };
-            let key = &req.ctx.app.cookie_key;
-            let rcid = crate::api::error_report::request_context_id();
-            let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
-            let mut res = crate::api::Encoding::default().render(
-                status,
-                serde_json::json!({ "errors": { "base": format!("Unexpected error, ID: {id}") }, "status": status.to_string() }),
-            );
-            let now = req.ctx.clock.now().timestamp();
-            let sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
-            save_error_session(&mut res, sess, id, key, now);
-            return Ok(res);
-        }
+        render_raised_page(req, parts2, &bytes, raise, path_parameters, with_context, error_at).await
+    })
+    .await
+}
+
+/// Render using the already authenticated request after a controller has
+/// committed a write. Never enter serve_exception_page, which can proxy.
+pub(crate) async fn committed_error(
+    ctx: crate::ctx::Ctx,
+    parts: &Parts,
+    body: &[u8],
+    raise: crate::after_write::PageRaise,
+) -> Result<Response, Fallback> {
+    let req = crate::page::Req::from_parts(ctx, parts);
+    let at = crate::after_write::take_error_at();
+    let mut response = render_raised_page(req, parts.clone(), body, raise, &[], true, at).await?;
+    fresh_cache_headers(&mut response);
+    Ok(response)
+}
+
+async fn render_raised_page(
+    mut req: crate::page::Req,
+    parts2: Parts,
+    body: &[u8],
+    raise: crate::after_write::PageRaise,
+    path_parameters: &'static [(&'static str, &'static str)],
+    with_context: bool,
+    error_at: Option<ErrorAt>,
+) -> Result<Response, Fallback> {
+    let crate::after_write::PageRaise { class, message, meta_headers, team, in_context } = raise;
+    let bad_request = class == "ActionController::BadRequest";
+    let status = if bad_request { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
+    let title_key = if bad_request { "shared.errors.400_message.title" } else { "shared.errors.500_message.title" };
+    if let Some(user) = error_at.and_then(|a| a.feed_user) {
+        super::feed_problem::set_user(&mut req, user).await?;
+    }
+    let h = |n: &str| parts2.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let is_text = h("accept").is_some_and(|a| a.starts_with("text/plain"))
+        || parts2.uri.path().ends_with(".txt");
+    let request_parameters =
+        crate::api::error_report::inspect_body(h("content-type").as_deref(), body).unwrap_or_else(|| "{}".into());
+    let before_format = error_at.is_some_and(|a| a.before_format);
+    // a registered path extension (`.atom`) decides the format before Accept
+    let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
+    if xhr || is_text {
+        // `render_xhr_exception`: the report's id in a JSON body
         let routed = crate::api::error_report::route_path_parameters(&parts2);
-        req.html_format = html_request(&req, &parts2.headers);
-        let shell = match req.ctx.login {
-            Some(_) => crate::page::Shell::load(&req).await?,
-            None => crate::page::Shell::load_anonymous(&req).await?,
-        };
-        // the tab the action set before it raised (`@active_tab`) stays on the page
-        let noted_tab = error_at.as_ref().and_then(|a| a.tab);
-        let layout = if with_context || error_at.is_some_and(|a| a.feed_user.is_some()) {
-            if let Some(at) = error_at.filter(|a| a.ctx.is_some()) {
-                context_layout(&req, &shell, &parts2.headers, at).await?
-            } else if in_context {
-                if let Some(ctx) = resolve_route_context(&req, &routed).await? {
-                    let at = ErrorAt { ctx: Some(ctx), tab: noted_tab, ..ErrorAt::default() };
-                    context_layout(&req, &shell, &parts2.headers, at).await?
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        req.html_format = true;
-        let content = error_message_content(&req, &shell, bad_request).await?;
-        let l = shell.locale.as_str();
-        // a non-HTML request renders the template with an empty `js_env`
-        let mut page = *crate::after_write::take_page().unwrap_or_default();
-        if !json_request {
-            page.env.insert("SENTRY_BOOT_MESSAGE".into(), "Invalid authenticity token on post".into());
-        } else {
-            page.env.clear();
-        }
-        page.title = Some(crate::i18n::t(l, title_key, "Page Error", &[]));
-        page.body_classes.push("full-width");
-        page.js_bundles.push("error_form");
-        page.content = content;
-        page.js_env_from_view = json_request;
-        if let Some(layout) = layout {
-            let action_tab = page.active_tab.take();
-            page = layout(page);
-            if json_request {
-                page.env.clear();
-                page.js_env_from_view = true;
-                if let Some(c) = page.context.as_mut().and_then(|c| c.course.as_mut()) {
-                    c.badge = None;
-                    c.badge_write = None;
-                }
-            }
-            page.crumbs.clear();
-            page.crumb_ids.clear();
-            page.context_crumbs = 0;
-            page.active_tab = action_tab.or_else(|| noted_tab.map(Into::into));
-        }
-        if error_at.is_some_and(|at| at.feed_user.is_some() && matches!(at.ctx, Some(("User", _)))) {
-            page.context_features = Some([false, false]);
-        }
-        let mut res = crate::page::render(&req, &shell, page).await?;
-        *res.status_mut() = status;
-        if json_request && !before_format {
-            // The HTML template keeps the request's content type.
-            let mime = match request_format(&req).or_else(|| parts2.uri.path().ends_with(".atom").then_some("atom")) {
-                Some("atom") => "application/atom+xml; charset=utf-8",
-                Some("rss") => "application/rss+xml; charset=utf-8",
-                Some("csv") => "text/csv; charset=utf-8",
-                _ => "application/json; charset=utf-8",
-            };
-            res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static(mime));
-        }
-        // the page is rendered (it never shows the id): write the report
         let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
             routed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
         } else {
@@ -382,12 +315,107 @@ async fn raised_page(
         let key = &req.ctx.app.cookie_key;
         let rcid = crate::api::error_report::request_context_id();
         let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
+        let mut res = crate::api::Encoding::default().render(
+            status,
+            serde_json::json!({ "errors": { "base": format!("Unexpected error, ID: {id}") }, "status": status.to_string() }),
+        );
         let now = req.ctx.clock.now().timestamp();
         let sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
         save_error_session(&mut res, sess, id, key, now);
-        Ok(res)
-    })
-    .await
+        return Ok(res);
+    }
+    let routed = crate::api::error_report::route_path_parameters(&parts2);
+    req.html_format = html_request(&req, &parts2.headers);
+    let shell = match req.ctx.login {
+        Some(_) => crate::page::Shell::load(&req).await?,
+        None => crate::page::Shell::load_anonymous(&req).await?,
+    };
+    // the tab the action set before it raised (`@active_tab`) stays on the page
+    let noted_tab = error_at.as_ref().and_then(|a| a.tab);
+    let layout = if with_context || error_at.is_some_and(|a| a.feed_user.is_some()) {
+        if let Some(at) = error_at.filter(|a| a.ctx.is_some()) {
+            context_layout(&req, &shell, &parts2.headers, at).await?
+        } else if in_context {
+            if let Some(ctx) = resolve_route_context(&req, &routed).await? {
+                let at = ErrorAt { ctx: Some(ctx), tab: noted_tab, ..ErrorAt::default() };
+                context_layout(&req, &shell, &parts2.headers, at).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    req.html_format = true;
+    let content = error_message_content(&req, &shell, bad_request).await?;
+    let l = shell.locale.as_str();
+    // a non-HTML request renders the template with an empty `js_env`
+    let mut page = *crate::after_write::take_page().unwrap_or_default();
+    if !json_request {
+        page.env.insert("SENTRY_BOOT_MESSAGE".into(), "Invalid authenticity token on post".into());
+    } else {
+        page.env.clear();
+    }
+    page.title = Some(crate::i18n::t(l, title_key, "Page Error", &[]));
+    page.body_classes.push("full-width");
+    page.js_bundles.push("error_form");
+    page.content = content;
+    page.js_env_from_view = json_request;
+    if let Some(layout) = layout {
+        let action_tab = page.active_tab.take();
+        page = layout(page);
+        if json_request {
+            page.env.clear();
+            page.js_env_from_view = true;
+            if let Some(c) = page.context.as_mut().and_then(|c| c.course.as_mut()) {
+                c.badge = None;
+                c.badge_write = None;
+            }
+        }
+        page.crumbs.clear();
+        page.crumb_ids.clear();
+        page.context_crumbs = 0;
+        page.active_tab = action_tab.or_else(|| noted_tab.map(Into::into));
+    }
+    if error_at.is_some_and(|at| at.feed_user.is_some() && matches!(at.ctx, Some(("User", _)))) {
+        page.context_features = Some([false, false]);
+    }
+    let mut res = crate::page::render(&req, &shell, page).await?;
+    *res.status_mut() = status;
+    if json_request && !before_format {
+        // The HTML template keeps the request's content type.
+        let mime = match request_format(&req).or_else(|| parts2.uri.path().ends_with(".atom").then_some("atom")) {
+            Some("atom") => "application/atom+xml; charset=utf-8",
+            Some("rss") => "application/rss+xml; charset=utf-8",
+            Some("csv") => "text/csv; charset=utf-8",
+            _ => "application/json; charset=utf-8",
+        };
+        res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static(mime));
+    }
+    // the page is rendered (it never shows the id): write the report
+    let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
+        routed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    } else {
+        path_parameters.to_vec()
+    };
+    let raised = crate::api::error_report::Raised {
+        class: &class,
+        message: &message,
+        response_code: status.as_u16(),
+        meta_headers: &meta_headers,
+        path_parameters: &path_parameters,
+        request_parameters: &request_parameters,
+        json: json_request,
+    };
+    let key = &req.ctx.app.cookie_key;
+    let rcid = crate::api::error_report::request_context_id();
+    let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
+    let now = req.ctx.clock.now().timestamp();
+    let sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
+    save_error_session(&mut res, sess, id, key, now);
+    Ok(res)
 }
 
 /// The streaming layout failed and rendering its error page raised a

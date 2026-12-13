@@ -312,7 +312,7 @@ pub(crate) async fn mark_entry_read_state(
         return Ok(forbidden_require_initial_post(&call));
     }
 
-    let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
+    let entry_id = parse_local_id(&entry_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(entry) = ddb::find_entry_in_topic(pool, topic.id, entry_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -626,7 +626,7 @@ pub(crate) async fn insight(
     };
     if matches!(ins.workflow_state.as_str(), "completed" | "failed") {
         let Some((course_id, _)) = topic_course_ids(&ctx) else {
-            return Err(Fallback("discussion_topic#insight PromptPresenter"));
+            return Ok(unauthorized(&call));
         };
         let (needs, ids) = super::llm_summary::insight_processing(pool, topic.id, course_id, ins.id).await?;
         return Ok(call.json(json!({
@@ -737,37 +737,84 @@ pub(crate) async fn messageable_users(
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    // `messageable_users_in_discussion_scope`: the course's messageable users that the
-    // topic is `visible_for?`. Served when that is everyone: a published, ungraded,
-    // unsectioned course topic, default `read_forum`, and only active enrollments.
-    let super::ResolvedContext::Course(course) = &ctx else {
-        return Err(Fallback("MessageableUser::Calculator group topic"));
+    use crate::routes::inbox::address_book::{AddressBook, decode_bookmark, encode_bookmark, user_matches_search};
+    let mut scope = context_base_scope(&ctx, Some(me));
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
     };
-    if topic.workflow_state != "active"
-        || topic.is_announcement()
-        || topic.is_section_specific
-        || topic.only_visible_to_overrides
-        || topic.assignment_id.is_some()
-        || ddb::read_forum_overridden(pool).await?
-        || ddb::course_has_partial_enrollments(pool, course.id).await?
-    {
-        return Err(Fallback("MessageableUser::Calculator"));
-    }
-    if call.params.get("page").is_some_and(|p| p != "first") {
-        return Err(Fallback("MessageableUser::Calculator page"));
-    }
-    let mut ab = crate::routes::inbox::address_book::AddressBook::load(&call, me, &[course.id], &[]).await?;
+    // DiscussionTopic#address_book_context_for: a section assignment is
+    // searched through the sections the caller can see, not the whole course.
+    let targets = match &ctx {
+        super::ResolvedContext::Group(g) => vec![format!("group_{}", g.id)],
+        super::ResolvedContext::Course(c) => {
+            let mut sections = None;
+            if topic.only_visible_to_overrides {
+                let policy = DiscPerm::load(&call, &scope, &cw, &FilesScope::default()).await?;
+                let overrides: Vec<_> = policy.facts.coursework.overrides.iter()
+                    .filter(|o| o.discussion_topic_id == Some(topic.id)
+                        || (topic.assignment_id.is_some() && o.assignment_id == topic.assignment_id))
+                    .collect();
+                if overrides.iter().all(|o| o.set_type == "CourseSection") {
+                    let visible = ddb::course_visible_section_ids(pool, c.id, me).await?;
+                    sections = Some(overrides.iter().filter_map(|o| o.set_id)
+                        .filter(|id| visible.as_ref().is_none_or(|v| v.contains(id)))
+                        .collect::<Vec<_>>());
+                }
+            }
+            if sections.is_none() && topic.is_section_specific {
+                let mut ids = ddb::topic_section_visibility_ids(pool, topic.id).await?;
+                let instructor = ddb::user_is_course_instructor(pool, c.id, me).await?;
+                if !instructor || ddb::course_visibility_limited_to_sections(pool, c.id, me).await? {
+                    let enrolled = ddb::user_enrolled_section_ids(pool, c.id, &[me]).await?;
+                    ids.retain(|id| enrolled.contains(id));
+                }
+                sections = Some(ids);
+            }
+            match sections {
+                Some(ids) => ids.into_iter().map(|id| format!("section_{id}")).collect(),
+                None => vec![format!("course_{}", c.id)],
+            }
+        }
+    };
+    let courses: Vec<_> = scope.courses.iter().map(|c| c.0).collect();
+    let mut ab = AddressBook::load(&call, me, &courses, &scope.groups).await?;
     let search = call.params.get("search");
-    let users: Vec<_> = ab
-        .users_in_context(pool, &format!("course_{}", course.id), false, true, true, false)
-        .await?
-        .into_iter()
-        .filter(|e| crate::routes::inbox::address_book::user_matches_search(&e.user, search))
-        .collect();
-    // `MessageableUser.where(id: visible_user_ids)` has no ORDER BY: Postgres returns
-    // fresh rows in id order, so that is the deterministic order used here
-    let mut users = users;
+    let mut users = Vec::new();
+    for target in targets {
+        let candidates = ab.users_in_context(pool, &target, false, !target.starts_with("section_"), true, false).await?;
+        users.extend(candidates.into_iter().filter(|e| user_matches_search(&e.user, search)));
+    }
+    // The final MessageableUser.where(id: visible_user_ids) deduplicates
+    // enrollments and has no explicit order.
     users.sort_by_key(|e| e.user.id);
+    users.dedup_by_key(|e| e.user.id);
+    scope.users.extend(users.iter().filter(|e| e.user.id != me).map(|e| UserId(e.user.id)));
+    let mut policy = DiscPerm::load(&call, &scope, &cw, &FilesScope::default()).await?;
+    let visible = policy.ask(|p| {
+        let dt = &p.facts.coursework.discussion_topics[&topic.id];
+        users.iter().filter(|e| p.topic_visible(dt, Some(UserId(e.user.id))))
+            .map(|e| e.user.id).collect::<std::collections::HashSet<_>>()
+    }).await?;
+    users.retain(|e| visible.contains(&e.user.id));
+
+    if call.params.get("page").is_some_and(crate::api::paginate::bookmark_page_invalid) {
+        return Ok(call.error(crate::api::paginate::invalid_page()));
+    }
+    let mut current = "first".to_owned();
+    if let Some(bm) = decode_bookmark(call.params.get("page").unwrap_or(""))? {
+        if let Some([Value::String(name), Value::Number(id)]) = bm.as_array().map(Vec::as_slice) {
+            if let Some(id) = id.as_i64() {
+                current = encode_bookmark(&bm);
+                users.retain(|e| {
+                    let other = e.user.sortable_name.as_deref().unwrap_or_default();
+                    let cmp = canvas_core::icu_collation::compare(other, name).unwrap_or_else(|| other.cmp(name));
+                    cmp.is_gt() || (cmp.is_eq() && e.user.id > id)
+                });
+            }
+        }
+    }
 
     // `Api.paginate` over `BookmarkedCollection.wrap(MessageableUser::Bookmarker, scope)`
     let per_page: usize = match call.params.get("per_page") {
@@ -777,6 +824,13 @@ pub(crate) async fn messageable_users(
             n => n.clamp(1, crate::api::paginate::MAX_PER_PAGE) as usize,
         },
     };
+    // The discussion calculator replaces the ordered relation with
+    // MessageableUser.where(id: visible_user_ids). Preserve the order of
+    // that final query, including the extra record fetched by the pager.
+    let ids: Vec<_> = users.iter().map(|e| e.user.id).collect();
+    let order = ddb::messageable_user_ids(pool, &ids, per_page as i64 + 1).await?;
+    let mut by_id: std::collections::HashMap<_, _> = users.into_iter().map(|e| (e.user.id, e)).collect();
+    let users: Vec<_> = order.iter().filter_map(|id| by_id.remove(id)).collect();
     let page = &users[..users.len().min(per_page)];
     let next = (users.len() > per_page).then(|| {
         let last = &page[page.len() - 1].user;
@@ -799,12 +853,10 @@ pub(crate) async fn messageable_users(
         })
         .collect();
     // `messageable_user_pagination_url` is the context's topics URL
-    let base_url = format!("{}/api/v1/courses/{}/discussion_topics", call.origin, course.id);
-    let link = crate::routes::inbox::address_book::build_bookmarked_link_header(&base_url, &call.params, per_page, "first", next.as_deref());
+    let base_url = format!("{}{}/discussion_topics", call.origin, ctx.api_prefix());
+    let link = crate::routes::inbox::address_book::build_bookmarked_link_header(&base_url, &call.params, per_page, &current, next.as_deref());
     Ok(crate::api::with_link(call.json(Value::Array(out)), &link))
 }
-
-const SUMMARY_REFINED_CONFIG_VERSION: &str = "refined-V2_A";
 
 async fn user_can_summarize(
     call: &Call,
@@ -874,15 +926,10 @@ pub(crate) async fn find_summary(
     if !user_can_summarize(&call, &ctx, &topic, me).await? {
         return Ok(unauthorized(&call));
     }
-    let pool = call.ctx.app.db.default_pool();
-    match ddb::find_latest_discussion_summary(pool, topic.id, me, SUMMARY_REFINED_CONFIG_VERSION)
-        .await?
-    {
-        Some((_, Some(_))) => Err(Fallback("discussion_topic#find_summary existing summary hash")),
-        _ => Ok(call
-            .enc
-            .render(StatusCode::NOT_FOUND, json!({ "error": "No summary found." }))),
-    }
+    let Some((course_id, _)) = topic_course_ids(&ctx) else {
+        return Ok(unauthorized(&call));
+    };
+    super::llm_summary::find(&call, topic.id, course_id, me).await
 }
 
 /// `DiscussionTopicsApiController#find_or_create_summary` (`POST .../summaries`).
@@ -907,10 +954,10 @@ pub(crate) async fn find_or_create_summary(
     if !user_can_summarize(&call, &ctx, &topic, me).await? {
         return Ok(unauthorized(&call));
     }
-    let Some((_, root_account_id)) = topic_course_ids(&ctx) else {
-        return Err(Fallback("discussion_topic#find_or_create_summary LLM call"));
+    let Some((course_id, root_account_id)) = topic_course_ids(&ctx) else {
+        return Ok(unauthorized(&call));
     };
-    super::llm_summary::generate(&call, topic.id, root_account_id, me).await
+    super::llm_summary::generate(&call, topic.id, course_id, root_account_id, me).await
 }
 
 /// `DiscussionTopicsApiController#disable_summary` (`PUT .../summaries/disable`).
@@ -981,7 +1028,8 @@ pub(crate) async fn summary_feedback(
     };
     let action = match call.params.value("_action") {
         None | Some(crate::api::Param::Null) => return Err(Fallback::nil_method("to_sym")),
-        Some(_) => call.params.get("_action").ok_or(Fallback("discussion_topic#summary_feedback non-string _action"))?,
+        Some(crate::api::Param::Str(action)) => action.as_str(),
+        Some(other) => return Err(Fallback::no_method_on("to_sym", other)),
     };
 
     let existing = ddb::find_summary_feedback(pool, summary_id, me).await?;
@@ -1141,7 +1189,7 @@ pub(crate) async fn insight_entry_update(
     if !user_can_access_insights(&call, &ctx, &topic, me).await? {
         return Ok(unauthorized(&call));
     }
-    let entry_id = parse_local_id(&entry_raw, "non-numeric insight entry_id")?;
+    let entry_id = parse_local_id(&entry_raw)?;
     let pool = call.ctx.app.db.default_pool();
     if ddb::find_insight_entry_for_topic(pool, topic.id, entry_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -1282,21 +1330,27 @@ pub(crate) async fn update_discussion_types(
     }
     let parse_id_list = |key: &str| -> Result<Option<IdParam>, Fallback> {
         use crate::api::Param;
-        let text = |p: &Param| p.text().map(str::to_string).ok_or(Fallback("update_discussion_types non-scalar id"));
-        match call.params.value(key) {
-            None | Some(Param::Null) => Ok(None),
-            Some(Param::List(items)) => {
-                let ids = items
-                    .iter()
-                    .map(|i| text(i).map(|s| crate::api::find::where_id(&s)))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Some(IdParam { is_array: true, size: ids.len(), ids }))
-            }
-            Some(p) => {
-                let s = text(p)?;
-                Ok(Some(IdParam { is_array: false, ids: vec![crate::api::find::where_id(&s)], size: s.chars().count() }))
+        fn collect_ids(p: &Param, ids: &mut Vec<Option<i64>>) {
+            if let Param::List(items) = p {
+                for item in items {
+                    collect_ids(item, ids);
+                }
+            } else {
+                ids.push(p.text().and_then(crate::api::find::where_id));
             }
         }
+        let Some(value) = call.params.value(key) else { return Ok(None) };
+        let size = match value {
+            Param::Null => return Ok(None),
+            Param::List(items) => items.len(),
+            Param::Hash(hash) => hash.len(),
+            Param::Str(text) => text.chars().count(),
+            Param::Num(n) if n.parse::<i64>().is_ok() => 8,
+            _ => return Err(Fallback::no_method_on("size", value)),
+        };
+        let mut ids = Vec::new();
+        collect_ids(value, &mut ids);
+        Ok(Some(IdParam { is_array: matches!(value, Param::List(_)), ids, size }))
     };
     let threaded = parse_id_list("threaded")?;
     let not_threaded = parse_id_list("not_threaded")?;

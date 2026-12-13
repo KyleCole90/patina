@@ -27,7 +27,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
-use canvas_core::id::GlobalId;
 use canvas_db::discussions_store::{self as ddb, GroupRow};
 use canvas_db::serializer_rows as sdb;
 use canvas_flags::Env;
@@ -1713,10 +1712,8 @@ pub(crate) fn strip_json_ext(raw: &str) -> &str {
     raw.strip_suffix(".json").unwrap_or(raw)
 }
 
-pub(crate) fn parse_local_id(raw: &str, what: &'static str) -> Result<i64, Fallback> {
-    let s = strip_json_ext(raw);
-    let id = GlobalId::parse(s).ok_or(Fallback(what))?;
-    Ok(id.0)
+pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
+    crate::api::find::find_id(strip_json_ext(raw))?.ok_or(Fallback::NOT_FOUND)
 }
 
 pub(crate) fn check_no_method_override(call: &Call) -> Result<(), Fallback> {
@@ -1736,7 +1733,9 @@ pub(crate) async fn resolve_context(
     let pool = call.ctx.app.db.default_pool();
     match param {
         ContextParam::Course(raw) => {
-            let id = parse_local_id(raw, "api_find with a non-numeric course_id")?;
+            let Some(id) = crate::api::find::course_id(call, strip_json_ext(raw)).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
             let Some(course) = sdb::courses(pool, &[id]).await?.pop() else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
@@ -1748,7 +1747,9 @@ pub(crate) async fn resolve_context(
             Ok(Ok(ResolvedContext::Course(course)))
         }
         ContextParam::Group(raw) => {
-            let id = parse_local_id(raw, "api_find with a non-numeric group_id")?;
+            let Some(id) = crate::api::find::group_id(&call.ctx, strip_json_ext(raw)).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
             let Some(group) = ddb::groups_by_ids(pool, &[id]).await?.pop() else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
@@ -1923,16 +1924,13 @@ pub(crate) fn parse_date_or_iso(
         )
         .expect("ISO8601_REGEX")
     });
-    if raw.contains('\n') {
-        // Ruby's `^`/`$` anchor lines
-        return Err(Fallback("announcements date param with a newline"));
-    }
-    if date.is_match(raw) {
+    // Ruby's ^ and $ anchor lines, but Time.zone.parse still sees the full input.
+    if raw.split('\n').any(|s| date.is_match(s)) {
         let Some(t) = crate::time_parse::zone_parse(zone, raw, now)? else { return Ok(None) };
         let day = zone.utc_to_local(t).date();
         return Ok(Some(if end_of_day { zone.end_of_day_utc(day) } else { zone.beginning_of_day_utc(day) }));
     }
-    if iso.is_match(raw) {
+    if raw.split('\n').any(|s| iso.is_match(s)) {
         return Ok(crate::time_parse::zone_parse(zone, raw, now)?);
     }
     Ok(None)
@@ -1984,18 +1982,16 @@ pub(crate) fn page_with_default_per_page(
 // ---- Wave 16 Batch 2 web discussion entry/topic handlers ----
 async fn course_web_entry_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
-    let xhr = crate::routes::inbox::is_xhr(&req);
     let (parts, body) = req.into_parts();
     let again = parts.clone();
-    let res = api::serve(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_show(call, ContextParam::Course(cid), id, wants_json, xhr)).await;
+    let res = api::serve(app.clone(), Request::from_parts(parts.clone(), body), move |call| w16_b2::web_entry_show(call, ContextParam::Course(cid), id, wants_json, parts)).await;
     crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 async fn group_web_entry_show(State(app): State<AppState>, Path((gid, id)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
-    let xhr = crate::routes::inbox::is_xhr(&req);
     let (parts, body) = req.into_parts();
     let again = parts.clone();
-    let res = api::serve(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_show(call, ContextParam::Group(gid), id, wants_json, xhr)).await;
+    let res = api::serve(app.clone(), Request::from_parts(parts.clone(), body), move |call| w16_b2::web_entry_show(call, ContextParam::Group(gid), id, wants_json, parts)).await;
     crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 async fn course_web_entry_destroy(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
@@ -2011,48 +2007,36 @@ async fn group_web_entry_destroy(State(app): State<AppState>, Path((gid, id)): P
 async fn course_web_entry_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let (parts, body) = req.into_parts();
-    let again = parts.clone();
-    let hdrs = parts.headers.clone();
-    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_create(call, ContextParam::Course(cid), wants_json, hdrs)).await;
-    crate::routes::files::render_unauthorized_marker(app, again, res).await
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| w16_b2::web_entry_create(call, ContextParam::Course(cid), wants_json, parts)).await
 }
 
 async fn group_web_entry_create(State(app): State<AppState>, Path(gid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let (parts, body) = req.into_parts();
-    let again = parts.clone();
-    let hdrs = parts.headers.clone();
-    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_create(call, ContextParam::Group(gid), wants_json, hdrs)).await;
-    crate::routes::files::render_unauthorized_marker(app, again, res).await
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| w16_b2::web_entry_create(call, ContextParam::Group(gid), wants_json, parts)).await
 }
 
 async fn course_web_entry_update(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let headers = req.headers().clone();
     let (parts, body) = req.into_parts();
-    let again = parts.clone();
-    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_update(call, ContextParam::Course(cid), id, headers, wants_json, xhr)).await;
-    crate::routes::files::render_unauthorized_marker(app, again, res).await
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| w16_b2::web_entry_update(call, ContextParam::Course(cid), id, parts, wants_json, xhr)).await
 }
 async fn group_web_entry_update(State(app): State<AppState>, Path((gid, id)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let headers = req.headers().clone();
     let (parts, body) = req.into_parts();
-    let again = parts.clone();
-    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_update(call, ContextParam::Group(gid), id, headers, wants_json, xhr)).await;
-    crate::routes::files::render_unauthorized_marker(app, again, res).await
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| w16_b2::web_entry_update(call, ContextParam::Group(gid), id, parts, wants_json, xhr)).await
 }
 async fn course_web_topic_destroy(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| w16_b2::web_topic_destroy(call, ContextParam::Course(cid), id, headers, wants_json, xhr)).await
+    let (parts, body) = req.into_parts();
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| w16_b2::web_topic_destroy(call, ContextParam::Course(cid), id, parts, wants_json, xhr)).await
 }
 async fn group_web_topic_destroy(State(app): State<AppState>, Path((gid, id)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| w16_b2::web_topic_destroy(call, ContextParam::Group(gid), id, headers, wants_json, xhr)).await
+    let (parts, body) = req.into_parts();
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| w16_b2::web_topic_destroy(call, ContextParam::Group(gid), id, parts, wants_json, xhr)).await
 }

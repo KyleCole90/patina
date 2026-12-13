@@ -224,7 +224,7 @@ pub(crate) async fn destroy(
         return Ok(unauthorized(&call));
     }
 
-    let feed_id = parse_local_id(&feed_raw, "non-numeric external_feed_id")?;
+    let feed_id = parse_local_id(&feed_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(feed) = ddb::find_external_feed(pool, ctx.context_type(), ctx.id(), feed_id).await? else {
         return Ok(call.error(ApiError::NotFound));

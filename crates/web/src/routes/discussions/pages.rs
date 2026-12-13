@@ -82,19 +82,6 @@ fn html_escape(s: &str) -> String {
     out
 }
 
-fn wants_non_html(req: &Request) -> bool {
-    let path = req.uri().path();
-    if path.ends_with(".json") || path.ends_with(".atom") || path.ends_with(".rss") {
-        return true;
-    }
-    if let Some(acc) = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
-        if acc.contains("application/json") && !acc.contains("text/html") {
-            return true;
-        }
-    }
-    false
-}
-
 fn build_prefetch_script(id: &str, url: &str) -> String {
     let id_json = serde_json::to_string(id).expect("string");
     let url_json = serde_json::to_string(url)
@@ -158,36 +145,6 @@ fn auto_discovery_link(kind: &str, href: &str, title: &str) -> String {
     )
 }
 
-fn is_ms_office(ua: Option<&str>) -> bool {
-    let Some(ua) = ua else {
-        return false;
-    };
-    if ua.contains("ms-office") {
-        return true;
-    }
-    let bytes = ua.as_bytes();
-    let mut i = 0;
-    while let Some(pos) = ua[i..].find("Word/") {
-        let mut j = i + pos + 5;
-        let d1_start = j;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > d1_start && j < bytes.len() && bytes[j] == b'.' {
-            j += 1;
-            let d2_start = j;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > d2_start {
-                return true;
-            }
-        }
-        i = i + pos + 5;
-    }
-    false
-}
-
 /// Controller state established before `render_unauthorized_action` ran.
 #[derive(Default)]
 pub(crate) struct CourseUnauthOpts {
@@ -225,7 +182,7 @@ pub(crate) async fn rce_env_for_course(
             pool,
             test_mode: req.ctx.app.test_mode,
             domain,
-            has_user: true,
+            has_user: !shell.anonymous,
             context: RceContext::Course {
                 account_id: course_env.account_id,
                 can_upload_files: ctx.can("manage_files_add"),
@@ -240,6 +197,22 @@ pub(crate) async fn rce_env_for_course(
     Ok(env)
 }
 
+pub(super) async fn course_denied(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    headers: &header::HeaderMap,
+    opts: CourseUnauthOpts,
+) -> Result<Response, Fallback> {
+    if !req.html_format {
+        return Err(Fallback::unauthorized_at(page::error_pages::ErrorAt {
+            page_no_cache: opts.halted_before_action,
+            ..page::error_pages::ErrorAt::new("Course", ctx.course.id, opts.active_tab)
+        }));
+    }
+    render_course_unauthorized(req, shell, ctx, headers, opts).await
+}
+
 /// `ApplicationController#render_unauthorized_action` (`shared/unauthorized.html.erb`)
 /// for an authenticated HTML request on a `Course` context.
 pub(crate) async fn render_course_unauthorized(
@@ -249,58 +222,76 @@ pub(crate) async fn render_course_unauthorized(
     headers: &header::HeaderMap,
     opts: CourseUnauthOpts,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::SessionHash;
-    if is_ms_office(req.user_agent.as_deref()) {
-        return Err(Fallback("ms_office unauthorized"));
+    use crate::routes::auth::{login_redirect, session_cookie::{SessionHash, SessionVal, clean_return_to}};
+    if login_redirect::ms_office(req.user_agent.as_deref()) {
+        let mut res = login_redirect::ms_office_page(&req.ctx);
+        // respond_to has already selected HTML.
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        return Ok(if opts.halted_before_action { res } else {
+            login_redirect::cache_buster(headers.contains_key("x-requested-with"), res)
+        });
     }
-    if headers.contains_key(header::REFERER) {
-        return Err(Fallback("unauthorized referer send_broken_content"));
+    // send_broken_content! needs an asset or a course home wiki page.
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        let path = referer.split_once("://").map_or(referer, |(_, rest)| {
+            rest.find('/').map_or("", |i| &rest[i..])
+        });
+        if ["/courses/", "/groups/", "/users/", "/api/", "/media_objects/"].iter().any(|prefix| path.starts_with(prefix)) {
+            return Err(Fallback("unauthorized referer send_broken_content"));
+        }
     }
     let key = &req.ctx.app.cookie_key;
-    if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
-        return Err(Fallback("unauthorized return_to"));
-    }
-
     let pool = req.ctx.app.db.default_pool();
     let course_id = ctx.course.id;
     let cenv = penv::course_env(pool, course_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
 
-    let mut has_enrollment = false;
-    let mut has_pending_enrollment = false;
-    for e in &shell.facts.enrollments {
-        if e.user == shell.me()
-            && e.course == CourseId(course_id)
-            && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
-        {
-            has_enrollment = true;
-            if matches!(
-                e.date_state,
-                canvas_policy::facts::DateState::PendingInvited
-                    | canvas_policy::facts::DateState::PendingActive
-            ) {
-                has_pending_enrollment = true;
+    let enrollment = canvas_db::recent_activity::find_context_enrollment(pool, course_id, shell.user.id).await?;
+    let l = shell.locale.as_str();
+    let unavailable = if let Some(enrollment) = enrollment {
+        if cenv.workflow_state == "claimed" {
+            Some(crate::i18n::t(
+                l, "application.errors.unauthorized.unpublished",
+                "This course has not been published by the instructor yet.", &[],
+            ))
+        } else {
+            let state = canvas_db::enrollments_store::enrollment_states_for_display(pool, &[enrollment.id]).await?.pop();
+            let start = state.and_then(|(_, state, until)| {
+                until.filter(|_| matches!(state.as_str(), "pending_active" | "pending_invited"))
+            });
+            let now = req.ctx.clock.now_naive();
+            if let Some(start) = start.filter(|date| *date > now) {
+                let zone = crate::time_parse::request_zone(&req.ctx).await?;
+                let date = zone.utc_to_local(start);
+                let today = zone.utc_to_local(now);
+                let display = match date.date().signed_duration_since(today.date()).num_days() {
+                    0 => crate::i18n::t(l, "date.days.today", "Today", &[]),
+                    1 => crate::i18n::t(l, "date.days.tomorrow", "Tomorrow", &[]),
+                    _ if chrono::Datelike::iso_week(&date) == chrono::Datelike::iso_week(&today) => {
+                        crate::i18n::date_format(l, date, "weekday", "%a")
+                    }
+                    _ => crate::i18n::date_string(l, date, today),
+                };
+                Some(crate::i18n::t(
+                    l, "application.errors.unauthorized.not_started_yet",
+                    "The course you are trying to access has not started yet.  It will start %{date}.",
+                    &[("date", &display)],
+                ))
+            } else {
+                None
             }
         }
-    }
-
-    let l = shell.locale.as_str();
-    let content = if has_enrollment && cenv.workflow_state == "claimed" {
+    } else {
+        None
+    };
+    let content = if let Some(msg) = unavailable {
         let heading = crate::i18n::t(l, "shared.unauthorized.headings.unpublished", "Not Yet Available", &[]);
-        let msg = crate::i18n::t(
-            l,
-            "application.errors.unauthorized.unpublished",
-            "This course has not been published by the instructor yet.",
-            &[],
-        );
         format!(
             "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_unpublished.svg\">\n      <h1>{}</h1>\n      <p>{}</p>\n</div>",
             page::nav::esc(&heading),
             page::nav::esc(&msg),
         )
-    } else if has_enrollment && has_pending_enrollment {
-        return Err(Fallback("unauthorized pending enrollment start_date"));
     } else {
         let access_denied = page::nav::esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
         let heading = if req.params.has("embedded") {
@@ -333,8 +324,12 @@ pub(crate) async fn render_course_unauthorized(
 
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    let return_to = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
-    sess.set_str("return_to", &return_to);
+    let origin = format!("{}://{}", req.scheme, req.host);
+    if let Some(return_to) = clean_return_to(&req.fullpath, &origin) {
+        sess.set_str("return_to", &return_to);
+    } else {
+        sess.set("return_to", SessionVal::Nil);
+    }
     sess.delete("flash");
     let set_cookie = sess.to_set_cookie(key, now);
 
@@ -427,6 +422,12 @@ pub(crate) async fn render_group_unauthorized_env(
     halted: bool,
     js_env_from_view: bool,
 ) -> Result<Response, Fallback> {
+    if !req.html_format {
+        return Err(Fallback::unauthorized_at(page::error_pages::ErrorAt {
+            page_no_cache: halted,
+            ..page::error_pages::ErrorAt::new("Group", ctx.group.id, active_tab)
+        }));
+    }
     let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
     let wrap = Box::new(move |mut p: Page| {
         p.env = env;
@@ -481,9 +482,6 @@ pub(crate) async fn topic_not_found(
     in_layout: impl FnOnce(Page) -> Page + Send,
 ) -> Result<Response, Fallback> {
     use crate::page::error_pages::{NotFound, render_not_found};
-    if req.params.get("embed") == Some("true") {
-        return Err(Fallback("discussion 404 page format"));
-    }
     render_not_found(req, Some(shell), headers, NotFound { layout: Some(Box::new(in_layout)), env, ..NotFound::default() }).await
 }
 
@@ -496,7 +494,7 @@ pub(crate) async fn course_topic_not_found(
     headers: &header::HeaderMap,
     show: bool,
 ) -> Result<Response, Fallback> {
-    let env = rce_env_for_course(req, shell, &ctx, ctx.course.id).await?;
+    let env = if req.html_format { rce_env_for_course(req, shell, &ctx, ctx.course.id).await? } else { Map::new() };
     let student_view = if show { student_view_button(&ctx, None) } else { None };
     topic_not_found(req, shell, headers, env, move |mut p| {
         p.student_view_button = student_view;
@@ -513,6 +511,18 @@ pub(crate) async fn group_topic_not_found(
     ctx: page::GroupShell,
     headers: &header::HeaderMap,
 ) -> Result<Response, Fallback> {
+    if !req.html_format {
+        return topic_not_found(req, shell, headers, Map::new(), move |p| ctx.page(p)).await;
+    }
+    let env = rce_env_for_group(req, shell, &ctx).await?;
+    topic_not_found(req, shell, headers, env, move |p| ctx.page(p)).await
+}
+
+async fn rce_env_for_group(
+    req: &Req,
+    shell: &Shell,
+    ctx: &page::GroupShell,
+) -> Result<Map<String, Value>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
     let mut env = Map::new();
@@ -529,7 +539,7 @@ pub(crate) async fn group_topic_not_found(
         },
     )
     .await?;
-    topic_not_found(req, shell, headers, env, move |p| ctx.page(p)).await
+    Ok(env)
 }
 
 /// `flash[:notice] = msg; redirect_to loc` from an HTML action.
@@ -560,12 +570,6 @@ pub(crate) async fn course_announcements_index(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("announcements#index non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| {
         course_announcements_index_inner(req, course, headers)
@@ -578,12 +582,6 @@ pub(crate) async fn group_announcements_index(
     Path(group): Path<String>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("announcements#index non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| group_announcements_index_inner(req, group, headers)).await
 }
@@ -604,12 +602,15 @@ async fn group_announcements_index_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_group)?;
-    let group_id = parse_local_id(&raw_group, "group_id")?;
+    let group_id = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if !req.html_format && req.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_ANN_RIGHTS).await?;
     // for the access log, which runs after `ctx.page` takes `ctx`
-    let (log_root_account_id, log_has_membership) = (ctx.group.root_account_id, ctx.has_membership_row);
+    let log_root_account_id = ctx.group.root_account_id;
     if !ctx.can("read") {
         // `authorized_action` runs before any `js_env`
         return render_group_unauthorized_env(&req, &shell, ctx, &headers, Map::new(), Some("announcements"), false, false, true)
@@ -620,17 +621,19 @@ async fn group_announcements_index_inner(
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
+    if !req.html_format {
+        let layout = move |p| ctx.page(Page { instui_topnav: true, ..p });
+        let nf = page::error_pages::NotFound {
+            layout: Some(Box::new(layout)),
+            active_tab: Some("announcements"),
+            ..Default::default()
+        };
+        return page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf).await;
+    }
     let membership_uuid = ddb::user_group_membership_uuid(pool, group_id, me).await?;
     let has_membership = ctx.has_membership_row;
     let group_feed = format!("group_{}", ctx.group.uuid);
-    let member_feed = if has_membership {
-        Some(format!(
-            "group_membership_{}",
-            membership_uuid.as_deref().ok_or(Fallback("group membership uuid"))?
-        ))
-    } else {
-        None
-    };
+    let member_feed = membership_uuid.filter(|_| has_membership).map(|uuid| format!("group_membership_{uuid}"));
     let atom_feed_code = member_feed.clone().unwrap_or_else(|| group_feed.clone());
 
     let can_create = ctx.can("create_forum")
@@ -725,12 +728,15 @@ async fn course_announcements_index_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let course_id = parse_local_id(&raw_course, "course_id")?;
+    let course_id = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
+    if !req.html_format && req.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return render_course_unauthorized(
+        return course_denied(
             &req,
             &shell,
             ctx,
@@ -766,15 +772,24 @@ async fn course_announcements_index_inner(
     let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
     let course_uuid = ddb::course_feed_uuid(pool, course_id).await?;
     let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
+    if !req.html_format {
+        let student_view_button = student_view_button(&ctx, Some(page::nav::TAB_ANNOUNCEMENTS));
+        let shell_ref = &shell;
+        let layout = move |p| ctx.page_k5_mode(shell_ref, Page { instui_topnav: true, student_view_button, ..p });
+        let nf = page::error_pages::NotFound {
+            layout: Some(Box::new(layout)),
+            active_tab: Some("announcements"),
+            ..Default::default()
+        };
+        return page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf).await;
+    }
     let enr_feed_code = enr_feed
         .as_ref()
         .and_then(|(u, _)| u.as_deref())
         .map(|u| format!("enrollment_{u}"));
-    let course_feed_code = course_uuid.as_deref().map(|u| format!("course_{u}"));
-    let atom_feed_code = enr_feed_code
-        .as_deref()
-        .or(course_feed_code.as_deref())
-        .ok_or(Fallback("announcements#index missing feed_code"))?;
+    // ActiveRecord#feed_code uses the record id when the uuid is nil.
+    let course_feed_code = format!("course_{}", course_uuid.unwrap_or_else(|| course_id.to_string()));
+    let atom_feed_code = enr_feed_code.as_deref().unwrap_or(&course_feed_code);
 
     // `can_create = @context.announcements.temp_record.grants_right?(@current_user, session, :create)`
     let can_create = ctx.can("manage_course_content_add") || ctx.can("create_announcement");
@@ -806,7 +821,7 @@ async fn course_announcements_index_inner(
     let feed_key: Option<String> = if let Some(ref ec) = enr_feed_code {
         Some(ec.clone())
     } else if ctx.can("manage") {
-        course_feed_code.clone()
+        Some(course_feed_code)
     } else if course_env.workflow_state == "available" && course_env.is_public.unwrap_or(false) {
         Some(format!("course_{course_id}"))
     } else {
@@ -875,16 +890,29 @@ async fn course_announcements_index_inner(
 // DiscussionTopicsController#index
 // ============================================================================
 
+/// The web JSON route uses the same serializer but runs cache_buster
+/// and does not challenge clients with the API's Bearer realm.
+fn web_index_json(mut res: Response, xhr: bool) -> Response {
+    res.headers_mut().remove(header::WWW_AUTHENTICATE);
+    if res.status().is_success() {
+        crate::routes::auth::login_redirect::cache_buster(xhr, res)
+    } else {
+        res
+    }
+}
+
 pub(crate) async fn course_topics_index(
     State(app): State<AppState>,
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#index non-html"))
-        })
-        .await;
+    let (parts, body) = req.into_parts();
+    let json = !page::html_format(&parts) && parts.headers.get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok()).is_some_and(|accept| accept.contains("json"));
+    let req = Request::from_parts(parts, body);
+    if json {
+        let xhr = req.headers().contains_key("x-requested-with");
+        return web_index_json(super::course_topics_index(State(app), Path(course), req).await, xhr);
     }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| course_topics_index_inner(req, course, headers)).await
@@ -895,11 +923,13 @@ pub(crate) async fn group_topics_index(
     Path(group): Path<String>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#index non-html"))
-        })
-        .await;
+    let (parts, body) = req.into_parts();
+    let json = !page::html_format(&parts) && parts.headers.get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok()).is_some_and(|accept| accept.contains("json"));
+    let req = Request::from_parts(parts, body);
+    if json {
+        let xhr = req.headers().contains_key("x-requested-with");
+        return web_index_json(super::group_topics_index(State(app), Path(group), req).await, xhr);
     }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| group_topics_index_inner(req, group, headers)).await
@@ -958,52 +988,92 @@ pub(super) fn yaml_setting_to_json(raw: Option<&str>, key: &str) -> Option<Value
     Some(yaml_to_json(val))
 }
 
-/// `topic.locked? || topic.locked_for?(user)` folded through `[:can_view]`, as
-/// `DiscussionTopicsController#index` partitions a group's topics.
-fn group_topic_in_locked_list(
-    t: &Value,
-    roots: &std::collections::HashMap<i64, Value>,
-    now: chrono::NaiveDateTime,
-) -> Result<bool, Fallback> {
-    if t["locked"].as_bool() == Some(true) {
-        return Ok(true);
-    }
-    Ok(topic_lock_can_view(t, roots, now)?.unwrap_or(false))
+/// `low_level_locked_for?` distinguishes a closed discussion (still
+/// viewable) from a discussion that hasn't opened or its module blocks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TopicLock {
+    Open,
+    Closed,
+    Future,
+    Module,
 }
 
-/// `low_level_locked_for?` without overrides or module locks: `None` when unlocked,
-/// `Some(can_view)` otherwise.
-fn topic_lock_can_view(
-    t: &Value,
-    roots: &std::collections::HashMap<i64, Value>,
-    now: chrono::NaiveDateTime,
-) -> Result<Option<bool>, Fallback> {
-    let at = |k: &str| -> Option<chrono::NaiveDateTime> {
-        t[k].as_str()
-            .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
-    };
-    if !t["assignment_id"].is_null() {
-        return Err(Fallback("group topic assignment lock dates"));
+impl TopicLock {
+    pub(super) fn blocks_view(self) -> bool {
+        matches!(self, Self::Module | Self::Future)
     }
-    if let Some(u) = at("unlock_at").or_else(|| at("delayed_post_at")) {
-        if u > now {
-            return Ok(Some(false));
+}
+
+pub(super) async fn load_topic_modules(
+    req: &Req,
+    facts: &mut canvas_policy::facts::Facts,
+    me: i64,
+) -> Result<(), Fallback> {
+    let items: Vec<_> = facts.coursework.discussion_topics.values()
+        .filter(|t| t.could_be_locked)
+        .map(|t| ("DiscussionTopic", t.id))
+        .collect();
+    if !items.is_empty() {
+        facts.wiki.module_locks = canvas_policy::module_lock::load_module_locks(
+            req.ctx.app.db.default_pool(), &items, &[UserId(me)],
+        ).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn topic_lock(
+    req: &Req,
+    shell: &Shell,
+    facts: &canvas_policy::facts::Facts,
+    topic_id: i64,
+    deep: bool,
+) -> Result<TopicLock, Fallback> {
+    use canvas_policy::coursework_facts::TopicContext;
+    use canvas_policy::module_lock::ModuleLockOutcome;
+    let fenv = flag_env(req, shell);
+    let now = req.ctx.clock.now_naive();
+    let user = Some(UserId(shell.user.id));
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+    let mut current = Some(topic_id);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = current.filter(|id| seen.insert(*id)) {
+        let Some(t) = facts.coursework.discussion_topics.get(&id) else { break };
+        let paced = match t.context {
+            TopicContext::Course(cid) => facts.courses.get(&cid).is_some_and(|c| c.settings.truthy("enable_course_paces")),
+            _ => false,
+        };
+        let (dates, module) = flags.settle(&fenv, |features| {
+            let p = Policy::new(facts, features, now);
+            let dates = p.topic_overridden_dates(t, user);
+            let module = if t.could_be_locked {
+                p.item_locked_by_module(&facts.wiki.module_locks, "DiscussionTopic", id, user, deep)
+            } else {
+                ModuleLockOutcome::Unlocked
+            };
+            (dates, module)
+        }).await?;
+        if !paced && dates.0.is_some_and(|u| u > now) {
+            return Ok(TopicLock::Future);
         }
+        if !paced && dates.1.is_some_and(|l| l < now) {
+            return Ok(TopicLock::Closed);
+        }
+        let locked = match module {
+            ModuleLockOutcome::Unlocked => false,
+            ModuleLockOutcome::Locked(_) => true,
+            ModuleLockOutcome::NeedsEvaluation => crate::routes::modules::progression::item_locked(
+                &req.ctx, &facts.wiki.module_locks, "DiscussionTopic", id, shell.user.id, deep,
+            ).await?.is_some(),
+        };
+        if locked {
+            return Ok(TopicLock::Module);
+        }
+        if t.locked {
+            return Ok(TopicLock::Closed);
+        }
+        current = t.root_topic_id;
     }
-    if at("lock_at").is_some_and(|l| l < now) {
-        return Ok(Some(true));
-    }
-    if t["could_be_locked"].as_bool() == Some(true) {
-        return Err(Fallback("group topic module lock"));
-    }
-    if t["locked"].as_bool() == Some(true) {
-        return Ok(Some(true));
-    }
-    if let Some(rid) = t["root_topic_id"].as_i64() {
-        let root = roots.get(&rid).ok_or(Fallback("group topic root row"))?;
-        return topic_lock_can_view(root, roots, now);
-    }
-    Ok(None)
+    Ok(TopicLock::Open)
 }
 
 async fn group_topics_index_inner(
@@ -1012,63 +1082,57 @@ async fn group_topics_index_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_group)?;
-    if req.params.has("only_announcements")
-        || req.params.has("search_term")
-        || req.params.has("filter_by")
-        || req.params.has("scope")
-        || req.params.has("order_by")
-        || req.params.has("page")
-        || req.params.has("per_page")
-        || req.params.has("exclude_context_module_locked_topics")
-    {
-        return Err(Fallback("discussion_topics#index filtered HTML params"));
+    let announcements = req.params.has("only_announcements");
+    let group_id = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if !req.html_format && req.ctx.login.is_none() {
+        return Err(Fallback::UNAUTHORIZED);
     }
-    let group_id = parse_local_id(&raw_group, "group_id")?;
     req.ctx.localized = true;
-    let shell = Shell::load(&req).await?;
-    let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_TOPIC_RIGHTS).await?;
+    let shell = if req.params.has("root_discussion_topic_id") {
+        Shell::load_allow_embed(&req).await?
+    } else {
+        Shell::load(&req).await?
+    };
+    let mut ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_TOPIC_RIGHTS).await?;
     // for the access log, which runs after `ctx.page` takes `ctx`
     let (log_root_account_id, log_has_membership) = (ctx.group.root_account_id, ctx.has_membership_row);
     if !ctx.can("read") {
         return render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true).await;
     }
     let pool = req.ctx.app.db.default_pool();
-    if !ctx.can("read_forum") {
-        let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
-        let mut env = Map::new();
-        let domain = shell.base_url.split("://").nth(1).unwrap_or(&shell.base_url);
-        insert_rce_js_env(
-            &mut env,
-            &RceInputs {
-                pool,
-                test_mode: req.ctx.app.test_mode,
-                domain,
-                has_user: true,
-                context: ctx.rce_context(),
-                account_chain: Some(&account_chain),
-            },
-        )
-        .await?;
+    if !ctx.can(if announcements { "read_announcements" } else { "read_forum" }) {
+        let env = rce_env_for_group(&req, &shell, &ctx).await?;
         return render_group_unauthorized(&req, &shell, ctx, &headers, env, None, true, false).await;
     }
     let me = shell.user.id;
+    let filters = match super::topics::index_filters(&req.params, me, announcements) {
+        Ok(filters) => filters,
+        Err(body) if body["errors"].is_array() => {
+            // SearchTermTooShortError has no public HTML rescue. Its
+            // logging level suppresses the ErrorReport.
+            let env = rce_env_for_group(&req, &shell, &ctx).await?;
+            let layout = move |p| ctx.page(Page { instui_topnav: true, ..p });
+            let nf = page::error_pages::NotFound { env, layout: Some(Box::new(layout)), ..Default::default() };
+            return page::error_pages::render_unreported(
+                &mut req, Some(&shell), &headers, nf, axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            ).await;
+        }
+        Err(body) => {
+            let res = crate::api::Encoding::from_headers(&headers).render(axum::http::StatusCode::BAD_REQUEST, body);
+            return Ok(crate::routes::auth::login_redirect::cache_buster(headers.contains_key("x-requested-with"), res));
+        }
+    };
     let now = req.ctx.clock.now_naive();
 
     let course_id = ctx.parent_course.as_ref().map(|c| c.id);
-    if let Some(raw_root) = req.params.get("root_discussion_topic_id") {
-        let cid = course_id.ok_or(Fallback("child_topic account group"))?;
-        let root_id: i64 = raw_root.parse().map_err(|_| Fallback("child_topic root id"))?;
-        if !req.params.to_query(&["root_discussion_topic_id"]).is_empty() {
-            return Err(Fallback("child_topic extra params"));
-        }
-        let child = ddb::group_child_topic_id(pool, cid, root_id, group_id)
-            .await?
-            .ok_or(Fallback("child_topic root not found"))?
-            .ok_or(Fallback("child_topic ensure_child_topic_for create"))?;
-        return crate::routes::modules::redirect_302(
-            &format!("{}/groups/{group_id}/discussion_topics/{child}", shell.base_url),
-            true,
-        );
+    if let (Some(cid), Some(root)) = (course_id, req.params.get("root_discussion_topic_id")) {
+        return match super::topics::child_topic(
+            &req.ctx, &req.params, &shell.base_url, cid, group_id,
+            ctx.group.name.as_deref().unwrap_or_default(), root, false,
+        ).await {
+            Err(e) if e.0 == Fallback::NOT_FOUND.0 => group_topic_not_found(&req, &shell, ctx, &headers).await,
+            other => other,
+        };
     }
 
     // ScopedToUser: a group in a course hides children of roots the user can't see.
@@ -1104,52 +1168,63 @@ async fn group_topics_index_inner(
             visible_roots = Some(combined.into_iter().collect());
         }
     }
-    let per_page: i64 = 100;
+    let pagination = super::page_with_default_per_page(&req.params, usize::MAX / 4, 100).ok_or(Fallback::NOT_FOUND)?;
+    let per_page = pagination.per_page;
     let (rows, total) = ddb::list_context_topics(
         pool,
         &ddb::TopicsIndexQuery {
             context_type: "Group",
             context_id: group_id,
-            only_announcements: false,
-            order_by: ddb::TopicOrderBy::Position,
-            pinned: ddb::PinnedFilter::Any,
-            filter_unread_for: None,
-            restrict_announcement_dates_now: None,
+            only_announcements: announcements,
+            order_by: filters.order_by,
+            pinned: filters.pinned,
+            filter_unread_for: filters.filter_unread_for,
+            restrict_announcement_dates_now: (announcements && !ctx.can("manage") && !ctx.can("read_as_admin")).then_some(now),
             restrict_to_ids: None,
             restrict_sections_for_user: None,
-            group_course_visible_root_ids: visible_roots.as_deref(),
-            search_pattern: None,
+            group_course_visible_root_ids: visible_roots.as_deref().filter(|_| !announcements),
+            search_pattern: filters.search_pattern.as_deref(),
             limit: per_page,
-            offset: 0,
+            offset: super::page_offset(&pagination),
         },
     )
     .await?;
     let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
-    let root_ids: Vec<i64> = rows.iter().filter_map(|t| t.root_topic_id).collect();
-    let mut all_ids = ids.clone();
-    all_ids.extend(&root_ids);
-    if !all_ids.is_empty() && ddb::topics_have_overrides(pool, &all_ids).await? {
-        return Err(Fallback("group topic overrides"));
+    load_coursework(pool, &mut ctx.facts, &CourseworkScope {
+        discussion_topics: ids.clone(),
+        ..Default::default()
+    }).await?;
+    load_topic_modules(&req, &mut ctx.facts, me).await?;
+    let paged = crate::api::paginate::Page { total, ..pagination };
+    let link = paged.link_header(&format!("{}/api/v1/groups/{group_id}/discussion_topics", shell.base_url), &req.params);
+    if !req.html_format {
+        let layout = move |p| ctx.page(Page { instui_topnav: true, ..p });
+        let nf = page::error_pages::NotFound { layout: Some(Box::new(layout)), ..Default::default() };
+        let mut resp = page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf).await?;
+        if let Ok(v) = axum::http::HeaderValue::from_str(&link) {
+            resp.headers_mut().insert(header::LINK, v);
+        }
+        return Ok(resp);
     }
-    let mut by_id: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
-    for (id, raw) in ddb::topics_ar_json(pool, &all_ids).await? {
+    let mut by_id = std::collections::HashMap::new();
+    for (id, raw) in ddb::topics_ar_json(pool, &ids).await? {
         let v: Value = serde_json::from_str(&raw).expect("row_to_json is JSON");
         by_id.insert(id, v);
-    }
-    if let Some(cid) = course_id {
-        if !root_ids.is_empty() {
-            let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
-            if Settings::parse(cenv.settings.as_deref()).truthy("enable_course_paces") {
-                return Err(Fallback("group topic course paces"));
-            }
-        }
     }
     let mut open_topics = Vec::new();
     let mut locked_topics = Vec::new();
     for id in &ids {
-        let t = by_id.get(id).ok_or(Fallback("topic as_json row"))?;
+        let Some(t) = by_id.get(id) else { continue };
+        let exclude_module = req.params.has("exclude_context_module_locked_topics");
+        let lock = topic_lock(&req, &shell, &ctx.facts, *id, exclude_module).await?;
+        if (exclude_module && lock == TopicLock::Module)
+            || filters.locked.is_some_and(|want| want != (lock != TopicLock::Open))
+        {
+            continue;
+        }
         let entry = json!({ "discussion_topic": t });
-        if group_topic_in_locked_list(t, &by_id, now)? {
+        // A future unlock omits can_view and goes in openTopics.
+        if t["locked"].as_bool() == Some(true) || lock == TopicLock::Closed {
             locked_topics.push(entry);
         } else {
             open_topics.push(entry);
@@ -1162,9 +1237,13 @@ async fn group_topics_index_inner(
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
         .await?;
     let default_disc_opts = fenv.feature_enabled(&root_target, "default_discussion_options").await?;
-    if fenv.feature_enabled(&site_admin_target, "disallow_threaded_replies_manage").await? {
-        return Err(Fallback("discussion_topics#index group side comments"));
-    }
+    let side_comment_count = if fenv.feature_enabled(&site_admin_target, "disallow_threaded_replies_manage").await? {
+        ddb::side_comment_count(pool, "Group", group_id).await?
+    } else {
+        0
+    };
+    let has_side_comments = fenv.feature_enabled(&site_admin_target, "disallow_threaded_replies_fix_alert").await?
+        && side_comment_count > 0;
     let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
     let account_target = Target::existing(&fenv, ContextRef::Account(ctx.account_id))
         .await?;
@@ -1221,8 +1300,8 @@ async fn group_topics_index_inner(
         json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
     );
     env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(disc_checkpoints));
-    env.insert("HAS_SIDE_COMMENT_DISCUSSIONS".into(), json!(false));
-    env.insert("AMOUNT_OF_SIDE_COMMENT_DISCUSSIONS".into(), json!(0));
+    env.insert("HAS_SIDE_COMMENT_DISCUSSIONS".into(), json!(has_side_comments));
+    env.insert("AMOUNT_OF_SIDE_COMMENT_DISCUSSIONS".into(), json!(side_comment_count));
     env.insert("totalDiscussions".into(), json!(total));
     env.insert(
         "permissions".into(),
@@ -1250,7 +1329,7 @@ async fn group_topics_index_inner(
         "show_additional_speed_grader_links".into(),
         json!(fenv.feature_enabled(&site_admin_target, "additional_speedgrader_links").await?),
     );
-    env.insert("PER_PAGE".into(), json!(per_page));
+    env.insert("PER_PAGE".into(), req.params.get("per_page").map_or_else(|| json!(per_page), |raw| json!(raw)));
     if let Some(cid) = course_id {
         let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
         let course_chain = penv::account_chain_settings(pool, cenv.account_id).await?;
@@ -1314,8 +1393,6 @@ async fn group_topics_index_inner(
     });
     let mut resp = page::render(&req, &shell, page).await?;
     // a group's index runs `Api.paginate` even for HTML, which sets `Link`
-    let paged = crate::api::paginate::Page { current: 1, per_page, total };
-    let link = paged.link_header(&format!("{}/api/v1/groups/{group_id}/discussion_topics", shell.base_url), &req.params);
     if let Ok(v) = axum::http::HeaderValue::from_str(&link) {
         resp.headers_mut().insert(axum::http::header::LINK, v);
     }
@@ -1343,20 +1420,16 @@ async fn course_topics_index_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    if req.params.has("only_announcements")
-        || req.params.has("root_discussion_topic_id")
-        || req.params.has("search_term")
-        || req.params.has("filter_by")
-        || req.params.has("scope")
-    {
-        return Err(Fallback("discussion_topics#index filtered HTML params"));
+    let announcements = req.params.has("only_announcements");
+    let course_id = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
+    if !req.html_format && req.ctx.login.is_none() {
+        return Err(Fallback::UNAUTHORIZED);
     }
-    let course_id = parse_local_id(&raw_course, "course_id")?;
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return render_course_unauthorized(
+        return course_denied(
             &req,
             &shell,
             ctx,
@@ -1369,9 +1442,9 @@ async fn course_topics_index_inner(
         )
         .await;
     }
-    if !ctx.can("read_forum") {
+    if !ctx.can(if announcements { "read_announcements" } else { "read_forum" }) {
         let env = rce_env_for_course(&req, &shell, &ctx, course_id).await?;
-        return render_course_unauthorized(
+        return course_denied(
             &req,
             &shell,
             ctx,
@@ -1386,7 +1459,31 @@ async fn course_topics_index_inner(
     }
 
     let pool = req.ctx.app.db.default_pool();
+    if !req.html_format {
+        let student_view_button = student_view_button(&ctx, None);
+        let layout = move |p| ctx.page(Page { instui_topnav: true, student_view_button, ..p });
+        let nf = page::error_pages::NotFound { layout: Some(Box::new(layout)), ..Default::default() };
+        return page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf).await;
+    }
     let me = shell.user.id;
+    let filters = match super::topics::index_filters(&req.params, me, announcements) {
+        Ok(filters) => filters,
+        Err(body) if body["errors"].is_array() => {
+            // SearchTermTooShortError has no public HTML rescue. Its
+            // logging level suppresses the ErrorReport.
+            let env = rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+            let student_view_button = student_view_button(&ctx, None);
+            let layout = move |p| ctx.page(Page { instui_topnav: true, student_view_button, ..p });
+            let nf = page::error_pages::NotFound { env, layout: Some(Box::new(layout)), ..Default::default() };
+            return page::error_pages::render_unreported(
+                &mut req, Some(&shell), &headers, nf, axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            ).await;
+        }
+        Err(body) => {
+            let res = crate::api::Encoding::from_headers(&headers).render(axum::http::StatusCode::BAD_REQUEST, body);
+            return Ok(crate::routes::auth::login_redirect::cache_buster(headers.contains_key("x-requested-with"), res));
+        }
+    };
     let now = req.ctx.clock.now_naive();
     let course_env = penv::course_env(pool, course_id)
         .await?
@@ -1438,15 +1535,15 @@ async fn course_topics_index_inner(
         &ddb::TopicsIndexQuery {
             context_type: "Course",
             context_id: course_id,
-            only_announcements: false,
-            order_by: ddb::TopicOrderBy::Position,
-            pinned: ddb::PinnedFilter::Any,
-            filter_unread_for: None,
-            restrict_announcement_dates_now: None,
-            restrict_to_ids: restrict_to_ids.as_deref(),
+            only_announcements: announcements,
+            order_by: filters.order_by,
+            pinned: filters.pinned,
+            filter_unread_for: filters.filter_unread_for,
+            restrict_announcement_dates_now: (announcements && !ctx.can("manage") && !ctx.can("read_as_admin")).then_some(now),
+            restrict_to_ids: restrict_to_ids.as_deref().filter(|_| !announcements),
             restrict_sections_for_user: (!can_see_all && !full_obs).then_some(me),
             group_course_visible_root_ids: None,
-            search_pattern: None,
+            search_pattern: filters.search_pattern.as_deref(),
             limit: 1,
             offset: 0,
         },
@@ -1487,7 +1584,7 @@ async fn course_topics_index_inner(
         .feature_enabled(&site_admin_target, "disallow_threaded_replies_manage")
         .await?;
     let side_comment_count = if disallow_manage {
-        ddb::course_side_comment_count(pool, course_id).await?
+        ddb::side_comment_count(pool, "Course", course_id).await?
     } else {
         0
     };
@@ -1570,6 +1667,7 @@ async fn course_topics_index_inner(
         },
     )
     .await?;
+    env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
     env.insert(
         "USER_SETTINGS_URL".into(),
         json!(format!("{}/api/v1/users/{me}/settings", shell.base_url)),
@@ -1607,9 +1705,8 @@ async fn course_topics_index_inner(
         Value::Array(index_menu_tools),
     );
     env.insert("show_additional_speed_grader_links".into(), json!(show_sg_links));
-    env.insert("PER_PAGE".into(), json!(per_page));
+    env.insert("PER_PAGE".into(), req.params.get("per_page").map_or_else(|| json!(per_page), |raw| json!(raw)));
     env.insert("COURSE_ID".into(), json!(course_id.to_string()));
-    env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
     env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
 
@@ -1651,7 +1748,7 @@ async fn course_topics_index_inner(
 
     let course_uuid = ddb::course_feed_uuid(pool, course_id)
         .await?
-        .ok_or(Fallback("discussion_topics#index missing course uuid"))?;
+        .unwrap_or_else(|| course_id.to_string());
     let l = shell.locale.as_str();
     let head_extra = auto_discovery_link(
         "atom",
@@ -1716,13 +1813,6 @@ pub(crate) async fn course_topic_show(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    // a `(.:format)` suffix is answered by `show` itself
-    if wants_non_html(&req) && !id.contains('.') {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#show non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| course_topic_show_inner(req, course, id, headers)).await
 }
@@ -1736,12 +1826,10 @@ pub(crate) async fn course_topic_show_extras(
     if crate::api::format::segment(&course).is_err() || crate::api::format::segment(&id).is_err() {
         return crate::api::format::no_route(&app, req).await;
     }
-    if wants_non_html(&req) || extras.contains('.') {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#show extras non-html"))
-        })
-        .await;
-    }
+    let id = match extras.rsplit_once('.') {
+        Some((_, format)) if !format.contains('/') => format!("{id}.{format}"),
+        _ => id,
+    };
     let headers = req.headers().clone();
     page::serve(app, req, move |req| course_topic_show_inner(req, course, id, headers)).await
 }
@@ -1751,13 +1839,6 @@ pub(crate) async fn group_topic_show(
     Path((group, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    // a `(.:format)` suffix is answered by `show` itself
-    if wants_non_html(&req) && !id.contains('.') {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#show non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| {
         super::group_show::group_topic_show_inner(req, group, id, headers)
@@ -1774,12 +1855,10 @@ pub(crate) async fn group_topic_show_extras(
     if crate::api::format::segment(&group).is_err() || crate::api::format::segment(&id).is_err() {
         return crate::api::format::no_route(&app, req).await;
     }
-    if wants_non_html(&req) || extras.contains('.') {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#show extras non-html"))
-        })
-        .await;
-    }
+    let id = match extras.rsplit_once('.') {
+        Some((_, format)) if !format.contains('/') => format!("{id}.{format}"),
+        _ => id,
+    };
     let headers = req.headers().clone();
     page::serve(app, req, move |req| {
         super::group_show::group_topic_show_inner(req, group, id, headers)
@@ -1792,14 +1871,15 @@ pub(crate) async fn group_topic_show_extras(
 /// `discussion_topics/:id(.:format)`: the id, and whether its suffix names a
 /// format `show`'s `respond_to { format.html }` has no block for (Rails' 406).
 /// A suffixed id that isn't numeric can name a sibling route.
-pub(super) fn show_id(raw: &str) -> Result<(String, bool), Fallback> {
-    use crate::api::format::{Format, numeric, split};
-    match split(raw)? {
-        (id, Format::None) => Ok((id.to_string(), false)),
-        (id, Format::Html) if numeric(id) => Ok((id.to_string(), false)),
-        (id, Format::Other(_)) if numeric(id) => Ok((id.to_string(), true)),
-        _ => Err(Fallback("discussion_topics#show non-html format suffix")),
-    }
+pub(super) fn show_id(raw: &str, html: bool) -> Result<(String, bool), Fallback> {
+    use crate::api::format::{Format, split};
+    let (id, format) = split(raw)?;
+    let non_html = match format {
+        Format::None => !html,
+        Format::Html => false,
+        Format::Other(_) => true,
+    };
+    Ok((id.to_string(), non_html))
 }
 
 fn unreadable_topic_redirect(
@@ -1809,50 +1889,67 @@ fn unreadable_topic_redirect(
     course_id: i64,
     announcement: bool,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::SessionHash;
-    let key = &req.ctx.app.cookie_key;
-    let (msg, list) = if announcement {
-        ("You do not have access to the requested announcement.", "announcements")
-    } else {
-        ("You do not have access to the requested discussion.", "discussion_topics")
-    };
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers(key, headers, now);
-    sess.flash_keep_set("error", msg);
-    let cookie = sess.to_set_cookie(key, now);
+    let list = if announcement { "announcements" } else { "discussion_topics" };
     let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/courses/{course_id}/{list}"), true)?;
-    res.headers_mut().append(header::SET_COOKIE, cookie);
-    res.extensions_mut().insert(page::FlashSwept);
+    flash_unreadable(req, headers, &mut res, announcement);
     Ok(res)
 }
 
-/// `discussion_topics#show` with nobody logged in. A course nobody may read
-/// anonymously redirects to login before the action. In a public course
-/// `visible_for?(nil)` needs `read_forum` (or `read_announcements`), which a
-/// nil user lacks unless the course grants it, so the action ends at
-/// `render_unauthorized_action`: the login redirect. Its earlier exits (a
-/// deleted topic, a group discussion's one-group redirect) go to Rails.
-async fn anonymous_topic_show(req: &Req, cookie: Option<&str>, course_id: i64, topic_id: i64) -> Result<Response, Fallback> {
+pub(super) fn unreadable_message(announcement: bool) -> &'static str {
+    if announcement {
+        "You do not have access to the requested announcement."
+    } else {
+        "You do not have access to the requested discussion."
+    }
+}
+
+pub(super) fn flash_unreadable(req: &Req, headers: &header::HeaderMap, res: &mut Response, announcement: bool) {
+    use crate::routes::auth::session_cookie::SessionHash;
+    let key = &req.ctx.app.cookie_key;
+    let msg = unreadable_message(announcement);
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    sess.flash_keep_set("error", msg);
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(page::FlashSwept);
+}
+
+/// A private course redirects before the topic lookup. In a public
+/// course the action checks the topic and its redirects before authorization.
+async fn anonymous_topic_show(
+    req: &Req,
+    headers: &header::HeaderMap,
+    course_id: i64,
+    topic_id: i64,
+) -> Result<Response, Fallback> {
     use crate::routes::auth::login_redirect as anon;
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     if !anon::anon_can_read_course(req, course_id).await? {
-        // `require_context_and_read_access`: before the action, no cache headers
         return anon::unauthorized_to_login(req, cookie);
     }
     let pool = req.ctx.app.db.default_pool();
+    let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
-        return Err(Fallback("page without a login"));
+        let shell = Shell::load_anonymous(req).await?;
+        let ctx = CourseShell::load_opts(req, &shell, course_id, EXTRA_RIGHTS, opts).await?;
+        return course_topic_not_found(req, &shell, ctx, headers, true).await;
     };
-    if topic.workflow_state == "deleted" || topic.group_category_id.is_some() {
-        return Err(Fallback("page without a login"));
+    let origin = format!("{}://{}", req.scheme, req.host);
+    if !topic.is_announcement() && canvas_db::discussions_anon::course_horizon_column(pool, course_id).await? {
+        let shell = Shell::load_anonymous(req).await?;
+        let ctx = CourseShell::load_opts(req, &shell, course_id, EXTRA_RIGHTS, opts).await?;
+        if ctx.horizon_course() {
+            return Ok(crate::redirect::found(&format!("{origin}/courses/{course_id}/modules")));
+        }
     }
+    if topic.workflow_state == "deleted" {
+        let list = format!("{origin}/courses/{course_id}/discussion_topics");
+        return redirect_with_notice(req, headers, &list, "That topic has been deleted");
+    }
+    // groups_and_group_topics filters memberships on the current user,
+    // so an anonymous visitor cannot take the one-group redirect.
     let right = if topic.is_announcement() { "read_announcements" } else { "read_forum" };
     if anon::anon_course_grants(req, course_id, right).await? {
-        return Err(Fallback("page without a login"));
-    }
-    // `horizon_course?` (the column, then an account flag) sends
-    // non-announcements to the modules first
-    let horizon = canvas_db::discussions_anon::course_horizon_column(pool, course_id).await?;
-    if horizon && !topic.is_announcement() {
         return Err(Fallback("page without a login"));
     }
     anon::unauthorized_to_login(req, cookie).map(anon::no_cache)
@@ -1865,17 +1962,18 @@ async fn course_topic_show_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let (raw_id, non_html) = show_id(&raw_id)?;
+    let (raw_id, non_html) = show_id(&raw_id, req.html_format)?;
     let is_mobile_embed = req.params.get("embed") == Some("true");
-    let course_id = parse_local_id(&raw_course, "course_id")?;
-    let topic_id = parse_local_id(&raw_id, "topic_id")?;
-    if non_html && (req.ctx.login.is_none() || is_mobile_embed) {
-        return Err(Fallback("discussion_topics#show non-html logged out or embedded"));
+    let course_id = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
+    let topic_id = parse_local_id(&raw_id)?;
+    req.html_format = !non_html;
+    if non_html && req.ctx.login.is_none() {
+        return Err(Fallback::UNAUTHORIZED);
     }
     // `require_context_and_read_access` runs before the topic lookup
     if req.ctx.login.is_none() {
-        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-        return anonymous_topic_show(&req, cookie, course_id, topic_id).await;
+        req.ctx.localized = true;
+        return anonymous_topic_show(&req, &headers, course_id, topic_id).await;
     }
     req.ctx.localized = true;
     let shell = if is_mobile_embed {
@@ -1886,14 +1984,11 @@ async fn course_topic_show_inner(
     let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, EXTRA_RIGHTS, opts).await?;
     if non_html {
-        if !ctx.can("read") {
-            return Err(Fallback("discussion_topics#show non-html unauthorized"));
-        }
         // the 406 comes after the read-state writes: nothing it can't render may follow them
         crate::page::error_pages::not_acceptable_unported(&req, &headers, Some(&shell))?;
     }
     if !ctx.can("read") {
-        return render_course_unauthorized(
+        return course_denied(
             &req,
             &shell,
             ctx,
@@ -1911,9 +2006,6 @@ async fn course_topic_show_inner(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
-        if non_html {
-            return Err(Fallback("discussion_topics#show non-html not found"));
-        }
         return course_topic_not_found(&req, &shell, ctx, &headers, true).await;
     };
     // `show`: a horizon course sends non-announcements to its modules
@@ -1934,18 +2026,7 @@ async fn course_topic_show_inner(
         &topic.assignment_id.into_iter().collect::<Vec<_>>(),
     )
     .await?;
-    if topic.could_be_locked || topic.root_topic_id.is_some() {
-        let mut items: Vec<(&str, i64)> = vec![("DiscussionTopic", topic.id)];
-        if let Some(rt) = topic.root_topic_id {
-            items.push(("DiscussionTopic", rt));
-        }
-        facts.wiki.module_locks = canvas_policy::module_lock::load_module_locks(
-            pool,
-            &items,
-            &[UserId(me)],
-        )
-        .await?;
-    }
+    load_topic_modules(&req, &mut facts, me).await?;
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
     let (
         can_read,
@@ -1954,7 +2035,7 @@ async fn course_topic_show_inner(
         can_update_asg,
         can_manage_rubrics,
         can_reply,
-        module_lock_outcome,
+        topic_admin,
     ) = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
@@ -1963,28 +2044,6 @@ async fn course_topic_show_inner(
             let asg = topic
                 .assignment_id
                 .and_then(|aid| facts.coursework.assignments.get(&aid));
-            let mod_lock = if topic.could_be_locked {
-                p.item_locked_by_module(
-                    &facts.wiki.module_locks,
-                    "DiscussionTopic",
-                    topic.id,
-                    u,
-                    true,
-                )
-            } else {
-                canvas_policy::module_lock::ModuleLockOutcome::Unlocked
-            };
-            let mod_lock = match (mod_lock, topic.root_topic_id) {
-                (canvas_policy::module_lock::ModuleLockOutcome::Unlocked, Some(rt)) => p
-                    .item_locked_by_module(
-                        &facts.wiki.module_locks,
-                        "DiscussionTopic",
-                        rt,
-                        u,
-                        true,
-                    ),
-                (other, _) => other,
-            };
             (
                 // `@topic.grants_right?(:read) && @topic.visible_for?(@current_user)`
                 p.grants(dt, u, "read") && p.topic_visible(dt, u),
@@ -1993,30 +2052,10 @@ async fn course_topic_show_inner(
                 asg.is_some_and(|a| p.grants(a, u, "update")),
                 asg.is_some_and(|a| p.grants(a, u, "update")),
                 p.grants(dt, u, "reply"),
-                mod_lock,
+                p.grants(dt, u, "read_as_admin"),
             )
         })
         .await?;
-    let locked_by_module = match module_lock_outcome {
-        canvas_policy::module_lock::ModuleLockOutcome::Unlocked => false,
-        canvas_policy::module_lock::ModuleLockOutcome::Locked(_) => true,
-        // `deep_check_if_needed`: evaluate the progressions, then the topic and its root again
-        canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
-            let mut locked = false;
-            let ids = topic.could_be_locked.then_some(topic.id).into_iter().chain(topic.root_topic_id);
-            for id in ids {
-                let lf = &facts.wiki.module_locks;
-                if crate::routes::modules::progression::item_locked_deep(&req.ctx, lf, "DiscussionTopic", id, me)
-                    .await?
-                    .is_some()
-                {
-                    locked = true;
-                    break;
-                }
-            }
-            locked
-        }
-    };
     let preferred_mod_item_id = req
         .params
         .get("module_item_id")
@@ -2065,12 +2104,14 @@ async fn course_topic_show_inner(
         && !ctx.can("manage")
         && !ctx.can("read_as_admin")
         && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
-    if !can_read || ann_hidden_by_date {
-        if non_html {
-            // `flash[:error]` is set before `respond_to` raises
-            return Err(Fallback("discussion_topics#show non-html unreadable"));
-        }
-        return unreadable_topic_redirect(&req, &headers, &shell.base_url, course_id, topic.is_announcement());
+    let readable = can_read && !ann_hidden_by_date;
+    if !readable && !non_html {
+        let enrollment = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
+        ddb::log_asset_access(
+            pool, me, "Course", course_id, topic.root_account_id, &format!("discussion_topic_{}", topic.id),
+            "topics", "topics", topic.title.as_deref(), enrollment.as_ref().map(|(_, t)| t.as_str()), now,
+        ).await?;
+        return unreadable_topic_redirect(&req, &headers, &shell.base_url, course_id, topic.is_announcement()).map_err(Fallback::after_write);
     }
 
     let course_env = penv::course_env(pool, course_id)
@@ -2080,24 +2121,8 @@ async fn course_topic_show_inner(
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     let course_settings = Settings::parse(course_env.settings.as_deref());
 
-    let has_dates =
-        topic.lock_at.is_some() || topic.delayed_post_at.is_some() || topic.unlock_at.is_some();
-    if has_dates
-        && topic.assignment_id.is_some()
-        && (!ctx.can("read_as_admin") || !can_attach_topic)
-    {
-        return Err(Fallback("discussion_topics#show graded date lock check"));
-    }
-    let course_paces = course_settings.truthy("enable_course_paces");
-    let raw_date_locked = !course_paces
-        && (topic.effective_delayed_post_at().is_some_and(|t| t > now)
-            || topic.lock_at.is_some_and(|t| t < now));
-    // `low_level_locked_for?` sets `can_view: true` for `lock_at < now` and `locked?`,
-    // only omitting `can_view` when `unlock_at`/`delayed_post_at > now` or module-locked.
-    let locked_blocks_read_state = locked_by_module
-        || (!ctx.can("read_as_admin")
-            && !course_paces
-            && topic.effective_delayed_post_at().is_some_and(|t| t > now));
+    let lock = topic_lock(&req, &shell, &facts, topic.id, !topic_admin).await?;
+    let locked_blocks_read_state = !readable || (!topic_admin && lock.blocks_view());
 
     let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
         .await?;
@@ -2128,11 +2153,11 @@ async fn course_topic_show_inner(
         }
     }
 
-    let unfiled_folder_id = canvas_db::files_store::get_or_create_unfiled_folder(
-        pool, "User", me, 0, now,
-    )
-    .await?
-    .id;
+    let unfiled_folder_id = if readable {
+        Some(canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, 0, now).await?.id)
+    } else {
+        None
+    };
 
     // Side effects matching Rails `#show`:
     // 1. `@topic.change_read_state("read", @current_user)` (unless `@locked` with `!can_view`)
@@ -2191,16 +2216,24 @@ async fn course_topic_show_inner(
         let active_tab = if topic.is_announcement() { "announcements" } else { "discussions" };
         let student_view_button = student_view_button(&ctx, None);
         let shell_ref = &shell;
+        let announcement = topic.is_announcement();
         let layout = move |p: Page| {
             let mut p = ctx.page_k5_mode(shell_ref, Page { title: Some(title), student_view_button, instui_topnav: true, ..p });
-            p.js_bundles.insert(0, "discussion_topics_post");
-            p.css_bundles = vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"];
+            if readable {
+                p.js_bundles.insert(0, "discussion_topics_post");
+                p.css_bundles = vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"];
+            } else {
+                p.flash_now.push(("error", super::pages::unreadable_message(announcement).to_owned()));
+            }
             p
         };
         let nf = crate::page::error_pages::NotFound { layout: Some(Box::new(layout)), active_tab: Some(active_tab), ..Default::default() };
-        return crate::page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf)
-            .await
-            .map_err(|f| Fallback::after_write(f.0));
+        let mut response = crate::page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf)
+            .await.map_err(|f| Fallback::after_write(f.0))?;
+        if !readable {
+            super::pages::flash_unreadable(&req, &headers, &mut response, topic.is_announcement());
+        }
+        return Ok(response);
     }
 
     // 2. `log_asset_access(@topic, "topics", "topics")`
@@ -2334,7 +2367,7 @@ async fn course_topic_show_inner(
     }
 
     let allow_student_att = course_settings.not_false("allow_student_forum_attachments");
-    let available_for = topic.published() && !topic.locked && !raw_date_locked;
+    let available_for = topic.published() && lock == TopicLock::Open;
     let can_attach_entries = can_attach_topic
         || (allow_student_att && ctx.can("post_to_forum") && available_for);
     let assign_to_tags =
@@ -2499,9 +2532,10 @@ async fn course_topic_show_inner(
         .map(|u| format!("enrollment_{u}"));
     let rss_feed_code = match enr_feed_code {
         Some(c) => Some(c),
-        None if course_env.workflow_state == "available" => ddb::course_feed_uuid(pool, course_id)
-            .await?
-            .map(|u| format!("course_{u}")),
+        None if course_env.workflow_state == "available" => {
+            let uuid = ddb::course_feed_uuid(pool, course_id).await?.unwrap_or_else(|| course_id.to_string());
+            Some(format!("course_{uuid}"))
+        }
         None => None,
     };
     let l = shell.locale.as_str();
@@ -2610,13 +2644,16 @@ async fn course_topic_insights_inner(
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let course_id = parse_local_id(&raw_course, "course_id")?;
-    let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    let course_id = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
+    let topic_id = parse_local_id(&raw_id)?;
+    if req.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return render_course_unauthorized(
+        return course_denied(
             &req,
             &shell,
             ctx,
@@ -2635,9 +2672,6 @@ async fn course_topic_insights_inner(
     let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
         return course_topic_not_found(&req, &shell, ctx, &headers, false).await;
     };
-    if topic.workflow_state == "deleted" {
-        return Err(Fallback("discussion_topics#insights deleted topic"));
-    }
     let fenv = flag_env(&req, &shell);
     let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
         .await?;
@@ -2648,7 +2682,7 @@ async fn course_topic_insights_inner(
         && fenv.feature_enabled(&course_target, "discussion_insights").await?;
     if !allowed {
         let env = rce_env_for_course(&req, &shell, &ctx, course_id).await?;
-        return render_course_unauthorized(
+        return course_denied(
             &req,
             &shell,
             ctx,
@@ -2774,8 +2808,11 @@ async fn group_topic_insights_inner(
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let group_id = parse_local_id(&raw_group, "group_id")?;
-    let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    let group_id = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    let topic_id = parse_local_id(&raw_id)?;
+    if req.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = crate::page::GroupShell::load(&req, &shell, group_id, &["read", "manage_files_add", "manage_files_edit"]).await?;
@@ -2798,9 +2835,6 @@ async fn group_topic_insights_inner(
     let Some(topic) = ddb::find_topic(pool, "Group", group_id, topic_id, false).await? else {
         return group_topic_not_found(&req, &shell, ctx, &headers).await;
     };
-    if topic.workflow_state == "deleted" {
-        return Err(Fallback("discussion_topics#insights deleted topic"));
-    }
     let parent_course_id = ctx.parent_course.as_ref().map(|c| c.id);
     let allowed = if topic.is_announcement() {
         false
@@ -2919,17 +2953,26 @@ async fn group_topic_insights_inner(
     page::render(&req, &shell, page).await
 }
 
+pub(super) async fn render_editor(
+    req: &Req,
+    shell: &Shell,
+    page: Page,
+    headers: &header::HeaderMap,
+) -> Result<Response, Fallback> {
+    let mut response = page::render(req, shell, page).await?;
+    // cache_buster skips XHR, leaving cache control to Rack::ETag.
+    if headers.get("x-requested-with").is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest")) {
+        response.headers_mut().remove(header::CACHE_CONTROL);
+        response.headers_mut().remove(header::PRAGMA);
+    }
+    Ok(response)
+}
+
 pub(crate) async fn course_topics_new(
     State(app): State<AppState>,
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#new non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| {
         super::edit_page::course_topic_edit_or_new_inner(req, course, None, headers)
@@ -2942,12 +2985,6 @@ pub(crate) async fn group_topics_new(
     Path(group): Path<String>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#new non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| {
         super::group_edit::group_topic_edit_or_new_inner(req, group, None, headers)
@@ -2960,12 +2997,6 @@ pub(crate) async fn course_topic_edit(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#edit non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| {
         super::edit_page::course_topic_edit_or_new_inner(req, course, Some(id), headers)
@@ -2978,12 +3009,6 @@ pub(crate) async fn group_topic_edit(
     Path((group, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
-        return page::serve(app, req, |_| async {
-            Err(Fallback("discussion_topics#edit non-html"))
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| {
         super::group_edit::group_topic_edit_or_new_inner(req, group, Some(id), headers)

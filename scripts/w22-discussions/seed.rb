@@ -22,6 +22,7 @@ root.update!(default_time_zone: defined?(ROOT_TZ) ? ROOT_TZ : "UTC")
 Account.site_admin.enable_feature!(:disallow_threaded_replies_manage)
 root.enable_feature!(:allow_attachment_association_creation)
 root.enable_feature!(:file_association_access)
+root.enable_feature!(:youtube_overlay)
 Account.clear_special_account_cache!(force: true)
 
 def make_user(root, name)
@@ -187,7 +188,122 @@ course3.enroll_student(s1, enrollment_state: "active")
 sub = root.sub_accounts.create!(name: "Sub")
 AccountUser.create!(account: root, user: teacher) # admin
 
+flat = flat_parent = side_parent = old = draft = unavailable = group2 = group2_topic = nil
+Timecop.freeze(Time.utc(2026, 5, 4, 11, 10)) do
+  flat = course.discussion_topics.create!(title: "Flat", user: teacher)
+  flat.update_column(:discussion_type, "flat")
+  flat_parent = flat.discussion_entries.create!(message: "2026-05-04T11:12:13 in my time zone", user: s1)
+  side_parent = side.discussion_entries.create!(message: "side", user: s1)
+  old = course.discussion_topics.create!(title: "Old", user: teacher)
+  old.update_column(:created_at, 15.days.ago)
+  old.discussion_entries.create!(message: "recent", user: s2)
+  draft = course.discussion_topics.create!(title: "Draft", user: teacher, workflow_state: "unpublished")
+  unavailable = course3.discussion_topics.create!(title: "Inactive Course", user: teacher)
+  group2 = course2.groups.create!(name: "Periods")
+  group2.add_user(teacher)
+  group2_topic = group2.discussion_topics.create!(title: "GP Topic", user: teacher)
+end
+course.enable_feature!(:discussion_summary)
+def seed_summary(topic, viewer, text, obsolete)
+  input = "  Discuss & compare  "
+  content = DiscussionTopic::PromptPresenter.new(topic).content_for_summary
+  focus = DiscussionTopic::PromptPresenter.focus_for_summary(user_input: input)
+  digest = Digest::SHA256.hexdigest({ CONTENT: content, FOCUS: focus }.to_json)
+  attrs = { user: viewer, user_input: input, input_tokens: 2, output_tokens: 4, generation_time: 0.2, locale: "en" }
+  raw = topic.summaries.create!(**attrs, summary: "Raw", llm_config_version: "raw-V4_A",
+                                dynamic_content_hash: obsolete ? "old" : digest)
+  topic.summaries.create!(**attrs, parent: raw, summary: text, llm_config_version: "refined-V2_A",
+                          dynamic_content_hash: "refined")
+end
+current = seed_summary(plain, teacher, "Current", false)
+stale = seed_summary(mv_ok, teacher, "Obsolete", true)
+# Deleted file links use the full display path if no replacement_id is set.
+files = Folder.root_folders(course).first
+def linked_file(course, folder, name)
+  file = Tempfile.new(["link", ".txt"])
+  file.write("text")
+  file.flush
+  Attachment.create!(context: course, folder:, filename: name, display_name: name, content_type: "text/plain",
+                     uploaded_data: Rack::Test::UploadedFile.new(file.path, "text/plain"))
+end
+deleted = linked_file(course, files, "Résumé One.txt")
+deleted.update_columns(file_state: "deleted", folder_id: nil, replacement_attachment_id: nil)
+encoded = linked_file(course, files, "encoded.txt")
+encoded.update_column(:display_name, "résumé%20one.TXT")
+sub1 = course.folders.create!(parent_folder: files, name: "Docs", workflow_state: "visible")
+sub2 = course.folders.create!(parent_folder: files, name: "Other", workflow_state: "visible")
+sub2.update_columns(name: sub1.name, full_name: sub1.full_name)
+old_link = linked_file(course, sub1, "doc.txt")
+old_link.update_columns(file_state: "deleted", replacement_attachment_id: nil)
+linked_file(course, sub2, "doc.txt")
+markup = [deleted, old_link].map { |f| %(<a href="/courses/#{course.id}/files/#{f.id}/download">file</a>) }.join
+link_topic = course.discussion_topics.create!(title: "Links", message: "<p>links</p>", user: teacher)
+link_topic.update_column(:message, markup)
+youtube_topics = [
+  '<iframe src="https://youtube.com/embed/abc"></iframe>',
+  '<iframe src="https://www.youtube-nocookie.com/embed/abc"></iframe>',
+  '<a href="https://youtube.com/embed/abc">Link</a>',
+  '<p>This page has embedded YouTube content that may display advertisements.</p><iframe src="https://youtube.com/embed/abc"></iframe>'
+].map do |message|
+  t = course.discussion_topics.create!(title: "Embedded video", user: teacher)
+  t.update_column(:message, message)
+  t.id
+end
+graded = DiscussionTopic.create_graded_topic!(course:, title: "Graded topic", user: teacher)
+sections_topic = course.discussion_topics.create!(title: "Section topic", user: teacher)
+sections_topic.update_column(:is_section_specific, true)
+sections_topic.course_sections << course.default_section
+deleted_topic = course.discussion_topics.create!(title: "Deleted topic", user: teacher)
+deleted_topic.update_column(:workflow_state, "deleted")
+deleted_group = grp.discussion_topics.create!(title: "Deleted group", user: teacher)
+deleted_group.update_column(:workflow_state, "deleted")
+career = root.courses.create!(name: "Career", workflow_state: "available")
+career.enroll_teacher(teacher, enrollment_state: "active")
+career_topic = career.discussion_topics.create!(title: "Pre-existing", user: teacher)
+root.enable_feature!(:horizon_course_setting)
+career.update_column(:horizon_course, true)
+group_draft = grp.discussion_topics.create!(title: "Draft", user: teacher, workflow_state: "unpublished")
+graded_entry = graded.discussion_entries.create!(message: "second student entry", user: s2)
+delayed = Timecop.freeze(Time.utc(2026, 5, 4, 11, 20)) do
+  course.announcements.create!(title: "Scheduled", message: "Later", user: teacher, workflow_state: "post_delayed", delayed_post_at: Time.utc(2026, 5, 12))
+end
+course3.enroll_user(s2, "ObserverEnrollment", enrollment_state: "active", associated_user_id: s1.id)
+legacy = root.courses.create!(name: "Legacy", workflow_state: "available")
+legacy.update_column(:uuid, nil)
+misplaced = legacy.discussion_topics.create!(title: "Course child", user: teacher)
+misplaced.update_columns(root_topic_id: mod_root.id, group_category_id: mod_root.group_category_id)
+public_course = root.courses.create!(name: "Public", workflow_state: "available", is_public: true)
+public_topic = public_course.discussion_topics.create!(title: "Public forum", user: teacher)
+public_deleted = public_course.discussion_topics.create!(title: "Deleted forum", user: teacher)
+public_deleted.update_column(:workflow_state, "deleted")
+future = root.courses.create!(name: "Future", workflow_state: "available")
+future.restrict_student_future_view = true
+future.start_at = Time.utc(2027, 1, 20)
+future.restrict_enrollments_to_course_dates = true
+future.save!
+future.enroll_student(s1, enrollment_state: "active")
+mastery = root.courses.create!(name: "Mastery", workflow_state: "available")
+mastery.conditional_release = true
+mastery.save!
+mastery.enroll_teacher(teacher, enrollment_state: "active")
+mastery.enroll_student(s1, enrollment_state: "active")
+standard = mastery.grading_standards.create!(title: "Two levels", data: [["Pass", 0.7], ["Fail", 0]])
+mastery_topic = DiscussionTopic.create_graded_topic!(course: mastery, title: "Mastery topic", user: teacher)
+mastery_topic.assignment.update_column(:grading_standard_id, standard.id)
+mastery_topic.assignment.assignment_overrides.create!(set: mastery.default_section, title: "Main section")
 puts({
+  mastery: mastery.id, mastery_topic: mastery_topic.id,
+  future: future.id, public_course: public_course.id, public_topic: public_topic.id, public_deleted: public_deleted.id,
+  legacy: legacy.id, misplaced: misplaced.id,
+  delayed: delayed.id,
+  graded_entry: graded_entry.id, group_draft: group_draft.id,
+  graded: graded.id, sections_topic: sections_topic.id, deleted_topic: deleted_topic.id, deleted_group: deleted_group.id,
+  youtube_topics:, link_topic: link_topic.id, encoded: encoded.id, career: career.id, career_topic: career_topic.id,
+  section: course.default_section.id, other_section: course2.default_section.id,
+  current: current.id, stale: stale.id,
+  flat: flat.id, flat_parent: flat_parent.id, side_parent: side_parent.id,
+  old: old.id, draft: draft.id, unavailable: unavailable.id,
+  group2: group2.id, group2_topic: group2_topic.id,
   root: root.id, sub: sub.id, course: course.id, teacher: teacher.id, s1: s1.id, s2: s2.id, denver: denver.id,
   teacher_p: teacher_p.id, s1_p: s1_p.id, s2_p: s2_p.id, outsider_p: outsider_p.id, denver_p: denver_p.id,
   mv_missing: mv_missing.id, mv_blank: mv_blank.id, mv_bad: mv_bad.id, mv_ok: mv_ok.id,

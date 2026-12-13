@@ -550,6 +550,8 @@ fn renders_html_for_any_format(path: &str) -> bool {
 fn answers_json_itself(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     matches!(segs.as_slice(), ["help_links"] | ["accounts", _, "sub_accounts" | "sub_accounts.json"])
+        || matches!(segs.as_slice(), ["courses" | "groups", _, "discussion_topics", id, rest @ ..]
+            if !matches!(rest, ["insights" | "edit"]) && id.split('.').next().is_some_and(|s| s.parse::<i64>().is_ok()))
 }
 
 /// Actions whose handler answers every format itself (`media_objects#show`
@@ -570,8 +572,14 @@ fn handles_any_format(path: &str) -> bool {
             | ["courses" | "groups" | "accounts" | "users", _, "external_content", "success", _, _]
     );
     let groups_new = matches!(segs.as_slice(), ["courses", _, "groups", "new"]);
+    let discussion = matches!(
+        segs.as_slice(),
+        ["courses" | "groups", _, "announcements" | "discussion_topics"]
+            | ["courses" | "groups", _, "discussion_topics", "new"]
+            | ["courses" | "groups", _, "discussion_topics", _, "edit"]
+    );
     let course_download = matches!(segs.as_slice(), ["courses", _, "media_download.mp4"]);
-    media || course_download || external_content || groups_new
+    media || course_download || external_content || groups_new || discussion
 }
 
 /// `ApplicationController#mobile_device?`: a `mobile` param (any value),

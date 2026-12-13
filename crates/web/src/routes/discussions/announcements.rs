@@ -63,7 +63,7 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
                 json!({ "message": "Invalid context_codes; only `course` codes are supported" }),
             ));
         };
-        let cid = parse_local_id(rest, "non-numeric course context_code")?;
+        let cid = parse_local_id(rest)?;
         course_ids.push(cid);
     }
 
@@ -294,7 +294,7 @@ pub(crate) async fn accessibility_scan(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let ann_id = parse_local_id(&ann_raw, "non-numeric announcement_id")?;
+    let ann_id = parse_local_id(&ann_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(topic) = ddb::find_topic(pool, "Course", ctx.id(), ann_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -868,7 +868,7 @@ pub(crate) async fn web_show(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let id = parse_local_id(&id_raw, "non-numeric announcement id")?;
+    let id = parse_local_id(&id_raw)?;
     let loc = format!("{}/courses/{}/discussion_topics/{id}", call.origin, ctx.id());
     let mut res = crate::redirect::found(&loc);
     res.headers_mut().insert(
@@ -898,7 +898,7 @@ pub(crate) async fn web_group_show(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let id = parse_local_id(&id_raw, "non-numeric announcement id")?;
+    let id = parse_local_id(&id_raw)?;
     let loc = format!("{}/groups/{}/discussion_topics/{id}", call.origin, ctx.id());
     Ok(crate::routes::auth::login_redirect::no_cache(
         crate::redirect::found(&loc),

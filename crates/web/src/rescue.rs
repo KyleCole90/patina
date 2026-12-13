@@ -152,6 +152,7 @@ async fn log_exception(
     act: &Action<'_>,
     raised: &Raised<'_>,
     request_context_id: &str,
+    team: &str,
     html_xhr: bool,
 ) -> Result<i64, Fallback> {
     // `request.request_parameters`: a form or JSON body's params
@@ -196,7 +197,7 @@ async fn log_exception(
     } else if act.controller.starts_with("quizzes/") {
         crate::api::error_report::log_team(ctx, &f.parts, &r, request_context_id, "quizzes").await
     } else {
-        crate::api::error_report::log(ctx, &f.parts, &r, request_context_id).await
+        crate::api::error_report::log_team(ctx, &f.parts, &r, request_context_id, team).await
     }
 }
 
@@ -264,7 +265,7 @@ pub(crate) async fn server_error(
     let id = if EXPECTED.contains(&raised.class) {
         None
     } else {
-        Some(log_exception(&req.ctx, f, act, raised, &request_context_id, html_xhr).await?)
+        Some(log_exception(&req.ctx, f, act, raised, &request_context_id, "unknown", html_xhr).await?)
     };
     sess.set("last_error_id", id.map_or(SessionVal::Nil, SessionVal::Int));
 
@@ -365,7 +366,7 @@ pub(crate) async fn api_error(
     act: &Action<'_>,
     raised: &Raised<'_>,
 ) -> Result<Response, Fallback> {
-    let id = log_exception(&call.ctx, f, act, raised, &crate::api::error_report::request_context_id(), false).await?;
+    let id = log_exception(&call.ctx, f, act, raised, &crate::api::error_report::request_context_id(), "unknown", false).await?;
     let body = json!({
         "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }],
         "error_report_id": id,
@@ -385,5 +386,15 @@ pub(crate) async fn log_only(
     act: &Action<'_>,
     raised: &Raised<'_>,
 ) -> Result<i64, Fallback> {
-    log_exception(ctx, f, act, raised, &crate::api::error_report::request_context_id(), false).await
+    log_only_for_team(ctx, f, act, raised, "unknown").await
+}
+
+pub(crate) async fn log_only_for_team(
+    ctx: &crate::ctx::Ctx,
+    f: &RequestFacts,
+    act: &Action<'_>,
+    raised: &Raised<'_>,
+    team: &str,
+) -> Result<i64, Fallback> {
+    log_exception(ctx, f, act, raised, &crate::api::error_report::request_context_id(), team, false).await
 }

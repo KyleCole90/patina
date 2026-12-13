@@ -16,8 +16,7 @@ pub(crate) async fn topic_notifications_exist(pool: &canvas_db::PgPool) -> Resul
     Ok(gw7::has_any_notification(pool, TOPIC_NOTIFICATIONS).await?)
 }
 
-/// `stream_item_recipients` for a topic in `ctx` (author included), or a fallback when
-/// Rails would broadcast or the context isn't active.
+/// The topic duplicate path, which has no broadcast plan.
 pub(crate) async fn topic_stream_recipients(
     pool: &canvas_db::PgPool,
     ctx: &ResolvedContext,
@@ -28,23 +27,20 @@ pub(crate) async fn topic_stream_recipients(
     if gw7::has_any_notification(pool, TOPIC_NOTIFICATIONS).await? {
         return Err(Fallback("discussion_topic broadcast notification"));
     }
-    topic_stream_participants(pool, ctx, author, section_ids, now).await
+    topic_active_participants(pool, ctx, author, section_ids, now).await
 }
 
-/// [`topic_stream_recipients`] for a caller that plans the topic's broadcast itself.
-pub(crate) async fn topic_stream_participants(
+/// `DiscussionTopic#participants` plus the course instructors for a group.
+/// Only courses filter participants by section.
+pub(super) async fn topic_stream_participants(
     pool: &canvas_db::PgPool,
     ctx: &ResolvedContext,
-    author: i64,
+    author: Option<i64>,
     section_ids: Option<&[i64]>,
     now: chrono::NaiveDateTime,
 ) -> Result<Vec<i64>, Fallback> {
-    let mut recips = match ctx {
+    let mut users = match ctx {
         ResolvedContext::Course(c) => {
-            let course = gdisc::find_course_meta(pool, c.id).await?.ok_or(Fallback("discussion_topic stream course"))?;
-            if course.workflow_state != "available" || course.conclude_at.is_some_and(|d| d < now) {
-                return Err(Fallback("discussion_topic inactive course stream"));
-            }
             let base = gw7::active_course_participant_ids(pool, c.id, now).await?;
             match section_ids {
                 Some(sids) => gw10::filter_users_with_section_visibility(pool, c.id, sids, &base).await?,
@@ -52,35 +48,17 @@ pub(crate) async fn topic_stream_participants(
             }
         }
         ResolvedContext::Group(g) => {
-            if section_ids.is_some() {
-                return Err(Fallback("discussion_topic specific_sections in group"));
-            }
-            let group = gdisc::find_group_context(pool, g.id).await?.ok_or(Fallback("discussion_topic stream group"))?;
-            if group.workflow_state != "available" {
-                return Err(Fallback("discussion_topic inactive group stream"));
-            }
-            let course = if group.context_type == "Course" {
-                gdisc::find_course_meta(pool, group.context_id).await?
-            } else {
-                None
-            };
-            if let Some(c) = &course {
-                if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
-                    return Err(Fallback("discussion_topic inactive course stream"));
-                }
-            }
-            gw7::active_group_participant_ids(pool, g.id, course.as_ref().map(|c| c.id), now).await?
+            let cid = (g.context_type == "Course").then_some(g.context_id);
+            gw7::active_group_participant_ids(pool, g.id, cid, now).await?
         }
     };
-    recips.push(author);
-    recips.sort_unstable();
-    recips.dedup();
-    Ok(recips)
+    users.extend(author);
+    users.sort_unstable();
+    users.dedup();
+    Ok(users)
 }
 
-/// `active_participants_include_tas_and_teachers` for an ungraded topic: an
-/// unpublished course's topic is `visible_to_admins_only?`, so only its
-/// `participating_admins` get it; otherwise [`topic_stream_participants`].
+/// An unpublished course's topic is `visible_to_admins_only?`.
 pub(crate) async fn topic_active_participants(
     pool: &canvas_db::PgPool,
     ctx: &ResolvedContext,
@@ -89,11 +67,75 @@ pub(crate) async fn topic_active_participants(
     now: chrono::NaiveDateTime,
 ) -> Result<Vec<i64>, Fallback> {
     if let ResolvedContext::Course(c) = ctx {
-        if !canvas_db::notify_store::course_available(pool, c.id).await? {
+        if c.workflow_state != "available" {
             return Ok(canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id).await?);
         }
     }
-    topic_stream_participants(pool, ctx, author, section_ids, now).await
+    topic_stream_participants(pool, ctx, Some(author), section_ids, now).await
+}
+
+/// `DiscussionEntry.on_create_send_to_streams` calls
+/// `active_participants_with_visibility` after the new entry is saved.
+/// Plan before writing, including the pending author in the recent posters.
+pub(super) async fn entry_recipients(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic: &gdisc::DiscussionTopicFullRow,
+    author: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<i64>, Fallback> {
+    let mut users = participants_with_visibility(pool, ctx, topic, now).await?;
+    let since = now - chrono::Duration::days(14);
+    if topic.created_at < since {
+        let recent = gw7::recent_entry_author_ids(pool, topic.id, since).await?;
+        users.retain(|uid| *uid == author || recent.contains(uid));
+    }
+    users.sort_unstable();
+    users.dedup();
+    Ok(users)
+}
+
+pub(super) async fn participants_with_visibility(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic: &gdisc::DiscussionTopicFullRow,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<i64>, Fallback> {
+    let course_id = super::module_action::context_course_id(ctx);
+    let admins_only = matches!(ctx, ResolvedContext::Course(c) if c.workflow_state != "available"
+        || topic.workflow_state == "unpublished"
+        || topic.delayed_post_at.is_some_and(|d| d > now)
+        || topic.lock_at.is_some_and(|d| d < now));
+    let mut users = if let (true, Some(cid)) = (admins_only, course_id) {
+        canvas_db::assignments_submittable::course_participating_admin_ids(pool, cid).await?
+    } else {
+        let sections = if topic.is_section_specific {
+            Some(gw7::topic_section_visibility_ids(pool, topic.id).await?)
+        } else {
+            None
+        };
+        topic_stream_participants(pool, ctx, topic.user_id, sections.as_deref(), now).await?
+    };
+    if let Some(cid) = course_id.filter(|_| !admins_only) {
+        let overrides = gw7::has_active_overrides_for_topic(pool, topic.id).await?;
+        if overrides || topic.assignment_id.is_some() {
+            let mut visible = canvas_db::assignments_submittable::course_participating_admin_ids(pool, cid).await?;
+            if let Some(aid) = topic.assignment_id {
+                for &uid in &users {
+                    if !visible.contains(&uid)
+                        && canvas_db::modules_rows::visible_assignment_ids_for_students(pool, cid, &[uid]).await?.contains(&aid)
+                    {
+                        visible.push(uid);
+                    }
+                }
+            }
+            if overrides {
+                visible.extend(gw7::topic_override_visible_user_ids(pool, topic.id, cid).await?);
+            }
+            users.retain(|uid| visible.contains(uid));
+        }
+    }
+    Ok(users)
 }
 
 /// Writes the topic's `StreamItem` (with its latest root entries) for `recips`.
@@ -104,7 +146,7 @@ pub(crate) async fn upsert_topic_stream_item(
     recips: &[i64],
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
-    upsert_topic_stream_item_as(pool, ctx, topic_id, recips, now, crate::routes::graphql::StreamTimes::Plain, false).await
+    upsert_topic_stream_item_as(pool, ctx, topic_id, recips, now, crate::routes::graphql::StreamTimes::Plain, None).await
 }
 
 /// How a REST save leaves the topic it streams: just saved in `Time.zone`
@@ -117,12 +159,20 @@ pub(crate) async fn upsert_topic_stream_item_as(
     recips: &[i64],
     now: chrono::NaiveDateTime,
     times: crate::routes::graphql::StreamTimes<'_>,
-    updated: bool,
+    update: Option<&crate::api::Params>,
 ) -> Result<(), Fallback> {
     if recips.is_empty() {
         return Ok(());
     }
-    let topic = gdisc::find_topic(pool, topic_id).await?.ok_or(Fallback("discussion_topic stream topic row"))?;
+    let mut topic = gdisc::find_topic(pool, topic_id).await?.ok_or(Fallback::AFTER_WRITE)?;
+    // The model still holds end_of_day at nanosecond precision while
+    // PostgreSQL stores the topic's dates at microsecond precision.
+    if update.is_some_and(|p| p.has("lock_at")) {
+        use chrono::Timelike;
+        if let Some(lock) = topic.lock_at.filter(|t| t.nanosecond() == 999_999_000) {
+            topic.lock_at = lock.with_nanosecond(999_999_999);
+        }
+    }
     let Some(extra) = gw7::stream_topic_extra(pool, topic_id).await? else {
         return Ok(());
     };
@@ -151,7 +201,7 @@ pub(crate) async fn upsert_topic_stream_item_as(
         can_see.as_deref(),
         att.as_ref().map(|(id, name)| (*id, name.as_deref())),
         times,
-        updated,
+        update,
     );
     let read_states = gw7::topic_participant_read_states(pool, topic_id, recips).await?;
     gw7::upsert_discussion_topic_stream_item(

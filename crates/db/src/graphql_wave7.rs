@@ -265,7 +265,7 @@ pub struct CreateEntryInput<'a> {
     pub root_topic_id: Option<i64>,
     pub user_id: i64,
     pub root_account_id: i64,
-    pub message: &'a str,
+    pub message: Option<&'a str>,
     pub parent_id: Option<i64>,
     pub root_entry_id: Option<i64>,
     pub depth: i32,
@@ -306,18 +306,21 @@ pub async fn insert_discussion_entry(
     .fetch_one(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "INSERT INTO public.discussion_entry_versions \
-         (discussion_entry_id, root_account_id, user_id, version, message, created_at, updated_at) \
-         VALUES ($1, $2, $3, 1, $4, $5, $5)",
-    )
-    .bind(entry_id)
-    .bind(input.root_account_id)
-    .bind(input.user_id)
-    .bind(input.message)
-    .bind(input.now)
-    .execute(&mut *tx)
-    .await?;
+    // create_discussion_entry_versions only runs on a changed message.
+    if let Some(message) = input.message {
+        sqlx::query(
+            "INSERT INTO public.discussion_entry_versions \
+             (discussion_entry_id, root_account_id, user_id, version, message, created_at, updated_at) \
+             VALUES ($1, $2, $3, 1, $4, $5, $5)",
+        )
+        .bind(entry_id)
+        .bind(input.root_account_id)
+        .bind(input.user_id)
+        .bind(message)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     if input.update_last_reply_at {
         sqlx::query(

@@ -16,6 +16,7 @@ use canvas_serializers::discussion::{
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{Outcome, unauthorized};
+use crate::routes::inbox::serialize::truncate_text;
 use super::{
     ContextParam, DiscPerm, ResolvedContext, check_prereqs, context_base_scope, context_can,
     encryption_key, include_list, jwt_encryption_key, not_found_anonymous,
@@ -59,38 +60,122 @@ fn topic_args_from_params(call: &Call, ctx: ContextKind) -> TopicArgs {
     }
 }
 
+/// `DiscussionTopicsController#child_topic`: the filter has already authorized
+/// the group. Only the named presentation parameters survive the redirect.
+pub(super) async fn child_topic(
+    ctx: &crate::ctx::Ctx,
+    params: &crate::api::Params,
+    origin: &str,
+    course_id: i64,
+    group_id: i64,
+    group_name: &str,
+    root: &str,
+    api: bool,
+) -> Outcome {
+    let pool = ctx.app.db.default_pool();
+    let root_id = crate::api::find::find_id(root)?.ok_or(Fallback::NOT_FOUND)?;
+    let topic = ddb::find_topic(pool, "Course", course_id, root_id, false)
+        .await?.ok_or(Fallback::NOT_FOUND)?;
+    let mut extra = std::collections::BTreeMap::new();
+    // The controller calls Hash#merge for headless settings without
+    // retaining the result. Only the later assignments reach the URL.
+    for key in ["module_item_id", "embed", "display", "session_timezone", "session_locale"] {
+        if let Some(v) = params.get(key).filter(|v| !v.trim().is_empty()) {
+            extra.insert(key, v);
+        }
+    }
+    let query = extra.into_iter()
+        .map(|(k, v)| format!("{k}={}", crate::api::params::cgi_escape(v)))
+        .collect::<Vec<_>>().join("&");
+    let suffix = if query.is_empty() { query } else { format!("?{query}") };
+    let title = format!("{} - {group_name}", topic.title.as_deref().unwrap_or_default());
+    let stream = if topic.group_category_id.is_none() && topic.published()
+        && topic.cloned_item_id.is_none()
+        && !topic.effective_delayed_post_at().is_some_and(|d| d > ctx.clock.now_naive())
+    {
+        let group = ddb::groups_by_ids(pool, &[group_id]).await?.pop().ok_or(Fallback::NOT_FOUND)?;
+        let group_ctx = ResolvedContext::Group(group);
+        let recipients = super::topic_stream::topic_stream_participants(
+            pool, &group_ctx, topic.user_id, None, ctx.clock.now_naive(),
+        ).await?;
+        Some((group_ctx, recipients, crate::time_parse::request_zone(ctx).await?))
+    } else {
+        None
+    };
+    let (child, created) = ddb::ensure_child_topic(
+        pool, root_id, group_id, &truncate_text(&title, 250), ctx.clock.now_naive(),
+    ).await?;
+    if let Some((group_ctx, recipients, zone)) = stream.filter(|_| created) {
+        super::topic_stream::upsert_topic_stream_item_as(
+            pool, &group_ctx, child, &recipients, ctx.clock.now_naive(),
+            crate::routes::graphql::StreamTimes::Fresh(&zone), None,
+        ).await.map_err(Fallback::after_write)?;
+    }
+    let location = format!("{origin}/groups/{group_id}/discussion_topics/{child}{suffix}");
+    crate::routes::modules::redirect_302(&location, !api).map_err(Fallback::after_write)
+}
+
+async fn plan_subtopics(
+    pool: &canvas_db::PgPool,
+    root_id: i64,
+    title: Option<&str>,
+    category: Option<i64>,
+) -> Result<Vec<(i64, String)>, canvas_db::Error> {
+    let groups = ddb::subtopic_titles(pool, root_id, title, category).await?;
+    Ok(groups.into_iter().map(|(id, title)| (id, truncate_text(&title, 250))).collect())
+}
+
+pub(super) struct IndexFilters {
+    pub search_pattern: Option<String>,
+    pub pinned: PinnedFilter,
+    pub order_by: TopicOrderBy,
+    pub filter_unread_for: Option<i64>,
+    pub locked: Option<bool>,
+}
+
+// The HTML scope count and the JSON endpoint use the same relation.
+pub(super) fn index_filters(params: &api::Params, me: i64, announcements: bool) -> Result<IndexFilters, Value> {
+    let search_pattern = match params.get("search_term") {
+        Some(term) if !term.trim().is_empty() => {
+            if term.chars().count() < 2 {
+                return Err(json!({"errors": [{
+                    "field": "search_term", "code": "invalid", "message": "2 or more characters is required"
+                }]}));
+            }
+            let esc = term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            Some(format!("%{esc}%"))
+        }
+        _ => None,
+    };
+    let has = |state| params.get("scope").is_some_and(|s| s.split(',').any(|v| v.trim() == state));
+    if (has("pinned") && has("unpinned")) || (has("locked") && has("unlocked")) {
+        return Err(json!({"errors": {"scope": "scope is contradictory"}}));
+    }
+    let pinned = if has("pinned") {
+        PinnedFilter::Pinned
+    } else if has("unpinned") {
+        PinnedFilter::Unpinned
+    } else {
+        PinnedFilter::Any
+    };
+    let order_by = match params.get("order_by") {
+        Some("recent_activity") => TopicOrderBy::RecentActivity,
+        Some("title") => TopicOrderBy::Title,
+        _ if announcements => TopicOrderBy::PostedAt,
+        _ => TopicOrderBy::Position,
+    };
+    Ok(IndexFilters {
+        search_pattern, pinned, order_by,
+        locked: (has("locked") || has("unlocked")).then(|| has("locked")),
+        filter_unread_for: (params.get("filter_by") == Some("unread")).then_some(me),
+    })
+}
+
 /// `DiscussionTopicsController#index` (JSON API for Course & Group).
 pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<String>) -> Outcome {
     if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if call.params.has("root_discussion_topic_id") {
-        return Err(Fallback("discussion_topics#index child_topic redirect"));
-    }
-    let search_pattern = if let Some(term) = call.params.get("search_term") {
-        if term.trim().is_empty() {
-            None
-        } else if term.chars().count() < 2 {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "errors": [{
-                        "field": "search_term",
-                        "code": "invalid",
-                        "message": "2 or more characters is required"
-                    }]
-                }),
-            )));
-        } else {
-            let esc = term
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            Some(format!("%{esc}%"))
-        }
-    } else {
-        None
-    };
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
@@ -136,47 +221,20 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
         return Ok(unauthorized(&call));
     }
 
-    // Parse scope=locked,unlocked,pinned,unpinned
-    let mut states: Vec<String> = Vec::new();
-    if let Some(raw_scope) = call.params.get("scope") {
-        if !raw_scope.is_empty() {
-            states = raw_scope
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+    if let (ResolvedContext::Group(group), Some(root)) = (&ctx, call.params.get("root_discussion_topic_id")) {
+        if group.context_type == "Course" {
+            return child_topic(
+                &call.ctx, &call.params, &call.origin, group.context_id, group.id,
+                group.name.as_deref().unwrap_or_default(), root, true,
+            ).await;
         }
     }
-    let has_state = |s: &str| states.iter().any(|x| x == s);
-    if (has_state("pinned") && has_state("unpinned"))
-        || (has_state("locked") && has_state("unlocked"))
-    {
-        return Ok(call.enc.render(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": { "scope": "scope is contradictory" } }),
-        ));
-    }
-    let pinned = if has_state("pinned") {
-        PinnedFilter::Pinned
-    } else if has_state("unpinned") {
-        PinnedFilter::Unpinned
-    } else {
-        PinnedFilter::Any
-    };
 
-    // Order by
-    let order_by = match call.params.get("order_by") {
-        Some("recent_activity") => TopicOrderBy::RecentActivity,
-        Some("title") => TopicOrderBy::Title,
-        _ if only_announcements => TopicOrderBy::PostedAt,
-        _ => TopicOrderBy::Position,
-    };
-
-    let filter_unread_for = if call.params.get("filter_by") == Some("unread") {
-        Some(me)
-    } else {
-        None
-    };
+    let IndexFilters { search_pattern, pinned, order_by, filter_unread_for, locked } =
+        match index_filters(&call.params, me, only_announcements) {
+            Ok(filters) => filters,
+            Err(body) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, body)),
+        };
 
     // Blueprint master/child course restrictions when `moderate_forum`
     let bp_status = if can_moderate {
@@ -460,12 +518,12 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
                             }
                         }
                     }
-                    if has_state("locked") || has_state("unlocked") {
+                    if locked.is_some() {
                         let is_locked = dv.topic_lock_info(tid, false)?.is_some();
-                        if has_state("unlocked") && is_locked {
+                        if locked == Some(false) && is_locked {
                             continue;
                         }
-                        if has_state("locked") && !is_locked {
+                        if locked == Some(true) && !is_locked {
                             continue;
                         }
                     }
@@ -506,7 +564,7 @@ pub(crate) async fn show(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
+    let topic_id = parse_local_id(&topic_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
 
@@ -590,6 +648,7 @@ pub(crate) async fn show(
         })
         .await??;
 
+    super::log_topic_view(pool, &ctx, me, topic.id, topic.title.as_deref(), now).await?;
     Ok(call.json(json_val))
 }
 
@@ -640,10 +699,15 @@ pub(crate) async fn create(
         return Ok(unauthorized(&call));
     }
 
-    // Complex features stay on Rails
-    if call.params.has("attachment") {
-        return Err(Fallback("discussion_topic#create complex params"));
-    }
+    // Quota checks read attachment.size before the topic is built.
+    // process_discussion_topic rolls back the entire save on a bad file.
+    let invalid_upload = match call.params.value("attachment") {
+        None | Some(api::Param::Null | api::Param::Bool(false)) => None,
+        Some(v @ (api::Param::Hash(_) | api::Param::Bool(true))) => return Err(Fallback::no_method_on("size", v)),
+        Some(v) if v.blank() => None,
+        Some(v @ api::Param::Str(s)) if can_moderate && s.len() <= 1024 && !call.params.has("assignment") => Some(v),
+        Some(_) => return Err(Fallback("discussion_topic#create complex params")),
+    };
     // `authorized_action(@context.assignments.temp_record, :create)` for any `assignment` param
     if call.params.has("assignment")
         && !perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_assignments_add")).await?
@@ -652,14 +716,14 @@ pub(crate) async fn create(
     }
     // `apply_assignment_parameters` after the save; `set_assignment: false` is a no-op
     let create_assignment = match call.params.value("assignment") {
-        None => None,
+        None | Some(api::Param::Null) => None,
         Some(crate::api::Param::Hash(ap)) => {
             let setting = ap.get("set_assignment").and_then(|v| v.text()).is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"));
             if !setting {
                 None
             } else {
                 if !matches!(ctx, ResolvedContext::Course(_))
-                    || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
+                    || ["delayed_post_at", "lock_at", "unlock_at", "group_category_id"]
                         .iter()
                         .any(|k| call.params.has(k))
                 {
@@ -668,29 +732,19 @@ pub(crate) async fn create(
                 Some(ap.clone())
             }
         }
-        Some(_) => return Err(Fallback("discussion_topic#create complex params")),
+        Some(v) => return Err(Fallback::no_method_on("key?", v)),
     };
     // `process_group_parameters`: a blank id means no group set
     let group_category_raw = call.params.get("group_category_id").filter(|s| !s.is_empty() && *s != "null");
 
     let is_announcement = call.params.boolean("is_announcement") && can_create_ann;
-    if is_announcement {
-        // `process_pin_parameters` on the announcement list
-        if call.params.has("pinned") {
-            return Err(Fallback("discussion_topic#create pinned announcement"));
-        }
-    }
-
     // Check DiscussionTopic#user_can_create
     let course_settings = match &ctx {
         ResolvedContext::Course(c) => {
             let cenv = canvas_db::page_env_store::course_env(pool, c.id)
                 .await?
-                .ok_or(Fallback("discussion_topic#create course env"))?;
+                .ok_or(Fallback::NOT_FOUND)?;
             let cs = canvas_policy::facts::Settings::parse(cenv.settings.as_deref());
-            if cs.truthy("horizon_course") {
-                return Err(Fallback("discussion_topic#create horizon course"));
-            }
             Some(cs)
         }
         ResolvedContext::Group(_) => None,
@@ -831,11 +885,12 @@ pub(crate) async fn create(
     };
 
     let (is_section_specific, section_ids) =
-        parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors, true).await?;
+        parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors).await?;
 
     let group_category_id = match (group_category_raw, &ctx) {
         (None, _) => None,
-        (Some(_), ResolvedContext::Group(_)) => return Err(Fallback("discussion_topic#create complex params")),
+        // API_ALLOWED_TOPIC_FIELDS_FOR_GROUP excludes group_category_id.
+        (Some(_), ResolvedContext::Group(_)) => None,
         (Some(raw), ResolvedContext::Course(c)) => {
             let can_set = perm
                 .ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_groups_add"))
@@ -843,8 +898,11 @@ pub(crate) async fn create(
             if !can_set {
                 errors.insert("group".into(), json!("You cannot set a grouped discussion as a student."));
                 None
+            } else if is_announcement {
+                errors.insert("group".into(), json!("You cannot use grouped discussion on an announcement."));
+                None
             } else {
-                let id: i64 = raw.parse().map_err(|_| Fallback("discussion_topic#create complex params"))?;
+                let id = crate::api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)?;
                 match ddb::course_group_category(pool, c.id, id).await? {
                     Some(id) => Some(id),
                     None => return Ok(call.error(ApiError::NotFound)),
@@ -853,7 +911,7 @@ pub(crate) async fn create(
         }
     };
     if group_category_id.is_some()
-        && (is_section_specific || super::topic_stream::topic_notifications_exist(pool).await?)
+        && !is_section_specific && super::topic_stream::topic_notifications_exist(pool).await?
     {
         return Err(Fallback("discussion_topic#create complex params"));
     }
@@ -977,7 +1035,10 @@ pub(crate) async fn create(
             json!([{ "attribute": "title", "message": "is too long (maximum is 255 characters)", "type": "too_long" }]),
         );
     }
-    if is_announcement && workflow_state == "unpublished" {
+    // A new published topic with assignment parameters is unpublished
+    // first. Announcements validate that transition before the first save.
+    let assignment_supplied = matches!(call.params.value("assignment"), Some(api::Param::Hash(_)));
+    if is_announcement && (workflow_state == "unpublished" || assignment_supplied) {
         // `Announcement#validate_draft_state_change`, reported under `published`
         let m = "This topic cannot be set to draft state because it is an announcement.";
         model_errors.insert(
@@ -1001,40 +1062,22 @@ pub(crate) async fn create(
             }]),
         );
     }
-    let mut section_errors = Vec::new();
-    if is_section_specific && section_ids.is_empty() {
-        section_errors.push("Section specific topics must have sections");
-    }
-    if is_section_specific && matches!(ctx, ResolvedContext::Group(_)) {
-        section_errors.push("Only course announcements and discussions can be section-specific");
-    }
-    if is_section_specific && matches!(ctx, ResolvedContext::Group(_)) {
-        // each section visibility fails its own validation against a group topic
-        model_errors.insert(
-            "discussion_topic_section_visibilities".into(),
-            Value::Array(
-                section_ids
-                    .iter()
-                    .map(|_| json!({ "attribute": "discussion_topic_section_visibilities", "message": "is invalid", "type": "invalid" }))
-                    .collect(),
-            ),
-        );
-    }
-    if !section_errors.is_empty() {
-        model_errors.insert(
-            "is_section_specific".into(),
-            Value::Array(
-                section_errors
-                    .into_iter()
-                    .map(|m| json!({ "attribute": "is_section_specific", "message": m, "type": m }))
-                    .collect(),
-            ),
-        );
-    }
+    validate_topic_context(
+        &call, &ctx, is_announcement, is_section_specific.then_some(section_ids.as_slice()),
+        group_category_id.is_some(), &mut model_errors,
+    ).await?;
     if !model_errors.is_empty() {
         return Ok(call
             .enc
             .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
+    }
+    if is_section_specific && create_assignment.is_some() {
+        // apply_assignment_parameters rolls the creation back when the
+        // submittable cannot be linked to the assignment.
+        let message = "Discussion assignments cannot be section-specific";
+        return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({
+            "errors": [{"field": "is_section_specific", "message": message, "error_code": message}],
+        })));
     }
 
     if is_announcement {
@@ -1043,22 +1086,15 @@ pub(crate) async fn create(
             if !locked && course_locks_all_announcements(pool, c.id).await? {
                 locked = true;
             }
-            if workflow_state == "active" && ddb::course_has_linked_observers(pool, c.id).await? {
-                return Err(Fallback("discussion_topic#create announcement observer alerts"));
-            }
         }
     }
 
-    // An active (non-delayed) new topic goes to its participants' streams
-    if workflow_state == "active" && should_lock_yet {
-        return Err(Fallback("discussion_topic#create active broadcasts/streams"));
-    }
     // `has_a_broadcast_policy` (`Announcement`'s replaces `DiscussionTopic`'s): a new
     // active topic broadcasts when its context is available
     let broadcast = if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
         match &ctx {
             ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
-            ResolvedContext::Course(c) if is_announcement => crate::notifications::plan_announcement(
+            ResolvedContext::Course(c) if is_announcement => crate::notifications::plan_announcement_sections(
                 pool,
                 &crate::notifications::AnnouncementFacts {
                     course_id: c.id,
@@ -1068,6 +1104,7 @@ pub(crate) async fn create(
                     section_specific: is_section_specific,
                     message: message.as_deref(),
                 },
+                is_section_specific.then_some(section_ids.as_slice()),
             )
             .await?
             .map(TopicCreateBroadcast::Announcement),
@@ -1083,15 +1120,29 @@ pub(crate) async fn create(
     };
     let stream_recips = if workflow_state == "active" {
         let sids = is_section_specific.then_some(&section_ids[..]);
-        Some(super::topic_stream::topic_active_participants(pool, &ctx, me, sids, now).await?)
+        match &ctx {
+            ResolvedContext::Course(c) if should_lock_yet => {
+                Some(canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id).await?)
+            }
+            _ => Some(super::topic_stream::topic_active_participants(pool, &ctx, me, sids, now).await?),
+        }
     } else {
         None
+    };
+
+    // Announcement#create_participants_for_course uses Course#participants
+    // (admins followed by students) even when the stream is admins-only.
+    let announcement_participants = if is_announcement && stream_recips.is_some() {
+        announcement_participant_ids(pool, &ctx, is_section_specific.then_some(section_ids.as_slice()), now).await?
+    } else {
+        vec![]
     };
 
     // Pre-resolve outgoing `api_user_content` BEFORE writing to DB so a fallback
     // never double-creates the topic on Rails.
     resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), "discussion_topic_0").await?;
 
+    let after_position = position_after(&call, pool, &ctx, can_moderate).await?;
     let pinned = call.params.boolean("pinned");
     // `acts_as_list`: announcements list by type, other topics only when pinned
     let position = if is_announcement {
@@ -1120,20 +1171,12 @@ pub(crate) async fn create(
         Some(me),
     )
     .await?;
-    if group_category_id.is_some()
-        && (!associations.is_empty()
-            || ddb::group_category_child_title_too_long(pool, group_category_id, title).await?)
-    {
-        // `AttachmentAssociation.copy_associations` to the children, or a child title
-        // `truncate_text` would cut
-        return Err(Fallback("discussion_topic#create complex params"));
+    if let Some(upload) = invalid_upload {
+        return Err(Fallback::no_method_on("rewind", upload));
     }
     // `is_new && @topic.published? && params[:assignment]`: the topic is saved
     // unpublished, then `publish!`ed after `apply_assignment_parameters`
-    let publish_later = call.params.has("assignment") && workflow_state == "active";
-    if is_announcement && call.params.has("assignment") {
-        return Err(Fallback("discussion_topic#create complex params"));
-    }
+    let publish_later = assignment_supplied && workflow_state == "active";
     let can_build_assignment = create_assignment.is_some();
     // the assignment is built and updated before the topic is written, so a fallback
     // there leaves nothing behind; the new topic then points at it
@@ -1184,10 +1227,7 @@ pub(crate) async fn create(
             group_category_id,
             is_announcement,
             // `create_participants_for_course` runs when `should_send_to_stream`
-            announcement_participant_ids: match (&stream_recips, &ctx) {
-                (Some(r), ResolvedContext::Course(_)) if is_announcement => r,
-                _ => &[],
-            },
+            announcement_participant_ids: &announcement_participants,
             now,
         },
     )
@@ -1198,9 +1238,10 @@ pub(crate) async fn create(
     if publish_later {
         ddb::stamp_topic_publish_later(pool, new_id, now).await?;
     }
+    associations.apply(&ucreq, new_id).await?;
     // `after_save :update_subtopics`
     if group_category_id.is_some() {
-        let plan = ddb::plan_subtopics(pool, new_id, None).await?;
+        let plan = plan_subtopics(pool, new_id, None, None).await?;
         ddb::refresh_subtopics(pool, new_id, &plan, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -1209,32 +1250,27 @@ pub(crate) async fn create(
     }
 
     if can_moderate {
-        apply_positioning_params(&call, pool, &ctx, new_id, now)
+        apply_positioning_params(&call, pool, &ctx, after_position, new_id, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
 
+    if is_announcement && workflow_state == "active" {
+        observer_alerts(pool, &ctx, new_id, now).await.map_err(Fallback::after_write)?;
+    }
     if let Some(run_at) = delayed_post_at {
         enqueue_delayed_post_job(pool, new_id, is_announcement, run_at, now).await?;
     }
     if let Some(recips) = &stream_recips {
         let zone = crate::time_parse::request_zone(&call.ctx).await?;
         let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
-        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, false)
+        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, None)
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
 
-    associations.apply(&ucreq, new_id).await?;
-    let base = crate::notifications::base_url(&call.ctx);
-    match broadcast {
-        Some(TopicCreateBroadcast::Announcement(b)) => {
-            b.send(pool, &base, new_id, title, message.as_deref(), now).await.map_err(Fallback::after_write)?
-        }
-        Some(TopicCreateBroadcast::Topic(b)) => {
-            b.send(pool, &base, new_id, title, message.as_deref(), now).await.map_err(Fallback::after_write)?
-        }
-        None => {}
+    if let Some(b) = broadcast {
+        b.send(&call, new_id, title, message.as_deref(), now).await.map_err(Fallback::after_write)?;
     }
     // `process_discussion_topic` logs the save as participation
     super::log_topic_participate(pool, &ctx, me, new_id, Some(title), now).await.map_err(Fallback::after_write)?;
@@ -1242,10 +1278,70 @@ pub(crate) async fn create(
     render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await.map_err(Fallback::after_write)
 }
 
+async fn announcement_participant_ids(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    sections: Option<&[i64]>,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<i64>, Fallback> {
+    let ResolvedContext::Course(course) = ctx else { return Ok(Vec::new()) };
+    let admins = canvas_db::assignments_submittable::course_participating_admin_ids(pool, course.id).await?;
+    let mut ids = super::topic_stream::topic_stream_participants(pool, ctx, None, sections, now).await?;
+    ids.sort_by_key(|uid| !admins.contains(uid));
+    Ok(ids)
+}
+
+/// Announcement#create_observer_alerts_job runs only on activation.
+async fn observer_alerts(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender};
+    let ResolvedContext::Course(c) = ctx else { return Ok(()) };
+    if !ddb::course_has_linked_observers(pool, c.id).await? {
+        return Ok(());
+    }
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("Announcement", topic_id, "create_observer_alerts")
+            .kwargs(vec![("synchronous".into(), RubyValue::Bool(true))])
+            .sender(Sender::SelfObject),
+    );
+    let opts = RubyOptions {
+        shard_id: canvas_jobs::ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+        priority: canvas_jobs::queue::priority::LOW,
+        max_attempts: 1,
+        ..RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(())
+}
+
 /// The broadcast a new topic sends once it is written.
 enum TopicCreateBroadcast {
     Announcement(crate::notifications::AnnouncementBroadcast),
     Topic(crate::notifications::TopicBroadcast),
+}
+
+impl TopicCreateBroadcast {
+    async fn send(
+        self,
+        call: &Call,
+        id: i64,
+        title: &str,
+        message: Option<&str>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        let base = crate::notifications::base_url(&call.ctx);
+        match self {
+            Self::Announcement(b) => b.send(pool, &base, id, title, message, now).await?,
+            Self::Topic(b) => b.send(pool, &base, id, title, message, now).await?,
+        }
+        Ok(())
+    }
 }
 
 /// `DiscussionTopicsController#update` (`PUT /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).
@@ -1264,7 +1360,7 @@ pub(crate) async fn update(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
+    let topic_id = parse_local_id(&topic_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, true).await? else {
@@ -1319,8 +1415,10 @@ pub(crate) async fn update(
     // (`update_assignment`); the REST topic mode with no extra params writes the same.
     let empty = indexmap::IndexMap::new();
     let mut assignment_param = match (topic.assignment_id, call.params.value("assignment")) {
-        (Some(_), None) => Some(crate::api::Param::Hash(empty)),
-        (_, p) => p.cloned(),
+        (Some(_), None | Some(api::Param::Null)) => Some(empty),
+        (None, None | Some(api::Param::Null)) => None,
+        (_, Some(api::Param::Hash(p))) => Some(p.clone()),
+        (_, Some(v)) => return Err(Fallback::no_method_on("key?", v)),
     };
     let mut adding: Option<indexmap::IndexMap<String, crate::api::Param>> = None;
     let mut removing_plan = None;
@@ -1334,7 +1432,7 @@ pub(crate) async fn update(
     };
     // `process_group_parameters` moves `assignment[group_category_id]` onto the topic
     let mut new_group_category: Option<i64> = None;
-    if let Some(crate::api::Param::Hash(ap)) = assignment_param.as_mut() {
+    if let Some(ap) = assignment_param.as_mut() {
         if let Some(v) = ap.shift_remove("group_category_id") {
             let raw = v.text().unwrap_or("").to_string();
             const UNSUPPORTED: Fallback = Fallback("discussion_topic#update assignment group_category_id");
@@ -1364,7 +1462,7 @@ pub(crate) async fn update(
         }
     }
     let graded = match (topic.assignment_id, assignment_param.as_ref()) {
-        (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
+        (Some(asg_id), Some(ap)) => {
             let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
             if !can_update || !matches!(ctx, ResolvedContext::Course(_)) {
                 return Err(Fallback("discussion_topic#update assignment params"));
@@ -1396,8 +1494,8 @@ pub(crate) async fn update(
             Some((asg_id, ap.clone()))
             }
         }
-        (None, None) => None,
-        (None, Some(crate::api::Param::Hash(ap))) => {
+        (_, None) => None,
+        (None, Some(ap)) => {
             let setting = ap.get("set_assignment").and_then(|v| v.text()).is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"));
             if !setting {
                 None
@@ -1418,19 +1516,26 @@ pub(crate) async fn update(
                 None
             }
         }
-        (None, Some(_)) => return Err(Fallback("discussion_topic#update add assignment")),
-        (Some(_), Some(_) | None) => return Err(Fallback("discussion_topic#update assignment params")),
     };
     // `apply_attachment_parameters` only acts on these params; an existing
     // attachment is otherwise left alone (see the publish sync check below).
-    if call.params.has("attachment") || call.params.has("remove_attachment") {
-        return Err(Fallback("discussion_topic#update attachment params"));
+    let mut invalid_upload = None;
+    let upload = call.params.value("attachment").filter(|v| !matches!(v, api::Param::Bool(false)) && !v.blank());
+    if upload.is_some() || (call.params.has("remove_attachment") && topic.attachment_id.is_some()) {
+        let can_attach = perm.ask(|p| {
+            let dt = &p.facts.coursework.discussion_topics[&topic.id];
+            p.grants(dt, Some(UserId(me)), "attach")
+        }).await?;
+        if can_attach {
+            match upload {
+                Some(v @ api::Param::Str(s)) if s.len() <= 1024 && topic.attachment_id.is_none()
+                    && topic.assignment_id.is_none() && !call.params.has("assignment") => invalid_upload = Some(v),
+                _ => return Err(Fallback("discussion_topic#update attachment params")),
+            }
+        }
     }
     // a group's child topic: decided once `only_pinning` is known
     let child_topic = topic.root_topic_id.is_some();
-    if (child_topic && can_update) || call.params.has("group_category_id") {
-        return Err(Fallback("discussion_topic#update group params"));
-    }
     // `after_save :update_subtopics` syncs each group's child topic
     if topic.group_category_id.is_some()
         && crate::routes::discussions::topic_stream::topic_notifications_exist(pool).await?
@@ -1439,22 +1544,6 @@ pub(crate) async fn update(
     }
     if !can_update && !child_topic {
         return Ok(unauthorized(&call));
-    }
-
-    if let ResolvedContext::Course(c) = &ctx {
-        let cenv = canvas_db::page_env_store::course_env(pool, c.id)
-            .await?
-            .ok_or(Fallback("discussion_topic#update course env"))?;
-        let cs = canvas_policy::facts::Settings::parse(cenv.settings.as_deref());
-        if cs.truthy("horizon_course") {
-            return Err(Fallback("discussion_topic#update horizon course"));
-        }
-        if topic.is_section_specific {
-            let vis = ddb::course_visible_section_ids(pool, c.id, me).await?;
-            if vis.is_some() {
-                return Err(Fallback("discussion_topic#update restricted section visibility"));
-            }
-        }
     }
 
     let site_admin = crate::site_admin::id(&call.ctx).await?;
@@ -1534,11 +1623,8 @@ pub(crate) async fn update(
         ]
     };
     let only_pinning = !allowed_non_pinned.iter().any(|k| param_allowed(k) && call.params.has(k));
-    if child_topic {
-        // `authorized_action(only_pinning ? root_topic : @topic, :update)`
-        if !only_pinning || !can_update_root {
-            return Ok(unauthorized(&call));
-        }
+    if child_topic && !(if only_pinning { can_update_root } else { can_update }) {
+        return Ok(unauthorized(&call));
     }
 
     // Announcement locked normalization (`discussion_topics_controller.rb:1535-1548`)
@@ -1560,12 +1646,28 @@ pub(crate) async fn update(
 
     let mut errors = Map::new();
 
+    if let (ResolvedContext::Course(c), Some(raw)) = (&ctx, call.params.get("group_category_id")) {
+        let id = crate::api::find::find_id(raw)?;
+        if id != topic.group_category_id || id.is_none() {
+            let can_set = perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_groups_add")).await?;
+            if !can_set {
+                errors.insert("group".into(), json!("You cannot set a grouped discussion as a student."));
+            } else if is_ann {
+                errors.insert("group".into(), json!("You cannot use grouped discussion on an announcement."));
+            } else if !ddb::topic_can_unpublish(pool, c.id, topic.id, topic.assignment_id, topic.root_topic()).await? {
+                errors.insert("group".into(), json!("You cannot change grouping on a discussion with replies."));
+            } else {
+                let id = id.ok_or(Fallback::NOT_FOUND)?;
+                new_group_category = Some(ddb::course_group_category(pool, c.id, id).await?.ok_or(Fallback::NOT_FOUND)?);
+            }
+        }
+    }
+
     // `anonymous_state` update (`discussion_topics_controller.rb:1406-1415, 1483-1490`)
     let new_anonymous_state: Option<String> = if can_edit_anon && call.params.has("anonymous_state") {
         let req_anon = match call.params.get("anonymous_state") {
             None | Some("") => None,
-            Some(s @ ("full_anonymity" | "partial_anonymity")) => Some(s.to_string()),
-            Some(_) => return Err(Fallback("discussion_topic#update invalid anonymous_state")),
+            Some(s) => Some(s.to_string()),
         };
         if req_anon.is_some() && is_group {
             errors.insert(
@@ -1596,9 +1698,21 @@ pub(crate) async fn update(
     let (new_is_section_specific, replace_sections, new_section_ids) =
         if call.params.has("specific_sections") {
             let (is_spec, sids) =
-                parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors, false).await?;
+                parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors).await?;
+            // A persisted association validates and saves its join records
+            // immediately. Invalid joins raise RecordInvalid (422).
+            if is_spec && ddb::course_section_ids_in_course(pool, ctx.id(), &sids).await?.len() != sids.len() {
+                let message = "Section does not belong to course for this discussion topic";
+                return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({
+                    "errors": [{"field": "course_section_id", "message": message, "error_code": message}]
+                })));
+            }
             (is_spec, true, sids)
         } else {
+            if topic.is_section_specific {
+                let ids = ddb::topic_section_visibility_ids(pool, topic.id).await?;
+                verify_section_visibility(pool, &ctx, me, &ids, &mut errors).await?;
+            }
             (topic.is_section_specific, false, vec![])
         };
 
@@ -1934,17 +2048,16 @@ pub(crate) async fn update(
             }]),
         );
     }
-    if new_is_section_specific && replace_sections && new_section_ids.is_empty() {
-        model_errors.insert(
-            "is_section_specific".into(),
-            json!([{
-                "attribute": "is_section_specific",
-                "message": "Section specific topics must have sections",
-                "type": "Section specific topics must have sections"
-            }]),
-        );
-    }
+    validate_topic_context(
+        &call, &ctx, is_ann, (new_is_section_specific && replace_sections).then_some(new_section_ids.as_slice()),
+        new_group_category.or(topic.group_category_id).is_some(), &mut model_errors,
+    ).await?;
     if !model_errors.is_empty() {
+        if replace_sections && new_is_section_specific {
+            let mut tx = pool.begin().await?;
+            ddb::replace_topic_sections(&mut tx, topic.id, &new_section_ids, now).await?;
+            tx.commit().await?;
+        }
         return Ok(call
             .enc
             .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
@@ -1962,39 +2075,63 @@ pub(crate) async fn update(
     // Check broadcast & stream triggers before writing!
     let check_state = if is_ann { "post_delayed" } else { "unpublished" };
     let became_active = topic.workflow_state == check_state && new_ws == "active";
-    if became_active && is_ann {
-        return Err(Fallback("discussion_topic#update publish broadcasts/streams"));
-    }
-    let should_send_to_stream = new_ws != "unpublished"
-        && !(is_ann && new_ws == "post_delayed")
-        && !should_not_post_yet
-        && topic.cloned_item_id.is_none();
-    if should_send_to_stream && content_changed && is_ann {
-        return Err(Fallback("discussion_topic#update active content stream"));
-    }
-    // `on_update_send_to_streams`: a published or edited topic regenerates its stream item
+    let should_send_to_stream = !matches!(new_ws.as_str(), "unpublished" | "post_delayed")
+        && !should_not_post_yet && topic.cloned_item_id.is_none()
+        && !(topic.root_topic_id.is_some() && topic.group_category_id.is_some())
+        && !ddb::topic_in_unpublished_module(pool, topic.id).await?
+        && !ddb::topic_locked_by_module(pool, topic.id, now).await?;
+    let existing_sections = if topic.is_section_specific {
+        ddb::topic_section_visibility_ids(pool, topic.id).await?
+    } else {
+        vec![]
+    };
+    let sections = new_is_section_specific.then_some(if replace_sections {
+        new_section_ids.as_slice()
+    } else {
+        existing_sections.as_slice()
+    });
+    let sections_changed = if new_is_section_specific {
+        replace_sections && (existing_sections.len() != new_section_ids.len()
+            || existing_sections.iter().any(|s| !new_section_ids.contains(s)))
+    } else {
+        topic.is_section_specific
+    };
+    // A published topic's stream is regenerated on edits, even when
+    // readers are restricted to administrators by an elapsed lock date.
     let stream_recips = if should_send_to_stream && (became_active || content_changed) {
-        if new_lock_at.is_some_and(|l| l < now)
-            || ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await?
-        {
-            // `locked_by_module?` / `in_unpublished_module?`
-            return Err(Fallback("discussion_topic#update active content stream"));
+        match &ctx {
+            ResolvedContext::Course(c) if new_lock_at.is_some_and(|l| l < now) => {
+                Some(canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id).await?)
+            }
+            _ => Some(super::topic_stream::topic_active_participants(
+                pool, &ctx, topic.user_id.unwrap_or(me), sections, now,
+            ).await?),
         }
-        let kept = if new_is_section_specific && !replace_sections {
-            ddb::topic_section_visibility_ids(pool, topic.id).await?
-        } else {
-            new_section_ids.clone()
-        };
-        let sids = new_is_section_specific.then_some(&kept[..]);
-        Some(super::topic_stream::topic_active_participants(pool, &ctx, me, sids, now).await?)
     } else {
         None
     };
-    // `DiscussionTopic`'s policy on publish (`changed_state(:active, :unpublished)`);
-    // an announcement's activation falls back above
+    let sync_announcement = if is_ann && matches!(&ctx, ResolvedContext::Course(_))
+        && should_send_to_stream && (became_active || sections_changed)
+    {
+        Some(announcement_participant_ids(pool, &ctx, sections, now).await?)
+    } else {
+        None
+    };
     let publish_broadcast = if became_active && super::topic_stream::topic_notifications_exist(pool).await? {
         match &ctx {
             ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
+            ResolvedContext::Course(c) if is_ann => crate::notifications::plan_announcement_sections(
+                pool,
+                &crate::notifications::AnnouncementFacts {
+                    course_id: c.id,
+                    root_account_id: c.root_account_id,
+                    author: topic.user_id,
+                    locked: new_locked,
+                    section_specific: new_is_section_specific,
+                    message: new_message.as_deref(),
+                },
+                sections,
+            ).await?.map(TopicCreateBroadcast::Announcement),
             ResolvedContext::Course(c)
                 if topic.assignment_id.is_none()
                     && graded.is_none()
@@ -2005,7 +2142,7 @@ pub(crate) async fn update(
                     && !canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? =>
             {
                 let author = topic.user_id.ok_or(Fallback("discussion_topic#update publish broadcast without author"))?;
-                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, author, new_message.as_deref()).await?
+                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, author, new_message.as_deref()).await?.map(TopicCreateBroadcast::Topic)
             }
             _ => return Err(Fallback("discussion_topic#update publish broadcasts/streams")),
         }
@@ -2021,15 +2158,6 @@ pub(crate) async fn update(
     let has_stream_items = ddb::topic_has_stream_items(pool, topic.id).await?;
     let mut partial_clear_keep: Option<Vec<i64>> = None;
     if has_stream_items && !clear_all_streams {
-        let sections_changed = if new_is_section_specific {
-            let mut old = ddb::topic_section_visibility_ids(pool, topic.id).await?;
-            let mut new = new_section_ids.clone();
-            old.sort_unstable();
-            new.sort_unstable();
-            replace_sections && old != new
-        } else {
-            topic.is_section_specific
-        };
         // `lock = locked_by_module?`: every active module tag waits on its unlock date.
         // Then each instance whose user `locked_by_module_item?` goes, per the modules
         // area's lock evaluation
@@ -2059,15 +2187,7 @@ pub(crate) async fn update(
         if sections_changed {
             // `participants`: course participants by date with section visibility, plus
             // the author, as `topic_stream_recipients` works them out
-            let kept = if new_is_section_specific && !replace_sections {
-                ddb::topic_section_visibility_ids(pool, topic.id).await?
-            } else {
-                new_section_ids.clone()
-            };
-            let sids = new_is_section_specific.then_some(&kept[..]);
-            let author = topic.user_id.ok_or(Fallback("discussion_topic#update stream clear without author"))?;
-            let participants = super::topic_stream::topic_stream_participants(pool, &ctx, author, sids, now).await?;
-            // both clears run in one pass: keep a user only if neither drops them
+            let participants = super::topic_stream::topic_stream_participants(pool, &ctx, topic.user_id, sections, now).await?;
             partial_clear_keep = Some(match partial_clear_keep.take() {
                 Some(k) => k.into_iter().filter(|u| participants.contains(u)).collect(),
                 None => participants,
@@ -2075,10 +2195,8 @@ pub(crate) async fn update(
         }
     }
     let clear_streams = has_stream_items && clear_all_streams;
-    if is_ann && (new_ws == "active" && topic.workflow_state != "active") {
-        return Err(Fallback("discussion_topic#update announcement activation"));
-    }
 
+    let after_position = position_after(&call, pool, &ctx, can_moderate).await?;
     // Pinning (`process_pin_parameters`)
     let mut new_pinned = topic.pinned;
     let mut new_position = topic.position;
@@ -2171,20 +2289,17 @@ pub(crate) async fn update(
         None
     };
     let subtopics = if topic.group_category_id.is_some() || new_group_category.is_some() {
-        match ddb::plan_subtopics_with(pool, topic.id, Some(&new_title), new_group_category).await? {
-            ddb::SubtopicsPlan::Unsupported(why) => return Err(Fallback(why)),
-            plan => Some(plan),
-        }
+        Some(plan_subtopics(pool, topic.id, Some(&new_title), new_group_category).await?)
     } else {
         None
     };
     let root_subtopics = match topic.root_topic_id {
-        Some(root_id) => match ddb::plan_subtopics(pool, root_id, None).await? {
-            ddb::SubtopicsPlan::Unsupported(why) => return Err(Fallback(why)),
-            plan => Some(plan),
-        },
+        Some(root_id) => Some(plan_subtopics(pool, root_id, None, None).await?),
         None => None,
     };
+    if let Some(upload) = invalid_upload {
+        return Err(Fallback::no_method_on("rewind", upload));
+    }
     if let Some(ap) = &adding {
         run_graded_topic_create(&call, ctx.id(), Some(topic.id), ap, &new_title, new_ws == "active", new_message.as_deref(), now).await?;
     }
@@ -2269,7 +2384,7 @@ pub(crate) async fn update(
     }
 
     if can_moderate {
-        apply_positioning_params(&call, pool, &ctx, topic.id, now)
+        apply_positioning_params(&call, pool, &ctx, after_position, topic.id, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
@@ -2279,10 +2394,16 @@ pub(crate) async fn update(
     if clear_streams {
         clear_topic_stream_items(&call, pool, topic.id, now).await?;
     }
+    if let Some(users) = sync_announcement {
+        ddb::sync_announcement_participants(pool, topic.id, topic.root_account_id, &users, sections_changed, now).await?;
+    }
+    if is_ann && new_ws == "active" && topic.workflow_state != "active" {
+        observer_alerts(pool, &ctx, topic.id, now).await.map_err(Fallback::after_write)?;
+    }
     if let Some(recips) = &stream_recips {
         let zone = crate::time_parse::request_zone(&call.ctx).await?;
         let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
-        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, topic.id, recips, now, times, true)
+        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, topic.id, recips, now, times, Some(&call.params))
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
@@ -2317,9 +2438,7 @@ pub(crate) async fn update(
         super::entries::enqueue_materialized_view_update(pool, topic.id, canvas_jobs::ruby::Sender::Other, now).await?;
     }
     if let Some(b) = publish_broadcast {
-        b.send(pool, &crate::notifications::base_url(&call.ctx), topic.id, &new_title, new_message.as_deref(), now)
-            .await
-            .map_err(Fallback::after_write)?;
+        b.send(&call, topic.id, &new_title, new_message.as_deref(), now).await.map_err(Fallback::after_write)?;
     }
 
     // `process_discussion_topic` logs the save as participation
@@ -2544,7 +2663,13 @@ pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str, max_chars:
     Ok((crate::user_content::sanitize(&s)?, too_long))
 }
 
-pub(crate) async fn sanitize_entry_message_html(call: &Call, s: &str, max_chars: usize) -> Result<(String, bool), Fallback> {
+pub(crate) async fn sanitize_entry_message_html(call: &Call, s: &str, plaintext: bool) -> Result<(String, bool), Fallback> {
+    // plaintext_message= runs on the model, after the controller has
+    // rewritten incoming HTML. Its generated links stay absolute.
+    let max_chars = ENTRY_MESSAGE_MAX_CHARS;
+    if plaintext {
+        return Ok((crate::user_content::sanitize_entry(s)?, s.chars().count() > max_chars));
+    }
     let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
     let too_long = s.chars().count() > max_chars;
     Ok((crate::user_content::sanitize_entry(&s)?, too_long))
@@ -2571,7 +2696,7 @@ pub(crate) async fn destroy(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
+    let topic_id = parse_local_id(&topic_raw)?;
     Ok(match destroy_topic(&call, &ctx, topic_id, me).await? {
         TopicDestroy::NotFound => call.error(ApiError::NotFound),
         TopicDestroy::Unauthorized => unauthorized(&call),
@@ -2626,33 +2751,55 @@ pub(crate) async fn destroy_topic(
         return Ok(TopicDestroy::Unauthorized);
     }
 
-    // Fall back for graded discussions, group root discussions with child topics,
-    // blueprint child courses, attachments, module/outcome content_tags, or announcements
-    // whose before_save callbacks mutate title/locked.
     let class_name = if topic.is_announcement() {
         "Announcement"
     } else {
         "DiscussionTopic"
     };
-    if topic.assignment_id.is_some() {
-        return Err(Fallback("discussion_topic#destroy with assignment"));
-    }
-    if topic.is_announcement() && topic.title.is_none() {
-        // the save's "No Title" is a content change: its stream items are made and cleared
-        return Err(Fallback("discussion_topic#destroy untitled announcement"));
-    }
-    if ddb::topic_has_content_tags(pool, topic.id, class_name).await? {
-        return Err(Fallback("discussion_topic#destroy with content_tags"));
-    }
-    // `child_topics.each(&:destroy)`: deleted children too, each saved again
-    let children = ddb::all_child_topics(pool, topic.id).await?;
-    for child in &children {
-        if ddb::topic_has_content_tags(pool, child.id, "DiscussionTopic").await? {
-            return Err(Fallback("discussion_topic#destroy with content_tags"));
+    // DiscussionTopic#destroy cascades only from a root topic to an
+    // active assignment. Check the full cascade before deleting the topic.
+    let assignment = if let (ResolvedContext::Course(c), Some(aid), None) = (ctx, topic.assignment_id, topic.root_topic_id) {
+        use canvas_db::assignments_store as store;
+        let meta = store::find_active_assignment_meta(pool, c.id, aid).await?;
+        if meta.is_some() {
+            if store::assignment_sole_graded_topic(pool, aid).await? != Some(topic.id)
+                || store::assignment_has_active_rubric_association(pool, aid).await?
+            {
+                return Err(Fallback("discussion_topic#destroy with assignment"));
+            }
+            canvas_db::assignment_versions::load_attrs(pool, aid).await?;
         }
-        let child_mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", child.id).await?;
-        if canvas_db::master_courses::is_child_content(child_mid.as_deref()) {
-            return Err(Fallback("discussion_topic#destroy blueprint child topic"));
+        meta
+    } else {
+        None
+    };
+    // `child_topics.each(&:destroy)` includes previously deleted children.
+    let children = ddb::all_child_topics(pool, topic.id).await?;
+    let mut child_mids = Vec::with_capacity(children.len());
+    let mut tag_ids = ddb::topic_content_tag_ids(pool, topic.id, class_name).await?;
+    for child in &children {
+        tag_ids.extend(ddb::topic_content_tag_ids(pool, child.id, "DiscussionTopic").await?);
+        child_mids.push(canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", child.id).await?);
+    }
+    let tags = canvas_db::modules_rows::content_tags_by_ids(pool, &tag_ids).await?;
+    let mut module_items = Vec::new();
+    for tag in &tags {
+        let Some(module_id) = tag.context_module_id.filter(|_| {
+            tag.tag_type.as_deref() == Some("context_module") && tag.context_type == "Course"
+        }) else {
+            return Err(Fallback("discussion_topic#destroy non-module content tag"));
+        };
+        let course = canvas_db::modules_rows::find_course(pool, tag.context_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        if crate::routes::modules::deletes_need_rails(pool, &course, &[tag.id]).await? {
+            return Err(Fallback("content_tag destroy paced assignment overrides"));
+        }
+        let modules = canvas_db::modules_rows::context_modules_by_ids(pool, &[module_id]).await?;
+        let cm = modules.first().ok_or(Fallback::NOT_FOUND)?;
+        canvas_db::modules_rows::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(crate::api::raised::stored_yaml)?;
+        // An unchanged save on a previously destroyed item doesn't touch its timestamp.
+        if !tag.deleted() {
+            module_items.push((course, module_id, tag));
         }
     }
     let topic_mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", topic.id).await?;
@@ -2668,8 +2815,26 @@ pub(crate) async fn destroy_topic(
     }
     // `default_values`: a group-set topic's `Time.zone.parse("Jan 1 2000")`
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let jan_2000 = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0)).ok_or(Fallback("date"))?;
+    let jan_2000 = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0))
+        .expect("2000-01-01 is a valid date");
     let subtopics_default = zone.local_to_utc(jan_2000);
+    // Announcement#set_default_title counts as a content change on the save.
+    let stream_recipients = if topic.is_announcement() && topic.title.is_none()
+        && topic.cloned_item_id.is_none() && !topic.effective_delayed_post_at().is_some_and(|d| d > now)
+    {
+        let row = canvas_db::graphql_discussions::find_topic(pool, topic.id).await?.ok_or(Fallback::NOT_FOUND)?;
+        super::topic_stream::participants_with_visibility(pool, ctx, &row, now).await?
+    } else {
+        Vec::new()
+    };
+    for (course, module_id, tag) in module_items {
+        crate::routes::modules::destroy_tag_db(call, &course, module_id, tag, Some(me), now)
+            .await.map_err(Fallback::after_write)?;
+    }
+    if !stream_recipients.is_empty() {
+        super::topic_stream::upsert_topic_stream_item(pool, ctx, topic.id, &stream_recipients, now)
+            .await.map_err(Fallback::after_write)?;
+    }
     // the announcement's `respect_context_lock_rules` on the save
     let mut changed_cols = vec!["workflow_state"];
     if topic.is_announcement() {
@@ -2684,7 +2849,7 @@ pub(crate) async fn destroy_topic(
     }
 
     let (deleted, subtopics_refreshed_at) =
-        soft_delete_topic_saves(call, &topic, ctx.context_type(), ctx.id(), class_name, subtopics_default).await?;
+        soft_delete_topic_saves(call, &topic, ctx.context_type(), ctx.id(), class_name, &stream_recipients, subtopics_default).await?;
     crate::master_courses::mark_downstream_if_child(
         pool,
         "DiscussionTopic",
@@ -2696,10 +2861,25 @@ pub(crate) async fn destroy_topic(
         now,
     )
     .await?;
-    for child in &children {
-        soft_delete_topic_saves(call, child, &child.context_type, child.context_id, "DiscussionTopic", subtopics_default)
+    if let Some(a) = assignment {
+        use canvas_db::assignments_store as store;
+        store::destroy_assignment_conditional_release(pool, a.id, now).await?;
+        store::destroy_assignment_extra_cascades(pool, a.id, now).await?;
+        crate::routes::assignments::destroy_assignment_saves(
+            call, a.context_id, topic.root_account_id, a.id, a.assignment_group_id, &[], now,
+        ).await.map_err(Fallback::after_write)?;
+    }
+    for (child, mid) in children.iter().zip(child_mids) {
+        soft_delete_topic_saves(call, child, &child.context_type, child.context_id, "DiscussionTopic", &[], subtopics_default)
             .await
             .map_err(Fallback::after_write)?;
+        if child.workflow_state != "deleted" {
+            crate::master_courses::mark_downstream_if_child(
+                pool, "DiscussionTopic", child.id, mid.as_deref(),
+                canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+                &["workflow_state"], true, now,
+            ).await?;
+        }
     }
 
     let user_name = match deleted.user_id {
@@ -2723,12 +2903,15 @@ async fn soft_delete_topic_saves(
     context_type: &str,
     context_id: i64,
     class_name: &str,
+    regenerated: &[i64],
     subtopics_default: chrono::NaiveDateTime,
 ) -> Result<(TopicRow, Option<chrono::NaiveDateTime>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let subtopics_refreshed_at = ddb::default_subtopics_refreshed_at(pool, topic.id, subtopics_default).await?;
-    let deleted = ddb::soft_delete_topic(pool, topic.id, context_type, context_id, class_name, call.ctx.app.test_mode, now).await?;
+    let deleted = ddb::soft_delete_topic_after_stream_update(
+        pool, topic.id, context_type, context_id, class_name, call.ctx.app.test_mode, regenerated, now,
+    ).await?;
     if let Some(att_id) = topic.attachment_id {
         let locked = topic.delayed_post_at.is_some_and(|d| d > now) || topic.lock_at.is_some_and(|d| d < now);
         ddb::sync_attachment_publish_state(pool, att_id, locked, now).await?;
@@ -2811,7 +2994,7 @@ pub(crate) async fn duplicate(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
+    let topic_id = parse_local_id(&topic_raw)?;
     let pool = call.ctx.app.db.default_pool();
 
     let base_scope = context_base_scope(&ctx, Some(me));
@@ -2896,15 +3079,27 @@ pub(crate) async fn duplicate(
         ("active", Some(now))
     };
     let stream_recips = if workflow_state == "active" {
-        if topic.lock_at.is_some_and(|l| l < now) {
-            return Err(Fallback("discussion_topic#duplicate model duplication"));
-        }
         let sids = if topic.is_section_specific {
             Some(ddb::topic_section_visibility_ids(pool, topic.id).await?)
         } else {
             None
         };
-        Some(super::topic_stream::topic_stream_recipients(pool, &ctx, me, sids.as_deref(), now).await?)
+        match &ctx {
+            ResolvedContext::Course(c) if topic.lock_at.is_some_and(|l| l < now) => {
+                Some(canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id).await?)
+            }
+            _ => Some(super::topic_stream::topic_active_participants(pool, &ctx, me, sids.as_deref(), now).await?),
+        }
+    } else {
+        None
+    };
+    let broadcast = if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
+        match &ctx {
+            ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
+            ResolvedContext::Course(c) if !topic.is_section_specific && topic.group_category_id.is_none() =>
+                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, me, topic.message.as_deref()).await?,
+            _ => return Err(DUP),
+        }
     } else {
         None
     };
@@ -2943,9 +3138,17 @@ pub(crate) async fn duplicate(
     if let Some(recips) = &stream_recips {
         let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
         let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
-        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, false)
+        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, None)
             .await
             .map_err(crate::api::Fallback::after_write)?;
+    }
+
+    if let Some(b) = broadcast {
+        let saved = ddb::find_topic(pool, ctx.context_type(), ctx.id(), new_id, false).await?
+            .ok_or(Fallback::AFTER_WRITE)?;
+        b.send(pool, &crate::notifications::base_url(&call.ctx), new_id,
+            saved.title.as_deref().unwrap_or_default(), saved.message.as_deref(), now)
+            .await.map_err(Fallback::after_write)?;
     }
 
     let is_course = matches!(ctx, ResolvedContext::Course(_));
@@ -3078,9 +3281,6 @@ pub(crate) async fn duplicate_topic_rows(
         topic.title.as_deref().unwrap_or(""),
     )
     .await?;
-    if subtopics.is_some() && ddb::group_category_child_title_too_long(pool, topic.group_category_id, &copy_title).await? {
-        return Err(Fallback("refresh_subtopics long title"));
-    }
     let new_id = ddb::duplicate_discussion_topic(
         pool,
         topic,
@@ -3096,7 +3296,7 @@ pub(crate) async fn duplicate_topic_rows(
         ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
     }
     if subtopics.is_some() {
-        let plan = ddb::plan_subtopics(pool, new_id, None).await?;
+        let plan = plan_subtopics(pool, new_id, None, None).await?;
         ddb::refresh_subtopics(pool, new_id, &plan, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -3110,7 +3310,6 @@ async fn parse_and_validate_specific_sections(
     ctx: &ResolvedContext,
     me: i64,
     errors: &mut Map<String, Value>,
-    creating: bool,
 ) -> Result<(bool, Vec<i64>), Fallback> {
     if !call.params.has("specific_sections") {
         return Ok((false, vec![]));
@@ -3139,36 +3338,28 @@ async fn parse_and_validate_specific_sections(
     }
     let mut parsed: Vec<i64> = Vec::with_capacity(raw_ids.len());
     for raw in &raw_ids {
-        let sid = parse_local_id(raw, "specific_sections id")?;
+        let sid = crate::api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)?;
         parsed.push(sid);
     }
     parsed.sort_unstable();
     parsed.dedup();
 
-    // Rails rejects section-specific group topics and sections of another
-    // course in model validations; leave those inputs to it.
-    let c = match ctx {
-        ResolvedContext::Course(c) => c,
-        // a new group topic fails `only_course_topics_can_be_section_specific`;
-        // `CourseSection.find` must find every section first
-        ResolvedContext::Group(g) if creating && !parsed.is_empty() && g.context_type == "Course" => {
-            let cid = g.context_id;
-            let found = ddb::course_section_ids_in_course(pool, cid, &parsed).await?;
-            if found.len() != parsed.len() {
-                return Err(Fallback("discussion_topic specific_sections in group"));
-            }
-            return Ok((true, parsed));
-        }
-        ResolvedContext::Group(_) => return Err(Fallback("discussion_topic specific_sections in group")),
-    };
-    if !parsed.is_empty() {
-        let found = ddb::course_section_ids_in_course(pool, c.id, &parsed).await?;
-        if found.len() != parsed.len() {
-            return Err(Fallback("discussion_topic specific_sections outside course"));
-        }
+    if canvas_db::graphql_wave10::existing_course_section_ids(pool, &parsed).await?.len() != parsed.len() {
+        return Err(Fallback::NOT_FOUND);
     }
+    verify_section_visibility(pool, ctx, me, &parsed, errors).await?;
+    Ok((true, parsed))
+}
 
-    let active_in_course = ddb::course_active_section_ids(pool, c.id, &parsed).await?;
+async fn verify_section_visibility(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    me: i64,
+    parsed: &[i64],
+    errors: &mut Map<String, Value>,
+) -> Result<(), Fallback> {
+    let ResolvedContext::Course(c) = ctx else { return Ok(()) };
+    let active_in_course = ddb::course_active_section_ids(pool, c.id, parsed).await?;
     let invalid: Vec<i64> = match ddb::course_visible_section_ids(pool, c.id, me).await? {
         None => vec![],
         Some(vis) => active_in_course
@@ -3190,24 +3381,86 @@ async fn parse_and_validate_specific_sections(
         );
     }
 
-    Ok((true, parsed))
+    Ok(())
+}
+
+/// ActiveRecord validations on the topic and its section visibilities.
+async fn validate_topic_context(
+    call: &Call,
+    ctx: &ResolvedContext,
+    announcement: bool,
+    sections: Option<&[i64]>,
+    grouped: bool,
+    errors: &mut Map<String, Value>,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if let ResolvedContext::Course(c) = ctx {
+        if !announcement
+            && canvas_db::discussions_anon::course_horizon_column(pool, c.id).await?
+            && crate::routes::groups_collab::feature_enabled(
+                call,
+                canvas_db::feature_flags::ContextRef::Account(c.account_id),
+                "horizon_course_setting",
+            ).await?
+        {
+            let message = "Discussions are not supported";
+            errors.insert("discussion_type".into(), json!([{
+                "attribute": "discussion_type", "message": message, "type": message,
+            }]));
+        }
+    }
+    let Some(sections) = sections else { return Ok(()) };
+    let mut messages = Vec::new();
+    if sections.is_empty() {
+        messages.push("Section specific topics must have sections");
+    }
+    if matches!(ctx, ResolvedContext::Group(_)) {
+        messages.push("Only course announcements and discussions can be section-specific");
+    }
+    if grouped {
+        messages.push("Discussions with groups cannot be section-specific");
+    }
+    // DiscussionTopicSectionVisibility checks the two numeric context ids.
+    let valid = ddb::course_section_ids_in_course(pool, ctx.id(), sections).await?;
+    if valid.len() < sections.len() {
+        let field = "discussion_topic_section_visibilities";
+        let error = json!({ "attribute": field, "message": "is invalid", "type": "invalid" });
+        errors.insert(field.into(), Value::Array(vec![error; 2 * (sections.len() - valid.len())]));
+    }
+    if !messages.is_empty() {
+        let field = "is_section_specific";
+        errors.insert(field.into(), Value::Array(messages.into_iter()
+            .map(|m| json!({ "attribute": field, "message": m, "type": m }))
+            .collect()));
+    }
+    Ok(())
+}
+
+// Rails rolls back the save if the reference topic isn't in this context.
+async fn position_after(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    can_moderate: bool,
+) -> Result<Option<i32>, Fallback> {
+    let Some(raw) = call.params.get("position_after").filter(|_| can_moderate) else {
+        return Ok(None);
+    };
+    let id = parse_local_id(raw)?;
+    let position = ddb::find_active_topic_position(pool, ctx.context_type(), ctx.id(), id)
+        .await?.ok_or(Fallback::NOT_FOUND)?;
+    Ok(Some(position.unwrap_or(1)))
 }
 
 async fn apply_positioning_params(
     call: &Call,
     pool: &canvas_db::PgPool,
     ctx: &ResolvedContext,
+    after_position: Option<i32>,
     topic_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
-    if let Some(after_raw) = call.params.get("position_after").filter(|s| !s.is_empty()) {
-        let other_id = parse_local_id(after_raw, "position_after")?;
-        let Some(other_pos) =
-            ddb::find_active_topic_position(pool, ctx.context_type(), ctx.id(), other_id).await?
-        else {
-            return Err(Fallback("discussion_topic position_after not found"));
-        };
-        let target = other_pos.unwrap_or(1);
+    if let Some(target) = after_position {
         ddb::insert_topic_at_position(pool, ctx.context_type(), ctx.id(), topic_id, target, now)
             .await?;
     }
@@ -3345,7 +3598,7 @@ pub(crate) async fn reorder(
     }
     let mut order_ids = Vec::with_capacity(raw_list.len());
     for raw in &raw_list {
-        order_ids.push(parse_local_id(raw, "non-numeric reorder id")?);
+        order_ids.push(parse_local_id(raw)?);
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -3396,7 +3649,7 @@ fn topic_raw_as_json(
     m.insert("context_code".into(), opt_s(t.context_code.clone()));
     m.insert("position".into(), opt_i32(t.position));
     m.insert("migration_id".into(), opt_s(migration_id));
-    m.insert("old_assignment_id".into(), Value::Null);
+    m.insert("old_assignment_id".into(), opt_i(t.assignment_id));
     m.insert("subtopics_refreshed_at".into(), time(subtopics_refreshed_at));
     m.insert("last_assignment_id".into(), Value::Null);
     m.insert("external_feed_id".into(), opt_i(t.external_feed_id));

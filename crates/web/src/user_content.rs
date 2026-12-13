@@ -5,6 +5,7 @@
 //! resolves the file links it finds against the database and the viewer's
 //! permissions. Anything it can't reproduce returns a named [`Fallback`].
 
+pub(crate) mod file_path;
 mod message;
 pub use message::format_message;
 
@@ -80,20 +81,17 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
     if html.chars().all(char::is_whitespace) {
         return Ok(html.to_string());
     }
-    let lower = html.to_ascii_lowercase();
     let app = &call.ctx.app;
     let pool = app.db.default_pool();
     let domain_root_id = call.ctx.domain_root_account.id;
-    let in_app = c.viewer.is_some()
-        && call
-            .ctx
-            .login
-            .as_ref()
-            .is_some_and(|l| matches!(l.source, crate::auth::Source::Session));
+    let in_app = match &call.ctx.login {
+        Some(login) => matches!(login.source, crate::auth::Source::Session),
+        None => call.ctx.session.as_ref().is_some_and(|s| s.session_id.is_some()),
+    };
 
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     // Outside the app, `rewrite_outgoing` adds the brand's mobile CSS/JS
-    let mobile = if html_mode { None } else { mobile_overrides(call, c, site_admin).await? };
+    let mobile = if html_mode || in_app { None } else { mobile_overrides(call, c, site_admin).await? };
     let fenv = Env {
         pool,
         registry: &app.flags,
@@ -102,15 +100,6 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         local: app.test_mode,
     };
     let root_target = Target::account(&fenv, domain_root_id).await?;
-    // `add_youtube_banner_if_needed` only runs for `native_app?`
-    if !html_mode
-        && call.ctx.native_app
-        && (lower.contains("youtube") || lower.contains("youtu.be"))
-        && fenv.feature_enabled(&root_target, "youtube_overlay").await?
-    {
-        return Err(Fallback("api_user_content youtube_overlay"));
-    }
-
     let ctx_table = match c.ctx_type {
         "Course" => "courses",
         "Group" => "groups",
@@ -130,11 +119,19 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
             .map_err(|_| Fallback("api_user_content HTML rewrite"))?
     };
 
+    let mut media_ctx = c.media_ctx;
     let mut media_tracks: HashMap<String, Vec<MediaTrackTag>> = HashMap::new();
     if !media_refs.is_empty() {
-        if c.media_ctx.is_none() {
-            return Err(Fallback("api_user_content media context"));
-        }
+        // Api::Html::UrlProxy uses the parent course for both groups
+        // and sections. Resolve it only when a media link is present.
+        media_ctx = match c.ctx_type {
+            "Group" => canvas_db::graphql_discussions::find_group_context(pool, c.ctx_id).await?
+                .filter(|g| g.context_type == "Course")
+                .map(|g| ("courses", g.context_id)),
+            "CourseSection" => canvas_db::polls_ai::course_section_course_id(pool, c.ctx_id).await?
+                .map(|id| ("courses", id)),
+            _ => media_ctx.or(Some((ctx_table, c.ctx_id))),
+        };
         let mut seen = HashSet::new();
         for m in &media_refs {
             if !seen.insert(m.media_id.clone()) {
@@ -212,7 +209,7 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         )
         .map_err(|_| Fallback("user_content HTML rewrite"));
     }
-    let media_ctx = c.media_ctx.filter(|_| !media_refs.is_empty());
+    let media_ctx = media_ctx.filter(|_| !media_refs.is_empty());
     let out = finish_api_user_content_with_tracks(
         &stage1,
         ctx_table,
@@ -225,33 +222,33 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         signer.as_ref().map(|f| f as &dyn Fn(&str) -> String),
     )
     .map_err(|_| Fallback("api_user_content HTML rewrite"))?;
-    Ok(match mobile {
+    let mut out = match mobile {
         Some((css, js)) => add_overrides_to_html(&out, &css, &js),
         None => out,
-    })
+    };
+    // YoutubeBannerInjectionService runs last, on the serialized HTML5 fragment.
+    const MESSAGE: &str = "This page has embedded YouTube content that may display advertisements.";
+    if call.ctx.native_app && out.contains("youtube") && !out.contains(MESSAGE)
+        && fenv.feature_enabled(&root_target, "youtube_overlay").await?
+        && canvas_a11y::user_content::has_youtube_embed(&out)
+            .map_err(|_| Fallback("api_user_content HTML rewrite"))?
+    {
+        // The service's static alert after Nokogiri::HTML5.fragment serialization.
+        out.insert_str(0, include_str!("user_content/youtube_banner.html"));
+    }
+    Ok(out)
 }
 
 /// `include_mobile` (`!in_app?`) and `Context.get_account(context)`'s
 /// `effective_brand_config.css_and_js_overrides`: the mobile CSS and JS
 /// URLs, ancestors first, or `None` when nothing is added.
 async fn mobile_overrides(req: &Req<'_>, c: &Content<'_>, site_admin: i64) -> Result<Option<(Vec<String>, Vec<String>)>, Fallback> {
-    let in_app = match &req.ctx.login {
-        Some(l) => matches!(l.source, crate::auth::Source::Session),
-        // `session[:session_id]`, which isn't modeled
-        None => false,
-    };
-    if in_app {
-        return Ok(None);
-    }
     let pool = req.ctx.app.db.default_pool();
     let account_id = canvas_db::discussions_store::brand_account_for_context(pool, c.ctx_type, c.ctx_id)
         .await?
         .unwrap_or(req.ctx.domain_root_account.id);
     let overrides = canvas_db::discussions_store::mobile_brand_overrides(pool, account_id, site_admin).await?.map_err(Fallback)?;
     let overrides = overrides.filter(|(css, js)| !css.is_empty() || !js.is_empty());
-    if overrides.is_some() && req.ctx.login.is_none() {
-        return Err(Fallback("api_user_content brand overrides"));
-    }
     Ok(overrides)
 }
 
@@ -488,58 +485,26 @@ impl Files<'_> {
     /// `Folder.find_attachment_in_context_with_path(owner, att.full_display_path)`.
     async fn find_by_path(&self, owner: (&str, i64), att: &FileRow) -> Result<Option<FileRow>, Fallback> {
         let pool = self.call.ctx.app.db.default_pool();
-        let Some(folder_id) = att.folder_id else {
-            return Err(Fallback("api_user_content replaced file without folder"));
+        let folder = match att.folder_id {
+            Some(id) => store::folder_full_name(pool, id).await?,
+            None => None,
         };
-        let Some(folder_path) = store::folder_full_name(pool, folder_id).await? else {
-            return Err(Fallback("api_user_content replaced file without folder"));
+        let folder = match folder {
+            Some(path) => path,
+            None => {
+                let root = att.root_account_id.unwrap_or(self.call.ctx.domain_root_account.id);
+                let now = self.call.ctx.clock.now_naive();
+                canvas_db::files_store::get_or_create_root_folder(pool, owner.0, owner.1, root, now)
+                    .await?
+                    .name
+                    .unwrap_or_default()
+            }
         };
-        let display = att.display_name.clone().unwrap_or_default();
-        let full = format!("{folder_path}/{display}");
-        // Ruby's `split("/")` drops trailing empty fields.
-        let mut comps: Vec<&str> = full.split('/').collect();
-        while comps.last() == Some(&"") {
-            comps.pop();
+        let path = format!("{folder}/{}", att.display_name.as_deref().unwrap_or_default());
+        match file_path::find_attachment_in_context_with_path(pool, owner.0, owner.1, &path).await? {
+            Some(id) => Ok(store::find(pool, id).await?),
+            None => Ok(None),
         }
-        if comps.len() < 2 || comps.iter().any(|s| s.contains('%')) {
-            return Err(Fallback("api_user_content replaced file path"));
-        }
-        let (file_name, dirs) = comps.split_last().unwrap();
-        let mut parent: Option<i64> = None;
-        for dir in dirs {
-            let ids = store::active_folders_named(pool, owner.0, owner.1, parent, dir).await?;
-            match ids.as_slice() {
-                [] => return Ok(None),
-                [one] => parent = Some(*one),
-                // Rails walks these in table order, which has no ORDER BY.
-                _ => return Err(Fallback("api_user_content replaced file ambiguous folder")),
-            }
-        }
-        let files = store::visible_files_in_folder(pool, parent.unwrap()).await?;
-        let pick = |by_display: bool| -> Vec<&FileRow> {
-            files
-                .iter()
-                .filter(|f| {
-                    let n = if by_display { &f.display_name } else { &f.filename };
-                    n.as_deref().is_some_and(|n| n == *file_name || n.eq_ignore_ascii_case(file_name))
-                })
-                .collect()
-        };
-        for by_display in [true, false] {
-            let hits = pick(by_display);
-            if files
-                .iter()
-                .any(|f| [&f.display_name, &f.filename].iter().any(|n| n.as_deref().is_some_and(|n| n.contains('%') || !n.is_ascii())))
-            {
-                return Err(Fallback("api_user_content replaced file name"));
-            }
-            match hits.as_slice() {
-                [] => continue,
-                [one] => return Ok(Some((*one).clone())),
-                _ => return Err(Fallback("api_user_content replaced file ambiguous name")),
-            }
-        }
-        Ok(None)
     }
 
     /// `user_can_view_attachment? || user_can_download_attachment?`, ignoring `deleted?`.
@@ -1009,12 +974,17 @@ pub async fn plan_associations(
         Some(id) => store::associated_attachment_ids(pool, owner.class, id, owner.concern).await?,
         None => Vec::new(),
     };
-    let (host, _) = host_and_port(req.origin);
-    let mut wanted: Vec<i64> = Vec::new();
+    // Api::Html::Content.canvas_url? asks LoadAccount.from_host. In OSS
+    // the only match is HostUrl.default_host, ignoring the port.
+    let default = req.ctx.test_host.as_deref().unwrap_or("localhost");
+    let default = default.parse::<axum::http::uri::Authority>().ok();
+    let mut wanted = Vec::new();
     for (link_host, id) in links {
-        // `canvas_url?` asks `LoadAccount.from_host`; only this host is known here.
-        if link_host.as_deref().is_some_and(|h| h != host && h != req.origin.split("://").nth(1).unwrap_or("")) {
-            return Err(Fallback("attachment association foreign host"));
+        if let Some(authority) = link_host {
+            let Ok(link) = authority.parse::<axum::http::uri::Authority>() else { continue };
+            if !default.as_ref().is_some_and(|host| host.host() == link.host()) {
+                continue;
+            }
         }
         wanted.push(id);
     }
@@ -1024,7 +994,14 @@ pub async fn plan_associations(
         return Ok(plan);
     }
     let Some(uid) = user else {
-        return Err(Fallback("attachment association without user"));
+        if req.ctx.app.test_mode {
+            let id = owner.id.map(|v| v.to_string()).unwrap_or_default();
+            return Err(Fallback::raised(
+                "RuntimeError",
+                format!("User is required to update attachment links for {}:{id}", owner.class),
+            ));
+        }
+        return Ok(plan);
     };
     if !to_delete.is_empty() {
         // `keep_associations?`: a Submission keeps them all; otherwise keep the

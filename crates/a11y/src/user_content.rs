@@ -310,6 +310,19 @@ pub fn attribute_values(html: &str, attr: &str) -> Result<Vec<String>, Unsupport
     Ok(out)
 }
 
+/// `YoutubeEmbedScanner.embeds_from_html` checks only iframe sources.
+pub fn has_youtube_embed(html: &str) -> Result<bool, Unsupported> {
+    let frag = Frag::parse(html)?;
+    Ok(frag.nodes.iter().any(|node| match &node.kind {
+        FKind::Element { name, attrs, .. } if name == "iframe" => {
+            get_attr(attrs, "src").is_some_and(|src| {
+                src.contains("youtube.com/embed/") || src.contains("youtube-nocookie.com/embed/")
+            })
+        }
+        _ => false,
+    }))
+}
+
 /// A media comment anchor (`a.instructure_inline_media_comment`) found in stage 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaCommentRef {

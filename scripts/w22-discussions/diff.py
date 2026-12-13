@@ -71,7 +71,14 @@ def send(base, s, c):
         h["X-Canvas-Test-Pseudonym"] = str(s[c.who + "_p"])
     h.update(c.headers)
     data = None
-    if c.json_body is not None:
+    if c.upload:
+        filename, content_type, content = c.upload
+        h["Content-Type"] = "multipart/form-data; boundary=CanvasDiscussion"
+        data = (b'--CanvasDiscussion\r\nContent-Disposition: form-data; name="message"\r\n\r\nAttachment\r\n'
+                b'--CanvasDiscussion\r\nContent-Disposition: form-data; name="attachment"; filename="' +
+                filename.encode() + b'"\r\nContent-Type: ' + content_type.encode() + b'\r\n\r\n' +
+                content + b'\r\n--CanvasDiscussion--\r\n')
+    elif c.json_body is not None:
         data = json.dumps(c.json_body).encode()
         h["Content-Type"] = "application/json"
     elif c.form is not None:
@@ -226,6 +233,11 @@ def masked(cols, lines, table=""):
         f = [re.sub(SEED_DAY + r'[T ][0-9:.]+( Z)?', 'NOW', x) for x in f]
         # WAL positions differ between the two databases
         f = [re.sub(r':xlog_location: [0-9A-F]+/[0-9A-F]+', ':xlog_location: LSN', x) for x in f]
+        # A first submission generates a new LTI UUID, including in its
+        # version. Keep the rest of the serialized attributes byte-for-byte.
+        if table.startswith("versions_") and "yaml" in names:
+            i = names.index("yaml")
+            f[i] = re.sub(r"lti_id: '?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'?", 'lti_id: M', f[i])
         if "data" in names:
             i = names.index("data")
             if i < len(f):
