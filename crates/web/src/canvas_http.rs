@@ -470,6 +470,45 @@ pub async fn post_with_headers(url: &str, headers: &[(&str, &str)], body: &[u8])
     send_with_headers("POST", url, headers, body, Duration::from_secs(60)).await
 }
 
+/// `CanvasHttp.request` with caller headers: each hop passes
+/// `validate_url(check_host: true)` and the circuit breaker, and a redirect
+/// (up to 3) repeats the request at its `Location`.
+pub(crate) async fn request_checked(
+    method: &'static str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    test_mode: bool,
+) -> Result<HttpFullResponse, HttpError> {
+    let mut url_str = url.to_string();
+    let mut last: Option<Url> = None;
+    for _ in 0..3 {
+        let u = parse(&url_str, last.as_ref()).ok_or(HttpError::Url)?;
+        let addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((u.host.as_str(), u.port)).await.map_err(|_| HttpError::Unresolvable)?.collect();
+        if addrs.is_empty() {
+            return Err(HttpError::Unresolvable);
+        }
+        if addrs.iter().any(|a| BLOCKED.iter().any(|(b, n)| in_range(a.ip(), b, *n))) {
+            return Err(HttpError::Insecure);
+        }
+        if let Some(mut r) = redis(test_mode) {
+            if r.get(&format!("http_cb_tripped_{}", u.host)).ok().flatten().is_some() {
+                return Err(HttpError::CircuitOpen);
+            }
+        }
+        let res = send_with_headers(method, &url_str, headers, body, Duration::from_secs(60)).await?;
+        if (300..400).contains(&res.status) && res.status != 304 {
+            let Some(loc) = res.header("location").map(str::to_string) else { return Ok(res) };
+            url_str = loc;
+            last = Some(u);
+            continue;
+        }
+        return Ok(res);
+    }
+    Err(HttpError::TooManyRedirects)
+}
+
 /// HTTP request to a configured service with explicit timeouts and headers.
 pub(crate) async fn send_with_headers(
     method: &'static str,

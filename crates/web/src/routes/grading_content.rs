@@ -11,45 +11,24 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use axum::routing::{get, post};
-use serde_json::json;
 
 use super::ported;
 use crate::api::{self, Call, Fallback};
 use crate::{AppState, Source};
 use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
 
+mod pv5;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/courses/{course_id}/gradebook/blank_submission", ported(get(blank_submission)))
-        .route("/api/v1/users/{user_id}/page_views/query", ported(post(pv5_query)))
-        .route("/api/v1/users/{user_id}/page_views/query/{query_id}", ported(get(pv5_query)))
-        .route("/api/v1/users/{user_id}/page_views/query/{query_id}/results", ported(get(pv5_query)))
-        .route("/api/v1/users/page_views/query", ported(post(pv5_query)))
-        .route("/api/v1/users/page_views/query/{query_id}", ported(get(pv5_query)))
-        .route("/api/v1/users/page_views/query/{query_id}/results", ported(get(pv5_query)))
+        .route("/api/v1/users/{user_id}/page_views/query", ported(post(pv5::query)))
+        .route("/api/v1/users/{user_id}/page_views/query/{query_id}", ported(get(pv5::poll_query)))
+        .route("/api/v1/users/{user_id}/page_views/query/{query_id}/results", ported(get(pv5::query_results)))
+        .route("/api/v1/users/page_views/query", ported(post(pv5::batch_query)))
+        .route("/api/v1/users/page_views/query/{query_id}", ported(get(pv5::poll_batch_query)))
+        .route("/api/v1/users/page_views/query/{query_id}/results", ported(get(pv5::batch_query_results)))
         .route("/xsd/{file}", ported(get(xml_schema)))
-}
-
-/// The pv5 query actions: `require_user`, then `require_pv5_configured!`,
-/// which answers 404 unless `config/pv5.yml` exists. With it, Rails runs the
-/// query.
-async fn pv5_query(State(app): State<AppState>, req: Request) -> Response {
-    let lang = super::courses::accept_language(&req);
-    api::serve(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(call.error(crate::api::ApiError::Unauthenticated));
-        }
-        super::courses::english(&call, lang.as_deref()).await?;
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        if std::path::Path::new(&root).join("config/pv5.yml").exists() {
-            return Err(Fallback("pv5 configured"));
-        }
-        Ok(call.error(crate::api::ApiError::Json(
-            axum::http::StatusCode::NOT_FOUND,
-            json!({ "error": "Page views history is not available in this environment." }),
-        )))
-    })
-    .await
 }
 
 /// `content_exports#xml_schema`: no login needed; a schema in `lib/cc/xsd`

@@ -287,3 +287,15 @@ mod tests {
         assert_eq!(filter_uri(&long).chars().count(), 255);
     }
 }
+
+/// `user.root_account_ids` mapped to account uuids, in array order.
+pub async fn user_root_account_uuids(pool: &PgPool, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    let uuids: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT a.uuid FROM public.users u CROSS JOIN LATERAL unnest(COALESCE(u.root_account_ids, '{}')) WITH ORDINALITY r(id, n) \
+         JOIN public.accounts a ON a.id = r.id WHERE u.id = $1 ORDER BY r.n",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(uuids.into_iter().flatten().collect())
+}
