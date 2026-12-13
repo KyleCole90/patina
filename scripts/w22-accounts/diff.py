@@ -8,10 +8,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
 import cases as C
-try:
-    from served import served_by
-except Exception:
-    served_by = None
+import gate_db
+from served import served_by
 
 SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
@@ -24,8 +22,23 @@ HEADERS = [
 
 def seed():
     global RAILS, RUST
-    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
-    s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
+    # Optional private gate cache for reruns. Never reuse a different
+    # script, scenario, day or slot's database.
+    cache = os.environ.get("SEED_CACHE")
+    if cache:
+        import hashlib
+        from pathlib import Path
+        script = Path(SEED_CMD.split("< '")[-1].rstrip("'"))
+        key = hashlib.sha256(script.read_bytes() + (DB + SEED_DAY + SEED_CMD).encode()).hexdigest()
+        path = Path(cache) / key
+    if cache and path.exists():
+        s, snap = json.loads(path.read_text())
+        restore_db(snap)
+    else:
+        out = subprocess.check_output(SEED_CMD, shell=True, text=True)
+        s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
+        if cache:
+            path.write_text(json.dumps([s, snapshot_db()]))
     same = RAILS == RUST
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
     ip = subprocess.check_output(
@@ -48,41 +61,12 @@ def _redis_db():
     return str(int(m.group(1)) + 1) if m else "9"
 
 def snapshot_db():
-    """Dump seeded data + sequences once so write cases restore in <1s instead of re-booting Rails."""
-    raw = subprocess.check_output([
-        "docker", "exec", "canvas-lms-postgres-1", "pg_dump",
-        "-U", "postgres", "-d", DB,
-        "--data-only", "--schema=public",
-        "--exclude-table=public.schema_migrations",
-        "--exclude-table=public.ar_internal_metadata",
-        "--exclude-table=public.switchman_shards",
-    ], text=True, stderr=subprocess.DEVNULL)
-    # Strip empty COPY blocks (470+ empty tables) so restore parses only populated tables.
-    return re.sub(r'COPY public\.\S+ \([^)]+\) FROM stdin;\n\\\.\n\n?', '', raw)
+    return gate_db.snapshot(DB)
+
 
 def restore_db(snap):
-    trunc = (
-        "SET session_replication_role = 'replica';\n"
-        "DO $$ DECLARE r record; has_rows boolean; BEGIN "
-        "FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public' "
-        "AND tablename NOT IN ('schema_migrations','ar_internal_metadata','switchman_shards') LOOP "
-        "EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I LIMIT 1)', r.schemaname, r.tablename) INTO has_rows; "
-        "IF has_rows THEN EXECUTE format('DELETE FROM %I.%I', r.schemaname, r.tablename); END IF; "
-        "END LOOP; "
-        "END $$;\n"
-    )
-    subprocess.run(
-        ["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-v", "ON_ERROR_STOP=1"],
-        input=trunc + snap + "\nSET session_replication_role = 'origin';\n",
-        text=True,
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
-    subprocess.run(
-        ["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", _redis_db(), "FLUSHDB"],
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
+    gate_db.restore(DB, snap, _redis_db())
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
@@ -194,6 +178,7 @@ def norm(b):
     if b is None:
         return None
     b = norm_files_contexts(b)
+    b = re.sub(r"([?&]quota_exemption=)[a-f0-9]{10}\b", r"\1RANDOM", b)
     b = re.sub(r'sf_verifier=([A-Za-z0-9._~+/-]+)', norm_jwt_match, b)
     b = re.sub(r'(csrf|nonce|request_id|session_id|authenticity_token|page_view_id)(\\?"?\s*[:=]?\s*\\?"?)[A-Za-z0-9._~+/=%-]{5,}', r'\1 U', b)
     b = re.sub(r'content="[A-Za-z0-9+/=%_-]{40,}"', 'content="TOKEN"', b)
@@ -252,7 +237,10 @@ def compare(name, a, b, a2=None):
     selfdiff = ""
     if a2 is not None and (a2[0], norm(a2[2]), norm(a2[1].get("location"))) != (a[0], x, norm(a[1].get("location"))):
         selfdiff = " (rails differs from itself)"
-    who_served = f" ({served_by(b[1])})" if served_by else ""
+    server = served_by(b[1]) if RAILS != RUST else "rails"
+    if RAILS != RUST and server != "rust":
+        probs.append(f"served by {server}")
+    who_served = f" ({server})"
     print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}]{who_served}{json_order_note}" + selfdiff, flush=True)
     for p in probs:
         print("   " + p, flush=True)
@@ -260,11 +248,7 @@ def compare(name, a, b, a2=None):
 
 def dump_tables(raw=None):
     """Every table's rows after a write (pg_dump COPY blocks), by table."""
-    raw = raw if raw is not None else snapshot_db()
-    out = {}
-    for m in re.finditer(r'COPY public\.(\S+) \(([^)]+)\) FROM stdin;\n(.*?)\\\.\n', raw, re.S):
-        out[m.group(1)] = (m.group(2), sorted(m.group(3).splitlines()))
-    return out
+    return gate_db.tables(raw if raw is not None else snapshot_db())
 
 # columns whose values are random per run (masked in the full DB diff)
 # rule 3: values random per run (tokens, salts, codes); rule 5: Ruby process facts
@@ -301,6 +285,12 @@ def masked(cols, lines, table=""):
             if i < len(f):
                 f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash|lti_id): [^\\]*', r'\1: M', f[i])
         row = re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'UUID', "\t".join(f))
+        # ActiveRecord embeds process-local Ruby class object ids in
+        # AssociationTypeMismatch. Keep both class names and the value.
+        if table == "error_reports" and "which is an instance of" in row:
+            row = re.sub(r'\(#\d+\)', '', row)
+            # The ids move Psych's wrap column within this scalar.
+            row = re.sub(r'exception_message: .*?(?=\\nhostname:)', lambda m: m[0].replace(r'\n  ', ' '), row)
         # a new channel's random `confirmation_code` in its registration link
         out.append(re.sub(r'/register/[A-Za-z0-9]{25}\b', '/register/CODE', row))
     return sorted(out)
@@ -337,35 +327,16 @@ s = seed()
 initial_cases = C.SETS[caseset](s)
 if os.environ.get("ONLY"):
     initial_cases = [c for c in initial_cases if re.search(os.environ["ONLY"], c.name)]
-read_idxs = [i for i, c in enumerate(initial_cases) if not c.write]
-write_idxs = [i for i, c in enumerate(initial_cases) if c.write]
-snap = snapshot_db() if write_idxs else None
+snap = snapshot_db()
 # FORCE_SQL: schema SQL run after the seed and snapshot (restores are
 # data-only, so a trigger here stays for every case), to force an error.
 if os.environ.get("FORCE_SQL"):
     subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q",
                     "-v", "ON_ERROR_STOP=1", "-c", os.environ["FORCE_SQL"]], check=True)
 
-# Run all read cases (and refused write cases) on the initial seed
-for idx in read_idxs:
-    c = initial_cases[idx]
-    total += 1
-    sql = c.rows(s) if callable(c.rows) else c.rows
-    ra = send(RAILS, s, c)
-    da = rows(sql)
-    ra2 = send(RAILS, s, c)
-    rb = send(RUST, s, c)
-    if os.environ.get("DUMP"):
-        open(f"{os.environ['DUMP']}.{idx}.rails", "w").write(ra[2]); open(f"{os.environ['DUMP']}.{idx}.rust", "w").write(rb[2])
-    db = rows(sql)
-    same = compare(c.name, ra, rb, ra2)
-    if sql and da != db:
-        print(f"   rows differ\n   R: {da[:600]}\n   S: {db[:600]}", flush=True)
-        same = False
-    ok += same
-
-# Run write cases, restoring the seeded DB snapshot before each side (fast & identical IDs/UUIDs).
-for idx in write_idxs:
+# Even page views and rejected requests may persist terms, a locale,
+# or an error report. Compare all public rows after every request.
+for idx in range(len(initial_cases)):
     total += 1
     c = initial_cases[idx]
     sql = c.rows(s) if callable(c.rows) else c.rows

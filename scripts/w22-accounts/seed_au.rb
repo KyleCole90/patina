@@ -119,3 +119,13 @@ out[:subadmin_id] = subadmin.id
 reg, = make_user(root, "Reg Ular")
 out[:reg_id] = reg.id
 puts out.to_json
+
+if ENV["APPEARANCE"] == "admins"
+  other = Account.create!(name: "Other root")
+  visitor, = make_user(other, "Visitor One")
+  out[:visitor] = visitor.id
+  out[:invalid_role] = other.roles.create!(name: "Foreign admin", base_role_type: "AccountMembership").id
+  out[:course_role] = root.roles.create!(name: "Instructor", base_role_type: "TeacherEnrollment").id
+  admin.pseudonyms.create!(account: sa, unique_id: "sa.admin@example.com", password: "password123", password_confirmation: "password123")
+  puts out.to_json
+end

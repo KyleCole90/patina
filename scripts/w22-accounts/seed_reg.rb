@@ -109,4 +109,73 @@ out[:reg_c3] = c3.confirmation_code
   u = User.create!(name: "Taken #{n}", workflow_state: "registered")
   u.pseudonyms.create!(account: root, unique_id: "#{n}@example.com", password: "password123", password_confirmation: "password123")
 end
+if ENV["APPEARANCE"] == "registration"
+  root.default_time_zone = "America/New_York"
+  root.settings[:password_policy] = { minimum_character_length: "12", maximum_login_attempts: "11" }
+  root.settings[:allow_additional_email_at_registration] = true
+  root.save!
+  c1.update_column(:confirmation_redirect, "https://www.example.com/after?q=hi%20there&x=1&x=2#info")
+  c1.user.update_column(:preferences, { default_notifications_disabled: true, other_pref: "kept" })
+end
+
+if ENV["APPEARANCE"] == "reg_states"
+  enrolled, ecc = ccu("Pending Enrollment", "invited@example.com")
+  invited = c.enroll_student(enrolled, enrollment_state: "invited")
+  out[:pending] = ecc.confirmation_code
+  out[:invite] = invited.uuid
+  managed, mcc = ccu("Pending Admin", "managed@example.com")
+  sub.account_users.create!(user: managed)
+  out[:managed] = mcc.confirmation_code
+  outsider.update_columns(locale: "es", preferences: { default_notifications_disabled: true })
+  [outsider, admin, student].each_with_index do |u, i|
+    out[:"channel#{i}"] = u.communication_channels.create!(path: "confirm#{i}@example.com", workflow_state: "unconfirmed").confirmation_code
+  end
+  pre, pcc = ccu("Automatic Login", "auto@example.com")
+  pre.pseudonyms.create!(account: root, unique_id: "auto@example.com", password_auto_generated: true)
+  pre.update_column(:workflow_state, "pre_registered")
+  out[:auto] = pcc.confirmation_code
+  outsider.communication_channels.create!(path: "shared@example.com", workflow_state: "active")
+  _, shared = ccu("Shared Login", "shared@example.com")
+  out[:shared] = shared.confirmation_code
+end
 puts out.to_json
+
+if ENV["APPEARANCE"] == "reset"
+  new_login = teacher.communication_channels.create!(path: "new-login@example.org", path_type: "email", workflow_state: "unconfirmed")
+  new_login.update_columns(confirmation_code: "reset-new", confirmation_code_expires_at: nil, build_pseudonym_on_confirm: true)
+  email = student.communication_channels.first
+  email.update_columns(confirmation_code: "reset-email", confirmation_code_expires_at: nil)
+  other = student.communication_channels.create!(path: "15555551234", path_type: "sms", workflow_state: "unconfirmed")
+  other.update_columns(confirmation_code: "reset-sms", confirmation_code_expires_at: nil)
+  teacher.communication_channels.first.update_columns(confirmation_code: "reset-teacher", confirmation_code_expires_at: nil,
+                                                       build_pseudonym_on_confirm: true, workflow_state: "unconfirmed")
+  puts out.to_json
+end
+
+if ENV["APPEARANCE"] == "merge"
+  root.enable_feature!(:self_service_user_merge)
+  root.settings[:allow_additional_email_at_registration] = true
+  root.save!
+  [teacher, student].each do |u|
+    u.communication_channels.create!(path: "same@example.org", workflow_state: "active")
+  end
+  _, multi = ccu("Multiple", "same@example.org")
+  out[:multi] = multi.confirmation_code
+  pre, auto = ccu("Auto Login", "auto@example.org")
+  pre.pseudonyms.create!(account: root, unique_id: "auto@example.org", password_auto_generated: true)
+  pre.update_column(:workflow_state, "pre_registered")
+  auto.update_column(:workflow_state, "active")
+  out[:auto] = auto.confirmation_code
+  registered, = make_user(root, "Invited One")
+  active = registered.communication_channels.create!(path: "same@example.org", workflow_state: "active")
+  active.update_column(:confirmation_code, "active-invited")
+  out[:active] = active.confirmation_code
+  out[:transfer] = c.enroll_student(registered, enrollment_state: "invited").uuid
+  pending, invite = ccu("Pending Invitation", "unclaimed@example.org")
+  out[:new_user] = invite.confirmation_code
+  out[:invitation] = c.enroll_student(pending, enrollment_state: "invited").uuid
+  UserObservationLink.create!(student: pending, observer: observer, root_account: root)
+  _, simple = ccu("New Without Enrollment", "new-merge@example.org")
+  out[:simple] = simple.confirmation_code
+  puts out.to_json
+end
