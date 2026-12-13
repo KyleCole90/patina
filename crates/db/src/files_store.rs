@@ -3537,7 +3537,7 @@ pub async fn merged_user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sql
 
 
 /// `folder.parent_folder = parent; folder.save` with nothing else changed.
-pub async fn set_folder_parent(pool: &PgPool, folder_id: i64, parent_id: Option<i64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+pub async fn set_folder_parent(pool: &PgPool, folder_id: i64, parent_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.folders SET parent_folder_id = $2, updated_at = $3 WHERE id = $1")
         .bind(folder_id)
         .bind(parent_id)

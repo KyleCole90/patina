@@ -516,7 +516,15 @@ pub(super) async fn web_folder_update(
         (new_name.clone(), new_name)
     };
     let now = call.ctx.clock.now_naive();
-    fdb::update_web_folder(pool, folder.id, &final_name, &full_name, new_parent_id, &ws, locked, folder.lock_at, folder.unlock_at, folder.position, now).await?;
+    // ActiveRecord skips the UPDATE (and `updated_at`) when nothing changed
+    let dirty = folder.name.as_deref() != Some(final_name.as_str())
+        || folder.full_name.as_deref() != Some(full_name.as_str())
+        || folder.parent_folder_id != new_parent_id
+        || folder.workflow_state != ws
+        || folder.locked != locked;
+    if dirty {
+        fdb::update_web_folder(pool, folder.id, &final_name, &full_name, new_parent_id, &ws, locked, folder.lock_at, folder.unlock_at, folder.position, now).await?;
+    }
     if folder.full_name.as_deref() != Some(full_name.as_str()) {
         fdb::update_subfolder_full_names(pool, folder.id, &full_name, now).await?;
     }
@@ -529,8 +537,9 @@ pub(super) async fn web_folder_update(
     if updated.parent_folder_id.is_none() {
         let root_account = updated.root_account_id.unwrap_or(call.ctx.domain_root_account.id);
         let root = fdb::get_or_create_root_folder(pool, ctx_type, cid, root_account, now).await?;
-        let saved = (root.id != updated.id).then_some(root.id);
-        fdb::set_folder_parent(pool, updated.id, saved, now).await?;
+        if root.id != updated.id {
+            fdb::set_folder_parent(pool, updated.id, root.id, now).await?;
+        }
         updated = fdb::folder_by_id(pool, updated.id).await?.unwrap_or(updated);
         updated.parent_folder_id = Some(root.id);
     }
