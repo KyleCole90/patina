@@ -140,6 +140,10 @@ pub async fn quizzes_take_post(
         Ok(resp)
     })
     .await;
+    // `cache_buster` is an `after_action`, which an exception skips
+    if res.status() == axum::http::StatusCode::INTERNAL_SERVER_ERROR {
+        return res;
+    }
     crate::routes::auth::login_redirect::cache_buster(xhr, res)
 }
 
@@ -406,23 +410,23 @@ pub(super) fn decorate_submission_question(
     Ok(())
 }
 
-/// `Regexp.new("\\[#{variable}\\]")` for a blank or variable name: a name
-/// with regex syntax would be read by Onigmo, not escaped.
-fn blank_regex(variable: &str) -> Result<regex::Regex, Fallback> {
-    // Rails inserts the variable verbatim, so dots and capture groups
-    // in imported blank names are part of the pattern.
-    regex::Regex::new(&format!(r"\[{variable}\]"))
-        .map_err(|_| Fallback("quiz blank name requires Onigmo regexp syntax"))
+/// `Regexp.new("\\[#{variable}\\]")` for a blank or variable name: Rails
+/// inserts the name verbatim, so regex syntax in an imported name is read
+/// by Onigmo, and a pattern it rejects raises `RegexpError`.
+fn blank_regex(variable: &str) -> Result<onig::Regex, Fallback> {
+    let source = format!(r"\[{variable}\]");
+    onig::Regex::with_options(&source, onig::RegexOptions::REGEX_OPTION_NONE, onig::Syntax::ruby())
+        .map_err(|e| Fallback::raised("RegexpError", format!("{}: /{source}/", e.description())))
 }
 
 /// Ruby `String#sub(re, replacement)` / `gsub`: the replacement's `\0`-`\9`,
 /// `\&`, `` \` ``, `\'` and `\\` escapes.
-fn ruby_sub(text: &str, re: &regex::Regex, replacement: &str, global: bool) -> String {
+fn ruby_sub(text: &str, re: &onig::Regex, replacement: &str, global: bool) -> String {
     let mut out = String::new();
     let mut last = 0;
     for caps in re.captures_iter(text) {
-        let m = caps.get(0).expect("whole match");
-        out.push_str(&text[last..m.start()]);
+        let (start, end) = caps.pos(0).expect("whole match");
+        out.push_str(&text[last..start]);
         let mut chars = replacement.chars().peekable();
         while let Some(c) = chars.next() {
             if c != '\\' {
@@ -432,21 +436,21 @@ fn ruby_sub(text: &str, re: &regex::Regex, replacement: &str, global: bool) -> S
             match chars.peek().copied() {
                 Some('0' | '&') => {
                     chars.next();
-                    out.push_str(m.as_str());
+                    out.push_str(&text[start..end]);
                 }
                 Some(n @ '1'..='9') => {
                     chars.next();
-                    if let Some(group) = caps.get((n as u8 - b'0') as usize) {
-                        out.push_str(group.as_str());
+                    if let Some(group) = caps.at((n as u8 - b'0') as usize) {
+                        out.push_str(group);
                     }
                 }
                 Some('`') => {
                     chars.next();
-                    out.push_str(&text[..m.start()]);
+                    out.push_str(&text[..start]);
                 }
                 Some('\'') => {
                     chars.next();
-                    out.push_str(&text[m.end()..]);
+                    out.push_str(&text[end..]);
                 }
                 Some('\\') => {
                     chars.next();
@@ -455,7 +459,7 @@ fn ruby_sub(text: &str, re: &regex::Regex, replacement: &str, global: bool) -> S
                 _ => out.push('\\'),
             }
         }
-        last = m.end();
+        last = end;
         if !global {
             break;
         }
@@ -788,6 +792,18 @@ async fn render_show_from_post(
     super::show_page::quizzes_show_inner(req, headers, raw_course_id, raw_quiz_id, mode).await
 }
 
+/// `show` sets its js_env before `start_quiz!` generates the submission,
+/// so an exception there leaves that js_env on Rails' 500 page. The raise
+/// stands whatever this rerun of `show` answers.
+fn is_raise(e: &Fallback) -> bool {
+    e.0 == Fallback::RAISED.0
+}
+
+async fn note_show_env(call: Call, uri: axum::http::Uri, headers: axum::http::HeaderMap, raw_course_id: String, raw_quiz_id: String) {
+    let mode = super::show_page::ShowMode::Raised;
+    let _ = render_show_from_post(call, uri, headers, raw_course_id, raw_quiz_id, mode).await;
+}
+
 async fn quizzes_take_post_action(
     call: Call,
     headers: axum::http::HeaderMap,
@@ -865,7 +881,11 @@ async fn quizzes_take_post_action(
                 super::module_action::Action::Read, None, now,
             )
             .await?;
-            return start_preview(&call, &headers, &course, &quiz, &preview, me).await;
+            let started = start_preview(&call, &headers, &course, &quiz, &preview, me).await;
+            if started.as_ref().is_err_and(is_raise) {
+                note_show_env(call, uri, headers, raw_course_id, raw_quiz_id).await;
+            }
+            return started;
         }
     }
 
@@ -995,7 +1015,19 @@ async fn quizzes_take_post_action(
         super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?
     };
     let needs_new = existing.as_ref().is_none_or(|s| !s.is_untaken());
-    let sub_questions = if needs_new { build_submission_questions(&call, &quiz).await? } else { QuestionDraw::default() };
+    let sub_questions = if needs_new {
+        match build_submission_questions(&call, &quiz).await {
+            Ok(draw) => draw,
+            Err(e) => {
+                if is_raise(&e) {
+                    note_show_env(call, uri, headers, raw_course_id, raw_quiz_id).await;
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        QuestionDraw::default()
+    };
     if viewer.is_some() {
         super::module_action::run(
             &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
@@ -1011,8 +1043,14 @@ async fn quizzes_take_post_action(
         }
     }
 
-    start_attempt(&call, &course, &quiz, viewer, code.as_deref(), Some(false), existing.as_ref(),
-        sub_questions, eff_lock_at, in_paced).await?;
+    let started = start_attempt(&call, &course, &quiz, viewer, code.as_deref(), Some(false), existing.as_ref(),
+        sub_questions, eff_lock_at, in_paced).await;
+    if let Err(e) = started {
+        if is_raise(&e) {
+            note_show_env(call, uri, headers, raw_course_id, raw_quiz_id).await;
+        }
+        return Err(e);
+    }
     if let Some(me) = viewer {
         let _ = qdb::log_asset_user_access_level(
             pool,
@@ -1107,6 +1145,7 @@ pub(super) async fn start_attempt(
 
     if let Some(sub) = link_submission {
         canvas_db::media_services_rows::link_quiz_submission(pool, qs_id, sub).await?;
+        qdb::touch_submission(pool, sub, now).await?;
     }
 
     // Record `submission_created` event (`QuizSubmission#record_creation_event`)

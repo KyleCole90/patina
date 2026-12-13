@@ -523,6 +523,8 @@ pub(super) enum ShowMode {
     AccessCode,
     /// `render :invalid_ip` from the take POST
     InvalidIp,
+    /// `start_quiz!` raised after the js_env was set: note it for the 500 page.
+    Raised,
 }
 
 pub(super) async fn quizzes_show_inner(
@@ -1232,6 +1234,17 @@ pub(super) async fn quizzes_show_inner(
         }
     }
 
+    if mode == ShowMode::Raised {
+        crate::after_write::note_page(Page { env, active_tab: Some("quizzes".into()), ..Page::default() });
+        // `STUDENT_VIEW_PAGES` lists `quizzes/quizzes#show`
+        crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
+            ctx: Some(("Course", course_id)),
+            tab: Some("quizzes"),
+            student_view: true,
+            ..Default::default()
+        });
+        return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     // `show.html.erb:19`
     if matches!(mode, ShowMode::Show | ShowMode::Implicit) {
         env.insert(

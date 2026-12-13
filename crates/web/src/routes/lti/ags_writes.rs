@@ -333,12 +333,31 @@ async fn linked_assignment(call: &ServiceCall, adv: &Advantage, uuid: &str) -> R
         return Ok(Err(not_found()));
     };
     let tag = lti_rows::find_assignment_external_tool_tag(pool, a.id).await?;
-    if !super::tool_finder::linked_to(pool, tag.as_ref(), &adv.course, &adv.tool).await? {
+    let controls = super::advantage::root_flag(call, adv.course.root_account_id, "lti_registrations_next").await?;
+    if !super::tool_finder::linked_to(pool, tag.as_ref(), &adv.course, &adv.tool, controls).await? {
         return Ok(Err(render_error(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_entity",
             "Resource link id points to Tool not associated with this Context")));
     }
-    let Some((link, first, active)) = rows::linked_assignment(pool, adv.tool.id, uuid).await? else {
-        return Err(Fallback("AGS assignment migration needs a new primary resource link"));
+    let mut found = rows::linked_assignment(pool, adv.tool.id, uuid).await?;
+    // `migrate_to_1_3_if_needed!`: with no line items yet, `update_line_items`
+    // creates the primary link (the assignment's uuid) and its coupled item
+    if found.is_none()
+        && adv.tool.lti_version == "1.3"
+        && adv.tool.developer_key_id.is_some()
+        && a.submission_types.as_deref() == Some("external_tool")
+        && let Some(t) = tag.as_ref().filter(|t| t.content_type.as_deref() == Some("ContextExternalTool"))
+    {
+        let shard = call.default_shard().await?;
+        let opaque = super::crypto::hmac_sha1_hex(
+            &format!("content_tag_{}", shard * canvas_core::id::IDS_PER_SHARD + t.id),
+            call.app.encryption_keys.current(),
+        );
+        canvas_db::lti_gates_rows::couple_launch_item(pool, a.id, adv.tool.id, adv.dk_global, &opaque, call.now_naive()).await?;
+        found = rows::linked_assignment(pool, adv.tool.id, uuid).await.map_err(Fallback::after_write)?;
+    }
+    // `verify_valid_resource_link`: no link for this tool is a RecordNotFound
+    let Some((link, first, active)) = found else {
+        return Ok(Err(not_found()));
     };
     if !active || first != Some(a.id) || a.context_id != adv.course.id || a.context_type != "Course" || a.workflow_state == "deleted" {
         return Ok(Err(StatusCode::PRECONDITION_FAILED.into_response()));
@@ -500,7 +519,8 @@ async fn create_assignment(
     let submission_type = if horizon && submission_type != "external_tool" { "online_text_entry" } else { submission_type };
     let tool = match url {
         Some(url) if submission_type == "external_tool" && !url.is_empty() => {
-            super::tool_finder::assignment_tool(pool, course, url).await?
+            let controls = super::advantage::root_flag(call, course.root_account_id, "lti_registrations_next").await?;
+            super::tool_finder::assignment_tool(pool, course, url, controls).await?
         }
         _ => None,
     };

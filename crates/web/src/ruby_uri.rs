@@ -13,8 +13,6 @@ pub enum Checked {
     Valid(String),
     /// `CanvasHttp::Error`, `URI::Error` or `ArgumentError`: "is not a valid URL".
     Invalid,
-    /// A shape this port doesn't model (non-ASCII, `Addressable` encoding).
-    Unported(&'static str),
 }
 
 /// `CanvasHttp.validate_url(value, allowed_schemes: %w[http https])`.

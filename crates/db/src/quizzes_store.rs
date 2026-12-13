@@ -2547,6 +2547,17 @@ pub async fn create_or_start_first_quiz_submission(
     .await
 }
 
+/// `belongs_to :submission, touch: true`: each quiz submission save
+/// touches the linked submission.
+pub async fn touch_submission(pool: &PgPool, submission_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
+        .bind(submission_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn insert_quiz_submission_snapshot(
     pool: &PgPool,
     quiz_submission_id: i64,

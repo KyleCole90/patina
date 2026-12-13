@@ -1784,7 +1784,7 @@ fn parse_menu_links(value: Value) -> Result<(Vec<String>, Vec<canvas_db::account
             Checked::Valid(url) if relative => url.strip_prefix("https://canvas.instructure.com")
                 .ok_or(Fallback::RECORD_INVALID)?.to_owned(),
             Checked::Valid(url) => url,
-            Checked::Invalid | Checked::Unported(_) => return Err(Fallback::RECORD_INVALID),
+            Checked::Invalid => return Err(Fallback::RECORD_INVALID),
         };
         new.push(canvas_db::accounts_ext_rows::MenuLink { label, url, course_nav, account_nav, user_nav });
     }

@@ -1065,7 +1065,7 @@ fn dedup_strings(list: Vec<String>) -> Vec<String> {
 fn url_any_scheme(v: &str) -> Result<Option<String>, Fallback> {
     match crate::ruby_uri::validate_url_any_scheme(v) {
         crate::ruby_uri::Checked::Valid(v) => Ok(Some(v)),
-        crate::ruby_uri::Checked::Invalid | crate::ruby_uri::Checked::Unported(_) => Ok(None),
+        crate::ruby_uri::Checked::Invalid => Ok(None),
     }
 }
 

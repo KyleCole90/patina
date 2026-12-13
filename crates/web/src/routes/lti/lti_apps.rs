@@ -881,17 +881,12 @@ fn merge_page<T>(
     after: Option<&MergeBookmark>,
     per_page: usize,
 ) -> Result<(Vec<T>, Option<MergeBookmark>), Fallback> {
-    let key = |name: &str| {
-        canvas_core::icu_collation::collation_key(name).ok_or(Fallback("lti_apps name outside ICU table"))
-    };
-    let after = match after {
-        Some(b) => Some((b.coll, key(&b.name)?, b.id)),
-        None => None,
-    };
+    let key = canvas_core::icu_collation::sort_key;
+    let after = after.map(|b| (b.coll, key(&b.name), b.id));
     let mut keyed = Vec::with_capacity(items.len());
     for it in items {
         let (coll, id, name) = entry(&it);
-        let (k, name) = (key(name)?, name.to_string());
+        let (k, name) = (key(name), name.to_string());
         if let Some((bcoll, bkey, bid)) = &after {
             let ord = (&k, id).cmp(&(bkey, *bid));
             if ord.is_lt() || (ord.is_eq() && coll <= *bcoll) {

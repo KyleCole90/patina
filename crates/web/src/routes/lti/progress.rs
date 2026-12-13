@@ -63,7 +63,8 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -> Result
     }
     // `tool != Lti::ToolFinder.from_content_tag(external_tool_tag, assignment)`
     let tag = lti_rows::find_assignment_external_tool_tag(pool, p.context_id).await?;
-    let linked_ok = super::tool_finder::linked_to(pool, tag.as_ref(), &course, &tool).await?;
+    let controls = advantage::root_flag(call, course.root_account_id, "lti_registrations_next").await?;
+    let linked_ok = super::tool_finder::linked_to(pool, tag.as_ref(), &course, &tool, controls).await?;
     if !linked_ok {
         return Ok(render_error(
             StatusCode::UNPROCESSABLE_ENTITY,

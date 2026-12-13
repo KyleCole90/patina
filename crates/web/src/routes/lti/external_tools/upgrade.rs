@@ -23,14 +23,11 @@ pub(super) async fn plan(
         Some(id) => tool_finder::course_contexts(e.pool, id, ctx.account_id()).await?,
         None => tool_finder::account_contexts(e.pool, ctx.account_id()).await?,
     };
-    let mut tools =
-        tool_finder::potential_matching_tools(e.pool, &contexts, true, None, None).await?;
-    tools.retain(|t| !matches!(t.tool.workflow_state.as_str(), "deleted" | "disabled"));
-    let legacy = match tool_finder::find_matching_tool(url, &tools) {
-        tool_finder::Match::Tool(tool) if tool.lti_version == "1.1" => tool.id,
-        tool_finder::Match::Ambiguous => {
-            return Err(Fallback("LTI upgrade ambiguous legacy installation"));
-        }
+    let controls = e.account_flag(ctx.root_account_id(), "lti_registrations_next").await?;
+    // `from_url(url || domain, context, exclude_tool_id: id, prefer_1_1: true)`:
+    // the new tool isn't inserted yet, so there's nothing to exclude
+    let legacy = match tool_finder::from_url(e.pool, &contexts, controls, true, url).await? {
+        Some(tool) if tool.lti_version == "1.1" => tool.id,
         _ => return Ok(None),
     };
     let inline = crate::dynamic_settings::rails_env(e.call.ctx.app.test_mode) != "production";
@@ -61,7 +58,7 @@ pub(super) async fn plan(
                 let Some(course) = db::find_course(e.pool, item.course_id).await? else {
                     continue;
                 };
-                if !tool_finder::assignment_tool(e.pool, &course, url)
+                if !tool_finder::assignment_tool(e.pool, &course, url, controls)
                     .await?
                     .is_some_and(|t| t.id == legacy)
                 {

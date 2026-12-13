@@ -180,13 +180,13 @@ impl Attrs {
             errs.push(("scopes", msg.clone(), msg));
         }
         if let Some(uri) = &mut self.fields.redirect_uri
-            && !normalize_url(uri)?
+            && !normalize_url(uri)
         {
             errs.push(("redirect_uri", "is not a valid URL".into(), "is not a valid URL".into()));
         }
         let mut uris_invalid = false;
         for uri in &mut self.fields.redirect_uris {
-            if !normalize_url(uri)? {
+            if !normalize_url(uri) {
                 uris_invalid = true;
                 break;
             }
@@ -236,61 +236,15 @@ pub fn blank(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
 }
 
-pub(super) fn normalize_url(uri: &mut String) -> Result<bool, Fallback> {
+/// `CanvasHttp.validate_url(uri, allowed_schemes: nil)`, writing back the
+/// value `validates_as_url` keeps; false where Rails adds the error.
+pub(crate) fn normalize_url(uri: &mut String) -> bool {
     match validate_url_any_scheme(uri) {
         Checked::Valid(normalized) => {
             *uri = normalized;
-            Ok(true)
+            true
         }
-        Checked::Invalid => Ok(false),
-        Checked::Unported(reason) => Err(Fallback(reason)),
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum UrlCheck {
-    Valid,
-    Invalid,
-    MaybeRewrite,
-}
-
-/// Classifies `CanvasHttp.validate_url(value, allowed_schemes: nil)`:
-/// - `Valid`: accepted unchanged.
-/// - `Invalid`: rejected with `CanvasHttp::Error` / `URI::Error`.
-/// - `MaybeRewrite`: schemeless host or edge case Rails may rewrite by prepending `http://`.
-pub(crate) fn check_url(v: &str) -> UrlCheck {
-    if v.is_empty() || v.chars().any(char::is_whitespace) || !v.is_ascii() {
-        return UrlCheck::Invalid;
-    }
-    if let Some((scheme, rest)) = v.split_once("://") {
-        let mut sc = scheme.chars();
-        if !sc.next().is_some_and(|c| c.is_ascii_alphabetic())
-            || !sc.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-        {
-            return UrlCheck::Invalid;
-        }
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-        let host = host.split(':').next().unwrap_or("");
-        if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c)) {
-            return UrlCheck::Invalid;
-        }
-        if !rest.chars().all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)) {
-            return UrlCheck::Invalid;
-        }
-        return UrlCheck::Valid;
-    }
-    if v.starts_with('/') || v.contains(':') || !v.chars().all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)) {
-        return UrlCheck::Invalid;
-    }
-    UrlCheck::MaybeRewrite
-}
-
-/// The public JWK update only writes the JWK and require_scopes.
-pub(crate) fn valid_url(v: &str) -> Result<(), Fallback> {
-    match validate_url_any_scheme(v) {
-        Checked::Valid(normalized) if normalized == v => Ok(()),
-        _ => Err(Fallback("redirect URI Rails would rewrite or reject")),
+        Checked::Invalid => false,
     }
 }
 
@@ -299,12 +253,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_only_urls_rails_keeps() {
+    fn keeps_or_rewrites_urls_like_rails() {
         for good in ["http://example.com", "https://b/", "http://a:8080/x?y=1#z", "custom-app://cb"] {
-            assert!(valid_url(good).is_ok(), "{good}");
+            let mut v = good.to_string();
+            assert!(normalize_url(&mut v) && v == good, "{good}");
         }
-        for bad in ["example.com", " http://a", "http://", "http://a b", "/images/x.png", "http://é.com"] {
-            assert!(valid_url(bad).is_err(), "{bad}");
+        let mut v = "example.com".to_string();
+        assert!(normalize_url(&mut v) && v == "http://example.com");
+        for bad in ["http://", "http://a b", "/images/x.png", "http://é.com"] {
+            assert!(!normalize_url(&mut bad.to_string()), "{bad}");
         }
     }
 }

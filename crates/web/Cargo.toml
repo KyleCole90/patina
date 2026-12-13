@@ -24,6 +24,8 @@ hmac = "0.12"
 indexmap = "2"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2"
+onig = { version = "6.5.3", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "multi_template", "serde"] }
 regex = "1"
 roxmltree = "0.20"

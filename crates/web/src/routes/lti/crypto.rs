@@ -974,6 +974,15 @@ impl RedisClient {
         }
     }
 
+    /// `SET key val EX ttl`, for a binary cache entry.
+    pub fn set_ex(&mut self, key: &str, val: &[u8], ttl_secs: i64) -> Option<()> {
+        let ttl = ttl_secs.max(1).to_string();
+        match self.cmd_bytes(&[b"SET", key.as_bytes(), val, b"EX", ttl.as_bytes()])? {
+            RespValue::Simple(_) => Some(()),
+            _ => None,
+        }
+    }
+
     /// Atomic `SET key val NX EX ttl`.
     /// Returns `Some(true)` if stored (fresh), `Some(false)` if key already exists (replay),
     /// or `None` on I/O or Redis protocol error.

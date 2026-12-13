@@ -814,6 +814,10 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
         };
         out.push(("format".to_string(), format.to_string()));
     }
+    // the `take` routes' `:take => "1"` default comes first
+    if ca == "quizzes/quizzes#show" && segs.get(4) == Some(&"take") {
+        out.push(("take".into(), "1".into()));
+    }
     out.push(("controller".into(), controller.into()));
     out.push(("action".into(), action.into()));
     // Journey splits before decoding. A literal + in a path is not a space.

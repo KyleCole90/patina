@@ -233,31 +233,88 @@ pub(crate) async fn associated_1_1_tool(
     let Some(url) = launch_url.or(tool.url.as_deref()).or(tool.domain.as_deref()) else {
         return Ok(None);
     };
-    let tools: Vec<Ranked> = potential_matching_tools(pool, contexts, false, None, None)
-        .await?
-        .into_iter()
-        .filter(|r| r.tool.lti_version == "1.1")
-        .collect();
-    match find_matching_tool(url, &tools) {
-        Match::None => Ok(None),
-        Match::Tool(t) => Ok(Some(*t)),
-        Match::Ambiguous => Err(Fallback("associated 1.1 tool ambiguous")),
+    let contexts: Vec<_> = contexts.iter().map(|c| c.parts()).collect();
+    let q = db::MatchingTools {
+        contexts: &contexts,
+        prefer_1_1: false,
+        preferred_tool_id: None,
+        original_client_id: None,
+        wheres: vec![db::ToolWhere::Version("1.1")],
+    };
+    find_matching_in(pool, &q, url).await
+}
+
+/// `Lti::ToolFinder.from_url(url, context, prefer_1_1:)` with no preferred
+/// tool: the active tools, less those context controls make unavailable
+/// when `controls` (the root account's `lti_registrations_next`).
+pub(crate) async fn from_url(
+    pool: &canvas_db::PgPool,
+    contexts: &[ToolContext],
+    controls: bool,
+    prefer_1_1: bool,
+    url: &str,
+) -> Result<Option<ExternalToolRow>, Fallback> {
+    let mut wheres = vec![db::ToolWhere::Active];
+    if controls {
+        let accounts: Vec<i64> = contexts
+            .iter()
+            .filter_map(|c| match c {
+                ToolContext::Account(id) => Some(*id),
+                ToolContext::Course(_) => None,
+            })
+            .collect();
+        let course = contexts.iter().find_map(|c| match c {
+            ToolContext::Course(id) => Some(*id),
+            ToolContext::Account(_) => None,
+        });
+        let paths = super::lti_apps::context_control_paths(&accounts, course);
+        wheres.push(db::ToolWhere::AvailableOr11(db::context_control_available_deployment_ids(pool, &paths).await?));
     }
+    let contexts: Vec<_> = contexts.iter().map(|c| c.parts()).collect();
+    let q = db::MatchingTools { contexts: &contexts, prefer_1_1, preferred_tool_id: None, original_client_id: None, wheres };
+    find_matching_in(pool, &q, url).await
+}
+
+/// `find_matching_tool(url, relation)` on Rails' own statements: each
+/// matcher takes the first hit in `.not_duplicate` order, and unless that
+/// is a 1.3 tool, the first hit in the whole relation's order. Ties in
+/// the ORDER BY are left to PostgreSQL, as in Rails.
+pub(crate) async fn find_matching_in(
+    pool: &canvas_db::PgPool,
+    q: &db::MatchingTools<'_>,
+    url: &str,
+) -> Result<Option<ExternalToolRow>, Fallback> {
+    let present = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    let matchers: [&(dyn Fn(&ExternalToolRow) -> bool + Sync); 3] = [
+        &|t| present(t.url.as_deref()) && tool_matches_url(t, url, true),
+        &|t| present(t.url.as_deref()) && tool_matches_url(t, url, false),
+        &|t| present(t.domain.as_deref()) && tool_matches_domain(t, url),
+    ];
+    let not_duplicate = q.load(pool, true).await?;
+    let mut all = None;
+    for matcher in matchers {
+        let hit = not_duplicate.iter().find(|t| matcher(t));
+        if let Some(t) = hit.filter(|t| t.lti_version == "1.3") {
+            return Ok(Some(t.clone()));
+        }
+        if all.is_none() {
+            all = Some(q.load(pool, false).await?);
+        }
+        if let Some(t) = all.iter().flatten().find(|t| matcher(t)) {
+            return Ok(Some(t.clone()));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) async fn assignment_tool(
     pool: &canvas_db::PgPool,
     course: &db::CourseRow,
     url: &str,
-) -> Result<Option<Box<ExternalToolRow>>, Fallback> {
+    controls: bool,
+) -> Result<Option<ExternalToolRow>, Fallback> {
     let contexts = course_contexts(pool, course.id, course.account_id).await?;
-    let mut ranked = potential_matching_tools(pool, &contexts, false, None, None).await?;
-    ranked.retain(|r| !matches!(r.tool.workflow_state.as_str(), "deleted" | "disabled"));
-    match find_matching_tool(url, &ranked) {
-        Match::Tool(found) => Ok(Some(found)),
-        Match::None => Ok(None),
-        Match::Ambiguous => Err(Fallback("LTI assignment tool lookup ambiguous")),
-    }
+    from_url(pool, &contexts, controls, false, url).await
 }
 
 /// Whether `Lti::ToolFinder.from_content_tag(tag, assignment)` returns the service tool.
@@ -266,12 +323,13 @@ pub(super) async fn linked_to(
     tag: Option<&db::ContentTagRow>,
     course: &db::CourseRow,
     tool: &ExternalToolRow,
+    controls: bool,
 ) -> Result<bool, Fallback> {
     let linked_ok = match tag {
         Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") && tag.content_id == Some(tool.id) => true,
         Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") => {
             if let Some(url) = tag.url.as_deref().filter(|u| !u.is_empty()) {
-                assignment_tool(pool, course, url).await?.is_some_and(|found| found.id == tool.id)
+                assignment_tool(pool, course, url, controls).await?.is_some_and(|found| found.id == tool.id)
             } else {
                 false
             }

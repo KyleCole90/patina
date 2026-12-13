@@ -409,7 +409,9 @@ struct RegistrationRequest {
     url: Option<String>,
 }
 
-fn registration_request(call: &ServiceCall, shard: i64, account: i64, key: &str) -> Option<RegistrationRequest> {
+/// `RegistrationRequestService.retrieve_registration_password(context, key)`.
+fn registration_request(call: &ServiceCall, shard: i64, ctx: &ContextKind, key: &str) -> Option<RegistrationRequest> {
+    let (ty, account) = (ctx.db_type(), ctx.id());
     if call.app.test_mode {
         return None;
     } // Rails.cache is a NullStore.
@@ -418,7 +420,7 @@ fn registration_request(call: &ServiceCall, shard: i64, account: i64, key: &str)
     } else {
         shard * IDS_PER_SHARD + account
     };
-    let key = format!("rails80:lti_registration_request/Account/{gid}/{key}");
+    let key = format!("rails80:lti_registration_request/{ty}/{gid}/{key}");
     let entry = RedisClient::connect()?.get_bytes(&key)?;
     decode_registration_request(&entry, call.now().timestamp())
 }
@@ -561,7 +563,7 @@ async fn ims_authorize_action(call: ServiceCall, raw: String) -> Outcome {
     }
 
     if secret.is_none() {
-        secret = registration_request(&call, shard, ctx.id(), &raw_sub).map(|request| request.password);
+        secret = registration_request(&call, shard, &ctx, &raw_sub).map(|request| request.password);
     }
     if secret.is_none() {
         return invalid_grant(
@@ -1548,20 +1550,13 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw: String) -> Outcome
     let Some(ctx) = ims_context(&call, &raw, shard).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let ContextKind::Account(account) = ctx else {
-        if call.authorization.is_none() {
-            return Ok(call.json(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
-        }
-        return Err(Fallback("ims/tool_proxy authenticated re_reg"));
-    };
-    let acc_id = account.id;
 
     // Both authentication schemes resolve the existing proxy by guid.
     let Some(auth_hdr) = call.authorization.as_deref() else {
         return Ok(call.json(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
     };
     let Some(url) = call.confirm_url.as_ref() else {
-        return create_tool_proxy(&call, account, shard, auth_hdr).await;
+        return create_tool_proxy(&call, ctx, shard, auth_hdr).await;
     };
     let tp = if auth_hdr.starts_with("Bearer ") {
         match validate_lti2_bearer(&call, &["ToolProxy.collection", "ToolProxy.item"]).await? {
@@ -1610,7 +1605,7 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw: String) -> Outcome
     };
     let data = ims_model::json_to_y(&payload);
     let model = ims_model::Obj::from_json(&ims_model::TOOL_PROXY, &data, call.now_naive())?;
-    let tcp_url = format!("{}/api/lti/accounts/{acc_id}/tool_consumer_profile", call.origin);
+    let tcp_url = format!("{}/api/lti/{}/{}/tool_consumer_profile", call.origin, ctx.url_segment(), ctx.id());
     if !matches!(model.raw("tool_consumer_profile"), Some(yaml::Value::Str(s)) if s == &tcp_url) {
         let mut response = (StatusCode::BAD_REQUEST, "Tool Consumer Profile @id doesn't match the Tool Proxy").into_response();
         response
@@ -1619,7 +1614,7 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw: String) -> Outcome
         return Ok(response);
     }
     let mut capabilities = default_tcp_capabilities();
-    if service_flag(&call, account.resolved_root_id(), "lti2_rereg").await? {
+    if service_flag(&call, ctx.root_account_id(), "lti2_rereg").await? {
         capabilities.push("ToolProxyUpdateRequest".into());
     }
     let mut errors = ims_model::validation_errors(&model, &capabilities, &offered_actions(&tcp_url))?;
@@ -1671,7 +1666,7 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw: String) -> Outcome
 
 /// Without VND-IMS-CONFIRM-URL this same POST installs a new, disabled
 /// proxy. Both auth schemes require a live RegistrationRequestService entry.
-async fn create_tool_proxy(call: &ServiceCall, account: db::AccountRow, shard: i64, auth: &str) -> Outcome {
+async fn create_tool_proxy(call: &ServiceCall, ctx: ContextKind, shard: i64, auth: &str) -> Outcome {
     let unauthorized = || call.json(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
     let (guid, registration, dk) = if auth.starts_with("Bearer ") {
         let Ok(validated) = validate_lti2_bearer(call, &["ToolProxy.collection", "ToolProxy.item"]).await? else {
@@ -1680,7 +1675,7 @@ async fn create_tool_proxy(call: &ServiceCall, account: db::AccountRow, shard: i
         let Some(guid) = validated.token.reg_key else {
             return Ok(unauthorized());
         };
-        let Some(registration) = registration_request(call, shard, account.id, &guid) else {
+        let Some(registration) = registration_request(call, shard, &ctx, &guid) else {
             return Ok(unauthorized());
         };
         (guid, registration, validated.dev_key.map(|k| k.id))
@@ -1688,7 +1683,7 @@ async fn create_tool_proxy(call: &ServiceCall, account: db::AccountRow, shard: i
         let Some(parsed) = crypto::parse_oauth_header(auth) else {
             return Ok(unauthorized());
         };
-        let Some(registration) = registration_request(call, shard, account.id, &parsed.consumer_key) else {
+        let Some(registration) = registration_request(call, shard, &ctx, &parsed.consumer_key) else {
             return Ok(unauthorized());
         };
         if verify_oauth_request(
@@ -1711,13 +1706,12 @@ async fn create_tool_proxy(call: &ServiceCall, account: db::AccountRow, shard: i
     let mut model = ims_model::Obj::from_json(&ims_model::TOOL_PROXY, &ims_model::json_to_y(&body), call.now_naive())?;
     model.set_raw("tool_proxy_guid", yaml::Value::Str(guid.clone()));
     let mut caps = default_tcp_capabilities();
-    if service_flag(call, account.resolved_root_id(), "lti2_rereg").await? {
+    if service_flag(call, ctx.root_account_id(), "lti2_rereg").await? {
         caps.push("ToolProxyUpdateRequest".into());
     }
     if let Some(details) = install_error(&model, &caps)? {
         return Ok(call.json(StatusCode::BAD_REQUEST, details));
     }
-    let ctx = ContextKind::Account(account);
     let mut response =
         json!({"@context":"http://purl.imsglobal.org/ctx/lti/v2/ToolProxyId","@type":"ToolProxy","@id":null,"tool_proxy_guid":guid});
     let half = split_secret(&model, None)?.map(|(tc, _)| {

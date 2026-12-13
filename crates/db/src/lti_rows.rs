@@ -2281,6 +2281,123 @@ pub async fn find_past_lti_user_id(
     .await
 }
 
+/// A condition chained onto `Lti::ToolFinder#potential_matching_tools`, in
+/// the order Rails chains it.
+#[derive(Clone, Debug)]
+pub enum ToolWhere {
+    /// `.active`
+    Active,
+    /// `filter_by_unavailable_context_controls`:
+    /// `scope.where(id: deployment_ids).or(scope.lti_1_1)`
+    AvailableOr11(Vec<i64>),
+    /// `.where(developer_key_id: id)`
+    DeveloperKey(i64),
+    /// `.where.not(id: id)`
+    NotId(i64),
+    /// `.where(lti_version: v)`
+    Version(&'static str),
+}
+
+/// `Lti::ToolFinder#potential_matching_tools` and the scopes callers chain
+/// onto it, as the exact SQL Rails sends. Rails' ORDER BY leaves ties
+/// between equally ranked tools to PostgreSQL, so the same statement is the
+/// only way to get the tool Rails picks.
+#[derive(Clone, Debug)]
+pub struct MatchingTools<'a> {
+    /// `contexts_to_search`, closest first: (polymorphic name, id).
+    pub contexts: &'a [(&'static str, i64)],
+    pub prefer_1_1: bool,
+    pub preferred_tool_id: Option<i64>,
+    pub original_client_id: Option<i64>,
+    pub wheres: Vec<ToolWhere>,
+}
+
+/// Rails' `where(column: ids)`: `= id` for one id, `IN (..)` for more,
+/// `1=0` for none.
+fn in_list(column: &str, ids: &[i64]) -> String {
+    match ids {
+        [] => "1=0".into(),
+        [id] => format!("{column} = {id}"),
+        _ => format!("{column} IN ({})", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+impl MatchingTools<'_> {
+    /// The relation's SQL, with `.not_duplicate` when `not_duplicate`.
+    pub fn sql(&self, not_duplicate: bool) -> String {
+        const T: &str = r#""context_external_tools""#;
+        let values = self
+            .contexts
+            .iter()
+            .enumerate()
+            .map(|(i, (ty, id))| format!("({id},'{ty}',{i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // `where(context: [...])` groups the records by type, in order of
+        // first appearance
+        let mut types: Vec<(&str, Vec<i64>)> = Vec::new();
+        for (ty, id) in self.contexts {
+            match types.iter_mut().find(|(t, _)| t == ty) {
+                Some((_, ids)) => ids.push(*id),
+                None => types.push((ty, vec![*id])),
+            }
+        }
+        let by_type: Vec<String> = types
+            .iter()
+            .map(|(ty, ids)| format!("{T}.\"context_type\" = '{ty}' AND {}", in_list(&format!("{T}.\"context_id\""), ids)))
+            .collect();
+        let mut wheres = vec![match by_type.as_slice() {
+            [] => "1=0".to_string(),
+            [one] => one.clone(),
+            _ => format!("({})", by_type.join(" OR ")),
+        }];
+        for w in &self.wheres {
+            wheres.push(match w {
+                ToolWhere::Active => format!("{T}.\"workflow_state\" NOT IN ('deleted', 'disabled')"),
+                ToolWhere::AvailableOr11(ids) => {
+                    format!("({} OR {T}.\"lti_version\" = '1.1')", in_list(&format!("{T}.\"id\""), ids))
+                }
+                ToolWhere::DeveloperKey(id) => format!("{T}.\"developer_key_id\" = {id}"),
+                ToolWhere::NotId(id) => format!("{T}.\"id\" != {id}"),
+                ToolWhere::Version(v) => format!("{T}.\"lti_version\" = '{v}'"),
+            });
+        }
+        if not_duplicate {
+            wheres.push(format!("{T}.\"identity_hash\" != 'duplicate'"));
+        }
+        let mut order = vec![
+            format!("CASE WHEN lti_version = '{}' THEN 1 ELSE 2 END", if self.prefer_1_1 { "1.1" } else { "1.3" }),
+            "CASE WHEN identity_hash != 'duplicate' THEN 1 ELSE 2 END".to_string(),
+            "context_order.ordering".to_string(),
+            "CASE WHEN domain IS NOT NULL THEN 25 - ARRAY_LENGTH(STRING_TO_ARRAY(domain, '.'), 1) \
+             ELSE CASE WHEN url IS NOT NULL THEN 25 ELSE 26 END END"
+                .to_string(),
+        ];
+        if let Some(id) = self.preferred_tool_id {
+            order.push(format!("CASE WHEN \"public\".\"context_external_tools\".id = {id} THEN 1 ELSE 2 END"));
+        }
+        if let Some(id) = self.original_client_id {
+            order.insert(0, format!("CASE WHEN developer_key_id = {id} THEN 1 ELSE 2 END"));
+        }
+        format!(
+            "SELECT {T}.* FROM \"public\".\"context_external_tools\" INNER JOIN (values {values}) as context_order \
+             (context_id, class, ordering) ON \"public\".\"context_external_tools\".context_id = context_order.context_id \
+             AND \"public\".\"context_external_tools\".context_type = context_order.class WHERE {} ORDER BY {}",
+            wheres.join(" AND "),
+            order.join(",")
+        )
+    }
+
+    /// The relation's rows in the order PostgreSQL returns them to Rails.
+    pub async fn load(&self, pool: &PgPool, not_duplicate: bool) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
+        if self.contexts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = self.sql(not_duplicate);
+        sqlx::query_as(&sql).fetch_all(pool).await
+    }
+}
+
 /// Every tool (any workflow_state) in the given courses and accounts, for
 /// `Lti::ToolFinder#potential_matching_tools`, which keeps deleted tools.
 pub async fn tools_in_contexts_any_state(

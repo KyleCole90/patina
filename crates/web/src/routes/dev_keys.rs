@@ -487,7 +487,7 @@ fn validate_existing(k: &Key, new: &mut Attrs) -> Result<ValidationErrors, Fallb
     for (name, raw) in [("oidc_initiation_url", &k.oidc_initiation_url), ("public_jwk_url", &k.public_jwk_url)] {
         if let Some(url) = raw.as_ref().filter(|u| !input::blank(u)) {
             let mut normalized = url.clone();
-            if !input::normalize_url(&mut normalized)? {
+            if !input::normalize_url(&mut normalized) {
                 let pos = errs.iter().take_while(|e| e.0 != "redirect_uris").count();
                 errs.insert(pos, (name, "is not a valid URL".into(), "is not a valid URL".into()));
             }

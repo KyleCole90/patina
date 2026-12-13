@@ -876,6 +876,7 @@ pub async fn update_public_jwk(
     id: i64,
     jwk: Option<Option<&str>>,
     jwk_url: Option<Option<&str>>,
+    oidc_initiation_url: Option<&str>,
     old: &crate::dev_keys_store::Fields,
     fields: &crate::dev_keys_store::Fields,
     now: NaiveDateTime,
@@ -887,6 +888,9 @@ pub async fn update_public_jwk(
     }
     if let Some(url) = jwk_url {
         query.push(", public_jwk_url = ").push_bind(url);
+    }
+    if let Some(url) = oidc_initiation_url {
+        query.push(", oidc_initiation_url = ").push_bind(url);
     }
     if old.require_scopes != fields.require_scopes {
         query.push(", require_scopes = ").push_bind(fields.require_scopes);

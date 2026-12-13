@@ -2786,9 +2786,7 @@ impl QuizTagsDestroy {
         let rows = mdb::content_tags_by_ids(pool, &ids).await?;
         let tags: Vec<_> = ids.iter().filter_map(|id| rows.iter().find(|t| t.id == *id).cloned()).collect();
         if !ids.is_empty() {
-            if crate::routes::modules::deletes_need_rails(pool, &course, &ids).await? {
-                return Err(Fallback("content_tag destroy paced assignment overrides"));
-            }
+            // a module tag's paced override reset runs in `destroy_tag_db`
             let cm_ids: Vec<i64> = tags.iter().filter_map(|t| t.context_module_id).collect();
             let mods = mdb::context_modules_by_ids(pool, &cm_ids).await?;
             for t in tags.iter().filter(|t| t.context_module_id.is_some()) {

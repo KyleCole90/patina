@@ -14,7 +14,7 @@ use super::ags_line_items::{cache_headers, json_with};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
 use crate::api::Fallback;
-use crate::routes::dev_keys::input::{Attrs, UrlCheck, blank, check_url, valid_url};
+use crate::routes::dev_keys::input::{Attrs, blank, normalize_url};
 use crate::routes::dev_keys::json::{Lti, Opts, key_json};
 
 const UPDATE: &str = "https://canvas.instructure.com/lti/public_jwk/scope/update";
@@ -106,15 +106,18 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
     if !matches!(key.client_type.as_str(), "public" | "confidential") {
         error("client_type", "is not included in the list".into());
     }
-    for (field, url) in [("oidc_initiation_url", key.oidc_initiation_url.as_deref()), ("public_jwk_url", jwk_url)] {
-        if let Some(url) = url {
-            match check_url(url) {
-                UrlCheck::Valid => {}
-                UrlCheck::Invalid => error(field, "is not a valid URL".into()),
-                UrlCheck::MaybeRewrite => valid_url(url)?,
-            }
+    // `validates_as_url` writes back the value it keeps (a missing scheme added)
+    let mut oidc_url = key.oidc_initiation_url.clone();
+    let mut new_jwk_url = jwk_url.map(str::to_string);
+    for (field, url) in [("oidc_initiation_url", &mut oidc_url), ("public_jwk_url", &mut new_jwk_url)] {
+        if let Some(url) = url
+            && !normalize_url(url)
+        {
+            error(field, "is not a valid URL".into());
         }
     }
+    let jwk_url = new_jwk_url.as_deref();
+    let oidc_changed = oidc_url != key.oidc_initiation_url;
     for (field, message, _) in errors.into_iter().filter(|(f, _, _)| *f != "scopes") {
         error(field, message);
     }
@@ -148,11 +151,12 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
         None => None,
     };
     let new_jwk = jwk.map(|h| Value::Object(h.clone()));
-    if stored != new_jwk || saved.differs(&old) || jwk_url != key.public_jwk_url.as_deref() {
+    if stored != new_jwk || saved.differs(&old) || jwk_url != key.public_jwk_url.as_deref() || oidc_changed {
         let text = new_jwk.as_ref().map(Value::to_string);
         canvas_db::lti_ags::update_public_jwk(
             pool, key.id, (stored != new_jwk).then_some(text.as_deref()),
             (jwk_url != key.public_jwk_url.as_deref()).then_some(jwk_url),
+            oidc_changed.then_some(oidc_url.as_deref()).flatten(),
             &old.fields, &saved.fields, call.now_naive(),
         ).await?;
     }

@@ -1934,6 +1934,15 @@ async fn destroy_action(
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let asg_meta_map = qdb::quiz_assignments_meta(pool, &aids).await?;
     let am = quiz.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
+    // destroying the quiz and its assignment leaves their overrides active
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
+    let student_secs = match me {
+        Some(uid) => qdb::user_student_section_ids(pool, course.id, uid).await?,
+        None => Vec::new(),
+    };
     let serialized = serialize_quiz_json(
         &call,
         pool,
@@ -1942,9 +1951,9 @@ async fn destroy_action(
         am,
         &cp,
         &rights,
-        &[],
-        &HashMap::new(),
-        &[],
+        &q_ovs,
+        &ov_students,
+        &student_secs,
         active_sections_count,
         ver,
         !has_subs,

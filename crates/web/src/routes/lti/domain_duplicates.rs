@@ -54,9 +54,8 @@ pub async fn check_domain_duplicates(State(app): State<AppState>, Path(p): Path<
                 let mut ids = rows::inherited_on_ids(e.pool, acc.id, e.site_admin, canvas_core::id::IDS_PER_SHARD).await?;
                 // `Array#-`: every copy of a forced-on id goes
                 ids.retain(|id| !forced.contains(id));
-                if ids.iter().any(|id| *id > canvas_core::id::IDS_PER_SHARD) {
-                    return Err(Fallback("lti domain duplicates bound to another shard's registration"));
-                }
+                // a registration id on another shard matches no row on a
+                // single shard, as in Rails (`api::find`)
                 if !ids.is_empty() {
                     hits(&mut out, rows::ids_domain_hits(e.pool, &ids, &d).await?);
                 }

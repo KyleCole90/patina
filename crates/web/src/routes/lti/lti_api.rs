@@ -11,12 +11,15 @@ use canvas_db::lti_rows as db;
 use serde_json::json;
 
 use super::crypto::{
-    LogoutTokenError, OAuthVerifyError, parse_analytics_token, parse_logout_token, random_uuid_v4,
+    LogoutTokenError, OAuthVerifyError, RedisClient, parse_analytics_token, parse_logout_token, random_uuid_v4,
     verify_oauth_request,
 };
 use super::ims_services::{ServiceCall, check_and_store_nonce_redis, serve_lti_service};
 use super::Outcome;
 use crate::AppState;
+use canvas_core::marshal::{self, Encoding, RHash, Value as M};
+use std::io::Read;
+use std::rc::Rc;
 use crate::api::{ApiError, Fallback};
 
 pub async fn xapi_service(
@@ -199,13 +202,64 @@ async fn logout_action(call: ServiceCall, raw_token: String) -> Outcome {
         return Ok(res);
     }
 
-    // `register_logout_callback` keeps callbacks in `Rails.cache`, which is
-    // `:null_store` in the test environment: the read is always `{}` (no
-    // reused-token error) and the write is a no-op, then `head :ok`.
-    if has_callback && !call.app.test_mode {
-        return Err(Fallback("logout_service Rails.cache callback store"));
+    // `register_logout_callback`. `Rails.cache` is `:null_store` in the test
+    // environment: the read is always `{}` and the write is a no-op.
+    let callback = call.params.get("callback").unwrap_or("");
+    if callback.trim().is_empty() || call.app.test_mode {
+        return Ok(StatusCode::OK.into_response());
     }
+    // RedisCacheStore fails safe: a lost connection reads nil and skips the write.
+    let Some(mut redis) = RedisClient::connect() else {
+        return Ok(StatusCode::OK.into_response());
+    };
+    let key = format!("rails80:logout_service_callbacks_2/{}", tok.pseudonym_id);
+    let now = call.now();
+    let now = now.timestamp() as f64 + f64::from(now.timestamp_subsec_micros()) / 1e6;
+    let mut callbacks = redis.get_bytes(&key).and_then(|e| logout_callbacks(&e, now)).unwrap_or_default();
+    if callbacks.iter().any(|(nonce, _)| matches!(nonce, M::Str(s) if s.bytes == tok.nonce.as_bytes())) {
+        return Ok(lti_unauthorized(&call, "Logout service token has already been used"));
+    }
+    callbacks.push((M::str(&tok.nonce, Encoding::Utf8), M::str(callback, Encoding::Utf8)));
+    let entry = rails70_cache_entry(&M::Hash(Rc::new(RHash { entries: callbacks, default: None })), now + 86400.0);
+    let _ = redis.set_ex(&key, &entry, 86400);
     Ok(StatusCode::OK.into_response())
+}
+
+/// `Marshal70WithFallback`: a mark byte (`\x01` when zlib-deflated), then
+/// Marshal of `[value, expires_at]`. The shared reader has no Float, so the
+/// trailing float is read here. An expired or unreadable entry is a miss.
+fn logout_callbacks(entry: &[u8], now: f64) -> Option<Vec<(M, M)>> {
+    let dumped = match entry.split_first()? {
+        (0, rest) => rest.to_vec(),
+        (1, rest) => {
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(rest).read_to_end(&mut out).ok()?;
+            out
+        }
+        _ => return None,
+    };
+    let body = dumped.strip_prefix(b"\x04\x08[\x07")?;
+    let at = body.iter().rposition(|&c| c == b'f')?;
+    let digits = body.get(at + 2..)?;
+    if usize::from(body.get(at + 1)?.checked_sub(5)?) != digits.len() || std::str::from_utf8(digits).ok()?.parse::<f64>().ok()? <= now {
+        return None;
+    }
+    match marshal::decode(&[b"\x04\x08".as_slice(), &body[..at]].concat()).ok()? {
+        M::Hash(h) => Some(h.entries.clone()),
+        _ => None,
+    }
+}
+
+/// The uncompressed `Marshal70WithFallback` dump of `[value, expires_at]`,
+/// which Rails reads at any size.
+fn rails70_cache_entry(value: &M, expires_at: f64) -> Vec<u8> {
+    let at = format!("{expires_at}");
+    let mut out = b"\x00\x04\x08[\x07".to_vec();
+    out.extend_from_slice(&marshal::encode(value)[2..]);
+    out.push(b'f');
+    out.push(at.len() as u8 + 5);
+    out.extend_from_slice(at.as_bytes());
+    out
 }
 
 async fn turnitin_action(call: ServiceCall, raw_tool_id: String) -> Outcome {
@@ -430,5 +484,22 @@ mod tests {
         assert_eq!(parse_iso8601_duration_seconds("PT1H2M3S"), Some(3723));
         assert_eq!(parse_iso8601_duration_seconds("P2DT1H"), Some(2 * 86400 + 3600));
         assert_eq!(parse_iso8601_duration_seconds("invalid"), None);
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Bytes from `SerializerWithFallback[:marshal_7_0]` in Rails 8.0.
+    #[test]
+    fn logout_callbacks_match_rails_cache_entries() {
+        let plain = hex("0004085b077b0649220961623132063a06455449221e68747470733a2f2f742e6578616d706c652f6f75743f783d31063b00546612313739373234373333352e3235");
+        let hash = M::Hash(Rc::new(RHash { entries: logout_callbacks(&plain, 0.0).unwrap(), default: None }));
+        assert_eq!(rails70_cache_entry(&hash, 1797247335.25), plain);
+        assert!(logout_callbacks(&plain, 1797247335.25).is_none(), "expired");
+
+        let deflated = hex("01789c63e18866af66f354e24c4c323462b362730df154623ac59d515252506ca5af5fa2975a91985b9093aa5f390a46c1281805a360148c8251300a46c12818f480cd9a21244dc8d0dcd2dcc8c4dcd8d854cfc814005ca29928");
+        let entries = logout_callbacks(&deflated, 0.0).unwrap();
+        assert!(matches!(&entries[..], [(M::Str(k), M::Str(v))] if k.bytes == b"ab12" && v.bytes.len() == 3018));
     }
 }
