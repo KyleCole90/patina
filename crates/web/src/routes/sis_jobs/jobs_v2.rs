@@ -75,11 +75,8 @@ async fn list_or_lookup(State(app): State<AppState>, Path(segment): Path<String>
     let clean = strip_json(&segment).to_string();
     if let Some(bucket) = Bucket::parse(&clean) {
         api::serve(app, req, move |call| list_action(call, bucket)).await
-    } else if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
-        api::serve(app, req, move |call| lookup_action(call, clean)).await
     } else {
-        let (parts, body) = req.into_parts();
-        crate::proxy::forward_parts(&app, parts, body, "jobs2 unported route").await
+        api::serve(app, req, move |call| lookup_action(call, clean)).await
     }
 }
 
@@ -103,12 +100,24 @@ async fn throttle(State(app): State<AppState>, req: Request) -> Response {
     api::serve_json(app, req, throttle_action).await
 }
 
+/// A shard without the account filter column raises StatementInvalid.
+/// Include the cursor that libpq prints for the actual query.
+fn query_error((error, sql): db::V2QueryError) -> Fallback {
+    use crate::routes::users::pg_error;
+    if let Some(pg) = canvas_db::pg_error::parts(&error)
+        && let Some(class) = pg_error::pg_class(&pg.code)
+    {
+        let text = pg_error::libpq_message("ERROR", &pg.message, &sql, pg.position);
+        return Fallback::raised("ActiveRecord::StatementInvalid", format!("{class}: {text} caused by {text}"));
+    }
+    api::raised::db_err(error)
+}
+
 async fn build_scope(call: &Call, bucket: Bucket) -> Result<V2Scope, Fallback> {
     let start_date = call.params.get("start_date").and_then(parse_iso8601_strict);
     let end_date = call.params.get("end_date").and_then(parse_iso8601_strict);
     let pool = call.ctx.app.db.default_pool();
     let shard_ids = match call.params.get("scope") {
-        Some("account") => return Err(Fallback("jobs2 account scope")),
         Some("shard") => {
             let sid = canvas_db::default_shard_id(pool).await?;
             Some(vec![sid])
@@ -125,6 +134,7 @@ async fn build_scope(call: &Call, bucket: Bucket) -> Result<V2Scope, Fallback> {
         start_date,
         end_date,
         shard_ids,
+        account_id: (call.params.get("scope") == Some("account")).then_some(call.ctx.domain_root_account.id),
     })
 }
 
@@ -215,7 +225,7 @@ async fn grouped_info_action(call: Call, bucket_raw: String, group: GroupBy) -> 
     };
     let scope = build_scope(&call, bucket).await?;
     let pool = call.ctx.app.db.default_pool();
-    let total = db::v2_grouped_info_count(pool, &scope, group).await?;
+    let total = db::v2_grouped_info_count(pool, &scope, group).await.map_err(query_error)?;
     let Some(page) = Page::from_params(&call.params, total as usize) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
@@ -257,20 +267,18 @@ async fn list_action(call: Call, bucket: Bucket) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
-    if call.params.get("account_id").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("jobs2 account_id filter"));
-    }
     let scope = build_scope(&call, bucket).await?;
     let non_empty = |k: &str| call.params.get(k).filter(|s| !s.trim().is_empty()).map(str::to_string);
     let shard_id = non_empty("shard_id").map(|s| api::paginate::ruby_to_i(&s));
     let filter = V2ListFilter {
+        account_id: non_empty("account_id").map(|s| api::paginate::ruby_to_i(&s)),
         tag: non_empty("tag"),
         strand: non_empty("strand"),
         singleton: non_empty("singleton"),
         shard_id,
     };
     let pool = call.ctx.app.db.default_pool();
-    let total = db::v2_list_count(pool, &scope, &filter).await?;
+    let total = db::v2_list_count(pool, &scope, &filter).await.map_err(query_error)?;
     let Some(page) = Page::from_params(&call.params, total as usize) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
@@ -316,7 +324,7 @@ async fn search_action(call: Call, bucket_raw: String, group: GroupBy) -> Outcom
     };
     let scope = build_scope(&call, bucket).await?;
     let pool = call.ctx.app.db.default_pool();
-    let rows = db::v2_search(pool, &scope, group, term, SEARCH_LIMIT).await?;
+    let rows = db::v2_search(pool, &scope, group, term, SEARCH_LIMIT).await.map_err(query_error)?;
     let mut map = Map::new();
     for (k, count) in rows {
         map.insert(k.unwrap_or_default(), json!(count));
@@ -371,7 +379,10 @@ async fn manage_action(call: Call) -> Outcome {
     match db::manage_strand(pool, strand, max_concurrent, priority).await? {
         Ok(count) => Ok(call.json(json!({ "status": "OK", "count": count }))),
         // write-safety: `manage_strand` rolls its update back before `Err(())`
-        Err(()) => Err(Fallback("jobs2 manage blocked strand")),
+        Err(()) => Err(Fallback::raised(
+            "SwitchmanInstJobs::JobsBlockedError",
+            "SwitchmanInstJobs::JobsBlockedError".into(),
+        )),
     }
 }
 
@@ -614,12 +625,33 @@ async fn clusters_action(call: Call) -> Outcome {
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
+async fn check_job_shard(call: &Call) -> Result<Option<Response>, Fallback> {
+    let Some(raw) = call.params.get("job_shard").filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let id = api::paginate::ruby_to_i(raw);
+    let pool = call.ctx.app.db.default_pool();
+    let Some(jobs) = db::job_shard(pool, id).await? else {
+        return Ok(Some(call.error(ApiError::NotFound)));
+    };
+    if jobs.is_some_and(|j| j != id) {
+        return Ok(Some(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "not a job shard" }),
+        ))));
+    }
+    if id != canvas_db::default_shard_id(pool).await? {
+        return Err(Fallback("jobs2 non-default job shard"));
+    }
+    Ok(None)
+}
+
 async fn stuck_strands_action(call: Call) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
-    if call.params.get("job_shard").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("jobs2 stuck_strands job_shard"));
+    if let Some(res) = check_job_shard(&call).await? {
+        return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
     let rows = canvas_db::auth_admin_rows::stuck_strands(pool).await?;
@@ -639,8 +671,8 @@ async fn stuck_singletons_action(call: Call) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
-    if call.params.get("job_shard").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("jobs2 stuck_singletons job_shard"));
+    if let Some(res) = check_job_shard(&call).await? {
+        return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
     let rows = canvas_db::auth_admin_rows::stuck_singletons(pool).await?;

@@ -95,7 +95,7 @@ async fn context_grants(
         "Course" => scope.courses.push(CourseId(context_id)),
         "User" => scope.users.push(UserId(context_id)),
         "Group" => scope.groups.push(context_id),
-        _ => return Err(Fallback("progress nested context_type not ported")),
+        _ => return Err(missing_class(context_type)),
     }
     let mut perm = Perm::load(call, &scope).await?;
     match context_type {
@@ -147,6 +147,14 @@ async fn context_grants(
 /// calls `grants_any_right?` on nil.
 fn nil_context() -> Fallback {
     Fallback::nil_method("grants_any_right?")
+}
+
+/// ActiveRecord resolves the polymorphic class before loading its row.
+fn missing_class(name: &str) -> Fallback {
+    if name.is_empty() {
+        return nil_context();
+    }
+    Fallback::raised("NameError", format!("uninitialized constant {name}"))
 }
 
 async fn can_read_progress_context(call: &Call, context_type: &str, context_id: i64) -> Result<bool, Fallback> {
@@ -306,7 +314,8 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
             };
             context_grants(call, ct, cid, &["manage_lti_edit", "manage_lti_delete"], "grants_right?").await
         }
-        _ => Err(Fallback("progress context_type not ported")),
+        "Attachment" => crate::routes::files::attachment_read(call, context_id).await?.ok_or_else(nil_context),
+        _ => Err(missing_class(context_type)),
     }
 }
 

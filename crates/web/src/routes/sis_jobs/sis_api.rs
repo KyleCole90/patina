@@ -186,10 +186,16 @@ async fn sis_grade_export_enabled(call: &Call, ctx: &LoadedContext) -> Result<bo
     if db::has_post_grades_lti1_tool(pool, course_id, &account_chain).await? {
         return Ok(true);
     }
-    if db::any_lti2_message_handlers(pool).await? {
-        return Err(Fallback("lti2 post_grades message handler"));
+    if !db::any_lti2_message_handlers(pool).await? {
+        return Ok(false);
     }
-    Ok(false)
+    let root = *account_chain.last().unwrap_or(&account_id);
+    let target = Target::account(&env, root).await?;
+    let migrated = env.feature_enabled(&target, "lti_asset_processor_tii_migration").await?;
+    let (kind, id) = course_id.map_or(("Account", account_id), |id| ("Course", id));
+    Ok(!canvas_db::nav_tabs::lti2_launch_apps(
+        pool, kind, id, &account_chain, "post_grades", migrated,
+    ).await?.is_empty())
 }
 
 fn decode_integration_data(raw: Option<&str>) -> Result<Value, Fallback> {
@@ -262,9 +268,6 @@ async fn sis_assignments_action(call: Call, kind: ContextKind) -> Outcome {
     }
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
     let include_student_overrides = includes.iter().any(|s| s == "student_overrides");
-    if include_student_overrides {
-        return Err(Fallback("sis_assignments student_overrides"));
-    }
 
     let ctx = match kind {
         ContextKind::Account(raw) => match find_sis_account(&call, &raw).await? {
@@ -394,6 +397,12 @@ async fn sis_assignments_action(call: Call, kind: ContextKind) -> Outcome {
         }
     }
 
+    let student_overrides = if include_student_overrides {
+        students_by_override(pool, &overrides_vec, &assignments, &courses).await?
+    } else {
+        HashMap::new()
+    };
+
     let mut out = Vec::with_capacity(assignments.len());
     for a in &assignments {
         let ovs = overrides_by_assignment.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -445,6 +454,17 @@ async fn sis_assignments_action(call: Call, kind: ContextKind) -> Outcome {
             .into_iter()
             .map(|s| section_json(s, a, &courses, ovs))
             .collect();
+        if include_student_overrides {
+            let user_overrides = ovs.iter().filter_map(|ov| {
+                let students = student_overrides.get(&ov.id)?;
+                Some(json!({
+                    "id": ov.id, "title": ov.title, "due_at": iso8601_opt(ov.due_at),
+                    "unlock_at": iso8601_opt(ov.unlock_at), "lock_at": iso8601_opt(ov.lock_at),
+                    "students": students,
+                }))
+            }).collect();
+            m.insert("user_overrides".into(), Value::Array(user_overrides));
+        }
         m.insert("sections".into(), Value::Array(secs_json));
         out.push(Value::Object(m));
     }
@@ -455,4 +475,45 @@ async fn sis_assignments_action(call: Call, kind: ContextKind) -> Outcome {
     };
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+async fn students_by_override(
+    pool: &canvas_db::PgPool,
+    overrides: &[SisOverrideRow],
+    assignments: &[SisAssignmentRow],
+    courses: &HashMap<i64, SisCourseRow>,
+) -> Result<HashMap<i64, Vec<Value>>, Fallback> {
+    use canvas_db::serializer_rows::{self, Pseudonym};
+    let ids: Vec<_> = overrides.iter().map(|o| o.id).collect();
+    let students = db::active_override_students(pool, &ids).await?;
+    let users: Vec<_> = students.iter().map(|s| s.user_id).collect();
+    let mut logins: HashMap<i64, Vec<Pseudonym>> = HashMap::new();
+    for p in serializer_rows::pseudonyms(pool, &users).await? {
+        logins.entry(p.user_id).or_default().push(p);
+    }
+    let contexts: HashMap<_, _> = assignments.iter().map(|a| (a.id, a.context_id)).collect();
+    let by_override: HashMap<_, _> = overrides.iter().filter_map(|o| {
+        Some((o.id, *contexts.get(&o.assignment_id?)?))
+    }).collect();
+    let mut enrolled = HashMap::new();
+    for course in by_override.values().copied().collect::<BTreeSet<_>>() {
+        for (user, login) in serializer_rows::enrollment_sis_pseudonyms(pool, course, &users).await? {
+            enrolled.insert((course, user), login);
+        }
+    }
+    let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
+    for student in students {
+        let id = student.assignment_override_id;
+        let user = student.user_id;
+        let Some(course) = by_override.get(&id).and_then(|cid| courses.get(cid)) else { continue };
+        let sis = canvas_serializers::sis::exact_sis(
+            logins.get(&user).map(Vec::as_slice).unwrap_or_default(),
+            enrolled.get(&(course.id, user)).copied(),
+            course.root_account_id,
+        );
+        out.entry(id).or_default().push(json!({
+            "user_id": user, "sis_user_id": sis.and_then(|p| p.sis_user_id.as_deref()),
+        }));
+    }
+    Ok(out)
 }

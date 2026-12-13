@@ -13,6 +13,13 @@ fn sorted<'a>(logins: impl Iterator<Item = &'a Pseudonym>) -> Vec<&'a Pseudonym>
     list
 }
 
+/// SisPseudonym.for(user, course) with the default exact lookup.
+pub fn exact_sis(logins: &[Pseudonym], on_enrollment: Option<i64>, root: i64) -> Option<&Pseudonym> {
+    let candidates = sorted(logins.iter().filter(|p| p.sis_user_id.is_some()));
+    candidates.iter().copied().find(|p| Some(p.id) == on_enrollment)
+        .or_else(|| candidates.into_iter().find(|p| p.account_id == root))
+}
+
 impl<'a> View<'a> {
     fn logins(&self, user: i64) -> &'a [Pseudonym] {
         self.rows.pseudonyms.get(&user).map_or(&[], Vec::as_slice)

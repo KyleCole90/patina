@@ -494,20 +494,27 @@ pub struct V2Scope {
     pub start_date: Option<NaiveDateTime>,
     pub end_date: Option<NaiveDateTime>,
     pub shard_ids: Option<Vec<i64>>,
+    pub account_id: Option<i64>,
 }
 
+/// Preserve the query on error for the cursor in PG::Error#message.
+pub type V2QueryError = (sqlx::Error, String);
+
 fn push_v2_where(qb: &mut QueryBuilder<'_, Postgres>, scope: &V2Scope) {
+    // ActiveRecord quotes its hash predicates and groups SQL fragments.
+    // Preserve this spelling for the SQL excerpt libpq puts in errors.
     match scope.bucket {
         Bucket::Queued => {
-            qb.push("run_at <= now() AND (locked_by IS NULL OR locked_by = ")
-                .push_bind(ON_HOLD_LOCKED_BY)
-                .push(")");
+            qb.push("(run_at <= now() AND (locked_by IS NULL OR locked_by = 'on hold'))");
         }
         Bucket::Running => {
-            qb.push("locked_at IS NOT NULL AND locked_by <> 'on hold'");
+            qb.push("(locked_at IS NOT NULL AND locked_by<>'on hold')");
         }
         Bucket::Future => {
-            qb.push("run_at > ").push_bind(scope.now);
+            qb.push(format!("(run_at>'{}')", scope.now.format("%Y-%m-%d %H:%M:%S%.f")));
+        }
+        Bucket::Failed if scope.account_id.is_some() => {
+            qb.push(r#""failed_jobs"."account_id" = "#).push_bind(scope.account_id);
         }
         Bucket::Failed => {
             qb.push("TRUE");
@@ -518,6 +525,9 @@ fn push_v2_where(qb: &mut QueryBuilder<'_, Postgres>, scope: &V2Scope) {
     }
     if let Some(e) = scope.end_date {
         qb.push(" AND ").push(scope.bucket.date_col()).push(" <= ").push_bind(e);
+    }
+    if let Some(id) = scope.account_id.filter(|_| scope.bucket != Bucket::Failed) {
+        qb.push(r#" AND "delayed_jobs"."account_id" = "#).push_bind(id);
     }
     if let Some(shards) = &scope.shard_ids {
         qb.push(" AND shard_id = ANY(").push_bind(shards.clone()).push(")");
@@ -545,7 +555,7 @@ pub async fn v2_grouped_info_count(
     pool: &PgPool,
     scope: &V2Scope,
     group: GroupBy,
-) -> Result<i64, sqlx::Error> {
+) -> Result<i64, V2QueryError> {
     let col = group.col();
     let mut qb = QueryBuilder::<Postgres>::new(format!(
         "SELECT COUNT(DISTINCT {col})::bigint FROM {} WHERE ",
@@ -556,7 +566,7 @@ pub async fn v2_grouped_info_count(
     if group == GroupBy::Singleton {
         qb.push(" AND (locked_by IS NULL OR locked_by IS NOT NULL)");
     }
-    qb.build_query_scalar().fetch_one(pool).await
+    qb.build_query_scalar().fetch_one(pool).await.map_err(|e| (e, qb.sql().to_owned()))
 }
 
 pub async fn v2_grouped_info(
@@ -634,13 +644,17 @@ pub async fn v2_group_statuses(
 
 #[derive(Clone, Debug, Default)]
 pub struct V2ListFilter {
+    pub account_id: Option<i64>,
     pub tag: Option<String>,
     pub strand: Option<String>,
     pub singleton: Option<String>,
     pub shard_id: Option<i64>,
 }
 
-fn push_v2_list_filters(qb: &mut QueryBuilder<'_, Postgres>, filter: &V2ListFilter) {
+fn push_v2_list_filters(qb: &mut QueryBuilder<'_, Postgres>, filter: &V2ListFilter, bucket: Bucket) {
+    if let Some(id) = filter.account_id {
+        qb.push(r#" AND ""#).push(bucket.table()).push(r#""."account_id" = "#).push_bind(id);
+    }
     if let Some(v) = &filter.tag {
         qb.push(" AND tag = ").push_bind(v.clone());
     }
@@ -670,14 +684,14 @@ fn push_v2_list_order(qb: &mut QueryBuilder<'_, Postgres>, bucket: Bucket, order
     };
 }
 
-pub async fn v2_list_count(pool: &PgPool, scope: &V2Scope, filter: &V2ListFilter) -> Result<i64, sqlx::Error> {
+pub async fn v2_list_count(pool: &PgPool, scope: &V2Scope, filter: &V2ListFilter) -> Result<i64, V2QueryError> {
     let mut qb = QueryBuilder::<Postgres>::new(format!(
-        "SELECT COUNT(*)::bigint FROM {} WHERE ",
+        r#"SELECT COUNT(*) FROM "public"."{}" WHERE "#,
         scope.bucket.table()
     ));
     push_v2_where(&mut qb, scope);
-    push_v2_list_filters(&mut qb, filter);
-    qb.build_query_scalar().fetch_one(pool).await
+    push_v2_list_filters(&mut qb, filter, scope.bucket);
+    qb.build_query_scalar().fetch_one(pool).await.map_err(|e| (e, qb.sql().to_owned()))
 }
 
 pub async fn v2_list_jobs(
@@ -690,7 +704,7 @@ pub async fn v2_list_jobs(
 ) -> Result<Vec<DelayedJobRow>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(format!("SELECT {JOB_COLS} FROM delayed_jobs WHERE "));
     push_v2_where(&mut qb, scope);
-    push_v2_list_filters(&mut qb, filter);
+    push_v2_list_filters(&mut qb, filter, scope.bucket);
     push_v2_list_order(&mut qb, scope.bucket, order);
     qb.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
     qb.build_query_as().fetch_all(pool).await
@@ -706,7 +720,7 @@ pub async fn v2_list_failed_jobs(
 ) -> Result<Vec<FailedJobRow>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(format!("SELECT {FAILED_COLS} FROM failed_jobs WHERE "));
     push_v2_where(&mut qb, scope);
-    push_v2_list_filters(&mut qb, filter);
+    push_v2_list_filters(&mut qb, filter, scope.bucket);
     push_v2_list_order(&mut qb, scope.bucket, order);
     qb.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
     qb.build_query_as().fetch_all(pool).await
@@ -733,7 +747,7 @@ pub async fn v2_search(
     group: GroupBy,
     term: &str,
     limit: i64,
-) -> Result<Vec<(Option<String>, i64)>, sqlx::Error> {
+) -> Result<Vec<(Option<String>, i64)>, V2QueryError> {
     let col = group.col();
     let pat = wildcard_pattern(term, false, false);
     let mut qb = QueryBuilder::<Postgres>::new(format!(
@@ -745,7 +759,7 @@ pub async fn v2_search(
         .push_bind(pat)
         .push(format!(") GROUP BY {col} ORDER BY count_id DESC, {col} ASC LIMIT "))
         .push_bind(limit);
-    qb.build_query_as().fetch_all(pool).await
+    qb.build_query_as().fetch_all(pool).await.map_err(|e| (e, qb.sql().to_owned()))
 }
 
 pub async fn v2_lookup(pool: &PgPool, id: i64) -> Result<(Vec<DelayedJobRow>, Vec<FailedJobRow>), sqlx::Error> {
@@ -1162,40 +1176,23 @@ pub async fn find_active_enrollment_term_id(
     .await
 }
 
-pub struct NewSisBatch<'a> {
-    pub account_id: i64,
-    pub workflow_state: &'a str,
-    pub data: &'a str,
-    pub options: &'a str,
-    pub user_id: Option<i64>,
-    pub batch_mode: Option<bool>,
-    pub batch_mode_term_id: Option<i64>,
-    pub diffing_data_set_identifier: Option<&'a str>,
-    pub diffing_remaster: Option<bool>,
-    pub change_threshold: Option<i32>,
-    pub now: NaiveDateTime,
-}
-
-pub async fn insert_sis_batch(pool: &PgPool, batch: &NewSisBatch<'_>) -> Result<SisBatchRow, sqlx::Error> {
+/// The first save in SisBatch.create_with_attachment. Even invalid file
+/// objects leave this initializing batch in the database.
+pub async fn insert_sis_batch(
+    pool: &PgPool,
+    account_id: i64,
+    data: &str,
+    user_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<SisBatchRow, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO sis_batches \
-         (account_id, workflow_state, progress, data, options, user_id, \
-          batch_mode, batch_mode_term_id, diffing_data_set_identifier, \
-          diffing_remaster, change_threshold, created_at, updated_at) \
-         VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) \
-         RETURNING {SIS_BATCH_COLS}"
+        "INSERT INTO sis_batches (account_id, workflow_state, progress, data, user_id, created_at, updated_at)
+         VALUES ($1, 'initializing', 0, $2, $3, $4, $4) RETURNING {SIS_BATCH_COLS}"
     ))
-    .bind(batch.account_id)
-    .bind(batch.workflow_state)
-    .bind(batch.data)
-    .bind(batch.options)
-    .bind(batch.user_id)
-    .bind(batch.batch_mode)
-    .bind(batch.batch_mode_term_id)
-    .bind(batch.diffing_data_set_identifier)
-    .bind(batch.diffing_remaster)
-    .bind(batch.change_threshold)
-    .bind(batch.now)
+    .bind(account_id)
+    .bind(data)
+    .bind(user_id)
+    .bind(now)
     .fetch_one(pool)
     .await
 }
@@ -1837,4 +1834,12 @@ pub async fn disable_post_to_sis_assignments(
         .await?
     };
     Ok(res.rows_affected())
+}
+
+/// Switchman::Shard.find followed by Shard#delayed_jobs_shard_id.
+pub async fn job_shard(pool: &PgPool, id: i64) -> Result<Option<Option<i64>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT delayed_jobs_shard_id FROM switchman_shards WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
 }

@@ -3,14 +3,14 @@
 use std::collections::{BTreeSet, HashMap};
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use canvas_core::yaml::{self, RubyValue, Value as YVal};
 use canvas_db::files_store::{self as fdb, NewAttachment};
-use canvas_db::sis_jobs_rows::{self as db, NewSisBatch, SisAccountRow, SisBatchRow, UpdateSisBatch};
+use canvas_db::sis_jobs_rows::{self as db, SisAccountRow, SisBatchRow, UpdateSisBatch};
 use canvas_flags::Env as FlagEnv;
 use canvas_jobs::progress;
 use canvas_jobs::queue::{Strand, priority};
@@ -34,8 +34,7 @@ use super::{
     require_user, ruby_array, unauthorized, yaml_to_json,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Encoding, Fallback, Page, Param, Params};
-use crate::ctx::{Ctx, CtxError};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::ported;
@@ -120,14 +119,12 @@ async fn index(State(app): State<AppState>, Path(account_id): Path<String>, req:
 /// `index` and `show` outside `/api` answer the same JSON. Their errors are
 /// HTML there (a login redirect, the 401 and 404 pages), so only a logged-in
 /// request for JSON is served here.
-fn web_json(call: &Call, json: bool) -> Result<(), Fallback> {
-    if call.ctx.login.is_none() {
-        return Err(Fallback::LOGIN_REQUIRED);
+fn web_response(res: Response, json: bool, xhr: bool) -> Outcome {
+    match res.status() {
+        StatusCode::NOT_FOUND => Err(Fallback::NOT_FOUND),
+        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED if !json => Err(Fallback::UNAUTHORIZED),
+        _ => Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res)),
     }
-    if !json {
-        return Err(Fallback("sis_imports outside /api non-JSON format"));
-    }
-    Ok(())
 }
 
 fn is_xhr(req: &Request) -> bool {
@@ -139,10 +136,7 @@ fn is_xhr(req: &Request) -> bool {
 
 fn accepts_json(req: &Request) -> bool {
     req.uri().path().ends_with(".json")
-        || req
-            .headers()
-            .get(axum::http::header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
+        || crate::api::format::negotiated_accept(req.headers())
             .is_some_and(|a| a.starts_with("application/json"))
 }
 
@@ -150,9 +144,10 @@ async fn web_index(State(app): State<AppState>, Path(account_id): Path<String>, 
     let json = accepts_json(&req);
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
-        web_json(&call, json)?;
-        let res = crate::routes::auth::login_redirect::web_not_found(index_action(call, account_id).await?)?;
-        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+        if call.ctx.login.is_none() {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        web_response(index_action(call, account_id).await?, json, xhr)
     })
     .await
 }
@@ -161,9 +156,10 @@ async fn web_show(State(app): State<AppState>, Path((account_id, id)): Path<(Str
     let json = accepts_json(&req);
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
-        web_json(&call, json)?;
-        let res = crate::routes::auth::login_redirect::web_not_found(show_action(call, account_id, id).await?)?;
-        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+        if call.ctx.login.is_none() {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        web_response(show_action(call, account_id, id).await?, json, xhr)
     })
     .await
 }
@@ -281,24 +277,14 @@ pub(crate) async fn enqueue_sis_batch_job(
 /// and UI (`/accounts/:id/sis_imports`) routes: multipart uploads, raw POST uploads,
 /// and `pre_attachment` preflight, plus `SisBatch::Work` Ruby job enqueueing.
 async fn create_guard(app: AppState, req: Request, account_id: String, api_request: bool) -> Response {
+    let json = accepts_json(&req);
+    let xhr = is_xhr(&req);
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_SIS_UPLOAD_BODY).await else {
-        return crate::proxy::forward_parts(&app, parts, Body::empty(), "sis_import body too large").await;
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => {
-            return crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return crate::proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
-    }
-    let enc = Encoding::from_headers(&parts.headers);
     let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let ct = h("content-type").unwrap_or("");
+    let ct = parts.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let ct_lower = ct.to_ascii_lowercase();
     let is_multipart = ct_lower.starts_with("multipart/form-data");
     let is_json = ct_lower.starts_with("application/json");
@@ -311,7 +297,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             params = params.with_json(map);
         }
     } else if is_multipart {
-        if let Some(form) = file_store::parse_multipart(ct, &bytes) {
+        if let Some(form) = file_store::parse_multipart(&ct, &bytes) {
             multipart_has_file_attachment = form
                 .file
                 .as_ref()
@@ -321,37 +307,32 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
                 .fields
                 .iter()
                 .any(|(k, _)| k == "pre_attachment" || k.starts_with("pre_attachment["));
+            let fields = form_urlencoded::Serializer::new(String::new()).extend_pairs(&form.fields).finish();
+            params = params.with_form(fields.as_bytes());
             multipart_form = Some(form);
-        } else {
-            return crate::proxy::forward_parts(&app, parts, Body::from(bytes), "sis_import multipart parse").await;
         }
     }
 
-    let form_csrf = multipart_form.as_ref().and_then(|f| f.field("authenticity_token"));
-    let submitted = [params.get("authenticity_token"), form_csrf, h("x-csrf-token")];
-    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return crate::proxy::forward_parts(&app, parts, Body::from(bytes), "CSRF token").await;
-    }
-    let scheme = h("x-forwarded-proto").unwrap_or("http");
-    let host = h("host").unwrap_or("localhost");
-    let call = Call {
-        ctx,
-        params,
-        enc,
-        origin: format!("{scheme}://{host}"),
-    };
-    let guard_res: Result<Option<Response>, Fallback> = async {
+    let request_context = parts.extensions.get::<crate::request_context::RequestContext>().cloned();
+    api::run_parsed(app, parts, bytes.clone(), None, Ok(params), true, move |call| async move {
+        let before_upload = |response| {
+            if api_request { Ok(response) } else { web_response(response, json, xhr) }
+        };
+        if !api_request && call.ctx.login.is_none() {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
         if let Some(res) = require_user(&call)? {
-            return Ok(Some(res));
+            return before_upload(res);
         }
         let account = match check_sis_account(&call, &account_id).await? {
             Ok(a) => a,
-            Err(res) => return Ok(Some(res)),
+            Err(res) => return before_upload(res),
         };
         if !can_sis(&call, account.id, &["import_sis"]).await? {
-            return Ok(Some(unauthorized(&call)));
+            return before_upload(unauthorized(&call));
         }
 
+        let result: Outcome = async {
         let pool = call.ctx.app.db.default_pool();
         let mp_field = |name: &str| -> Option<&str> {
             call.params
@@ -360,31 +341,31 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
         };
         let import_type = mp_field("import_type").unwrap_or("instructure_csv");
         if import_type != "instructure_csv" {
-            return Err(Fallback("sis_import invalid import_type"));
+            return Err(Fallback::raised("RuntimeError", "invalid import type parameter".into()));
         }
 
         if !api_request && db::account_current_sis_batch_importing(pool, account.id).await? {
-            return Ok(Some(call.json(json!({
+            return Ok(call.json(json!({
                 "error": true,
                 "error_message": "An SIS import is already in process.",
                 "batch_in_progress": true
-            }))));
+            })));
         }
 
         let has_pre_attachment = call.params.has("pre_attachment") || multipart_has_pre_attachment;
         let has_attachment = call.params.has("attachment") || multipart_has_file_attachment;
 
         if has_pre_attachment && has_attachment {
-            return Ok(Some(call.error(ApiError::Json(
+            return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "error": true, "error_message": "Cannot specify both attachment and pre_attachment" }),
-            ))));
+            )));
         }
         if is_multipart && !has_pre_attachment && !has_attachment {
-            return Ok(Some(call.error(ApiError::Json(
+            return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "error": true, "error_message": "Missing attachment" }),
-            ))));
+            )));
         }
 
         // Determine uploaded file payload (None for pre_attachment)
@@ -393,16 +374,11 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             content_type: String,
             bytes: Vec<u8>,
         }
+        let file = multipart_form.as_ref().and_then(|f| f.file.as_ref())
+            .filter(|f| f.field_name == "attachment");
         let upload: Option<UploadPayload> = if has_pre_attachment {
             None
-        } else if is_multipart {
-            let Some(file) = multipart_form
-                .as_ref()
-                .and_then(|f| f.file.as_ref())
-                .filter(|f| f.field_name == "attachment")
-            else {
-                return Err(Fallback("sis_import non-file multipart attachment"));
-            };
+        } else if let Some(file) = file {
             let raw_name = file
                 .filename
                 .as_deref()
@@ -421,7 +397,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
                 bytes: file.bytes.clone(),
             })
         } else if has_attachment {
-            return Err(Fallback("sis_import non-multipart attachment param"));
+            None
         } else {
             // Raw POST body
             if let Some(ext) = mp_field("extension").filter(|s| !s.is_empty()) {
@@ -438,10 +414,10 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
                         if k.trim().eq_ignore_ascii_case("charset") {
                             let val = v.trim().trim_matches('"');
                             if !val.is_empty() && !val.eq_ignore_ascii_case("utf-8") {
-                                return Ok(Some(call.error(ApiError::Json(
+                                return Ok(call.error(ApiError::Json(
                                     StatusCode::BAD_REQUEST,
                                     json!({ "error": "Invalid content type, UTF-8 required" }),
-                                ))));
+                                )));
                             }
                         }
                     }
@@ -483,11 +459,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             let found = match term_raw {
                 None => None,
                 Some(raw) => {
-                    if raw.contains(':') || matches!(raw, "default" | "current") {
-                        return Err(Fallback("sis_import batch_mode_term_id sis lookup"));
-                    }
-                    // `api_find` raises `RecordNotFound` before the 400 below
-                    let found = match crate::api::find::plain_id(raw)? {
+                    let found = match api::find::enrollment_term_id(&call.ctx, account.id, raw, true).await? {
                         Some(tid) => db::find_active_enrollment_term_id(pool, account.id, tid).await?,
                         None => None,
                     };
@@ -495,23 +467,77 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
                         if !api_request {
                             return Err(Fallback::NOT_FOUND);
                         }
-                        return Ok(Some(call.error(ApiError::NotFound)));
+                        return Ok(call.error(ApiError::NotFound));
                     }
                     found
                 }
             };
             if found.is_none() && !multi_term_present {
-                return Ok(Some(call.error(ApiError::Json(
+                return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({ "message": "Batch mode specified, but the given batch_mode_term_id cannot be found." }),
-                ))));
+                )));
             }
             found
         } else {
             None
         };
 
-        // Parse & validate options before writing (matches Rails's status codes and messages).
+        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let data_yaml = "---\n:import_type: instructure_csv\n";
+        let now = call.ctx.clock.now_naive();
+        let me = call.ctx.login.as_ref().map(|l| l.user.id);
+        let batch = db::insert_sis_batch(pool, account.id, data_yaml, me, now).await?;
+        // Attachment creation precedes option validation and the second save.
+        let attachment_id = if let Some(payload) = upload {
+            let sanitized = file_store::sanitize_filename(&payload.raw_filename);
+            let display_name = file_store::truncate_filename(&payload.raw_filename, 255);
+            let uuid = file_store::generate_uuid();
+            let md5 = file_store::md5_hex(&payload.bytes);
+            let ns = format!("account_{}", account.id);
+            let att = fdb::insert_attachment(
+                pool,
+                &NewAttachment {
+                    context_type: "SisBatch",
+                    context_id: batch.id,
+                    root_account_id: account.id,
+                    folder_id: None,
+                    user_id: None,
+                    filename: &sanitized,
+                    display_name: &display_name,
+                    content_type: &payload.content_type,
+                    uuid: &uuid,
+                    locked: false,
+                    file_state: "available",
+                    workflow_state: "processed",
+                    category: "uncategorized",
+                    namespace: Some(&ns),
+                    size: Some(payload.bytes.len() as i64),
+                    md5: Some(&md5),
+                    now,
+                },
+            )
+            .await.map_err(Fallback::after_write)?;
+            store
+                .write(att.id, &sanitized, &payload.bytes)
+                .map_err(crate::api::Fallback::after_write)?;
+
+            Some(att.id)
+        } else {
+            if has_attachment {
+                let input = call.params.value("attachment");
+                if !matches!(input, Some(Param::Null | Param::Bool(false))) {
+                    let receiver = input.map(api::raised::receiver).unwrap_or("an instance of String");
+                    return Err(Fallback::after_write(crate::after_write::RubyError {
+                        class: "NoMethodError",
+                        message: format!("undefined method 'original_filename' for {receiver}"),
+                    }));
+                }
+            }
+            None
+        };
+
+
         let change_threshold: Option<i32> = mp_field("change_threshold")
             .filter(|s| !s.trim().is_empty())
             .map(|s| api::paginate::ruby_to_i(s) as i32);
@@ -536,14 +562,18 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             final_batch_mode = Some(true);
             opts_entries.push(("multi_term_batch_mode", RubyValue::Bool(bool_val("multi_term_batch_mode"))));
             if change_threshold.is_none() {
-                return Ok(Some(call.error(ApiError::Json(
+                return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({ "message": "change_threshold is required to use multi term_batch mode." }),
-                ))));
+                )));
             }
         } else if let Some(dsid) = mp_field("diffing_data_set_identifier").filter(|s| !s.trim().is_empty()) {
-            if dsid.len() > 128 {
-                return Err(Fallback("sis_import diffing_data_set_identifier too long"));
+            if dsid.chars().count() > 128 {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"errors":[{"field":"diffing_data_set_identifier",
+                        "message":"is too long (maximum is 128 characters)", "error_code":"too_long"}]}),
+                )));
             }
             diffing_id = Some(dsid.to_string());
             diffing_remaster = Some(bool_val("diffing_remaster_data_set"));
@@ -585,95 +615,39 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
 
         if let Some(m) = first_valid("diffing_drop_status", VALID_ENROLLMENT_DROP_STATUS) {
             let Some(val) = m else {
-                return Ok(Some(call.error(ApiError::Json(
+                return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({ "message": "Invalid diffing_drop_status" }),
-                ))));
+                )));
             };
             opts_entries.push(("diffing_drop_status", RubyValue::Str(val.into())));
         }
         if let Some(m) = first_valid("diffing_user_remove_status", VALID_USER_REMOVE_STATUS) {
             let Some(val) = m else {
-                return Ok(Some(call.error(ApiError::Json(
+                return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({ "message": "Invalid diffing_user_remove_status" }),
-                ))));
+                )));
             };
             opts_entries.push(("diffing_user_remove_status", RubyValue::Str(val.into())));
         }
         if let Some(m) = first_valid("batch_mode_enrollment_drop_status", VALID_ENROLLMENT_DROP_STATUS) {
             let Some(val) = m else {
-                return Ok(Some(call.error(ApiError::Json(
+                return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({ "message": "Invalid batch_mode_enrollment_drop_status" }),
-                ))));
+                )));
             };
             opts_entries.push(("batch_mode_enrollment_drop_status", RubyValue::Str(val.into())));
         }
 
-        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
-        let data_yaml = "---\n:import_type: instructure_csv\n";
         let opts_yaml = build_sis_options_yaml(opts_entries);
-        let now = call.ctx.clock.now_naive();
-        let me = call.ctx.login.as_ref().map(|l| l.user.id);
-
-        if let Some(payload) = upload {
-            let batch = db::insert_sis_batch(
-                pool,
-                &NewSisBatch {
-                    account_id: account.id,
-                    workflow_state: "initializing",
-                    data: data_yaml,
-                    options: &opts_yaml,
-                    user_id: me,
-                    batch_mode: final_batch_mode,
-                    batch_mode_term_id: final_term_id,
-                    diffing_data_set_identifier: diffing_id.as_deref(),
-                    diffing_remaster,
-                    change_threshold,
-                    now,
-                },
-            )
-            .await?;
-
-            let sanitized = file_store::sanitize_filename(&payload.raw_filename);
-            let display_name = file_store::truncate_filename(&payload.raw_filename, 255);
-            let uuid = file_store::generate_uuid();
-            let md5 = file_store::md5_hex(&payload.bytes);
-            let ns = format!("account_{}", account.id);
-            let att = fdb::insert_attachment(
-                pool,
-                &NewAttachment {
-                    context_type: "SisBatch",
-                    context_id: batch.id,
-                    root_account_id: account.id,
-                    folder_id: None,
-                    user_id: None,
-                    filename: &sanitized,
-                    display_name: &display_name,
-                    content_type: &payload.content_type,
-                    uuid: &uuid,
-                    locked: false,
-                    file_state: "available",
-                    workflow_state: "processed",
-                    category: "uncategorized",
-                    namespace: Some(&ns),
-                    size: Some(payload.bytes.len() as i64),
-                    md5: Some(&md5),
-                    now,
-                },
-            )
-            .await?;
-            store
-                .write(att.id, &sanitized, &payload.bytes)
-                .map_err(crate::api::Fallback::after_write)?;
-
             let batch = db::update_sis_batch(
                 pool,
                 &UpdateSisBatch {
                     id: batch.id,
-                    attachment_id: Some(att.id),
-                    workflow_state: "created",
+                    attachment_id,
+                    workflow_state: if attachment_id.is_some() { "created" } else { "initializing" },
                     options: &opts_yaml,
                     batch_mode: final_batch_mode,
                     batch_mode_term_id: final_term_id,
@@ -683,55 +657,51 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
                     now,
                 },
             )
-            .await?;
+            .await.map_err(Fallback::after_write)?;
 
+        if attachment_id.is_some() {
             let delay_secs: f64 = canvas_db::settings::get(pool, "sis_batch_process_start_delay")
-                .await?
+                .await.map_err(Fallback::after_write)?
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0.0);
             let run_at = (delay_secs > 0.0).then(|| now + TimeDelta::milliseconds((delay_secs * 1000.0) as i64));
-            let default_shard = canvas_db::default_shard_id(pool).await?;
+            let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
             let shard_id = shard_id_from_default(default_shard);
-            let mut conn = pool.acquire().await?;
-            enqueue_sis_batch_job(&mut conn, account.id, run_at, shard_id, now).await?;
+            let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+            enqueue_sis_batch_job(&mut conn, account.id, run_at, shard_id, now).await.map_err(Fallback::after_write)?;
             drop(conn);
 
             if !api_request {
-                db::set_account_current_sis_batch(pool, account.id, batch.id, now).await?;
+                db::set_account_current_sis_batch(pool, account.id, batch.id, now).await.map_err(Fallback::after_write)?;
             }
 
             let mut items = serialize_batches(&call, account.id, &[batch]).await.map_err(Fallback::after_write)?;
-            return Ok(Some(call.json(items.remove(0))));
+            return Ok(call.json(items.remove(0)));
         }
 
-        // write-safety-reset: the upload branch above returns
-        // Pre-attachment workflow: `initializing` SisBatch + local preflight.
-        let Some(Param::Hash(pre_hash)) = call.params.value("pre_attachment") else {
-            return Err(Fallback("sis_import non-hash pre_attachment"));
+        // api_attachment_preflight indexes its argument by symbol, and
+        // normalizes the filename with String#tr.
+        if let Some(rc) = request_context {
+            rc.add_meta("as", 0);
+        }
+        let pre_params = match call.params.value("pre_attachment") {
+            Some(Param::Hash(h)) => Some(Params::default().with_json(
+                h.iter().map(|(k, v)| (k.clone(), param_to_json(v))).collect()
+            )),
+            Some(Param::Str(_) | Param::Num(_) | Param::List(_)) => {
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "TypeError",
+                    message: "no implicit conversion of Symbol into Integer".into(),
+                }));
+            }
+            Some(Param::Bool(true)) => {
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError", message: "undefined method '[]' for true".into(),
+                }));
+            }
+            // opts[:params] || request.params
+            _ => None,
         };
-        let pre_map: Map<String, Value> = pre_hash
-            .iter()
-            .map(|(k, v)| (k.clone(), param_to_json(v)))
-            .collect();
-        let pre_params = Params::default().with_json(pre_map);
-
-        let batch = db::insert_sis_batch(
-            pool,
-            &NewSisBatch {
-                account_id: account.id,
-                workflow_state: "initializing",
-                data: data_yaml,
-                options: &opts_yaml,
-                user_id: me,
-                batch_mode: final_batch_mode,
-                batch_mode_term_id: final_term_id,
-                diffing_data_set_identifier: diffing_id.as_deref(),
-                diffing_remaster,
-                change_threshold,
-                now,
-            },
-        )
-        .await?;
 
         let outcome = file_store::preflight(
             &call,
@@ -747,11 +717,11 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
                 file_param: None,
                 usage_rights_required: false,
             },
-            Some(&pre_params),
+            pre_params.as_ref(),
         )
-        .await.map_err(Fallback::after_write).map_err(Fallback::after_write)?;
+        .await.map_err(Fallback::after_write)?;
         if outcome.attachment.is_none() {
-            return Ok(Some(outcome.response));
+            return Ok(outcome.response);
         }
         let pre_bytes = to_bytes(outcome.response.into_body(), 1 << 20)
             .await
@@ -759,20 +729,17 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
         let pre_json: Value = serde_json::from_slice(&pre_bytes)
             .map_err(crate::api::Fallback::after_write)?;
         if !api_request {
-            db::set_account_current_sis_batch(pool, account.id, batch.id, now).await?;
+            db::set_account_current_sis_batch(pool, account.id, batch.id, now).await.map_err(Fallback::after_write)?;
         }
         let mut items = serialize_batches_with_preflight(&call, account.id, &[batch], Some(pre_json)).await.map_err(crate::api::Fallback::after_write)?;
-        Ok(Some(call.json(items.remove(0))))
-    }
-    .await;
-
-    match guard_res {
-        Ok(Some(res)) => res,
-        Ok(None) => {
-            crate::proxy::forward_parts(&app, parts, Body::from(bytes), "sis_import unhandled create").await
+        Ok(call.json(items.remove(0)))
+        }.await;
+        if api_request {
+            result
+        } else {
+            result.map(|response| crate::routes::auth::login_redirect::cache_buster_after_action(xhr, response))
         }
-        Err(Fallback(why)) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-    }
+    }).await
 }
 
 /// `get_context` + `check_account`.
@@ -781,6 +748,7 @@ async fn check_sis_account(call: &Call, raw: &str) -> Result<Result<SisAccountRo
         Ok(a) => a,
         Err(res) => return Ok(Err(res)),
     };
+    crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new("Account", account.id, None));
     if !account.is_root() {
         return Ok(Err(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -1015,7 +983,7 @@ async fn serialize_batches_with_preflight(
         }
         if let Some(eid) = b.errors_attachment_id {
             let Some(ea) = att_jsons.get(&eid) else {
-                return Err(Fallback("sis_import missing errors_attachment"));
+                return Err(Fallback::nil_method("slice"));
             };
             m.insert("errors_attachment".into(), ea.clone());
         }
