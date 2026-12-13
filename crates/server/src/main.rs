@@ -15,8 +15,22 @@ use canvas_core::cookie::CookieKey;
 use canvas_db::{DbConfig, Shards, settings};
 use canvas_web::{App, proxy::Upstream};
 
-#[tokio::main]
-async fn main() {
+/// Runtime threads' stack. Handler futures reach hundreds of KB at the
+/// gate profile's opt-level, and polling a deep one (graphql
+/// UpdateDiscussionTopic) overflowed tokio's 2 MiB default, aborting the
+/// whole server.
+const THREAD_STACK: usize = 16 << 20;
+
+fn main() {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()
+        .expect("tokio runtime")
+        .block_on(serve());
+}
+
+async fn serve() {
     use tracing_subscriber::prelude::*;
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::registry()
