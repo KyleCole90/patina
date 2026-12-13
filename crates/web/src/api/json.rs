@@ -97,6 +97,71 @@ pub fn date(d: NaiveDate) -> String {
     d.format("%Y-%m-%d").to_string()
 }
 
+/// JSON.parse on the raw body (independent of ActionDispatch parameters).
+/// Oj's compatibility parser supplies the cause recorded by Rails for
+/// malformed request bodies. EOF points at the final byte already read.
+/// How deeply `body`'s arrays and objects nest, strings skipped.
+pub(crate) fn nesting(body: &[u8]) -> usize {
+    let (mut depth, mut max, mut in_str, mut escaped) = (0usize, 0, false, false);
+    for &b in body {
+        if in_str {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+pub(crate) fn ruby_parse(body: &[u8]) -> Result<serde_json::Value, crate::after_write::RubyError> {
+    serde_json::from_slice(body).map_err(|err| {
+        let json_error = |message| crate::after_write::RubyError { class: "JSON::ParserError", message };
+        if body.is_empty() {
+            return json_error("An empty string is not a valid JSON string.".into());
+        }
+        let text = String::from_utf8_lossy(body);
+        let line = err.line();
+        let mut col = err.column().max(1);
+        let trimmed = text.trim_start();
+        let mut after = "";
+        let (what, code) = if err.to_string().starts_with("trailing characters") {
+            col = text.lines().nth(line.saturating_sub(1)).unwrap_or_default().get(..col-1)
+                .unwrap_or_default().trim_end().len() + 1;
+            ("unexpected characters after the JSON document", 870)
+        } else if !trimmed.starts_with(['{', '[', '"', '-']) && !trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            col = 1;
+            ("Empty input", 1239)
+        } else if err.to_string().starts_with("key must be a string") {
+            ("unexpected character", 931)
+        } else {
+            if trimmed.starts_with('[') {
+                after = "[0]";
+            } else if let Some((prefix, _)) = text.rsplit_once(':') {
+                after = prefix.trim_end().trim_end_matches('"').rsplit('"').next().unwrap_or_default();
+            }
+            if trimmed.ends_with('}') && trimmed.trim_end_matches('}').trim_end().ends_with(':') {
+                ("expected hash value, not a hash close", 810)
+            } else {
+                ("unexpected character", 863)
+            }
+        };
+        json_error(format!("{what} (after {after}) at line {line}, column {col} [parse.c:{code}] in '{text}"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

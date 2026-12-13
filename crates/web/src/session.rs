@@ -497,26 +497,33 @@ pub fn read_with_expiry(
     })
 }
 
+/// Whether `require_reacceptance_of_terms` halts a page request:
+/// `session[:require_terms]` on a GET that isn't `verified_file_request?`
+/// (`files#show` with a `verifier`).
+pub(crate) fn requires_terms(req: &crate::page::Req, method: &axum::http::Method) -> bool {
+    let verified_file = || {
+        crate::route_actions::find("GET", &req.path) == Some(("files", "show"))
+            && req.params.get("verifier").is_some_and(|v| !v.trim().is_empty())
+    };
+    req.ctx.session.as_ref().is_some_and(|s| s.require_terms)
+        && matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && !verified_file()
+}
+
 /// `ApplicationController#require_reacceptance_of_terms`: an HTML GET while
 /// `session[:require_terms]` is set renders `shared/terms_required` with a 401.
 pub(crate) async fn terms_required(mut req: crate::page::Req) -> Result<axum::response::Response, crate::api::Fallback> {
     use crate::api::Fallback;
     use crate::page::{Page, Shell};
-    // `verified_file_request?` skips the filter
-    if req.params.get("verifier").is_some() {
-        return Err(Fallback("require_terms with a file verifier"));
-    }
-    if req.ctx.login.is_none() {
-        return Err(Fallback("require_terms without a login"));
-    }
     if let Some(s) = req.ctx.session.as_mut() {
         s.require_terms = false;
     }
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    // `terms_required?` creates the account's row when it has none
+    // `terms_required?` creates the account's row when it has none; the
+    // dummy root account gets none, so the view calls `terms_type` on nil
     if shell.root.id == 0 {
-        return Err(Fallback("terms_required on the dummy root account"));
+        return Err(Fallback::raised("ActionView::Template::Error", "undefined method 'terms_type' for nil".into()));
     }
     let setting_required = canvas_db::settings::get(pool, "terms_required").await?.is_none_or(|v| v == "true");
     let account_required = shell.root_settings.get("account_terms_required").is_none()
@@ -530,7 +537,7 @@ pub(crate) async fn terms_required(mut req: crate::page::Req) -> Result<axum::re
     .await?;
     let terms_required = !(terms_type == "no_terms" || passive);
     let a = crate::page::assets::get().map_err(Fallback)?;
-    let logo = a.url_for("images/login/canvas-logo@2x.png").ok_or(Fallback("asset login logo"))?;
+    let logo = a.path_to_asset("images/login/canvas-logo@2x.png");
     // `form_tag` emits a token only while forgery protection is on
     let csrf_input = if req.ctx.csrf.protect {
         let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);
@@ -578,7 +585,7 @@ pub(crate) async fn terms_required(mut req: crate::page::Req) -> Result<axum::re
     };
     let mut res = crate::page::render(&req, &shell, page).await?;
     *res.status_mut() = axum::http::StatusCode::UNAUTHORIZED;
-    Ok(res)
+    Ok(crate::routes::auth::login_redirect::halted_before_cache_buster(res))
 }
 
 
@@ -602,6 +609,12 @@ impl SessionToken {
         let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let o = v.as_object()?;
         if ["created_at", "current_user_id", "pseudonym_id", "signature", "used_remember_me_token"].iter().any(|k| !o.contains_key(*k)) {
+            return None;
+        }
+        // `new(pseudonym_id, **rest)` refuses an unknown keyword (`ArgumentError`)
+        const KNOWN: [&str; 6] =
+            ["created_at", "current_user_id", "pseudonym_id", "signature", "used_remember_me_token", "consent_from_mobile"];
+        if o.keys().any(|k| !KNOWN.contains(&k.as_str())) {
             return None;
         }
         let opt_bool = |k: &str| match o.get(k) {
@@ -652,27 +665,23 @@ impl SessionToken {
 
 /// `ApplicationController#initiate_session_from_token`: a valid
 /// `session_token` logs its pseudonym in for this browser session
-/// (`PseudonymSession` with `non_explicit_session`, so no login stats) and
-/// redirects without the param. `Ok(None)`: the token didn't parse or
-/// validate (Rails only reports that), and the action runs.
+/// (`PseudonymSession` with `non_explicit_session`, so no login stats),
+/// sets the masquerade and mobile-consent keys it carries, and redirects
+/// without the param. `Ok(None)`: the token didn't parse or validate
+/// (Rails only reports that), and the action runs.
 pub(crate) async fn initiate_session_from_token(
     req: &crate::page::Req,
-    raw_cookie: Option<&str>,
+    parts: &axum::http::request::Parts,
 ) -> Result<Option<axum::response::Response>, crate::api::Fallback> {
     use crate::api::Fallback;
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
     let Some(token) = req.params.get("session_token").and_then(SessionToken::parse) else {
         return Ok(None);
     };
     if !token.valid(&req.ctx.app.encryption_keys, req.ctx.clock.now().timestamp()) {
         return Ok(None);
     }
-    if token.consent_from_mobile.is_some() {
-        return Err(Fallback("session_token mobile consent"));
-    }
     let pool = req.ctx.app.db.default_pool();
-    let key = &req.ctx.app.cookie_key;
-    let now = req.ctx.clock.now().timestamp();
-    let raw_cookie = raw_cookie.filter(|_| req.ctx.session.is_some());
     let shard = canvas_db::default_shard_id(pool).await?;
     // a local id on this shard; another shard's id stays whole and finds no row
     let local = |id: i64| {
@@ -684,94 +693,281 @@ pub(crate) async fn initiate_session_from_token(
         .await?
         .filter(|p| p.workflow_state != "deleted");
     let current = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|c| c.id);
-    let login = match &pseudonym {
-        Some(p) if p.suspended() || p.persistence_token.is_empty() => {
-            return Err(Fallback("session_token pseudonym state"));
+    let mut sess = SessionHash::from_ctx(&req.ctx);
+    let before = sess.entries.clone();
+    let mut return_to = None;
+    if let Some(p) = &pseudonym {
+        if current != Some(p.id) {
+            return_to = sess.delete("return_to").filter(|v| *v != SessionVal::Nil);
+            sess.reset_saving_keys(&["oauth2"]);
+            // Authlogic's `validate_magic_states`: `save!` raises on a
+            // pseudonym that isn't active, after the session was reset
+            if p.suspended() {
+                let raised = Fallback::raised(
+                    "Authlogic::Session::Existence::SessionInvalidError",
+                    "Your session is invalid and has the following errors: Your account is not active".into(),
+                );
+                return raise_here(req, parts, sess, raised).await;
+            }
+            canvas_db::pseudonyms::record_session_login(pool, p.id, req.ctx.clock.now_naive()).await?;
+            sess.set_str("pseudonym_credentials", &p.persistence_token);
+            sess.set_i64("pseudonym_credentials_id", p.id);
+            if token.used_remember_me_token == Some(true) {
+                sess.set("used_remember_me_token", SessionVal::Bool(true));
+            }
         }
-        Some(p) if current != Some(p.id) => Some(p),
-        _ => None,
-    };
-    let become_user = match (&pseudonym, token.current_user_id) {
-        (Some(p), Some(target_raw)) => {
-            let target = canvas_db::users::find(pool, local(target_raw))
-                .await?
-                .ok_or(Fallback("session_token target not found"))?;
-            crate::auth::can_masquerade(&req.ctx, target.id, p.user_id)
-                .await?
-                .then_some(target_raw)
-        }
-        _ => None,
-    };
-    let (return_to, has_oauth2, cookie) = match login {
-        Some(p) => {
-            let mut sid = [0u8; 16];
-            getrandom::fill(&mut sid).map_err(|_| Fallback("session id"))?;
-            let mut iv = [0u8; 16];
-            getrandom::fill(&mut iv).map_err(|_| Fallback("session iv"))?;
-            token_login_cookie(
-                key,
-                raw_cookie,
-                now,
-                req.ctx.session_expire_after,
-                p,
-                token.used_remember_me_token == Some(true),
-                become_user,
-                sid,
-                iv,
-            )
-            .ok_or(Fallback("session_token session cookie"))?
-        }
-        None => {
-            let cookie = match become_user {
-                Some(uid) => {
-                    let mut iv = [0u8; 16];
-                    getrandom::fill(&mut iv).map_err(|_| Fallback("session iv"))?;
-                    Some(
-                        token_become_cookie(key, raw_cookie, now, req.ctx.session_expire_after, uid, iv)
-                            .ok_or(Fallback("session_token session cookie"))?,
-                    )
-                }
-                None => None,
+        if let Some(target_raw) = token.current_user_id {
+            // `User.find` raises `RecordNotFound` with the new session in place
+            let Some(target) = canvas_db::users::find(pool, local(target_raw)).await? else {
+                let res = if req.ctx.api {
+                    crate::api::ApiError::NotFound.render(crate::api::Encoding::from_headers(&parts.headers))
+                } else {
+                    crate::page::error_pages::not_found_page(req, &parts.headers, None).await?
+                };
+                return Ok(Some(rescued_with_session(req, res, sess, Some(SessionVal::Nil))));
             };
-            (
-                None,
-                raw_cookie.and_then(|c| read(key, c, now)).filter(|s| s.has_oauth2).map(|s| s.oauth2_oob),
-                cookie,
-            )
+            if crate::auth::can_masquerade(&req.ctx, target.id, p.user_id).await? {
+                sess.set_i64("become_user_id", target_raw);
+            }
         }
+        if let Some(consent) = token.consent_from_mobile {
+            sess.set("is_mobile_webview", SessionVal::Bool(true));
+            sess.set("mobile_cookie_consent", SessionVal::Bool(consent));
+        }
+    }
+    let base = req.base_url();
+    let location: Result<Vec<u8>, Fallback> = async {
+        let location: Vec<u8> = if let Some(rt) = return_to {
+            // `redirect_to return_to` (Canvas leaves `raise_on_open_redirects` off)
+            let SessionVal::Str(bytes, _) = rt else {
+                return Err(Fallback::raised("NoMethodError", format!("undefined method 'to_model' for {}", session_receiver(&rt))));
+            };
+            let url = String::from_utf8_lossy(&bytes);
+            crate::redirect::location(&base, &url).into_bytes()
+        } else if let Some(oauth2) = sess.get("oauth2").filter(|v| **v != SessionVal::Nil).cloned() {
+            let Some(p) = &pseudonym else {
+                return Err(Fallback::nil_method("user"));
+            };
+            crate::routes::auth::oauth2::confirmation_redirect_after_login(&req.ctx, &mut sess, &oauth2, p.user_id, &base)
+                .await?
+                .into_bytes()
+        } else {
+            remove_query_params(&format!("{base}{}", req.fullpath), "session_token")?.into_bytes()
+        };
+        // `_compute_redirect_to_location` drops NUL, CR and LF; what's left
+        // must be a header value
+        let location: Vec<u8> = location.into_iter().filter(|b| !matches!(b, 0 | b'\r' | b'\n')).collect();
+        if location.iter().any(|b| matches!(b, 0..=8 | 0x0a..=0x1f)) {
+            return Err(Fallback::raised(
+                "ActionController::Redirecting::UnsafeRedirectError",
+                format!(
+                    "The redirect URL {} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6",
+                    String::from_utf8_lossy(&location)
+                ),
+            ));
+        }
+        Ok(location)
+    }
+    .await;
+    // a raise from here on renders on this request, with the new session:
+    // the exception page's own filters would run this one again
+    let location = match location {
+        Ok(l) => l,
+        Err(f) if f.0 == Fallback::RAISED.0 => return raise_here(req, parts, sess, f).await,
+        Err(f) => return Err(f),
     };
-    let location = if let Some(rt) = return_to {
-        if !(rt.starts_with('/') || rt.starts_with(&req.base_url())) {
-            return Err(Fallback("session_token return_to"));
+    let mut res = crate::redirect::found("");
+    match axum::http::HeaderValue::from_bytes(&location) {
+        Ok(v) => {
+            res.headers_mut().insert(axum::http::header::LOCATION, v);
         }
-        rt
-    } else if let Some(oob) = has_oauth2 {
-        // `Canvas::OAuth::Provider.confirmation_redirect`: an out-of-band
-        // redirect is never authorized already, so it asks for confirmation
-        if !oob {
-            return Err(Fallback("session_token oauth2 confirmation"));
-        }
-        format!("{}/login/oauth2/confirm", req.base_url())
-    } else {
-        let query = req.fullpath.split_once('?').map_or("", |(_, q)| q);
-        let rest = remove_query_param(query, "session_token").ok_or(Fallback("session_token query"))?;
-        match rest {
-            Some(q) => format!("{}{}?{q}", req.base_url(), req.path),
-            None => format!("{}{}", req.base_url(), req.path),
-        }
-    };
-    let mut res = crate::redirect::found(&location);
-    if let Some(c) = cookie {
-        res.headers_mut().append(
-            axum::http::header::SET_COOKIE,
-            axum::http::HeaderValue::from_str(&c).map_err(|_| Fallback("session cookie"))?,
-        );
+        // DEL: Rack sends it, the header type can't hold it
+        Err(_) => return raise_here(req, parts, sess, Fallback::raised("ArgumentError", "invalid header value".into())).await,
+    }
+    if sess.entries != before {
+        let cookie = sess.to_set_cookie(&req.ctx.app.cookie_key, req.ctx.clock.now().timestamp());
+        res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
+    } else if req.ctx.session.is_none()
+        && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+    {
+        // a new session never written has no id to log
+        rc.forget_session_id();
     }
     res.extensions_mut().insert(crate::page::FlashSwept);
     Ok(Some(res))
 }
 
-/// Whether an `oauth2` session hash's `redirect_uri` is the out-of-band URI.
+/// The noted raise rendered on this request (the exception page's own
+/// filters would run `initiate_session_from_token` again), with `sess`
+/// saved as the rescue leaves it.
+async fn raise_here(
+    req: &crate::page::Req,
+    parts: &axum::http::request::Parts,
+    sess: crate::routes::auth::session_cookie::SessionHash,
+    raised: crate::api::Fallback,
+) -> Result<Option<axum::response::Response>, crate::api::Fallback> {
+    let res = match crate::after_write::page_raise(parts).filter(|_| !parts.uri.path().starts_with("/api/")) {
+        Some(raise) => crate::page::error_pages::committed_error(req.ctx.clone(), parts, &[], raise).await?,
+        None if raised.0 == crate::api::Fallback::RAISED.0 => {
+            crate::after_write::respond(&req.ctx.app, parts, axum::body::Body::empty()).await
+        }
+        None => return Err(raised),
+    };
+    Ok(Some(rescued_with_session(req, res, sess, None)))
+}
+
+/// How Ruby's `NoMethodError` names a session value.
+fn session_receiver(v: &crate::routes::auth::session_cookie::SessionVal) -> &'static str {
+    use crate::routes::auth::session_cookie::SessionVal;
+    match v {
+        SessionVal::Nil => "nil",
+        SessionVal::Bool(true) => "true",
+        SessionVal::Bool(false) => "false",
+        SessionVal::Int(_) => "an instance of Integer",
+        SessionVal::Str(..) => "an instance of String",
+        SessionVal::Symbol(_) => "an instance of Symbol",
+        SessionVal::Array(_) => "an instance of Array",
+        SessionVal::Hash(..) => "an instance of Hash",
+        SessionVal::Time(..) => "an instance of Time",
+    }
+}
+
+/// The rescue page for an exception `initiate_session_from_token` raised
+/// after it changed the session: Rails renders the page for the user it
+/// loaded first, and the response stores the changed session with the
+/// rescue's `last_error_id` (`Some`: the value the rescue sets itself).
+fn rescued_with_session(
+    req: &crate::page::Req,
+    mut res: axum::response::Response,
+    mut sess: crate::routes::auth::session_cookie::SessionHash,
+    last_error_id: Option<crate::routes::auth::session_cookie::SessionVal>,
+) -> axum::response::Response {
+    use crate::routes::auth::session_cookie::SessionHash;
+    use axum::http::header::{COOKIE as COOKIE_HEADER, SET_COOKIE};
+    let key = &req.ctx.app.cookie_key;
+    let now = req.ctx.clock.now().timestamp();
+    let cookies: Vec<axum::http::HeaderValue> = res.headers().get_all(SET_COOKIE).iter().cloned().collect();
+    res.headers_mut().remove(SET_COOKIE);
+    let mut from_rescue = None;
+    for c in cookies {
+        let Some(raw) = c.to_str().ok().and_then(|v| v.split(';').next()).and_then(|v| v.strip_prefix(&format!("{COOKIE}=")))
+        else {
+            res.headers_mut().append(SET_COOKIE, c);
+            continue;
+        };
+        let mut h = axum::http::HeaderMap::new();
+        if let Ok(v) = axum::http::HeaderValue::from_str(&format!("{COOKIE}={raw}")) {
+            h.insert(COOKIE_HEADER, v);
+        }
+        from_rescue = SessionHash::from_headers_with_expiry(key, &h, now, req.ctx.session_expire_after).get("last_error_id").cloned();
+    }
+    if let Some(id) = last_error_id.or(from_rescue) {
+        sess.set("last_error_id", id);
+    }
+    sess.delete("flash");
+    res.headers_mut().append(SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    res
+}
+
+/// `remove_query_params(url, name)`: `URI.parse(url)`, then the query
+/// through `Rack::Utils.parse_query` minus `name` and back through
+/// `build_query`; no query left drops the `?`.
+fn remove_query_params(url: &str, name: &str) -> Result<String, crate::api::Fallback> {
+    use crate::api::Fallback;
+    let (head, query) = match url.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (url, None),
+    };
+    // Ruby 3.4's RFC 3986 parser: the path takes only its own characters,
+    // the query almost anything ASCII
+    let path = head.splitn(4, '/').nth(3).unwrap_or("");
+    let path_ok = {
+        let b = path.as_bytes();
+        let mut i = 0;
+        let mut ok = true;
+        while i < b.len() {
+            match b[i] {
+                b'%' if b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) => i += 2,
+                b'!' | b'$' | b'&'..=b'.' | b'0'..=b';' | b'=' | b'@'..=b'Z' | b'_' | b'a'..=b'z' | b'~' | b'/' => {}
+                _ => ok = false,
+            }
+            i += 1;
+        }
+        ok
+    };
+    if !url.is_ascii() {
+        return Err(Fallback::raised("URI::InvalidURIError", format!("URI must be ascii only {}", crate::api::raised::ruby_inspect_str(url))));
+    }
+    if !path_ok {
+        return Err(Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {}", crate::api::raised::ruby_inspect_str(url))));
+    }
+    let Some(query) = query else { return Ok(url.to_string()) };
+    // `parse_query`: `&` (and the spaces after it) separates, `+` and
+    // `%XX` decode, a repeated key gathers its values in first-seen order
+    let unescape = |s: &str| -> Result<Vec<u8>, Fallback> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'+' => out.push(b' '),
+                b'%' => {
+                    let hex = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok().filter(|_| h.bytes().all(|c| c.is_ascii_hexdigit())));
+                    let Some(v) = hex else {
+                        return Err(Fallback::raised("ArgumentError", format!("invalid %-encoding ({s})")));
+                    };
+                    out.push(v);
+                    i += 2;
+                }
+                c => out.push(c),
+            }
+            i += 1;
+        }
+        Ok(out)
+    };
+    let mut params: Vec<(Vec<u8>, Vec<Option<Vec<u8>>>)> = Vec::new();
+    for pair in query.split('&') {
+        let pair = pair.trim_start_matches(' ');
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (unescape(k)?, Some(unescape(v)?)),
+            None => (unescape(pair)?, None),
+        };
+        match params.iter_mut().find(|(key, _)| *key == k) {
+            Some((_, values)) => values.push(v),
+            None => params.push((k, vec![v])),
+        }
+    }
+    params.retain(|(k, _)| k != name.as_bytes());
+    if params.is_empty() {
+        return Ok(head.to_string());
+    }
+    // `escape`: `URI.encode_www_form_component` of the bytes
+    let escape = |b: &[u8]| -> String {
+        b.iter()
+            .map(|&c| match c {
+                b' ' => "+".to_string(),
+                b'*' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z' => (c as char).to_string(),
+                c => format!("%{c:02X}"),
+            })
+            .collect()
+    };
+    let built: Vec<String> = params
+        .iter()
+        .flat_map(|(k, values)| {
+            values.iter().map(move |v| match v {
+                Some(v) => format!("{}={}", escape(k), escape(v)),
+                None => escape(k),
+            })
+        })
+        .collect();
+    Ok(format!("{head}?{}", built.join("&")))
+}
+
+
 fn oauth2_oob(v: &Value) -> bool {
     let Value::Hash(h) = v else { return false };
     h.entries.iter().any(|(k, v)| {
@@ -782,119 +978,6 @@ fn oauth2_oob(v: &Value) -> bool {
         };
         key == b"redirect_uri" && matches!(v, Value::Str(s) if s.bytes == b"urn:ietf:wg:oauth:2.0:oob")
     })
-}
-
-/// `remove_query_params(url, name)`: `Rack::Utils.parse_query` minus `name`,
-/// rebuilt by `build_query` (form encoding). `None` inside: no query left.
-/// The outer `None` is a query the port doesn't rebuild (repeated keys).
-fn remove_query_param(query: &str, name: &str) -> Option<Option<String>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = form_urlencoded::Serializer::new(String::new());
-    let mut any = false;
-    for (k, v) in form_urlencoded::parse(query.replace(';', "&").as_bytes()) {
-        if !seen.insert(k.to_string()) {
-            return None;
-        }
-        if k != name {
-            out.append_pair(&k, &v);
-            any = true;
-        }
-    }
-    Some(any.then(|| out.finish()))
-}
-
-/// The session `initiate_session_from_token` leaves: `return_to` taken out,
-/// `reset_session_saving_keys(:oauth2)`, then the pseudonym's credentials.
-/// Returns (return_to, kept an oauth2 entry, Set-Cookie value).
-#[allow(clippy::too_many_arguments)]
-fn token_login_cookie(
-    key: &CookieKey,
-    raw_cookie: Option<&str>,
-    now: i64,
-    expire_after: i64,
-    p: &canvas_db::pseudonyms::Pseudonym,
-    remember: bool,
-    become_user_id: Option<i64>,
-    sid: [u8; 16],
-    iv: [u8; 16],
-) -> Option<(Option<String>, Option<bool>, Option<String>)> {
-    let old: Vec<(Value, Value)> = match raw_cookie {
-        Some(raw) => {
-            let opened = key.open(&rack_unescape(raw)?).ok()?;
-            if opened.timestamp.is_none_or(|ts| now > i64::from(ts).saturating_add(expire_after)) {
-                vec![]
-            } else {
-                match marshal::decode(&opened.plain).ok()? {
-                    Value::Hash(h) => h.entries.clone(),
-                    _ => return None,
-                }
-            }
-        }
-        None => vec![],
-    };
-    let get = |name: &str| {
-        old.iter()
-            .find(|(k, _)| matches!(k, Value::Str(s) if s.bytes == name.as_bytes()))
-            .map(|(_, v)| v.clone())
-    };
-    let return_to = match get("return_to") {
-        None | Some(Value::Nil) => None,
-        Some(Value::Str(s)) => Some(String::from_utf8(s.bytes.clone()).ok()?),
-        Some(_) => return None,
-    };
-    let text = |s: &str| Value::Str(std::rc::Rc::new(marshal::RString { bytes: s.as_bytes().to_vec(), encoding: marshal::Encoding::Utf8 }));
-    let sid_hex: String = sid.iter().map(|b| format!("{b:02x}")).collect();
-    let mut entries = vec![];
-    let oauth2 = get("oauth2").filter(|v| *v != Value::Nil);
-    let has_oauth2 = oauth2.as_ref().map(oauth2_oob);
-    if let Some(v) = oauth2 {
-        entries.push((text("oauth2"), v));
-    }
-    entries.push((text("session_id"), text(&sid_hex)));
-    entries.push((text("pseudonym_credentials"), text(&p.persistence_token)));
-    entries.push((text("pseudonym_credentials_id"), Value::int(p.id)));
-    if remember {
-        entries.push((text("used_remember_me_token"), Value::Bool(true)));
-    }
-    if let Some(uid) = become_user_id {
-        entries.push((text("become_user_id"), Value::int(uid)));
-    }
-    let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
-    let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
-    let cookie = set_cookie(&sealed);
-    Some((return_to, has_oauth2, Some(cookie)))
-}
-
-/// Update `session[:become_user_id]` on an existing session when `session_token`
-/// matches the already logged-in pseudonym.
-fn token_become_cookie(
-    key: &CookieKey,
-    raw_cookie: Option<&str>,
-    now: i64,
-    expire_after: i64,
-    become_user_id: i64,
-    iv: [u8; 16],
-) -> Option<String> {
-    let mut entries: Vec<(Value, Value)> = match raw_cookie {
-        Some(raw) => {
-            let opened = key.open(&rack_unescape(raw)?).ok()?;
-            if opened.timestamp.is_none_or(|ts| now > i64::from(ts).saturating_add(expire_after)) {
-                vec![]
-            } else {
-                match marshal::decode(&opened.plain).ok()? {
-                    Value::Hash(h) => h.entries.clone(),
-                    _ => return None,
-                }
-            }
-        }
-        None => vec![],
-    };
-    let text = |s: &str| Value::Str(std::rc::Rc::new(marshal::RString { bytes: s.as_bytes().to_vec(), encoding: marshal::Encoding::Utf8 }));
-    entries.retain(|(k, _)| !matches!(k, Value::Str(s) if s.bytes == b"become_user_id"));
-    entries.push((text("become_user_id"), Value::int(become_user_id)));
-    let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
-    let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
-    Some(set_cookie(&sealed))
 }
 
 #[cfg(test)]

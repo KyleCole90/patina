@@ -82,3 +82,26 @@ pub async fn touch_last_request_at(
         .await
         .map(|_| ())
 }
+
+/// `PseudonymSession.create!(pseudonym)`'s save: the record save always
+/// stamps `updated_at`; Authlogic moves a `last_request_at` older than its
+/// 10-minute threshold (or NULL) to `now`.
+// write-safety: Rails' rerun finds the row fresh and skips its own
+pub async fn record_session_login(
+    pool: &PgPool,
+    id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.pseudonyms
+         SET last_request_at = CASE WHEN last_request_at IS NULL OR last_request_at < $2 - interval '10 minutes'
+                                    THEN $2 ELSE last_request_at END,
+             updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}

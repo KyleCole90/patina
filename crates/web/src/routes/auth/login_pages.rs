@@ -298,9 +298,8 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     }
     let params = Params::from_query(parts.uri.query().unwrap_or(""));
     if params.get("session_token").is_some() {
-        let cookie = super::session_cookie::cookie_raw(&parts.headers, crate::session::COOKIE).map(str::to_string);
         let r = crate::page::Req::from_parts(ctx.clone(), &parts);
-        if let Some(res) = crate::session::initiate_session_from_token(&r, cookie.as_deref()).await? {
+        if let Some(res) = crate::session::initiate_session_from_token(&r, &parts).await? {
             return Ok(res);
         }
     }

@@ -142,6 +142,9 @@ async fn forward_parts_inner(app: &AppState, mut parts: Parts, body: Body, why: 
     if why == crate::api::Fallback::TEMPLATE_ERROR.0 {
         return Box::pin(crate::page::error_pages::raised(app, parts, body, false)).await;
     }
+    if why == crate::api::Fallback::METHOD_OVERRIDE.0 {
+        return Box::pin(crate::api::method_override(app, parts, body)).await;
+    }
     if let Some(why) = crate::page::error_pages::rescued(why) {
         return Box::pin(crate::page::error_pages::rescue(app, parts, body, why)).await;
     }

@@ -7,12 +7,10 @@ use indexmap::IndexMap;
 
 use super::paginate::ruby_to_i;
 
-/// `Rack::Utils.param_depth_limit`: deeper keys raise `ParamsTooDeepError`.
-const DEPTH_LIMIT: usize = 32;
+/// `ActionDispatch::ParamBuilder`'s depth limit: deeper keys raise `ParamsTooDeepError`.
+const DEPTH_LIMIT: usize = 100;
 /// `RACK_QUERY_PARSER_PARAMS_LIMIT`'s default: more pairs raise `QueryLimitError`.
 const PARAMS_LIMIT: usize = 4096;
-/// `JSON.parse`'s `max_nesting`.
-const JSON_DEPTH_LIMIT: usize = 100;
 
 type Hash = IndexMap<String, Param>;
 
@@ -193,9 +191,8 @@ impl Params {
 
     /// Adds a JSON object body.
     pub fn with_json(self, body: serde_json::Map<String, serde_json::Value>) -> Params {
-        let ok = 1 + body.values().map(nesting).max().unwrap_or(0) <= JSON_DEPTH_LIMIT;
         let tree = body.into_iter().map(|(k, v)| (k, Param::from_json(v))).collect();
-        self.under(tree, ok)
+        self.under(tree, true)
     }
 
     /// `request_parameters.merge(query_parameters)`: a query key replaces
@@ -546,14 +543,6 @@ fn hash_has_key(hash: &Hash, key: &str) -> bool {
 }
 
 /// How many arrays and objects `v` nests, itself included.
-fn nesting(v: &serde_json::Value) -> usize {
-    match v {
-        serde_json::Value::Array(a) => 1 + a.iter().map(nesting).max().unwrap_or(0),
-        serde_json::Value::Object(o) => 1 + o.values().map(nesting).max().unwrap_or(0),
-        _ => 0,
-    }
-}
-
 /// `CGI.escape`.
 pub fn cgi_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -649,34 +638,25 @@ mod tests {
 
     #[test]
     fn enforces_racks_limits() {
-        // depth: 32 named levels parse, 33 raise ParamsTooDeepError
-        assert!(!Params::from_query(&deep(32)).malformed());
-        assert!(Params::from_query(&deep(33)).malformed());
+        // depth (Rails 8's ParamBuilder, measured): 100 named levels parse,
+        // 101 raise ParamsTooDeepError
+        assert!(!Params::from_query(&deep(100)).malformed());
+        assert!(Params::from_query(&deep(101)).malformed());
         assert!(Params::from_query("").with_form(deep(10_000).as_bytes()).malformed());
-        // `[]` levels count as Rack counts them (measured on Rack 3): it
-        // takes two per call, so 63 parse and 64 raise
+        // `[]` takes two levels per call: 199 parse and 200 raise
         let lists = |n: usize| format!("a{}=1", "[]".repeat(n));
-        assert!(!Params::from_query(&lists(63)).malformed());
-        assert!(Params::from_query(&lists(64)).malformed());
+        assert!(!Params::from_query(&lists(199)).malformed());
+        assert!(Params::from_query(&lists(200)).malformed());
         assert!(Params::from_query("").with_form(lists(5_000).as_bytes()).malformed());
-        let mixed = |n: usize| format!("a{}[][c]=1", "[b]".repeat(n));
-        assert!(!Params::from_query(&mixed(30)).malformed());
-        assert!(Params::from_query(&mixed(31)).malformed());
+        let mixed = |n: usize| format!("a{}=1", "[][b]".repeat(n));
+        assert!(!Params::from_query(&mixed(99)).malformed());
+        assert!(Params::from_query(&mixed(100)).malformed());
         // count: 4096 pairs parse, 4097 raise QueryLimitError
         let wide = |n: usize| (0..n).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("&");
         let p = Params::from_query(&wide(4096));
         assert!(!p.malformed() && p.get("k4095") == Some("v"));
         assert!(Params::from_query(&wide(4097)).malformed());
         assert!(Params::from_query("").with_form(wide(200_000).as_bytes()).malformed());
-        // JSON: 100 levels parse, 101 is past JSON.parse's max_nesting
-        let nested = |n: usize| {
-            let v: serde_json::Value = serde_json::from_str(&format!("{}1{}", "[".repeat(n - 1), "]".repeat(n - 1))).unwrap();
-            let mut m = serde_json::Map::new();
-            m.insert("a".into(), v);
-            Params::from_query("").with_json(m)
-        };
-        assert!(!nested(100).malformed());
-        assert!(nested(101).malformed());
     }
 }
 

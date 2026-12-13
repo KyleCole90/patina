@@ -116,16 +116,16 @@ impl Fallback {
         Fallback::UNKNOWN_FORMAT
     }
 
-    /// `Rack::MethodOverride`'s verbs: a `POST` with any other `_method`
-    /// (or none) stays a `POST`.
-    pub fn method_override_or_no_route(method: Option<&str>) -> Fallback {
-        match method.map(str::to_ascii_uppercase).as_deref() {
-            None => Fallback::NO_ROUTE,
-            Some("GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "LINK" | "UNLINK") => {
-                Fallback("POST with an unhandled _method")
-            }
-            Some(_) => Fallback::NO_ROUTE,
-        }
+    /// A `POST` that `Rack::MethodOverride` turns into another verb before
+    /// routing, which this handler doesn't serve: [`method_override`]
+    /// routes it again as that verb.
+    pub const METHOD_OVERRIDE: Fallback = Fallback("POST with an unhandled _method");
+
+    /// A `POST` this route doesn't take: [`method_override`] reads
+    /// `Rack::MethodOverride`'s verb from the request itself (`_method` or
+    /// `X-HTTP-Method-Override`) and re-routes, else answers Rails' 404.
+    pub fn method_override_or_no_route(_method: Option<&str>) -> Fallback {
+        Fallback::METHOD_OVERRIDE
     }
 
     /// `render status: :not_found, template: "shared/errors/404_message"`
@@ -254,6 +254,89 @@ pub(crate) fn committed_exception(
     let mut response = axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     response.extensions_mut().insert(CommittedException { class: error.class, message: error.message, method });
     response
+}
+
+/// `Rack::MethodOverride::HTTP_METHODS`.
+const RACK_METHODS: [&str; 9] = ["GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS", "PATCH", "LINK", "UNLINK"];
+
+/// `Rack::MethodOverride#method_override` on a `POST`: the form body's
+/// `_method` (`req.POST`, read only for form and multipart bodies, or a
+/// `POST` without a content type), else `X-HTTP-Method-Override`, if it
+/// names one of [`RACK_METHODS`].
+fn rack_method_override(parts: &Parts, body: &[u8]) -> Option<axum::http::Method> {
+    if parts.method != axum::http::Method::POST {
+        return None;
+    }
+    let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let media = ct.map(|c| c.split([';', ',']).next().unwrap_or("").trim().to_ascii_lowercase());
+    let form = Params::from_query("");
+    let param = match media.as_deref() {
+        None | Some("application/x-www-form-urlencoded") => form.with_form(body).get("_method").map(str::to_string),
+        // a body Rack can't parse (`EOFError`) reads as no `_method`
+        Some("multipart/form-data" | "multipart/related" | "multipart/mixed") => {
+            form.with_multipart(ct.unwrap_or(""), body).and_then(|p| p.get("_method").map(str::to_string))
+        }
+        Some(_) => None,
+    };
+    let verb = param
+        .or_else(|| parts.headers.get("x-http-method-override").and_then(|v| v.to_str().ok()).map(str::to_string))?
+        .to_ascii_uppercase();
+    RACK_METHODS.contains(&verb.as_str()).then(|| verb.parse().ok()).flatten()
+}
+
+/// Marks a request [`method_override`] routed again, so it isn't twice.
+#[derive(Clone)]
+struct Rerouted;
+
+/// [`Fallback::METHOD_OVERRIDE`]: the request as `Rack::MethodOverride`
+/// hands it to the router, under its new verb. A verb no Rails route
+/// takes at this path is the router's 404.
+pub(crate) async fn method_override(app: &AppState, mut parts: Parts, body: Body) -> Response {
+    static TABLE: std::sync::OnceLock<axum::Router> = std::sync::OnceLock::new();
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let verb = rack_method_override(&parts, &bytes).filter(|_| parts.extensions.get::<Rerouted>().is_none());
+    // Rack's verbs Rails' `HTTP_METHODS` lacks: `UnknownHttpMethod`, a 405 page
+    if verb.as_ref().is_some_and(|v| matches!(v.as_str(), "LINK" | "UNLINK")) {
+        return proxy::forward_parts(app, parts, Body::from(bytes), "_method Rails' router refuses").await;
+    }
+    let verb = verb
+        .filter(|v| crate::route_actions::find(v.as_str(), parts.uri.path()).is_some());
+    let Some(verb) = verb else {
+        return proxy::forward_parts(app, parts, Body::from(bytes), Fallback::NO_ROUTE.0).await;
+    };
+    parts.method = verb;
+    // a fresh match: axum appends a second route's path params to the first's
+    let mut fresh = axum::http::Extensions::new();
+    fn keep<T: Clone + Send + Sync + 'static>(from: &axum::http::Extensions, to: &mut axum::http::Extensions) {
+        if let Some(v) = from.get::<T>() {
+            to.insert(v.clone());
+        }
+    }
+    let from = &parts.extensions;
+    keep::<crate::request_context::RequestContext>(from, &mut fresh);
+    keep::<crate::activity::ActivitySlot>(from, &mut fresh);
+    keep::<crate::session_sync::UserIdSlot>(from, &mut fresh);
+    keep::<crate::throttle::Reservation>(from, &mut fresh);
+    keep::<axum::extract::ConnectInfo<std::net::SocketAddr>>(from, &mut fresh);
+    fresh.insert(Rerouted);
+    parts.extensions = fresh;
+    let router = TABLE.get_or_init(|| crate::routes::table().fallback(proxy::unmatched).with_state(app.clone()));
+    call_service(router.clone(), Request::from_parts(parts, Body::from(bytes))).await
+}
+
+async fn call_service<S>(mut svc: S, req: Request) -> Response
+where
+    S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+{
+    if let Err(never) = std::future::poll_fn(|cx| svc.poll_ready(cx)).await {
+        match never {}
+    }
+    match svc.call(req).await {
+        Ok(res) => res,
+        Err(never) => match never {},
+    }
 }
 
 /// Bodies the API reads are small; larger ones go to Rails untouched.
@@ -427,7 +510,12 @@ where
     let Ok(bytes) = to_bytes(body, limit).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
-    let params = parse_params(&parts, &bytes, json);
+    let params = match parse_params(&parts, &bytes, json) {
+        Ok(p) => Ok(p),
+        Err(BodyFault::Unported(f)) => Err(f),
+        Err(BodyFault::ParseError(message)) => return parse_error(&app, parts, message).await,
+        Err(BodyFault::Failsafe) => return failsafe(),
+    };
     run_parsed(app, parts, bytes, original, params, check_csrf, handler).await
 }
 
@@ -448,9 +536,7 @@ where
 {
     let outcome = match params {
         Ok(params) => {
-            if params.get("session_token").is_some() {
-                Err(Fallback("initiate_session_from_token"))
-            } else {
+            {
                 match Ctx::build_with_params(&app, &parts, Some(&params)).await {
                     Ok(ctx) => {
                         // `add_interaction_seconds` reads these after the action
@@ -464,6 +550,8 @@ where
                                 // on every HTTP method (GET, POST, PUT, PATCH, DELETE).
                                 if c.ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
                                     crate::routes::auth::otp::pending_otp(&c.ctx, &parts).await
+                                } else if let Some(res) = session_from_token(&c, &parts).await {
+                                    res
                                 } else {
                                     match (handler(c).await, anonymous) {
                                         (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, parts.uri.path(), res).await,
@@ -495,6 +583,16 @@ where
     }
 }
 
+/// `initiate_session_from_token`, which runs for every action: a valid
+/// `session_token` param logs its pseudonym in and redirects. `None`: no
+/// token, or one Rails only reports, and the action runs.
+async fn session_from_token(c: &Call, parts: &Parts) -> Option<Result<Response, Fallback>> {
+    c.params.get("session_token")?;
+    let mut req = crate::page::Req::from_parts(c.ctx.clone(), parts);
+    req.params = c.params.clone();
+    crate::session::initiate_session_from_token(&req, parts).await.transpose()
+}
+
 pub(crate) async fn finish_committed(
     app: &AppState,
     mut parts: Parts,
@@ -521,32 +619,131 @@ pub(crate) async fn finish_committed(
     proxy::raised_after_write(app, parts, Body::from(bytes), raised).await
 }
 
-fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Fallback> {
+/// Why [`parse_params`] stopped.
+enum BodyFault {
+    Unported(Fallback),
+    /// `ActionDispatch::Http::Parameters::ParseError` with this message.
+    ParseError(String),
+    /// Rack raised in a middleware that reads `params`, before Rails'
+    /// exception handling: `ShowExceptions`' failsafe answer.
+    Failsafe,
+}
+
+/// Rails' failsafe response, for an error raised outside the app's rescue.
+pub(crate) fn failsafe() -> Response {
+    let mut res = (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        concat!(
+            "500 Internal Server Error\nIf you are the administrator of this website, then please read ",
+            "this web application's log file and/or the web server's log file to find out what went wrong."
+        ),
+    )
+        .into_response();
+    // raised above `Rack::ETag`, so no Cache-Control
+    res.extensions_mut().insert(crate::conditional::OutsideEtag);
+    res
+}
+
+/// The media types Rails' parameter parsers read as JSON: `Mime[:json]`
+/// and its synonyms, and the two LTI types `config/initializers/mime_types.rb`
+/// gives the JSON parser.
+const JSON_MEDIA: [&str; 5] = [
+    "application/json",
+    "text/x-json",
+    "application/jsonrequest",
+    "application/vnd.ims.lis.v2.lineitem+json",
+    "application/vnd.ims.lis.v1.score+json",
+];
+
+fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, BodyFault> {
     let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    // `request.content_mime_type` and Rack's `media_type`
+    let media = content_type.map(|c| c.split([';', ',']).next().unwrap_or("").trim().to_ascii_lowercase());
+    let mut data = None;
     if !body.is_empty() {
-        let content_type = h("content-type").unwrap_or("");
-        if content_type.starts_with("application/x-www-form-urlencoded") {
-            params = params.with_form(body);
-        } else if json != BodyKind::Form && content_type.starts_with("application/json") {
-            match serde_json::from_slice(body) {
-                Ok(serde_json::Value::Object(map)) => params = params.with_json(map),
-                // `{ _json: data }` (`ActionDispatch::Request#parse_formatted_parameters`)
-                Ok(other) if json == BodyKind::JsonAny => {
-                    params = params.with_json(serde_json::Map::from_iter([("_json".to_string(), other)]))
-                }
-                _ => return Err(Fallback("JSON body that isn't an object")),
+        match media.as_deref() {
+            Some(m) if JSON_MEDIA.contains(&m) => data = Some(()),
+            // `form_data?` also takes a POST without a content type
+            None if parts.method == axum::http::Method::POST => params = params.with_form(body),
+            Some("application/x-www-form-urlencoded") => params = params.with_form(body),
+            Some("multipart/form-data" | "multipart/related" | "multipart/mixed") => {
+                let ct = content_type.unwrap_or("");
+                params = match params.with_multipart(ct, body) {
+                    Some(p) => p,
+                    // Rack's parser hits EOF looking for the first boundary
+                    None if crate::file_store::extract_boundary(ct).is_some_and(|b| {
+                        let delim = format!("--{b}");
+                        !body.windows(delim.len()).any(|w| w == delim.as_bytes())
+                    }) =>
+                    {
+                        return Err(BodyFault::Failsafe)
+                    }
+                    None => return Err(BodyFault::Unported(Fallback("multipart part Rust doesn't model"))),
+                };
             }
-        } else if content_type.starts_with("multipart/form-data") {
-            params = params.with_multipart(content_type, body).ok_or(Fallback("non-form request body"))?;
-        } else {
-            return Err(Fallback("non-form request body"));
+            // no parameter parser reads any other body
+            _ => {}
         }
     }
+    // middleware reads `request.params` (query and form) before Rails runs
     if params.malformed() {
-        return Err(Fallback("param shape Rack refuses"));
+        return Err(BodyFault::Failsafe);
+    }
+    if data.is_some() {
+        // Rails parses deeper JSON (to about 740 nested objects, then a
+        // `SystemStackError`), but serde_json stops at 128
+        if crate::api::json::nesting(body) > 120 {
+            return Err(BodyFault::Unported(Fallback("JSON nested past serde_json's limit")));
+        }
+        // `ActiveSupport::JSON.decode`; anything but a hash is `{ _json: data }`.
+        // Oj words a blank body or trailing data in ways `ruby_parse` doesn't.
+        let trailing = serde_json::from_slice::<serde_json::Value>(body)
+            .is_err_and(|e| e.to_string().starts_with("trailing characters"));
+        if trailing || body.iter().all(u8::is_ascii_whitespace) {
+            return Err(BodyFault::Unported(Fallback("JSON body Oj words its own way")));
+        }
+        let data = crate::api::json::ruby_parse(body).map_err(|e| {
+            let detail = format!("Error occurred while parsing request parameters caused by {}", e.message);
+            BodyFault::ParseError(format!("{detail} caused by {detail}"))
+        })?;
+        // a form-only handler reads params as text, not JSON's types
+        if json == BodyKind::Form {
+            return Err(BodyFault::Unported(Fallback("non-form request body")));
+        }
+        params = match data {
+            serde_json::Value::Object(map) => params.with_json(map),
+            other => params.with_json(serde_json::Map::from_iter([("_json".to_string(), other)])),
+        };
     }
     Ok(params)
+}
+
+/// `ActionDispatch::Http::Parameters::ParseError` through `ExceptionsApp`:
+/// an `ErrorReport`, then an empty 400 (`head :bad_request` as `text/html`).
+async fn parse_error(app: &AppState, parts: Parts, message: String) -> Response {
+    let clock = crate::ctx::request_clock(app, &parts.headers);
+    let pool = app.db.default_pool();
+    if let Err(Fallback(why)) = crate::api::error_report::capture_at(
+        pool,
+        clock.now_naive(),
+        &parts,
+        "ActionDispatch::Http::Parameters::ParseError",
+        &message,
+        vec![],
+        None,
+        Some(String::new()),
+    )
+    .await
+    {
+        return proxy::forward_parts(app, parts, Body::empty(), why).await;
+    }
+    // `load_user` ran first and set the `_csrf_token` cookie
+    crate::ctx::request_csrf_token(&parts);
+    let mut res = (axum::http::StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "text/html")], "").into_response();
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
 }
 
 /// Both the header and the form token are accepted for a protected write.

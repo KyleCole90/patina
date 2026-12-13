@@ -364,17 +364,10 @@ where
     let loaded_flash = outcome.as_ref().is_ok_and(|r| r.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()));
     let outcome = match outcome {
         // `require_reacceptance_of_terms` runs before the action's own filters
-        Ok(r) if r.ctx.session.as_ref().is_some_and(|s| s.require_terms) => crate::session::terms_required(r).await,
+        Ok(r) if crate::session::requires_terms(&r, &parts.method) => crate::session::terms_required(r).await,
         // `initiate_session_from_token` runs next
         Ok(r) if r.params.get("session_token").is_some() => {
-            let raw = parts
-                .headers
-                .get_all(axum::http::header::COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(';'))
-                .find_map(|pair| pair.trim().strip_prefix(&format!("{}=", crate::session::COOKIE)).map(str::to_string));
-            match crate::session::initiate_session_from_token(&r, raw.as_deref()).await {
+            match crate::session::initiate_session_from_token(&r, &parts).await {
                 Ok(Some(res)) => Ok(res),
                 Ok(None) => handler(r).await,
                 Err(f) => Err(f),

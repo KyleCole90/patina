@@ -345,13 +345,7 @@ impl Ctx {
 
         // `load_user` starts with `masked_authenticity_token`, which re-sets
         // the `_csrf_token` cookie on every response, errors included
-        let mut csrf_token = cookie(&parts.headers, "_csrf_token")
-            .and_then(rack_unescape)
-            .and_then(|c| csrf::unmask(&c))
-            .unwrap_or_else(|| csrf::fresh(random()));
-        if let Some(slot) = parts.extensions.get::<crate::session_sync::UserIdSlot>() {
-            csrf_token = slot.csrf_token(csrf_token);
-        }
+        let csrf_token = request_csrf_token(parts);
 
         let raw_session_cookie = cookie(&parts.headers, session::COOKIE);
         let session_expire_after = if raw_session_cookie.is_some() {
@@ -764,6 +758,19 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
             let (k, v) = pair.trim().split_once('=')?;
             (k == name).then_some(v)
         })
+}
+
+/// The request's unmasked CSRF token, recorded for the response's
+/// `_csrf_token` cookie: the cookie's, or a fresh one.
+pub(crate) fn request_csrf_token(parts: &Parts) -> csrf::Raw {
+    let token = cookie(&parts.headers, "_csrf_token")
+        .and_then(rack_unescape)
+        .and_then(|c| csrf::unmask(&c))
+        .unwrap_or_else(|| csrf::fresh(random()));
+    match parts.extensions.get::<crate::session_sync::UserIdSlot>() {
+        Some(slot) => slot.csrf_token(token),
+        None => token,
+    }
 }
 
 fn random() -> [u8; csrf::TOKEN_LEN] {

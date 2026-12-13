@@ -323,42 +323,8 @@ async fn turnitin_action(call: ServiceCall, raw_tool_id: String) -> Outcome {
 }
 
 /// JSON.parse on the raw body (independent of ActionDispatch parameters).
-/// Oj's compatibility parser supplies the cause recorded by Rails for
-/// malformed request bodies. EOF points at the final byte already read.
 pub(super) fn parse_json(body: &[u8]) -> Result<serde_json::Value, crate::after_write::RubyError> {
-    serde_json::from_slice(body).map_err(|err| {
-        let json_error = |message| crate::after_write::RubyError { class: "JSON::ParserError", message };
-        if body.is_empty() {
-            return json_error("An empty string is not a valid JSON string.".into());
-        }
-        let text = String::from_utf8_lossy(body);
-        let line = err.line();
-        let mut col = err.column().max(1);
-        let trimmed = text.trim_start();
-        let mut after = "";
-        let (what, code) = if err.to_string().starts_with("trailing characters") {
-            col = text.lines().nth(line.saturating_sub(1)).unwrap_or_default().get(..col-1)
-                .unwrap_or_default().trim_end().len() + 1;
-            ("unexpected characters after the JSON document", 870)
-        } else if !trimmed.starts_with(['{', '[', '"', '-']) && !trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            col = 1;
-            ("Empty input", 1239)
-        } else if err.to_string().starts_with("key must be a string") {
-            ("unexpected character", 931)
-        } else {
-            if trimmed.starts_with('[') {
-                after = "[0]";
-            } else if let Some((prefix, _)) = text.rsplit_once(':') {
-                after = prefix.trim_end().trim_end_matches('"').rsplit('"').next().unwrap_or_default();
-            }
-            if trimmed.ends_with('}') && trimmed.trim_end_matches('}').trim_end().ends_with(':') {
-                ("expected hash value, not a hash close", 810)
-            } else {
-                ("unexpected character", 863)
-            }
-        };
-        json_error(format!("{what} (after {after}) at line {line}, column {col} [parse.c:{code}] in '{text}"))
-    })
+    crate::api::json::ruby_parse(body)
 }
 
 /// Action Dispatch parses application/json before the controller runs.

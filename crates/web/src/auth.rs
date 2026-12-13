@@ -462,7 +462,8 @@ async fn session_login(
             return Err(CtxError::VoidedSession);
         }
     }
-    if pseudonym.suspended() {
+    // Authlogic's `validate_magic_states`: only an `active?` record logs in
+    if pseudonym.workflow_state != "active" {
         return Ok(None);
     }
     if test_pseudonym.is_none() {
