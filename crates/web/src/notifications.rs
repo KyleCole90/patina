@@ -1705,7 +1705,8 @@ fn author_block(base: &str, avatar_enabled: bool, author_name: &str, avatar_url:
             Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
             Some(u) if u.starts_with('/') => format!("{base}{u}"),
             Some(u) => format!("{base}/{u}"),
-            None => String::new(),
+            // `User.avatar_fallback_url`
+            None => format!("{base}/images/messages/avatar-50.png"),
         };
         format!(
             "  <table border=\"0\" style=\"border-collapse: collapse\">\n    <tr height=\"30px\">\n      <td></td>\n    </tr>\n    <tr >\n      <td align=\"left\" width=\"50\" style=\"width: 50px\"><img style=\"border-radius: 50px; height: 50px; width: 50px;\" height=\"50\" width=\"50\" src=\"{}\" alt=\"{name}\"> </td>\n      <td width=\"10\"></td>\n      <td>\n        <table border=\"0\" style=\"font-size: 14px; color: #444444; background-color: #ffffff; font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\" valign=\"top\" align=\"left\">\n          <tr>\n            <td valign=\"bottom\" align=\"left\">\n              <b>{name}</b>\n            </td>\n          </tr>\n          <tr>\n            <td valign=\"top\" align=\"left\">\n              <a href=\"mailto:{email_esc}\">\n                {email_esc}\n              </a>\n            </td>\n          </tr>\n        </table>\n      </td>\n    </tr>\n  </table>\n",

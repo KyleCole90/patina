@@ -695,10 +695,8 @@ pub async fn existing_user_ids(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<i6
     if user_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_scalar("SELECT id FROM public.users WHERE id = ANY($1) ORDER BY id")
-        .bind(user_ids)
-        .fetch_all(pool)
-        .await
+    // `User.where(id: user_ids).each`: no ORDER BY, so Postgres' order
+    crate::notify_store::heap_order(pool, user_ids).await
 }
 
 pub async fn insert_mentions(
