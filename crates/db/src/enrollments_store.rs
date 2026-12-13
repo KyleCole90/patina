@@ -1627,24 +1627,52 @@ pub async fn has_enrollment_write_side_effects(
     .await
 }
 
-/// What `Enrollment#accept!` does beyond its own rows, due dates and scores
-/// that Rust doesn't port: observers' linked enrollments, invite-all
-/// conferences (`sync_to_invite_all_conferences`) and `add_to_favorites`.
-pub async fn has_enrollment_accept_side_effects(
-    pool: &PgPool,
-    course_id: i64,
-    user_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT
-           EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $2 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.web_conferences WHERE context_id = $1 AND context_type = 'Course')
-           OR EXISTS (SELECT 1 FROM public.favorites WHERE user_id = $2 AND context_type = 'Course')",
-    )
-    .bind(course_id)
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
+/// The date and policy lookups precede the transaction. Registration
+/// and user merge can then accept the invitation in their own transaction.
+pub struct InvitationAcceptance {
+    pub enrollment: EnrollmentRow,
+    pub state: String,
+    pub started_at: Option<NaiveDateTime>,
+    pub valid_until: Option<NaiveDateTime>,
+    pub conferences: Vec<i64>,
+}
+
+impl InvitationAcceptance {
+    pub async fn apply(&self, conn: &mut PgConnection, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+        let e = &self.enrollment;
+        update_enrollment_workflow_state(conn, e.id, "active", None, now).await?;
+        upsert_enrollment_state(conn, e.id, e.root_account_id, &self.state, self.started_at, self.valid_until, false, now).await?;
+        touch_user(conn, e.user_id, now).await?;
+        if e.kind == "StudentEnrollment" {
+            // Observer enrollments for invitations are normally already
+            // active. Never restore an explicitly deleted link.
+            let changed: Vec<(i64, i64)> = sqlx::query_as(
+                "UPDATE public.enrollments o SET workflow_state = 'active', start_at = $4, end_at = $5, updated_at = $6
+                 FROM public.user_observers u
+                 WHERE u.user_id = $1 AND u.workflow_state = 'active' AND u.root_account_id = $2
+                   AND o.associated_user_id = u.user_id AND o.user_id = u.observer_id
+                   AND o.course_section_id = $3 AND o.type = 'ObserverEnrollment' AND o.workflow_state <> 'deleted'
+                   AND (o.workflow_state <> 'active' OR o.start_at IS DISTINCT FROM $4 OR o.end_at IS DISTINCT FROM $5)
+                 RETURNING o.id, o.user_id",
+            )
+            .bind(e.user_id).bind(e.root_account_id).bind(e.course_section_id)
+            .bind(e.start_at).bind(e.end_at).bind(now)
+            .fetch_all(&mut *conn).await?;
+            for (id, user) in changed {
+                upsert_enrollment_state(conn, id, e.root_account_id, &self.state, self.started_at, self.valid_until, false, now).await?;
+                touch_user(conn, user, now).await?;
+            }
+        }
+        // Passing the same course carries no favorite over from another
+        // course. Only an accessible favorite can opt the user in.
+        carry_over_and_auto_add_favorites(conn, &[e.user_id], e.course_id, e.course_id, e.root_account_id, now).await?;
+        for &id in &self.conferences {
+            crate::groups_collab_store::upsert_conference_participant(
+                conn, id, e.user_id, "invitee", e.root_account_id, now,
+            ).await?;
+        }
+        Ok(())
+    }
 }
 
 /// What `Enrollment#reject!` does beyond its own rows that Rust doesn't port:

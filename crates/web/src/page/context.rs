@@ -420,18 +420,22 @@ impl CourseShell {
         };
         let k5_homeroom = k5_enabled && course.homeroom_course;
         let k5_subject = k5_enabled && !course.homeroom_course;
+        let links: Vec<_> = if !borderless && flags.get(ContextRef::Account(course.root_account_id), "nav_menu_links").await? {
+            canvas_db::courses_self_enroll::course_nav_menu_links(pool, id, &account_chain).await?
+                .into_iter().map(|(id, label, url, _)| Tab::menu_link(id, &label, url)).collect()
+        } else {
+            Vec::new()
+        };
         let mut tabs = if k5_homeroom {
             nav::elementary_homeroom_nav_tabs(&cf, &can)
         } else if k5_subject {
             nav::elementary_course_nav_tabs(&cf, &can)
-        } else if horizon {
-            nav::horizon_course_nav_tabs(&cf, &can)
         } else {
-            nav::course_tabs(&cf, &can)
+            nav::course_tabs_full(&cf, &can, horizon, false, false, links.clone())
         };
         // `sortable_tabs` on the settings page (K-5 subject courses build
         // their own from `course_subject_tabs`; homerooms have none)
-        let mut reorder_tabs = (!k5_enabled).then(|| nav::course_tabs_for_reordering(&cf, &can, horizon));
+        let mut reorder_tabs = (!k5_enabled).then(|| nav::course_tabs_full(&cf, &can, horizon, false, true, links));
         // NewQuizzesHelper.override_item_banks_tab replaces only an
         // existing external tab with the translated Item Banks label.
         if flags.get(ctx, "new_quizzes_native_experience").await? {
@@ -837,7 +841,13 @@ impl AccountShell {
             eportfolios_deprecated,
             tools,
         };
-        let mut tabs = nav::account_tabs(&af, &can);
+        let links = if flags.get(rootc, "nav_menu_links").await? {
+            db::account_menu_links(pool, &account_chain, false).await?.into_iter()
+                .map(|(id, label, url)| Tab::menu_link(id, &label, url)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut tabs = nav::account_tabs_with_links(&af, &can, links);
         if !quiz_tools.is_empty()
             && (!flags.get(sa, "new_quizzes_account_course_level_item_banks").await? || !flags.get(ctx, "quizzes_next").await?)
         {

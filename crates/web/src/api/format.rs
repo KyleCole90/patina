@@ -240,7 +240,7 @@ fn q_separator(s: &str) -> Option<(usize, usize)> {
 }
 
 /// `String#to_f`: the leading decimal number, 0.0 for none.
-fn ruby_to_f(s: &str) -> f64 {
+pub(crate) fn ruby_to_f(s: &str) -> f64 {
     let s = s.trim_start();
     let mut end = 0;
     let b = s.as_bytes();

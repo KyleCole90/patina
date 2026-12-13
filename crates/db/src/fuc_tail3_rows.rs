@@ -169,6 +169,18 @@ pub async fn delete_user_enrollments_and_memberships(
             .execute(&mut *conn)
             .await?;
     }
+    delete_submission_and_group_rows(conn, user_id, courses, None, now).await
+}
+
+/// User#remove_from_root_account limits membership removal to groups of
+/// the selected root. User#destroy passes no root and removes all of them.
+pub async fn delete_submission_and_group_rows(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+    courses: Vec<i64>,
+    root: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     for course_id in courses {
         sqlx::query(
             "UPDATE public.submissions SET workflow_state = 'deleted', updated_at = $3
@@ -183,10 +195,13 @@ pub async fn delete_user_enrollments_and_memberships(
     }
     let groups: Vec<i64> = sqlx::query_scalar(
         "UPDATE public.group_memberships SET workflow_state = 'deleted', updated_at = $2
-         WHERE user_id = $1 AND workflow_state <> 'deleted' RETURNING group_id",
+         WHERE user_id = $1 AND workflow_state <> 'deleted'
+           AND ($3::bigint IS NULL OR group_id IN (SELECT id FROM public.groups WHERE root_account_id = $3))
+         RETURNING group_id",
     )
     .bind(user_id)
     .bind(now)
+    .bind(root)
     .fetch_all(&mut *conn)
     .await?;
     if !groups.is_empty() {

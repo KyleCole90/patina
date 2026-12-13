@@ -1568,7 +1568,7 @@ pub(super) const TAKEN: &str = "ID already in use for this account and authentic
 
 /// `validates :unique_id, format: /\A[[:print:]]+\z/, length: 1..100`
 /// for an ASCII `unique_id`.
-pub(super) fn unique_id_errors(unique_id: &str) -> Vec<(&'static str, String, Option<&'static str>)> {
+pub(crate) fn unique_id_errors(unique_id: &str) -> Vec<(&'static str, String, Option<&'static str>)> {
     let mut out = Vec::new();
     if unique_id.is_empty() || !unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         out.push(("unique_id", "is invalid".to_string(), Some("invalid")));
@@ -1859,7 +1859,7 @@ pub async fn confirm_change_password(
     .await
 }
 
-fn account_password_policy_json(settings: Option<&str>) -> Value {
+pub(crate) fn account_password_policy_json(settings: Option<&str>) -> Value {
     let mut map = Map::new();
     map.insert("minimum_character_length".into(), json!("8"));
     map.insert("maximum_login_attempts".into(), json!("10"));

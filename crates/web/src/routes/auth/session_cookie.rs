@@ -503,7 +503,13 @@ pub fn clean_return_to(url: &str, origin: &str) -> Option<String> {
     // `URI::RFC3986_Parser` raises on anything outside its character set
     // and on a `%` not followed by two hex digits
     let b = url.as_bytes();
+    // URI.parse accepts Rails' bracketed parameter names in the query.
+    let end = url.find('#').unwrap_or(url.len());
+    let query = url[..end].find('?').unwrap_or(end)..end;
     for (i, &c) in b.iter().enumerate() {
+        if matches!(c, b'[' | b']') && query.contains(&i) {
+            continue;
+        }
         let ok = c.is_ascii_alphanumeric() || b"-._~:/?#@!$&'()*+,;=".contains(&c);
         let pct = c == b'%' && b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit);
         if !ok && !pct {
@@ -624,6 +630,11 @@ mod tests {
             Some("http://www.example.com/courses/1/files/42".into())
         );
         // other hosts keep only their path, on this origin
+        assert_eq!(
+            clean_return_to("/accounts/1?term[]=one&term[key]=two", origin),
+            Some("http://www.example.com/accounts/1?term[]=one&term[key]=two".into())
+        );
+        assert_eq!(clean_return_to("/accounts[1]?x=one", origin), None);
         let phish = Some("http://www.example.com/phish".to_string());
         assert_eq!(clean_return_to("https://evil.com/phish", origin), phish);
         assert_eq!(clean_return_to("//evil.com/phish", origin), phish);

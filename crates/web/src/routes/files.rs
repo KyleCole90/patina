@@ -38,6 +38,7 @@ mod smart_search;
 mod safe_domain;
 mod purge;
 pub(crate) use purge::purge_generated_attachment;
+pub(crate) use safe_domain::hs512;
 mod services_api;
 mod show_html;
 mod show_json;
@@ -4875,6 +4876,16 @@ async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, att: &Attachm
     Ok(format!("{scheme}://{host}{prefix}/files/{}/download?verifier={verifier}", att.id))
 }
 
+/// Attachment#grants_right? for polymorphic resources such as Progress.
+pub(crate) async fn attachment_read(call: &Call, id: i64) -> Result<Option<bool>, Fallback> {
+    let mut perm = FilePerm::load(
+        call,
+        FilesScope { attachments: vec![id], ..FilesScope::default() },
+    ).await?;
+    let viewer = viewer_id(call).map(UserId);
+    perm.ask(|p| p.facts.files.attachments.get(&id).map(|att| p.grants(att, viewer, "read"))).await
+}
+
 async fn course_file_ref(
     State(app): State<AppState>,
     Path((cid, migration_id)): Path<(String, String)>,
@@ -4891,19 +4902,7 @@ async fn course_file_ref(
         else {
             return Ok(call.error(ApiError::NotFound));
         };
-        let viewer = viewer_id(&call);
-        let mut perm = FilePerm::load(
-            &call,
-            FilesScope {
-                attachments: vec![att.id],
-                ..FilesScope::default()
-            },
-        )
-        .await?;
-        if !perm
-            .ask(|p| p.grants(&p.facts.files.attachments[&att.id], viewer.map(UserId), "read"))
-            .await?
-        {
+        if !attachment_read(&call, att.id).await?.unwrap_or(false) {
             return Ok(unauthorized(&call));
         }
         render_single_attachment(&call, att.id, None, None, &[], false, false, None).await

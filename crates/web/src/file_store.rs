@@ -160,7 +160,7 @@ impl LocalStore {
             full.to_string_lossy().into_owned()
         } else {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/usr/src/app"));
-            cwd.join(full).to_string_lossy().into_owned()
+            cwd.join(full.strip_prefix(".").unwrap_or(&full)).to_string_lossy().into_owned()
         }
     }
 
@@ -564,7 +564,10 @@ pub async fn preflight_with_url_opts(
         }
     };
 
-    let att = fdb::insert_attachment(
+    let sis_upload = opts.context_type == "SisBatch";
+    let namespace = sis_upload.then(|| format!("account_{}", opts.root_account_id));
+    let has_filename = !sis_upload || raw_name.is_some();
+    let att = fdb::precreate_attachment(
         pool,
         &NewAttachment {
             context_type: opts.context_type,
@@ -580,13 +583,19 @@ pub async fn preflight_with_url_opts(
             file_state: "deleted",
             workflow_state,
             category,
-            namespace: None,
+            namespace: namespace.as_deref(),
             size: None,
             md5: None,
             now,
         },
+        has_filename,
     )
     .await?;
+    if !has_filename {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError", message: "undefined method 'tr' for nil".into(),
+        }));
+    }
     if let Some(change) = duration {
         let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
         fdb::save_attachment_duration(&mut conn, &att, change, now).await.map_err(Fallback::after_write)?;

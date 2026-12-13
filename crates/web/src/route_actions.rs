@@ -42,6 +42,12 @@ fn tables() -> [&'static [Route]; 2] {
     ]
 }
 
+/// Rails has both GET jobs2/:bucket and GET jobs2/:id. Only the
+/// four bucket names select #list, all other segments use #lookup.
+pub(crate) fn jobs_list_segment(segment: &str) -> bool {
+    canvas_db::sis_jobs_rows::Bucket::parse(segment).is_some()
+}
+
 /// The (controller, action) whose route matches; literal segments beat
 /// dynamic ones across both tables (ties prefer the suite table), as Rails'
 /// routes list the specific route first.
@@ -68,6 +74,9 @@ fn find_in(
         .filter_map(|r| {
             let glob = r.segments.last().is_some_and(|s| s.starts_with('*'));
             if !glob && r.segments.len() != segs.len() || glob && segs.len() < r.segments.len() {
+                return None;
+            }
+            if r.controller == "jobs_v2" && r.action == "lookup" && segs.last().is_some_and(|s| jobs_list_segment(s)) {
                 return None;
             }
             let mut literals = 0;

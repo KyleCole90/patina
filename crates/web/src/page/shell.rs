@@ -103,6 +103,7 @@ pub struct Shell {
     /// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation`
     /// tools this user sees on the profile's tabs.
     pub user_nav_tools: Vec<super::nav::ToolTab>,
+    pub user_nav_links: Vec<super::nav::Tab>,
     /// `User#get_preference(:visited_tabs)` (`ENV.current_user_visited_tabs`).
     pub visited_tabs: Option<Vec<String>>,
     /// Effect of `use_classic_font?` calling `observed_users(@current_user, session)`
@@ -566,15 +567,15 @@ impl Shell {
         }
         let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
         let brand_preview = session_brand.is_some();
-        let brand = super::brand::resolve(
+        let mut brand = super::brand::resolve(
             pool,
             root.id,
             session_brand.as_ref().map(|m| m.as_deref()),
             flags[&(Owner::User, "high_contrast")],
         )
         .await?;
-        if flags[&(Owner::Root, "nav_menu_links")] && unported::nav_menu_links(pool).await? {
-            return Err(Fallback("nav_menu_links"));
+        if brand.is_none() && !flags[&(Owner::User, "high_contrast")] && flags[&(Owner::Root, "k12")] {
+            brand = Some(super::brand::k12(pool).await?);
         }
         // `brand_config_account`: `any_brand_config` and `javascript_csp` are
         // false, so a subaccount of `root` differs from `root` only if one of
@@ -735,6 +736,7 @@ impl Shell {
             global_nav_candidates: vec![],
             global_nav_user_tools: None,
             user_nav_tools: vec![],
+            user_nav_links: vec![],
             visited_tabs,
             outside_course_observer: None,
             root_csp: None,
@@ -757,6 +759,10 @@ impl Shell {
             shell.global_nav_user_tools = Some(shell.global_nav_for(|p| user_granted.get(p).copied().unwrap_or(false)));
         }
         shell.user_nav_tools = user_nav_tools(req, &shell).await?;
+        if shell.flag(Owner::Root, "nav_menu_links") {
+            shell.user_nav_links = canvas_db::nav_tabs::account_menu_links(pool, &[shell.root.id], true).await?
+                .into_iter().map(|(id, label, url)| super::nav::Tab::menu_link(id, &label, url)).collect();
+        }
         let roles = shell.roles();
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
             shell
@@ -879,9 +885,6 @@ impl Shell {
         for &name in USER_FLAGS {
             flags.insert((Owner::User, name), false);
         }
-        if flags[&(Owner::Root, "nav_menu_links")] && unported::nav_menu_links(pool).await? {
-            return Err(Fallback("nav_menu_links"));
-        }
         let default_avatar = match &req.cdn_host {
             Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
             None => format!("{}/images/messages/avatar-50.png", req.base_url()),
@@ -902,7 +905,10 @@ impl Shell {
         };
         let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
         let brand_preview = session_brand.is_some();
-        let brand = super::brand::resolve(pool, root.id, session_brand.as_ref().map(|m| m.as_deref()), false).await?;
+        let mut brand = super::brand::resolve(pool, root.id, session_brand.as_ref().map(|m| m.as_deref()), false).await?;
+        if brand.is_none() && flags[&(Owner::Root, "k12")] {
+            brand = Some(super::brand::k12(pool).await?);
+        }
         let mut shell = Shell {
             user,
             email: None,
@@ -944,6 +950,7 @@ impl Shell {
             global_nav_candidates: vec![],
             global_nav_user_tools: None,
             user_nav_tools: vec![],
+            user_nav_links: vec![],
             visited_tabs: None,
             outside_course_observer: None,
             root_csp: None,
@@ -1591,7 +1598,7 @@ struct Allow {
 }
 
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.
-async fn resolve_brand_account(pool: &canvas_db::PgPool, user: i64, root: i64) -> Result<i64, Fallback> {
+pub(crate) async fn resolve_brand_account(pool: &canvas_db::PgPool, user: i64, root: i64) -> Result<i64, Fallback> {
     let assoc = canvas_db::nav_tabs::brand_associated_accounts(pool, user, root).await?;
     if assoc.is_empty() {
         return Ok(root);

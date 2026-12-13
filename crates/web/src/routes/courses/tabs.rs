@@ -258,7 +258,7 @@ async fn course_tabs_action(
 
 /// `tabs_available_json(course, user, session, ["external"])`, as
 /// `course_json`'s `tabs`; `None` when the user can't read the course.
-pub(super) async fn course_tabs_values(call: &Call, course: &cdb::CourseFull) -> Result<Option<Vec<Value>>, Fallback> {
+pub(crate) async fn course_tabs_values(call: &Call, course: &cdb::CourseFull) -> Result<Option<Vec<Value>>, Fallback> {
     let Some((true, tabs)) = compute_course_tabs(call, course, true, false).await? else {
         return Ok(None);
     };
@@ -765,11 +765,7 @@ pub(crate) async fn compute_course_tabs(
             return Err(Fallback("course nav_menu_links without ORDER BY"));
         }
         for (id, label, url, _) in rows {
-            let mut t = nav::Tab::link(0, &label, &format!("nav_menu_link_{id}"), url);
-            t.id = TabId::NavMenuLink(id);
-            t.external = true;
-            t.target = Some("_blank".into());
-            links.push(t);
+            links.push(nav::Tab::menu_link(id, &label, url));
         }
     }
     if !links.is_empty() && k5_subject {

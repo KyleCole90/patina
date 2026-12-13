@@ -47,7 +47,17 @@ pub async fn resolve(
         None => xdb::account_brand_md5(pool, root_id).await?,
     };
     let Some(md5) = md5 else { return Ok(None) };
-    let Some(raw) = xdb::brand_config_json(pool, &md5).await? else {
+    load(pool, &md5).await
+}
+
+/// `BrandConfig.k12_config` uses `find`, so a missing built-in theme
+/// raises RecordNotFound rather than selecting the standard theme.
+pub async fn k12(pool: &canvas_db::PgPool) -> Result<ActiveBrand, Fallback> {
+    load(pool, "a1f113321fa024e7a14cb0948597a2a4").await?.ok_or(Fallback::NOT_FOUND)
+}
+
+async fn load(pool: &canvas_db::PgPool, md5: &str) -> Result<Option<ActiveBrand>, Fallback> {
+    let Some(raw) = xdb::brand_config_json(pool, md5).await? else {
         return Ok(None);
     };
     let Value::Object(mut row) = serde_json::from_str::<Value>(&raw).map_err(|_| Fallback("brand config row"))? else {
@@ -75,7 +85,7 @@ pub async fn resolve(
             }
         }
     }
-    Ok(Some(ActiveBrand { md5, variables, json: Value::Object(row) }))
+    Ok(Some(ActiveBrand { md5: md5.to_owned(), variables, json: Value::Object(row) }))
 }
 
 /// The serialized `variables` hash, string values only.

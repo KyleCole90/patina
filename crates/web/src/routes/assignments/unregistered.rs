@@ -667,7 +667,7 @@ async fn retry_alignment_clone_action(
     }
     // If OutcomesService is configured on the root account, fall back before any write so
     // Rails performs the outbound HTTP clone request.
-    if source.is_some() && outcomes_service_enabled(pool, destination.root_account_id).await? {
+    if source.is_some() && outcomes_service_settings(pool, destination.root_account_id).await?.is_some() {
         return Err(Fallback("assignments_api#retry_alignment_clone outcomes service enabled"));
     }
 
@@ -723,31 +723,21 @@ async fn retry_alignment_clone_action(
     Ok(call.json(result))
 }
 
-async fn outcomes_service_enabled(pool: &canvas_db::PgPool, root_account_id: i64) -> Result<bool, Fallback> {
+/// OutcomesService::Service.settings and enabled_in_context?
+pub(crate) async fn outcomes_service_settings(pool: &canvas_db::PgPool, root_account_id: i64) -> Result<Option<Y>, Fallback> {
     let Some(raw) = store::account_settings_raw(pool, root_account_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    if raw.trim().is_empty() || !raw.contains("outcomes") {
-        return Ok(false);
+    if !raw.contains("outcomes") {
+        return Ok(None);
     }
     let doc = crate::api::raised::yaml(&raw)?;
-    fn lookup<'a>(v: &'a Y, key: &str) -> Option<&'a Y> {
-        match v {
-            Y::Hash(entries) | Y::HashWithIndifferentAccess(entries) => entries.iter().find_map(|(k, val)| match k {
-                Y::Str(s) | Y::Symbol(s) if s == key => Some(val),
-                _ => None,
-            }),
-            _ => None,
-        }
-    }
-    let Some(prov) = lookup(&doc, "provision") else {
-        return Ok(false);
+    let Some(settings) = doc.get("provision").and_then(|p| p.get("outcomes")) else {
+        return Ok(None);
     };
-    let Some(outcomes) = lookup(prov, "outcomes") else {
-        return Ok(false);
-    };
-    let present = |k: &str| matches!(lookup(outcomes, k), Some(Y::Str(s)) if !s.trim().is_empty());
-    Ok(present("consumer_key") && present("jwt_secret") && present("domain"))
+    let enabled = ["consumer_key", "jwt_secret", "domain"].iter().all(|key|
+        matches!(settings.get(key), Some(Y::Str(s)) if !s.trim().is_empty()));
+    Ok(enabled.then(|| settings.clone()))
 }
 
 // ---------------------------------------------------------------------------

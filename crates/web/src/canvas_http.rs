@@ -115,6 +115,47 @@ fn tls() -> TlsConnector {
     TlsConnector::from(config.clone())
 }
 
+/// Net::HTTP uses the system trust store, unlike CanvasHttp's custom
+/// certificate callback. Missing trust roots must fail the connection.
+fn net_http_tls() -> Result<TlsConnector, HttpError> {
+    use rustls::pki_types::pem::PemObject;
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(TlsConnector::from(config.clone()));
+    }
+    let path = std::env::var("SSL_CERT_FILE").unwrap_or_else(|_| "/etc/ssl/certs/ca-certificates.crt".into());
+    let certs = CertificateDer::pem_file_iter(path).map_err(|e| HttpError::Io(e.to_string()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(certs.flatten());
+    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().map_err(|e| HttpError::Io(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(CONFIG.get_or_init(|| Arc::new(config)).clone()))
+}
+
+/// A verified Net::HTTP GET on port 443. Resolve and check the addresses
+/// once before connecting and never forward the query to a redirect.
+pub(crate) async fn verified_get(host: &str, path: &str) -> Result<Vec<u8>, HttpError> {
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    if !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(HttpError::Url);
+    }
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| HttpError::Url)?;
+    let addrs: Vec<_> = tokio::net::lookup_host((host, 443)).await.map_err(|_| HttpError::Unresolvable)?.collect();
+    if addrs.is_empty() || addrs.iter().any(|a| BLOCKED.iter().any(|(b, n)| in_range(a.ip(), b, *n))) {
+        return Err(HttpError::Insecure);
+    }
+    let connector = net_http_tls()?;
+    let stream = tokio::time::timeout(TIMEOUT, async {
+        let tcp = TcpStream::connect(addrs.as_slice()).await?;
+        connector.connect(name, tcp).await
+    }).await.map_err(|_| HttpError::OpenTimeout)?.map_err(|e| HttpError::Io(e.to_string()))?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    let (_, _, _, body) = exchange(stream, request.as_bytes(), TIMEOUT).await?;
+    Ok(body)
+}
+
 struct Url {
     https: bool,
     host: String,
@@ -208,18 +249,29 @@ pub async fn request_full(method: &'static str, url: &str, redirect_limit: u32, 
 /// CanvasHttp.put with a JSON body. Use the same DNS, address policy,
 /// timeouts and circuit breaker as GET and HEAD.
 pub async fn put_json(url: &str, body: &[u8], test_mode: bool) -> Result<HttpFullResponse, HttpError> {
-    request_body("PUT", url, 1, test_mode, Some(body), None).await
+    request_body("PUT", url, 1, test_mode, Some(("application/json", body)), None).await
 }
 
 /// CanvasHttp.get with a service bearer token. Do not forward credentials
 /// to a redirect target.
 pub async fn get_with_bearer(url: &str, token: &str, test_mode: bool) -> Result<HttpFullResponse, HttpError> {
     if token.bytes().any(|b| b.is_ascii_control()) { return Err(HttpError::Url); }
-    request_body("GET", url, 1, test_mode, None, Some(token)).await
+    let auth = format!("Bearer {token}");
+    request_body("GET", url, 1, test_mode, None, Some(&auth)).await
+}
+
+/// Use the same IP checks, circuit breaker and timeouts for signed form
+/// submissions and catalog requests. Only forward credentials on-origin.
+pub(crate) async fn request_authorized(
+    method: &'static str, url: &str, redirect_limit: u32, test_mode: bool, token: Option<&str>, form: Option<&str>,
+) -> Result<HttpFullResponse, HttpError> {
+    let body = form.map(|v| ("application/x-www-form-urlencoded", v.as_bytes()));
+    request_body(method, url, redirect_limit, test_mode, body, token).await
 }
 
 async fn request_body(
-    method: &'static str, url: &str, redirect_limit: u32, test_mode: bool, json: Option<&[u8]>, bearer: Option<&str>,
+    method: &'static str, url: &str, redirect_limit: u32, test_mode: bool,
+    body: Option<(&'static str, &[u8])>, mut token: Option<&str>,
 ) -> Result<HttpFullResponse, HttpError> {
     let mut url_str = url.to_string();
     let mut last: Option<Url> = None;
@@ -248,7 +300,10 @@ async fn request_body(
         }
         // `request_cost += elapsed_time` per request in the chain
         let started = std::time::Instant::now();
-        let fetched = fetch(method, &u, &addrs, json, bearer).await;
+        if last.as_ref().is_some_and(|prev| prev.https != u.https || prev.port != u.port || !prev.host.eq_ignore_ascii_case(&u.host)) {
+            token = None;
+        }
+        let fetched = fetch(method, &u, &addrs, token, body).await;
         canvas_db::query_time::add_http(started.elapsed().as_secs_f64());
         let res = match fetched {
             Err(e @ (HttpError::OpenTimeout | HttpError::ReadTimeout)) => {
@@ -280,15 +335,18 @@ fn trip_if_necessary(host: &str, test_mode: bool) {
 }
 
 /// One bodyless request as `CanvasHttp` sends it: (status, Location, headers, body).
-async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr], json: Option<&[u8]>, bearer: Option<&str>) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
+async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr], token: Option<&str>, body: Option<(&str, &[u8])>) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     let mut head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
-    if let Some(token) = bearer {
-        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    if let Some(token) = token {
+        if !token.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+            return Err(HttpError::Url);
+        }
+        head.push_str(&format!("Authorization: {token}\r\n"));
     }
-    if let Some(body) = json {
-        head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+    if let Some((content_type, bytes)) = body {
+        head.push_str(&format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n", bytes.len()));
     }
-    send(u, addrs, head, json.unwrap_or_default(), OPEN_TIMEOUT, READ_TIMEOUT).await
+    send(u, addrs, head, body.map_or(&[], |(_, bytes)| bytes), OPEN_TIMEOUT, READ_TIMEOUT).await
 }
 
 /// One request: the request line and headers in `head` (Host and Connection

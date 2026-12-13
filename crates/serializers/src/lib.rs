@@ -29,7 +29,7 @@ pub mod group;
 pub mod section;
 pub mod submission;
 pub mod submissions_ext;
-mod sis;
+pub mod sis;
 pub mod user;
 
 /// The serializer met an input the port doesn't model.

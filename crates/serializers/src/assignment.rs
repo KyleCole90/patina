@@ -321,6 +321,18 @@ impl AssignmentRows {
         domain_root: i64,
         now: NaiveDateTime,
     ) -> Result<AssignmentRows, canvas_db::Error> {
+        Self::load_with_courses(pool, need, domain_root, now, &[]).await
+    }
+
+    /// A compound response can link to courses without an assignment,
+    /// for example a final-grade override in a grade change audit.
+    pub async fn load_with_courses(
+        pool: &canvas_db::PgPool,
+        need: &AssignmentNeed,
+        domain_root: i64,
+        now: NaiveDateTime,
+        linked_courses: &[i64],
+    ) -> Result<AssignmentRows, canvas_db::Error> {
         let mut r = AssignmentRows::default();
 
         // 1. Submissions first (to discover their assignment_ids and user_ids).
@@ -364,7 +376,8 @@ impl AssignmentRows {
                 .into_iter()
                 .chain(asgs.iter().map(|a| a.context_id))
                 .chain(ags.iter().map(|g| g.context_id))
-                .chain(subs.iter().map(|s| s.course_id)),
+                .chain(subs.iter().map(|s| s.course_id))
+                .chain(linked_courses.iter().copied()),
         );
 
         // 4. Quizzes, discussion topics, wiki pages, external tool tags, resource links.

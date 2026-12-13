@@ -20,6 +20,8 @@ pub enum Problem {
     UnpublishedGroup,
     /// No user or context has the code's uuid.
     InvalidCode,
+    InvalidParameters,
+    PodcastsDisabled,
 }
 
 impl Problem {
@@ -37,6 +39,8 @@ impl Problem {
                 "application.errors.feed_unpublished_group",
                 "Feeds for this group cannot be accessed until it is published.",
             ),
+            Problem::InvalidParameters => ("application.errors.invalid_feed_parameters", "Invalid feed parameters."),
+            Problem::PodcastsDisabled => ("discussion_entries.public_feed.disabled_podcasts_notice", "Podcasts have not been enabled for this topic."),
             Problem::InvalidCode => ("application.errors.invalid_verification_code", "The verification code is invalid."),
         }
     }
@@ -53,6 +57,20 @@ impl From<Problem> for Refused {
     fn from(problem: Problem) -> Refused {
         Refused { problem, anonymous: false }
     }
+}
+
+/// The feed replaces the viewer but doesn't log them in or change the session.
+pub(super) async fn set_user(req: &mut super::Req, id: i64) -> Result<(), Fallback> {
+    use crate::auth::{Login, Source};
+    let user = canvas_db::users::find(req.ctx.app.db.default_pool(), id).await?;
+    let previous = req.ctx.login.take();
+    req.ctx.login = user.map(|user| Login {
+        user,
+        pseudonym: previous.and_then(|l| l.pseudonym),
+        source: Source::Session,
+        real: None,
+    });
+    Ok(())
 }
 
 /// [`crate::api::serve`] for a feed action, which answers a refused code
@@ -83,12 +101,16 @@ pub async fn render(
     anonymous: bool,
     active_tab: Option<&'static str>,
 ) -> Response {
+    let at = crate::after_write::take_error_at();
+    let headers = parts.headers.clone();
     crate::page::serve_error_page(app, parts, axum::body::Bytes::new(), move |mut req| async move {
         // the request's format is ics or atom: nothing calls js_env
         req.html_format = false;
         req.ctx.localized = true;
         if anonymous {
             req.ctx.login = None;
+        } else if let Some(user) = at.and_then(|a| a.feed_user) {
+            set_user(&mut req, user).await?;
         }
         let shell = match req.ctx.login {
             Some(_) => crate::page::Shell::load(&req).await?,
@@ -187,6 +209,17 @@ pub async fn render(
             active_tab: active_tab.map(Into::into),
             ..crate::page::Page::default()
         };
+        let mut page = if let Some(at) = at
+            && let Some(layout) = super::error_pages::context_layout(&req, &shell, &headers, at).await?
+        {
+            layout(page)
+        } else {
+            page
+        };
+        // get_feed_context sets @context without get_context's breadcrumbs.
+        page.crumbs.clear();
+        page.crumb_ids.clear();
+        page.context_crumbs = 0;
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = axum::http::StatusCode::BAD_REQUEST;
         Ok(res)

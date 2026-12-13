@@ -29,7 +29,7 @@ pub(crate) mod otp;
 mod otp_extra;
 mod provider_debugging;
 mod providers;
-mod pseudonyms;
+pub(crate) mod pseudonyms;
 pub(crate) use pseudonyms::{confirm_change_password, validate_password_policy};
 pub mod redis_client;
 mod saml;

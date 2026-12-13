@@ -97,6 +97,102 @@ fn normalized_url(raw: &str, http_only: bool) -> Result<String, (&'static str, S
     Ok(value)
 }
 
+/// The exception CanvasHttp.validate_url raises when a host is assigned.
+pub(crate) fn invalid_host_error(raw: &str) -> crate::api::Fallback {
+    let (class, message) = http_url(raw)
+        .err()
+        .unwrap_or(("CanvasHttp::RelativeUriError", "CanvasHttp::RelativeUriError".into()));
+    crate::api::Fallback::raised(class, message)
+}
+
+/// `Addressable::URI.unencode_component`: each `%XX` to its byte.
+pub(crate) fn unencode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("00");
+            out.push(u8::from_str_radix(hex, 16).unwrap_or(0));
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Addressable::IDNA.to_ascii uses NFKC and Unicode lowercase before
+/// applying RFC 3492 to each non-ASCII label.
+pub(crate) fn ascii_host(host: &str) -> Option<String> {
+    let normalized = canvas_core::unicode::nfkc(host);
+    if normalized.is_ascii() {
+        return Some(normalized);
+    }
+    let lower = normalized.to_lowercase();
+    let mut labels = Vec::new();
+    for label in lower.trim_end_matches('.').split('.') {
+        if label.is_ascii() {
+            labels.push(label.to_owned());
+        } else {
+            labels.push(format!("xn--{}", punycode(label)?));
+        }
+    }
+    Some(labels.join("."))
+}
+
+fn punycode(label: &str) -> Option<String> {
+    fn digit(n: u64) -> char {
+        if n < 26 { (b'a' + n as u8) as char } else { (b'0' + (n - 26) as u8) as char }
+    }
+    fn adapt(delta: u64, points: u64, first: bool) -> u64 {
+        let mut d = delta / if first { 700 } else { 2 };
+        d += d / points;
+        let mut k = 0;
+        while d > 455 {
+            d /= 35;
+            k += 36;
+        }
+        k + 36 * d / (d + 38)
+    }
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = out.len() as u64;
+    let mut handled = basic;
+    if basic != 0 {
+        out.push('-');
+    }
+    let points: Vec<u64> = label.chars().map(|c| c as u64).collect();
+    let (mut n, mut delta, mut bias) = (128, 0u64, 72u64);
+    while handled < points.len() as u64 {
+        let m = *points.iter().filter(|&&c| c >= n).min()?;
+        delta = delta.checked_add((m - n).checked_mul(handled + 1)?)?;
+        n = m;
+        for &c in &points {
+            if c < n {
+                delta = delta.checked_add(1)?;
+            } else if c == n {
+                let mut q = delta;
+                let mut k = 36u64;
+                loop {
+                    let t = k.saturating_sub(bias).clamp(1, 26);
+                    if q < t { break; }
+                    out.push(digit(t + (q - t) % (36 - t)));
+                    q = (q - t) / (36 - t);
+                    k += 36;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, handled + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta = delta.checked_add(1)?;
+        n += 1;
+    }
+    Some(out)
+}
+
 fn check(raw: &str, http_only: bool) -> Checked {
     normalized_url(raw, http_only).map_or(Checked::Invalid, Checked::Valid)
 }
@@ -154,6 +250,23 @@ impl Uri<'_> {
         }
         s
     }
+}
+
+/// `URI.parse`, followed by appending a pair to `URI.decode_www_form`
+/// and assigning the re-encoded query. Keep repeated keys and the fragment.
+pub(crate) fn append_query_pair(raw: &str, name: &str, value: &str) -> Option<String> {
+    let uri = split(raw)?;
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.extend_pairs(form_urlencoded::parse(uri.query.unwrap_or_default().as_bytes()));
+    query.append_pair(name, value);
+    let mut out = raw.split(['?', '#']).next()?.to_owned();
+    out.push('?');
+    out.push_str(&query.finish());
+    if let Some(fragment) = uri.fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    Some(out)
 }
 
 /// `URI.parse` accepts relative references as well as absolute URLs.
@@ -331,6 +444,11 @@ fn run_pct(b: &[u8], ok: impl Fn(u8) -> bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idna_hosts() {
+        assert_eq!(ascii_host("bücher.例え.テスト").unwrap(), "xn--bcher-kva.xn--r8jz45g.xn--zckzah");
+    }
 
     #[test]
     fn http_errors_and_unicode_paths() {

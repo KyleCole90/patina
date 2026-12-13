@@ -738,6 +738,15 @@ pub async fn resolve_grading_standard_id_or_default(
             return Ok(gs);
         }
     }
+    course_standard_or_default(pool, course, now).await
+}
+
+/// Course#grading_standard_or_default, including the inherited account scheme.
+pub async fn course_standard_or_default(
+    pool: &PgPool,
+    course: &GradingCourseRow,
+    now: NaiveDateTime,
+) -> Result<GradingStandardData, sqlx::Error> {
     if let Some(id) = course.grading_standard_id.filter(|&i| i > 0) {
         if let Some(gs) = load_grading_standard_by_id(pool, id).await? {
             return Ok(gs);

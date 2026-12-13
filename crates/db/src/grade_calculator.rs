@@ -908,11 +908,39 @@ pub async fn recompute_final_score(
             opts.ignore_muted,
             update_all_gp,
             update_course,
+            None,
         )
         .await?;
     }
 
     Ok(())
+}
+
+/// Enrollment#destroy inside User#delete_enrollments. The first deletion
+/// can create scores for the other enrollments that are about to be deleted.
+/// Read the course inputs before submission cleanup and keep the score writes
+/// in the caller's transaction. The separate reader still sees all enrollments,
+/// so restrict the batch to the ones left in that transaction.
+pub async fn recompute_remaining(
+    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+    course_id: i64,
+    remaining: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let Some(shared) = load_shared_data(pool, course_id, now, false, false, false).await? else {
+        return Ok(());
+    };
+    let ids = [user_id];
+    let Some(mut batch) = load_batch_data(pool, &shared, &ids).await? else {
+        return Ok(());
+    };
+    batch.enrollments.retain(|e| remaining.contains(&e.id));
+    for period in &shared.periods {
+        compute_and_save_branch(pool, &shared, &batch, Some(period), true, false, false, Some(conn)).await?;
+    }
+    compute_and_save_branch(pool, &shared, &batch, None, true, false, false, Some(conn)).await
 }
 
 struct SharedData {
@@ -1192,11 +1220,12 @@ fn compute_and_save_branch<'a>(
     ignore_muted: bool,
     update_all_grading_period_scores: bool,
     update_course_score: bool,
+    mut conn: Option<&'a mut sqlx::PgConnection>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), sqlx::Error>> + Send + 'a>> {
     Box::pin(async move {
         if update_all_grading_period_scores {
             for gp in &shared.periods {
-                compute_and_save_branch(pool, shared, batch, Some(gp), ignore_muted, false, false)
+                compute_and_save_branch(pool, shared, batch, Some(gp), ignore_muted, false, false, conn.as_deref_mut())
                     .await?;
             }
             // Soft-delete any stale grading period scores
@@ -1326,8 +1355,13 @@ fn compute_and_save_branch<'a>(
         }
 
         if !current_updates.is_empty() || !final_updates.is_empty() {
+            let mut owned = None;
+            let tx = match conn.as_deref_mut() {
+                Some(c) => c,
+                None => &mut **owned.insert(pool.begin().await?),
+            };
             save_scores_in_tx(
-                pool,
+                tx,
                 shared,
                 &enrollments_by_user,
                 grading_period.map(|g| g.id),
@@ -1338,6 +1372,9 @@ fn compute_and_save_branch<'a>(
                 &final_groups,
             )
             .await?;
+            if let Some(tx) = owned {
+                tx.commit().await?;
+            }
         }
 
         // `update_score_statistics`: course final scores only
@@ -1346,12 +1383,12 @@ fn compute_and_save_branch<'a>(
         }
 
         if ignore_muted {
-            compute_and_save_branch(pool, shared, batch, grading_period, false, false, false)
+            compute_and_save_branch(pool, shared, batch, grading_period, false, false, false, conn.as_deref_mut())
                 .await?;
         }
 
         if update_course_score {
-            compute_and_save_branch(pool, shared, batch, None, ignore_muted, false, false).await?;
+            compute_and_save_branch(pool, shared, batch, None, ignore_muted, false, false, conn.as_deref_mut()).await?;
         }
 
         Ok(())
@@ -1637,7 +1674,7 @@ fn dropped_json(curr: Option<&[i64]>, fin: Option<&[i64]>) -> String {
 
 #[allow(clippy::too_many_arguments)]
 async fn save_scores_in_tx(
-    pool: &PgPool,
+    tx: &mut sqlx::PgConnection,
     shared: &SharedData,
     enrollments_by_user: &HashMap<i64, Vec<&EnrollmentCalcRow>>,
     grading_period_id: Option<i64>,
@@ -1647,7 +1684,6 @@ async fn save_scores_in_tx(
     current_groups: &HashMap<i64, Vec<GroupSum>>,
     final_groups: &HashMap<i64, Vec<GroupSum>>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
     let prefix = if ignore_muted { "" } else { "unposted_" };
     let cs_col = format!("{prefix}current_score");
     let fs_col = format!("{prefix}final_score");
@@ -1685,7 +1721,6 @@ async fn save_scores_in_tx(
     rows_json.push(']');
 
     if enrollment_ids.is_empty() {
-        tx.commit().await?;
         return Ok(());
     }
 
@@ -1905,7 +1940,6 @@ async fn save_scores_in_tx(
         }
     }
 
-    tx.commit().await?;
     Ok(())
 }
 

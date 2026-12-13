@@ -265,6 +265,10 @@ fn mime(path: &str, json: bool, js: bool, accept: Option<&str>, path_parameters:
         (Some("csv"), vec![], "text/csv")
     } else if path.ends_with(".atom") || path_parameters.contains(&("format", "atom")) {
         (Some("atom"), vec![], "application/atom+xml")
+    } else if path_parameters.contains(&("format", "rss")) {
+        (Some("rss"), vec![], "application/rss+xml")
+    } else if path_parameters.contains(&("format", "csv")) {
+        (Some("csv"), vec![], "text/csv")
     } else if js {
         (Some("js"), vec!["application/javascript", "application/x-javascript"], "text/javascript")
     } else if accept.is_some_and(|a| a.starts_with("text/plain")) {
@@ -767,6 +771,9 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
             } else {
                 ok = false;
             }
+        }
+        if ok && ca == "jobs_v2#list" && !segs.last().is_some_and(|s| crate::route_actions::jobs_list_segment(s)) {
+            continue;
         }
         if ok && best.as_ref().is_none_or(|(l, _, _)| literals > *l) {
             best = Some((literals, binds, ca));

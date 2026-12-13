@@ -304,7 +304,7 @@ async fn safe_files_jti(call: &Call) -> Result<bool, Fallback> {
 
 /// `Canvas::Security.create_jwt(claims, nil, key, :HS512)`, the body as
 /// ActiveSupport encodes it (`<`, `>`, `&` escaped).
-fn hs512(claims: &Value, key: &str) -> String {
+pub(crate) fn hs512(claims: &Value, key: &str) -> String {
     sign_hs512(claims, key.as_bytes())
 }
 

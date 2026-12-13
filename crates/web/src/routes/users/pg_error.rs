@@ -3,7 +3,7 @@
 //! context with its cursor, `reportErrorPosition` in `fe-protocol3.c`).
 
 /// `PG::<Class>` for the SQLSTATEs the port issues on purpose.
-pub(super) fn pg_class(code: &str) -> Option<&'static str> {
+pub(crate) fn pg_class(code: &str) -> Option<&'static str> {
     match code {
         "42703" => Some("PG::UndefinedColumn"),
         "42P01" => Some("PG::UndefinedTable"),
@@ -12,7 +12,7 @@ pub(super) fn pg_class(code: &str) -> Option<&'static str> {
 }
 
 /// libpq's message for an error at 1-based character `position` of `query`.
-pub(super) fn libpq_message(severity: &str, message: &str, query: &str, position: Option<usize>) -> String {
+pub(crate) fn libpq_message(severity: &str, message: &str, query: &str, position: Option<usize>) -> String {
     let mut out = format!("{severity}:  {message}\n");
     if let Some(pos) = position {
         out.push_str(&error_position(query, pos));

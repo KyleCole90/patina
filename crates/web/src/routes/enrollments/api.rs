@@ -2452,12 +2452,24 @@ pub(crate) async fn accept_invited_enrollment(
     enrollment_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
+    let Some(plan) = plan_invitation(pool, course_id, enrollment_id, now).await? else {
+        return Ok(false);
+    };
+    let mut tx = pool.begin().await?;
+    plan.apply(&mut tx, now).await?;
+    tx.commit().await?;
+    finish_invitation(pool, &plan, now).await.map_err(Fallback::after_write)?;
+    Ok(true)
+}
+
+pub(crate) async fn plan_invitation(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    enrollment_id: i64,
+    now: NaiveDateTime,
+) -> Result<Option<store::InvitationAcceptance>, Fallback> {
     let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    if store::has_enrollment_accept_side_effects(pool, course.id, e.user_id).await? {
-        return Err(Fallback("enrollment accept with side effects"));
-    }
-
     let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
@@ -2473,7 +2485,7 @@ pub(crate) async fn accept_invited_enrollment(
         now,
     );
     if cur_es != "invited" {
-        return Ok(false);
+        return Ok(None);
     }
     let (es_state, es_start, es_until) = compute_enrollment_state(
         "active",
@@ -2487,21 +2499,44 @@ pub(crate) async fn accept_invited_enrollment(
         now,
     );
 
-    let mut tx = pool.begin().await?;
-    store::update_enrollment_workflow_state(&mut *tx, e.id, "active", None, now).await?;
-    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &es_state, es_start, es_until, false, now).await?;
-    store::touch_user(&mut *tx, e.user_id, now).await?;
-    tx.commit().await?;
+    use canvas_db::groups_collab_store as groups;
+    let mut conferences = Vec::new();
+    if es_state == "active" && e.kind != "StudentViewEnrollment" {
+        let enabled = groups::enabled_conference_plugins(pool).await?;
+        let types: Vec<_> = enabled.iter().filter_map(|p| match p.name.as_str() {
+            "big_blue_button" => Some("BigBlueButton".to_owned()),
+            "wimba" => Some("Wimba".to_owned()),
+            _ => None,
+        }).collect();
+        for conf in groups::list_context_conferences(pool, "Course", course.id, &types, None).await? {
+            let settings = canvas_policy::facts::Settings::parse(conf.settings.as_deref());
+            if settings.truthy("invite_all") &&
+                !(settings.truthy("remove_observers") && e.kind == "ObserverEnrollment")
+            {
+                conferences.push(conf.id);
+            }
+        }
+    }
+    Ok(Some(store::InvitationAcceptance {
+        enrollment: e, state: es_state, started_at: es_start, valid_until: es_until, conferences,
+    }))
+}
 
+pub(crate) async fn finish_invitation(
+    pool: &canvas_db::PgPool,
+    plan: &store::InvitationAcceptance,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let e = &plan.enrollment;
     // `update_cached_due_dates` (after_commit); `accept`'s final score
     // recompute is the caller's
     if e.kind == "StudentEnrollment" || e.kind == "StudentViewEnrollment" {
-        let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, course.id).await?;
-        canvas_db::modules_rows::recompute_slm_for_users(pool, course.id, course.root_account_id, &ids, &[e.user_id], now)
+        let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, e.course_id).await?;
+        canvas_db::modules_rows::recompute_slm_for_users(pool, e.course_id, e.root_account_id, &ids, &[e.user_id], now)
             .await?;
     }
 
-    Ok(true)
+    Ok(())
 }
 
 /// `POST /api/v1/courses/:course_id/enrollments/:id/accept(.json)`.

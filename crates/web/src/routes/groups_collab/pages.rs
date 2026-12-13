@@ -1546,7 +1546,7 @@ pub(crate) async fn render_unauthorized_in_account(
     account_id: i64,
     active_tab: Option<&'static str>,
 ) -> Result<Response, Fallback> {
-    let account = AccountShell::load(req, shell, account_id, &[]).await?;
+    let account = AccountShell::load_or_site_admin(req, shell, account_id, &[]).await?;
     let wrap = Box::new(move |p: Page| Page { js_env_from_view: true, ..account.page(p) });
     unauthorized_page_inner(req, shell, headers, wrap, None, active_tab, false, true).await
 }

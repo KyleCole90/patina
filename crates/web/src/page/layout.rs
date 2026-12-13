@@ -130,16 +130,16 @@ macro_rules! svg {
 }
 
 /// The nav icons, verbatim from `app/views/shared/svg`.
-fn svgs(help_icon: &str) -> Tpl {
+fn svgs(help_icon: &str, k12: bool) -> Tpl {
     context! {
         accounts => svg!("_svg_icon_accounts_new_styles.svg"),
         login => svg!("_svg_login_new_styles.svg"),
-        dashboard => svg!("_svg_icon_dashboard.svg"),
+        dashboard => if k12 { svg!("k12/_svg_icon_dashboard.svg") } else { svg!("_svg_icon_dashboard.svg") },
         home => svg!("_svg_icon_home.svg"),
-        courses => svg!("_svg_icon_courses_new_styles.svg"),
+        courses => if k12 { svg!("k12/_svg_icon_courses_new_styles.svg") } else { svg!("_svg_icon_courses_new_styles.svg") },
         groups => svg!("_svg_icon_groups_new_styles.svg"),
-        calendar => svg!("_svg_icon_calendar_new_styles.svg"),
-        inbox => svg!("_svg_icon_inbox.svg"),
+        calendar => if k12 { svg!("k12/_svg_icon_calendar_new_styles.svg") } else { svg!("_svg_icon_calendar_new_styles.svg") },
+        inbox => if k12 { svg!("k12/_svg_icon_inbox.svg") } else { svg!("_svg_icon_inbox.svg") },
         history => svg!("_svg_icon_history.svg"),
         help => match help_icon {
             "information" => svg!("_svg_icon_information.svg"),
@@ -434,12 +434,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         None
     };
     let mut js_env = env::base(&Inputs {
-        shell,
+        shell: page.initial_env_shell.as_deref().unwrap_or(shell),
         assets: a,
         encryption_key: key,
         rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
         rce_auto_save_max_age_ms: rce_age,
-        context: page.context.as_ref(),
+        context: if page.initial_env_shell.is_some() { None } else { page.context.as_ref() },
         user_context,
         user_top_nav_tools,
         page_view_update_url: pv_record.as_ref().map(|(_, u)| u.as_str()),
@@ -999,7 +999,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     conversations => active_path("/conversations"),
                     history => active_path("/history"),
                 },
-                svg => svgs(shell.help_link_icon),
+                svg => svgs(shell.help_link_icon, shell.k12()),
                 help_link_name => Tpl::from_safe_string(super::nav::esc(&shell.help_link_name)),
             })
         })

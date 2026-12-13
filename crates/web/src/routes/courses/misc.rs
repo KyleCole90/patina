@@ -2242,7 +2242,7 @@ fn syllabus_a11y_scan_json(
 /// `courses_for_user` (not read-only): `next_requirement_url` walks the
 /// modules after `evaluate_for` runs on each, while the completed count and
 /// `completed_at` read the progressions preloaded before.
-pub(super) async fn course_progress_evaluated(call: &Call, course_id: i64, user_id: i64) -> Result<Value, Fallback> {
+pub(crate) async fn course_progress_evaluated(call: &Call, course_id: i64, user_id: i64) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let modules = cdb::course_active_modules(pool, course_id).await?;
     let module_based = modules.iter().any(|m| has_completion_requirements(m.completion_requirements.as_deref()));

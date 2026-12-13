@@ -364,7 +364,26 @@ where
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
-    let outcome = match parse_params(&parts, &bytes, json) {
+    let params = parse_params(&parts, &bytes, json);
+    run_parsed(app, parts, bytes, original, params, check_csrf, handler).await
+}
+
+/// Run the API filters after an action-specific upload parser has
+/// separated a raw stream or file parts from the Rack parameters.
+pub(crate) async fn run_parsed<F, Fut>(
+    app: AppState,
+    parts: Parts,
+    bytes: axum::body::Bytes,
+    original: Option<axum::body::Bytes>,
+    params: Result<Params, Fallback>,
+    check_csrf: bool,
+    handler: F,
+) -> Response
+where
+    F: FnOnce(Call) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    let outcome = match params {
         Ok(params) => {
             if params.get("session_token").is_some() {
                 Err(Fallback("initiate_session_from_token"))

@@ -54,6 +54,15 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn menu_link(id: i64, label: &str, url: String) -> Tab {
+        let mut t = Tab::link(0, label, &format!("nav_menu_link_{id}"), url);
+        t.id = TabId::NavMenuLink(id);
+        t.external = true;
+        t.target = Some("_blank".into());
+        t
+    }
+
+
     /// A plain internal tab.
     pub fn link(id: i64, label: &str, css_class: &str, href: impl Into<String>) -> Tab {
         Tab {
@@ -98,6 +107,7 @@ impl Tab {
         let id = match &self.id {
             TabId::Tool(id) if self.external => format!("context_external_tool_{id}-link"),
             TabId::MessageHandler(id) => format!("lti/message_handler_{id}-link"),
+            TabId::NavMenuLink(id) => format!("nav_menu_link_{id}-link"),
             _ => format!("{}-link", self.label.to_lowercase().replace(' ', "-")),
         };
         let mut class = self.css_class.to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
@@ -112,7 +122,9 @@ impl Tab {
             a += r#" aria-current="page""#;
         }
         a += &format!(r#" class="{}""#, esc(&class));
-        if self.target.as_deref() == Some("_blank") && self.href.contains("external_tools") {
+        if matches!(self.id, TabId::NavMenuLink(_)) {
+            a += r#" rel="noopener noreferrer""#;
+        } else if self.target.as_deref() == Some("_blank") && self.href.contains("external_tools") {
             a += r#" rel="opener""#;
         }
         if let Some(t) = &self.target {
@@ -126,6 +138,9 @@ impl Tab {
             a += &format!(r#"<span class="new-tab-indicator nav-icon" data-tabname="{}"></span>"#, self.css_class);
         }
         a += &esc(&self.label);
+        if matches!(self.id, TabId::NavMenuLink(_)) {
+            a += r#"<i class="icon-external-link" aria-hidden="true" role="presentation" style="padding-left: .3em"></i>"#;
+        }
         if off {
             a += r#"<i class="nav-icon icon-off" aria-hidden="true" role="presentation"></i>"#;
         }
@@ -283,6 +298,7 @@ pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
         tabs.push(Tab::link(5, "Observing", "observees", "/profile/observees"));
     }
     tabs.push(Tab::link(0, "Global Announcements", "past_global_announcements", "/account_notifications"));
+    tabs.extend(shell.user_nav_links.iter().cloned());
     tabs
 }
 
@@ -405,6 +421,10 @@ pub mod rights {
 /// `Account#tabs_available(user)` for an account below site admin, after
 /// `AvailableSectionTabs` (which removes nothing from an account's list).
 pub fn account_tabs(a: &AccountFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    account_tabs_with_links(a, can, Vec::new())
+}
+
+pub(super) fn account_tabs_with_links(a: &AccountFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>) -> Vec<Tab> {
     // `Account#to_param`
     let base = if a.site_admin { "/accounts/site_admin".to_string() } else { format!("/accounts/{}", a.id) };
     let p = |suffix: &str| format!("{base}{suffix}");
@@ -458,6 +478,7 @@ pub fn account_tabs(a: &AccountFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
         18, "Apps", "apps", p("/apps"),
     );
     tabs.extend(a.tools.iter().map(|t| t.tab("accounts", a.id)));
+    tabs.extend(links);
     let mut add = |when: bool, id: i64, label: &str, css: &str, href: String| {
         if when {
             tabs.push(Tab::link(id, label, css, href));
@@ -647,7 +668,7 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
 }
 
 /// `reorder`: `for_reordering: true` skips the access filters.
-fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, reorder: bool, links: Vec<Tab>) -> Vec<Tab> {
+pub(super) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, reorder: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);

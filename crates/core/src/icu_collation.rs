@@ -6,9 +6,7 @@
 //! code point, dumped with `ucol_next` (rust/scripts/params-b/icu70). Keys
 //! are written by a port of `CollationKeys::writeSortKeyUpToQuaternary` for
 //! these settings, and numeric digit runs by `appendNumericSegmentCEs`.
-//! Contractions match longest-first over adjacent characters; a
-//! contraction that could continue past a combining mark (ICU's
-//! discontiguous matching) gives `None`.
+//! Contractions match longest-first, including across non-blocking marks.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -132,7 +130,7 @@ impl Table {
         (2..=cps.len().min(3)).rev().find_map(|n| self.contractions.get(&cps[..n]).map(|ces| (n, ces.as_slice())))
     }
 
-    fn elements(&self, s: &str) -> Option<Vec<(u32, u32)>> {
+    fn elements(&self, s: &str) -> Vec<(u32, u32)> {
         let cps: Vec<u32> = s.chars().map(u32::from).collect();
         let mut out = Vec::with_capacity(cps.len() + 1);
         let mut i = 0;
@@ -140,18 +138,42 @@ impl Table {
             let c = cps[i];
             if self.prefixes.contains(&cps[i..=i]) {
                 let (n, ces) = self.contraction(&cps[i..]).unwrap_or((1, &[]));
-                // a combining mark after the match that could extend it
+                // ICU nextCE32FromDiscontiguousContraction: a lower
+                // combining class may be skipped, but an equal or higher
+                // one blocks the match. Replay skipped marks after the CE.
                 let mut matched = cps[i..i + n].to_vec();
-                for &m in cps[i + n..].iter().take_while(|m| self.ccc.contains(m)) {
-                    matched.push(m);
-                    if self.prefixes.contains(&matched) || self.contractions.contains_key(&matched) {
-                        return None;
+                let mut consumed = n;
+                let mut best = ces;
+                let mut skipped = Vec::new();
+                let mut replay = 0;
+                let mut blocker = 0;
+                for (offset, &mark) in cps[i + n..].iter().enumerate() {
+                    if !self.ccc.contains(&mark) || !self.prefixes.contains(&matched) {
+                        break;
                     }
-                    matched.pop();
+                    let class = crate::unicode::combining_class(mark);
+                    if blocker < class {
+                        matched.push(mark);
+                        if let Some(ces) = self.contractions.get(&matched) {
+                            best = ces;
+                            consumed = n + offset + 1;
+                            replay = skipped.len();
+                            continue;
+                        }
+                        if self.prefixes.contains(&matched) {
+                            continue;
+                        }
+                        matched.pop();
+                    }
+                    blocker = class;
+                    skipped.push(mark);
                 }
-                if n > 1 {
-                    out.extend_from_slice(ces);
-                    i += n;
+                if consumed > 1 {
+                    out.extend_from_slice(best);
+                    for &mark in &skipped[..replay] {
+                        self.push_char(mark, &mut out);
+                    }
+                    i += consumed;
                     continue;
                 }
             }
@@ -164,7 +186,7 @@ impl Table {
             self.push_char(c, &mut out);
             i += 1;
         }
-        Some(out)
+        out
     }
 }
 
@@ -257,11 +279,15 @@ fn flush(buf: &mut Vec<u8>, common: &mut u32, w: u32, weights: [u8; 4]) {
     *common = 0;
 }
 
-/// `Canvas::ICU.collation_key(s)` as bytes (without the trailing NUL), or
-/// `None` for input outside the table (see the module doc).
+/// Preserve the optional return type for existing callers.
 pub fn collation_key(s: &str) -> Option<Vec<u8>> {
+    Some(sort_key(s))
+}
+
+/// `Canvas::ICU.collation_key(s)` as bytes without the trailing NUL.
+pub fn sort_key(s: &str) -> Vec<u8> {
     let t = table();
-    let mut els = t.elements(s)?;
+    let mut els = t.elements(s);
     els.push(NO_CE);
     let (mut out, mut secs, mut ters) = (Vec::new(), Vec::new(), Vec::new());
     let (mut prev, mut common_s, mut common_t) = (0u32, 0u32, 0u32);
@@ -318,7 +344,7 @@ pub fn collation_key(s: &str) -> Option<Vec<u8>> {
     out.extend_from_slice(&secs);
     out.push(1);
     out.extend_from_slice(&ters);
-    Some(out)
+    out
 }
 
 /// Whether `Canvas::ICU.collator(locale)` uses the root rules this module
@@ -379,8 +405,10 @@ mod tests {
     }
 
     #[test]
-    fn refuses_discontiguous_contractions() {
-        assert_eq!(super::collation_key("\u{438}\u{301}\u{306}"), None);
+    fn discontiguous_contractions() {
+        assert_eq!(super::sort_key("и́̆"), hex("61460145888c0107"));
+        assert_eq!(super::sort_key("й̧"), hex("614e0145a00106"));
+        assert_eq!(super::sort_key("и̧́̆"), hex("61460145a0888c0108"));
         assert!(super::collation_key("l\u{b7}\u{e000}\u{438}\u{306}").is_some());
     }
 

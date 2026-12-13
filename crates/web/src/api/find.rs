@@ -165,6 +165,29 @@ pub async fn map_course_ids(call: &Call, raw: &[&str]) -> Result<Vec<u64>, Fallb
     Ok(numeric.into_iter().collect())
 }
 
+/// api_find(Assignment.active or course.assignments, raw).
+pub async fn assignment_id(
+    call: &Call,
+    raw: &str,
+    course: Option<i64>,
+    active: bool,
+) -> Result<Option<i64>, Fallback> {
+    use canvas_db::api_find::{AssignmentKey, assignment_id_by};
+    let key = match sis_parse_id(raw) {
+        Parsed::Id(id) => return Ok(id),
+        Parsed::Nothing => return Ok(None),
+        Parsed::Binary => return Err(binary_hex_error()),
+        Parsed::Overflow(v) => return Err(range_error(&v)),
+        Parsed::Column(n, v) => match n.as_str() {
+            "sis_assignment_id" => AssignmentKey::Sis(v),
+            "lti_context_id" => AssignmentKey::Lti(v),
+            _ => return Ok(None),
+        },
+    };
+    assignment_id_by(call.ctx.app.db.default_pool(), key, call.ctx.domain_root_account.id, course, active)
+        .await.map_err(db_err)
+}
+
 /// A deleted course in `get_context`'s `api_find(@token ? Course :
 /// Course.active, ...)`. `@token` is set only by
 /// `load_pseudonym_from_inst_access_token`, so for a session or an API
@@ -269,6 +292,51 @@ async fn sis_table_id(ctx: &crate::ctx::Ctx, table: SisTable, raw: &str) -> Resu
     Ok(ids.and_then(first))
 }
 
+/// Resolve an enrollment term in the requested account. Rails expands
+/// default/current on the domain root before applying the collection scope.
+pub(crate) async fn enrollment_term_id(
+    ctx: &crate::ctx::Ctx,
+    root: i64,
+    raw: &str,
+    can_read_sis: bool,
+) -> Result<Option<i64>, Fallback> {
+    use canvas_db::enrollments_store as terms;
+    let pool = ctx.app.db.default_pool();
+    if matches!(raw, "default" | "current") {
+        if root != ctx.domain_root_account.id {
+            return Ok(None);
+        }
+        if raw == "default" {
+            return terms::ensure_default_term_id(pool, root, ctx.clock.now_naive()).await.map(Some).map_err(db_err);
+        }
+        let now = ctx.clock.now_naive();
+        let terms = terms::list_terms(pool, root, Some(&["active".into()]), None).await.map_err(db_err)?;
+        let mut current = terms.iter().filter(|term| {
+            (term.start_at.is_some() || term.end_at.is_some())
+                && term.start_at.is_none_or(|start| start <= now)
+                && term.end_at.is_none_or(|end| end >= now)
+        });
+        return Ok(match (current.next(), current.next()) {
+            (Some(term), None) => Some(term.id),
+            _ => None,
+        });
+    }
+    match sis_parse_id(raw) {
+        Parsed::Id(id) => Ok(id),
+        Parsed::Nothing => Ok(None),
+        Parsed::Binary => Err(binary_hex_error()),
+        Parsed::Overflow(v) => Err(range_error(&v)),
+        Parsed::Column(name, value) if can_read_sis => match name.as_str() {
+            "sis_term_id" => canvas_db::accounts_rows::find_enrollment_term_by_sis(pool, root, &value).await.map_err(db_err),
+            "sis_integration_id" => Ok(terms::list_terms(pool, root, None, None).await.map_err(db_err)?
+                .into_iter().filter(|term| term.integration_id.as_deref() == Some(&value))
+                .map(|term| term.id).min()),
+            _ => Ok(None),
+        },
+        Parsed::Column(..) => Ok(None),
+    }
+}
+
 /// `api_find`'s id for a numeric-only caller: the plain id, or `Ok(None)`
 /// for anything `sis_parse_id` doesn't read as one. SIS-style ids still go to
 /// Rails; use [`account_id`] or [`group_id`] to look those up.
@@ -292,6 +360,26 @@ pub fn find_id(raw: &str) -> Result<Option<i64>, Fallback> {
     integral_id(raw)
         .map(|id| id.filter(|n| *n > 0))
         .map_err(|v| range_error(&v))
+}
+
+/// Switchman resolves the shard of an association's numeric id before
+/// ActiveModel serializes its bigint. If the shard id also overflows,
+/// the nested Shard.lookup raises for that value first.
+pub(crate) fn associated_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    let width = IDS_PER_SHARD.ilog10() as usize;
+    let mut digits = raw.trim_start_matches('-');
+    let mut value = raw;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return find_id(raw);
+    }
+    while digits.len() > width {
+        digits = &digits[..digits.len() - width];
+        if digits.parse::<i64>().is_ok() {
+            break;
+        }
+        value = digits;
+    }
+    find_id(value)
 }
 
 /// `where(id: raw)`'s id (also `find_by(id: raw)` on a column that isn't

@@ -1551,6 +1551,16 @@ impl<'a> Policy<'a> {
         }
     }
 
+    /// DifferentiableAssignment.filter leaves a public viewer, teacher or
+    /// observer without observees on the original course relation.
+    pub fn filter_differentiated(&self, user: Option<UserId>, course: &Course) -> bool {
+        user.is_some_and(|u| {
+            !self.teacher_or_public_user(u, course)
+                && (!self.course_user_has_been_observer(course, u)
+                    || !self.observed_student_ids(course.id, u).is_empty())
+        })
+    }
+
     /// `DifferentiableAssignment.teacher_or_public_user?(user, context)`
     pub(crate) fn teacher_or_public_user(&self, user: UserId, course: &Course) -> bool {
         if !self.course_includes_user(course, user) {

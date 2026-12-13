@@ -31,6 +31,7 @@ mod resource_links;
 pub(crate) mod rubric_views;
 mod submittable;
 mod unregistered;
+pub(crate) use unregistered::outcomes_service_settings;
 mod web_actions;
 
 pub(crate) use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};

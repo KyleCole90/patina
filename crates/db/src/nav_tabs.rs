@@ -373,6 +373,13 @@ pub async fn user_has_account_users_in_root(
     .await
 }
 
+// These plugins either have tab support above or never supply tabs.
+const HANDLED_TAB_PLUGINS: &[&str] = &[
+    "etherpad", "google_drive", "wimba", "big_blue_button", "grade_export",
+    "canvadocs", "account_reports", "app_center", "learnplatform",
+    "asset_user_access_logs",
+];
+
 /// LTI 2 navigation handlers (`Lti::MessageHandler.lti_apps_tabs`), LTI
 /// conference selection placements, or an enabled plugin setting outside the
 /// ported/non-tab plugins: tabs the port doesn't build.
@@ -387,11 +394,9 @@ pub async fn unported_tab_sources(pool: &PgPool) -> Result<bool, sqlx::Error> {
                         WHERE placement_type = 'conference_selection')
              OR EXISTS (SELECT 1 FROM public.plugin_settings
                         WHERE disabled IS NOT TRUE
-                          AND name NOT IN (
-                            'etherpad', 'google_drive', 'wimba', 'big_blue_button',
-                            'grade_export', 'canvadocs', 'asset_user_access_logs', 'app_center'
-                          ))",
+                          AND name <> ALL($1::text[]))",
     )
+    .bind(HANDLED_TAB_PLUGINS)
     .fetch_one(pool)
     .await
 }
@@ -460,6 +465,18 @@ pub async fn lti2_nav_apps(
     account_chain: &[i64],
     placement: &str,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    lti2_launch_apps(pool, context_type, context_id, account_chain, placement, false).await
+}
+
+/// AppLaunchCollator.message_handlers_for can exclude migrated tools.
+pub async fn lti2_launch_apps(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    account_chain: &[i64],
+    placement: &str,
+    exclude_migrated: bool,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
     // `ToolProxy.find_active_proxies_for_context`: the closest binding (the
     // context, then its account chain) decides
     sqlx::query_as(
@@ -477,6 +494,7 @@ pub async fn lti2_nav_apps(
          JOIN public.lti_tool_proxies tp ON tp.id = rh.tool_proxy_id AND tp.workflow_state = 'active'
          JOIN bindings ON bindings.tool_proxy_id = tp.id AND bindings.enabled
          WHERE mh.message_type = 'basic-lti-launch-request'
+           AND (NOT $5 OR tp.migrated_to_context_external_tool_id IS NULL)
            AND EXISTS (SELECT 1 FROM public.lti_resource_placements rp
                        WHERE rp.message_handler_id = mh.id AND rp.placement = $4)
          ORDER BY mh.id",
@@ -485,6 +503,7 @@ pub async fn lti2_nav_apps(
     .bind(context_id)
     .bind(account_chain)
     .bind(placement)
+    .bind(exclude_migrated)
     .fetch_all(pool)
     .await
 }
@@ -514,15 +533,13 @@ pub async fn unported_tab_sources_for(
                 ))
              OR EXISTS (SELECT 1 FROM public.plugin_settings
                         WHERE disabled IS NOT TRUE
-                          AND name NOT IN (
-                            'etherpad', 'google_drive', 'wimba', 'big_blue_button',
-                            'grade_export', 'canvadocs', 'asset_user_access_logs', 'app_center'
-                          ))",
+                          AND name <> ALL($5::text[]))",
     )
     .bind(context_type)
     .bind(context_id)
     .bind(account_chain)
     .bind(conference_lti)
+    .bind(HANDLED_TAB_PLUGINS)
     .fetch_one(pool)
     .await
 }
@@ -768,4 +785,21 @@ pub async fn settings_yaml(pool: &PgPool, table: &str, id: i64) -> Result<Option
 /// `courses.account_id`.
 pub async fn course_account_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar("SELECT account_id FROM public.courses WHERE id = $1").bind(course_id).fetch_optional(pool).await
+}
+
+/// NavMenuLinkTabs.account_tabs / user_tabs. An account link is
+/// inherited by descendants and ordered by account then link id.
+pub async fn account_menu_links(
+    pool: &PgPool, account_ids: &[i64], user_nav: bool,
+) -> Result<Vec<(i64, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, label, url FROM public.nav_menu_links
+          WHERE workflow_state = 'active' AND account_id = ANY($1)
+            AND CASE WHEN $2 THEN user_nav ELSE account_nav END
+          ORDER BY account_id, id",
+    )
+    .bind(account_ids)
+    .bind(user_nav)
+    .fetch_all(pool)
+    .await
 }

@@ -1838,8 +1838,9 @@ pub async fn precreate_attachment(
     has_filename: bool,
 ) -> Result<AttachmentRow, sqlx::Error> {
     let pos = match a.folder_id {
-        Some(fid) => next_attachment_position(pool, fid).await?,
-        None => 1,
+        Some(fid) => Some(next_attachment_position(pool, fid).await?),
+        None if a.context_type == "SisBatch" => None,
+        None => Some(1),
     };
     sqlx::query_as(&format!(
         "INSERT INTO public.attachments

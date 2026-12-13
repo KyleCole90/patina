@@ -148,3 +148,38 @@ pub async fn sis_id_by(
             .await?;
     Ok(Some(ids))
 }
+
+/// Assignment lookups can be scoped to a course before matching a SIS id.
+pub enum AssignmentKey {
+    Sis(String),
+    Lti(String),
+}
+
+pub async fn assignment_id_by(
+    pool: &PgPool,
+    key: AssignmentKey,
+    root_account_id: i64,
+    course: Option<i64>,
+    active: bool,
+) -> Result<Option<i64>, sqlx::Error> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id FROM public.assignments WHERE type = 'Assignment'",
+    );
+    match key {
+        AssignmentKey::Sis(value) => {
+            query.push(" AND root_account_id = ").push_bind(root_account_id)
+                .push(" AND sis_source_id = ").push_bind(value);
+        }
+        AssignmentKey::Lti(value) => {
+            query.push(" AND root_account_id = ").push_bind(root_account_id)
+                .push(" AND lti_context_id::text = ").push_bind(value);
+        }
+    }
+    if let Some(id) = course {
+        query.push(" AND context_type = 'Course' AND context_id = ").push_bind(id);
+    }
+    if active {
+        query.push(" AND workflow_state <> 'deleted'");
+    }
+    query.push(" ORDER BY id LIMIT 1").build_query_scalar().fetch_optional(pool).await
+}

@@ -5439,6 +5439,18 @@ pub async fn course_enrollment_state_by_uuid(
 /// write (a new association, whose `after_commit` syncs the user's
 /// `root_account_ids`, or a student view user).
 pub async fn update_account_associations(conn: &mut PgConnection, user_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    Ok(rebuild_account_associations(conn, user_ids, None).await?.is_some())
+}
+
+/// Recalculate associations from the current enrollment, pseudonym and
+/// account-user rows. Pass a timestamp to insert missing rows and return
+/// the users whose root account ids need syncing after commit. Without
+/// one, a required insert returns None before any write.
+pub async fn rebuild_account_associations(
+    conn: &mut PgConnection,
+    user_ids: &[i64],
+    create_at: Option<NaiveDateTime>,
+) -> Result<Option<Vec<i64>>, sqlx::Error> {
     use std::collections::{BTreeMap, HashMap};
     let mut ids = user_ids.to_vec();
     ids.sort_unstable();
@@ -5449,7 +5461,7 @@ pub async fn update_account_associations(conn: &mut PgConnection, user_ids: &[i6
             .fetch_all(&mut *conn)
             .await?;
     if users.iter().any(|(_, _, p)| p.as_deref().is_some_and(|p| p.contains("fake_student"))) {
-        return Ok(false);
+        return Ok(None);
     }
     // enrollments (through the section's course and its non-xlisted
     // course), active pseudonyms, active account users
@@ -5519,11 +5531,30 @@ pub async fn update_account_associations(conn: &mut PgConnection, user_ids: &[i6
             None => to_delete.push(*id),
         }
     }
-    let has_new = desired
-        .iter()
-        .any(|(uid, m)| m.keys().any(|aid| !current.iter().any(|(_, u, a, _)| u == uid && a == aid)));
-    if has_new {
-        return Ok(false);
+    let mut inserted = Vec::new();
+    for uid in &ids {
+        let Some(accounts) = desired.get(uid) else { continue };
+        for (&aid, &depth) in accounts {
+            if current.iter().any(|(_, user, account, _)| user == uid && *account == aid) {
+                continue;
+            }
+            let Some(now) = create_at else { return Ok(None) };
+            sqlx::query(
+                "INSERT INTO public.user_account_associations
+                     (user_id, account_id, root_account_id, depth, created_at, updated_at)
+                 SELECT $1, id, COALESCE(NULLIF(root_account_id, 0), id), $3, $4, $4 FROM public.accounts WHERE id = $2
+                 ON CONFLICT (user_id, account_id) DO UPDATE SET depth = excluded.depth",
+            )
+            .bind(uid)
+            .bind(aid)
+            .bind(depth)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+            if inserted.last() != Some(uid) {
+                inserted.push(*uid);
+            }
+        }
     }
     for (id, d) in depth_updates {
         sqlx::query("UPDATE public.user_account_associations SET depth = $2 WHERE id = $1")
@@ -5538,7 +5569,7 @@ pub async fn update_account_associations(conn: &mut PgConnection, user_ids: &[i6
             .execute(&mut *conn)
             .await?;
     }
-    Ok(true)
+    Ok(Some(inserted))
 }
 
 /// `Course#update_enrolled_users` for a deleted course: the course's

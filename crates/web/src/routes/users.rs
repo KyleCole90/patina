@@ -9,16 +9,16 @@
 //! `missing_submissions`, `todo`, `history`, `files`'s `/api/v1/users/{user_id}/files`,
 //! `profile.rs`'s `/profile/communication`) are intentionally not re-registered here.
 
-mod confirmations;
+pub(crate) mod confirmations;
 mod create;
 pub(crate) mod custom_data;
 mod extra_actions;
-mod merge;
+pub(crate) mod merge;
 pub(crate) mod model_json;
 mod notifications;
 mod observers;
 mod pages;
-mod pg_error;
+pub(crate) mod pg_error;
 pub(crate) mod prefs;
 pub(crate) mod profile_api;
 mod profile_settings;
@@ -856,9 +856,58 @@ pub(crate) fn email_address_valid(v: &str) -> Option<bool> {
     Some(local.bytes().any(atext) && domain.bytes().any(atext) && !domain.ends_with('.'))
 }
 
+/// Mail keeps a quoted local part and a bracketed domain literal intact.
+/// Display names and comments disappear from Address#address, so they
+/// never round-trip through EmailAddressValidator.
+pub(crate) fn mail_address_valid(value: &str) -> bool {
+    if let Some(valid) = email_address_valid(value) {
+        return valid;
+    }
+    fn quoted(inner: &str, reserved: &[u8]) -> bool {
+        let mut escaped = false;
+        for byte in inner.bytes() {
+            if matches!(byte, b'\r' | b'\n' | 0) {
+                return false;
+            }
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if reserved.contains(&byte) {
+                return false;
+            }
+        }
+        !escaped
+    }
+    let Some((local, domain)) = value.rsplit_once('@') else { return false };
+    let atom = |part: &str| {
+        let ascii: String = part.chars().map(|c| if c.is_ascii() { c } else { 'x' }).collect();
+        ascii
+    };
+    let local_ok = match local.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner) => quoted(inner, b"\""),
+        None => email_address_valid(&format!("{}@a", atom(local))) == Some(true),
+    };
+    let domain_ok = match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(inner) => quoted(inner, b"[]"),
+        None => email_address_valid(&format!("a@{}", atom(domain))) == Some(true),
+    };
+    local_ok && domain_ok
+}
+
 #[cfg(test)]
 mod email_tests {
     use super::email_address_valid as v;
+
+    #[test]
+    fn mail_round_trips_quoted_and_international_addresses() {
+        for ok in ["\"a b\"@c", "\"x@y\"@abc", "a@[1.2.3.4]", "é@b.c", "你好@例子.测试"] {
+            assert!(super::mail_address_valid(ok), "{ok}");
+        }
+        for bad in ["a(x)@b", "a@b(x)", "a\\b@c", "a@b\\c", "Name <a@b>"] {
+            assert!(!super::mail_address_valid(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn matches_mail_address_on_plain_shapes() {

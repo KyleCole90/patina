@@ -35,6 +35,7 @@ pub use context::{AccountShell, CourseShell, GroupShell, LoadOpts, sis_grade_exp
 pub use env::stringify_ids;
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};
+pub(crate) use shell::resolve_brand_account;
 pub(crate) use shell::{english_only, root_service_enabled};
 
 use crate::api::{Fallback, Params};
@@ -74,7 +75,10 @@ impl Req {
             host: h("host").unwrap_or_else(|| "localhost".into()),
             scheme: h("x-forwarded-proto").unwrap_or_else(|| "http".into()),
             path: parts.uri.path().to_string(),
-            fullpath: parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default(),
+            fullpath: match parts.uri.query() {
+                Some(q) if !q.is_empty() => format!("{}?{q}", parts.uri.path()),
+                _ => parts.uri.path().to_string(),
+            },
             accept_language: h("accept-language"),
             user_agent: h("user-agent"),
             test_host: h("x-canvas-test-host").filter(|_| test),
@@ -118,6 +122,8 @@ pub struct Page {
     pub css_bundles: Vec<&'static str>,
     /// The action's `js_env` keys, after the base keys.
     pub env: Map<String, Value>,
+    /// A before_action initialized js_env before get_feed_context changed the viewer.
+    pub initial_env_shell: Option<Box<Shell>>,
     /// Extra entries merged into `ENV.FEATURES` before `new_math_equation_handling`.
     pub extra_features: Vec<(&'static str, Value)>,
     /// FEATURES added by an action after the course before_action ran.
