@@ -102,7 +102,7 @@ pub(super) async fn generate(
     let context = match (conv.context_type.as_deref(), conv.context_id) {
         (Some(t @ ("Course" | "Group" | "Account" | "User")), Some(id)) => Some((t, id)),
         (None, _) | (_, None) => None,
-        _ => return Err(Fallback("conversation stream item context type")),
+        (Some(t), Some(_)) => return Err(crate::routes::calendar::context_type_error(t)),
     };
     let data = data_yaml(pool, &conv, context, participants, zone, now).await?;
     store::upsert_conversation_stream_item(pool, conv.id, context, &data, &recipients, now).await?;
@@ -119,7 +119,7 @@ pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, zone: &Zone,
     let context = match (conv.context_type.as_deref(), conv.context_id) {
         (Some(t @ ("Course" | "Group" | "Account" | "User")), Some(id)) => Some((t, id)),
         (None, _) | (_, None) => None,
-        _ => return Err(Fallback("conversation stream item context type")),
+        (Some(t), Some(_)) => return Err(crate::routes::calendar::context_type_error(t)),
     };
     let participants = store::preload_participants(pool, &[conv.id]).await?;
     let data = data_yaml(pool, &conv, context, &participants, zone, now).await?;

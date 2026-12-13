@@ -170,14 +170,10 @@ async fn inbox_index_page(mut req: Req, headers: axum::http::HeaderMap) -> Resul
     env.insert("conversation_cache_key".into(), json!(cache_key));
     env.insert("react_inbox_labels".into(), json!(react_inbox_labels));
     env.insert("inbox_sis_id_for_duplicates".into(), json!(inbox_sis_id_for_duplicates));
-    let l = shell.locale.as_str();
-    if translate_inbox_messages && l != "en" {
-        return Err(Fallback("inbox translation_languages in a locale"));
-    }
     env.insert(
         "inbox_translation_languages".into(),
         if translate_inbox_messages {
-            translation_languages()
+            translation_languages(&shell.locale)
         } else {
             json!([])
         },
@@ -186,7 +182,7 @@ async fn inbox_index_page(mut req: Req, headers: axum::http::HeaderMap) -> Resul
     env.insert("cedar_translation".into(), json!(true));
 
     let page = Page {
-        title: Some(crate::i18n::t_inferred(l, "Inbox", &[])),
+        title: Some(crate::i18n::t_inferred(&shell.locale, "Inbox", &[])),
         js_bundles: vec!["inbox"],
         css_bundles: vec!["canvas_inbox"],
         env,
@@ -212,19 +208,68 @@ fn ruby_base64_encode64(bytes: &[u8]) -> String {
 }
 
 /// `Translation.languages` sorted by English name (matches ICU root collation).
-fn translation_languages() -> Value {
-    json!([
-        { "id": "ca", "name": "Catalan", "translated_to_name": "Translated to Catalan" },
-        { "id": "zh-Hans", "name": "Chinese (Simplified)", "translated_to_name": "Translated to Chinese (Simplified)" },
-        { "id": "nl", "name": "Dutch", "translated_to_name": "Translated to Dutch" },
-        { "id": "en", "name": "English", "translated_to_name": "Translated to English" },
-        { "id": "fr", "name": "French", "translated_to_name": "Translated to French" },
-        { "id": "de", "name": "German", "translated_to_name": "Translated to German" },
-        { "id": "pt-BR", "name": "Portuguese (Brazil)", "translated_to_name": "Translated to Portuguese (Brazil)" },
-        { "id": "ru", "name": "Russian", "translated_to_name": "Translated to Russian" },
-        { "id": "es", "name": "Spanish", "translated_to_name": "Translated to Spanish" },
-        { "id": "sv", "name": "Swedish", "translated_to_name": "Translated to Swedish" },
-    ])
+/// `Translation.languages` in `locale`: each name through `I18n.t`, sorted
+/// by `Canvas::ICU.collation_key` of the name under the locale's collator.
+/// The orders below are what Rails gives for each of its locales (ICU 70,
+/// probed on the test server); any other locale sorts as `en`.
+fn translation_languages(locale: &str) -> Value {
+    const NAMES: [(&str, &str); 10] = [
+        ("ca", "Catalan"),
+        ("de", "German"),
+        ("en", "English"),
+        ("es", "Spanish"),
+        ("fr", "French"),
+        ("nl", "Dutch"),
+        ("pt-BR", "Portuguese (Brazil)"),
+        ("ru", "Russian"),
+        ("sv", "Swedish"),
+        ("zh-Hans", "Chinese (Simplified)"),
+    ];
+    let order = match locale {
+        "cy" => "de,ca,fr,nl,pt-BR,ru,en,es,sv,zh-Hans",
+        "da" | "da-x-k12" | "is" | "sv" | "sv-x-k12" => "en,fr,nl,ca,zh-Hans,pt-BR,ru,es,sv,de",
+        "de" => "zh-Hans,de,en,fr,nl,ca,pt-BR,ru,sv,es",
+        "es" | "pt" | "pt-BR" => "de,ca,zh-Hans,es,fr,nl,en,pt-BR,ru,sv",
+        "es-ES" => "de,ca,zh-Hans,es,fr,en,nl,pt-BR,ru,sv",
+        "fa" => "de,es,en,ru,sv,fr,ca,nl,zh-Hans,pt-BR",
+        "fi" => "en,es,nl,ca,zh-Hans,pt-BR,fr,sv,de,ru",
+        "fr" | "fr-CA" => "de,en,ca,zh-Hans,es,fr,nl,pt-BR,ru,sv",
+        "ga" => "en,ca,fr,de,nl,pt-BR,ru,zh-Hans,es,sv",
+        "hi" => "en,ca,zh-Hans,de,nl,pt-BR,fr,ru,es,sv",
+        "ht" => "de,en,ca,zh-Hans,fr,nl,es,pt-BR,ru,sv",
+        "hu" => "en,zh-Hans,fr,nl,ca,de,ru,pt-BR,es,sv",
+        "id" => "nl,ca,en,de,zh-Hans,pt-BR,fr,ru,es,sv",
+        "it" => "ca,zh-Hans,fr,en,nl,pt-BR,ru,es,sv,de",
+        "ja" => "nl,ca,sv,es,de,fr,pt-BR,ru,en,zh-Hans",
+        "ko" => "nl,de,ru,sv,es,en,zh-Hans,ca,pt-BR,fr",
+        "mi" => "ca,zh-Hans,es,sv,en,pt-BR,ru,nl,de,fr",
+        "ms" => "nl,ca,zh-Hans,en,de,fr,pt-BR,ru,es,sv",
+        "nb" | "nb-x-k12" => "en,zh-Hans,fr,ca,nl,pt-BR,ru,es,sv,de",
+        "nl" => "ca,zh-Hans,de,en,fr,nl,pt-BR,ru,es,sv",
+        "nn" => "zh-Hans,en,fr,nl,ca,pt-BR,ru,es,sv,de",
+        "pl" => "en,zh-Hans,fr,es,nl,ca,de,pt-BR,ru,sv",
+        "ru" => "en,nl,es,ca,zh-Hans,de,pt-BR,ru,fr,sv",
+        "sl" => "en,fr,ca,zh-Hans,de,nl,pt-BR,ru,es,sv",
+        "th" => "ca,zh-Hans,nl,pt-BR,fr,de,ru,es,sv,en",
+        "tr" => "de,zh-Hans,fr,nl,en,es,sv,ca,pt-BR,ru",
+        "vi" => "en,pt-BR,ca,de,nl,ru,fr,es,sv,zh-Hans",
+        "zh-Hans" => "de,ru,fr,nl,ca,zh-Hans,pt-BR,sv,es,en",
+        "zh-Hant" => "ca,es,fr,ru,en,nl,sv,pt-BR,de,zh-Hans",
+        _ => "ca,zh-Hans,nl,en,fr,de,pt-BR,ru,es,sv",
+    };
+    let list: Vec<Value> = order
+        .split(',')
+        .filter_map(|id| NAMES.iter().find(|(i, _)| *i == id))
+        .map(|(id, name)| {
+            let translated = format!("Translated to {name}");
+            json!({
+                "id": id,
+                "name": crate::i18n::t_inferred(locale, name, &[]),
+                "translated_to_name": crate::i18n::t_inferred(locale, &translated, &[]),
+            })
+        })
+        .collect();
+    Value::Array(list)
 }
 
 // ---------------------------------------------------------------------------

@@ -668,7 +668,7 @@ fn event_context(row: &CalendarEventRow) -> Result<ContextRef, Fallback> {
         "Account" => ContextRef::Account(row.context_id),
         "CourseSection" => ContextRef::CourseSection(row.context_id),
         "AppointmentGroup" => ContextRef::AppointmentGroup(row.context_id),
-        _ => return Err(Fallback("unknown event context_type")),
+        other => return Err(super::context_type_error(other)),
     })
 }
 
@@ -806,10 +806,8 @@ async fn item_ics(
             )
         }
         Item::Assignment { a, is_sub: true } => (
-            format!(
-                "assignment_{}",
-                a.row.parent_assignment_id.ok_or(Fallback("sub_assignment missing parent_assignment_id"))?
-            ),
+            // `"assignment_#{parent_assignment_id}"`
+            format!("assignment_{}", a.row.parent_assignment_id.map(|id| id.to_string()).unwrap_or_default()),
             "sub-assignment",
             a.row.id,
             ContextRef::Course(a.row.context_id),

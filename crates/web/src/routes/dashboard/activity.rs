@@ -1990,7 +1990,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
         .collect();
     if !chosen_aids.is_empty() {
         let rows = asg_rows_opt.as_ref().unwrap();
-        let mut asg_rewritten_descs: HashMap<i64, Result<String, &'static str>> = HashMap::new();
+        let mut asg_rewritten_descs: HashMap<i64, Result<String, Fallback>> = HashMap::new();
         for &aid in &chosen_aids {
             if let Some(a) = rows.assignments.get(&aid) {
                 if let Some(desc) = a.description.as_deref() {
@@ -2006,8 +2006,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
                             Some(me),
                             false,
                         )
-                        .await
-                        .map_err(|Fallback(why)| why);
+                        .await;
                         asg_rewritten_descs.insert(a.id, res);
                     }
                 }

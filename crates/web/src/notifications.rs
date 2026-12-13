@@ -706,7 +706,6 @@ pub(crate) async fn plan_announcement_sections(
 ) -> Result<Option<AnnouncementBroadcast>, crate::api::Fallback> {
     use canvas_policy::Policy;
     use canvas_policy::ids::{CourseId, UserId};
-    use crate::api::Fallback;
     // `send_notification_for_context?`
     if !ns::course_available(pool, f.course_id).await? {
         return Ok(None);
@@ -715,14 +714,14 @@ pub(crate) async fn plan_announcement_sections(
     if !canvas_db::calendar_rows::has_any_notification(pool, &names).await? {
         return Ok(None);
     }
-    if f.section_specific && section_ids.is_none() {
-        return Err(Fallback("notification: section-specific announcement"));
-    }
     // `new_announcement_recipients`: participants (observers too) who can read
     // announcements, filtered by section visibility if section-specific, minus the author
     let mut potential = ns::course_participants_with_observers_by_date(pool, f.course_id).await?;
     potential.retain(|u| Some(*u) != f.author);
-    if let Some(sids) = section_ids.filter(|_| f.section_specific) {
+    if f.section_specific {
+        // a section-specific announcement's caller names its sections; none
+        // leaves only the users no section limits
+        let sids = section_ids.unwrap_or(&[]);
         potential = ns::announcement_section_users(pool, f.course_id, sids, &potential).await?;
     }
     let now = chrono::Utc::now().naive_utc();
@@ -936,7 +935,8 @@ pub(crate) fn new_event_created(
     new_event_created_with_rrule(base, ctx_path, course_name, event_id, title, start_at, end_at, None, now)
 }
 
-/// [`new_event_created`] with an optional series recurrence description (`rrule_to_natural_language`).
+/// [`new_event_created`] for a series event: its `rrule_to_natural_language`
+/// line (blank when the helper returns nil).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_event_created_with_rrule(
     base: &str,

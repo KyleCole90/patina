@@ -1467,6 +1467,25 @@ pub(super) async fn user_top_navigation_tools(req: &Req, shell: &Shell) -> Resul
     let account = shell.facts.pseudonyms.iter()
         .find(|p| p.user == me && p.active)
         .map_or(shell.facts.default_account, |p| p.account);
+    account_top_navigation_tools(req, shell, account).await
+}
+
+/// `ENV.top_navigation_tools` for an `@context` that is another user, whose
+/// `User#account` is `account` (the default account when it is `None`), put
+/// into `env` in place of the shell's empty list.
+pub(crate) async fn insert_other_user_top_navigation_tools(
+    req: &Req,
+    shell: &Shell,
+    account: Option<i64>,
+    env: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), Fallback> {
+    let account = account.map_or(shell.facts.default_account, AccountId);
+    account_top_navigation_tools(req, shell, account).await?.insert(env);
+    Ok(())
+}
+
+async fn account_top_navigation_tools(req: &Req, shell: &Shell, account: AccountId) -> Result<super::rce::TopNavigation, Fallback> {
+    let me = shell.me();
     let pool = req.ctx.app.db.default_pool();
     let chain = canvas_db::page_env_store::account_chain_settings(pool, account.0).await?;
     let ids: Vec<_> = chain.iter().map(|a| a.id).collect();

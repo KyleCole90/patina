@@ -2402,6 +2402,42 @@ pub async fn timetable_sections(
     .await
 }
 
+/// `api_find(CourseSection, "<sis column>:<value>")` (or, with `course_id`,
+/// `api_find(course.active_course_sections, ...)`): the lowest matching id,
+/// by `sis_source_id` (`sis_section_id`) or `integration_id`
+/// (`sis_integration_id`) within `root_account_id`.
+pub async fn section_id_by_sis(
+    pool: &PgPool,
+    course_id: Option<i64>,
+    integration: bool,
+    value: &str,
+    root_account_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    let col = if integration { "integration_id" } else { "sis_source_id" };
+    let active = if course_id.is_some() { "course_id = $3 AND workflow_state <> 'deleted'" } else { "$3::bigint IS NULL" };
+    sqlx::query_scalar(&format!(
+        "SELECT id FROM public.course_sections WHERE {col} = $1 AND root_account_id = $2 AND {active} \
+         ORDER BY id LIMIT 1"
+    ))
+    .bind(value)
+    .bind(root_account_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `User#account`'s pseudonym: the account of the user's first undeleted
+/// pseudonym (`has_one :pseudonym`, ordered by position).
+pub async fn user_pseudonym_account_id(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT account_id FROM public.pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The web conferences calendar events point at.
 pub async fn web_conferences_by_ids(
     pool: &PgPool,

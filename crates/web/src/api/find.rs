@@ -416,6 +416,34 @@ pub fn where_id(raw: &str) -> Option<i64> {
     (n > 0).then_some(n)
 }
 
+/// Switchman `Shard.relative_id_for(raw, ...)` on one shard, which is
+/// `integral_id_for(raw)`: `None` when it can't read `raw` (`"abc"`,
+/// `"12abc"`); any other id, even 0, negative or past i64, is `Some` (one past
+/// i64 is [`NO_ROW`], since it matches no row either).
+pub fn integral_id_for(raw: &str) -> Option<i64> {
+    integral_id(raw).unwrap_or(Some(NO_ROW))
+}
+
+/// What `Api.sis_parse_id` reads in `raw`, for a caller that looks the key
+/// up in its own collection: `Ok(None)` is the relation's `none` (no row).
+pub enum SisKey {
+    Id(i64),
+    /// `[sis_column, value]`, as `"sis_section_id"` or `"uuid"`.
+    Column(String, String),
+}
+
+/// [`SisKey`] of `raw`, raising as `api_find` does for a non-UTF-8 `hex:`
+/// value or an id past i64.
+pub fn sis_key(raw: &str) -> Result<Option<SisKey>, Fallback> {
+    match sis_parse_id(raw) {
+        Parsed::Id(id) => Ok(id.map(SisKey::Id)),
+        Parsed::Column(n, v) => Ok(Some(SisKey::Column(n, v))),
+        Parsed::Nothing => Ok(None),
+        Parsed::Binary => Err(binary_hex_error()),
+        Parsed::Overflow(v) => Err(range_error(&v)),
+    }
+}
+
 /// The id a route-local id helper hands its callers when no row can match:
 /// no table has a row with id 0.
 pub const NO_ROW: i64 = 0;

@@ -42,24 +42,40 @@ impl CalTz {
         if matches!(iana, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT") {
             return Ok(Self::utc());
         }
-        // Reject path traversal
-        if iana.contains("..") || iana.starts_with('/') || iana.contains('\0') {
-            return Err(Fallback("invalid time zone name"));
-        }
-        let data = load_tz_cached(iana).ok_or(Fallback("unknown time zone"))?;
-        Ok(Self {
-            iana: iana.to_string(),
-            inner: Some(data),
-        })
+        // Each caller outside the calendar reads an unknown name its own
+        // way in Rails; the calendar's own callers check `known_zone` first
+        Self::lookup(iana).ok_or(Fallback("unknown time zone"))
     }
 
-    /// Resolve Canvas request timezone (`user.time_zone || root_account.default_time_zone || UTC`).
+    /// The zone of an IANA name, or `None` (TZInfo has no such zone).
+    fn lookup(iana: &str) -> Option<Self> {
+        if iana.contains("..") || iana.starts_with('/') || iana.contains('\0') {
+            return None;
+        }
+        Some(Self { iana: iana.to_string(), inner: Some(load_tz_cached(iana)?) })
+    }
+
+    /// `ActiveSupport::TimeZone[name]`: `None` for a name it doesn't know.
+    pub fn known(name: &str) -> Option<Self> {
+        crate::time_parse::rails_zone_exists(name).then(|| crate::time_parse::known_zone(name)).flatten()
+    }
+
+    /// A `time_zone_attribute` read with no default: the named zone, else UTC.
+    pub fn known_or_utc(name: Option<&str>) -> CalTz {
+        name.and_then(Self::known).unwrap_or_else(Self::utc)
+    }
+
+    /// `CalendarEvent#edited_in_zone`: the event's `time_zone_edited` when
+    /// `ActiveSupport::TimeZone` knows it, else `zone` (`Time.zone`).
+    pub fn edited_in(name: Option<&str>, zone: &CalTz) -> CalTz {
+        name.and_then(Self::known).unwrap_or_else(|| zone.clone())
+    }
+
+    /// Resolve Canvas request timezone (`set_time_zone`): the user's zone,
+    /// else the root account's, else UTC. A stored name
+    /// `ActiveSupport::TimeZone` doesn't know reads as nil (`time_zone_attribute`).
     pub fn for_request(user_tz: Option<&str>, root_tz: Option<&str>) -> Result<Self, Fallback> {
-        let chosen = user_tz
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| root_tz.map(str::trim).filter(|s| !s.is_empty()));
-        Self::resolve(chosen)
+        Ok(user_tz.and_then(Self::known).or_else(|| root_tz.and_then(Self::known)).unwrap_or_else(Self::utc))
     }
 
     /// UTC offset in seconds at the given UTC instant.

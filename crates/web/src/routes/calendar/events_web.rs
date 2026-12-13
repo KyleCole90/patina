@@ -176,7 +176,8 @@ async fn resolve_context(
     let pool = call.ctx.app.db.default_pool();
     match kind {
         CtxKind::Course => {
-            let cid = parse_id(raw_ctx)?;
+            // `get_context`: `api_find(...)` here and below
+            let cid = crate::api::find::course_id(call, raw_ctx).await?.unwrap_or(crate::api::find::NO_ROW);
             let Some(c) = cdb::courses_by_ids(pool, &[cid]).await?.pop() else {
                 return Ok(None);
             };
@@ -188,7 +189,7 @@ async fn resolve_context(
             }))
         }
         CtxKind::Group => {
-            let gid = parse_id(raw_ctx)?;
+            let gid = crate::api::find::group_id(&call.ctx, raw_ctx).await?.unwrap_or(crate::api::find::NO_ROW);
             let Some(g) = cdb::groups_by_ids(pool, &[gid]).await?.pop() else {
                 return Ok(None);
             };
@@ -200,11 +201,9 @@ async fn resolve_context(
             }))
         }
         CtxKind::User => {
-            let uid = if raw_ctx == "self" {
-                viewer_id
-            } else {
-                parse_id(raw_ctx)?
-            };
+            let uid = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(viewer_id), raw_ctx)
+                .await?
+                .unwrap_or(crate::api::find::NO_ROW);
             let Some(_u) = cdb::users_by_ids(pool, &[uid]).await?.pop() else {
                 return Ok(None);
             };
@@ -216,11 +215,7 @@ async fn resolve_context(
             }))
         }
         CtxKind::Account => {
-            let aid = if raw_ctx == "self" {
-                call.ctx.domain_root_account.id
-            } else {
-                parse_id(raw_ctx)?
-            };
+            let aid = crate::api::find::account_id(&call.ctx, raw_ctx).await?.unwrap_or(crate::api::find::NO_ROW);
             let Some(a) = cdb::account_cal_by_id(pool, aid).await? else {
                 return Ok(None);
             };

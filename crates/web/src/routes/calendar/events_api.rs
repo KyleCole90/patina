@@ -571,6 +571,13 @@ pub(crate) async fn load_render_data<'a>(
                 }
             }
 
+            // `contexts_for_user`: `Course.where(id: course_ids)`, in heap order
+            let course_of = |code: &str| code.strip_prefix("course_").and_then(|id| id.parse::<i64>().ok());
+            let ag_course_ids: Vec<i64> =
+                data.ag_contexts.values().flatten().filter_map(|c| c.context_code.as_deref().and_then(course_of)).collect();
+            let heap = cdb::course_ids_heap_order(pool, &ag_course_ids).await?;
+            let heap_rank = |code: &String| course_of(code).and_then(|id| heap.iter().position(|h| *h == id)).unwrap_or(usize::MAX);
+
             let mut elig_map: HashMap<i64, bool> = HashMap::new();
             for (ag_id, ag) in &data.ags {
                 let ag_ctxs = data.ag_contexts.get(ag_id).map(Vec::as_slice).unwrap_or(&[]);
@@ -579,11 +586,12 @@ pub(crate) async fn load_render_data<'a>(
                     .get(ag_id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let common: Vec<String> = ag_ctxs
+                let mut common: Vec<String> = ag_ctxs
                     .iter()
                     .filter_map(|c| c.context_code.clone())
                     .filter(|c| user_all_codes.contains(c))
                     .collect();
+                common.sort_by_key(|c| heap_rank(c));
                 data.ag_common_codes.insert(*ag_id, common);
 
                 let ptype = ag_participant_type(ag_subs);
@@ -673,8 +681,7 @@ pub(crate) async fn load_render_data<'a>(
             viewer,
             false,
         )
-        .await
-        .map_err(|Fallback(why)| why);
+        .await;
         data.rewritten_descriptions.insert(ev.id, res);
     }
 
@@ -704,11 +711,10 @@ async fn user_index_action(call: Call, raw_user_id: String, lang: Option<String>
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    let observee_id = if raw_user_id == "self" {
-        viewer_id
-    } else {
-        parse_id(&raw_user_id)?
-    };
+    // `api_find(User, params[:user_id])` (`self` is the viewer, SIS ids too)
+    let observee_id = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(viewer_id), &raw_user_id)
+        .await?
+        .unwrap_or(crate::api::find::NO_ROW);
     let Some(_obs_row) = cdb::users_by_ids(pool, &[observee_id]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -738,9 +744,11 @@ async fn user_index_action(call: Call, raw_user_id: String, lang: Option<String>
         Some(cids)
     };
 
+    // `api_v1_user_calendar_events_url`: the request's own `user_id`, escaped
     let base_url = format!(
-        "{}/api/v1/users/{raw_user_id}/calendar_events",
-        call.origin
+        "{}/api/v1/users/{}/calendar_events",
+        call.origin,
+        crate::routes::pages::json::escape_url_segment(&raw_user_id)
     );
     render_events_for_user(&call, Some(observee_id), observed_course_ids.as_deref(), &base_url)
         .await
@@ -1617,10 +1625,7 @@ pub(super) async fn replace_child_events(
                 current_by_code.insert(spec.context_code.clone(), list);
             }
             let dates_changed = spec.start_at != ch.start_at || spec.end_at != ch.end_at;
-            let child_tz = match ch.time_zone_edited.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(t) => CalTz::resolve(Some(t))?,
-                None => req_tz.clone(),
-            };
+            let child_tz = CalTz::edited_in(ch.time_zone_edited.as_deref(), req_tz);
             ch.start_at = spec.start_at;
             ch.end_at = spec.end_at;
             if dates_changed {
@@ -1815,15 +1820,11 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         .params
         .get("calendar_event[time_zone_edited]")
         .map(str::to_string);
-    let edited_tz = match tz_edited_raw.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(t) => CalTz::resolve(Some(t))?,
-        None => req_tz.clone(),
-    };
+    let edited_tz = CalTz::edited_in(tz_edited_raw.as_deref(), &req_tz);
     let rrule_param = call
         .params
         .get("calendar_event[rrule]")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
 
     let description = match call.params.get("calendar_event[description]") {
@@ -2012,7 +2013,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             (Some(s), Some(e)) => e - s,
             _ => Duration::zero(),
         };
-        let dtstarts = match validate_and_expand_rrule(rr_str, first_start, &edited_tz, RECURRING_EVENT_LIMIT) {
+        // `tzid: time_zone_edited || @current_user.time_zone&.tzinfo&.name || "UTC"`
+        let user_zone = CalTz::known_or_utc(user_row.as_ref().and_then(|u| u.time_zone.as_deref()));
+        let tzid = tz_edited.as_deref().unwrap_or(&user_zone.iana);
+        let dtstarts = match validate_and_expand_rrule(rr_str, first_start, tzid, RECURRING_EVENT_LIMIT, now) {
             Ok(list) => list,
             Err(RruleError::BadRequest(msg)) => {
                 return Ok(call.error(ApiError::Json(
@@ -2020,9 +2024,14 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     json!({ "message": msg }),
                 )));
             }
-            Err(RruleError::Unported(why)) => return Err(Fallback(why)),
+            Err(e) => {
+                // `get_calendar_context` set `@context`
+                crate::after_write::note_context(ctx.context_type(), ctx.id());
+                return Err(e.into());
+            }
         };
         if dtstarts.is_empty() {
+            crate::after_write::note_context(ctx.context_type(), ctx.id());
             return Err(Fallback::nil_method("[]="));
         }
         let series_uuid = generate_uuid_v4();
@@ -2356,11 +2365,12 @@ impl NewEventBroadcast {
     pub(super) async fn send(&self, call: &Call, row: &cdb::CalendarEventRow, now: NaiveDateTime) -> Result<(), Fallback> {
         let pool = call.ctx.app.db.default_pool();
         let base = crate::notifications::base_url(&call.ctx);
+        // `<% if asset.series_uuid %>`: the line is there, blank when the
+        // helper rescues to nil
         let rrule_nl = row
             .series_uuid
             .as_ref()
-            .and_then(|_| row.rrule.as_deref())
-            .and_then(super::json::rrule_to_natural_language);
+            .map(|_| row.rrule.as_deref().and_then(super::json::rrule_to_natural_language).unwrap_or_default());
         let rendered = self.zones.render(&self.plan, || {
             let mut r = crate::notifications::new_event_created_with_rrule(
                 &base,
@@ -2755,10 +2765,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         .get("calendar_event[time_zone_edited]")
         .map(str::to_string)
         .or_else(|| event.time_zone_edited.clone());
-    let edited_tz = match tz_edited_val.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(t) => CalTz::resolve(Some(t))?,
-        None => req_tz.clone(),
-    };
+    let edited_tz = CalTz::edited_in(tz_edited_val.as_deref(), &req_tz);
 
     let includes = compute_includes(&call, Some(&["web_conference"]));
     let (data, mut perm) =
@@ -2850,7 +2857,9 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     }
 
     if event.context_type == "AppointmentGroup" {
-        let ag = data.ags.get(&event.context_id).ok_or(Fallback("missing appointment group"))?;
+        // `data.ags` has every appointment group row, deleted ones too: no
+        // row means `context` is nil
+        let ag = data.ags.get(&event.context_id).ok_or_else(|| Fallback::nil_method("grants_right?"))?;
         if let Some(v) = call.params.value("calendar_event[participants_per_appointment]") {
             let limit = match v {
                 Param::Null => None,
@@ -2966,6 +2975,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             event,
             viewer_id,
             &req_tz,
+            &CalTz::known_or_utc(user_row.as_ref().and_then(|u| u.time_zone.as_deref())),
             &edited_tz,
             param_rrule_present,
             moved_ctx,
@@ -3035,7 +3045,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     }
     let child_sections = if let Some(ref specs) = child_specs {
         let Some(parent_ctx) = ContextRef::from_type_id(&event.context_type, event.context_id) else {
-            return Err(Fallback("unknown parent context for child_event_data"));
+            return Err(super::context_type_error(&event.context_type));
         };
         let existing_children = data
             .child_events
@@ -3226,6 +3236,7 @@ async fn update_series_event(
     mut target_event: CalendarEventRow,
     viewer_id: i64,
     req_tz: &CalTz,
+    user_tz: &CalTz,
     edited_tz: &CalTz,
     param_rrule_present: bool,
     moved_ctx: Option<(ContextRef, Option<i64>)>,
@@ -3284,9 +3295,15 @@ async fn update_series_event(
     let rrule_changed = param_rrule_val != target_event.rrule;
     let change_to_single_event =
         rrule_changed && param_rrule_present && param_rrule_val.is_none();
-    let eff_start = param_start
-        .or(target_event.start_at)
-        .ok_or(Fallback("series event missing start_at"))?;
+    // `params_for_update[:start_at] ||= target_event.start_at.iso8601` (and
+    // `end_at`): an undated event raises unless the param is given
+    let given = |k: &str| !matches!(call.params.value(k), None | Some(Param::Null));
+    if target_event.start_at.is_none() && !given("calendar_event[start_at]")
+        || target_event.end_at.is_none() && !given("calendar_event[end_at]")
+    {
+        return Err(Fallback::nil_method("iso8601"));
+    }
+    let eff_start = param_start.or(target_event.start_at).ok_or_else(|| Fallback::nil_method("iso8601"))?;
     let eff_end = param_end
         .or(target_event.end_at)
         .unwrap_or(eff_start);
@@ -3423,15 +3440,16 @@ async fn update_series_event(
         adjusted_all.clone()
     };
 
-    let target_local_start = req_tz.utc_to_local(eff_start);
-    let target_local_end = req_tz.utc_to_local(eff_end);
+    // `tz = @current_user.time_zone || UTC`, not `Time.zone`
+    let target_local_start = user_tz.utc_to_local(eff_start);
+    let target_local_end = user_tz.utc_to_local(eff_end);
     let (first_start_at, first_end_at, date_time_changed) =
         if which == "all" && !all_date_change_ok {
             let e0 = &events[0];
-            let s0_date = req_tz.utc_to_local(e0.start_at.unwrap_or(eff_start)).date();
-            let e0_date = req_tz.utc_to_local(e0.end_at.unwrap_or(eff_end)).date();
-            let fs = req_tz.local_to_utc(s0_date.and_time(target_local_start.time()));
-            let fe = req_tz.local_to_utc(e0_date.and_time(target_local_end.time()));
+            let s0_date = user_tz.utc_to_local(e0.start_at.unwrap_or(eff_start)).date();
+            let e0_date = user_tz.utc_to_local(e0.end_at.unwrap_or(eff_end)).date();
+            let fs = user_tz.local_to_utc(s0_date.and_time(target_local_start.time()));
+            let fe = user_tz.local_to_utc(e0_date.and_time(target_local_end.time()));
             (fs, fe, false)
         } else {
             let changed =
@@ -3446,7 +3464,7 @@ async fn update_series_event(
         events.len()
     };
     let dtstart_list: Vec<NaiveDateTime> = if let Some(ref rr_str) = param_rrule_val {
-        match validate_and_expand_rrule(rr_str, first_start_at, req_tz, update_limit) {
+        match validate_and_expand_rrule(rr_str, first_start_at, &user_tz.iana, update_limit, now) {
             Ok(list) => list,
             Err(RruleError::BadRequest(msg)) => {
                 return Ok(call.error(ApiError::Json(
@@ -3454,7 +3472,7 @@ async fn update_series_event(
                     json!({ "message": msg }),
                 )));
             }
-            Err(RruleError::Unported(why)) => return Err(Fallback(why)),
+            Err(e) => return Err(e.into()),
         }
     } else {
         vec![]
@@ -4554,7 +4572,8 @@ async fn reserve_action(
     let ag = data
         .ags
         .get(&event.context_id)
-        .ok_or(Fallback("missing appointment group"))?;
+        // `grants_right?(user, :reserve)` asks the nil `context` first
+        .ok_or_else(|| Fallback::nil_method("grants_right?"))?;
     let ag_ctxs = data.ag_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
     let ag_subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
     let ag_r = data.ag_rights.get(&ag.id);
@@ -4587,7 +4606,9 @@ async fn reserve_action(
         .as_deref()
         .or_else(|| call.params.get("participant_id"))
     {
-        Some(raw) => Some(parse_id(raw)?),
+        // `Shard.relative_id_for(params[:participant_id], ...)`: nil (as if
+        // absent) when Switchman can't read it
+        Some(raw) => crate::api::find::integral_id_for(raw),
         None => None,
     };
 
@@ -5147,7 +5168,8 @@ async fn get_course_timetable_action(
         Err(res) => return Ok(res),
     };
     ensure_single_shard(&call).await?;
-    let course_id = parse_id(&raw_course_id)?;
+    // `get_context`: `api_find(Course.active, params[:course_id])`
+    let course_id = crate::api::find::course_id(&call, &raw_course_id).await?.unwrap_or(crate::api::find::NO_ROW);
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = cdb::courses_by_ids(pool, &[course_id]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -5204,7 +5226,8 @@ async fn set_course_timetable_events_action(
         Err(res) => return Ok(res),
     };
     ensure_single_shard(&call).await?;
-    let course_id = parse_id(&raw_course_id)?;
+    // `get_context`: `api_find(Course.active, params[:course_id])`
+    let course_id = crate::api::find::course_id(&call, &raw_course_id).await?.unwrap_or(crate::api::find::NO_ROW);
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = cdb::courses_by_ids(pool, &[course_id]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -5233,11 +5256,10 @@ async fn set_course_timetable_events_action(
     }
 
     let section_id: Option<i64> = if let Some(raw_sid) = call.params.get("course_section_id") {
-        let sid = parse_id(raw_sid)?;
-        let secs = cdb::active_sections_for_courses(pool, &[course_id]).await?;
-        if !secs.iter().any(|s| s.id == sid) {
+        let secs: Vec<i64> = cdb::active_sections_for_courses(pool, &[course_id]).await?.iter().map(|s| s.id).collect();
+        let Some(sid) = super::api_find_section(&call.ctx, Some((course_id, &secs)), raw_sid).await? else {
             return Ok(call.error(ApiError::NotFound));
-        }
+        };
         Some(sid)
     } else {
         None
@@ -5266,59 +5288,72 @@ async fn set_course_timetable_events_action(
         None => format!("course_{course_id}"),
     };
 
-    let parse_dt = |s: &str| -> Option<NaiveDateTime> {
-        let s = s.trim();
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.naive_utc())
-            .or_else(|| {
-                chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z")
-                    .ok()
-                    .map(|dt| dt.naive_utc())
-            })
-            .or_else(|| {
-                NaiveDateTime::parse_from_str(s.strip_suffix(" UTC").unwrap_or(s), "%Y-%m-%d %H:%M:%S").ok()
-            })
-            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
-    };
-
     let mut parsed_events: Vec<RubyValue> = Vec::with_capacity(event_items.len());
     let mut codes: HashSet<String> = HashSet::with_capacity(event_items.len());
     let mut errors: Vec<&'static str> = Vec::new();
     let mut missing_dates = false;
 
+    // `CanvasTime.try_parse(hash[key])` in `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
+    let parse_dt = |p: Option<&crate::api::Param>| -> Result<Option<NaiveDateTime>, Fallback> {
+        match p.and_then(crate::api::Param::text) {
+            Some(s) => Ok(crate::time_parse::try_parse(&zone, s, now)?),
+            None => Ok(None),
+        }
+    };
+    // `Time.zone`, the one TimeZone object every value's `zone` aliases
+    let mut zone_seen = false;
+    let mut twz = |t: NaiveDateTime| {
+        let zone_value = if std::mem::replace(&mut zone_seen, true) {
+            RubyValue::Alias(1)
+        } else {
+            RubyValue::Anchor(1, Box::new(RubyValue::Object {
+                class: "ActiveSupport::TimeZone".into(),
+                ivars: vec![(RubyValue::Str("name".into()), RubyValue::Str(zone.iana.clone()))],
+            }))
+        };
+        RubyValue::Object {
+            class: "ActiveSupport::TimeWithZone".into(),
+            ivars: vec![
+                (RubyValue::Str("utc".into()), RubyValue::Time(naive_utc_to_yaml_time(t))),
+                (RubyValue::Str("zone".into()), zone_value),
+                (RubyValue::Str("time".into()), RubyValue::Time(naive_utc_to_yaml_time(zone.utc_to_local(t)))),
+            ],
+        }
+    };
+
     for item in event_items {
         let crate::api::Param::Hash(m) = item else {
             return Err(Fallback::no_method_on("to_unsafe_h", item));
         };
-        let get_str = |k: &str| m.get(k).and_then(crate::api::Param::text);
-        let start_dt = get_str("start_at").and_then(parse_dt);
-        let end_dt = get_str("end_at").and_then(parse_dt);
+        let start_dt = parse_dt(m.get("start_at"))?;
+        let end_dt = parse_dt(m.get("end_at"))?;
         let (Some(sdt), Some(edt)) = (start_dt, end_dt) else {
             missing_dates = true;
             continue;
         };
-        let code = match get_str("code").filter(|s| !s.is_empty()) {
-            Some(c) => c.to_string(),
-            None => format!(
-                "{ctx_asset}_{}-{}",
-                sdt.and_utc().timestamp(),
-                edt.and_utc().timestamp()
-            ),
+        // `params[:events].map(&:to_unsafe_h)`: every key in order, the
+        // dates as TimeWithZone, then `hash[:code] ||= ...`
+        let mut h = Vec::with_capacity(m.len() + 1);
+        for (k, v) in m.iter() {
+            let value = match k.as_str() {
+                "start_at" => twz(sdt),
+                "end_at" => twz(edt),
+                _ => crate::routes::migrations::param_to_ruby_value(v),
+            };
+            h.push((RubyValue::Str(k.clone()), value));
+        }
+        let code = match m.get("code").filter(|v| !matches!(v, crate::api::Param::Null)) {
+            Some(v) => crate::api::Param::text(v).unwrap_or_default().to_string(),
+            None => {
+                let c = format!("{ctx_asset}_{}-{}", sdt.and_utc().timestamp(), edt.and_utc().timestamp());
+                h.push((RubyValue::Str("code".into()), RubyValue::Str(c.clone())));
+                c
+            }
         };
-        codes.insert(code.clone());
-        let mut h = vec![
-            (RubyValue::Symbol("start_at".into()), RubyValue::Time(naive_utc_to_yaml_time(sdt))),
-            (RubyValue::Symbol("end_at".into()), RubyValue::Time(naive_utc_to_yaml_time(edt))),
-            (RubyValue::Symbol("code".into()), RubyValue::Str(code)),
-        ];
-        if let Some(loc) = get_str("location_name") {
-            h.push((RubyValue::Symbol("location_name".into()), RubyValue::Str(loc.to_string())));
-        }
-        if let Some(title) = get_str("title") {
-            h.push((RubyValue::Symbol("title".into()), RubyValue::Str(title.to_string())));
-        }
-        parsed_events.push(RubyValue::Hash(h));
+        codes.insert(code);
+        parsed_events.push(RubyValue::HashWithIndifferentAccess(h));
     }
 
     if missing_dates {
@@ -5363,7 +5398,8 @@ async fn set_course_timetable_events_action(
             ivars,
             "create_or_update_events",
         )
-        .arg(RubyValue::Array(parsed_events)),
+        .arg(RubyValue::Array(parsed_events))
+        .sender(canvas_jobs::ruby::Sender::Other),
     );
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let opts = RubyOptions {
@@ -5416,7 +5452,8 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         Err(res) => return Ok(res),
     };
     ensure_single_shard(&call).await?;
-    let course_id = parse_id(&raw_course_id)?;
+    // `get_context`: `api_find(Course.active, params[:course_id])`
+    let course_id = crate::api::find::course_id(&call, &raw_course_id).await?.unwrap_or(crate::api::find::NO_ROW);
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = cdb::courses_by_ids(pool, &[course_id]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -5523,12 +5560,9 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         let section = if key == "all" {
             None
         } else {
-            let found = if let Some(sis) = key.strip_prefix("sis_section_id:") {
-                sections.iter().find(|s| s.1.as_deref() == Some(sis))
-            } else {
-                let id = parse_id(key)?;
-                sections.iter().find(|s| s.0 == id)
-            };
+            let ids: Vec<i64> = sections.iter().map(|s| s.0).collect();
+            let id = super::api_find_section(&call.ctx, Some((course_id, &ids)), key).await?;
+            let found = sections.iter().find(|s| Some(s.0) == id);
             match found {
                 Some(s) => Some(s.clone()),
                 None => return Ok(call.error(ApiError::NotFound)),

@@ -681,7 +681,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     if !sub_codes.is_empty() {
         if courses.len() == 1 && sub_codes.len() == 1 && sub_codes[0].starts_with("group_category_")
         {
-            let gc_id = parse_id(sub_codes[0].strip_prefix("group_category_").unwrap())?;
+            // `GroupCategory.where(id: $1).first`
+            let gc_id = super::where_id(sub_codes[0].strip_prefix("group_category_").unwrap());
             match cdb::group_categories_by_ids(pool, &[gc_id]).await?.pop() {
                 None => ag_sub_rows.push((None, None, sub_codes[0].clone())),
                 Some(gc) => {
@@ -713,7 +714,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             }
             for sc in &sub_codes {
                 if let Some(rest) = sc.strip_prefix("course_section_") {
-                    let sid = parse_id(rest)?;
+                    let sid = super::where_id(rest); // `CourseSection.where(id: $1).first`
                     let Some(sec) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
                         ag_sub_rows.push((None, None, sc.clone()));
                         continue;
@@ -1006,7 +1007,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                 continue;
             }
             if let Some(rest) = sc.strip_prefix("course_section_") {
-                let sid = parse_id(rest)?;
+                let sid = super::where_id(rest); // `CourseSection.where(id: $1).first`
                 let Some(sec) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
                     if !new_sub_rows.iter().any(|(_, _, code)| code == sc) {
                         new_sub_rows.push((None, None, sc.clone()));
@@ -1596,7 +1597,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         })
         .await??;
 
-    let base = format!("{}/api/v1/appointment_groups/{raw_id}/users", call.origin);
+    let base = format!("{}/api/v1/appointment_groups/{id}/users", call.origin);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(rendered)), &link))
 }
@@ -1676,7 +1677,7 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(invalid_page(&call));
     };
     let slice = page.slice(&filtered);
-    let base = format!("{}/api/v1/appointment_groups/{raw_id}/groups", call.origin);
+    let base = format!("{}/api/v1/appointment_groups/{id}/groups", call.origin);
     let link = page.link_header(&base, &call.params);
     if slice.is_empty() {
         return Ok(api::with_link(call.json(Value::Array(vec![])), &link));

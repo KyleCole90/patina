@@ -1557,7 +1557,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             }
             None
         } else {
-            crate::notifications::plan_announcement(
+            crate::notifications::plan_announcement_sections(
                 pool,
                 &crate::notifications::AnnouncementFacts {
                     course_id: context_id,
@@ -1567,6 +1567,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                     section_specific: is_section_specific,
                     message: stored_message,
                 },
+                Some(&section_ids),
             )
             .await?
         }

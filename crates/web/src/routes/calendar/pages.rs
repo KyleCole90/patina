@@ -95,7 +95,8 @@ async fn calendars_show_page(
                     Err(not_found) => return Ok(not_found),
                 }
             }
-            (None, Some(raw)) => CalCtx::Group(parse_id(raw)?),
+            // `get_context`: `api_find(Group.active, params[:group_id])`
+            (None, Some(raw)) => CalCtx::Group(crate::api::find::group_id(&req.ctx, raw).await?.unwrap_or(crate::api::find::NO_ROW)),
             (None, None) => unreachable!("context calendar routes capture a context id"),
         },
     };
@@ -154,11 +155,8 @@ async fn calendars_show_page(
     let Some(user_row) = cdb::users_by_ids(pool, &[me]).await?.pop() else {
         return Err(Fallback::NOT_FOUND);
     };
-    let uuid = shell
-        .user
-        .uuid
-        .as_deref()
-        .ok_or(Fallback("user without a uuid"))?;
+    // `Shell::load` gives every user a uuid (it answers for one without)
+    let uuid = shell.user.uuid.as_deref().unwrap_or_default();
     let base_url = req.base_url();
     // `get_context`: the course or group page shell
     let ctx_shell = match cal_ctx {
@@ -360,7 +358,9 @@ async fn calendars_show_page(
     // Optional event_id param
     let (mut active_event_id, mut view_start): (Value, Value) = (Value::Null, Value::Null);
     if let Some(raw_eid) = req.params.get("event_id") {
-        if let Ok(eid) = parse_id(raw_eid) {
+        // `params[:event_id] =~ Api::ID_REGEX && CalendarEvent.where(id:).first`
+        let id_regex = (1..=19).contains(&raw_eid.len()) && raw_eid.bytes().all(|b| b.is_ascii_digit());
+        if let Some(eid) = id_regex.then(|| super::where_id(raw_eid)) {
             if let Some(ev) = cdb::calendar_event_by_id(pool, eid).await? {
                 if let Some(sa) = ev.start_at {
                     let tz = super::tz::CalTz::resolve(Some(&shell.time_zone))?;
@@ -1434,11 +1434,10 @@ pub(super) async fn calendar_event_form_page(
     };
 
     if let Some(raw_user) = path.get("user_id") {
-        let uid = if raw_user == "self" {
-            shell.user.id
-        } else {
-            parse_id(raw_user)?
-        };
+        // `get_context`: `api_find(User.active, params[:user_id])`
+        let uid = crate::api::find::user_id(pool, req.ctx.domain_root_account.id, Some(shell.user.id), raw_user)
+            .await?
+            .unwrap_or(crate::api::find::NO_ROW);
         let target_user = cdb::users_by_ids(pool, &[uid])
             .await?
             .pop()
@@ -1510,12 +1509,12 @@ pub(super) async fn calendar_event_form_page(
                         "url": format!("{}/{url}/{uid}", shell.base_url),
                     })
                 });
-                // the layout tells a user `@context` by its `current_context`;
-                // without one it can't list the user's top navigation tools
-                let top_nav = shell.flag(page::Owner::Root, "top_navigation_placement")
-                    && shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation"));
-                if current_context.is_none() && top_nav {
-                    return Err(Fallback("top_navigation tools without a course or account"));
+                // the layout lists a user `@context`'s top navigation tools
+                // when it has a `current_context`; another user's are those
+                // of `User#account`
+                if current_context.is_none() && shell.lists_top_navigation_tools() {
+                    let account = cdb::user_pseudonym_account_id(pool, uid).await?;
+                    page::context::insert_other_user_top_navigation_tools(&req, &shell, account, &mut env).await?;
                 }
                 let wrap = Box::new(move |mut p: Page| {
                     p.user_current_context = current_context;
@@ -1603,7 +1602,7 @@ pub(super) async fn calendar_event_form_page(
     }
 
     if let Some(raw_group) = path.get("group_id") {
-        let gid = parse_id(raw_group)?;
+        let gid = crate::api::find::group_id(&req.ctx, raw_group).await?.unwrap_or(crate::api::find::NO_ROW);
         let ctx = page::GroupShell::load(
             &req,
             &shell,
@@ -1964,13 +1963,15 @@ async fn calendar_event_show_json(
     let id = parse_id(raw_id.strip_suffix(".json").unwrap_or(raw_id))?;
     let pool = call.ctx.app.db.default_pool();
     let (ctx_type, ctx_id) = if let Some(r) = path.get("course_id") {
-        ("Course", parse_id(r)?)
+        // `get_context`: `api_find(...)` of each context
+        ("Course", crate::api::find::course_id(&call, r).await?.unwrap_or(crate::api::find::NO_ROW))
     } else if let Some(r) = path.get("group_id") {
-        ("Group", parse_id(r)?)
+        ("Group", crate::api::find::group_id(&call.ctx, r).await?.unwrap_or(crate::api::find::NO_ROW))
     } else if let Some(r) = path.get("user_id") {
-        ("User", if r == "self" { viewer_id } else { parse_id(r)? })
+        let root = call.ctx.domain_root_account.id;
+        ("User", crate::api::find::user_id(pool, root, Some(viewer_id), r).await?.unwrap_or(crate::api::find::NO_ROW))
     } else if let Some(r) = path.get("account_id") {
-        ("Account", if r == "self" { call.ctx.domain_root_account.id } else { parse_id(r)? })
+        ("Account", crate::api::find::account_id(&call.ctx, r).await?.unwrap_or(crate::api::find::NO_ROW))
     } else {
         unreachable!("show routes capture a context id");
     };
@@ -2036,7 +2037,8 @@ pub async fn section_calendar_event_show(
 ) -> Response {
     let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| async move {
-        let section = parse_id(&section)?;
+        // `get_context`: `api_find(CourseSection, params[:course_section_id])`
+        let section = super::api_find_section(&req.ctx, None, &section).await?.unwrap_or(crate::api::find::NO_ROW);
         let id = parse_id(&id)?;
         let pool = req.ctx.app.db.default_pool();
         let Some(sec) = cdb::sections_by_ids(pool, &[section]).await?.pop() else {
@@ -2124,7 +2126,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
         }
         (None, None) => {
             if let Some(raw_group) = path.get("group_id") {
-                let gid = parse_id(raw_group)?;
+                let gid = crate::api::find::group_id(&req.ctx, raw_group).await?.unwrap_or(crate::api::find::NO_ROW);
                 let ctx = page::GroupShell::load(&req, &shell, gid, &[]).await?;
                 return page::error_pages::not_found_in_context(&req, &shell, &headers, ctx.page(Page::default())).await;
             } else if let Some(raw_account) = path.get("account_id") {
@@ -2132,7 +2134,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                 let ctx = page::AccountShell::load(&req, &shell, aid, &[]).await?;
                 return page::error_pages::not_found_in_context(&req, &shell, &headers, ctx.page(Page::default())).await;
             } else if let Some(raw_user) = path.get("user_id") {
-                let uid = if raw_user == "self" { shell.user.id } else { parse_id(raw_user)? };
+                let uid = crate::api::find::user_id(pool, req.ctx.domain_root_account.id, Some(shell.user.id), raw_user).await?.unwrap_or(crate::api::find::NO_ROW);
                 return Err(Fallback::not_found_at(
                     crate::page::error_pages::ErrorAt::new("User", uid, None),
                 ));
@@ -2146,7 +2148,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
         let asset = if let Some(cid) = course_id {
             Some(format!("course_{cid}"))
         } else if let Some(raw_group) = path.get("group_id") {
-            let gid = parse_id(raw_group)?;
+            let gid = crate::api::find::group_id(&req.ctx, raw_group).await?.unwrap_or(crate::api::find::NO_ROW);
             page::GroupShell::load(&req, &shell, gid, &[]).await?;
             Some(format!("group_{gid}"))
         } else if let Some(raw_account) = path.get("account_id") {
@@ -2154,7 +2156,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
             page::AccountShell::load(&req, &shell, aid, &[]).await?;
             Some(format!("account_{aid}"))
         } else if let Some(user) = path.get("user_id") {
-            let uid = if user == "self" { shell.user.id } else { parse_id(user)? };
+            let uid = crate::api::find::user_id(pool, req.ctx.domain_root_account.id, Some(shell.user.id), user).await?.unwrap_or(crate::api::find::NO_ROW);
             if cdb::users_by_ids(pool, &[uid]).await?.is_empty() {
                 return Err(Fallback::NOT_FOUND);
             }
@@ -2199,7 +2201,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
             let root = ctx.course.root_account_id;
             (ShowCtx::Course(ctx), "Course", cid, format!("course_{cid}"), format!("/courses/{cid}"), can_m, root)
         } else if let Some(raw_group) = path.get("group_id") {
-            let gid = parse_id(raw_group)?;
+            let gid = crate::api::find::group_id(&req.ctx, raw_group).await?.unwrap_or(crate::api::find::NO_ROW);
             let ctx = page::GroupShell::load(&req, &shell, gid, &["read", "manage_calendar"]).await?;
             if !perms.read {
                 return crate::routes::groups_collab::pages::render_unauthorized_page(
@@ -2235,7 +2237,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
             let root = ctx.account.root_account_id.filter(|id| *id != 0).unwrap_or(aid);
             (ShowCtx::Account(ctx), "Account", aid, format!("account_{aid}"), format!("/accounts/{aid}"), can_m, root)
         } else if let Some(raw_user) = path.get("user_id") {
-            let uid = if raw_user == "self" { shell.user.id } else { parse_id(raw_user)? };
+            let uid = crate::api::find::user_id(pool, req.ctx.domain_root_account.id, Some(shell.user.id), raw_user).await?.unwrap_or(crate::api::find::NO_ROW);
             let target_user = cdb::users_by_ids(pool, &[uid])
                 .await?
                 .pop()

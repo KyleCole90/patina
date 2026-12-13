@@ -25,7 +25,7 @@ use super::json::{fmt_date, fmt_time, opt_str};
 use super::tz::CalTz;
 use super::{
     CalPerm, ContextRef, Outcome, course_color, course_friendly_name, get_user_course_nicknames,
-    html_needs_ruby_rewrite, needs_api_user_content, invalid_page, param_strings, parse_id, unauthorized,
+    needs_api_user_content, invalid_page, param_strings, parse_id, unauthorized,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::policy_flags::PolicyFlags;
@@ -562,7 +562,7 @@ pub(crate) async fn render_assignment_events_for_user(
     };
 
     // Pre-rewrite HTML descriptions (`api_user_content`) for expanded items when not excluded.
-    let mut rewritten_descs: HashMap<i64, Result<String, &'static str>> = HashMap::new();
+    let mut rewritten_descs: HashMap<i64, Result<String, Fallback>> = HashMap::new();
     if !excludes.iter().any(|e| e == "description") {
         let loc_prefix = if sub_assignment { "sub_assignment" } else { "assignment" };
         for item in &expanded {
@@ -582,8 +582,7 @@ pub(crate) async fn render_assignment_events_for_user(
                         target_user_id,
                         false,
                     )
-                    .await
-                    .map_err(|Fallback(why)| why);
+                    .await;
                     rewritten_descs.insert(item.effective.id, res);
                 }
             }
@@ -728,7 +727,7 @@ pub(crate) async fn show_assignment_event(
     let enc_key = encryption_key(call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
-    let mut rewritten_descs: HashMap<i64, Result<String, &'static str>> = HashMap::new();
+    let mut rewritten_descs: HashMap<i64, Result<String, Fallback>> = HashMap::new();
     if !excludes.iter().any(|e| e == "description") {
         if let Some(desc) = asg.description.as_deref() {
             if needs_api_user_content(call, desc) {
@@ -743,8 +742,7 @@ pub(crate) async fn show_assignment_event(
                     Some(viewer_id),
                     false,
                 )
-                .await
-                .map_err(|Fallback(why)| why);
+                .await;
                 rewritten_descs.insert(asg.id, res);
             }
         }
@@ -1136,7 +1134,7 @@ pub(crate) fn build_assignment_event_json(
     peer_review_alloc_flag: bool,
     excludes: &[String],
     origin: &str,
-    rewritten_descs: Option<&HashMap<i64, Result<String, &'static str>>>,
+    rewritten_descs: Option<&HashMap<i64, Result<String, Fallback>>>,
 ) -> Result<Value, Fallback> {
     let exclude_desc = excludes.iter().any(|e| e == "description");
     let exclude_asg = excludes.iter().any(|e| e == "assignment");
@@ -1146,15 +1144,10 @@ pub(crate) fn build_assignment_event_json(
     } else if let Some(res) = rewritten_descs.and_then(|m| m.get(&a.id)) {
         match res {
             Ok(s) => Some(s.clone()),
-            Err(why) => return Err(Fallback(why)),
+            Err(f) => return Err(f.clone()),
         }
-    } else if let Some(desc) = a.description.as_deref() {
-        if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
-            return Err(Fallback("api_user_content HTML rewrite"));
-        }
-        Some(desc.to_string())
     } else {
-        None
+        a.description.as_deref().map(super::not_rewritten)
     };
 
     // `api_json(assignment, user, session, only: %w[created_at updated_at title all_day all_day_date workflow_state submission_types (description)])`
@@ -1264,16 +1257,14 @@ pub(crate) fn build_sub_assignment_event_json(
     user_submitted: Option<bool>,
     excludes: &[String],
     origin: &str,
-    rewritten_descs: Option<&HashMap<i64, Result<String, &'static str>>>,
+    rewritten_descs: Option<&HashMap<i64, Result<String, Fallback>>>,
 ) -> Result<Value, Fallback> {
-    let parent_id = sub_a
+    // The loaders add every `parent_assignment_id`, so a parent is missing
+    // only when no row has its id: `assignment_json(nil, ...)` raises
+    let parent = sub_a
         .parent_assignment_id
-        .ok_or(Fallback("sub_assignment missing parent_assignment_id"))?;
-    let parent = av
-        .rows
-        .assignments
-        .get(&parent_id)
-        .ok_or(Fallback("sub_assignment parent not loaded"))?;
+        .and_then(|id| av.rows.assignments.get(&id))
+        .ok_or_else(|| Fallback::nil_method("new_record?"))?;
 
     let exclude_desc = excludes.iter().any(|e| e == "description");
     let desc_val: Option<String> = if exclude_desc {
@@ -1281,15 +1272,10 @@ pub(crate) fn build_sub_assignment_event_json(
     } else if let Some(res) = rewritten_descs.and_then(|m| m.get(&sub_a.id)) {
         match res {
             Ok(s) => Some(s.clone()),
-            Err(why) => return Err(Fallback(why)),
+            Err(f) => return Err(f.clone()),
         }
-    } else if let Some(desc) = sub_a.description.as_deref() {
-        if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
-            return Err(Fallback("api_user_content HTML rewrite"));
-        }
-        Some(desc.to_string())
     } else {
-        None
+        sub_a.description.as_deref().map(super::not_rewritten)
     };
 
     let parent_hash = av

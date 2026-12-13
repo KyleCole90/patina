@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     AgRights, ContextRef, ag_participant_type, calendar_event_grants, course_color,
-    course_friendly_name, html_needs_ruby_rewrite,
+    course_friendly_name,
 };
 use crate::api::Fallback;
 
@@ -56,7 +56,7 @@ pub(crate) struct EventRenderData {
     /// Current request timestamp for `group_json`.
     pub now: NaiveDateTime,
     /// Pre-rewritten `api_user_content` descriptions keyed by `calendar_event.id`.
-    pub rewritten_descriptions: HashMap<i64, Result<String, &'static str>>,
+    pub rewritten_descriptions: HashMap<i64, Result<String, Fallback>>,
     /// `api_conference_json` per web conference id, when `include` asked for
     /// `web_conference` (`None`: not loaded).
     pub conferences: Option<HashMap<i64, Value>>,
@@ -158,7 +158,7 @@ pub(crate) fn calendar_event_json(
 ) -> Result<Value, Fallback> {
     let viewer_uid = viewer.map(UserId);
     let ctx = ContextRef::from_type_id(&event.context_type, event.context_id)
-        .ok_or(Fallback("unknown event context_type"))?;
+        .ok_or_else(|| super::context_type_error(&event.context_type))?;
 
     let exclude_desc = opts.excludes.iter().any(|e| e == "description");
     let desc_val: Option<String> = if exclude_desc {
@@ -166,15 +166,10 @@ pub(crate) fn calendar_event_json(
     } else if let Some(res) = data.rewritten_descriptions.get(&event.id) {
         match res {
             Ok(s) => Some(s.clone()),
-            Err(reason) => return Err(Fallback(reason)),
+            Err(f) => return Err(f.clone()),
         }
-    } else if let Some(desc) = event.description.as_deref() {
-        if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
-            return Err(Fallback("api_user_content HTML rewrite"));
-        }
-        Some(desc.to_string())
     } else {
-        None
+        event.description.as_deref().map(super::not_rewritten)
     };
 
     let parent_event = event
@@ -1057,32 +1052,13 @@ pub(crate) fn account_calendar_json(
 
 /// Port of `RruleHelper#rrule_to_natural_language` (English locale).
 pub(crate) fn rrule_to_natural_language(rrule: &str) -> Option<String> {
-    let stripped = rrule.strip_prefix("RRULE:").unwrap_or(rrule);
-    let mut opts: HashMap<&str, &str> = HashMap::new();
-    for pair in stripped.split(';') {
-        if let Some((k, v)) = pair.split_once('=') {
-            opts.insert(k, v);
-        }
-    }
-    let interval: i64 = opts.get("INTERVAL")?.parse().ok()?;
-    if interval <= 0 {
-        return None;
-    }
+    // `rrule_parse` and `rrule_validate_common_opts`; any raise is nil
+    let owned = super::rrule::rrule_parse_fields(rrule)?;
+    let opts: HashMap<&str, &str> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let interval = crate::api::paginate::ruby_to_i(opts.get("INTERVAL")?);
     let count = opts.get("COUNT").copied();
-    let until = opts.get("UNTIL").copied();
-    if count.is_none() && until.is_none() {
-        return None;
-    }
-    if let Some(c) = count {
-        let cn: i64 = c.parse().ok()?;
-        if cn <= 0 || cn > 400 {
-            return None;
-        }
-    }
-    let until_fmt = match until {
-        Some(u) => Some(format_rrule_until(u)?),
-        None => None,
-    };
+    // `format_date(until_date)`, read only by the UNTIL branches
+    let until_fmt = opts.get("UNTIL").and_then(|u| super::rrule::format_date(u));
 
     match *opts.get("FREQ")? {
         "DAILY" => {
@@ -1330,18 +1306,6 @@ fn parse_byday(byday: &str) -> Option<Vec<(i32, &'static str)>> {
             Some((occ, abbr))
         })
         .collect()
-}
-
-fn format_rrule_until(raw: &str) -> Option<String> {
-    let date_part = raw.split('T').next()?;
-    if date_part.len() < 8 {
-        return None;
-    }
-    let y: i32 = date_part[0..4].parse().ok()?;
-    let m: u32 = date_part[4..6].parse().ok()?;
-    let d: u32 = date_part[6..8].parse().ok()?;
-    let date = NaiveDate::from_ymd_opt(y, m, d)?;
-    Some(date.format("%b %-d, %Y").to_string())
 }
 
 fn ordinalize(n: i32) -> String {

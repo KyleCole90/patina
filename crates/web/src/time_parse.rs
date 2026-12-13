@@ -382,7 +382,7 @@ fn fraction_nanos(digits: &str) -> i64 {
 
 /// `Time.new(year, mon, mday, hour, min, sec)`: `obj2ubits`, the month-day
 /// normalization and `validate_vtm`, then a leap second or hour 24 rolls over.
-fn time_new(year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64, nanos: i64) -> Result<NaiveDateTime, Invalid> {
+pub(crate) fn time_new(year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64, nanos: i64) -> Result<NaiveDateTime, Invalid> {
     let ubits = |v: i64, bits: u32| if v < 0 || v > (1 << bits) - 1 { Err(raised("argument out of range")) } else { Ok(v) };
     let (mut mon, mut mday) = (ubits(mon, 4)?, ubits(mday, 5)?);
     let (hour, min, sec) = (ubits(hour, 5)?, ubits(min, 6)?, ubits(sec, 6)?);

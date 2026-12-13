@@ -49,7 +49,7 @@ impl Call {
 }
 
 /// The handler met a case the port doesn't cover. Rails answers it instead.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Fallback(pub &'static str);
 
 impl Fallback {

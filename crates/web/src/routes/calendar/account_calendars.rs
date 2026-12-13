@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::json::account_calendar_json;
 use super::{
-    CalPerm, Outcome, ensure_single_shard, icu_ranks, invalid_page, parse_id,
+    CalPerm, Outcome, ensure_single_shard, icu_ranks, invalid_page,
     require_user, unauthorized,
 };
 use crate::AppState;
@@ -89,12 +89,8 @@ pub async fn bulk_update(
 
 async fn find_active_account(call: &Call, raw: &str) -> Result<Result<AccountCalRow, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let id = match raw {
-        "self" => call.ctx.domain_root_account.id,
-        "site_admin" => crate::site_admin::id(&call.ctx).await?,
-        "default" => crate::site_admin::default_id(&call.ctx).await?,
-        other => parse_id(other)?,
-    };
+    // `api_find(Account.active, params[:account_id])`
+    let id = crate::api::find::account_id(&call.ctx, raw).await?.unwrap_or(crate::api::find::NO_ROW);
     let Some(acct) = cdb::account_cal_by_id(pool, id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };

@@ -271,12 +271,46 @@ pub fn routes() -> Router<AppState> {
 
 pub(crate) type Outcome = Result<Response, Fallback>;
 
-/// Parses a Canvas numeric ID (rejecting cross-shard or non-numeric IDs via Fallback).
+/// `Model.find(raw)`'s id ([`crate::api::find::find_id`]), or
+/// [`crate::api::find::NO_ROW`] for the `RecordNotFound` of a form `find`
+/// can't read (`"abc"`, `"12abc"`): the caller's lookup then misses.
 pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(gid) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
-        return Err(Fallback("non-numeric id"));
-    };
-    Ok(gid)
+    Ok(crate::api::find::find_id(raw)?.unwrap_or(crate::api::find::NO_ROW))
+}
+
+/// `api_find(CourseSection, raw)` (or, with `active` = the course and its
+/// active section ids, `api_find(course.active_course_sections, raw)`):
+/// `None` is the `RecordNotFound`. A plain id is checked by the caller's
+/// lookup ([`crate::api::find::NO_ROW`] when no row can have it).
+pub(crate) async fn api_find_section(
+    ctx: &crate::ctx::Ctx,
+    active: Option<(i64, &[i64])>,
+    raw: &str,
+) -> Result<Option<i64>, Fallback> {
+    use crate::api::find::SisKey;
+    Ok(match crate::api::find::sis_key(raw)? {
+        None => None,
+        Some(SisKey::Id(id)) => match active {
+            Some((_, ids)) => ids.contains(&id).then_some(id),
+            None => Some(id),
+        },
+        Some(SisKey::Column(name, value)) => match name.as_str() {
+            "sis_section_id" | "sis_integration_id" => {
+                let pool = ctx.app.db.default_pool();
+                let root = ctx.domain_root_account.id;
+                let integration = name == "sis_integration_id";
+                cdb::section_id_by_sis(pool, active.map(|a| a.0), integration, &value, root).await?
+            }
+            _ => None,
+        },
+    })
+}
+
+/// `where(id: raw).first` / `find_by(id: raw)`'s id
+/// ([`crate::api::find::where_id`]: `"12abc"` is 12), or
+/// [`crate::api::find::NO_ROW`] when no row can match.
+pub(crate) fn where_id(raw: &str) -> i64 {
+    crate::api::find::where_id(raw).unwrap_or(crate::api::find::NO_ROW)
 }
 
 /// `Course.require_assignment_groups(@contexts)` for `(course id, root
@@ -1614,6 +1648,23 @@ pub(crate) fn needs_api_user_content(call: &Call, html: &str) -> bool {
     !html.is_empty() && (!in_app || html_needs_ruby_rewrite(html))
 }
 
+/// `record.context` on a polymorphic `context_type` no Canvas code writes:
+/// Rails raises on a name it has no constant for.
+pub(crate) fn context_type_error(t: &str) -> Fallback {
+    Fallback::raised("NameError", format!("uninitialized constant {t}"))
+}
+
+/// A description outside its caller's `api_user_content` pre-pass. Each
+/// pre-pass rewrites every row its caller renders whose text
+/// [`needs_api_user_content`] (which holds wherever
+/// [`html_needs_ruby_rewrite`] does), so the text is already what Rails shows.
+pub(crate) fn not_rewritten(desc: &str) -> String {
+    if html_needs_ruby_rewrite(desc) {
+        tracing::error!("a description missed its api_user_content pre-pass");
+    }
+    desc.to_string()
+}
+
 /// True when `html` might be altered by `CanvasSanitize` or `api_user_content`:
 /// markup, characters Nokogiri's serializer escapes or the parser drops, and
 /// links the rewriter touches (a `/courses/:id` URL loses its trailing slash).
@@ -1842,16 +1893,16 @@ pub(crate) async fn icu_ranks(
     Ok(ranks)
 }
 
-/// Sorts `v` by [`collation_key`] of `text`, then `tie`; `why` when a key
-/// can't be built. `desc` reverses the whole order.
+/// Sorts `v` by the ICU sort key of `text`, then `tie`. `desc` reverses the
+/// whole order. (`_why` and the `Result` predate the infallible key.)
 pub(crate) fn collate_by<T>(
     v: &mut Vec<T>,
     text: impl Fn(&T) -> &str,
     tie: impl Fn(&T, &T) -> std::cmp::Ordering,
     desc: bool,
-    why: &'static str,
+    _why: &'static str,
 ) -> Result<(), Fallback> {
-    let keys = v.iter().map(|t| collation_key(text(t)).ok_or(Fallback(why))).collect::<Result<Vec<_>, _>>()?;
+    let keys: Vec<Vec<u8>> = v.iter().map(|t| canvas_core::icu_collation::sort_key(text(t))).collect();
     let mut idx: Vec<usize> = (0..v.len()).collect();
     idx.sort_by(|&i, &j| {
         let c = keys[i].cmp(&keys[j]).then_with(|| tie(&v[i], &v[j]));

@@ -353,7 +353,7 @@ pub async fn conversation_message_json(
                     Ok::<_, canvas_serializers::Unported>(out)
                 })
                 .await?;
-            rendered.map_err(|u| Fallback(u.0))?
+            rendered.map_err(Fallback::from)?
         } else {
             vec![]
         };
