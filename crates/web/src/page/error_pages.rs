@@ -408,6 +408,10 @@ async fn render_raised_page(
     }
     let mut res = crate::page::render(&req, &shell, page).await?;
     *res.status_mut() = status;
+    // the action's `X-Robots-Tag`, set before it raised, stays on the 500
+    if error_at.is_some_and(|a| a.robots_noindex) {
+        res.headers_mut().insert("x-robots-tag", axum::http::HeaderValue::from_static("noindex, nofollow"));
+    }
     if json_request && !before_format {
         // The HTML template keeps the request's content type.
         let mime = match request_format(&req).or_else(|| parts2.uri.path().ends_with(".atom").then_some("atom")) {

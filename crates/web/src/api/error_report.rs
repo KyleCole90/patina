@@ -835,6 +835,18 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     if ca == "quizzes/quizzes#show" && segs.get(4) == Some(&"take") {
         out.push(("take".into(), "1".into()));
     }
+    // the files concern's `download`/`preview`/`inline` route defaults
+    if ca == "files#show" {
+        let default = match (method, segs.last().copied()) {
+            ("GET", Some("download")) => Some("download"),
+            ("GET", Some("preview")) => Some("preview"),
+            ("POST", Some("inline_view")) => Some("inline"),
+            _ => None,
+        };
+        if let Some(k) = default {
+            out.push((k.into(), "1".into()));
+        }
+    }
     out.push(("controller".into(), controller.into()));
     out.push(("action".into(), action.into()));
     // Journey splits before decoding. A literal + in a path is not a space.
