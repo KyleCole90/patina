@@ -1269,6 +1269,7 @@ async fn submit_peer_review(
     let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now))
         .await?
         .map_err(Fallback::after_write)?;
+    crate::routes::lti::notify_asset_processors_ctx(&call.ctx, pr_sub_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }
 

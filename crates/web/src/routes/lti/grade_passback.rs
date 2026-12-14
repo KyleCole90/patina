@@ -649,6 +649,8 @@ async fn replace_result(
         let mut kept = false;
         if let Some(st) = submission_type {
             sg::submit_homework_precheck(&call.pool, asg.id, user, now).await.map_err(grade_err)?;
+            let notifier = super::Notifier::for_service(call, root).await?;
+            super::asset_processor_delivery_precheck(&notifier, asg.id).await?;
             let ek = call.app.encryption_keys.current().clone();
             let request_id = call.request_id.clone().unwrap_or_else(|| "MISSING".into());
             let checkpoints = checkpoints_enabled(call, root).await?;
@@ -671,8 +673,9 @@ async fn replace_result(
                 encryption_key: &ek,
                 request_id: &request_id,
             };
-            with_actions(call, root, sg::submit_homework(&call.pool, asg.id, user, &opts, now)).await?.map_err(grade_err)?;
+            let done = with_actions(call, root, sg::submit_homework(&call.pool, asg.id, user, &opts, now)).await?.map_err(grade_err)?;
             *wrote = true;
+            super::notify_asset_processors(&notifier, asg.id, done.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
             kept = true;
         }
         if let Some(opts) = &grading {

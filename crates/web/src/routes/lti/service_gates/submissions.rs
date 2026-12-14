@@ -16,14 +16,17 @@ use ims::ServiceCall;
 type Params = Vec<(String, String)>;
 
 pub async fn lti2_service(State(app): State<AppState>, Path(p): Path<Params>, req: Request) -> Response {
+    let start_key = req.headers().get("StartKey").and_then(|v| v.to_str().ok()).map(str::to_string);
     ims::serve_lti_service(app, req, move |call| async move {
         let mut res = if let Some(id) = param(&p, "submission_id") {
             submission(&call, &id, None, param(&p, "action").is_some()).await?
         } else {
-            if let Err(res) = ims::validate_lti2_bearer(&call, &["vnd.Canvas.webhooksSubscription"]).await? {
-                return Ok(ims::with_no_store(res));
-            }
-            data_services::subscription_endpoint(&call).await?
+            let auth = match ims::validate_lti2_bearer(&call, &["vnd.Canvas.webhooksSubscription"]).await? {
+                Ok(auth) => auth,
+                Err(res) => return Ok(ims::with_no_store(res)),
+            };
+            let id = param(&p, "id");
+            data_services::lti2(&call, auth.tool_proxy.as_ref(), id.as_deref(), start_key.as_deref()).await?
         };
         // Only authentication failures run the cache buster. Errors from
         // the action itself keep Rack's default no-cache.

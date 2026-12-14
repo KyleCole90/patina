@@ -424,7 +424,7 @@ async fn report(
         meta_headers: &meta,
         path_parameters: &pp,
         request_parameters: &request_parameters,
-        json: parts.uri.path().starts_with("/api/"),
+        json: api_json(parts),
     };
     let who = Who {
         user_id,
@@ -446,6 +446,15 @@ async fn report(
     )
     .await
     .map(Some)
+}
+
+/// An /api/ route's default `format: :json`. `/api/graphql` is routed
+/// outside `ApiRouteSet`, so its format comes from the request's `Accept`.
+fn api_json(parts: &Parts) -> bool {
+    match parts.uri.path() {
+        "/api/graphql" => crate::api::format::request_formats(&parts.headers, crate::api::format::Format::None).first() == Some(&"json"),
+        path => path.starts_with("/api/"),
+    }
 }
 
 #[cfg(test)]

@@ -471,6 +471,10 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if should_submit {
         sg::submit_homework_precheck(pool, asg.id, user, now).await.map_err(grade_err)?;
     }
+    let notifier = super::Notifier::for_service(call, adv.course.root_account_id).await?;
+    if should_submit {
+        super::asset_processor_delivery_precheck(&notifier, asg.id).await?;
+    }
 
     // the module actions `submit_homework` and `grade_student` run inline
     let module_env = crate::routes::modules::module_action::ActionEnv {
@@ -678,12 +682,13 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             sg::submit_homework(pool, asg.id, user, &opts, now),
         )
         .await;
-        match done {
-            Ok(Ok(_)) => {}
+        let primary = match done {
+            Ok(Ok(r)) => r.primary_sub_id,
             Ok(Err(e)) => return Err(if wrote { Fallback::after_write(grade_err(e)) } else { grade_err(e) }),
             Err(f) => return Err(if wrote { Fallback::after_write(f) } else { f }),
-        }
+        };
         wrote = true;
+        super::notify_asset_processors(&notifier, asg.id, primary).await.map_err(crate::routes::lti::after_notify)?;
     }
     // `update_or_create_result`: `Lti::Result` validation errors roll back before scoring/upsert
     // On a reset, the controller skips the numeric checks. Result's float

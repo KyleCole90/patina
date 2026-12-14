@@ -20,6 +20,14 @@ mod asset_processor;
 mod asset_processor_eula;
 mod public_jwk;
 mod authorize;
+pub(crate) use asset_processor::{
+    after_notify,
+    EntrySave as AssetProcessorEntrySave, Notifier, delivery_precheck as asset_processor_delivery_precheck,
+    notify_submission as notify_asset_processors,
+    notify_submission_ctx as notify_asset_processors_ctx, notify_entry_ctx as notify_asset_processors_of_entry_ctx,
+    entry_precheck_ctx as asset_processor_entry_precheck, bulk_resubmit as asset_processor_bulk_resubmit,
+    bulk_resubmit_discussions as asset_processor_bulk_resubmit_discussions,
+};
 pub(crate) use authorize::dev_key_test_cluster_blocked;
 pub(crate) use authorize::origin_from_url;
 mod data_services;

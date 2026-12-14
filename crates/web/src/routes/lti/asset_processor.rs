@@ -7,6 +7,8 @@
 
 mod resubmit;
 
+pub(crate) use resubmit::{EntrySave, Notifier, after_notify, bulk_resubmit, bulk_resubmit_discussions, delivery_precheck, entry_precheck_ctx, notify_entry_ctx, notify_submission, notify_submission_ctx};
+
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};

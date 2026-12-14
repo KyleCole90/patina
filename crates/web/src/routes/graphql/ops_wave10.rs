@@ -2238,31 +2238,6 @@ async fn enqueue_mv_update(
         .map_err(Fallback::after_write)
 }
 
-async fn lti_asset_processor_discussion_active(
-    pool: &canvas_db::PgPool,
-    env: &canvas_flags::Env<'_>,
-    root_account_id: i64,
-    assignment_id: i64,
-) -> Result<bool, Fallback> {
-    let ra_target = Target::account(env, root_account_id)
-        .await
-        .map_err(super::raised::db_err)?;
-    let f1 = env
-        .feature_enabled(&ra_target, "lti_asset_processor_discussions")
-        .await
-        .unwrap_or(false);
-    let f2 = env
-        .feature_enabled(&ra_target, "lti_asset_processor")
-        .await
-        .unwrap_or(false);
-    if !(f1 && f2) {
-        return Ok(false);
-    }
-    gdisc::assignment_has_lti_asset_processors(pool, assignment_id)
-        .await
-        .map_err(db_err)
-}
-
 async fn sync_graded_entry_attachments(
     pool: &canvas_db::PgPool,
     topic_id: i64,
@@ -2532,12 +2507,8 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let att_changed = new_attachment_id != entry.attachment_id;
     let editor_changed = entry.editor_id != Some(req.user_id);
-    if let Some(aid) = topic.assignment_id {
-        if (message_changed || att_changed)
-            && lti_asset_processor_discussion_active(pool, &env, topic.root_account_id, aid).await?
-        {
-            return Err(Fallback("graphql: UpdateDiscussionEntry lti asset processor"));
-        }
+    if message_changed || att_changed {
+        crate::routes::lti::asset_processor_entry_precheck(&req.call.ctx, topic.assignment_id, topic.root_account_id, Some(req.user_id)).await.inspect_err(|_| crate::after_write::note_team("vice"))?;
     }
 
     let uc_req = crate::user_content::Req::from(&req.call);
@@ -2590,6 +2561,12 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     )
     .await
     .map_err(db_err)?;
+    if message_changed || att_changed {
+        crate::routes::lti::notify_asset_processors_of_entry_ctx(&req.call.ctx, crate::routes::lti::AssetProcessorEntrySave {
+            entry: entry.id, user: entry.user_id, assignment: topic.assignment_id, root_account: topic.root_account_id,
+            deleted: false, current_user: Some(req.user_id),
+        }).await.map_err(crate::routes::lti::after_notify)?;
+    }
 
     if !assoc_plan.is_empty() {
         assoc_plan
@@ -2742,10 +2719,8 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
         );
     }
 
-    if let Some(aid) = topic.assignment_id {
-        if lti_asset_processor_discussion_active(pool, &env, topic.root_account_id, aid).await? {
-            return Err(Fallback("graphql: DeleteDiscussionEntry lti asset processor"));
-        }
+    if !entry.deleted() {
+        crate::routes::lti::asset_processor_entry_precheck(&req.call.ctx, topic.assignment_id, topic.root_account_id, Some(req.user_id)).await.inspect_err(|_| crate::after_write::note_team("vice"))?;
     }
     let _ = view_entries(req, &topic, &[&entry], "read", false, true, apollo).await?;
 
@@ -2759,6 +2734,12 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     )
     .await
     .map_err(db_err)?;
+    if !entry.deleted() {
+        crate::routes::lti::notify_asset_processors_of_entry_ctx(&req.call.ctx, crate::routes::lti::AssetProcessorEntrySave {
+            entry: entry.id, user: entry.user_id, assignment: topic.assignment_id, root_account: topic.root_account_id,
+            deleted: true, current_user: Some(req.user_id),
+        }).await.map_err(crate::routes::lti::after_notify)?;
+    }
     // `SendToStream#clear_stream_items_on_destroy` -> `StreamItem#regenerate!` on the topic's stream item
     let short_name = match &ctx.course {
         Some(c) if topic.context_type == "Course" => gw12::course_short_name(pool, c.id).await.map_err(db_err)?,
@@ -3018,11 +2999,7 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
             "Discussion entry is not deleted",
         );
     }
-    if let Some(aid) = topic.assignment_id {
-        if lti_asset_processor_discussion_active(pool, &env, topic.root_account_id, aid).await? {
-            return Err(Fallback("graphql: RestoreDeletedDiscussionEntry lti asset processor"));
-        }
-    }
+    crate::routes::lti::asset_processor_entry_precheck(&req.call.ctx, topic.assignment_id, topic.root_account_id, Some(req.user_id)).await.inspect_err(|_| crate::after_write::note_team("vice"))?;
     let mention_ids = match entry.message.as_deref() {
         Some(m) if m.contains("data-mention") => super::ops_wave7::extract_data_mention_ids(m)?,
         _ => Vec::new(),
@@ -3035,6 +3012,10 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
     gw10::restore_deleted_discussion_entry(pool, entry.id, topic.id, topic.root_topic_id, now)
         .await
         .map_err(db_err)?;
+    crate::routes::lti::notify_asset_processors_of_entry_ctx(&req.call.ctx, crate::routes::lti::AssetProcessorEntrySave {
+        entry: entry.id, user: entry.user_id, assignment: topic.assignment_id, root_account: topic.root_account_id,
+        deleted: false, current_user: Some(req.user_id),
+    }).await.map_err(crate::routes::lti::after_notify)?;
     if !valid_mentions.is_empty() {
         gw7::ensure_mentions(pool, entry.id, &valid_mentions, topic.root_account_id, now)
             .await

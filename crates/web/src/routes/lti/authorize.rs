@@ -32,7 +32,7 @@ pub async fn authorize(State(app): State<AppState>, req: Request) -> Response {
 }
 
 /// `Lti::KeyStorage.present_key` via `DynamicSettings.find("lti-keys", tree: :store)["jwk-present.json"]`.
-async fn present_key_raw(pool: &canvas_db::PgPool, test_mode: bool) -> Option<String> {
+pub(super) async fn present_key_raw(pool: &canvas_db::PgPool, test_mode: bool) -> Option<String> {
     crate::dynamic_settings::find(Some("lti-keys"))
         .tree("store")
         .get_failsafe(Some(pool), test_mode, "jwk-present.json")

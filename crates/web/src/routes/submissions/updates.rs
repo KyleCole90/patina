@@ -2660,13 +2660,9 @@ async fn create_submission_action(
     let meta = sg::load_assignment_submit_meta(pool, asg.id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    if meta.has_asset_processors
-        && matches!(st_opt, Some("online_upload" | "online_text_entry"))
-        && perm
-            .ask(|p| p.feature_enabled(AccountId(asg.root_account_id), "lti_asset_processor"))
-            .await?
-    {
-        return Err(Fallback("LTI asset processor platform notification"));
+    let notifier = crate::routes::lti::Notifier::for_ctx(&call.ctx).await?;
+    if meta.has_asset_processors {
+        crate::routes::lti::asset_processor_delivery_precheck(&notifier, asg.id).await?;
     }
     if !is_api && st_opt == Some("online_upload") {
         let allowed_exts = parse_allowed_extensions(meta.allowed_extensions.as_deref());
@@ -2856,6 +2852,7 @@ async fn create_submission_action(
         Ok(r) => r,
         Err(e) => return grade_error_to_outcome(&call, e).map_err(Fallback::after_write),
     };
+    crate::routes::lti::notify_asset_processors(&notifier, asg.id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
     associations.apply(&ucreq, res.primary_sub_id).await?;
 
     enqueue_submission_save_jobs(pool, ctx.course.id, &res.all_sub_ids, now).await?;

@@ -13,3 +13,11 @@ use crate::api::Fallback;
 pub fn db_err<E: std::fmt::Debug + 'static>(e: E) -> Fallback {
     crate::api::raised::db_err_as(e, "graphql: db error")
 }
+
+/// `CreateDiscussionEntry` raising: the report belongs to the mutation
+/// file's team and carries the topic's context (the other entry
+/// mutations leave `@context` unset).
+pub fn note_entry_raise(context_type: &str, context_id: i64) {
+    crate::after_write::note_team("vice");
+    crate::after_write::note_context(context_type, context_id);
+}

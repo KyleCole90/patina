@@ -1129,6 +1129,12 @@ pub(crate) async fn apply_entry_update(
         ),
         _ => None,
     };
+    // `send_lti_asset_processor_notification`'s change check
+    let notifies = clean_msg.as_deref().is_some_and(|m| entry.message.as_deref() != Some(m))
+        || (remove_attachment && entry.attachment_id.is_some());
+    if notifies {
+        crate::routes::lti::asset_processor_entry_precheck(&call.ctx, topic.assignment_id, entry.root_account_id, Some(me)).await?;
+    }
     let updated = ddb::update_entry_message(
         pool,
         entry.id,
@@ -1150,6 +1156,13 @@ pub(crate) async fn apply_entry_update(
         super::module_action::topic_module_action(&call.ctx, course_id, author, &topic, super::module_action::ModuleAction::Contributed)
             .await
             .map_err(Fallback::after_write)?;
+    }
+    // `send_lti_asset_processor_notification`
+    if notifies {
+        crate::routes::lti::notify_asset_processors_of_entry_ctx(&call.ctx, crate::routes::lti::AssetProcessorEntrySave {
+            entry: entry.id, user: entry.user_id, assignment: topic.assignment_id, root_account: entry.root_account_id,
+            deleted: false, current_user: Some(me),
+        }).await.map_err(crate::routes::lti::after_notify)?;
     }
     // `update_discussion`'s view job, then `parse_and_create_mentions`
     super::entry_create::enqueue_create_materialized_view(pool, topic.id, now).await?;
@@ -1308,9 +1321,7 @@ pub(crate) async fn destroy_entry_saves(
 
     let mut submission = None;
     if let (Some(aid), Some(author)) = (topic.assignment_id, entry.user_id) {
-        if canvas_db::graphql_discussions::assignment_has_lti_asset_processors(pool, aid).await?
-            || !canvas_db::graphql_wave10::checkpoint_sub_assignments(pool, aid).await?.is_empty()
-        {
+        if !canvas_db::graphql_wave10::checkpoint_sub_assignments(pool, aid).await?.is_empty() {
             return Err(Fallback("discussion_entry#destroy submission/subscription side effects"));
         }
         if let Some((sid, _, _)) = canvas_db::graphql_wave10::find_submission_basic(pool, aid, author).await? {
@@ -1319,7 +1330,16 @@ pub(crate) async fn destroy_entry_saves(
     }
 
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    if !entry.deleted() {
+        crate::routes::lti::asset_processor_entry_precheck(&call.ctx, topic.assignment_id, entry.root_account_id, Some(me)).await?;
+    }
     ddb::soft_delete_entry(pool, entry.id, topic.id, me, now).await?;
+    if !entry.deleted() {
+        crate::routes::lti::notify_asset_processors_of_entry_ctx(&call.ctx, crate::routes::lti::AssetProcessorEntrySave {
+            entry: entry.id, user: entry.user_id, assignment: topic.assignment_id, root_account: entry.root_account_id,
+            deleted: true, current_user: Some(me),
+        }).await.map_err(crate::routes::lti::after_notify)?;
+    }
     // DiscussionTopic#context_module_action(:deleted) only updates the
     // submission. It never advances module progression.
     if let Some((sid, author)) = submission {

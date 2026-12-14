@@ -506,12 +506,12 @@ pub(crate) async fn group_topic_show_inner(
     if let Some((aid, _)) = &asg {
         // `asset_processor_eula_js_env_for_discussion` for a group member who can reply
         if ctx.has_membership_row && can_reply && fenv.feature_enabled(&root_target, "lti_asset_processor_discussions").await? {
-            if fenv.feature_enabled(&root_target, "lti_asset_processor").await?
-                && ddb::assignment_has_lti_asset_processors(pool, *aid).await?
-            {
-                return Err(Fallback("discussion_topics#show lti_asset_processor_discussions"));
-            }
-            env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+            let urls = if fenv.feature_enabled(&root_target, "lti_asset_processor").await? {
+                crate::routes::lti::eula_launch_urls(pool, &shell.default_host, me, *aid).await?
+            } else {
+                json!([])
+            };
+            env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), urls);
         }
     }
     // `ConditionalRelease::Service.enabled_in_context?` is false for an account

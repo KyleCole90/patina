@@ -2140,16 +2140,15 @@ async fn course_topic_show_inner(
     let lti_ap_disc = fenv
         .feature_enabled(&root_target, "lti_asset_processor_discussions")
         .await?;
-    let mut eula_launch_urls_empty = false;
+    // `asset_processor_eula_js_env_for_discussion`
+    let mut eula_launch_urls = None;
     if let Some(aid) = topic.assignment_id {
         if lti_ap_disc && can_reply && ctx.can("participate_as_student") {
-            let lti_ap = fenv
-                .feature_enabled(&root_target, "lti_asset_processor")
-                .await?;
-            if lti_ap && ddb::assignment_has_lti_asset_processors(pool, aid).await? {
-                return Err(Fallback("discussion_topics#show lti_asset_processor_discussions"));
-            }
-            eula_launch_urls_empty = true;
+            eula_launch_urls = Some(if fenv.feature_enabled(&root_target, "lti_asset_processor").await? {
+                crate::routes::lti::eula_launch_urls(pool, &shell.default_host, me, aid).await?
+            } else {
+                json!([])
+            });
         }
     }
 
@@ -2508,8 +2507,8 @@ async fn course_topic_show_inner(
     env.insert("restore_discussion_entry".into(), json!(restore_entry));
     env.insert("enhanced_rubrics_enabled".into(), json!(enhanced_rubrics));
     env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": can_manage_rubrics }));
-    if eula_launch_urls_empty {
-        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+    if let Some(urls) = eula_launch_urls {
+        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), urls);
     }
 
     insert_conditional_release_js_env(

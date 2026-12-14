@@ -1305,6 +1305,101 @@ pub async fn find_ap_active_submission(pool: &PgPool, assignment_id: i64, user_i
     .await
 }
 
+pub async fn find_ap_submission(pool: &PgPool, submission_id: i64) -> Result<Option<ApSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, attempt, submission_type, group_id, real_submitter_id, attachment_id, attachment_ids, body
+         FROM public.submissions WHERE id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `discussion_entry.discussion_entry_versions.first` (ordered by version
+/// desc): its id and message, with the entry's attachment_id.
+pub async fn latest_entry_version(pool: &PgPool, entry_id: i64) -> Result<Option<(i64, String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT dev.id, COALESCE(dev.message, ''), de.attachment_id
+         FROM public.discussion_entry_versions dev JOIN public.discussion_entries de ON de.id = dev.discussion_entry_id
+         WHERE dev.discussion_entry_id = $1 ORDER BY dev.version DESC LIMIT 1",
+    )
+    .bind(entry_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `@context.submissions.active.unscope(:order).find_each` for an
+/// assignment or a course: (assignment_id, submission), by id.
+pub async fn resubmit_submissions(
+    pool: &PgPool, assignment: Option<i64>, course: Option<i64>,
+) -> Result<Vec<(i64, ApSubmissionRow)>, sqlx::Error> {
+    #[derive(FromRow)]
+    struct Row {
+        assignment_id: i64,
+        #[sqlx(flatten)]
+        sub: ApSubmissionRow,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT assignment_id, id, user_id, attempt, submission_type, group_id, real_submitter_id, attachment_id, attachment_ids, body
+         FROM public.submissions
+         WHERE ($1::bigint IS NULL OR assignment_id = $1) AND ($2::bigint IS NULL OR course_id = $2)
+           AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(assignment)
+    .bind(course)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.assignment_id, r.sub)).collect())
+}
+
+/// (topic, assignment_id) for the graded topics given.
+pub async fn topic_assignments(pool: &PgPool, topics: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id FROM public.discussion_topics WHERE id = ANY($1) AND assignment_id IS NOT NULL ORDER BY id",
+    )
+    .bind(topics)
+    .fetch_all(pool)
+    .await
+}
+
+/// `DiscussionTopic.where(assignment_id:).find_each` for the course's
+/// graded topics whose assignments have an active asset processor.
+pub async fn course_processor_topics(pool: &PgPool, course: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id FROM public.discussion_topics
+         WHERE assignment_id IN (
+           SELECT p.assignment_id FROM public.lti_asset_processors p
+           WHERE p.workflow_state = 'active' AND p.assignment_id IN (
+             SELECT assignment_id FROM public.discussion_topics
+             WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND assignment_id IS NOT NULL))
+         ORDER BY id",
+    )
+    .bind(course)
+    .fetch_all(pool)
+    .await
+}
+
+/// The latest version of each active entry in a topic whose version user
+/// exists, by version id: ((version, message, entry attachment), user).
+pub async fn topic_latest_versions(pool: &PgPool, topic: i64) -> Result<Vec<((i64, String, Option<i64>), i64)>, sqlx::Error> {
+    let rows: Vec<(i64, String, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT v.id, COALESCE(v.message, ''), de.attachment_id, v.user_id
+         FROM (SELECT DISTINCT ON (discussion_entry_id) id FROM public.discussion_entry_versions
+               WHERE discussion_entry_id IN (SELECT id FROM public.discussion_entries
+                                             WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted')
+               ORDER BY discussion_entry_id, version DESC) latest
+         JOIN public.discussion_entry_versions v ON v.id = latest.id
+         JOIN public.discussion_entries de ON de.id = v.discussion_entry_id
+         JOIN public.users u ON u.id = v.user_id
+         ORDER BY v.id",
+    )
+    .bind(topic)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(v, m, a, u)| ((v, m, a), u)).collect())
+}
+
 pub async fn find_discussion_topic_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id ASC LIMIT 1",

@@ -1972,10 +1972,10 @@ async fn ap_bulk_resubmit_action(call: Call) -> Result<Response, Fallback> {
         )));
     };
     crate::time_parse::param_try_parse(&call.ctx, call.params.get("after_time")).await?;
-    if canvas_db::misc_rows::ap_bulk_resubmit_has_work(pool, asg_id, course_id, tool_id).await? {
-        return Err(Fallback("asset_processor bulk_resubmit has active submissions to notify"));
-    }
-    Ok(enqueued_fixer(&call, "AssetProcessorNoticeResubmission"))
+    let res = enqueued_fixer(&call, "AssetProcessorNoticeResubmission");
+    let notifier = crate::routes::lti::Notifier::for_ctx(&call.ctx).await?;
+    crate::routes::lti::asset_processor_bulk_resubmit(&notifier, asg_id, course_id, tool_id).await?;
+    Ok(res)
 }
 
 async fn ap_bulk_resubmit_discussion_action(call: Call) -> Result<Response, Fallback> {
@@ -2015,8 +2015,8 @@ async fn ap_bulk_resubmit_discussion_action(call: Call) -> Result<Response, Fall
         )));
     };
     crate::time_parse::param_try_parse(&call.ctx, call.params.get("after_time")).await?;
-    if canvas_db::misc_rows::ap_discussion_bulk_resubmit_has_work(pool, dt_id, course_id, tool_id).await? {
-        return Err(Fallback("asset_processor_discussion bulk_resubmit has entries to notify"));
-    }
-    Ok(enqueued_fixer(&call, "AssetProcessorDiscussionNoticeResubmission"))
+    let res = enqueued_fixer(&call, "AssetProcessorDiscussionNoticeResubmission");
+    let notifier = crate::routes::lti::Notifier::for_ctx(&call.ctx).await?;
+    crate::routes::lti::asset_processor_bulk_resubmit_discussions(&notifier, dt_id, course_id, tool_id).await?;
+    Ok(res)
 }

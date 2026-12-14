@@ -2597,7 +2597,7 @@ async fn dismiss_update(e: &Env<'_>, ctx: ContextKind, tpid: i64) -> Outcome {
 }
 
 /// The exception class and message `CanvasHttp.request` raises for `err`.
-fn ruby_http_error(err: &canvas_http::HttpError, host: &str, url: &str) -> (&'static str, String) {
+pub(super) fn ruby_http_error(err: &canvas_http::HttpError, host: &str, url: &str) -> (&'static str, String) {
     use canvas_http::HttpError as H;
     let port = if url.starts_with("https://") { 443 } else { 80 };
     let port = url

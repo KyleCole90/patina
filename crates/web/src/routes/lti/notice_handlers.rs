@@ -92,19 +92,11 @@ async fn index_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response,
         Some(id) => id,
         None => {
             let (kind, id) = match c.course_id {
-                Some(id) => ("course", id),
-                None => ("account", c.account_id),
+                Some(id) => ("Course", id),
+                None => ("Account", c.account_id),
             };
             let shard = canvas_db::default_shard_id(&call.pool).await?;
-            let key = call.app.encryption_keys.current();
-            let opaque = hmac_sha1_hex(&format!("{}_{}", kind, shard * IDS_PER_SHARD + id), key);
-            let now = call.clock.now_naive();
-            if c.course_id.is_some() {
-                db::set_course_lti_context_id(&call.pool, id, &opaque, now).await?;
-            } else {
-                db::set_account_lti_context_id(&call.pool, id, &opaque, now).await?;
-            }
-            opaque
+            save_opaque_id(&call.pool, call.app.encryption_keys.current(), shard, kind, id, call.clock.now_naive()).await?
         }
     };
     let body = json!({
@@ -189,7 +181,7 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
     }
     // write-safety-reset: the delete branch above returns
     if notice_type == HELLO_WORLD {
-        ensure_delivery_available(&call.pool, call.app.test_mode).await?;
+        notice_signing(&call.pool, call.app.test_mode).await?;
     }
     let mut errs: Vec<&'static str> = Vec::new();
     let max_batch_size = match call.params.value("max_batch_size") {
@@ -247,17 +239,46 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
     // The old handler has already been deleted when the INSERT casts its integer.
     let max_batch_size = max_batch_size.map(crate::api::raised::int4).transpose().map_err(Fallback::after_write)?;
     rows::insert_notice_handler(&call.pool, c.tool.id, c.account_id, c.root_account_id, &notice_type, &handler, max_batch_size, now).await.map_err(Fallback::after_write)?;
+    // `send_notices` with the hello world builder
+    if notice_type == HELLO_WORLD {
+        return Err(unsigned_notice_after_write());
+    }
     Ok(call.json(StatusCode::OK, handler_json(&notice_type, &handler, max_batch_size)))
 }
 
-/// Services::NotificationService.process returns immediately without a
-/// queue. A configured deployment needs the external SQS delivery client.
-pub(super) async fn ensure_delivery_available(pool: &canvas_db::PgPool, test_mode: bool) -> Result<(), Fallback> {
-    let ds = crate::dynamic_settings::find(Some("notification_service")).tree("private");
-    for key in ["notification_service_queue_name", "notification_service_priority_queue_name"] {
-        if ds.get_failsafe(Some(pool), test_mode, key).await.is_some_and(|v| !v.is_empty()) {
-            return Err(Fallback("PNS delivery via notification service queue"));
-        }
+/// `NoticeBuilder#build` signs each notice with `Lti::KeyStorage.present_key`
+/// before `Services::NotificationService.process`. Without a key (the test
+/// stack) the signing raises, as [`unsigned_notice`] does. A configured key
+/// needs the notice JWT and its SQS delivery, which aren't ported.
+pub(super) async fn notice_signing(pool: &canvas_db::PgPool, test_mode: bool) -> Result<(), Fallback> {
+    if super::authorize::present_key_raw(pool, test_mode).await.is_some() {
+        return Err(Fallback("PNS notice JWT and its delivery"));
     }
     Ok(())
+}
+
+const UNSIGNED: &str = "undefined method 'sign' for nil";
+
+/// `private_key.sign` on the nil present key.
+pub(super) fn unsigned_notice() -> Fallback {
+    Fallback::raised("NoMethodError", UNSIGNED.into())
+}
+
+/// [`unsigned_notice`] once the notice's records are saved.
+pub(super) fn unsigned_notice_after_write() -> Fallback {
+    Fallback::after_write(crate::after_write::RubyError { class: "NoMethodError", message: UNSIGNED.into() })
+}
+
+/// `Lti::V1p1::Asset.opaque_identifier_for(context)` for a course or an
+/// account: its `lti_context_id`, saved when missing.
+pub(super) async fn save_opaque_id(
+    pool: &canvas_db::PgPool, key: &str, shard: i64, kind: &str, id: i64, now: chrono::NaiveDateTime,
+) -> Result<String, canvas_db::Error> {
+    let opaque = hmac_sha1_hex(&format!("{}_{}", kind.to_ascii_lowercase(), shard * IDS_PER_SHARD + id), key);
+    match kind {
+        "Course" => db::set_course_lti_context_id(pool, id, &opaque, now).await?,
+        "Account" => db::set_account_lti_context_id(pool, id, &opaque, now).await?,
+        _ => {}
+    }
+    Ok(opaque)
 }

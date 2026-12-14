@@ -2862,3 +2862,16 @@ pub async fn destroy_tool_dependents(
     .await?;
     Ok(())
 }
+
+/// `Account.find_by(uuid:)`, any account.
+pub async fn account_id_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.accounts WHERE uuid = $1 LIMIT 1").bind(uuid).fetch_optional(pool).await
+}
+
+/// The course of `Assignment.find(id)`.
+pub async fn assignment_course_id(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT context_id FROM public.assignments WHERE id = $1 AND context_type = 'Course'")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

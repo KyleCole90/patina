@@ -230,9 +230,7 @@ pub(crate) async fn save_entry(
     let mut graded_sub = None;
     let mut first_submission: Option<i64> = None;
     if let Some(aid) = assignment_id {
-        if gdisc::assignment_has_lti_asset_processors(pool, aid).await? {
-            return Err(Fallback("discussion_entry#add_entry lti asset processor"));
-        }
+        crate::routes::lti::asset_processor_entry_precheck(&call.ctx, topic.assignment_id, topic.root_account_id, Some(me)).await?;
         let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid).await? else {
             return Err(Fallback("discussion_entry#add_entry graded topic"));
         };
@@ -375,6 +373,12 @@ pub(crate) async fn save_entry(
     if let Some(sid) = graded_sub {
         sync_entry_attachments(pool, topic.id, me, sid, topic.root_account_id, now).await?;
     }
+    // `send_lti_asset_processor_notification` on the entry's save
+    let ap_save = || crate::routes::lti::AssetProcessorEntrySave {
+        entry: entry_id, user: Some(me), assignment: topic.assignment_id, root_account: topic.root_account_id,
+        deleted: false, current_user: Some(me),
+    };
+    crate::routes::lti::notify_asset_processors_of_entry_ctx(&call.ctx, ap_save()).await.map_err(crate::routes::lti::after_notify)?;
     if let Some(course_id) = module_course.filter(|_| !module_tags.is_empty()) {
         super::module_action::context_module_action(
             &call.ctx,
@@ -498,6 +502,7 @@ pub(crate) async fn save_entry(
         if let Some(sid) = graded_sub {
             sync_entry_attachments(pool, topic.id, me, sid, topic.root_account_id, now).await?;
         }
+        crate::routes::lti::notify_asset_processors_of_entry_ctx(&call.ctx, ap_save()).await.map_err(crate::routes::lti::after_notify)?;
     }
 
     Ok(Ok((entry_id, !mentioned_user_ids.is_empty())))
@@ -746,6 +751,7 @@ async fn submit_first_entry(
     let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, assignment_id, user_id, &opts, now))
         .await?
         .map_err(|_| Fallback::after_write(Fallback("discussion_entry#add_entry submit_homework")))?;
+    crate::routes::lti::notify_asset_processors_ctx(&call.ctx, assignment_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
     // ensure_particular_submission saves the attachment list after
     // submit_homework. The second save also schedules the singleton jobs.
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await?;

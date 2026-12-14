@@ -5179,18 +5179,8 @@ pub async fn submit_homework_precheck(
     if load_grading_course(pool, asg.context_id).await?.is_none() {
         return Err(GradeError::NotFound);
     }
-    let Some(meta) = load_assignment_submit_meta(pool, assignment_id).await? else {
+    if load_assignment_submit_meta(pool, assignment_id).await?.is_none() {
         return Err(GradeError::NotFound);
-    };
-    // LTI callers preflight before creating attachments. Discussion
-    // submissions do not pass AssetProcessorNotifier's compatibility test.
-    if meta.has_asset_processors
-        && !asg
-            .submission_types
-            .as_deref()
-            .is_some_and(|s| s.contains("discussion_topic"))
-    {
-        return Err(GradeError::Fallback("LTI asset processor platform notification"));
     }
     Ok(())
 }

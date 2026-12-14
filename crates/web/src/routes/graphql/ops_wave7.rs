@@ -2751,12 +2751,8 @@ async fn create_discussion_entry_as(
     // stream item goes to the students who can see it, and the admins
     let mut stream_visibility_assignment: Option<i64> = None;
     if let Some(aid) = effective_assignment_id {
-        if gdisc::assignment_has_lti_asset_processors(pool, aid)
-            .await
-            .map_err(db_err)?
-        {
-            return Err(Fallback("graphql: CreateDiscussionEntry lti asset processor"));
-        }
+        crate::routes::lti::asset_processor_entry_precheck(&req.call.ctx, topic.assignment_id, topic.root_account_id, Some(req.user_id))
+            .await.inspect_err(|_| super::raised::note_entry_raise(&topic.context_type, topic.context_id))?;
         if let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid)
             .await
             .map_err(db_err)?
@@ -2844,7 +2840,7 @@ async fn create_discussion_entry_as(
                                     .await
                                     .map_err(db_err)?
                                 {
-                                    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
+                                    if meta.turnitin_enabled || meta.has_tool_lookup {
                                         return Err(Fallback("graphql: CreateDiscussionEntry graded topic plagiarism"));
                                     }
                                     let eff_due = if differentiated {
@@ -3166,6 +3162,11 @@ async fn create_discussion_entry_as(
             .map_err(db_err)?;
     }
 
+    // `send_lti_asset_processor_notification` on the entry's save
+    crate::routes::lti::notify_asset_processors_of_entry_ctx(&req.call.ctx, crate::routes::lti::AssetProcessorEntrySave {
+        entry: entry_id, user: Some(req.user_id), assignment: topic.assignment_id, root_account: topic.root_account_id,
+        deleted: false, current_user: Some(req.user_id),
+    }).await.map_err(crate::routes::lti::after_notify)?;
     if root_entry_id.is_some() && (topic.assignment_id.is_some() || topic.todo_date.is_some()) {
         gw7::touch_topic_participant_users(pool, topic.id, now)
             .await
@@ -3432,6 +3433,7 @@ async fn submit_first_discussion_entry(
     let res = crate::routes::modules::module_action::with_module_actions(&req.call.ctx, sg::submit_homework(pool, assignment_id, req.user_id, &opts, now))
         .await?
         .map_err(Fallback::after_write)?;
+    crate::routes::lti::notify_asset_processors_ctx(&req.call.ctx, assignment_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
 }
 
@@ -3496,7 +3498,7 @@ async fn plan_checkpoint_submissions(
                     .await
                     .map_err(db_err)?
                 {
-                    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
+                    if meta.turnitin_enabled || meta.has_tool_lookup {
                         return Err(Fallback("graphql: CreateDiscussionEntry graded topic plagiarism"));
                     }
                     let eff_due = if cp_diff {
