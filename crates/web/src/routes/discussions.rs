@@ -6,6 +6,7 @@
 
 mod a11y_rules;
 mod announcements;
+pub(crate) use announcements::{queue_topic_scan, topic_checker_enabled};
 pub(crate) mod edit_page;
 mod group_edit;
 mod group_show;
