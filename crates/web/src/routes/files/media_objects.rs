@@ -161,7 +161,7 @@ pub(super) fn truncate_text(s: &str, max_len: usize) -> String {
 }
 
 /// `MediaObject#grants_right?(user, :add_captions | :delete_captions)`.
-pub(super) async fn media_object_grants_captions(
+pub(crate) async fn media_object_grants_captions(
     call: &Call,
     mo: &MediaObjectRow,
     right: &str,
