@@ -335,7 +335,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let cookie = match raw {
         Some(raw) => session::rewritten(key, &raw, now, |e| edit(e, sweep_flash)),
         // a new session: the store's id, then what the request wrote
-        None if seen.browser.is_some() || has_remember => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
+        None if seen.store.is_some() || seen.browser.is_some() || has_remember => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
             let mut entries = vec![(text("session_id"), text(&sid))];
             pending.apply(&mut entries);
             session::fresh(key, now, entries)

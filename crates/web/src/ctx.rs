@@ -514,9 +514,12 @@ impl Ctx {
             let gid = base + l.user.id;
             let real_gid = l.real.as_ref().map(|r| base + r.user.id);
             let session_gid = real_gid.unwrap_or(gid);
-            let store = (matches!(l.source, Source::Session)
-                && test.pseudonym.is_none()
-                && session.as_ref().is_some_and(|s| s.user_id.as_deref() != Some(session_gid.to_string().as_str())))
+            // with no session cookie (a token, or the test pseudonym header)
+            // the write starts a new session, which the store commits
+            let store = (raw_session_cookie.is_none()
+                || (matches!(l.source, Source::Session)
+                    && test.pseudonym.is_none()
+                    && session.as_ref().is_some_and(|s| s.user_id.as_deref() != Some(session_gid.to_string().as_str()))))
             .then_some(session_gid);
             slot.set(store, gid, real_gid);
         }

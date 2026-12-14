@@ -190,3 +190,21 @@ def bodies(s):
 
 
 SETS["bodies"] = bodies
+
+
+def cookie(s):
+    """`load_user`'s `session[:user_id]` starts a session when the request
+    has no cookie: the test pseudonym header or a token (cp24). Seed with
+    EXTRA_SEED=cookie_seed.rb."""
+    me_path = "/api/v1/users/self"
+    return [
+        Case("api pseudonym header", me_path, who="user_p", accept=JSON),
+        Case("api token", me_path, token="user", accept=JSON),
+        Case("api anonymous", me_path, accept=JSON),
+        Case("api pseudonym header 404", "/api/v1/courses/999999", who="user_p", accept=JSON),
+        Case("page pseudonym header", lambda s: f"/courses/{s['course']}", who="user_p"),
+        Case("api with a session cookie", me_path, accept=JSON, pre=[login("plain.user@example.com")]),
+    ]
+
+
+SETS["cookie"] = cookie
