@@ -23,6 +23,7 @@ pub mod auditors;
 pub mod audit_rows;
 pub mod auth_admin_rows;
 pub mod auth_federated_rows;
+pub mod auth_ldap_rows;
 pub mod auth_login_rows;
 pub mod auth_rows;
 pub mod bearer_tokens;

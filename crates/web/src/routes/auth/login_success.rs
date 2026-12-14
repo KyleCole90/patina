@@ -118,7 +118,15 @@ async fn inner(s: Success<'_>) -> Outcome {
         }
         r
     };
-    let render_json = |body: Value| api_json::Encoding::from_headers(&parts.headers).render(StatusCode::OK, body);
+    let render_json = |body: Value| {
+        let mut r = api_json::Encoding::from_headers(&parts.headers).render(StatusCode::OK, body);
+        // `cache_buster`
+        if !is_xhr {
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            r.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        }
+        r
+    };
 
     if pending_otp {
         // the next page is the OTP prompt

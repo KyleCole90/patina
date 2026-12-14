@@ -38,7 +38,7 @@ use crate::routes::auth::session_cookie::{
     SessionHash, SessionVal, fresh_csrf_cookie, hash_get, hash_get_str,
 };
 use crate::routes::auth::{
-    Outcome, account_setting_bool, account_setting_str, fmt_time, fmt_time_opt, parse_local_id,
+    Outcome, account_setting_bool, account_setting_str, parse_local_id,
 };
 
 const MAX_BODY: usize = 1 << 20;
@@ -824,22 +824,33 @@ async fn canvas_create_action(
 
     // Track site_admin fallback lookup (`Pseudonym.authenticate`)
     let mut matched_pseudonym: Option<(AuthPseudonymRow, bool)> = None;
+    // a login JIT provisioning just created (its JSON keeps table order)
+    let mut provisioned = false;
     let mut login_error: Option<LoginError> = None;
+    // `@ldap_result` and the provider it came from (`infer_auth_provider`)
+    let mut ldap_login: Option<super::ldap_login::LdapLogin> = None;
 
     if let Some(ref ps) = attempted {
-        if ps.authentication_provider_type.as_deref() == Some("ldap") {
-            return Err(Fallback("LDAP pseudonym login"));
+        // `valid_arbitrary_credentials?`: LDAP first, then the password if
+        // the pseudonym is `passwordable?`
+        let ldap_provider = ps.authentication_provider_type.as_deref() == Some("ldap");
+        if ldap_provider || (has_ldap && ps.authentication_provider_id.is_none()) {
+            ldap_login = super::ldap_login::pseudonym_ldap_bind(&ctx, ps, password).await?;
         }
-        let (pw_ok, needs_rehash) = verify_pseudonym_password(
-            &ps.crypted_password,
-            &ps.password_salt,
-            ps.sis_ssha.as_deref(),
-            ps.password_auto_generated.unwrap_or(false),
-            password,
-        );
-        if !pw_ok && has_ldap && ps.authentication_provider_id.is_none() {
-            return Err(Fallback("LDAP fallback login"));
-        }
+        let (pw_ok, needs_rehash) = if let Some(l) = &ldap_login {
+            super::ldap_login::infer_auth_provider(&ctx, ps, l.provider.id).await?;
+            (true, false)
+        } else if ldap_provider {
+            (false, false)
+        } else {
+            verify_pseudonym_password(
+                &ps.crypted_password,
+                &ps.password_salt,
+                ps.sis_ssha.as_deref(),
+                ps.password_auto_generated.unwrap_or(false),
+                password,
+            )
+        };
         let acct_for_ps = root_row.as_ref();
         login_error = audit_login_registry(pool, ctx.app.test_mode, ps, acct_for_ps, pw_ok, now).await;
         if login_error.is_none() && pw_ok {
@@ -848,10 +859,40 @@ async fn canvas_create_action(
             let _ = db::increment_pseudonym_failed_login(pool, ps.id, now).await;
         }
     } else {
-        // write-safety-reset: no pseudonym matched; nothing above ran
+        // write-safety-reset: no attempted login, so nothing above wrote
+        // LDAP providers with an `identifier_format` or JIT provisioning
+        // look the login up in the directory
         if has_ldap {
-            return Err(Fallback("LDAP JIT/lookup login"));
+            match super::ldap_login::lookup_login(&ctx, ctx.domain_root_account.id, &unique_id_raw, password).await? {
+                super::ldap_login::Lookup::Found(ps, login) => {
+                    super::ldap_login::infer_auth_provider(&ctx, &ps, login.provider.id).await?;
+                    matched_pseudonym = Some((ps, false));
+                    ldap_login = Some(login);
+                }
+                // `aac.provision_user(unique_id)`: no provider attributes
+                super::ldap_login::Lookup::Provision(unique_id, login) => {
+                    // write-safety-reset: another arm; the lookup only reads
+                    let settings = super::oidc::provider_settings(&login.provider)?;
+                    match super::federated::provision(&ctx, &parts, &login.provider, &settings, true, &unique_id, &Map::new())
+                        .await?
+                    {
+                        // the new login has this provider, so `infer_auth_provider`
+                        // has nothing to do
+                        Ok(ps) => {
+                            matched_pseudonym = Some((ps, false));
+                            ldap_login = Some(login);
+                            provisioned = true;
+                        }
+                        // write-safety: raised before the user is inserted
+                        Err(e) => return Err(Fallback::raised(e.class, e.message)),
+                    }
+                }
+                super::ldap_login::Lookup::None => {}
+            }
         }
+    }
+    if matched_pseudonym.is_none() && attempted.is_none() {
+        // write-safety-reset: only a match above wrote, and it skips this
         // Check trusted accounts (site_admin) via `Pseudonym.authenticate`
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await
@@ -866,14 +907,27 @@ async fn canvas_create_action(
                 db::find_pseudonyms_in_accounts_by_unique_id(pool, &[sa.id], &unique_id_norm)
                     .await
                     .map_err(crate::api::raised::db_err)?;
+            let sa_has_ldap = !super::ldap_login::active_ldap_providers(&ctx, sa.id).await?.is_empty();
             for ps in candidates {
-                let (pw_ok, needs_rehash) = verify_pseudonym_password(
-                    &ps.crypted_password,
-                    &ps.password_salt,
-                    ps.sis_ssha.as_deref(),
-                    ps.password_auto_generated.unwrap_or(false),
-                    password,
-                );
+                let ldap_provider = ps.authentication_provider_type.as_deref() == Some("ldap");
+                let mut ps_ldap = None;
+                if ldap_provider || (sa_has_ldap && ps.authentication_provider_id.is_none()) {
+                    ps_ldap = super::ldap_login::pseudonym_ldap_bind(&ctx, &ps, password).await?;
+                }
+                let (pw_ok, needs_rehash) = if let Some(l) = &ps_ldap {
+                    super::ldap_login::infer_auth_provider(&ctx, &ps, l.provider.id).await?;
+                    (true, false)
+                } else if ldap_provider {
+                    (false, false)
+                } else {
+                    verify_pseudonym_password(
+                        &ps.crypted_password,
+                        &ps.password_salt,
+                        ps.sis_ssha.as_deref(),
+                        ps.password_auto_generated.unwrap_or(false),
+                        password,
+                    )
+                };
                 let err = audit_login_registry(
                     pool,
                     ctx.app.test_mode,
@@ -888,6 +942,7 @@ async fn canvas_create_action(
                 }
                 if pw_ok && login_error.is_none() {
                     matched_pseudonym = Some((ps, needs_rehash));
+                    ldap_login = ps_ldap;
                     break;
                 }
             }
@@ -1010,7 +1065,10 @@ async fn canvas_create_action(
         .await;
     }
 
-    let login_aac_id = ps.authentication_provider_id.unwrap_or(canvas_aac.id);
+    let login_aac_id = match &ldap_login {
+        Some(l) => l.provider.id,
+        None => ps.authentication_provider_id.unwrap_or(canvas_aac.id),
+    };
 
     // 8. `login_assertions_for_user` + persistence_token + optional scrypt rehash
     let new_persistence = if ps.persistence_token.is_empty() {
@@ -1057,6 +1115,10 @@ async fn canvas_create_action(
     } else {
         None
     };
+    // `login_assertions_for_user`: `add_ldap_channel` comes before the user save
+    if let Some(l) = &ldap_login {
+        super::ldap_login::add_ldap_channel(&ctx, &ps, &l.entry).await?;
+    }
     let _ = db::register_user_and_set_tz(pool, user.id, new_ws, new_tz, now).await;
 
     // `PseudonymSession#save_cookie`: a `SessionPersistenceToken` and its
@@ -1100,7 +1162,7 @@ async fn canvas_create_action(
         root_row: root_row.as_ref(),
         otp_passed: false,
         cookies: remember_cookie.into_iter().collect(),
-        json_pseudonym: login_success_json(&ps, user.uuid.as_deref()),
+        json_pseudonym: if is_json { login_success_json(&ctx, ps.id, login_aac_id, user.uuid.as_deref(), !provisioned).await? } else { Value::Null },
     })
     .await
 }
@@ -1418,33 +1480,36 @@ async fn unsuccessful_login(
     }
 }
 
-fn login_success_json(ps: &AuthPseudonymRow, user_uuid: Option<&str>) -> Value {
+/// `pseudonym.as_json(methods: :user_code)` after the login save: the saved
+/// row, and the provider `infer_auth_provider` set in memory. A login read
+/// from the database holds `account_id` first (Rails' attribute order
+/// there); a just-created one keeps table order.
+async fn login_success_json(
+    ctx: &Ctx,
+    pseudonym_id: i64,
+    login_aac_id: i64,
+    user_uuid: Option<&str>,
+    account_first: bool,
+) -> Result<Value, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let zone = crate::routes::calendar::tz::CalTz::utc();
+    let body = crate::routes::users::model_json::pseudonym(pool, &zone, pseudonym_id)
+        .await
+        .map_err(Fallback::after_write)?;
+    let Some(Value::Object(mut row)) = body.get("pseudonym").cloned() else {
+        return Err(Fallback::AFTER_WRITE);
+    };
+    if row.get("authentication_provider_id").is_none_or(Value::is_null) {
+        row.insert("authentication_provider_id".into(), json!(login_aac_id));
+    }
     let mut m = Map::new();
-    m.insert("id".into(), json!(ps.id));
-    m.insert("user_id".into(), json!(ps.user_id));
-    m.insert("account_id".into(), json!(ps.account_id));
-    m.insert("workflow_state".into(), json!(ps.workflow_state));
-    m.insert("unique_id".into(), json!(ps.unique_id));
-    m.insert("login_count".into(), json!(ps.login_count + 1));
-    m.insert("failed_login_count".into(), json!(0));
-    m.insert("last_request_at".into(), fmt_time_opt(ps.last_request_at));
-    m.insert("last_login_at".into(), fmt_time_opt(ps.current_login_at));
-    m.insert("current_login_at".into(), fmt_time_opt(ps.current_login_at));
-    m.insert("last_login_ip".into(), json!(ps.current_login_ip));
-    m.insert("current_login_ip".into(), json!(ps.current_login_ip));
-    m.insert("position".into(), json!(ps.position));
-    m.insert("created_at".into(), json!(fmt_time(ps.created_at)));
-    m.insert("updated_at".into(), json!(fmt_time(ps.updated_at)));
-    m.insert("sis_user_id".into(), json!(ps.sis_user_id));
-    m.insert("integration_id".into(), json!(ps.integration_id));
-    m.insert(
-        "authentication_provider_id".into(),
-        json!(ps.authentication_provider_id),
-    );
-    m.insert("declared_user_type".into(), json!(ps.declared_user_type));
+    if account_first {
+        m.insert("account_id".into(), row.shift_remove("account_id").unwrap_or(Value::Null));
+    }
+    m.extend(row);
     m.insert("user_code".into(), json!(user_uuid));
-    // `pseudonym.as_json(methods: :user_code)`; `successful_login` adds `location`
-    Value::Object(m)
+    // `successful_login` adds `location`
+    Ok(Value::Object(m))
 }
 
 // ============================================================================
