@@ -995,10 +995,7 @@ pub(super) async fn registration_form(mut req: Req, root_id: i64) -> Result<Resp
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
-    // `recaptcha_enabled?`
-    if settings.truthy("self_registration_captcha") {
-        return Err(Fallback("users#new recaptcha"));
-    }
+    let captcha = super::recaptcha::load(&req.ctx, root_id).await?;
     let reg_video = canvas_db::settings::get(pool, "registration_video")
         .await?
         .filter(|v| !v.is_empty());
@@ -1058,7 +1055,7 @@ pub(super) async fn registration_form(mut req: Req, root_id: i64) -> Result<Resp
             "terms_required": !(terms_type == "no_terms" || passive),
             "terms_of_use_url": tou,
             "privacy_policy_url": privacy,
-            "recaptcha_key": null,
+            "recaptcha_key": captcha.site_key,
         }),
     );
     let mut pp_map = Map::new();
@@ -1101,6 +1098,7 @@ pub(super) async fn registration_form(mut req: Req, root_id: i64) -> Result<Resp
         head_before_css: format!("<link rel=\"stylesheet\" href=\"{common}\" media=\"all\" />\n  "),
         env,
         bare: true,
+        include_recaptcha: captcha.enabled,
         content,
         ..Page::default()
     };

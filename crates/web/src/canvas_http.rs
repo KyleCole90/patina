@@ -828,3 +828,30 @@ pub fn ruby_to_f(s: &str) -> f64 {
     }
     t[..end].replace('_', "").parse().unwrap_or(0.0)
 }
+
+/// The Ruby exception `CanvasHttp.request` (or `Net::HTTP` under it)
+/// raises for `err` on `url`: its class and message.
+pub(crate) fn ruby_error(err: &HttpError, url: &str) -> (&'static str, String) {
+    let h = host(url).unwrap_or_default();
+    let port = url
+        .split_once("://")
+        .and_then(|(_, r)| r.split(['/', '?', '#']).next())
+        .and_then(|a| a.rsplit_once(':'))
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(if url.starts_with("https://") { 443 } else { 80 });
+    match err {
+        HttpError::Url => ("URI::InvalidURIError", format!("bad URI (is not URI?): {url:?}")),
+        HttpError::Unresolvable => ("CanvasHttp::UnresolvableUriError", format!("{h} cannot be resolved to any address")),
+        HttpError::Insecure => ("CanvasHttp::InsecureUriError", "CanvasHttp::InsecureUriError".into()),
+        HttpError::CircuitOpen => ("CanvasHttp::CircuitBreakerError", "CanvasHttp::CircuitBreakerError".into()),
+        HttpError::TooManyRedirects => ("CanvasHttp::TooManyRedirectsError", "CanvasHttp::TooManyRedirectsError".into()),
+        HttpError::OpenTimeout => ("Net::OpenTimeout", format!("Failed to open TCP connection to {h}:{port} (execution expired)")),
+        HttpError::ReadTimeout => ("Net::ReadTimeout", "Net::ReadTimeout with #<TCPSocket:(closed)>".into()),
+        HttpError::Io(m) if m.contains("Connection refused") => (
+            "Errno::ECONNREFUSED",
+            format!("Failed to open TCP connection to {h}:{port} (Connection refused - connect(2) for \"{h}\" port {port})"),
+        ),
+        HttpError::Io(m) if m.contains("Connection reset") => ("Errno::ECONNRESET", "Connection reset by peer".into()),
+        HttpError::Io(m) => ("SystemCallError", m.clone()),
+    }
+}

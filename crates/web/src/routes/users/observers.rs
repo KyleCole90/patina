@@ -14,7 +14,6 @@ use canvas_db::users_rows as db;
 use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_serializers::user::UserArgs;
 use canvas_serializers::{Need, Rows, View};
 use chrono::Duration;
 use serde_json::{Map, Value, json};
@@ -312,7 +311,7 @@ async fn render_observed_users_json_in(
     }
 
     let origin = call.origin.as_str();
-    let res: Result<Vec<Value>, canvas_serializers::Unported> = perm
+    let out = perm
         .ask(|p| {
             let view = View {
                 p,
@@ -324,15 +323,9 @@ async fn render_observed_users_json_in(
             let mut out = Vec::with_capacity(users_ids.len());
             for &uid in users_ids {
                 let mut obj = if let Some(data) = extra.get(&uid) {
-                    super::profile_api::build_user_json_full(&view, uid, root_id, &includes, data)?
+                    super::profile_api::build_user_json_full(&view, uid, root_id, &includes, data)
                 } else {
-                    view.user_json(&UserArgs {
-                        user: uid,
-                        includes: &[],
-                        course: None,
-                        enrollments: None,
-                        excludes: &[],
-                    })?
+                    view.user_json_plain(uid)
                 };
                 if let Some(lti_id) = lti_ids.get(&uid) {
                     obj.insert("lti_id".into(), json!(lti_id));
@@ -344,10 +337,10 @@ async fn render_observed_users_json_in(
                 obj.insert("observation_link_root_account_ids".into(), Value::Array(ra_ids));
                 out.push(Value::Object(obj));
             }
-            Ok(out)
+            out
         })
         .await?;
-    Ok(res.map_err(|u| Fallback(u.0))?)
+    Ok(out)
 }
 
 async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {

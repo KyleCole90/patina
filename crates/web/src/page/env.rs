@@ -183,7 +183,9 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         "url_for_high_contrast_tinymce_editor_css",
         json!([a.default_brand_url("css", true), a.css_url("what_gets_loaded_inside_the_tinymce_editor", &hc_variant)?, fonts]),
     );
-    put("captcha_site_key", Value::Null);
+    // `Rails.application.credentials.dig(:recaptcha_keys, :client_key)`
+    let captcha_key = crate::vault::credential("recaptcha_keys", i.rails_env == "test").map_err(|f| f.0)?;
+    put("captcha_site_key", json!(captcha_key.as_ref().and_then(|k| k["client_key"].as_str())));
     put("current_user_id", json!(s.user.id));
     put("current_user_global_id", json!(s.global_id(s.user.id).to_string()));
     put("current_user_uuid", json!(uuid));

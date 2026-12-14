@@ -399,6 +399,12 @@ async fn update(call: Call, parts: axum::http::request::Parts, json_format: bool
                     .await
                     .map_err(Fallback::after_write);
             }
+            PwOutcome::Raised(e) => {
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "Net::IMAP::StringPrep::ProhibitedCodepoint",
+                    message: format!("String contains a prohibited codepoint: {}", e.0),
+                }));
+            }
             PwOutcome::Change(plain, login) => {
                 let persistence = save_password(
                     &call, change.pseudonym_id, plain, change.inferred_provider,
@@ -579,6 +585,8 @@ enum PwOutcome {
     Invalid(Map<String, Value>),
     Unchanged,
     Change(String, Option<(String, String)>),
+    /// `Pseudonym.normalize` raising on the new login.
+    Raised(crate::routes::auth::crypto::ProhibitedCodepoint),
 }
 
 fn err(attr: &str, ty: &str, message: &str) -> Value {
@@ -650,7 +658,11 @@ async fn password_change(call: &Call, me: i64) -> Result<Option<PwChange>, Fallb
         let conf = if valid_old { text(h, "password_confirmation") } else { None };
         let mut errors = Map::new();
         let login = if let Some(id) = login {
-            let norm = super::user_list::normalized_unique_ids(&[id.to_string()])?.remove(0);
+            // the login's validation raises after the user update saved
+            let norm = match crate::routes::auth::crypto::normalize_unique_id(id) {
+                Ok(norm) => norm,
+                Err(e) => return Ok(Some(PwChange { pseudonym_id: pid, inferred_provider, outcome: PwOutcome::Raised(e) })),
+            };
             let provider = ps.authentication_provider_id.or(inferred_provider);
             let legacy = inferred_provider.is_some() || ps.auth_type.as_deref().is_some_and(|t| LEGACY_AUTH_TYPES.contains(&t));
             if canvas_db::auth_rows::exists_pseudonym_unique_id(pool, ps.account_id, &norm, provider, legacy, Some(pid)).await? {

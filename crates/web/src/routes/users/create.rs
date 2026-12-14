@@ -7,6 +7,7 @@
 //! a self-registration starts, notifications, and destination session tokens.
 
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
 use canvas_core::yaml::{self, Time as YamlTime, Value as Yaml};
 use canvas_db::users_rows as cdb;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -71,6 +72,12 @@ pub(super) struct Target {
 
 pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
+    // `after_action :cache_buster`, on the action's own renders
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("xmlhttprequest"));
+    let cache_buster = |res: Response| crate::routes::auth::login_redirect::cache_buster(xhr || target.is_api, res);
     // `render json:` prints the models in the request's `Time.zone`
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
@@ -86,6 +93,8 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
             }
         }
     };
+    // `@context` for the error report's `meta_headers`
+    crate::after_write::note_context("Account", root_id);
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let domain_id = call.ctx.domain_root_account.id;
     let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -138,9 +147,6 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         let mut res = crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg);
         res.extensions_mut().insert(crate::session_sync::Filters::Halted);
         return Ok(res);
-    }
-    if call.ctx.session.as_ref().is_some_and(|s| s.has_oauth2 || s.unported_page_state) {
-        return Err(Fallback("users#create session state"));
     }
 
     // `create_user`: strong params drops non-scalar unique_id
@@ -329,10 +335,41 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
             }
         }
     }
-    // create_user only accepts a pairing code for observers. A valid code
-    // clears any CAPTCHA errors, even with self-registration CAPTCHA enabled.
-    if validate_user && observee.is_none() && root_settings.truthy("self_registration_captcha") {
-        return Err(Fallback("users#create recaptcha"));
+    // `validate_recaptcha` asks Google even when a valid pairing code then
+    // clears its errors. Token-authenticated requests skip it.
+    let token_auth = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, crate::Source::Token(_)));
+    let mut recaptcha_errors = None;
+    if validate_user && !token_auth {
+        let captcha = super::recaptcha::load(&call.ctx, root_id).await?;
+        if captcha.enabled {
+            // `request.host`
+            let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+            let host = host.parse::<axum::http::uri::Authority>().map(|a| a.host().to_string()).unwrap_or_default();
+            match captcha.verify(&call.ctx, &host, params.get("g-recaptcha-response")).await? {
+                Ok(errors) => recaptcha_errors = errors.filter(|_| observee.is_none()),
+                Err(raised) => {
+                    let Some(w) = reactivate else { return Err(Fallback::raised(raised.class, raised.message)) };
+                    // `perform_sis_reactivation` saved first
+                    let gained = cdb::reactivate_sis_login(pool, w, now).await.map_err(Fallback::after_write)?;
+                    super::sync_new_roots(&call, w.user_id, gained).await?;
+                    return Err(Fallback::after_write(raised));
+                }
+            }
+        }
+    }
+    // `@recaptcha_errors.nil? && @user.valid? && ...` stops before validating
+    if let Some(recaptcha) = recaptcha_errors {
+        if let Some(w) = reactivate {
+            let gained = cdb::reactivate_sis_login(pool, w, now).await?;
+            super::sync_new_roots(&call, w.user_id, gained).await?;
+        }
+        return Ok(cache_buster(validation_failed(&call, json!({
+            "user": {},
+            "pseudonym": {},
+            "observee": {},
+            "pairing_code": pairing_errors,
+            "recaptcha": recaptcha,
+        }))));
     }
 
     // pseudonym: strong params drops non-scalar password
@@ -438,16 +475,13 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
             let gained = cdb::reactivate_sis_login(pool, w, now).await?;
             super::sync_new_roots(&call, w.user_id, gained).await?;
         }
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": {
-                "user": user_errors,
-                "pseudonym": ps_errors,
-                "observee": {},
-                "pairing_code": pairing_errors,
-                "recaptcha": null,
-            } }),
-        )));
+        return Ok(cache_buster(validation_failed(&call, json!({
+            "user": user_errors,
+            "pseudonym": ps_errors,
+            "observee": {},
+            "pairing_code": pairing_errors,
+            "recaptcha": null,
+        }))));
     }
 
     // notifications Rails would send
@@ -652,18 +686,51 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         u.query = Some(q.finish());
         body["destination"] = json!(u.to_string());
     }
-    let mut res = call.json(body);
-
+    let key = &call.ctx.app.cookie_key;
+    let now_ts = call.ctx.clock.now().timestamp();
+    let load = || SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
+    let mut sess = None;
+    // the cookie store writes a changed session only
+    let mut changed = false;
     // `PseudonymSession` session maintenance for nobody logged in
     if login_now {
-        let key = &call.ctx.app.cookie_key;
-        let now_ts = call.ctx.clock.now().timestamp();
-        let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
-        sess.set_str("pseudonym_credentials", &persistence);
-        sess.set_i64("pseudonym_credentials_id", created.pseudonym_id);
-        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+        let s = sess.get_or_insert_with(load);
+        s.set_str("pseudonym_credentials", &persistence);
+        s.set_i64("pseudonym_credentials_id", created.pseudonym_id);
+        changed = true;
     }
-    Ok(res)
+    // `session[:oauth2]`: the OAuth flow goes on to its confirmation (or
+    // straight back to the client when the key is already authorized)
+    if body.get("destination").is_none() && call.ctx.session.as_ref().is_some_and(|s| s.has_oauth2) {
+        let s = sess.get_or_insert_with(load);
+        if let Some(oauth2) = s.get("oauth2").cloned() {
+            let dest = crate::routes::auth::oauth2::confirmation_redirect_after_login(
+                &call.ctx, s, &oauth2, created.user_id, &call.origin,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            body["destination"] = json!(dest);
+            // `final_redirect` deleted `session[:oauth2]`
+            changed |= s.get("oauth2").is_none();
+        }
+    }
+    let mut res = call.json(body);
+    if let Some(mut s) = sess.filter(|_| changed) {
+        // an anonymous API request had no session id until this write
+        if let Some(rc) = call.ctx.request_context.as_ref().filter(|rc| rc.session_id().is_none()) {
+            rc.load_session_id(&s.ensure_session_id());
+        }
+        res.headers_mut().append(header::SET_COOKIE, s.to_set_cookie(key, now_ts));
+    }
+    Ok(cache_buster(res))
+}
+
+/// `render json: errors, status: :bad_request`: a render, so the
+/// after_actions (the XHR flash discard) run.
+fn validation_failed(call: &Call, errors: Value) -> Response {
+    let mut res = call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
+    res.extensions_mut().insert(crate::session_sync::Filters::Ran);
+    res
 }
 
 /// A `destination` as `URI.parse` splits an http(s) URL.
@@ -760,3 +827,4 @@ fn self_enrollment_enabled(c: &cdb::SelfEnrollmentCourse) -> bool {
     }
     false
 }
+

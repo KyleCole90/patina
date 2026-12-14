@@ -61,7 +61,6 @@ pub enum Context<'a> {
 /// root_account:, session_locale:, accept_language:)`, with the browser
 /// source's `browser_locale` save.
 pub async fn infer(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<String, super::Fallback> {
-    use super::Fallback;
     let pool = ctx.app.db.default_pool();
     // `not_fake_student_user`: `@current_user.fake_student? ? logged_in_user : @current_user`
     let user = match ctx.login.as_ref() {
@@ -87,9 +86,7 @@ pub async fn infer(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<String
             .await?;
     if let (Some(l), Some(u)) = (save, user.as_ref()) {
         // write-safety: Rails' rerun finds browser_locale already set
-        if !canvas_db::users::set_browser_locale(pool, u.id, &l, ctx.clock.now_naive()).await? {
-            return Err(Fallback("browser_locale save with callbacks"));
-        }
+        crate::routes::users::user_save::set_browser_locale(pool, u.id, &l, ctx.clock.now_naive()).await?;
     }
     Ok(locale)
 }

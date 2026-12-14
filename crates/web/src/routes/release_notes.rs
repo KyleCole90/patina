@@ -444,9 +444,7 @@ pub(crate) async fn latest(call: &Call, user_id: i64) -> Result<Response, Fallba
         }
         let dumped = canvas_core::yaml::encode(&if indifferent { YVal::HashWithIndifferentAccess(prefs) } else { YVal::Hash(prefs) });
         // write-safety: the last statement; Rails' rerun finds the note seen
-        if !canvas_db::users::set_preferences(pool, user_id, &dumped, call.ctx.clock.now_naive()).await? {
-            return Err(Fallback("User#save with callbacks"));
-        }
+        crate::routes::users::user_save::set_preferences(pool, user_id, &dumped, call.ctx.clock.now_naive()).await?;
     }
     Ok(call.json(Value::Array(out)))
 }

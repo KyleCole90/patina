@@ -17,7 +17,7 @@ use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::load_groups;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, UserId};
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -2890,7 +2890,7 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
                 domain_root: root_id,
                 origin: &origin,
             };
-            let mut full = view.user_json_in_account(me, root_id, &[], &[])?;
+            let mut full = view.user_json_in_account_bare(me, root_id, &[]);
             let u = view.user(me);
             let user_account = view
                 .rows
@@ -2933,15 +2933,14 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
                     sliced.insert(k.to_string(), v.clone());
                 }
             }
-            Ok::<_, Unported>((
+            (
                 sliced,
                 active_ps.map(|ps| ps.unique_id.clone()),
                 active_ps.and_then(|ps| ps.sis_user_id.clone()),
                 active_ps.and_then(|ps| ps.integration_id.clone()),
-            ))
+            )
         })
-        .await.map_err(Fallback::from)?
-        .map_err(|u| Fallback(u.0))?;
+        .await.map_err(Fallback::from)?;
 
     if profile_json.contains_key("pronouns") {
         let translated = pronouns

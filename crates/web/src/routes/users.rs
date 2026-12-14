@@ -29,6 +29,8 @@ mod show_page;
 pub(crate) use show_page::password_policy_json;
 pub(crate) mod user_list;
 pub(crate) mod user_list_v1;
+pub(crate) mod recaptcha;
+pub(crate) mod user_save;
 pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_preferred;
 mod w16_routes;
 mod w16_b2;

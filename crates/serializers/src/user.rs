@@ -56,6 +56,16 @@ impl View<'_> {
         self.user_json_for_roster(a, None)
     }
 
+    /// [`View::user_json`] with no includes, context or enrollments: every
+    /// unported case needs one of those, so it always answers.
+    pub fn user_json_plain(&self, user: i64) -> Map<String, Value> {
+        let args = UserArgs { user, includes: &[], course: None, enrollments: None, excludes: &[] };
+        match self.user_json(&args) {
+            Ok(json) => json,
+            Err(Unported(why)) => unreachable!("user_json with no includes: {why}"),
+        }
+    }
+
     pub fn user_json_for_roster(&self, a: &UserArgs, roster: Option<RosterContext>) -> Json {
         let can = |right: &str| match roster {
             Some(RosterContext::Group { id, .. }) => self.p.grants(&self.p.facts.group_facts.groups[&id], self.me(), right),
@@ -217,6 +227,25 @@ impl View<'_> {
         if includes.iter().any(|i| i != "uuid") {
             return Err(Unported("user_json_in_account with includes"));
         }
+        let mut json = self.user_json_in_account_bare(user, account, excludes);
+        let u = self.user(user);
+        if uuid {
+            // `UserPastLtiId.uuid_for_user_in_context(user, account)`
+            if u.has_past_lti_ids {
+                return Err(Unported("user_json past_uuid"));
+            }
+            json.insert("uuid".into(), opt(u.uuid.clone()));
+            let root = self.rows.accounts.get(&self.domain_root).map(|a| a.row.uuid.clone());
+            let Some(root_uuid) = root else {
+                return Err(Unported("user_json account_uuid"));
+            };
+            json.insert("account_uuid".into(), opt(root_uuid));
+        }
+        Ok(json)
+    }
+
+    /// [`View::user_json_in_account`] with no includes.
+    pub fn user_json_in_account_bare(&self, user: i64, account: i64, excludes: &[String]) -> Map<String, Value> {
         let u = self.user(user);
         let mut json = Map::new();
         json.insert("id".into(), u.id.into());
@@ -248,19 +277,7 @@ impl View<'_> {
                 json.insert("merged_into_user_id".into(), m.into());
             }
         }
-        if uuid {
-            // `UserPastLtiId.uuid_for_user_in_context(user, account)`
-            if u.has_past_lti_ids {
-                return Err(Unported("user_json past_uuid"));
-            }
-            json.insert("uuid".into(), opt(u.uuid.clone()));
-            let root = self.rows.accounts.get(&self.domain_root).map(|a| a.row.uuid.clone());
-            let Some(root_uuid) = root else {
-                return Err(Unported("user_json account_uuid"));
-            };
-            json.insert("account_uuid".into(), opt(root_uuid));
-        }
-        Ok(json)
+        json
     }
 
     /// `user_json_is_admin?(account, current_user)`.

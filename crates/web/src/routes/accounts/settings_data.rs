@@ -98,7 +98,7 @@ pub const TIME_ZONES: &[(&str, &str, bool)] = &[
     ("Noronha", "Noronha (-02:00/-02:00)", false),
     ("Azores", "Azores (-01:00/+00:00)", false),
     ("Cape Verde Is.", "Cape Verde Is. (-01:00/-01:00)", false),
-    ("Casablanca", "Casablanca (+00:00/+01:00)", false),
+    ("Casablanca", "Casablanca (+00:00/+00:00)", false),
     ("Dublin", "Dublin (+00:00/+01:00)", false),
     ("Edinburgh", "Edinburgh (+00:00/+01:00)", false),
     ("Lisbon", "Lisbon (+00:00/+01:00)", false),

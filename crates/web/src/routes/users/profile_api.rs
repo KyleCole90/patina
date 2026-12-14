@@ -30,7 +30,7 @@ use canvas_serializers::avatar::{
     avatar_fallback_url, avatar_location, avatar_url_json, gravatar_url,
 };
 use canvas_serializers::user::{name_parts, sortable_name};
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
@@ -339,8 +339,8 @@ pub(super) struct ExtraUserData {
     can_read_email_in_context: bool,
     /// Whether an associated root account has `file_association_access`,
     /// which `avatar_location` reads for attachment/external avatars
-    /// (`None`: not looked up).
-    avatar_file_assoc: Option<bool>,
+    /// ([`avatar_file_assoc`]).
+    avatar_file_assoc: bool,
     viewer_locale: String,
 }
 
@@ -382,11 +382,11 @@ pub(super) fn build_user_json_full(
     context_account_id: i64,
     includes: &[String],
     extra: &ExtraUserData,
-) -> Result<Map<String, Value>, Unported> {
+) -> Map<String, Value> {
     // Base fields via `user_json_in_account` (without includes) — guarantees exact parity on
     // id, name, created_at, sortable_name, short_name, sis_user_id, integration_id,
     // sis_import_id, login_id, pronouns, merged_into_user_id.
-    let mut json = view.user_json_in_account(user_id, context_account_id, &[], &[])?;
+    let mut json = view.user_json_in_account_bare(user_id, context_account_id, &[]);
     let u = view.user(user_id);
     if json.contains_key("pronouns") {
         let can_add = view.rows.accounts[&view.domain_root].settings.truthy("can_add_pronouns");
@@ -415,7 +415,7 @@ pub(super) fn build_user_json_full(
 
     if user_avatars_on {
         if has(includes, "avatar_url") {
-            let av = resolve_avatar_url(view, u, extra.avatar_file_assoc)?;
+            let av = resolve_avatar_url(view, u, extra.avatar_file_assoc);
             json.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
         }
         if has(includes, "avatar_state") && extra.can_manage_user_details {
@@ -511,33 +511,30 @@ pub(super) fn build_user_json_full(
             extra.account_uuid.clone().map_or(Value::Null, Value::String),
         );
     }
-    Ok(json)
+    json
 }
 
 fn resolve_avatar_url(
     view: &View<'_>,
     u: &canvas_db::serializer_rows::User,
-    file_assoc: Option<bool>,
-) -> Result<Option<String>, Unported> {
+    file_assoc: bool,
+) -> Option<String> {
     let fallback = format!("{}/images/messages/avatar-50.png", view.origin);
     let root = &view.rows.accounts[&view.domain_root];
     if !service_enabled(root.row.allowed_services.as_deref(), "avatars") {
-        return Ok(Some(fallback));
+        return Some(fallback);
     }
     let setting = root.settings.str("avatars").unwrap_or("enabled");
     if setting == "disabled" {
-        return Ok(Some(fallback));
+        return Some(fallback);
     }
     let source = u.avatar_image_source.as_deref();
     let approved = u.avatar_state.as_deref() == Some("approved");
     let mut url = None;
     if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
         if let Some(image) = &u.avatar_image_url {
-            url = Some(match (source, file_assoc) {
-                (Some("attachment" | "external"), None) => {
-                    return Err(Unported("avatar_url attachment/external check"));
-                }
-                (Some("attachment" | "external"), Some(true)) => {
+            url = Some(match source {
+                Some("attachment" | "external") if file_assoc => {
                     avatar_location(u.id, image).unwrap_or_else(|| image.clone())
                 }
                 _ => image.clone(),
@@ -546,15 +543,13 @@ fn resolve_avatar_url(
     }
     if url.is_none() && setting == "enabled" && source == Some("gravatar") {
         let email = view.rows.emails.get(&u.id).map(String::as_str);
-        return Ok(Some(gravatar_url(email, 50, None, view.origin)));
+        return Some(gravatar_url(email, 50, None, view.origin));
     }
     let url = url.unwrap_or(fallback);
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Ok(Some(url))
-    } else if url.is_empty() {
-        Ok(Some(url))
+    if url.starts_with("http://") || url.starts_with("https://") || url.is_empty() {
+        Some(url)
     } else {
-        Ok(Some(format!("{}{url}", view.origin)))
+        Some(format!("{}{url}", view.origin))
     }
 }
 
@@ -659,7 +654,7 @@ pub(super) async fn load_extra_user_data(
         avatar_state: user.avatar_state.clone(),
         can_manage_user_details,
         can_read_email_in_context: can_read_email,
-        avatar_file_assoc: None,
+        avatar_file_assoc: avatar_file_assoc(call, rows, uid, includes).await?,
         viewer_locale: effective_locale(call).await?,
     })
 }
@@ -673,6 +668,8 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
+    // `set_locale` runs (and may save the user) before the action reads it
+    effective_locale(&call).await?;
     let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
@@ -749,8 +746,7 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
             };
             build_user_json_full(&view, target_id, root_id, &includes, &extra)
         })
-        .await?
-        .map_err(|u| Fallback(u.0))?;
+        .await?;
 
     let status = if user.workflow_state == "deleted" {
         StatusCode::NOT_FOUND
@@ -758,6 +754,28 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
         StatusCode::OK
     };
     Ok(call.enc.render(status, Value::Object(json)))
+}
+
+/// `ORDER BY <collation key> <dir>, id <dir>`: Postgres puts a NULL
+/// column last ascending and first descending.
+fn collate_nulls_last<T>(
+    list: &mut Vec<T>,
+    text: impl Fn(&T) -> Option<&str>,
+    id: impl Fn(&T) -> i64,
+    desc: bool,
+) -> Result<(), Fallback> {
+    let (mut some, mut none): (Vec<T>, Vec<T>) = list.drain(..).partition(|u| text(u).is_some());
+    crate::routes::calendar::collate_by(&mut some, |u| text(u).unwrap_or(""), |a, b| id(a).cmp(&id(b)), desc, "ICU sort key")?;
+    none.sort_by_key(|u| id(u));
+    if desc {
+        none.reverse();
+        list.extend(none);
+        list.extend(some);
+    } else {
+        list.extend(some);
+        list.extend(none);
+    }
+    Ok(())
 }
 
 /// `user_json` for a user id; `None` for a missing user.
@@ -768,6 +786,8 @@ pub(crate) async fn user_json_value_by_id(
     context_account_id: i64,
     includes: &[String],
 ) -> Result<Option<Value>, Fallback> {
+    // `set_locale` runs (and may save the user) before the action reads it
+    effective_locale(call).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, uid).await? else {
         return Ok(None);
@@ -795,8 +815,7 @@ pub(crate) async fn user_json_value_by_id(
             };
             build_user_json_full(&view, uid, context_account_id, includes, &extra)
         })
-        .await?
-        .map_err(|u| Fallback(u.0))?;
+        .await?;
     Ok(Some(Value::Object(json)))
 }
 
@@ -1265,8 +1284,8 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         None => (user.avatar_image_source.clone(), user.avatar_image_url.clone()),
     };
     let file_assoc = match (&final_url, final_source.as_deref()) {
-        (Some(_), Some("attachment" | "external")) => Some(file_association_access_any(&call, target_id).await?),
-        _ => None,
+        (Some(_), Some("attachment" | "external")) => file_association_access_any(&call, target_id).await?,
+        _ => false,
     };
     if can_update_avatar && matches!(user_hash.get("avatar"), Some(Param::Hash(h)) if h.get("token").and_then(Param::text).is_some()) {
         db::get_or_create_profile_pics_folder(pool, target_id, root_id, now).await?;
@@ -1350,8 +1369,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
             };
             build_user_json_full(&view, target_id, root_id, &includes, &extra)
         })
-        .await.map_err(Fallback::after_write)?
-        .map_err(|u| Fallback::after_write(Fallback(u.0)))?;
+        .await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Object(json)))
 }
 
@@ -1574,22 +1592,10 @@ async fn account_users_index_action(
     match sort {
         "" | "username" => {
             let use_desc = sort == "username" && desc;
-            crate::routes::calendar::collate_by(
-                &mut list,
-                |u| u.sortable_name.as_deref().unwrap_or(""),
-                |a, b| a.id.cmp(&b.id),
-                use_desc,
-                "sortable_name ICU sort key",
-            )?;
+            collate_nulls_last(&mut list, |u| u.sortable_name.as_deref(), |u| u.id, use_desc)?;
         }
         "name" => {
-            crate::routes::calendar::collate_by(
-                &mut list,
-                |u| u.name.as_deref().unwrap_or(""),
-                |a, b| a.id.cmp(&b.id),
-                desc,
-                "name ICU sort key",
-            )?;
+            collate_nulls_last(&mut list, |u| u.name.as_deref(), |u| u.id, desc)?;
         }
         "email" => {
             list.sort_by(|a, b| match (&a.email, &b.email) {
@@ -1722,7 +1728,7 @@ async fn account_users_index_action(
             avatar_state: None,
             can_manage_user_details: false,
             can_read_email_in_context: can_read_email,
-            avatar_file_assoc: None,
+            avatar_file_assoc: avatar_file_assoc(&call, &rows, uid, &includes).await?,
             viewer_locale: viewer_locale.clone(),
         };
         let obj = perm2
@@ -1736,8 +1742,7 @@ async fn account_users_index_action(
                 };
                 build_user_json_full(&view, uid, account_id, &includes, &extra)
             })
-            .await?
-            .map_err(|u| Fallback(u.0))?;
+            .await?;
         out.push(Value::Object(obj));
     }
 
@@ -1897,11 +1902,8 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     };
 
     let origin = call.origin.as_str();
-    let file_assoc = if matches!(user.avatar_image_source.as_deref(), Some("attachment" | "external")) {
-        Some(file_association_access_any(&call, target_id).await?)
-    } else {
-        None
-    };
+    let file_assoc = matches!(user.avatar_image_source.as_deref(), Some("attachment" | "external"))
+        && file_association_access_any(&call, target_id).await?;
     let viewer_locale = effective_locale(&call).await?;
     let active_ps = profile_login(pool, &rows, target_id, &viewer_locale).await?;
     let (mut json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = perm
@@ -1913,7 +1915,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                 domain_root: root_id,
                 origin,
             };
-            let mut full = view.user_json_in_account(target_id, root_id, &[], &[])?;
+            let mut full = view.user_json_in_account_bare(target_id, root_id, &[]);
             let u = view.user(target_id);
             let user_account = view
                 .rows
@@ -1929,7 +1931,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                 "avatars",
             );
             if user_avatars_on {
-                let av = resolve_avatar_url(&view, u, file_assoc)?;
+                let av = resolve_avatar_url(&view, u, file_assoc);
                 full.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
             }
             // Slice to exact keys in order. `login_id` never comes from
@@ -1951,15 +1953,14 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                     sliced.insert(k.to_string(), v.clone());
                 }
             }
-            Ok::<_, Unported>((
+            (
                 sliced,
                 active_ps.map(|ps| ps.unique_id.clone()),
                 active_ps.and_then(|ps| ps.sis_user_id.clone()),
                 active_ps.and_then(|ps| ps.integration_id.clone()),
-            ))
+            )
         })
-        .await?
-        .map_err(|u| Fallback(u.0))?;
+        .await?;
 
     if json.contains_key("pronouns") {
         let can_add = rows.accounts[&root_id].settings.truthy("can_add_pronouns");
@@ -2571,6 +2572,8 @@ fn readable_enrollment_type(kind: &str) -> &'static str {
 
 async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
     let me = super::require_web_json_user(&call).await?;
+    // `set_locale` runs (and may save the user) before the action reads it
+    effective_locale(&call).await?;
     let target_id = super::find_id(&user_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
@@ -2606,8 +2609,7 @@ async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
             };
             build_user_json_full(&view, target_id, root_id, &includes, &extra)
         })
-        .await?
-        .map_err(|u| Fallback(u.0))?;
+        .await?;
 
     let enrollments: Vec<Value> = db::current_enrollments_for_merge(pool, target_id)
         .await?
@@ -3286,6 +3288,19 @@ impl AvatarCols {
         if self.state() == "locked" {
             return Ok(());
         }
+        // `Setting.get(...).split(",").map { |re| Regexp.new re }`, before anything else
+        let patterns = match canvas_db::settings::get(pool, "avatar_external_url_patterns").await? {
+            Some(raw) => Some(
+                raw.trim_end_matches(',')
+                    .split_terminator(',')
+                    .map(|pattern| {
+                        onig::Regex::with_options(pattern, onig::RegexOptions::REGEX_OPTION_NONE, onig::Syntax::ruby())
+                            .map_err(|e| Fallback::raised("RegexpError", format!("{}: /{pattern}/", e.description())))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
         let blank = |s: &Option<String>| s.as_deref().is_none_or(|x| x.trim().is_empty());
         self.updated_at = Some(now);
         if blank(&v.url) && blank(&v.kind) && !blank(&v.state) {
@@ -3294,20 +3309,10 @@ impl AvatarCols {
         }
         let url = v.url.as_deref();
         let external = match url {
-            Some(u) => {
-                if let Some(raw) = canvas_db::settings::get(pool, "avatar_external_url_patterns").await? {
-                    let mut matched = false;
-                    for pattern in raw.trim_end_matches(',').split_terminator(',') {
-                        // Regexp.new uses line anchors even without /m.
-                        let re = regex::RegexBuilder::new(pattern).multi_line(true).build()
-                            .map_err(|_| Fallback("users#update Ruby-specific avatar URL regex"))?;
-                        matched |= re.is_match(u);
-                    }
-                    matched
-                } else {
-                    host_url_matches(u, &["https://"], ".instructure.com/")
-                }
-            }
+            Some(u) => match &patterns {
+                Some(patterns) => patterns.iter().any(|re| re.find(u).is_some()),
+                None => host_url_matches(u, &["https://"], ".instructure.com/"),
+            },
             None => false,
         };
         if url.is_some_and(|u| host_url_matches(u, &["https://", "http://"], ".gravatar.com/")) {
@@ -3383,6 +3388,16 @@ async fn suspend_pseudonyms(call: &Call, me: i64, target_id: i64, event: &str, n
         db::set_pseudonym_state(pool, id, new_state, now).await?;
     }
     Ok(())
+}
+
+/// [`file_association_access_any`] for a user whose `avatar_url` include
+/// reads it (`avatar_location`, for an attachment or external avatar).
+async fn avatar_file_assoc(call: &Call, rows: &Rows, uid: i64, includes: &[String]) -> Result<bool, Fallback> {
+    let reads = has(includes, "avatar_url")
+        && rows.users.get(&uid).is_some_and(|u| {
+            u.avatar_image_url.is_some() && matches!(u.avatar_image_source.as_deref(), Some("attachment" | "external"))
+        });
+    if reads { file_association_access_any(call, uid).await } else { Ok(false) }
 }
 
 /// `user.associated_root_accounts.any? { |a| a.feature_enabled?(:file_association_access) }`.

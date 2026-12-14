@@ -47,12 +47,14 @@ pub async fn api_account_users_create(
 pub async fn api_self_registration_create(
     State(app): State<AppState>,
     Path(account_id): Path<String>,
-    req: Request,
+    mut req: Request,
 ) -> Response {
     let headers = req.headers().clone();
     let peer = crate::remote_ip::peer(&req);
     // `create_self_registered_user` is `create_user` with `load_user`
-    // skipped, so the caller always registers as nobody
+    // skipped, so the caller always registers as nobody, and neither the
+    // `_csrf_token` cookie nor the user headers are set
+    req.extensions_mut().remove::<crate::session_sync::UserIdSlot>();
     api::serve_json(app, req, move |mut call| {
         call.ctx.login = None;
         super::create::create(call, headers, super::create::Target { peer, account_raw: Some(account_id), is_api: true })

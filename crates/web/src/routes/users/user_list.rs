@@ -173,14 +173,9 @@ fn parse_str(list_in: &str, out: &mut Parsed) {
     }
 }
 
-/// `Pseudonym.by_unique_id`'s `Pseudonym.normalize` for the addresses, or a
-/// fallback where RFC 4518 stringprep (NFKC, Unicode case folding,
-/// prohibited code points) would be needed.
-pub(crate) fn normalized_unique_ids(addrs: &[String]) -> Result<Vec<String>, Fallback> {
-    addrs
-        .iter()
-        .map(|a| crate::routes::auth::crypto::normalize_unique_id_ascii(a).ok_or(Fallback("user_list non-ASCII login lookup")))
-        .collect()
+/// `Pseudonym.by_unique_id`'s `Pseudonym.normalize` for the addresses.
+pub(crate) fn normalized_unique_ids(addrs: &[String]) -> Result<Vec<String>, crate::routes::auth::crypto::ProhibitedCodepoint> {
+    addrs.iter().map(|a| crate::routes::auth::crypto::normalize_unique_id(a)).collect()
 }
 
 /// `String#casecmp?` (Unicode case folding; Rust's lowercase mapping agrees
@@ -362,7 +357,7 @@ pub(crate) async fn trusted_pseudonym(
     logins.retain(|p| p.workflow_state != "deleted");
     let mut keyed = Vec::with_capacity(logins.len());
     for p in logins {
-        let key = canvas_core::icu_collation::collation_key(&p.unique_id).ok_or(Fallback("login outside the ICU table"))?;
+        let key = canvas_core::icu_collation::sort_key(&p.unique_id);
         keyed.push(((p.workflow_state.clone(), p.sis_user_id.is_none(), key, p.position), p));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));

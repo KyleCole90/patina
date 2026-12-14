@@ -101,100 +101,76 @@ pub async fn first_login_account(pool: &PgPool, user_id: i64) -> Result<Option<i
     .await
 }
 
-/// The rows on which `User#save` changes only what it's told to plus
-/// `updated_at`: `infer_defaults` would leave every column as is, so no
-/// callback fires. (A default-named user with an email would be renamed.)
-const QUIET_SAVE: &str = "id = $1 AND name IS NOT NULL AND short_name IS DISTINCT FROM ''
-    AND sortable_name IS NOT NULL AND sortable_name <> ''
-    AND NOT (name = 'User' AND short_name IS NULL AND EXISTS (
-      SELECT 1 FROM public.communication_channels c WHERE c.user_id = users.id
-        AND c.path_type = 'email' AND c.workflow_state <> 'retired'))
-    AND lti_id IS NOT NULL AND reminder_time_for_due_dates IS NOT NULL
-    AND reminder_time_for_grading IS NOT NULL
-    AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE";
+/// The columns `User`'s `before_save` callbacks (`infer_defaults`,
+/// `assign_uuid`) read and fill.
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct SaveRow {
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub lti_id: Option<String>,
+    pub uuid: Option<String>,
+    pub reminder_time_for_due_dates: Option<i32>,
+    pub reminder_time_for_grading: Option<i32>,
+    pub initial_enrollment_type: Option<String>,
+    pub stuck_sis_fields: Option<String>,
+}
 
-/// `user.update_attribute(:browser_locale, locale)`. `false` when the save
-/// wouldn't be quiet (see `QUIET_SAVE`) and nothing was written.
+pub async fn save_row(pool: &PgPool, id: i64) -> Result<Option<SaveRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT name, short_name, sortable_name, lti_id, uuid, reminder_time_for_due_dates,
+                reminder_time_for_grading, initial_enrollment_type, stuck_sis_fields
+         FROM public.users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `user.update_attribute(:browser_locale, locale)`, with the columns
+/// `before_save` left (`cols`).
 pub async fn set_browser_locale(
     pool: &PgPool,
     id: i64,
     locale: &str,
+    cols: &SaveRow,
     now: NaiveDateTime,
-) -> Result<bool, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
     // `serialize :preferences`: a NULL column loads as `{}`, which the save
     // writes back as YAML
-    save_column(pool, id, "browser_locale = $2, preferences = COALESCE(preferences, E'--- {}\\n')", locale, now).await
+    save_column(pool, id, "browser_locale = $2, preferences = COALESCE(preferences, E'--- {}\\n')", locale, cols, now).await
 }
 
-/// `user.save!` after a change to `preferences` (the YAML given). `false`
-/// when the save wouldn't be quiet (see `QUIET_SAVE`) and nothing was written.
-pub async fn set_preferences(pool: &PgPool, id: i64, yaml: &str, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
-    save_column(pool, id, "preferences = $2", yaml, now).await
+/// `user.save!` after a change to `preferences` (the YAML given), with the
+/// columns `before_save` left (`cols`).
+pub async fn set_preferences(pool: &PgPool, id: i64, yaml: &str, cols: &SaveRow, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    save_column(pool, id, "preferences = $2", yaml, cols, now).await
 }
 
-/// `User#save` setting `assign` (with `$2` bound to `value`).
-///
-/// One loud save is ported: a default-named user (`User`, no short name)
-/// with an email gets renamed to that email by `infer_defaults`, and the
-/// sortable name follows. Only for an email with no space or comma, whose
-/// sortable form is itself.
-async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
-    let sql = format!("UPDATE public.users SET {assign}, updated_at = $3 WHERE {QUIET_SAVE}");
-    let done = sqlx::query(&sql).bind(id).bind(value).bind(now).execute(pool).await?;
-    if done.rows_affected() == 1 {
-        return Ok(true);
-    }
-    let renamed = sqlx::query(&format!(
-        "WITH email AS (
-           SELECT path FROM public.communication_channels
-           WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
-           ORDER BY position, id LIMIT 1)
-         UPDATE public.users SET {assign}, updated_at = $3,
-                name = (SELECT path FROM email), sortable_name = (SELECT path FROM email)
-         WHERE id = $1 AND name = 'User' AND short_name IS NULL AND sortable_name = 'User'
-           AND (SELECT path FROM email) !~ '[[:space:],]'
-           AND lti_id IS NOT NULL AND reminder_time_for_due_dates IS NOT NULL
-           AND reminder_time_for_grading IS NOT NULL
-           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE"
+/// `User#save` setting `assign` (with `$2` bound to `value`) and the
+/// `before_save` columns.
+async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, cols: &SaveRow, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "UPDATE public.users SET {assign}, updated_at = $3, name = $4, short_name = $5, sortable_name = $6,
+                lti_id = $7, uuid = $8, reminder_time_for_due_dates = $9, reminder_time_for_grading = $10,
+                initial_enrollment_type = $11, stuck_sis_fields = $12
+         WHERE id = $1"
     ))
     .bind(id)
     .bind(value)
     .bind(now)
+    .bind(&cols.name)
+    .bind(&cols.short_name)
+    .bind(&cols.sortable_name)
+    .bind(&cols.lti_id)
+    .bind(&cols.uuid)
+    .bind(cols.reminder_time_for_due_dates)
+    .bind(cols.reminder_time_for_grading)
+    .bind(&cols.initial_enrollment_type)
+    .bind(&cols.stuck_sis_fields)
     .execute(pool)
-    .await?;
-    if renamed.rows_affected() == 1 {
-        return Ok(true);
-    }
-    // Bulk-created users (e.g. `create_users` factory) skip `before_save :infer_defaults`,
-    // leaving `short_name`, `sortable_name`, `lti_id`, and reminder defaults NULL while
-    // `name` and `uuid` are populated. Fill the exact `infer_defaults` values for clean names.
-    let inferred = sqlx::query(&format!(
-        "UPDATE public.users SET
-           {assign},
-           updated_at = $3,
-           short_name = COALESCE(NULLIF(short_name, ''), name),
-           sortable_name = COALESCE(NULLIF(sortable_name, ''),
-             CASE WHEN position(' ' in btrim(name)) > 0
-                  THEN regexp_replace(btrim(name), '^(.*)[[:space:]]+([^[:space:]]+)$', '\\2, \\1')
-                  ELSE btrim(name)
-             END),
-           reminder_time_for_due_dates = COALESCE(reminder_time_for_due_dates, 172800),
-           reminder_time_for_grading = COALESCE(reminder_time_for_grading, 0),
-           lti_id = COALESCE(lti_id, gen_random_uuid()::text)
-         WHERE id = $1
-           AND uuid IS NOT NULL
-           AND name IS NOT NULL AND btrim(name) <> '' AND name <> 'User'
-           AND name !~ ','
-           AND btrim(name) !~ '[[:space:]]{{2,}}'
-           AND btrim(name) !~* '[[:space:]](sn?r\\.?|senior|jn?r\\.?|junior|ii|iii|iv|v|vi|esq\\.?|esquire)$'
-           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE"
-    ))
-    .bind(id)
-    .bind(value)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(inferred.rows_affected() == 1)
+    .await
+    .map(drop)
 }
 
 /// Extra avatar columns read only when the root account's `avatars` service is on.
