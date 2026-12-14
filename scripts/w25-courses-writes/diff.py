@@ -77,6 +77,15 @@ def send(base, s, c):
     if getattr(c, "token", None):
         h["Authorization"] = "Bearer " + s[c.token + "_token"]
     h.update(c.headers)
+    if c.view:
+        enter = urllib.request.Request(base + f"/courses/{s[c.view]}/student_view", headers=h, method="POST")
+        try:
+            opener.open(enter)
+        except urllib.error.HTTPError as redirect:
+            assert redirect.status == 302, redirect.status
+            h["Cookie"] = "; ".join(v.split(";")[0] for v in redirect.headers.get_all("Set-Cookie"))
+        else:
+            raise AssertionError("student view did not redirect")
     data = None
     if c.json_body is not None:
         data = json.dumps(c.json_body).encode()
@@ -258,6 +267,8 @@ def masked(cols, lines, table=""):
             if i < len(f):
                 f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash|lti_id): [^\\]*', r'\1: M', f[i])
         row = "\t".join(f)
+        if table.startswith("messages_"):
+            row = re.sub(r'([?&]invitation=)[A-Za-z0-9]{40}', r'\1TOKEN', row)
         # Ruby class object ids in messages (`AbstractCourse(#279768)`) differ
         # per process, and their length moves the YAML line fold
         row = re.sub(r'\(#\d+\)', '(#N)', row)

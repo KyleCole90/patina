@@ -144,6 +144,79 @@ Score.where(enrollment_id: rse.id).update_all(workflow_state: "deleted")
 
 token = ->(u) { "#{u.id}_#{Digest::SHA256.hexdigest(u.uuid)}" }
 
+additional = {}
+unless %w[all course cb enroll].include?(ENV["CASESET"])
+  sec = sy.course_sections.create!(name: "Remove")
+  sy.enroll_student(student, section: sec, enrollment_state: "rejected")
+  work = sy.assignments.create!(title: "Due", workflow_state: "published")
+  work.assignment_overrides.create!(set: sec, due_at: Time.utc(2027,1,1), due_at_overridden: true)
+  UserPreferenceValue.create!(user: teacher, key: "gradebook_settings", sub_key: sy.global_id, value: {"filter_rows_by" => {"section_id" => sec.id.to_s}})
+  foreign = Account.create!(name: "Foreign")
+  visitor, visitor_p = make_user(foreign, "Visitor")
+  root.allow_self_enrollment!
+  sy.update!(self_enrollment: true, self_enrollment_code: "ABCDEF")
+  fr = root.courses.create!(name: "French", locale: "fr", workflow_state: "available")
+  fr.enroll_teacher(teacher, enrollment_state: "active")
+  site, site_p = make_user(root, "Site")
+  Account.site_admin.account_users.create!(user: site)
+  future = root.courses.create!(name: "Future", workflow_state: "claimed", restrict_enrollments_to_course_dates: true, start_at: Time.utc(2027, 2, 1))
+  future.enroll_teacher(teacher, enrollment_state: "active")
+  future.enroll_student(student, enrollment_state: "creation_pending")
+  dated = root.courses.create!(name: "Dated", workflow_state: "available", start_at: Time.utc(2026,1,1), conclude_at: Time.utc(2027,1,1))
+  dated.enroll_teacher(teacher, enrollment_state: "active")
+  dated.update_column(:tab_configuration, [{"id" => 1, "hidden" => true}])
+  mastery = cr_on.assignments.create!(title: "Mastery", workflow_state: "published", only_visible_to_overrides: true)
+  mastery.assignment_overrides.create!(set_type: "Noop", set_id: 1)
+  k5 = root.sub_accounts.create!(name: "K5")
+  k5.settings[:enable_as_k5_account] = true
+  k5.save!
+  home = k5.courses.create!(name: "Home", workflow_state: "available", homeroom_course: true, restrict_enrollments_to_course_dates: true, start_at: Time.utc(2026,1,1))
+  subject = k5.courses.create!(name: "Subject", workflow_state: "available")
+  subject.enroll_teacher(teacher, enrollment_state: "active")
+  page = sy.wiki_pages.create!(wiki: sy.wiki, title: "Old page", editing_roles: "teachers", user: teacher)
+  page.update_column(:revised_at, nil)
+  react = root.courses.create!(name: "Reactivate", workflow_state: "available")
+  react.enroll_teacher(teacher, enrollment_state: "active")
+  react.course_sections.create!(name: "Other")
+  react_student = react.student_view_student
+  react_student.enrollments.last.update_column(:workflow_state, "deleted")
+  additional = {
+    future: future.id, dated: dated.id, home: home.id, subject: subject.id, react: react.id,
+    sec: sec.id, fr: fr.default_section.id, visitor_p: visitor_p.id, site_p: site_p.id, foreign: foreign.id
+  }
+end
+
+if ENV["CASESET"] == "missing_role"
+  Role.where(root_account_id: root.id, name: "StudentEnrollment").update_all(workflow_state: "deleted")
+end
+
+if ENV["CASESET"] == "extra"
+  sv.assignments.first.grade_student(sv.student_view_student, grade: "2", grader: teacher)
+  g = sy.groups.create!(name: "Study")
+  g.add_user(student)
+  g.add_user(teacher)
+  student.update!(show_user_services: true)
+  UserService.create!(user: student, service: "diigo", service_user_id: "study", service_user_name: "study")
+  PluginSetting.create!(name: 'diigo', settings: {api_key: 'example'})
+  future.update!(restrict_student_future_view: true)
+  additional.merge!(group: g.id)
+end
+
+if ENV["CASESET"] == "supplement"
+  foreign.update!(default_locale: "fr")
+  foreign.account_users.create!(user: visitor)
+  locale_course = foreign.courses.create!(name: "Local", workflow_state: "available")
+  sec_fr = locale_course.course_sections.create!(name: "Cours")
+  closed = root.courses.create!(name: "Closed", workflow_state: "completed")
+  created = root.courses.create!(name: "Created", workflow_state: "created")
+  root.settings[:open_registration] = true
+  root.save!
+  notified = root.courses.create!(name: "Registration", workflow_state: "available")
+  notified.enroll_teacher(teacher, enrollment_state: "active")
+  Notification.create!(name: "Enrollment Registration", category: "Registration")
+  additional.merge!(fr_root: sec_fr.id, closed: closed.id, created: created.id, notified: notified.id)
+end
+
 puts({
   root: root.id, admin_p: admin_p.id, teacher_p: teacher_p.id, teacher2_p: teacher2_p.id,
   student_p: student_p.id, student2_p: student2_p.id, outsider_p: outsider_p.id, outsider: outsider.id,
@@ -152,4 +225,4 @@ puts({
   sy: sy.id, cr_on: cr_on.id, term: term.id, sv: sv.id, rs: rs.id, sub: sub.id,
   tok_student: token.call(student), tok_student2: token.call(student2), tok_fake: token.call(fake),
   tok_newbie: token.call(newbie), tok_outsider: token.call(outsider)
-}.to_json)
+}.merge(additional).to_json)
