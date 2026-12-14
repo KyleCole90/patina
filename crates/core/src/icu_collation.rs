@@ -354,8 +354,48 @@ pub fn root_rules(locale: &str) -> bool {
     matches!(
         base,
         "en" | "en-AU" | "en-CA" | "en-GB" | "ca" | "de" | "fr" | "ga" | "ht" | "id" | "it" | "mi" | "ms" | "nl"
-            | "pt" | "pt-BR"
+            | "pt" | "pt-BR" | "community" | "locales"
     )
+}
+
+/// `Canvas::ICU.collator(locale).compare(a, b)` under `locale`'s rules: the
+/// ICU 70 root keys above, or ICU4X's tailoring for the locales ICU 70
+/// tailors (checked against ICU 70's order by `matches_icu70_tailored`).
+/// Canvas's options: numeric, tertiary, non-ignorable.
+pub fn compare_in(locale: &str, a: &str, b: &str) -> Ordering {
+    if root_rules(locale) {
+        return sort_key(a).cmp(&sort_key(b));
+    }
+    tailored(locale).compare(a, b)
+}
+
+fn tailored(locale: &str) -> &'static icu_collator::CollatorBorrowed<'static> {
+    use icu_collator::options::{AlternateHandling, CollatorOptions, Strength};
+    use icu_collator::CollatorPreferences;
+    use icu_collator::preferences::CollationNumericOrdering;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static icu_collator::CollatorBorrowed<'static>>>> = OnceLock::new();
+    let base = locale.split("-x-").next().unwrap_or(locale);
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = cache.get(base) {
+        return c;
+    }
+    // an unknown tag falls back to the root collation, as ICU does
+    let mut prefs = base
+        .parse::<icu_locale_core::Locale>()
+        .map(|loc| CollatorPreferences::from(&loc))
+        .unwrap_or_default();
+    prefs.numeric_ordering = Some(CollationNumericOrdering::True);
+    let mut options = CollatorOptions::default();
+    options.strength = Some(Strength::Tertiary);
+    options.alternate_handling = Some(AlternateHandling::NonIgnorable);
+    let collator = icu_collator::Collator::try_new(prefs, options)
+        .or_else(|_| icu_collator::Collator::try_new(CollatorPreferences::default(), options))
+        .expect("compiled root collation data");
+    let leaked: &'static _ = Box::leak(Box::new(collator));
+    cache.insert(base.to_string(), leaked);
+    leaked
 }
 
 /// `Canvas::ICU.compare(a, b)` (`ucol_strcoll`), or `None` where either side
@@ -402,6 +442,30 @@ mod tests {
             }
         }
         eprintln!("icu70 external corpus: {ok} identical, {none} refused");
+    }
+
+    // rust/scripts/w25-calendar-groups/icu_corpus.rb: each tailored locale's
+    // strings in ICU 70's order, "=" where the key equals the previous one
+    #[test]
+    fn matches_icu70_tailored() {
+        let mut prev: Option<(&str, String)> = None;
+        let (mut checked, mut bad) = (0, Vec::new());
+        for line in include_str!("icu_tailored_corpus.tsv").lines() {
+            let mut f = line.split('\t');
+            let (loc, s, rel) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
+            let s = String::from_utf8(hex(s)).unwrap();
+            if let Some((_, p)) = prev.as_ref().filter(|(l, _)| *l == loc) {
+                let want = if rel == "=" { std::cmp::Ordering::Equal } else { std::cmp::Ordering::Less };
+                let got = super::compare_in(loc, p, &s);
+                if got != want {
+                    bad.push(format!("{loc}: {p:?} vs {s:?}: want {want:?}, got {got:?}"));
+                }
+                checked += 1;
+            }
+            prev = Some((loc, s));
+        }
+        assert!(bad.is_empty(), "{} of {checked}:\n{}", bad.len(), bad.join("\n"));
+        assert!(checked > 9000, "{checked}");
     }
 
     #[test]

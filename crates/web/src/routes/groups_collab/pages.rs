@@ -612,17 +612,11 @@ async fn groups_index_page(mut req: Req) -> Result<Response, Fallback> {
         if concluded { previous.push(r) } else { current.push(r) }
     }
     // `Canvas::ICU.collation_key(group&.name)` under the page's locale
-    if !canvas_core::icu_collation::root_rules(&shell.locale) {
-        return Err(Fallback("groups/index collation in a tailored locale"));
-    }
-    let mut keys: HashMap<i64, Vec<u8>> = HashMap::new();
-    for r in rows.iter() {
-        let k = canvas_core::icu_collation::collation_key(r.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("groups/index name outside the ICU table"))?;
-        keys.insert(r.id, k);
-    }
-    current.sort_by(|a, b| keys[&a.id].cmp(&keys[&b.id]));
-    previous.sort_by(|a, b| keys[&a.id].cmp(&keys[&b.id]));
+    let by_name = |a: &&gdb::CurrentGroupRow, b: &&gdb::CurrentGroupRow| {
+        canvas_core::icu_collation::compare_in(&shell.locale, a.name.as_deref().unwrap_or(""), b.name.as_deref().unwrap_or(""))
+    };
+    current.sort_by(by_name);
+    previous.sort_by(by_name);
     let term = |r: &gdb::CurrentGroupRow| {
         r.term_name.as_deref().filter(|n| r.context_type == "Course" && *n != "Default Term").unwrap_or("").to_string()
     };
