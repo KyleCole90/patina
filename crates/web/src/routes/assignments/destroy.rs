@@ -171,7 +171,7 @@ pub(super) async fn destroy_cascade(
             }
             store::destroy_assignment_conditional_release(pool, *sub, now).await.map_err(|e| guard(wrote)(e.into()))?;
             wrote = true;
-            store::destroy_assignment_extra_cascades(pool, *sub, now).await.map_err(Fallback::from).map_err(guard(wrote))?;
+            store::destroy_assignment_extra_cascades(pool, *sub, now).await.map_err(|e| guard(wrote)(e.into()))?;
             super::destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, SUB_LEAD, now)
                 .await
                 .map_err(guard(wrote))?;
@@ -179,7 +179,7 @@ pub(super) async fn destroy_cascade(
     }
     store::destroy_assignment_conditional_release(pool, asg_id, now).await.map_err(|e| guard(wrote)(e.into()))?;
     wrote = true;
-    store::destroy_assignment_extra_cascades(pool, asg_id, now).await.map_err(Fallback::from).map_err(guard(wrote))?;
+    store::destroy_assignment_extra_cascades(pool, asg_id, now).await.map_err(|e| guard(wrote)(e.into()))?;
     super::destroy_assignment_saves(call, course.id, course.root_account_id, asg_id, existing.assignment_group_id, lead, now)
         .await
         .map_err(guard(wrote))?;
