@@ -1,0 +1,45 @@
+dn: dc=example,dc=com
+objectClass: dcObject
+objectClass: organization
+o: Example
+dc: example
+
+dn: ou=people,dc=example,dc=com
+objectClass: organizationalUnit
+ou: people
+
+dn: uid=ldapuser1,ou=people,dc=example,dc=com
+objectClass: inetOrgPerson
+uid: ldapuser1
+cn: LDAP User One
+sn: One
+givenName: LDAP
+mail: ldapuser1@example.com
+employeeNumber: E1001
+userPassword: secret1
+
+dn: uid=ldapuser2,ou=people,dc=example,dc=com
+objectClass: inetOrgPerson
+uid: ldapuser2
+cn: LDAP User Two
+sn: Two
+mail: ldapuser2@example.com
+employeeNumber: E1002
+userPassword: secret2
+
+dn: uid=nomail,ou=people,dc=example,dc=com
+objectClass: inetOrgPerson
+uid: nomail
+cn: No Mail
+sn: Mail
+userPassword: secret3
+
+dn: uid=jituser,ou=people,dc=example,dc=com
+objectClass: inetOrgPerson
+uid: jituser
+cn: Jit User
+sn: User
+givenName: Jit
+mail: jituser@example.com
+employeeNumber: E2001
+userPassword: jitpw
