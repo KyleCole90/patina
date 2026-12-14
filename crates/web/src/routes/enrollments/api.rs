@@ -1940,12 +1940,6 @@ pub async fn create(
         }
     }
 
-    // Notifications (`notify=true`) or complex side effects -> fall back to Rails!
-    // `no_notify = false` lets the broadcast policy dispatch; with no
-    // `notifications` row for those messages BroadcastPolicy sends nothing
-    if params.boolean("enrollment[notify]") && store::enrollment_notifications_exist(pool).await? {
-        return Err(Fallback("enroll_user with notify=true"));
-    }
     let sec = match section {
         Some(s) => s,
         None => match store::default_section(pool, course.id).await? {
@@ -2019,6 +2013,34 @@ pub async fn create(
     .await?;
 
     let was = existing.as_ref().map(|ex| ex.workflow_state.clone());
+    // `notify=true` saves with broadcasts (`no_notify` saves without): plan
+    // them against the state the save below writes, before it writes
+    let mut broadcast = crate::notifications_enrollment::EnrollmentBroadcast::default();
+    if params.boolean("enrollment[notify]") {
+        let planned = match was.as_deref() {
+            Some(w) if w == "active" => w.to_string(),
+            Some(_) | None => state.clone(),
+        };
+        let (es, _, _) = compute_enrollment_state(
+            &planned, &resolved_type, start_at, end_at, &course, &sec, term.as_ref(), &term_overrides, now,
+        );
+        let save = crate::notifications_enrollment::EnrollmentSave {
+            user_id: target_user.id,
+            user_registered,
+            kind: &resolved_type,
+            self_enrolled: self_enrolled == Some(true),
+            course_id: course.id,
+            course_created: course.workflow_state == "created",
+            root_account_id: course.root_account_id,
+            section_id: sec.id,
+            new_record: was.is_none(),
+            was: was.as_deref(),
+            state: &planned,
+            effective: &es,
+            re_send: false,
+        };
+        broadcast.plan(&call.ctx, &save).await?;
+    }
     let (enrollment_id, final_wf_state) = if let Some(ex) = existing {
         let mut wf = ex.workflow_state.clone();
         let mut sec_id = ex.course_section_id;
@@ -2116,6 +2138,7 @@ pub async fn create(
     tx.commit().await?;
     // write-safety: after_enrollment_saved returns only AFTER_WRITE errors
     super::callbacks::after_enrollment_saved(pool, &course, enrollment_id, was.as_deref(), now).await?;
+    broadcast.send(&call.ctx, enrollment_id).await?;
 
     let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
@@ -2235,10 +2258,9 @@ async fn create_self_enrollment(
         return Err(Fallback("create_self_enrollment new pseudonym"));
     }
 
-    if accepted_broadcast(pool).await? {
-        return Err(Fallback("self enrollment Enrollment Accepted notification"));
-    }
+    let broadcast = plan_self_enrollment(&call.ctx, course, section.as_ref(), me).await?;
     let enrollment_id = self_enroll_student(pool, course, section, me, now).await?;
+    broadcast.send(&call.ctx, enrollment_id).await?;
     store::save_user_default_preferences(pool, me).await.map_err(Fallback::after_write)?;
 
     let mut list =
@@ -2855,10 +2877,51 @@ fn _keep() {
     let _ = unauthorized_with_no_cache;
 }
 
-/// `self_enroll_student`'s `accept` broadcasts `enrollment_accepted` to the
-/// course admins when that notification exists.
-pub(crate) async fn accepted_broadcast(pool: &canvas_db::PgPool) -> Result<bool, Fallback> {
-    Ok(canvas_db::notify_store::notification_by_name(pool, "Enrollment Accepted").await?.is_some())
+/// `self_enroll_student`'s broadcasts, planned before its writes: its first
+/// save is self-enrolled (no invitation), and `accept` moves an enrollment
+/// the save left invited or creation_pending to active, which broadcasts
+/// `enrollment_accepted` to the section's admins.
+pub(crate) async fn plan_self_enrollment(
+    ctx: &crate::ctx::Ctx,
+    course: &CourseRow,
+    section: Option<&SectionRow>,
+    me: i64,
+) -> Result<crate::notifications_enrollment::EnrollmentBroadcast, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let section_id = match section {
+        Some(s) => s.id,
+        None => store::default_section(pool, course.id).await?.map_or(0, |s| s.id),
+    };
+    let existing = match store::built_in_role(pool, "StudentEnrollment", course.root_account_id).await? {
+        Some(role) if me > 0 => {
+            let mut conn = pool.acquire().await?;
+            store::find_existing_enrollment(&mut conn, course.id, section_id, me, "StudentEnrollment", role.id, None).await?
+        }
+        _ => None,
+    };
+    let before_accept = match existing.as_ref().map(|e| e.workflow_state.as_str()) {
+        Some("active") => "active",
+        _ if course.workflow_state == "available" => "invited",
+        _ => "creation_pending",
+    };
+    let save = crate::notifications_enrollment::EnrollmentSave {
+        user_id: me,
+        user_registered: true,
+        kind: "StudentEnrollment",
+        self_enrolled: true,
+        course_id: course.id,
+        course_created: course.workflow_state == "created",
+        root_account_id: course.root_account_id,
+        section_id,
+        new_record: false,
+        was: Some(before_accept),
+        state: "active",
+        effective: "active",
+        re_send: false,
+    };
+    let mut broadcast = crate::notifications_enrollment::EnrollmentBroadcast::default();
+    broadcast.plan(ctx, &save).await?;
+    Ok(broadcast)
 }
 
 /// `Course#self_enroll_student` without the login copy (the caller checks):

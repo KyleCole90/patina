@@ -1103,15 +1103,30 @@ pub(crate) async fn create(
                     locked,
                     section_specific: is_section_specific,
                     message: message.as_deref(),
+                    admins_only: should_lock_yet,
                 },
                 is_section_specific.then_some(section_ids.as_slice()),
             )
             .await?
             .map(TopicCreateBroadcast::Announcement),
-            ResolvedContext::Course(c) if create_assignment.is_none() && group_category_id.is_none() && !is_section_specific => {
-                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, me, message.as_deref())
+            ResolvedContext::Course(c) if create_assignment.is_none() && group_category_id.is_none() => {
+                let scope = crate::notifications::TopicScope {
+                    sections: is_section_specific.then_some(section_ids.as_slice()),
+                    admins_only: should_lock_yet,
+                };
+                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, Some(me), message.as_deref(), scope)
                     .await?
                     .map(TopicCreateBroadcast::Topic)
+            }
+            // a course group's topic: `send_notification_for_context?` asks the course
+            ResolvedContext::Group(g) if !is_announcement && g.context_type == "Course" && create_assignment.is_none() => {
+                if canvas_db::notify_store::course_available(pool, g.context_id).await? {
+                    crate::notifications::plan_new_group_topic(pool, g.id, g.context_id, g.root_account_id, Some(me), message.as_deref())
+                        .await?
+                        .map(TopicCreateBroadcast::Topic)
+                } else {
+                    None
+                }
             }
             _ => return Err(Fallback("discussion_topic#create broadcast notification")),
         }
@@ -1247,6 +1262,17 @@ pub(crate) async fn create(
             .map_err(crate::api::Fallback::after_write)?;
         // `create_participant` held the author's subscription (`:not_in_group_set`)
         ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
+    }
+    // `create_participant` holds a non-member author's subscription (`:not_in_group`)
+    if let ResolvedContext::Group(g) = &ctx {
+        if !canvas_db::graphql_w12_inbox::has_group_membership(pool, g.id, me)
+            .await
+            .map_err(crate::api::Fallback::after_write)?
+        {
+            ddb::set_author_participant_subscribed(pool, new_id, me, false)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+        }
     }
 
     if can_moderate {
@@ -2139,6 +2165,7 @@ pub(crate) async fn update(
                     locked: new_locked,
                     section_specific: new_is_section_specific,
                     message: new_message.as_deref(),
+                    admins_only: should_lock_yet,
                 },
                 sections,
             ).await?.map(TopicCreateBroadcast::Announcement),
@@ -2148,11 +2175,28 @@ pub(crate) async fn update(
                     && adding.is_none()
                     && topic.group_category_id.is_none()
                     && new_group_category.is_none()
-                    && !new_is_section_specific
                     && !canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? =>
             {
-                let author = topic.user_id.ok_or(Fallback("discussion_topic#update publish broadcast without author"))?;
-                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, author, new_message.as_deref()).await?.map(TopicCreateBroadcast::Topic)
+                let scope = crate::notifications::TopicScope { sections, admins_only: should_lock_yet };
+                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, topic.user_id, new_message.as_deref(), scope)
+                    .await?
+                    .map(TopicCreateBroadcast::Topic)
+            }
+            ResolvedContext::Group(g)
+                if !is_ann
+                    && g.context_type == "Course"
+                    && topic.assignment_id.is_none()
+                    && graded.is_none()
+                    && adding.is_none()
+                    && !canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? =>
+            {
+                if canvas_db::notify_store::course_available(pool, g.context_id).await? {
+                    crate::notifications::plan_new_group_topic(pool, g.id, g.context_id, g.root_account_id, topic.user_id, new_message.as_deref())
+                        .await?
+                        .map(TopicCreateBroadcast::Topic)
+                } else {
+                    None
+                }
             }
             _ => return Err(Fallback("discussion_topic#update publish broadcasts/streams")),
         }
@@ -3106,8 +3150,18 @@ pub(crate) async fn duplicate(
     let broadcast = if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
         match &ctx {
             ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
-            ResolvedContext::Course(c) if !topic.is_section_specific && topic.group_category_id.is_none() =>
-                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, me, topic.message.as_deref()).await?,
+            ResolvedContext::Course(c) if topic.group_category_id.is_none() => {
+                let sids = if topic.is_section_specific {
+                    Some(ddb::topic_section_visibility_ids(pool, topic.id).await?)
+                } else {
+                    None
+                };
+                let scope = crate::notifications::TopicScope {
+                    sections: sids.as_deref(),
+                    admins_only: topic.lock_at.is_some_and(|l| l < now),
+                };
+                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, Some(me), topic.message.as_deref(), scope).await?
+            }
             _ => return Err(DUP),
         }
     } else {

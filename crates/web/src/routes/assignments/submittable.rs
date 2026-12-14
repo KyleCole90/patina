@@ -247,8 +247,9 @@ async fn plan_topic(pool: &canvas_db::PgPool, t: &DiscussionTopicFullRow, a: &Sa
             .ok_or(Fallback::NOT_FOUND)?;
         let ctx = ResolvedContext::Course(course);
         // `participants` adds the author; the visibility filter below drops a
-        // missing one (id 0) as it drops an author who can't see the assignment
-        let recips = topic_stream::topic_stream_recipients(pool, &ctx, t.user_id.unwrap_or(0), None, now).await?;
+        // missing one (id 0) as it drops an author who can't see the assignment.
+        // The save leaves the topic's state alone, so it broadcasts nothing
+        let recips = topic_stream::topic_active_participants(pool, &ctx, t.user_id.unwrap_or(0), None, now).await?;
         let mut visible = sdb::course_student_ids_not_inactive(pool, a.course_id).await?;
         visible.extend(sdb::course_participating_admin_ids(pool, a.course_id).await?);
         let recips: Vec<i64> = recips.into_iter().filter(|u| visible.contains(u)).collect();

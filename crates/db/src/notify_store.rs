@@ -213,14 +213,18 @@ pub async fn plan_full(
         else {
             continue;
         };
+        // `BroadcastPolicy#broadcast` drops a `suspended?` user: every active
+        // pseudonym is suspended
         let suspended: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND workflow_state = 'suspended')",
+            "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted') \
+               AND NOT EXISTS (SELECT 1 FROM public.pseudonyms WHERE user_id = $1 \
+                 AND workflow_state NOT IN ('deleted', 'suspended'))",
         )
         .bind(uid)
         .fetch_one(pool)
         .await?;
         if suspended {
-            return Ok(Err("notification: suspended recipient"));
+            continue;
         }
         let channels: Vec<ChannelRow> = sqlx::query_as(
             "SELECT id, path, path_type, workflow_state, bounce_count, root_account_ids \
@@ -250,9 +254,11 @@ pub async fn plan_full(
                 return Ok(Err("notification: recipient locale"));
             }
         }
-        if u.preferences.as_deref().is_some_and(|p| p.contains("default_notifications_disabled")) {
-            return Ok(Err("notification: default notifications disabled"));
-        }
+        // `Notification#default_frequency(user)` is never for these users
+        let defaults_disabled = u
+            .preferences
+            .as_deref()
+            .is_some_and(|p| p.lines().any(|l| l.trim() == ":default_notifications_disabled: true"));
         let nick: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM public.user_preference_values WHERE user_id = $1 AND key = 'course_nicknames')",
         )
@@ -340,7 +346,7 @@ pub async fn plan_full(
                     Some(PolicyRef::Existing(*id)),
                 ),
                 None if Some(c.id) == email_channel && !user_has_policy => {
-                    let f = default_frequency(category);
+                    let f = if defaults_disabled { "never" } else { default_frequency(category) };
                     out.policies.push((c.id, f));
                     (Some(f), Some(PolicyRef::New(out.policies.len() - 1)))
                 }

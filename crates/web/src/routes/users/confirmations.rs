@@ -373,145 +373,23 @@ async fn may_invite(call: &Call, me: i64, e: &db::Invitation) -> Result<bool, Fa
 /// Enrollment#re_send_confirmation! dispatches to a registered user
 /// through notification policies, or directly to the registration channel.
 async fn send_invitation(call: &Call, user: &ConfirmUser, e: &db::Invitation) -> Result<(), Fallback> {
-    use canvas_db::notify_store as ns;
-    let pool = call.ctx.app.db.default_pool();
-    let registered = user.workflow_state == "registered";
-    if e.self_enrolled == Some(true) || (registered && e.kind == "ObserverEnrollment") {
-        return Ok(());
-    }
-    let name = if registered { "Enrollment Invitation" } else { "Enrollment Registration" };
-    let Some(n) = ns::notification_by_name(pool, name).await? else {
-        return Ok(());
+    use crate::notifications_enrollment::{EnrollmentBroadcast, EnrollmentSave};
+    let save = EnrollmentSave {
+        user_id: user.id,
+        user_registered: user.workflow_state == "registered",
+        kind: &e.kind,
+        self_enrolled: e.self_enrolled == Some(true),
+        course_id: e.course_id,
+        course_created: false,
+        root_account_id: e.root,
+        section_id: 0,
+        new_record: false,
+        was: Some(&e.state),
+        state: &e.state,
+        effective: &e.state,
+        re_send: true,
     };
-    let plan = if registered {
-        ns::plan_full(pool, &n, &[user.id], false, false, true, true).await?.map_err(Fallback)?
-    } else {
-        let Some(cc) = db::default_channel(pool, user.id).await? else {
-            return Ok(());
-        };
-        ns::Plan {
-            deliveries: vec![ns::Delivery { user_id: user.id, channel_id: cc.id, to: cc.path }],
-            ..Default::default()
-        }
-    };
-    let email = ns::user_primary_email(pool, user.id).await?.unwrap_or_default();
-    let settings = ns::account_settings(pool, e.root).await?;
-    let settings = Settings::parse(settings.as_deref());
-    let from_name = settings.str("outgoing_email_default_name").filter(|s| !s.is_empty()).unwrap_or("Instructure Canvas");
-    let base = crate::notifications::base_url(&call.ctx);
-    let from_name = if registered { e.course.as_str() } else { from_name };
-    let message = invitation_message(&base, e, user, &email, from_name, n.category.as_deref() == Some("Registration"));
-    let rendered = vec![message; plan.deliveries.len()];
-    ns::write(pool, &n, &plan, "Enrollment", e.id, Some(e.root), &rendered, call.ctx.clock.now_naive()).await?;
-    Ok(())
-}
-
-/// The enrollment invitation and registration templates share the
-/// course link and login table. Registration omits the settings link.
-fn invitation_message(
-    base: &str,
-    e: &db::Invitation,
-    user: &ConfirmUser,
-    email: &str,
-    from_name: &str,
-    registration: bool,
-) -> canvas_db::notify_store::Rendered {
-    let locale = user.locale.as_deref().filter(|s| !s.is_empty()).unwrap_or("en");
-    let registered = user.workflow_state == "registered";
-    let template = if registered { "enrollment_invitation" } else { "enrollment_registration" };
-    let role = e.role.clone().unwrap_or_else(|| super::profile_settings::readable_enrollment_type(locale, &e.kind));
-    let vars = [("course", e.course.as_str()), ("role_type", &role), ("account", &e.account)];
-    let t = |key: &str, default: &str| {
-        crate::i18n::t(locale, &format!("messages.{template}.email.{key}"), default, &vars)
-    };
-    let link = format!("{base}/courses/{}?invitation={}", e.course_id, e.uuid.as_deref().unwrap_or_default());
-    let invitation = if registered {
-        "You've been invited to participate in the course, %{course}. Course role: %{role_type}"
-    } else {
-        "You've been invited to participate in a class at %{account}.  The class is called %{course}. Course role: %{role_type}"
-    };
-    let sentence = crate::i18n::t_inferred(locale, invitation, &vars);
-    let para = if registered { sentence.clone() } else { t("html.body", invitation) };
-    let details = t("details", if registered {
-        "Visit the course page here:"
-    } else {
-        "You'll need to register with Canvas before you can participate in the class.  To get started, visit the course page here:"
-    });
-    let name = user.name.as_deref().unwrap_or_default();
-    let login = e.login.clone().unwrap_or_else(|| t("none", "none"));
-    let label = |key: &str, default: &str| crate::i18n::before_label(locale, &t(&format!("html.{key}"), default));
-    let mut body = format!("\n{sentence}\n\n{} {name}\n{} {email}\n", label("name", "Name"), label("email", "Email"));
-    if email != login {
-        body.push_str(&format!("{} {login}", label("username", "Username")));
-    }
-    body.push_str(&format!("\n\n{details}\n{link}\n"));
-    if !registration {
-        body = crate::notifications::with_footer_loc(base, locale, &body);
-    }
-    let mut inner = format!(
-        r###"
-
-<p>
-  {}
-</p>
-
-<table border="0" style="font-size: 14px; color: #444444;
-    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';
-    border-collapse: collapse;">
-    <tr>
-        <td style="padding-right: 10px;">{}:</td>
-        <td style="font-weight: bold;">{}</td>
-    </tr>
-    <tr>
-        <td style="padding-right: 10px">{}:</td>
-        <td style="font-weight: bold;">{}</td>
-    </tr>
-"###,
-        html_escape(&para), html_escape(&t("html.name", "Name")), html_escape(name),
-        html_escape(&t("html.email", "Email")), html_escape(email),
-    );
-    if login != email {
-        inner.push_str(&format!(
-            r#"      <tr>
-          <td style="padding-right: 10px;">{}:</td>
-          <td style="font-weight: bold;">{}</td>
-      </tr>
-"#,
-            html_escape(&t("html.username", "Username")), html_escape(&login),
-        ));
-    }
-    if !registered {
-        inner.insert(0, '\n');
-    }
-    inner.push_str("</table>\n\n");
-    if !registered {
-        let details = t("html.details", "You'll need to register with Canvas before you can participate in the class.");
-        inner.push_str(&format!("<p>{}</p>\n\n", html_escape(&details)));
-    }
-    inner.push_str(&format!(
-        r###"<br><br>
-
-<table width="100%" border="0" style="text-align:center;">
-  <tr>
-    <td>
-      <a href="{}" style="color: #FFFFFF; background-color: #2B7ABC; padding: 8px 40px; border-radius: 3px; text-decoration: none; font-weight: bold;">
-        {}
-      </a>
-    </td>
-  </tr>
-</table>
-"###,
-        html_escape(&link), html_escape(&crate::i18n::t_inferred(locale, "Get Started", &[])),
-    ));
-    let footer = registered.then(|| format!(
-        "<a href=\"{}\">\n    {}\n  </a>", html_escape(&link), html_escape(&t("html.link", "Click here to view the course page")),
-    ));
-    canvas_db::notify_store::Rendered {
-        subject: t("subject", "Course Invitation"),
-        body,
-        html_body: crate::notifications::layout_with_profile(base, locale, &inner, footer.as_deref(), registered),
-        url: Some(link),
-        from_name: Some(from_name.to_string()),
-        reply_to_name: None,
-    }
+    let mut broadcast = EnrollmentBroadcast::default();
+    broadcast.plan(&call.ctx, &save).await?;
+    broadcast.send(&call.ctx, e.id).await
 }

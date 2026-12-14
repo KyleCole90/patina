@@ -509,9 +509,14 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         None
     };
     let message_sent: Value = if dispatches { json!(is_self_registration || send_confirmation) } else { Value::Null };
-    if self_enroll_course.is_some() && crate::routes::enrollments::api::accepted_broadcast(pool).await? {
-        return Err(Fallback("users#create self enrollment Enrollment Accepted notification"));
-    }
+    let self_enroll_broadcast = match self_enroll_course {
+        Some(cid) => {
+            let course = canvas_db::enrollments_store::course_by_id(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+            let me = previous.as_ref().map_or(0, |u| u.id);
+            Some(crate::routes::enrollments::api::plan_self_enrollment(&call.ctx, &course, None, me).await?)
+        }
+        None => None,
+    };
     // destination (`_routes.recognize_path` and the request's host and port)
     // URI::InvalidURIError and ActionController::RoutingError both leave
     // destination unset. Never send a login token to a different host or port.
@@ -622,9 +627,12 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     }
     if let Some(cid) = self_enroll_course {
         let course = canvas_db::enrollments_store::course_by_id(pool, cid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        crate::routes::enrollments::api::self_enroll_student(pool, &course, None, created.user_id, now)
+        let enrollment_id = crate::routes::enrollments::api::self_enroll_student(pool, &course, None, created.user_id, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
+        if let Some(b) = self_enroll_broadcast {
+            b.send(&call.ctx, enrollment_id).await?;
+        }
     }
     if let Some((student, code_id)) = observee {
         cdb::link_observer(pool, student, created.user_id, root_id, code_id, now).await?;

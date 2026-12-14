@@ -69,19 +69,24 @@ pub async fn filter_users_with_section_visibility(
     section_ids: &[i64],
     candidate_user_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
-    if candidate_user_ids.is_empty() || section_ids.is_empty() {
+    if candidate_user_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
+    // `context.enrollments.active_or_pending` in the sections, plus
+    // `.instructor` (teachers and TAs of a live course) whose
+    // `limit_privileges_to_course_section` is false (not NULL)
+    let permitted: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
          WHERE e.course_id = $1 \
            AND e.user_id = ANY($2) \
-           AND e.workflow_state IN ('active', 'invited', 'creation_pending') \
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
            AND ( \
              e.course_section_id = ANY($3) \
              OR ( \
-               e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
-               AND COALESCE(e.limit_privileges_to_course_section, false) = FALSE \
+               e.type IN ('TeacherEnrollment', 'TaEnrollment') \
+               AND e.limit_privileges_to_course_section = FALSE \
+               AND (c.workflow_state IN ('created', 'claimed') \
+                    OR (e.workflow_state = 'active' AND c.workflow_state = 'available')) \
              ) \
            ) \
          ORDER BY e.user_id",
@@ -90,7 +95,8 @@ pub async fn filter_users_with_section_visibility(
     .bind(candidate_user_ids)
     .bind(section_ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(permitted)
 }
 
 pub struct CreateGqlTopicInput<'a> {

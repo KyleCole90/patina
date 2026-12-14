@@ -343,6 +343,15 @@ fn html_text(html: &str) -> Result<String, &'static str> {
     canvas_a11y::html_text::html_to_text(html).map_err(|_| "notification: html_to_text")
 }
 
+/// Which `create_message` branches a caller renders (see `notify_store::plan_full`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PlanKinds {
+    pub summaries: bool,
+    pub dashboard: bool,
+    pub locales: bool,
+    pub registration: bool,
+}
+
 /// The plan for `name` to `users`, or `None` when Rails has no such notification
 /// (`by_name` finds nothing and the broadcast is a no-op).
 /// A root account under `suppress_notifications` (`create_message` returns early) is
@@ -353,16 +362,7 @@ pub(crate) async fn plan(
     users: &[i64],
     root_account_id: i64,
 ) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
-    let Some(n) = ns::notification_by_name(pool, name).await? else {
-        return Ok(None);
-    };
-    if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
-        return Ok(None);
-    }
-    match ns::plan(pool, &n, users).await? {
-        Ok(p) => Ok(Some((n, p))),
-        Err(why) => Err(crate::api::Fallback(why)),
-    }
+    plan_kinds(pool, name, users, root_account_id, PlanKinds::default()).await
 }
 
 /// [`plan`] for a caller that writes the summaries and dashboard items too.
@@ -372,16 +372,47 @@ pub(crate) async fn plan_feed(
     users: &[i64],
     root_account_id: i64,
 ) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
+    let kinds = PlanKinds { summaries: true, dashboard: true, ..PlanKinds::default() };
+    plan_kinds(pool, name, users, root_account_id, kinds).await
+}
+
+/// [`plan`] for a caller that renders the given `kinds` of message.
+pub(crate) async fn plan_kinds(
+    pool: &canvas_db::PgPool,
+    name: &str,
+    users: &[i64],
+    root_account_id: i64,
+    kinds: PlanKinds,
+) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
     let Some(n) = ns::notification_by_name(pool, name).await? else {
         return Ok(None);
     };
     if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
         return Ok(None);
     }
-    match ns::plan_with(pool, &n, users, ns::PlanOpts { summaries: true, dashboard: true }).await? {
+    let PlanKinds { summaries, dashboard, locales, registration } = kinds;
+    match ns::plan_full(pool, &n, users, summaries, dashboard, locales, registration).await? {
         Ok(p) => Ok(Some((n, p))),
         Err(why) => Err(crate::api::Fallback(why)),
     }
+}
+
+/// Whether `flag` is on for root account `root_account_id`.
+pub(crate) async fn root_flag_on(
+    ctx: &crate::ctx::Ctx,
+    root_account_id: i64,
+    flag: &str,
+) -> Result<bool, crate::api::Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(crate::site_admin::id(ctx).await?),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let target = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(root_account_id)).await?;
+    Ok(fenv.feature_enabled(&target, flag).await?)
 }
 
 /// `Account#suppress_notification?(notification)` for the root account.
@@ -689,6 +720,9 @@ pub(crate) struct AnnouncementFacts<'a> {
     pub locked: bool,
     pub section_specific: bool,
     pub message: Option<&'a str>,
+    /// `visible_to_admins_only?` (a past `lock_at`): the participating admins
+    /// who can moderate the forum
+    pub admins_only: bool,
 }
 
 pub(crate) async fn plan_announcement(
@@ -716,7 +750,11 @@ pub(crate) async fn plan_announcement_sections(
     }
     // `new_announcement_recipients`: participants (observers too) who can read
     // announcements, filtered by section visibility if section-specific, minus the author
-    let mut potential = ns::course_participants_with_observers_by_date(pool, f.course_id).await?;
+    let mut potential = if f.admins_only {
+        ns::course_participating_admin_ids(pool, f.course_id).await?
+    } else {
+        ns::course_participants_with_observers_by_date(pool, f.course_id).await?
+    };
     potential.retain(|u| Some(*u) != f.author);
     if f.section_specific {
         // a section-specific announcement's caller names its sections; none
@@ -736,11 +774,20 @@ pub(crate) async fn plan_announcement_sections(
         let recips: Vec<i64> = potential
             .into_iter()
             .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "read_announcements")))
+            .filter(|&uid| !f.admins_only || course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "moderate_forum")))
             .collect();
+        // `:reply` needs `!locked_for?(check_policies: true)`: moderators
+        // (`read_as_admin`) are never locked out
         let can_post: std::collections::HashSet<i64> = recips
             .iter()
             .copied()
-            .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "post_to_forum")))
+            .filter(|&uid| {
+                course.is_some_and(|c| {
+                    let u = Some(UserId(uid));
+                    pol.grants(c, u, "post_to_forum")
+                        && (!f.locked || (pol.grants(c, u, "read_forum") && pol.grants(c, u, "moderate_forum")))
+                })
+            })
             .collect();
         (recips, can_post)
     };
@@ -764,7 +811,7 @@ pub(crate) async fn plan_announcement_sections(
                 if n.name == "New Announcement" {
                     for d in &p.deliveries {
                         let uid = d.user_id;
-                        let can_reply = Some(uid) == f.author || (!f.locked && post_to_forum_users.contains(&uid));
+                        let can_reply = Some(uid) == f.author || post_to_forum_users.contains(&uid);
                         if can_reply {
                             can_reply_users.insert(uid);
                         }
@@ -1783,25 +1830,94 @@ fn announcement_reply(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
 /// available course, planned before the topic's writes.
 pub(crate) struct TopicBroadcast {
     item: (Notification, Plan),
-    course_id: i64,
-    course_name: String,
+    /// `polymorphic_url([asset.context, asset])`'s context segment: `courses/1`
+    context_path: String,
+    /// `asset.context.name`
+    context_name: String,
     root_account_id: i64,
 }
 
-/// `users_with_permissions(active_participants_with_visibility)`: the course's
-/// participants by date and the author, who can read the forum.
+/// Who a course topic's `active_participants` are (`DiscussionTopic`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TopicScope<'a> {
+    /// a section-specific topic's sections (`users_with_section_visibility`)
+    pub sections: Option<&'a [i64]>,
+    /// `visible_to_admins_only?` (past `lock_at`, or a course that isn't
+    /// available): the course's participating admins only
+    pub admins_only: bool,
+}
+
+/// `users_with_permissions(active_participants_with_visibility)` for a course
+/// topic without an assignment or overrides: the participants by date in the
+/// topic's sections and the author (or, when only admins see it, the
+/// participating admins), who can read the forum.
 pub(crate) async fn plan_new_topic(
     pool: &canvas_db::PgPool,
     course_id: i64,
     root_account_id: i64,
-    author: i64,
+    author: Option<i64>,
+    message: Option<&str>,
+    scope: TopicScope<'_>,
+) -> Result<Option<TopicBroadcast>, crate::api::Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{CourseId, UserId};
+    let section_filter = |users: Vec<i64>| async move {
+        match scope.sections {
+            Some(sids) => canvas_db::graphql_wave10::filter_users_with_section_visibility(pool, course_id, sids, &users).await,
+            None => Ok(users),
+        }
+    };
+    let users = if scope.admins_only {
+        ns::course_participating_admin_ids(pool, course_id).await?
+    } else {
+        let mut users = section_filter(ns::course_participants_by_date(pool, course_id).await?).await?;
+        if let Some(a) = author.filter(|a| !users.contains(a)) {
+            users.push(a);
+        }
+        users
+    };
+    let facts = load_course_policy_facts(pool, course_id, &users).await?;
+    let users: Vec<i64> = {
+        let pol = Policy::new(&facts, &NoFlags, chrono::Utc::now().naive_utc());
+        let course = facts.courses.get(&CourseId(course_id));
+        users
+            .into_iter()
+            .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "read_forum")))
+            .collect()
+    };
+    let users = section_filter(users).await?;
+    let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? else {
+        return Ok(None);
+    };
+    if !item.1.deliveries.is_empty() {
+        validate_simple_html(message.unwrap_or(""), false)?;
+    }
+    let context_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
+    Ok(Some(TopicBroadcast { item, context_path: format!("courses/{course_id}"), context_name, root_account_id }))
+}
+
+/// [`plan_new_topic`] for a topic in a course's group: the group's members
+/// and the author, plus the course's instructors by date
+/// (`active_participants_include_tas_and_teachers`), who can read the
+/// course's forum.
+pub(crate) async fn plan_new_group_topic(
+    pool: &canvas_db::PgPool,
+    group_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    author: Option<i64>,
     message: Option<&str>,
 ) -> Result<Option<TopicBroadcast>, crate::api::Fallback> {
     use canvas_policy::Policy;
     use canvas_policy::ids::{CourseId, UserId};
-    let mut users = ns::course_participants_by_date(pool, course_id).await?;
-    if !users.contains(&author) {
-        users.push(author);
+    let mut users = ns::group_participants_with_observers(pool, group_id, None).await?;
+    if let Some(a) = author.filter(|a| !users.contains(a)) {
+        users.push(a);
+    }
+    for u in canvas_db::notify_enrollment_rows::course_instructors_by_date(pool, course_id).await? {
+        if !users.contains(&u) {
+            users.push(u);
+        }
     }
     let facts = load_course_policy_facts(pool, course_id, &users).await?;
     let users: Vec<i64> = {
@@ -1818,8 +1934,8 @@ pub(crate) async fn plan_new_topic(
     if !item.1.deliveries.is_empty() {
         validate_simple_html(message.unwrap_or(""), false)?;
     }
-    let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
-    Ok(Some(TopicBroadcast { item, course_id, course_name, root_account_id }))
+    let context_name = ns::names(pool, "groups", &[group_id]).await?.pop().unwrap_or_default();
+    Ok(Some(TopicBroadcast { item, context_path: format!("groups/{group_id}"), context_name, root_account_id }))
 }
 
 impl TopicBroadcast {
@@ -1836,7 +1952,7 @@ impl TopicBroadcast {
         let rendered = if p.deliveries.is_empty() {
             Vec::new()
         } else {
-            let r = new_discussion_topic(base, self.course_id, &self.course_name, topic_id, title, message.unwrap_or(""));
+            let r = new_discussion_topic(base, &self.context_path, &self.context_name, topic_id, title, message.unwrap_or(""));
             vec![r; p.deliveries.len()]
         };
         ns::write(pool, n, p, "DiscussionTopic", topic_id, Some(self.root_account_id), &rendered, now).await?;
@@ -1846,8 +1962,8 @@ impl TopicBroadcast {
 
 /// `new_discussion_topic.email.erb` and `.email.html.erb` for an available topic
 /// without an attachment.
-fn new_discussion_topic(base: &str, course_id: i64, course_name: &str, topic_id: i64, title: &str, message: &str) -> Rendered {
-    let link = format!("{base}/courses/{course_id}/discussion_topics/{topic_id}");
+fn new_discussion_topic(base: &str, context_path: &str, course_name: &str, topic_id: i64, title: &str, message: &str) -> Rendered {
+    let link = format!("{base}/{context_path}/discussion_topics/{topic_id}");
     let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
     let simple = canvas_a11y::sanitize::html_to_simple_html(message, false, base).unwrap_or_default();
     let body = format!(
@@ -2040,7 +2156,7 @@ async fn plan_assignment_to(
 }
 
 /// `LocaleSelection#infer_locale(user:, context: course, ignore_browser_locale: true)`.
-fn infer_course_locale<'a>(
+pub(crate) fn infer_course_locale<'a>(
     course_locale: Option<&'a str>,
     user_locale: Option<&'a str>,
     acct_locale: Option<&'a str>,

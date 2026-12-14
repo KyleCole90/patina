@@ -1548,29 +1548,20 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         && !should_not_post_yet
         && final_ws == "active"
     {
-        if should_lock_yet {
-            if gw7::has_any_notification(pool, &["New Announcement", "Announcement Created By You"])
-                .await
-                .map_err(db_err)?
-            {
-                return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
-            }
-            None
-        } else {
-            crate::notifications::plan_announcement_sections(
-                pool,
-                &crate::notifications::AnnouncementFacts {
-                    course_id: context_id,
-                    root_account_id,
-                    author: Some(req.user_id),
-                    locked: final_locked,
-                    section_specific: is_section_specific,
-                    message: stored_message,
-                },
-                Some(&section_ids),
-            )
-            .await?
-        }
+        crate::notifications::plan_announcement_sections(
+            pool,
+            &crate::notifications::AnnouncementFacts {
+                course_id: context_id,
+                root_account_id,
+                author: Some(req.user_id),
+                locked: final_locked,
+                section_specific: is_section_specific,
+                message: stored_message,
+                admins_only: should_lock_yet,
+            },
+            Some(&section_ids),
+        )
+        .await?
     } else if is_announcement && context_type == "Course" {
         // a post_delayed (or unpublished) announcement isn't new yet: no broadcast
         None
@@ -1584,20 +1575,34 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     };
     // `DiscussionTopic`'s policy: New Discussion Topic for a new active topic in
     // an available context, to `users_with_permissions(active_participants_with_visibility)`
+    let group_course = if context_type == "Group" {
+        canvas_db::notify_store::group_facts(pool, context_id).await.map_err(db_err)?.and_then(|g| g.course_id)
+    } else {
+        None
+    };
     let topic_broadcast = if is_announcement
         || final_ws != "active"
         || !gw7::has_any_notification(pool, &["New Discussion Topic"]).await.map_err(db_err)?
     {
         None
+    } else if let (Some(cid), None, None) = (group_course, graded_input.as_ref(), create_overrides.as_ref()) {
+        // a course group's topic: `send_notification_for_context?` asks the course
+        if canvas_db::notify_store::course_available(pool, cid).await.map_err(db_err)? {
+            crate::notifications::plan_new_group_topic(pool, context_id, cid, root_account_id, Some(req.user_id), stored_message).await?
+        } else {
+            None
+        }
     } else if context_type == "Course"
-        && !should_lock_yet
         && graded_input.is_none()
         && group_category_id.is_none()
         && create_overrides.is_none()
-        && !is_section_specific
     {
         if canvas_db::notify_store::course_available(pool, context_id).await.map_err(db_err)? {
-            crate::notifications::plan_new_topic(pool, context_id, root_account_id, req.user_id, stored_message).await?
+            let scope = crate::notifications::TopicScope {
+                sections: is_section_specific.then_some(section_ids.as_slice()),
+                admins_only: should_lock_yet,
+            };
+            crate::notifications::plan_new_topic(pool, context_id, root_account_id, Some(req.user_id), stored_message, scope).await?
         } else {
             None
         }
@@ -1762,7 +1767,12 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     let sync_attachment_locked =
         (!is_announcement && final_ws == "unpublished") || should_not_post_yet || should_lock_yet;
     // author has no initial-post hold on own new topic; a group discussion's author isn't subscribed
-    let author_subscribed = !is_announcement && group_category_id.is_none();
+    // `create_participant` holds a non-member author's subscription (`:not_in_group`)
+    let group_non_member = context_type == "Group"
+        && !canvas_db::graphql_w12_inbox::has_group_membership(pool, context_id, req.user_id)
+            .await
+            .map_err(db_err)?;
+    let author_subscribed = !is_announcement && group_category_id.is_none() && !group_non_member;
 
     let topic_id = gw10::insert_gql_discussion_topic(
         pool,
@@ -3609,9 +3619,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         ));
     }
     let ann_broadcast = if topic.is_announcement() && notify_users {
-        if post_delayed || admins_only {
-            return fb("graphql: UpdateDiscussionTopic announcement visibility");
-        }
+        // a delayed or locked announcement is `visible_to_admins_only?`
         crate::notifications::plan_announcement(
             pool,
             &crate::notifications::AnnouncementFacts {
@@ -3621,6 +3629,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 locked,
                 section_specific: false,
                 message: message.as_deref(),
+                admins_only: admins_only || post_delayed,
             },
         )
         .await?
@@ -3659,13 +3668,18 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             let plain = topic.assignment_id.is_none()
                 && topic.group_category_id.is_none()
                 && topic.attachment_id.is_none()
-                && !topic.lock_at.is_some_and(|d| d < now)
                 && !gw7::has_active_overrides_for_topic(pool, topic.id).await.map_err(db_err)?;
-            let (true, Some(author)) = (plain, topic.user_id) else {
+            if !plain {
                 return fb("graphql: UpdateDiscussionTopic publish broadcast");
+            }
+            // `publish!` saves (and broadcasts) before the inputs apply: the
+            // stored `lock_at` decides `visible_to_admins_only?`
+            let scope = crate::notifications::TopicScope {
+                sections: None,
+                admins_only: topic.lock_at.is_some_and(|d| d < now),
             };
             publish_broadcast = crate::notifications::plan_new_topic(
-                pool, course.id, topic.root_account_id, author, topic.message.as_deref(),
+                pool, course.id, topic.root_account_id, topic.user_id, topic.message.as_deref(), scope,
             )
             .await?;
         }

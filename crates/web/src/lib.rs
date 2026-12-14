@@ -22,6 +22,7 @@ pub mod page_view;
 mod policy_flags;
 pub mod user_content;
 mod notifications;
+pub(crate) mod notifications_enrollment;
 pub(crate) mod notifications_w21;
 pub mod proxy;
 pub mod redirect;

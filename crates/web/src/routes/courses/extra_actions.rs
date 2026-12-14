@@ -1694,8 +1694,9 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
         resolve_user_list(call, &course).await?
     };
     let new_addresses = list.as_ref().map_or(0, |l| l.addresses.iter().filter(|a| a.user_id.is_none()).count());
-    if (!ids.is_empty() || new_addresses > 0) && estore::enrollment_notifications_exist(pool).await? {
-        return Err(Fallback("enroll_users invitation notifications"));
+    // a new user's enrollment can only be planned after the user is created
+    if new_addresses > 0 && estore::enrollment_notifications_exist(pool).await? {
+        return Err(Fallback("enroll_users invitation notifications for new users"));
     }
     if let Some(list) = &list {
         ids.extend(create_user_list_users(call, course.root_account_id, list, kind).await?);
@@ -1720,6 +1721,66 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
     let is_admin = matches!(kind, "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
     let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await.map_err(Fallback::after_write)?;
     let chain = estore::account_chain_ids(pool, course.account_id).await.map_err(Fallback::after_write)?;
+    // each save broadcasts (`EnrollmentsFromUserList` doesn't pass
+    // `no_notify`); plan them all before the first write
+    let mut broadcasts: std::collections::HashMap<i64, crate::notifications_enrollment::EnrollmentBroadcast> =
+        std::collections::HashMap::new();
+    if !users.is_empty() && estore::enrollment_notifications_exist(pool).await? {
+        // `claim` runs after the first admin's save, so later saves see a claimed course
+        let mut course_created = course.workflow_state == "created";
+        for u in users.iter().filter(|u| !unsaved.contains(&u.id)) {
+            let state = if kind == "ObserverEnrollment" && u.workflow_state == "registered" {
+                "active"
+            } else if available || is_admin {
+                "invited"
+            } else {
+                "creation_pending"
+            };
+            let (was, wf) = match reused.get(&u.id) {
+                Some(e) => {
+                    let mut wf = e.workflow_state.clone();
+                    if e.workflow_state != "active" && (matches!(wf.as_str(), "completed" | "rejected" | "deleted") || wf != state) {
+                        wf = state.to_string();
+                    }
+                    let changed = wf != e.workflow_state
+                        || e.limit_privileges_to_course_section != limit_priv
+                        || e.has_reset_fields
+                        || e.course_id != course.id;
+                    if !changed {
+                        continue;
+                    }
+                    (Some(e.workflow_state.as_str()), wf)
+                }
+                None => (None, state.to_string()),
+            };
+            let (es, _, _) = crate::routes::enrollments::compute_enrollment_state(
+                &wf, kind, None, None, &course, &sec, term.as_ref(), &overrides, now,
+            );
+            let save = crate::notifications_enrollment::EnrollmentSave {
+                user_id: u.id,
+                user_registered: u.workflow_state == "registered",
+                kind,
+                self_enrolled: false,
+                course_id: course.id,
+                course_created,
+                root_account_id: course.root_account_id,
+                section_id: sec.id,
+                new_record: was.is_none(),
+                was,
+                state: &wf,
+                effective: &es,
+                re_send: false,
+            };
+            let mut b = crate::notifications_enrollment::EnrollmentBroadcast::default();
+            b.plan(&call.ctx, &save).await?;
+            if !b.is_empty() {
+                broadcasts.insert(u.id, b);
+            }
+            if was.is_none() && is_admin {
+                course_created = false;
+            }
+        }
+    }
     // (enrollment id, workflow_state before the save (None for a new one), state, user)
     let mut created: Vec<(Option<i64>, Option<String>, String, &cdb::EnrollUsersUserRow)> = Vec::new();
     let mut already: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -1851,13 +1912,17 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
         // the save callbacks that write elsewhere (linked observers, scores,
         // favorites, conferences, module progressions, paces); the due date
         // recompute is suspended and runs once below
-        for (id, was, state, _) in &created {
+        for (id, was, state, u) in &created {
             if let Some(id) = id
                 && was.as_deref() != Some(state.as_str())
             {
                 crate::routes::enrollments::callbacks::after_enrollment_saved_opts(pool, &course, *id, was.as_deref(), false, now)
                     .await
                     .map_err(Fallback::after_write)?;
+            }
+            // the save's broadcast
+            if let (Some(id), Some(b)) = (id, broadcasts.remove(&u.id)) {
+                b.send(&call.ctx, *id).await?;
             }
         }
         // `SubmissionLifecycleManager.recompute_users_for_course(update_grades: true)`

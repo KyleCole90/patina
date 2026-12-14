@@ -16,20 +16,6 @@ pub(crate) async fn topic_notifications_exist(pool: &canvas_db::PgPool) -> Resul
     Ok(gw7::has_any_notification(pool, TOPIC_NOTIFICATIONS).await?)
 }
 
-/// The topic duplicate path, which has no broadcast plan.
-pub(crate) async fn topic_stream_recipients(
-    pool: &canvas_db::PgPool,
-    ctx: &ResolvedContext,
-    author: i64,
-    section_ids: Option<&[i64]>,
-    now: chrono::NaiveDateTime,
-) -> Result<Vec<i64>, Fallback> {
-    if gw7::has_any_notification(pool, TOPIC_NOTIFICATIONS).await? {
-        return Err(Fallback("discussion_topic broadcast notification"));
-    }
-    topic_active_participants(pool, ctx, author, section_ids, now).await
-}
-
 /// `DiscussionTopic#participants` plus the course instructors for a group.
 /// Only courses filter participants by section.
 pub(super) async fn topic_stream_participants(

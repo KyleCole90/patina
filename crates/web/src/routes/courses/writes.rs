@@ -5904,9 +5904,7 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
     if ids.is_empty() {
         return Ok(());
     }
-    if estore::enrollment_notifications_exist(pool).await? {
-        return Err(Fallback("offer invitation notifications"));
-    }
+    let notify = estore::enrollment_notifications_exist(pool).await?;
     let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await?;
@@ -5922,14 +5920,39 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
         if st.0 != "invited" {
             return Err(Fallback("offer future-dated invitation"));
         }
-        plans.push((e, st));
+        // `invite!` saves with broadcasts: Enrollment Invitation or Registration
+        let mut broadcast = crate::notifications_enrollment::EnrollmentBroadcast::default();
+        if notify {
+            let save = crate::notifications_enrollment::EnrollmentSave {
+                user_id: e.user_id,
+                user_registered: canvas_db::notify_enrollment_rows::user_registered(pool, e.user_id).await?,
+                kind: &e.kind,
+                self_enrolled: e.self_enrolled == Some(true),
+                course_id,
+                course_created: course.workflow_state == "created",
+                root_account_id: course.root_account_id,
+                section_id: e.course_section_id,
+                new_record: false,
+                was: Some(&e.workflow_state),
+                state: "invited",
+                effective: &st.0,
+                re_send: false,
+            };
+            broadcast.plan(&call.ctx, &save).await?;
+        }
+        plans.push((e, st, broadcast));
     }
     let mut tx = pool.begin().await?;
-    for (e, (state, start, until)) in plans {
+    let mut sends = Vec::new();
+    for (e, (state, start, until), broadcast) in plans {
         estore::update_enrollment_workflow_state(&mut *tx, e.id, "invited", None, now).await?;
         estore::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &state, start, until, false, now).await?;
         estore::touch_user(&mut *tx, e.user_id, now).await?;
+        sends.push((e.id, broadcast));
     }
     tx.commit().await?;
+    for (id, broadcast) in sends {
+        broadcast.send(&call.ctx, id).await?;
+    }
     Ok(())
 }

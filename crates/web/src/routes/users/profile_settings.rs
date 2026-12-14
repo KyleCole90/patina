@@ -383,7 +383,7 @@ async fn render_other_profile_form(
 }
 
 /// `Enrollment.readable_type`.
-pub(super) fn readable_enrollment_type(locale: &str, t: &str) -> String {
+pub(crate) fn readable_enrollment_type(locale: &str, t: &str) -> String {
     let role = match t {
         "TeacherEnrollment" => "Teacher",
         "TaEnrollment" => "TA",
