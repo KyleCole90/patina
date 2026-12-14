@@ -517,7 +517,12 @@ where
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
     let params = match parse_params(&parts, &bytes, json) {
-        Ok(p) => Ok(p),
+        Ok(mut p) => {
+            p.rack_override = parts.extensions.get::<Rerouted>().is_none()
+                && rack_method_override(&parts, original.as_ref().unwrap_or(&bytes))
+                    .is_some_and(|v| v != axum::http::Method::POST);
+            Ok(p)
+        }
         Err(BodyFault::Unported(f)) => Err(f),
         Err(BodyFault::ParseError(message)) => return parse_error(&app, parts, message).await,
         Err(BodyFault::Failsafe) => return failsafe(),

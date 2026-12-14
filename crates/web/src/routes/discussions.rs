@@ -1717,11 +1717,9 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
 }
 
 pub(crate) fn check_no_method_override(call: &Call) -> Result<(), Fallback> {
-    // `Rack::MethodOverride` only reroutes a POST to another verb; `$.ajaxJSON` also
-    // sends `_method=POST`, which changes nothing.
-    let no_op = call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
-    if call.params.has("_method") && !no_op {
-        return Err(Fallback("_method override"));
+    // a `_method` Rack ignores (not a form POST, or `_method=post`) is just a param
+    if call.params.rack_override() {
+        return Err(Fallback::METHOD_OVERRIDE);
     }
     Ok(())
 }

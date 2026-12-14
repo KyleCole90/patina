@@ -153,6 +153,8 @@ pub struct Params {
     tree: Hash,
     /// A key Rack refuses (`a=1&a[b]=2`); Rails answers 400.
     malformed: bool,
+    /// `Rack::MethodOverride` turned this POST into another verb.
+    pub(super) rack_override: bool,
 }
 
 impl Params {
@@ -163,7 +165,13 @@ impl Params {
         let mut tree = Hash::new();
         let valued = has_value(raw.as_bytes());
         let malformed = !rack_parse(&mut tree, raw_count(raw.as_bytes()), with_nils(query.iter().map(|(k, v)| (k.as_str(), v.as_str())), &valued));
-        Params { query, tree, malformed }
+        Params { query, tree, malformed, rack_override: false }
+    }
+
+    /// Whether `Rack::MethodOverride` changed this POST's verb: a `_method`
+    /// that the router must see again, unlike one Rack ignores.
+    pub fn rack_override(&self) -> bool {
+        self.rack_override
     }
 
     /// Adds an `application/x-www-form-urlencoded` body.
