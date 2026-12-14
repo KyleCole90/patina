@@ -135,7 +135,7 @@ impl<'a> Policy<'a> {
     }
 
     /// Active observer enrollment for `user` observing `s.user_id` in `s`'s course.
-    fn submission_active_observer(&self, s: &Submission, user: Option<UserId>) -> bool {
+    pub fn submission_active_observer(&self, s: &Submission, user: Option<UserId>) -> bool {
         let Some(u) = user else {
             return false;
         };
@@ -150,7 +150,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `Submission#peer_reviewer?(user)`
-    fn submission_peer_reviewer(&self, s: &Submission, user: Option<UserId>) -> bool {
+    pub fn submission_peer_reviewer(&self, s: &Submission, user: Option<UserId>) -> bool {
         let Some(u) = user else {
             return false;
         };

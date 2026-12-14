@@ -46,6 +46,12 @@ pub async fn course_conference_type(pool: &PgPool, course_id: i64, id: i64) -> R
 /// What `canvadoc_sessions#create` reads of a submission and its assignment.
 #[derive(sqlx::FromRow)]
 pub struct AnnotationSubmission {
+    pub assignment_id: i64,
+    pub course_id: i64,
+    pub anonymous_id: Option<String>,
+    pub posted_at: Option<chrono::NaiveDateTime>,
+    pub group_id: Option<i64>,
+    pub submission_type: Option<String>,
     pub id: i64,
     pub user_id: i64,
     pub attempt: Option<i32>,
@@ -60,6 +66,7 @@ pub struct AnnotationSubmission {
 pub async fn annotation_submission(pool: &PgPool, id: i64) -> Result<Option<AnnotationSubmission>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.id, s.user_id, s.attempt, s.extra_attempts, s.root_account_id,
+                s.assignment_id, a.context_id AS course_id, s.anonymous_id, s.posted_at, s.group_id, s.submission_type,
                 a.workflow_state AS assignment_workflow_state, a.annotatable_attachment_id, a.allowed_attempts
            FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
           WHERE s.id = $1 AND s.workflow_state <> 'deleted'",

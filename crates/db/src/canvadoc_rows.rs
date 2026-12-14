@@ -57,3 +57,54 @@ pub async fn anonymous_instructor_annotations(pool: &PgPool, assignment_id: i64)
         .await
         .map(Option::flatten)
 }
+
+#[derive(Debug, FromRow)]
+pub struct Document {
+    pub id: i64,
+    pub document_id: Option<String>,
+    pub process_state: Option<String>,
+}
+
+pub async fn document(pool: &PgPool, attachment: i64) -> Result<Option<Document>, sqlx::Error> {
+    sqlx::query_as("SELECT id, document_id, process_state FROM public.canvadocs WHERE attachment_id = $1 LIMIT 1")
+        .bind(attachment).fetch_optional(pool).await
+}
+
+pub async fn create_document(pool: &PgPool, attachment: i64, now: chrono::NaiveDateTime) -> Result<Document, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.canvadocs (attachment_id, created_at, updated_at)
+         VALUES ($1, $2, $2) RETURNING id, document_id, process_state",
+    ).bind(attachment).bind(now).fetch_one(pool).await
+}
+
+pub async fn save_document(
+    pool: &PgPool, id: i64, remote: &str, status: Option<&str>, now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.canvadocs SET document_id=$2, process_state=$3, updated_at=$4 WHERE id=$1")
+        .bind(id).bind(remote).bind(status).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn processing(pool: &PgPool, attachment: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.attachments SET workflow_state='processing', updated_at=$2 WHERE id=$1")
+        .bind(attachment).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn viewed(pool: &PgPool, attachment: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.attachments SET viewed_at=$2, updated_at=$2 WHERE id=$1")
+        .bind(attachment).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn link_submission(
+    pool: &PgPool, doc: i64, submission: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.canvadocs_submissions (canvadoc_id, submission_id)
+         SELECT $1, $2 WHERE NOT EXISTS (
+             SELECT 1 FROM public.canvadocs_submissions WHERE canvadoc_id=$1 AND submission_id=$2
+         )",
+    ).bind(doc).bind(submission).execute(pool).await?;
+    Ok(())
+}
