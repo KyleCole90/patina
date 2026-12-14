@@ -445,7 +445,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // write-safety: a page shape its handler always builds (not data)
     .map_err(Fallback)?;
     if let Some(cc) = page.user_current_context.take() {
-        page.context_features.get_or_insert([false, false]);
+        // a user answers `feature_enabled?`; an assessment question doesn't
+        if cc["type"] == "User" {
+            page.context_features.get_or_insert([false, false]);
+        }
         js_env.insert("current_context".into(), cc);
     }
     if let Some(on) = page.context_features {

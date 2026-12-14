@@ -88,6 +88,8 @@ struct View {
     module_read: bool,
     /// `locked_for?`: the view explains the lock, with a 403.
     lock: Option<Locked>,
+    /// `@show_study_assist`: the course's enabled study tools.
+    study: Option<Vec<&'static str>>,
 }
 
 /// Deferred module-prerequisite / sequential-progress evaluation, run only
@@ -102,9 +104,10 @@ struct ModuleEval {
     inline_redirect: Option<String>,
     canvadoc_url: Option<String>,
     module_read: bool,
-    course_id: i64,
-    tags: Vec<crate::routes::modules::progression::ItemTag>,
+    /// The module item tags, per course.
+    tags: Vec<(i64, Vec<crate::routes::modules::progression::ItemTag>)>,
     initial_lock: AttachmentLock,
+    study: Option<Vec<&'static str>>,
 }
 
 enum Locked {
@@ -153,7 +156,7 @@ async fn show_page_in_opts(
         Loaded::Page(v) => {
             req.ctx.localized = true;
             let (att, module_read) = (v.att.clone(), v.module_read);
-            let shell = Shell::load(&req).await?;
+            let shell = page_shell(&req, owner).await?;
             let ctx = match v.owner {
                 Owner::Course => Some(CourseShell::load(&req, &shell, v.cid, &[]).await?),
                 Owner::User => None,
@@ -165,7 +168,7 @@ async fn show_page_in_opts(
         Loaded::NeedsModuleEval(ev) => {
             req.ctx.localized = true;
             let pool = req.ctx.app.db.default_pool();
-            let shell = Shell::load(&req).await?;
+            let shell = page_shell(&req, owner).await?;
             let ctx = match ev.owner {
                 Owner::Course => Some(CourseShell::load(&req, &shell, ev.cid, &[]).await?),
                 Owner::User => None,
@@ -174,15 +177,20 @@ async fn show_page_in_opts(
             let viewer = req.ctx.login.as_ref().map(|l| l.user.id);
             let locked_by_module = match viewer {
                 Some(uid) => {
-                    let locks = crate::routes::modules::progression::gated_tag_locks_including_pending(
-                        &req.ctx,
-                        ev.course_id,
-                        uid,
-                        &ev.tags,
-                        true,
-                    )
-                    .await.map_err(Fallback::after_write)?;
-                    ev.tags.iter().all(|t| locks.get(&t.tag_id).copied().unwrap_or(true))
+                    let mut all = true;
+                    for (course_id, tags) in &ev.tags {
+                        let locks = crate::routes::modules::progression::gated_tag_locks_including_pending(
+                            &req.ctx,
+                            *course_id,
+                            uid,
+                            tags,
+                            true,
+                        )
+                        .await
+                        .map_err(Fallback::after_write)?;
+                        all &= tags.iter().all(|t| locks.get(&t.tag_id).copied().unwrap_or(true));
+                    }
+                    all
                 }
                 None => true,
             };
@@ -221,6 +229,7 @@ async fn show_page_in_opts(
                 canvadoc_url: ev.canvadoc_url,
                 module_read,
                 lock,
+                study: ev.study,
             };
             let res = render(&req, &shell, ctx, Some(zone), view)
                 .await
@@ -237,6 +246,15 @@ async fn show_page_in_opts(
             deleted_file(&mut req, headers, ctx, &att).await
         }
     }
+}
+
+/// The layout: a user's files page also renders for nobody logged in (a
+/// verifier or public file grants read).
+async fn page_shell(req: &Req, owner: Owner) -> Result<Shell, Fallback> {
+    if owner == Owner::User && req.ctx.login.is_none() {
+        return Shell::load_anonymous(req).await;
+    }
+    Shell::load(req).await
 }
 
 /// Commit the view effects only once the page or redirect is ready.
@@ -303,14 +321,22 @@ async fn not_found(req: &Req, context: Option<(Owner, i64)>) -> Result<Response,
             p.context_asset = Some(format!("user_{uid}"));
             p.context_in_env = true;
             p.context_features = Some([false, false]);
-            // `js_env`'s `current_context` needs a `@current_user`
-            if req.ctx.login.is_some() {
-                p.user_current_context = Some(serde_json::json!({
-                    "id": uid.to_string(),
-                    "name": user.name,
-                    "type": "User",
-                    "url": format!("{}/about/{uid}", shell.base_url),
-                }));
+            // `js_env`'s `current_context` needs a `@current_user` who can read the user
+            if let Some(login) = &req.ctx.login {
+                let me = login.user.id;
+                let url = if me == uid {
+                    Some(format!("{}/about/{uid}", shell.base_url))
+                } else {
+                    viewer_reads_user(&req.ctx, me, uid).await?.then(|| format!("{}/users/{uid}", shell.base_url))
+                };
+                if let Some(url) = url {
+                    p.user_current_context = Some(serde_json::json!({
+                        "id": uid.to_string(),
+                        "name": user.name,
+                        "type": "User",
+                        "url": url,
+                    }));
+                }
             }
         }
     }
@@ -354,12 +380,19 @@ async fn load(
     lookup_by_id: bool,
 ) -> Result<Loaded, Fallback> {
     let super::safe_domain::SfCheck::Ignore { .. } = super::safe_domain::check_sf_verifier(call)?;
-    let cid = parse_numeric_id(raw_cid)?;
+    let mut cid = parse_numeric_id(raw_cid)?;
     let viewer = viewer_id(call);
-    let logged_out_other_user = owner == Owner::User && viewer.is_none();
-    if owner == Owner::User && viewer != Some(cid) && !logged_out_other_user {
-        return Err(Fallback("files#show HTML another user's files"));
-    }
+    let pool = call.ctx.app.db.default_pool();
+    // `get_context(user_scope: merged_user_scope)` for another user's files
+    let other_user = owner == Owner::User && viewer != Some(cid);
+    let merged = if other_user {
+        match fdb::user_active_or_merged(pool, cid).await? {
+            None => return Ok(Loaded::NotFound(None)),
+            Some(deleted) => deleted,
+        }
+    } else {
+        false
+    };
     let id = match parse_numeric_id(raw_id) {
         // `find` casts the id with `String#to_i`: no leading digits is 0,
         // which no row has
@@ -368,8 +401,13 @@ async fn load(
         }
         id => id?,
     };
+    if merged {
+        // `context_for_file_after_user_merge`: the merged-into user holding the file
+        if let Some(uid) = fdb::user_after_merge_for_file(pool, cid, id).await? {
+            cid = uid;
+        }
+    }
     let verifier = call.params.get("verifier").filter(|v| !v.is_empty()).map(str::to_string);
-    let pool = call.ctx.app.db.default_pool();
     let kind = if owner == Owner::User { "User" } else { "Course" };
     let att_opt = if lookup_by_id || (owner == Owner::User && (viewer.is_none() || viewer == Some(cid))) {
         fdb::attachment_by_id(pool, id).await?
@@ -383,6 +421,13 @@ async fn load(
         // `attachment_or_replacement` raises RecordNotFound: the 404 page
         return Ok(Loaded::NotFound(Some((owner, cid))));
     };
+    // nobody logged in: `@context = nil` unless the file is the user's
+    if owner == Owner::User
+        && viewer.is_none()
+        && (att.context_type.as_deref() != Some("User") || att.context_id != Some(cid))
+    {
+        return Err(Fallback("files#show HTML with no context"));
+    }
     if att.file_state.as_deref() == Some("deleted") {
         return Ok(Loaded::Deleted { att: Box::new(att), cid });
     }
@@ -390,9 +435,8 @@ async fn load(
     let fname = att.filename.as_deref().unwrap_or("");
     let inline_content =
         ct.starts_with("text") || fname.ends_with(".html") || fname.ends_with(".htm") || fname.ends_with(".swf");
-    if ct == "application/x-shockwave-flash" {
-        return Err(Fallback("files#show HTML inline content"));
-    }
+    // the view embeds a Flash file from the files domain, inline or not
+    let flash = ct == "application/x-shockwave-flash";
     // `%r{\Avideo/|audio/}`
     let media = ct.starts_with("video/") || ct.contains("audio/");
     let domain_root = AccountId(call.ctx.domain_root_account.id);
@@ -470,11 +514,8 @@ async fn load(
         }
         (Some(l), None) => Some(Locked::Item(l)),
     };
-    if complex_lock.is_none() && owner == Owner::User && (!inline_content || lock.is_some()) {
-        if logged_out_other_user {
-            return Err(Fallback("files#show HTML another user's files"));
-        }
-        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, canvadoc_url, module_read, lock }));
+    if complex_lock.is_none() && owner == Owner::User && (!(inline_content || flash) || lock.is_some()) {
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, canvadoc_url, module_read, lock, study: None }));
     }
     let course = if owner == Owner::User {
         None
@@ -487,23 +528,39 @@ async fn load(
             None => return Ok(Loaded::NotFound(None)),
         }
     };
-    if let Some(course) = &course {
-        if perm.env.feature_enabled(course, "study_assist").await.map_err(crate::api::raised::db_err)? {
-            return Err(Fallback("files#show HTML study_assist"));
+    // `@context.feature_enabled?(:study_assist) && @context.user_is_student?(@current_user)`
+    let mut study = None;
+    if let (Some(course), Some(me)) = (&course, viewer) {
+        if perm.env.feature_enabled(course, "study_assist").await.map_err(crate::api::raised::db_err)?
+            && canvas_db::page_env_store::course_env(pool, cid).await?.is_some_and(|c| c.workflow_state == "available")
+            && canvas_db::courses_self_enroll::user_is_student(pool, cid, me, false).await?
+        {
+            // `study_assist_enabled_tools`
+            let mut tools = Vec::new();
+            for (flag, label) in [
+                ("study_assist_summarize", "Summarize"),
+                ("study_assist_quiz_me", "Quiz me"),
+                ("study_assist_flashcards", "Flashcards"),
+            ] {
+                if perm.env.feature_enabled(course, flag).await.map_err(crate::api::raised::db_err)? {
+                    tools.push(label);
+                }
+            }
+            study = Some(tools);
         }
     }
     if complex_lock.is_none() && lock.is_some() {
         // `render :show, status: :forbidden`, before the files domain redirect
-        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, canvadoc_url, module_read, lock }));
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, canvadoc_url, module_read, lock, study }));
     }
-    let (iframe, inline_redirect) = if inline_content {
+    let (iframe, inline_redirect) = if inline_content || flash {
         let files_domain = perm.facts.accounts.get(&domain_root).and_then(|a| a.settings.str("files_domain"));
         let safer = super::safe_domain::safer_domain(call, files_domain)?;
         let prefix = if owner == Owner::User { "users" } else { "courses" };
         let ctx_matches = att.context_type.as_deref() == Some(kind) && att.context_id == Some(cid);
         let relative = ctx_matches.then_some((prefix, cid));
         match safer {
-            Some(h) if !call.params.has("fd_cookie_set") => {
+            Some(h) if inline_content && !call.params.has("fd_cookie_set") => {
                 let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
                 let return_url = format!("{}{fullpath}{}fd_cookie_set=1", call.origin, if query.is_empty() { "?" } else { "&" });
                 let url = super::safe_domain::safe_domain_file_url(
@@ -525,9 +582,6 @@ async fn load(
             }
             // the files domain set its cookie: render the iframe onto it
             _ => {
-                if logged_out_other_user {
-                    return Err(Fallback("files#show HTML another user's files"));
-                }
                 let mut download = format!("/{prefix}/{cid}/files/{}/download?download_frd=1", att.id);
                 if let Some(v) = &verifier {
                     download.push_str(&format!("&verifier={}", urlencode(v)));
@@ -555,17 +609,18 @@ async fn load(
     };
     if let Some(initial_lock) = complex_lock {
         let tags = perm.facts.files.attachment_module_tags.get(&att.id).map(Vec::as_slice).unwrap_or(&[]);
-        let Some(course_id) = tags.first().map(|t| t.course_id.0).filter(|&cid0| tags.iter().all(|t| t.course_id.0 == cid0)) else {
-            return Err(Fallback("files#show HTML locked by module prerequisites"));
-        };
-        let items: Vec<crate::routes::modules::progression::ItemTag> = tags
-            .iter()
-            .map(|t| crate::routes::modules::progression::ItemTag {
+        let mut items: Vec<(i64, Vec<crate::routes::modules::progression::ItemTag>)> = Vec::new();
+        for t in tags {
+            let item = crate::routes::modules::progression::ItemTag {
                 tag_id: t.tag_id,
                 context_module_id: t.module_id,
                 position: t.position,
-            })
-            .collect();
+            };
+            match items.iter_mut().find(|(c, _)| *c == t.course_id.0) {
+                Some((_, list)) => list.push(item),
+                None => items.push((t.course_id.0, vec![item])),
+            }
+        }
         return Ok(Loaded::NeedsModuleEval(Box::new(ModuleEval {
             att,
             cid,
@@ -575,15 +630,15 @@ async fn load(
             inline_redirect,
             canvadoc_url,
             module_read,
-            course_id,
             tags: items,
             initial_lock,
+            study,
         })));
     }
     if let Some(url) = inline_redirect {
         return Ok(Loaded::Redirect { url, att: Box::new(att), module_read });
     }
-    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe, canvadoc_url, module_read, lock: None }))
+    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe, canvadoc_url, module_read, lock: None, study }))
 }
 
 async fn render(
@@ -606,7 +661,29 @@ async fn render(
     let ct = att.content_type.as_deref().unwrap_or("");
     let l = shell.locale.as_str();
     let size = crate::i18n::number_to_human_size(l, att.size.unwrap_or(0));
-    let (body, bundle) = if let Some(src) = &v.iframe {
+    let (body, bundle) = if let Some(src) = v.iframe.as_ref().filter(|_| ct == "application/x-shockwave-flash") {
+        let src = h(src);
+        (
+            format!(
+                "<object classid=\"clsid:D27CDB6E-AE6D-11cf-96B8-444553540000\" class=\"embedded_swf\">
+      <param name=\"movie\" value=\"{src}\" />
+      <param name=\"wmode\" value=\"transparent\" />
+      <param name=\"salign\" value=\"t\" />
+      <param name=\"allowscriptaccess\" value=\"never\" />
+      <!--[if !IE]>-->
+      <object type=\"application/x-shockwave-flash\" data=\"{src}\" class=\"embedded_swf\">
+        <param name=\"wmode\" value=\"transparent\" />
+        <param name=\"salign\" value=\"t\" />
+        <param name=\"allowscriptaccess\" value=\"never\" />
+        <!--<![endif]-->
+        <!--[if !IE]>-->
+      </object>
+      <!--<![endif]-->
+    </object>"
+            ),
+            None,
+        )
+    } else if let Some(src) = &v.iframe {
         // `js_env.dig(:FEATURES, :disable_iframe_sandbox_file_show)` drops the attribute
         let sandbox = if shell.flag(crate::page::Owner::Root, "disable_iframe_sandbox_file_show") {
             ""
@@ -675,7 +752,18 @@ async fn render(
         ),
         Owner::User => String::new(),
     };
-    let mut js_bundles = vec!["module_sequence_footer"];
+    // `render_attachment` sets up study assist before the view's bundles
+    let mut js_bundles = Vec::new();
+    let mut study_env = serde_json::Map::new();
+    let mut action_features = Vec::new();
+    if let Some(tools) = &v.study {
+        action_features.push(("study_assist", serde_json::json!(true)));
+        study_env.insert("COURSE_ID".into(), serde_json::json!(v.cid.to_string()));
+        study_env.insert("FILE_ID".into(), serde_json::json!(att.id.to_string()));
+        study_env.insert("STUDY_ASSIST_TOOLS".into(), serde_json::json!(tools));
+        js_bundles.push("study_assist");
+    }
+    js_bundles.push("module_sequence_footer");
     let content = if let Some(lock) = &v.lock {
         let msg = match lock {
             Locked::Folder(folder) => h(&format!("The folder \"{folder},\" which includes this file, has been locked.")),
@@ -695,7 +783,7 @@ async fn render(
                 let text = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
                     canvas_serializers::locked_for::lock_explanation(&info, "file", course, &shell.base_url, now)
                 })
-                .map_err(|e| Fallback(e.0))?;
+                .map_err(|e| crate::page::error_pages::rust_bug(e.0.into()))?;
                 // only the module explanation is html_safe
                 if module.is_some() { text } else { h(&text) }
             }
@@ -732,28 +820,33 @@ async fn render(
                 crumbs,
                 active_tab: Some("files".into()),
                 content,
-                js_env_from_view: true,
+                // the action's `js_env` call for study assist runs before the layout
+                js_env_from_view: study_env.is_empty(),
+                env: study_env,
+                action_features,
                 student_view_button,
                 ..Page::default()
             })
         }
         None => {
-            let me = shell.user.id;
-            // the user context's crumb (`add_crumb(@context.short_name, user_url)`)
-            crumbs.insert(0, Crumb::link(shell.user.short_name().to_string(), format!("{}/about/{me}", shell.base_url)));
+            let me = v.cid;
+            let uc = user_context(req, shell, me).await?;
+            // the user context's crumb (`add_crumb(@context.short_name, user_url)`),
+            // linked when the viewer can read the user
+            crumbs.insert(0, match &uc.crumb_url {
+                Some(url) => Crumb::link(uc.short_name.clone(), url.clone()),
+                None => Crumb::text(uc.short_name.clone()),
+            });
             let mut env = serde_json::Map::new();
             // `get_context` makes the owner the context
-            env.insert(
-                "current_context".into(),
-                serde_json::json!({
-                    "id": me.to_string(),
-                    "name": shell.user.name.clone(),
-                    "type": "User",
-                    "url": format!("{}/about/{me}", shell.base_url),
-                }),
-            );
+            if let Some(cc) = uc.current_context.clone() {
+                env.insert("current_context".into(), cc);
+            }
+            if let Some(z) = &uc.zone {
+                env.insert("CONTEXT_TIMEZONE".into(), serde_json::json!(z));
+            }
             Page {
-                title: Some(format!("  {}\n", crate::i18n::join_title(l, &[&name, shell.user.name.as_deref().unwrap_or("")]))),
+                title: Some(format!("  {}\n", crate::i18n::join_title(l, &[&name, uc.name.as_deref().unwrap_or("")]))),
                 js_bundles,
                 crumbs,
                 active_tab: Some("files".into()),
@@ -773,6 +866,92 @@ async fn render(
     }
     res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
     Ok(res)
+}
+
+/// A user `@context` as the layout shows it: the crumb, and the
+/// `current_context` js_env the viewer's `read`/`read_as_admin` allows.
+struct UserContext {
+    name: Option<String>,
+    short_name: String,
+    crumb_url: Option<String>,
+    current_context: Option<serde_json::Value>,
+    /// `CONTEXT_TIMEZONE`: the user's `time_zone`, when set.
+    zone: Option<String>,
+}
+
+async fn user_context(req: &Req, shell: &Shell, uid: i64) -> Result<UserContext, Fallback> {
+    if uid == shell.user.id && !shell.anonymous {
+        // `ApplicationController#user_url`: your own is your profile
+        let url = format!("{}/about/{uid}", shell.base_url);
+        return Ok(UserContext {
+            name: shell.user.name.clone(),
+            short_name: shell.user.short_name().to_string(),
+            zone: context_zone(shell.user.time_zone.as_deref())?,
+            crumb_url: Some(url.clone()),
+            current_context: Some(serde_json::json!({
+                "id": uid.to_string(),
+                "name": shell.user.name.clone(),
+                "type": "User",
+                "url": url,
+            })),
+        });
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let user = canvas_db::users::profile(pool, uid).await?.ok_or(Fallback::NOT_FOUND)?;
+    let can_read = match req.ctx.login.as_ref() {
+        Some(l) => viewer_reads_user(&req.ctx, l.user.id, uid).await?,
+        None => false,
+    };
+    Ok(UserContext {
+        name: user.name.clone(),
+        short_name: user.short_name().to_string(),
+        zone: context_zone(user.time_zone.as_deref())?,
+        // `named_context_url(@context, :context_url)` is `only_path`
+        crumb_url: can_read.then(|| format!("/users/{uid}")),
+        current_context: can_read.then(|| {
+            serde_json::json!({
+                "id": uid.to_string(),
+                "name": user.name.clone(),
+                "type": "User",
+                "url": format!("{}/users/{uid}", shell.base_url),
+            })
+        }),
+    })
+}
+
+/// A user context's `CONTEXT_TIMEZONE`, when its time zone is one Rust renders.
+fn context_zone(tz: Option<&str>) -> Result<Option<String>, Fallback> {
+    let Some(z) = tz.and_then(crate::time_parse::known_zone) else { return Ok(None) };
+    crate::page::layout::preflight_zone(&z.iana)?;
+    Ok(Some(z.iana.to_string()))
+}
+
+/// `@context.grants_any_right?(@current_user, :read, :read_as_admin)` for a user context.
+pub(super) async fn viewer_reads_user(ctx: &crate::ctx::Ctx, viewer: i64, uid: i64) -> Result<bool, Fallback> {
+    use canvas_policy::ids::UserId;
+    let pool = ctx.app.db.default_pool();
+    let site_admin = crate::site_admin::id(ctx).await?;
+    let scope = FilesScope {
+        users: vec![UserId(viewer), UserId(uid)],
+        accounts: vec![AccountId(site_admin), AccountId(ctx.domain_root_account.id)],
+        ..FilesScope::default()
+    };
+    let facts = canvas_policy::files_facts::load_files(pool, &scope).await?;
+    let env = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let now = ctx.clock.now_naive();
+    Ok(crate::policy_flags::PolicyFlags::new(&ctx.app.flags)
+        .settle(&env, |f| {
+            let p = canvas_policy::Policy::new(&facts, f, now);
+            let me = Some(UserId(viewer));
+            p.facts.users.get(&UserId(uid)).is_some_and(|t| p.grants(t, me, "read") || p.grants(t, me, "read_as_admin"))
+        })
+        .await?)
 }
 
 /// The hash `Attachment#locked_for?` returns, and the locking module's

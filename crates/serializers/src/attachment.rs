@@ -256,6 +256,9 @@ pub struct AttachmentOpts<'a> {
     pub anonymous_instructor_annotations: Option<bool>,
     /// `options[:submission_id]` passed into `attachment.canvadoc_url`.
     pub submission_id: Option<i64>,
+    /// `include[]=avatar` from a controller with `Api::V1::Avatar#avatar_json`:
+    /// `api_request?`. `None` leaves that include unported.
+    pub avatar_api_request: Option<bool>,
 }
 
 /// `Api::V1::Attachment#attachment_json(attachment, user, url_options, options)`.
@@ -284,7 +287,7 @@ pub fn attachment_json(
     let root_account_id = AccountId(a.root_account_id.unwrap_or(domain_root));
 
     // Bail to Rails on unported features before building JSON.
-    if opts.includes.iter().any(|i| i == "avatar") {
+    if opts.includes.iter().any(|i| i == "avatar") && (opts.avatar_api_request.is_none() || opts.encryption_key.is_none()) {
         return Err(Unported("attachment avatar_json"));
     }
     let mut blueprint = None;
@@ -550,6 +553,36 @@ pub fn attachment_json(
             _ => None,
         };
         m.insert("context_asset_string".into(), opt(s));
+    }
+
+    if let (true, Some(api_request), Some(key)) =
+        (opts.includes.iter().any(|i| i == "avatar"), opts.avatar_api_request, opts.encryption_key)
+    {
+        // `avatar_json(user, attachment, type: "attachment")`
+        let mut av = attachment_json(
+            p,
+            arows,
+            viewer,
+            domain_root,
+            origin,
+            attachment_id,
+            &AttachmentUrlOpts::default(),
+            &AttachmentOpts { thumbnail_url_only: true, in_app: opts.in_app, ..AttachmentOpts::default() },
+        )?;
+        av.insert("type".into(), "attachment".into());
+        if !api_request {
+            av.insert("pending".into(), Value::Null);
+        }
+        // `construct_token(user, ...)`: `user.id` on nil raises
+        let Some(uid) = viewer else {
+            return Err(Unported("attachment avatar_json without a user"));
+        };
+        let url = match av.get("url") {
+            Some(Value::String(u)) => u.clone(),
+            _ => String::new(),
+        };
+        av.insert("token".into(), crate::avatar::construct_token(uid, "attachment", &url, key).into());
+        m.insert("avatar".into(), Value::Object(av));
     }
 
     if opts.includes.iter().any(|i| i == "instfs_uuid") {

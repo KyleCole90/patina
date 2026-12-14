@@ -100,6 +100,22 @@ pub(crate) fn receiver(p: &crate::api::Param) -> &'static str {
     }
 }
 
+/// How Ruby's `TypeError` ("no implicit conversion of X into Hash") names a
+/// value `JSON.parse` returned.
+pub(crate) fn implicit_name(v: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    match v {
+        Value::Null => "nil",
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::Number(n) if n.is_f64() => "Float",
+        Value::Number(_) => "Integer",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(_) => "Hash",
+    }
+}
+
 /// `YAML.load` of a stored column, as Canvas's `SafeYAML` loads it.
 ///
 /// `canvas-core`'s `psych_diff` corpus shows every row Rails wrote in the

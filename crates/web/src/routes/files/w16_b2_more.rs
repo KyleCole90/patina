@@ -389,23 +389,7 @@ pub(super) async fn web_file_update(
             (ct, cid)
         }
     };
-    // `params.dig(:attachment, :folder_id)` raises on a scalar or list
-    use crate::api::Param;
-    let aparams = match call.params.value("attachment") {
-        Some(Param::Hash(h)) => Some(h),
-        None | Some(Param::Null) => None,
-        Some(Param::List(_)) => return Err(super::files_raise(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()))),
-        Some(p) => {
-            let class = match p {
-                Param::Str(_) => "String",
-                Param::Num(n) if n.contains(['.', 'e', 'E']) => "Float",
-                Param::Num(_) => "Integer",
-                Param::Bool(true) => "TrueClass",
-                _ => "FalseClass",
-            };
-            return Err(super::files_raise(Fallback::raised("TypeError", format!("{class} does not have #dig method"))));
-        }
-    };
+    let aparams = attachment_hash(&call).map_err(super::files_raise)?;
     let ptext = |k: &str| aparams.and_then(|a| a.get(k)).and_then(|v| v.text());
     let mut new_folder_id = att.folder_id;
     if let Some(fid_raw) = ptext("folder_id").filter(|s| !s.is_empty()) {
@@ -544,4 +528,25 @@ fn update_refused(call: &Call, wants_json: bool, ct: &str, cid: i64) -> Result<R
         _ => return Err(Fallback::UNAUTHORIZED),
     };
     Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(kind, cid, Some("files"))))
+}
+
+/// `params.dig(:attachment, ...)`: the `attachment` hash, or nil; a scalar or
+/// list raises.
+pub(super) fn attachment_hash(call: &Call) -> Result<Option<&indexmap::IndexMap<String, crate::api::Param>>, Fallback> {
+    use crate::api::Param;
+    match call.params.value("attachment") {
+        Some(Param::Hash(h)) => Ok(Some(h)),
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::List(_)) => Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+        Some(p) => {
+            let class = match p {
+                Param::Str(_) => "String",
+                Param::Num(n) if n.contains(['.', 'e', 'E']) => "Float",
+                Param::Num(_) => "Integer",
+                Param::Bool(true) => "TrueClass",
+                _ => "FalseClass",
+            };
+            Err(Fallback::raised("TypeError", format!("{class} does not have #dig method")))
+        }
+    }
 }

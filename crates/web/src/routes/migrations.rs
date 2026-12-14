@@ -193,6 +193,15 @@ pub(crate) async fn resolve_course(
     Ok(db::course_by_id(call.ctx.app.db.default_pool(), id).await?)
 }
 
+/// `attachment_json(export.attachment, user, {}, can_view_hidden_files: true)`'s
+/// result for an export, migration or epub file. Those files live in the
+/// export's, migration's or user's context, so no module item can gate them,
+/// and the callers pass no includes or blueprint course: nothing is left for
+/// the serializer to bail on.
+pub(crate) fn export_attachment_json(r: canvas_serializers::Json) -> Map<String, Value> {
+    r.expect("attachment_json for an export file")
+}
+
 pub(crate) fn iso8601(t: NaiveDateTime) -> String {
     t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -1002,6 +1011,19 @@ pub(crate) async fn queue_content_migration_at(
     plugin: MigrationPluginDef,
     root_account_settings: Option<&str>,
 ) -> Result<(), Fallback> {
+    queue_migration(pool, now, cm, Some(plugin), root_account_settings).await
+}
+
+/// `ContentMigration#queue_migration` for a migration whose type may have no
+/// plugin (`Canvas::Plugin.find(migration_type)` is nil): that one fails
+/// with `last_error`.
+pub(crate) async fn queue_migration(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    cm: &mut ContentMigrationRow,
+    plugin: Option<MigrationPluginDef>,
+    root_account_settings: Option<&str>,
+) -> Result<(), Fallback> {
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
 
@@ -1155,6 +1177,26 @@ pub(crate) async fn queue_content_migration_at(
         ..RubyOptions::default()
     };
 
+    let Some(plugin) = plugin else {
+        let message = format!("No migration plugin of type {mtype} found.");
+        hash_set_str(&mut ms, "last_error", RubyValue::Str(message));
+        let ms_yaml = encode_hwia(ms);
+        cm.workflow_state = "failed".into();
+        *cm = db::update_content_migration(
+            pool,
+            cm.id,
+            &cm.workflow_state,
+            Some(&ms_yaml),
+            cm.started_at,
+            cm.finished_at,
+            cm.source_course_id,
+            cm.attachment_id,
+            cm.progress,
+            now,
+        )
+        .await?;
+        return Ok(());
+    };
     let ms_yaml = encode_hwia(ms);
     let ready_to_import = cm.workflow_state == "exported" && !plugin.skip_conversion_step;
 

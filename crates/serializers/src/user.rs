@@ -298,7 +298,12 @@ impl View<'_> {
         }
         let prefs = Settings::parse(u.preferences.as_deref());
         if prefs.truthy("fake_student") {
-            return Err(Unported("user_display_json fake_student"));
+            if !self.rows.fake_students_loaded {
+                return Err(Unported("user_display_json fake_student"));
+            }
+            if self.rows.fake_students.contains(&u.id) {
+                json.insert("fake_student".into(), true.into());
+            }
         }
         if has(includes, "email") {
             if let Some(email) = self.rows.emails.get(&u.id).filter(|e| !e.is_empty()) {
@@ -397,8 +402,19 @@ impl View<'_> {
         }
         let url = url.unwrap_or(fallback);
         if let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) {
-            if rest.split_once('/').is_some_and(|(_, path)| path.starts_with("images/thumbnails/")) {
-                return Err(Unported("avatar thumbnail on another domain"));
+            // `%r{\Ahttps?://([^/]+)(/images/thumbnails/.+)}`, kept relative when
+            // `Account.find_by_domain(host)` (the default host's `Account.default`)
+            // is the domain root.
+            if let Some((host, path)) = rest.split_once('/') {
+                let tail = path.strip_prefix("images/thumbnails/").and_then(|t| t.split('\n').next());
+                if let Some(tail) = tail.filter(|t| !t.is_empty()) {
+                    let Some(default_host) = self.rows.default_host.as_deref() else {
+                        return Err(Unported("avatar thumbnail on another domain"));
+                    };
+                    if host == default_host && self.p.facts.default_account.0 == self.domain_root {
+                        return Ok(Some(format!("{}/images/thumbnails/{tail}", self.origin)));
+                    }
+                }
             }
             return Ok(Some(url));
         }

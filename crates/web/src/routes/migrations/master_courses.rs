@@ -330,7 +330,8 @@ async fn user_display_map(
         users: uids.clone(),
         ..Need::default()
     };
-    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    rows.default_host = crate::routes::modules::default_host(&call.ctx);
     let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
     let domain_root = call.ctx.domain_root_account.id;
     let origin = call.origin.clone();
@@ -352,7 +353,9 @@ async fn user_display_map(
                 view.user_display_json(uid, None, &[])
             })
             .await?
-            .map_err(|u| Fallback(u.0))?;
+            // `Rows::load` resolved `fake_student?` and the default host is set,
+            // so `user_display_json` has nothing left to bail on.
+            .expect("user_display_json with loaded rows and a default host");
         out.insert(uid, Value::Object(val));
     }
     Ok(out)

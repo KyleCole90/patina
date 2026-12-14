@@ -985,6 +985,7 @@ async fn render_attachment_list(
         in_app: in_app(call),
         blueprint_course_id,
         encryption_key: call.ctx.app.encryption_keys.first().map(String::as_str),
+        avatar_api_request: Some(call.ctx.api),
         ..AttachmentOpts::default()
     };
     Ok(Value::Array(render_attachment_ids(call, ids, viewer_id(call), &opts).await?))
@@ -1015,21 +1016,32 @@ pub(super) async fn render_attachment_ids(
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
     let mut out = Vec::with_capacity(ids.len());
     for aid in ids {
-        let obj = perm
-            .ask(|p| {
-                attachment_json(
-                    p,
-                    &arows,
-                    viewer,
-                    domain_root,
-                    &call.origin,
-                    aid,
-                    &AttachmentUrlOpts::default(),
-                    opts,
-                )
-            })
-            .await?
-            .map_err(|u| Fallback(u.0))?;
+        attachment_json_raises(&arows, aid, viewer, opts.includes)?;
+        let mut retried = false;
+        let obj = loop {
+            let r = perm
+                .ask(|p| {
+                    attachment_json(
+                        p,
+                        &arows,
+                        viewer,
+                        domain_root,
+                        &call.origin,
+                        aid,
+                        &AttachmentUrlOpts::default(),
+                        opts,
+                    )
+                })
+                .await?;
+            match r {
+                Err(u) if u.0 == MODULE_GATED_ATTACHMENT && !retried => {
+                    retried = true;
+                    let locks = module_gate_locks(&call.ctx, &perm.facts, aid, viewer).await?;
+                    perm.facts.files.gated_tag_locks.extend(locks);
+                }
+                r => break r.map_err(attachment_json_unported)?,
+            }
+        };
         out.push(Value::Object(obj));
     }
     Ok(out)
@@ -1087,6 +1099,7 @@ async fn single_attachment_obj(
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
     let in_app_flag = in_app(call);
     let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
+    attachment_json_raises(&arows, att_id, viewer, includes)?;
     let mut retried = false;
     let mut obj = loop {
         let r = perm
@@ -1105,17 +1118,18 @@ async fn single_attachment_obj(
                     in_app: in_app_flag,
                     blueprint_course_id,
                     encryption_key: enc_key,
+                    avatar_api_request: Some(call.ctx.api),
                     ..AttachmentOpts::default()
                 },
             )
         })
         .await?;
-        match (r, viewer) {
-            (Err(u), Some(uid)) if u.0 == MODULE_GATED_ATTACHMENT && !retried => {
+        match r {
+            Err(u) if u.0 == MODULE_GATED_ATTACHMENT && !retried => {
                 retried = true;
-                perm.facts.files.gated_tag_locks = attachment_gated_tag_locks(call, &perm, att_id, uid).await?;
+                perm.facts.files.gated_tag_locks = module_gate_locks(&call.ctx, &perm.facts, att_id, viewer).await?;
             }
-            (r, _) => break r.map_err(|u| Fallback(u.0))?,
+            r => break r.map_err(attachment_json_unported)?,
         }
     };
     if with_doc_preview && obj.get("locked_for_user") != Some(&Value::Bool(true)) {
@@ -1125,33 +1139,117 @@ async fn single_attachment_obj(
 }
 
 /// The serializer reason [`attachment_gated_tag_locks`] resolves.
-const MODULE_GATED_ATTACHMENT: &str = "attachment locked by module prerequisites";
+pub(crate) const MODULE_GATED_ATTACHMENT: &str = "attachment locked by module prerequisites";
+
+/// What `attachment_json` raises in a FilesController action before the
+/// serializer runs: `include[]=avatar` with no user (`construct_token`'s
+/// `user.id`), and `include[]=enhanced_preview_url` on a file whose context
+/// has no `*_file_file_preview_url` route.
+pub(crate) fn attachment_json_raises(
+    arows: &AttachmentRows,
+    att_id: i64,
+    viewer: Option<i64>,
+    includes: &[String],
+) -> Result<(), Fallback> {
+    let Some(a) = arows.attachments.get(&att_id) else { return Ok(()) };
+    if includes.iter().any(|i| i == "enhanced_preview_url") {
+        match (a.context_type.as_deref(), a.context_id) {
+            (Some("Course" | "Group" | "User" | "Account" | "AssessmentQuestion"), Some(_)) => {}
+            // `context_url(nil, ...)`: `context.id`
+            (None, _) | (_, None) => {
+                return Err(Fallback::raised("NoMethodError", "undefined method 'id' for nil".into()));
+            }
+            (Some(kind), Some(_)) => {
+                let name = format!("{}_file_file_preview_url", ruby_underscore(kind));
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method '{name}' for an instance of FilesController"),
+                ));
+            }
+        }
+    }
+    if viewer.is_none() && includes.iter().any(|i| i == "avatar") {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'id' for nil".into()));
+    }
+    Ok(())
+}
+
+/// `String#underscore` for a class name.
+fn ruby_underscore(class: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = class.replace("::", "/").chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1);
+            if prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_ascii_uppercase()) && next.is_some_and(|n| n.is_ascii_lowercase()))
+            {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+/// A serializer bail [`attachment_json_raises`] and the module retry leave:
+/// blueprint restrictions the port's parser doesn't read.
+pub(crate) fn attachment_json_unported(u: canvas_serializers::Unported) -> Fallback {
+    Fallback(u.0)
+}
+
+/// [`attachment_gated_tag_locks`] for any viewer: with no user each gated
+/// tag is locked (`find_or_create_progression(nil)` is nil).
+pub(crate) async fn module_gate_locks(
+    ctx: &crate::ctx::Ctx,
+    facts: &Facts,
+    att_id: i64,
+    viewer: Option<i64>,
+) -> Result<std::collections::HashMap<i64, bool>, Fallback> {
+    match viewer {
+        Some(uid) => attachment_gated_tag_locks(ctx, facts, att_id, uid).await,
+        None => Ok(facts
+            .files
+            .attachment_module_tags
+            .get(&att_id)
+            .map(|tags| tags.iter().map(|t| (t.tag_id, true)).collect())
+            .unwrap_or_default()),
+    }
+}
 
 /// `Attachment#locked_by_module_item?`: each module tag's `locked_for?(user)` from the
 /// user's progression (created as Rails does; no `deep_check_if_needed`).
 async fn attachment_gated_tag_locks(
-    call: &Call,
-    perm: &FilePerm<'_>,
+    ctx: &crate::ctx::Ctx,
+    facts: &Facts,
     att_id: i64,
     user_id: i64,
 ) -> Result<std::collections::HashMap<i64, bool>, Fallback> {
-    let tags = perm.facts.files.attachment_module_tags.get(&att_id).map(Vec::as_slice).unwrap_or(&[]);
-    let Some(course_id) = tags.first().map(|t| t.course_id.0) else {
-        return Err(Fallback(MODULE_GATED_ATTACHMENT));
-    };
-    if tags.iter().any(|t| t.course_id.0 != course_id) {
-        return Err(Fallback(MODULE_GATED_ATTACHMENT));
-    }
-    let items: Vec<crate::routes::modules::progression::ItemTag> = tags
-        .iter()
-        .map(|t| crate::routes::modules::progression::ItemTag {
+    let tags = facts.files.attachment_module_tags.get(&att_id).map(Vec::as_slice).unwrap_or(&[]);
+    // each tag reads its own course's progression
+    let mut by_course: Vec<(i64, Vec<crate::routes::modules::progression::ItemTag>)> = Vec::new();
+    for t in tags {
+        let item = crate::routes::modules::progression::ItemTag {
             tag_id: t.tag_id,
             context_module_id: t.module_id,
             position: t.position,
-        })
-        .collect();
-    crate::routes::modules::progression::gated_tag_locks_including_pending(&call.ctx, course_id, user_id, &items, false)
-        .await
+        };
+        match by_course.iter_mut().find(|(c, _)| *c == t.course_id.0) {
+            Some((_, list)) => list.push(item),
+            None => by_course.push((t.course_id.0, vec![item])),
+        }
+    }
+    let mut locks = std::collections::HashMap::new();
+    for (course_id, items) in &by_course {
+        locks.extend(
+            crate::routes::modules::progression::gated_tag_locks_including_pending(ctx, *course_id, user_id, items, false)
+                .await?,
+        );
+    }
+    Ok(locks)
 }
 
 /// `lock_at=`/`unlock_at=` with a param: the attribute cast in `Time.zone`.
@@ -3115,11 +3213,6 @@ async fn files_api_index(
         (list, url)
     };
 
-    // Differentiated files (`only_visible_to_overrides`) falls back to Rails.
-    if !can_view_hidden && files.iter().any(|f| f.only_visible_to_overrides) {
-        return Err(Fallback("differentiated files visibility"));
-    }
-
     let Some(page) = Page::from_params(&call.params, files.len()) else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -3139,6 +3232,24 @@ async fn files_api_index(
         omit_verifier,
     )
     .await?;
+    // `log_asset_access(["files", @context], "files")`, recorded for a course
+    if let (Some(c), Some(me)) = (rctx.as_ref().filter(|c| c.context_type == "Course"), viewer) {
+        let mem_type = canvas_db::groups_collab_store::user_course_membership_type(pool, c.context_id, me).await?;
+        canvas_db::groups_collab_store::log_asset_access(
+            pool,
+            me,
+            "Course",
+            c.context_id,
+            c.root_account_id,
+            &format!("files:course_{}", c.context_id),
+            "files",
+            "unknown",
+            None,
+            mem_type.as_deref(),
+            call.ctx.clock.now_naive(),
+        )
+        .await?;
+    }
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(json), &link))
 }
@@ -3995,10 +4106,16 @@ async fn group_create_file(
             call.params.get("submit_assignment").map(str::to_ascii_lowercase).as_deref(),
             Some("true" | "1" | "t" | "yes" | "on")
         );
-        if submit_assignment {
-            return Err(Fallback("group create_file submit_assignment"));
-        }
-        let outcome = file_store::preflight(
+        // `opts[:folder] = @context.submissions_folder`, found or created
+        // before the preflight
+        let submissions_folder = if submit_assignment {
+            let now = call.ctx.clock.now_naive();
+            // write-safety: a lazy find-or-create; Rails' rerun finds the row
+            Some(canvas_db::submissions_grading::get_or_create_submissions_folder(pool, "Group", gid, rctx.root_account_id, 0, "", now).await?)
+        } else {
+            None
+        };
+        let outcome = file_store::preflight_with_url_opts(
             &call,
             &store,
             &PreflightOpts {
@@ -4006,13 +4123,14 @@ async fn group_create_file(
                 context_id: rctx.context_id,
                 root_account_id: rctx.root_account_id,
                 user_id: viewer,
-                default_folder_id: None,
-                check_quota: true,
+                default_folder_id: submissions_folder,
+                check_quota: !submit_assignment,
                 temporary: false,
                 file_param: None,
                 usage_rights_required: rctx.usage_rights_required,
             },
             None,
+            file_store::UrlUploadOpts { assignment_id: None, submit_assignment },
         )
         .await?;
         Ok(outcome.response)
@@ -4083,13 +4201,6 @@ async fn user_create_file(
 /// `authorized_action(Attachment.new(context:), :create)` then
 /// `api_attachment_preflight(context, request, check_quota: true)`.
 async fn context_preflight(call: &Call, rctx: ResolvedContext) -> Result<Response, Fallback> {
-    // no name: Rails saves the attachment, then `ajax_upload_params` raises
-    if ["name", "filename", "url"]
-        .iter()
-        .all(|k| call.params.get(k).is_none_or(str::is_empty))
-    {
-        return Err(Fallback("create_file without a file name"));
-    }
     let mut perm = FilePerm::load(call, scope_for_ctx(&rctx)).await?;
     let viewer = viewer_id(call);
     // `before_action :check_limited_access_for_students` (courses only;
@@ -4589,10 +4700,7 @@ async fn files_create_success(
             Ok(id) => id,
             Err(r) => return Ok(r),
         };
-        let (att, cb, now) = match file_store::complete_upload_begin(&call, id, |mtype| {
-            super::migrations::find_migration_plugin(mtype).is_some()
-        })
-        .await?
+        let (att, cb, now) = match file_store::complete_upload_begin(&call, id).await?
         {
             file_store::CompleteUploadStep::Response(r) => return Ok(r),
             file_store::CompleteUploadStep::Ready { att, callback, now } => (att, callback, now),
@@ -4601,11 +4709,8 @@ async fn files_create_success(
         match cb {
             file_store::ContextCallback::None => {}
             file_store::ContextCallback::ContentMigration(mut cm) => {
-                let plugin = super::migrations::find_migration_plugin(
-                    cm.migration_type.as_deref().unwrap_or(""),
-                )
-                // complete_upload_begin found the plugin before writing
-                .ok_or(Fallback::AFTER_WRITE)?;
+                // `Canvas::Plugin.find(migration_type)`: none fails the migration
+                let plugin = super::migrations::find_migration_plugin(cm.migration_type.as_deref().unwrap_or(""));
                 canvas_db::migrations_rows::delete_migration_issues(pool, cm.id).await?;
                 cm = canvas_db::migrations_rows::update_content_migration(
                     pool,
@@ -4625,8 +4730,9 @@ async fn files_create_success(
                 } else {
                     None
                 };
-                super::migrations::queue_content_migration(
-                    &call,
+                super::migrations::queue_migration(
+                    pool,
+                    now,
                     &mut cm,
                     plugin,
                     root_acc.as_ref().and_then(|a| a.settings.as_deref()),
@@ -5157,8 +5263,14 @@ async fn files_icon_metadata(
             if inner.is_empty() {
                 return Ok(StatusCode::NO_CONTENT.into_empty());
             }
-            let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(inner) else {
-                return Err(Fallback("icon_metadata invalid JSON"));
+            // `{ name: }.merge(JSON.parse(metadata))`
+            let parsed = match crate::api::json::ruby_parse(inner.as_bytes()) {
+                Ok(Value::Object(m)) => m,
+                Ok(v) => {
+                    let what = crate::api::raised::implicit_name(&v);
+                    return Err(Fallback::raised("TypeError", format!("no implicit conversion of {what} into Hash")));
+                }
+                Err(e) => return Err(Fallback::raised(e.class, e.message)),
             };
             let mut out = Map::new();
             out.insert("name".into(), att.display_name.clone().unwrap_or_default().into());
@@ -6120,7 +6232,7 @@ async fn file_preview_page(
                     let text = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
                         canvas_serializers::locked_for::lock_explanation(&info, "file", course, &shell.base_url, now)
                     })
-                    .map_err(|e| Fallback(e.0))?;
+                    .map_err(|e| crate::page::error_pages::rust_bug(e.0.into()))?;
                     // only the module explanation is html_safe
                     if module.is_some() { text } else { h(&text) }
                 }

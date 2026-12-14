@@ -455,8 +455,8 @@ pub(super) async fn serialize_content_migrations_core(
                             &opts,
                         )
                     })
-                    .await?
-                    .map_err(|u| Fallback(u.0))?;
+                    .await?;
+                let att_val = super::export_attachment_json(att_val);
                 obj.insert("attachment".into(), Value::Object(att_val));
             }
         }
@@ -566,14 +566,8 @@ async fn index_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     // `Folder.root_folders(@context)` — ensure course/context root folder exists
-    db::ensure_root_folder(
-        pool,
-        ctx.context_type(),
-        ctx.id(),
-        Some(ctx.root_account_id()),
-        now,
-    )
-    .await?;
+    canvas_db::files_store::get_or_create_root_folder(pool, ctx.context_type(), ctx.id(), ctx.root_account_id(), now)
+        .await?;
 
     let (limit, offset) = match page_bounds(&call) {
         Ok(b) => b,
@@ -1752,6 +1746,127 @@ fn json_truthy(v: Option<&Value>) -> bool {
     !matches!(v, None | Some(Value::Null) | Some(Value::Bool(false)))
 }
 
+/// An overview attachment's `path_name` as a `group_by` key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderKey {
+    Nil,
+    False,
+    Str(String),
+}
+
+impl FolderKey {
+    /// `rb_cmperr`: the receiver's class, the argument inspected when it's a special constant.
+    fn names(&self) -> (&'static str, &'static str) {
+        match self {
+            FolderKey::Nil => ("NilClass", "nil"),
+            FolderKey::False => ("FalseClass", "false"),
+            FolderKey::Str(_) => ("String", "String"),
+        }
+    }
+
+    fn cmp(&self, other: &FolderKey) -> Result<std::cmp::Ordering, String> {
+        match (self, other) {
+            (FolderKey::Str(a), FolderKey::Str(b)) => Ok(a.as_bytes().cmp(b.as_bytes())),
+            (FolderKey::Nil, FolderKey::Nil) | (FolderKey::False, FolderKey::False) => Ok(std::cmp::Ordering::Equal),
+            (a, b) => Err(format!("comparison of {} with {} failed", a.names().0, b.names().1)),
+        }
+    }
+}
+
+/// `Array#sort_by` through glibc's `qsort_r` (a top-down merge sort, left half
+/// `n / 2`): sorts `groups` by key, or names the first unlike comparison.
+fn ruby_msort<T: Clone>(groups: &mut [(FolderKey, T)]) -> Result<(), String> {
+    let n = groups.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let n1 = n / 2;
+    ruby_msort(&mut groups[..n1])?;
+    ruby_msort(&mut groups[n1..])?;
+    let (left, right) = (groups[..n1].to_vec(), groups[n1..].to_vec());
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    while i < left.len() && j < right.len() {
+        if left[i].0.cmp(&right[j].0)? != std::cmp::Ordering::Greater {
+            groups[k] = left[i].clone();
+            i += 1;
+        } else {
+            groups[k] = right[j].clone();
+            j += 1;
+        }
+        k += 1;
+    }
+    for x in left[i..].iter().chain(&right[j..]) {
+        groups[k] = x.clone();
+        k += 1;
+    }
+    Ok(())
+}
+
+/// A JSON value's Ruby class after `JSON.parse`.
+fn ruby_json_class(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NilClass",
+        Value::Bool(true) => "TrueClass",
+        Value::Bool(false) => "FalseClass",
+        Value::Number(n) if n.is_f64() => "Float",
+        Value::Number(_) => "Integer",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(_) => "Hash",
+    }
+}
+
+/// `get_content_from_overview` on an overview file whose JSON isn't a hash:
+/// the first `course_data[...]` call raises, except on a String, where `[]`
+/// finds substrings and `[]=` raises once a key isn't one.
+fn non_hash_overview(v: &Value, raw: &[u8], item_type: Option<&str>) -> Result<Value, Fallback> {
+    let no_method = |m: &str, recv: &str| Fallback::raised("NoMethodError", format!("undefined method '{m}' for {recv}"));
+    let into_integer = || Fallback::raised("TypeError", "no implicit conversion of String into Integer".into());
+    let s = match v {
+        Value::Null => return Err(no_method("[]", "nil")),
+        Value::Bool(b) => return Err(no_method("[]", if *b { "true" } else { "false" })),
+        Value::Array(_) => return Err(into_integer()),
+        Value::Number(_) => {
+            let float = raw.iter().any(|b| matches!(b, b'.' | b'e' | b'E'));
+            return Err(if float { no_method("[]", "an instance of Float") } else { into_integer() });
+        }
+        Value::String(s) => s.as_str(),
+        Value::Object(_) => unreachable!("a hash overview"),
+    };
+    let string = "an instance of String";
+    let arity = |expected: &str| Fallback::raised("ArgumentError", format!("wrong number of arguments (given 0, expected {expected})"));
+    // `separate_announcements`: `"discussion_topics".partition { ... }`
+    if s.contains("discussion_topics") {
+        return Err(arity("1"));
+    }
+    // `data["attachments"] ||= data["file_map"]&.values`, then the other aliases
+    if !s.contains("attachments") {
+        if s.contains("file_map") {
+            return Err(no_method("values", string));
+        }
+        return Err(Fallback::raised("IndexError", "string not matched".into()));
+    }
+    for dst in ["quizzes", "context_modules", "wiki_pages", "context_external_tools", "learning_outcomes"] {
+        if !s.contains(dst) {
+            return Err(Fallback::raised("IndexError", "string not matched".into()));
+        }
+    }
+    if s.contains("assessment_question_banks") {
+        return Err(no_method("reject!", string));
+    }
+    Err(match item_type {
+        // `course_data[type2].count` on the first present type ("context_modules" is)
+        None => arity("1+"),
+        Some(t) if t.starts_with("submodules_") => no_method("detect", string),
+        Some("assignments") if s.contains("assignments") && !s.contains("assignment_groups") => {
+            no_method("select", string)
+        }
+        Some(t) if s.contains(t) => no_method("each", string),
+        // `elsif course_data[type]` is nil: an empty `content_list`
+        Some(_) => return Ok(Value::Array(Vec::new())),
+    })
+}
+
 /// `SelectiveContentFormatter#get_content_from_overview`: reads the overview
 /// attachment JSON from local storage and formats top-level or typed selective
 /// content lists identically to Rails.
@@ -1780,9 +1895,10 @@ async fn format_overview_selective_content(
         let path = store.rails_full_filename(path_id, &filename);
         Fallback::raised("Errno::ENOENT", format!("No such file or directory @ rb_sysopen - {}", path))
     })?;
-    let mut data: Map<String, Value> = match serde_json::from_slice::<Value>(&bytes) {
+    let mut data: Map<String, Value> = match crate::api::json::ruby_parse(&bytes) {
         Ok(Value::Object(m)) => m,
-        _ => return Err(Fallback("selective_data overview json")),
+        Ok(other) => return non_hash_overview(&other, &bytes, item_type),
+        Err(e) => return Err(Fallback::raised(e.class, e.message)),
     };
 
     // `separate_announcements`
@@ -1880,11 +1996,27 @@ async fn format_overview_selective_content(
         }
         Some(t) if t.starts_with("submodules_") => {
             let parent_mig_id = &t["submodules_".len()..];
-            if let Some(Value::Array(mods)) = data.get("context_modules") {
-                if let Some(subs) = find_submodules(mods, parent_mig_id) {
-                    for item in subs {
-                        out.push(Value::Object(overview_item_hash("context_modules", item, base_url)?));
+            // `submodule_data(course_data["context_modules"], ...)` calls `detect` on it
+            match data.get("context_modules").unwrap_or(&Value::Null) {
+                Value::Array(mods) => {
+                    if let Some(subs) = find_submodules(mods, parent_mig_id) {
+                        for item in subs {
+                            out.push(Value::Object(overview_item_hash("context_modules", item, base_url)?));
+                        }
                     }
+                }
+                // a Hash yields `[key, value]` pairs, and `pair["migration_id"]` raises
+                Value::Object(m) if m.is_empty() => {}
+                Value::Object(_) => {
+                    return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()));
+                }
+                other => {
+                    let recv = match other {
+                        Value::Null => "nil".to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        v => format!("an instance of {}", ruby_json_class(v)),
+                    };
+                    return Err(Fallback::raised("NoMethodError", format!("undefined method 'detect' for {recv}")));
                 }
             }
         }
@@ -1921,23 +2053,59 @@ async fn format_overview_selective_content(
                         }
                     }
                     "attachments" => {
-                        let mut folder_groups: std::collections::BTreeMap<String, Vec<Value>> =
-                            std::collections::BTreeMap::new();
+                        // `group_by { |a| a["path_name"] }` after stripping the file name
+                        let mut groups: Vec<(FolderKey, Vec<Value>)> = Vec::new();
                         for a in items {
                             let mut a_clone = a.clone();
-                            let Some(pn) = a.get("path_name").and_then(Value::as_str) else {
-                                return Err(Fallback("selective_data overview attachment nil path_name"));
+                            let key = match a.get("path_name") {
+                                None | Some(Value::Null) => FolderKey::Nil,
+                                Some(Value::Bool(false)) => FolderKey::False,
+                                Some(Value::String(pn)) => {
+                                    // `gsub!(%r{/[^/]*\z}, "")`
+                                    let stripped = pn.rfind('/').map_or(pn.as_str(), |idx| &pn[..idx]).to_string();
+                                    if let Value::Object(ref mut m) = a_clone {
+                                        m.insert("path_name".into(), Value::String(stripped.clone()));
+                                    }
+                                    FolderKey::Str(stripped)
+                                }
+                                Some(other) => {
+                                    let recv = match other {
+                                        Value::Bool(_) => "true".to_string(),
+                                        v => format!("an instance of {}", ruby_json_class(v)),
+                                    };
+                                    return Err(Fallback::raised(
+                                        "NoMethodError",
+                                        format!("undefined method 'gsub!' for {recv}"),
+                                    ));
+                                }
                             };
-                            let stripped = match pn.rfind('/') {
-                                Some(idx) => pn[..idx].to_string(),
-                                None => pn.to_string(),
-                            };
-                            if let Value::Object(ref mut m) = a_clone {
-                                m.insert("path_name".into(), Value::String(stripped.clone()));
+                            match groups.iter_mut().find(|(k, _)| *k == key) {
+                                Some((_, list)) => list.push(a_clone),
+                                None => groups.push((key, vec![a_clone])),
                             }
-                            folder_groups.entry(stripped).or_default().push(a_clone);
                         }
-                        for (folder_name, atts) in folder_groups {
+                        // `sort_by(&:first)`: glibc's merge sort, raising on the first
+                        // comparison of unlike keys
+                        ruby_msort(&mut groups).map_err(|m| Fallback::raised("ArgumentError", m))?;
+                        for (key, atts) in groups {
+                            let folder_name = match key {
+                                FolderKey::Str(s) => s,
+                                k => {
+                                    if atts.len() == 1 && matches!(atts[0].get("file_name"), None | Some(Value::Null)) && k == FolderKey::Nil {
+                                        out.push(Value::Object(overview_item_hash("attachments", &atts[0], base_url)?));
+                                        continue;
+                                    }
+                                    if atts.len() == 1 && atts[0].get("file_name") == Some(&Value::Bool(false)) && k == FolderKey::False {
+                                        out.push(Value::Object(overview_item_hash("attachments", &atts[0], base_url)?));
+                                        continue;
+                                    }
+                                    let what = if k == FolderKey::Nil { "nil" } else { "false" };
+                                    return Err(Fallback::raised(
+                                        "TypeError",
+                                        format!("no implicit conversion of {what} into String"),
+                                    ));
+                                }
+                            };
                             if atts.len() == 1
                                 && atts[0].get("file_name").and_then(Value::as_str) == Some(folder_name.as_str())
                             {

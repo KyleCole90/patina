@@ -66,8 +66,9 @@ pub(super) async fn reorder(
         return super::web_refuse(&call, wants_json, crate::page::error_pages::ErrorAt::new(ctx_type, cid, None));
     }
     let sub_folders = rdb::has_active_sub_folders(pool, folder.id).await?;
-    if sub_folders && !xhr && matches!(ctx_type, "User" | "Account") {
-        return Err(Fallback("files#reorder error page in a user or account"));
+    // the error page's layout covers the viewer's own user context only
+    if sub_folders && !xhr && ctx_type == "User" && cid != me {
+        return Err(Fallback("files#reorder error page in another user's files"));
     }
     if sub_folders {
         let order: Vec<String> = call.params.get("folder_order").unwrap_or("").split(',').map(str::to_string).collect();
@@ -159,7 +160,11 @@ async fn reorder_raise(
         let mut p = match ctx_type {
             "Course" => CourseShell::load(&req, &shell, cid, &[]).await?.page(Page::default()),
             "Group" => GroupShell::load(&req, &shell, cid, &[]).await?.page(Page::default()),
-            _ => return Err(Fallback("files#reorder error page in a user or account")),
+            _ => {
+                let at = crate::page::error_pages::ErrorAt { ctx: Some((ctx_type, cid)), ..Default::default() };
+                let layout = crate::page::error_pages::context_layout(&req, &shell, &parts.headers, at).await?;
+                layout.map_or_else(Page::default, |f| f(Page::default()))
+            }
         };
         p.crumbs.clear();
         p.crumb_ids.clear();

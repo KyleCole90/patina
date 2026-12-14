@@ -2925,27 +2925,34 @@ pub async fn user_in_limited_access_account(pool: &PgPool, user_id: i64) -> Resu
 /// (`.current.active_by_date` through `enrollments` and `enrollment_states`),
 /// with no `ORDER BY`, so both servers read the heap's order. A course
 /// repeats once per matching enrollment.
-pub async fn pertinent_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(
+/// `get_all_pertinent_contexts`' courses; `only`: `only_contexts`' course ids
+/// (`where(id: course_ids)`).
+pub async fn pertinent_course_ids(pool: &PgPool, user_id: i64, only: Option<&[i64]>) -> Result<Vec<i64>, sqlx::Error> {
+    let filter = if only.is_some() { " AND \"courses\".\"id\" = ANY($2)" } else { "" };
+    let sql = format!(
         "SELECT \"courses\".id FROM \"public\".\"courses\" INNER JOIN \"public\".\"enrollments\" ON \"enrollments\".\"course_id\" = \"courses\".\"id\" \
          AND (enrollments.workflow_state<>'deleted') INNER JOIN \"public\".\"enrollment_states\" ON \"enrollment_states\".\"enrollment_id\" = \"enrollments\".\"id\" \
          WHERE \"enrollments\".\"user_id\" = $1 AND (enrollments.workflow_state='active' AND (courses.workflow_state='available' \
          OR courses.workflow_state IN ('created', 'claimed') AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment'))) \
-         AND (enrollment_states.state = 'active')",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
+         AND (enrollment_states.state = 'active'){filter}"
+    );
+    let q = sqlx::query_scalar(&sql).bind(user_id);
+    match only {
+        Some(ids) => q.bind(ids).fetch_all(pool).await,
+        None => q.fetch_all(pool).await,
+    }
 }
 
 /// One of `cached_currentish_enrollments` (`current_and_invited`) as
 /// `filter_visible_groups_for_user` reads it.
 #[derive(Debug, sqlx::FromRow)]
 pub struct CurrentishEnrollment {
+    pub id: i64,
     pub course_id: i64,
     pub enrollment_type: String,
     pub course_available: bool,
     pub state: Option<String>,
+    pub restricted_access: Option<bool>,
     /// The stored state is still valid, so Rails' `ensure_current_state` keeps it.
     pub state_current: bool,
 }
@@ -2956,7 +2963,7 @@ pub async fn currentish_enrollments(
     now: NaiveDateTime,
 ) -> Result<Vec<CurrentishEnrollment>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.course_id, e.type AS enrollment_type, c.workflow_state = 'available' AS course_available, es.state, \
+        "SELECT e.id, e.course_id, e.type AS enrollment_type, c.workflow_state = 'available' AS course_available, es.state, es.restricted_access, \
          COALESCE(es.state_is_current AND es.access_is_current AND (es.state_valid_until IS NULL OR es.state_valid_until > $2), false) AS state_current \
          FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
          LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
@@ -3067,6 +3074,11 @@ pub async fn assessment_question_context(
     .bind(question_id)
     .fetch_optional(pool)
     .await
+}
+
+/// `AssessmentQuestion#name`, for the question as `@context`.
+pub async fn assessment_question_name(pool: &PgPool, question_id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM public.assessment_questions WHERE id = $1").bind(question_id).fetch_optional(pool).await
 }
 
 /// `Attachment#clone_for(context)` into a context with no folders (an
@@ -3526,6 +3538,40 @@ pub async fn purge_generated_attachment(
 }
 
 /// `merged_user_scope` finds a deleted user that was merged into another.
+/// `get_context(user_scope: merged_user_scope)`: `User.active.or(merged)`
+/// finds the user; `Some(true)` when it's `deleted?` (merged away).
+pub async fn user_active_or_merged(pool: &PgPool, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT workflow_state = 'deleted' FROM public.users
+         WHERE id = $1 AND (workflow_state <> 'deleted' OR merged_into_user_id IS NOT NULL)",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `FilesController#context_for_file_after_user_merge`: the user down the
+/// active merge chain whose files hold `file_id` (`.first`, by user id).
+pub async fn user_after_merge_for_file(pool: &PgPool, from_user: i64, file_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT users.id FROM (WITH RECURSIVE user_mergers AS ( \
+           SELECT umd.from_user_id, umd.user_id FROM public.user_merge_data umd \
+           WHERE umd.from_user_id = $1 AND umd.workflow_state = 'active' \
+           UNION \
+           SELECT umd.from_user_id, umd.user_id FROM public.user_merge_data umd \
+           INNER JOIN user_mergers ON user_mergers.user_id = umd.from_user_id \
+           WHERE umd.workflow_state = 'active' AND umd.user_id < 10000000000000 \
+         ) SELECT * FROM user_mergers) AS user_mergers \
+         INNER JOIN public.users ON users.id = user_mergers.user_id \
+         INNER JOIN public.attachments ON attachments.context_type = 'User' AND attachments.context_id = users.id \
+         WHERE attachments.id = $2 ORDER BY users.id ASC LIMIT 1",
+    )
+    .bind(from_user)
+    .bind(file_id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn merged_user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1 AND workflow_state = 'deleted' AND merged_into_user_id IS NOT NULL)",

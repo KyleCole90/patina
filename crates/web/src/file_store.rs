@@ -353,6 +353,11 @@ pub async fn preflight_with_url_opts(
     url_opts: UrlUploadOpts,
 ) -> Result<PreflightOutcome, Fallback> {
     let params = override_params.unwrap_or(&call.params);
+    // a raise from here on reports the `as` meta header and `@context`
+    // (`sis_imports` adds its own)
+    if opts.context_type != "SisBatch" {
+        crate::after_write::note_preflight_context(url_opts.submit_assignment, opts.context_type, opts.context_id);
+    }
 
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -417,6 +422,9 @@ pub async fn preflight_with_url_opts(
         }
     }
 
+    // a user's folders take no root account (`Folder#infer_root_account_id`)
+    let folder_root_account = if opts.context_type == "User" { 0 } else { opts.root_account_id };
+
     // Folder resolution + `manage_contents` check
     let mut folder = None;
     let has_folders = matches!(opts.context_type, "Course" | "Group" | "User" | "Account");
@@ -445,7 +453,7 @@ pub async fn preflight_with_url_opts(
                     pool,
                     opts.context_type,
                     opts.context_id,
-                    opts.root_account_id,
+                    folder_root_account,
                     path,
                     now,
                 )
@@ -483,7 +491,7 @@ pub async fn preflight_with_url_opts(
                     pool,
                     opts.context_type,
                     opts.context_id,
-                    opts.root_account_id,
+                    folder_root_account,
                     now,
                 )
                 .await?
@@ -540,33 +548,35 @@ pub async fn preflight_with_url_opts(
         .filter(|s| !s.is_empty())
         .unwrap_or("uncategorized");
 
-    // The URL upload's Progress context, checked before the row is written.
+    // The URL upload's Progress context, read before the row is written
+    // (`None`: a missing assignment or user, which `progress.reset!` refuses).
     let url_progress = match params.get("url").filter(|s| !s.is_empty()) {
         None => None,
         Some(_) => {
             let current_user_id = call.ctx.login.as_ref().map(|l| l.user.id).or(opts.user_id);
-            let (t, id) = if let Some(asg_id) = url_opts.assignment_id {
-                ("Assignment", asg_id)
+            let ctx = if let Some(asg_id) = url_opts.assignment_id {
+                Some(("Assignment", asg_id))
             } else if opts.context_type == "Assignment" {
-                ("Assignment", opts.context_id)
+                Some(("Assignment", opts.context_id))
             } else if let Some(raw_asg_id) = params.get("assignment_id").filter(|s| !s.is_empty()) {
                 // `Assignment.find_by(id: params[:assignment_id])`
-                let asg_id = match crate::api::find::find_id(raw_asg_id)? {
-                    Some(id) if canvas_db::submissions_grading::assignment_exists(pool, id).await? => id,
-                    _ => return Err(Fallback("upload via url missing assignment")),
-                };
-                ("Assignment", asg_id)
+                match crate::api::find::find_id(raw_asg_id)? {
+                    Some(id) if canvas_db::submissions_grading::assignment_exists(pool, id).await? => Some(("Assignment", id)),
+                    _ => None,
+                }
             } else {
-                let uid = current_user_id.ok_or(Fallback("upload via url missing user"))?;
-                ("User", uid)
+                current_user_id.map(|uid| ("User", uid))
             };
-            Some((current_user_id, t, id))
+            Some((current_user_id, ctx))
         }
     };
 
     let sis_upload = opts.context_type == "SisBatch";
-    let namespace = sis_upload.then(|| format!("account_{}", opts.root_account_id));
-    let has_filename = !sis_upload || raw_name.is_some();
+    // `infer_namespace`: `Attachment.current_namespace`, the domain root account's
+    let namespace_account = if sis_upload { opts.root_account_id } else { call.ctx.domain_root_account.id };
+    let namespace = Some(format!("account_{namespace_account}"));
+    // `attachment.filename = infer_upload_filename(params)`, nil without one
+    let has_filename = raw_name.is_some();
     let att = fdb::precreate_attachment(
         pool,
         &NewAttachment {
@@ -591,7 +601,8 @@ pub async fn preflight_with_url_opts(
         has_filename,
     )
     .await?;
-    if !has_filename {
+    // `ajax_upload_params` (not a URL upload) raises on a nil or empty `filename`
+    if raw_name.as_deref().is_none_or(str::is_empty) && params.get("url").is_none_or(str::is_empty) {
         return Err(Fallback::after_write(crate::after_write::RubyError {
             class: "NoMethodError", message: "undefined method 'tr' for nil".into(),
         }));
@@ -609,7 +620,17 @@ pub async fn preflight_with_url_opts(
             self as ruby_jobs, RubyJob, RubyOptions, RubyValue, shard_id_from_default,
         };
 
-        let (current_user_id, prog_ctx_type, prog_ctx_id) = url_progress.expect("set with params[:url]");
+        let (current_user_id, prog_ctx) = url_progress.expect("set with params[:url]");
+        let Some((prog_ctx_type, prog_ctx_id)) = prog_ctx else {
+            // `Progress.new(context: nil, user: current_user).reset!`
+            let user = if current_user_id.is_some() { "" } else { "User must exist, " };
+            return Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "ActiveRecord::RecordInvalid",
+                message: format!(
+                    "Validation failed: Context must exist, {user}Context can't be blank, Context type can't be blank"
+                ),
+            }));
+        };
 
         let default_shard = canvas_db::default_shard_id(pool).await?;
         let shard_id = shard_id_from_default(default_shard);
@@ -1073,7 +1094,6 @@ pub enum CompleteUploadStep {
 pub async fn complete_upload_begin(
     call: &Call,
     id: i64,
-    can_handle_migration_type: impl FnOnce(&str) -> bool,
 ) -> Result<CompleteUploadStep, Fallback> {
     let _store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
@@ -1113,11 +1133,7 @@ pub async fn complete_upload_begin(
             .get("quota_exemption")
             .is_some_and(|hmac| verify_quota_exemption_key(hmac, uuid, &call.ctx.app.encryption_keys));
 
-    // Bail before mutating DB on unported serializer includes or unknown context callbacks.
-    let req_includes = call.params.array("include");
-    if req_includes.iter().any(|s| s == "avatar") {
-        return Err(Fallback("create_success avatar_json"));
-    }
+    // Bail before mutating DB on unknown context callbacks.
 
     // Pre-validate callback targets before mutating attachment state.
     let (quota_ctx, callback) = match (att.context_type.as_deref(), att.context_id) {
@@ -1138,9 +1154,6 @@ pub async fn complete_upload_begin(
             let cm = canvas_db::migrations_rows::find_content_migration(pool, qct, qcid, cid)
                 .await?
                 .ok_or(Fallback("create_success content_migration row missing"))?;
-            if !can_handle_migration_type(cm.migration_type.as_deref().unwrap_or("")) {
-                return Err(Fallback("create_success unknown migration plugin"));
-            }
             (
                 Some((qct.to_string(), qcid)),
                 ContextCallback::ContentMigration(cm),
@@ -1190,8 +1203,17 @@ pub async fn complete_upload_finish(
     let pool = call.ctx.app.db.default_pool();
 
     let mut includes = Vec::new();
+    // `Array(params[:include])`: avatar, then the preview
+    let requested: Vec<String> = match call.params.value("include") {
+        Some(crate::api::Param::List(items)) => items.iter().filter_map(|p| p.text().map(str::to_string)).collect(),
+        Some(p) => p.text().map(str::to_string).into_iter().collect(),
+        None => Vec::new(),
+    };
+    if requested.iter().any(|s| s == "avatar") {
+        includes.push("avatar".to_string());
+    }
     // an explicit `include[]=preview_url` replaces the implicit `enhanced_preview_url`
-    let preview_url = call.params.array("include").iter().any(|s| s == "preview_url");
+    let preview_url = requested.iter().any(|s| s == "preview_url");
     if preview_url {
         includes.push("preview_url".to_string());
     } else if matches!(
@@ -1238,30 +1260,43 @@ pub async fn complete_upload_finish(
         None
     };
     let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
-    let mut map = pflags
-        .settle(&env, |features| {
-            let p = Policy::new(&facts, features, now);
-            attachment_json(
-                &p,
-                &arows,
-                viewer,
-                domain_root,
-                &call.origin,
-                att.id,
-                &AttachmentUrlOpts::default(),
-                &AttachmentOpts {
-                    includes: &includes,
-                    omit_verifier_in_app: true,
-                    in_app,
-                    blueprint_course_id: bp_course,
-                    encryption_key: enc_key,
-                    ..AttachmentOpts::default()
-                },
-            )
-        })
-        .await
-        .map_err(crate::api::raised::db_err)?
-        .map_err(|u| Fallback(u.0))?;
+    crate::routes::attachment_json_raises(&arows, att.id, viewer, &includes)?;
+    let mut facts = facts;
+    let mut retried = false;
+    let mut map = loop {
+        let r = pflags
+            .settle(&env, |features| {
+                let p = Policy::new(&facts, features, now);
+                attachment_json(
+                    &p,
+                    &arows,
+                    viewer,
+                    domain_root,
+                    &call.origin,
+                    att.id,
+                    &AttachmentUrlOpts::default(),
+                    &AttachmentOpts {
+                        includes: &includes,
+                        omit_verifier_in_app: true,
+                        in_app,
+                        blueprint_course_id: bp_course,
+                        encryption_key: enc_key,
+                        avatar_api_request: Some(call.ctx.api),
+                        ..AttachmentOpts::default()
+                    },
+                )
+            })
+            .await
+            .map_err(crate::api::raised::db_err)?;
+        match r {
+            Err(u) if u.0 == crate::routes::MODULE_GATED_ATTACHMENT && !retried => {
+                retried = true;
+                let locks = crate::routes::module_gate_locks(&call.ctx, &facts, att.id, viewer).await?;
+                facts.files.gated_tag_locks.extend(locks);
+            }
+            r => break r.map_err(crate::routes::attachment_json_unported)?,
+        }
+    };
 
     // `doc_preview_json(@attachment)` adds `canvadoc_session_url` when unlocked.
     if map.get("locked_for_user") != Some(&Value::Bool(true)) {

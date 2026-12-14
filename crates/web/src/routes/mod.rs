@@ -54,6 +54,7 @@ pub(crate) use misc::{ensure_web_session_cookie, has_session_cookie};
 mod bookmarks;
 mod gated;
 pub(crate) use gated::{career_redirect, show_career_switch};
+pub(crate) use files::{MODULE_GATED_ATTACHMENT, attachment_json_raises, attachment_json_unported, module_gate_locks};
 
 use axum::Router;
 use axum::routing::{MethodRouter, get};

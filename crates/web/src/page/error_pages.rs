@@ -323,7 +323,18 @@ async fn render_raised_page(
             json: json_request,
         };
         let rcid = crate::api::error_report::request_context_id();
-        let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
+        // `fix_xhr_requests` (a filter before every action's) made an html XHR js
+        let js = xhr
+            && !json_request
+            && !is_text
+            && !parts2.uri.path().ends_with(".atom")
+            && h("accept").is_none_or(|a| a.trim() != "*/*")
+            && crate::api::Params::from_query(parts2.uri.query().unwrap_or("")).get("html_xhr").is_none();
+        let id = if js {
+            crate::api::error_report::log_with_format(&req.ctx, &parts2, &raised, &rcid, "js", &team).await?
+        } else {
+            crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?
+        };
         let mut res = crate::api::Encoding::default().render(
             status,
             serde_json::json!({ "errors": { "base": format!("Unexpected error, ID: {id}") }, "status": status.to_string() }),
@@ -1082,6 +1093,17 @@ pub(crate) async fn render_unauthorized(
             gp::render_unauthorized_in_user(req, &shell, headers, id, user.short_name(), tab).await
         }
         Some(("Account", id)) => gp::render_unauthorized_in_account(req, &shell, headers, id, tab).await,
+        Some(("AssessmentQuestion", _)) => {
+            let layout = context_layout(req, &shell, headers, at).await?;
+            let wrap = Box::new(move |p: Page| {
+                let p = match layout {
+                    Some(l) => l(p),
+                    None => p,
+                };
+                Page { js_env_from_view, ..p }
+            });
+            gp::render_unauthorized_page(req, &shell, headers, wrap, None, tab, false).await
+        }
         Some((kind, _)) => Err(unknown_context_kind(kind)),
     }?;
     if page_no_cache && res.status() == StatusCode::UNAUTHORIZED {
@@ -1344,6 +1366,24 @@ pub(crate) async fn context_layout(
                     context_in_env: true,
                     ..p
                 }
+            }))
+        }
+        // `files` under `/assessment_questions/:id`: a context with no
+        // tabs, crumbs or time zone
+        Some(("AssessmentQuestion", id)) => {
+            let pool = req.ctx.app.db.default_pool();
+            let name = canvas_db::files_store::assessment_question_name(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+            let current = serde_json::json!({
+                "id": id.to_string(),
+                "name": name,
+                "type": "AssessmentQuestion",
+                "url": format!("{}/assessment_questions/{id}", shell.base_url),
+            });
+            Some(Box::new(move |p: crate::page::Page| crate::page::Page {
+                user_current_context: Some(current),
+                context_asset: Some(format!("assessment_question_{id}")),
+                context_in_env: true,
+                ..p
             }))
         }
         Some((kind, _)) => return Err(unknown_context_kind(kind)),

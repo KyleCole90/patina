@@ -175,6 +175,13 @@ pub struct Rows {
     pub syllabus_versioning_enabled: HashMap<i64, bool>,
     /// Default shard id (`switchman_shards.id WHERE "default"`), or 0 when single-shard.
     pub default_shard_id: i64,
+    /// Loaded users with a `fake_student` preference and a `StudentViewEnrollment`
+    /// (`User#fake_student?`); `fake_students_loaded` says `load` filled it.
+    pub fake_students: HashSet<i64>,
+    pub fake_students_loaded: bool,
+    /// `HostUrl.default_host`, when the caller knows it: `avatar_url_for_user`
+    /// rewrites a thumbnail stored on that host (`Account.find_by_domain`).
+    pub default_host: Option<String>,
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -316,6 +323,16 @@ impl Rows {
         for u in db::users(pool, &user_ids).await? {
             rows.users.insert(u.id, u);
         }
+        let fake: Vec<i64> = rows
+            .users
+            .values()
+            .filter(|u| canvas_policy::facts::Settings::parse(u.preferences.as_deref()).truthy("fake_student"))
+            .map(|u| u.id)
+            .collect();
+        if !fake.is_empty() {
+            rows.fake_students = db::student_view_users(pool, &fake).await?.into_iter().collect();
+        }
+        rows.fake_students_loaded = true;
         let logins = db::pseudonyms(pool, &user_ids).await?;
         let extra = uniq(
             rows.enrollment_sis

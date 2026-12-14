@@ -70,7 +70,26 @@ fn ids<T: Copy>(v: impl IntoIterator<Item = T>, raw: impl Fn(T) -> i64) -> Vec<i
 
 pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     let mut f = Facts::default();
-    let users = ids(scope.users.iter().copied(), |u| u.0);
+    let mut users = ids(scope.users.iter().copied(), |u| u.0);
+    // `User#active_merged_into_user`: the first user down a merged user's
+    // `merged_into_user` chain (20 at most) with account associations
+    let merged: Vec<(i64, i64)> = sqlx::query_as(
+        "WITH RECURSIVE chain(root, id, depth) AS (
+             SELECT u.id, u.merged_into_user_id, 1 FROM public.users u
+             WHERE u.id = ANY($1) AND u.merged_into_user_id IS NOT NULL
+             UNION ALL
+             SELECT c.root, u.merged_into_user_id, c.depth + 1 FROM chain c JOIN public.users u ON u.id = c.id
+             WHERE u.merged_into_user_id IS NOT NULL AND c.depth < 20
+         )
+         SELECT DISTINCT ON (root) root, id FROM chain
+         WHERE EXISTS (SELECT 1 FROM public.user_account_associations a WHERE a.user_id = chain.id)
+         ORDER BY root, depth",
+    )
+    .bind(&users)
+    .fetch_all(pool)
+    .await?;
+    let merged_into: std::collections::HashMap<i64, i64> = merged.iter().copied().collect();
+    users = ids(users.iter().copied().chain(merged.iter().map(|m| m.1)), |u| u);
     let setting = |name: &'static str| {
         sqlx::query_scalar::<_, String>("SELECT value FROM public.settings WHERE name = $1")
             .bind(name)
@@ -108,6 +127,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
                 id: UserId(id),
                 deleted: state == "deleted",
                 fake_student_pref: prefs.truthy("fake_student"),
+                active_merged_into: merged_into.get(&id).copied().map(UserId),
             },
         );
     }

@@ -106,6 +106,13 @@ pub(crate) fn note_context(class: &str, id: i64) {
     let _ = STATE.try_with(|s| s.borrow_mut().context = Some(format!("t={class};i={id};")));
 }
 
+/// `api_attachment_preflight`'s `as` meta header (auto-submitted), added
+/// after the action's, then `@context`.
+pub(crate) fn note_preflight_context(submit_assignment: bool, class: &str, id: i64) {
+    let r#as = u8::from(submit_assignment);
+    let _ = STATE.try_with(|s| s.borrow_mut().context = Some(format!("as={as};t={class};i={id};")));
+}
+
 /// Overrides the report's `inst.team` (e.g. from a GraphQL mutation file).
 pub(crate) fn note_team(team: &'static str) {
     let _ = STATE.try_with(|s| s.borrow_mut().team = Some(team));

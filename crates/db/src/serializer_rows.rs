@@ -26,6 +26,17 @@ pub struct User {
     pub has_past_lti_ids: bool,
 }
 
+/// `User#fake_student?`'s `enrollments.where(type: "StudentViewEnrollment").exists?`
+/// for each id (any workflow state).
+pub async fn student_view_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM enrollments WHERE type = 'StudentViewEnrollment' AND user_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn users(pool: &PgPool, ids: &[i64]) -> Result<Vec<User>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, sortable_name, short_name, created_at, workflow_state, merged_into_user_id,

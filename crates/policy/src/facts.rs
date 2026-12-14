@@ -257,6 +257,8 @@ pub struct User {
     /// `preferences[:fake_student]`; `fake_student?` also needs a
     /// StudentViewEnrollment.
     pub fake_student_pref: bool,
+    /// `User#active_merged_into_user` (loaded into the facts too).
+    pub active_merged_into: Option<UserId>,
 }
 
 #[derive(Clone, Debug)]

@@ -13,13 +13,17 @@ pub struct CurrentGroup {
 
 /// `User#current_groups`: Rails' query word for word, with no `ORDER BY`,
 /// so Postgres returns the rows in the order Rails gets them.
-pub async fn current_groups(pool: &PgPool, user_id: i64) -> Result<Vec<CurrentGroup>, sqlx::Error> {
-    let rows = sqlx::query(
-        r#"SELECT "groups".* FROM "public"."groups" INNER JOIN "public"."group_memberships" ON "groups"."id" = "group_memberships"."group_id" WHERE "group_memberships"."user_id" = $1 AND "groups"."non_collaborative" = FALSE AND (group_memberships.workflow_state = 'accepted' AND groups.workflow_state <> 'deleted') AND (groups.workflow_state <> 'deleted')"#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
+/// `only`: `only_contexts`' group ids (`where(id: group_ids)`).
+pub async fn current_groups(pool: &PgPool, user_id: i64, only: Option<&[i64]>) -> Result<Vec<CurrentGroup>, sqlx::Error> {
+    let filter = if only.is_some() { r#" AND "groups"."id" = ANY($2)"# } else { "" };
+    let sql = format!(
+        r#"SELECT "groups".* FROM "public"."groups" INNER JOIN "public"."group_memberships" ON "groups"."id" = "group_memberships"."group_id" WHERE "group_memberships"."user_id" = $1 AND "groups"."non_collaborative" = FALSE AND (group_memberships.workflow_state = 'accepted' AND groups.workflow_state <> 'deleted') AND (groups.workflow_state <> 'deleted'){filter}"#
+    );
+    let q = sqlx::query(&sql).bind(user_id);
+    let rows = match only {
+        Some(ids) => q.bind(ids).fetch_all(pool).await?,
+        None => q.fetch_all(pool).await?,
+    };
     rows.iter()
         .map(|r| {
             Ok(CurrentGroup {

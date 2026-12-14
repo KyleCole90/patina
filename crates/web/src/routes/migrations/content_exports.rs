@@ -288,8 +288,8 @@ pub(super) async fn serialize_content_exports(
                             &opts,
                         )
                     })
-                    .await?
-                    .map_err(|u| Fallback(u.0))?;
+                    .await?;
+                let att_val = super::export_attachment_json(att_val);
                 obj.insert("attachment".into(), Value::Object(att_val));
             }
         }

@@ -262,7 +262,7 @@ fn mime(path: &str, json: bool, accept: Option<&str>) -> Y {
     // a registered path extension decides the format before Accept
     request_mime(if path.ends_with(".atom") {
         "atom"
-    } else if accept.is_some_and(|a| a.starts_with("text/plain")) {
+    } else if path.ends_with(".txt") || accept.is_some_and(|a| a.starts_with("text/plain")) {
         "text"
     } else if !json && accept.map(str::trim) == Some("*/*") {
         "*/*"
@@ -764,7 +764,7 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
         _ => (raw, None),
     };
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let mut best: Option<(usize, Vec<(String, String)>, &str)> = None;
+    let mut best: Option<(usize, Vec<(String, String)>, &str, bool)> = None;
     for line in TABLES.iter().flat_map(|t| t.lines().skip(1)) {
         let mut cols = line.split('\t');
         let (Some(m), Some(pat), Some(ca)) = (cols.next(), cols.next(), cols.next()) else { continue };
@@ -772,10 +772,23 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
         if m != method || pat.contains('(') {
             continue;
         }
-        let psegs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        let mut psegs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
         let mut binds = Vec::new();
         let mut literals = 0;
-        let mut ok = psegs.len() == segs.len();
+        // a trailing `*glob` takes the rest of the path, extension and all
+        let glob = psegs.last().and_then(|p| p.strip_prefix('*'));
+        let mut ok = match glob {
+            Some(name) => {
+                psegs.pop();
+                let raw_segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+                let fits = raw_segs.len() > psegs.len();
+                if fits {
+                    binds.push((name.to_string(), raw_segs[psegs.len()..].join("/")));
+                }
+                fits
+            }
+            None => psegs.len() == segs.len(),
+        };
         for (p, s) in psegs.iter().zip(&segs) {
             if !ok {
                 break;
@@ -798,11 +811,15 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
         if ok && ca == "jobs_v2#list" && !segs.last().is_some_and(|s| crate::route_actions::jobs_list_segment(s)) {
             continue;
         }
-        if ok && best.as_ref().is_none_or(|(l, _, _)| literals > *l) {
-            best = Some((literals, binds, ca));
+        if ok && best.as_ref().is_none_or(|(l, _, _, _)| literals > *l) {
+            // the glob's bind goes last, after the segments before it
+            if glob.is_some() {
+                binds.rotate_left(1);
+            }
+            best = Some((literals, binds, ca, glob.is_some()));
         }
     }
-    let Some((_, binds, ca)) = best else { return vec![] };
+    let Some((_, binds, ca, globbed)) = best else { return vec![] };
     let (controller, action) = ca.split_once('#').unwrap_or((ca, ""));
     let mut out = Vec::new();
     // `ApiRouteSet`'s `format: :json` default; `/api/graphql` is routed
@@ -822,7 +839,7 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     out.push(("action".into(), action.into()));
     // Journey splits before decoding. A literal + in a path is not a space.
     out.extend(binds.into_iter().map(|(key, value)| (key, crate::activity::percent_decode(&value))));
-    if let (false, Some(ext)) = (api, suffix) {
+    if let (false, false, Some(ext)) = (api, globbed, suffix) {
         out.push(("format".into(), ext.into()));
     }
     out

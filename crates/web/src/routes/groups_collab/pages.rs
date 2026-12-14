@@ -1631,7 +1631,20 @@ pub(crate) async fn render_unauthorized_in_user_with_math(
             },
         })
     });
+    // `CONTEXT_TIMEZONE`: `@context.time_zone`, when the user set one
+    let pool = req.ctx.app.db.default_pool();
+    let zone = canvas_db::users::profile(pool, uid)
+        .await?
+        .and_then(|u| u.time_zone)
+        .as_deref()
+        .and_then(crate::time_parse::known_zone);
+    if let Some(z) = &zone {
+        crate::page::layout::preflight_zone(&z.iana)?;
+    }
     let wrap = Box::new(move |mut p: Page| {
+        if let Some(z) = zone {
+            p.env.insert("CONTEXT_TIMEZONE".into(), serde_json::json!(z.iana));
+        }
         p.legacy_math |= legacy_math;
         p.user_current_context = current_context;
         p.context_features = Some([false, false]);

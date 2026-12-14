@@ -170,11 +170,23 @@ async fn react_files(State(app): State<AppState>, Path(raw): Path<String>, req: 
 
 /// `render_unauthorized_action` with the question as `@context`: the login
 /// page for nobody; the 401 page renders in the question's context.
-fn question_refusal(call: &Call, _aq: i64) -> Outcome {
+fn question_refusal(call: &Call, aq: i64) -> Outcome {
     if call.ctx.login.is_none() {
         return Err(Fallback::unauthorized_at(ErrorAt { no_context: true, login_no_store: true, ..ErrorAt::default() }));
     }
-    Err(Fallback("files 401 page in an assessment question"))
+    Err(Fallback::unauthorized_at(ErrorAt { js_env_from_view: true, ..in_question(aq) }))
+}
+
+/// `@context` is the question, under the controller's `active_tab`.
+fn in_question(aq: i64) -> ErrorAt {
+    ErrorAt { ctx: Some(("AssessmentQuestion", aq)), tab: Some("files"), ..ErrorAt::default() }
+}
+
+/// A question has no folders: `@context.folders` raises before `respond_to`.
+fn no_folders(aq: i64) -> Fallback {
+    crate::after_write::note_error_at(ErrorAt { before_format: true, ..in_question(aq) });
+    crate::after_write::note_context("AssessmentQuestion", aq);
+    Fallback::raised("NoMethodError", "undefined method 'folders' for an instance of AssessmentQuestion".into())
 }
 
 /// `quota`: `require_user`, `require_context`, then `authorized_action`
@@ -202,14 +214,16 @@ async fn reorder(State(app): State<AppState>, Path(raw): Path<String>, req: Requ
         if let Some(res) = require_user(&call, json) {
             return res;
         }
-        require_context(&call, kind, &raw).await?;
-        Err(Fallback("files#reorder NoMethodError in an assessment question"))
+        let aq = require_context(&call, kind, &raw).await?;
+        Err(no_folders(aq))
     })
     .await
 }
 
-/// `update`: `require_user`, `require_context`, then
-/// `@context.attachments.find(params[:id])`.
+/// `update`: `require_user`, `require_context`,
+/// `@context.attachments.find(params[:id])`, then `@context.folders` for a
+/// `folder_id`, or `authorized_action(@attachment, :update)`, which a
+/// question's file never grants.
 async fn update(State(app): State<AppState>, Path((raw, raw_file)): Path<(String, String)>, req: Request, kind: Kind) -> Response {
     let json = is_json(&req);
     api::serve(app, req, move |call| async move {
@@ -220,8 +234,25 @@ async fn update(State(app): State<AppState>, Path((raw, raw_file)): Path<(String
         let id = parse_numeric_id(&raw_file)?;
         let pool = call.ctx.app.db.default_pool();
         match fdb::attachment_or_replacement(pool, "AssessmentQuestion", aq, id).await? {
-            Some(_) => Err(Fallback("files#update in an assessment question")),
-            None => Err(not_found()),
+            Some(_) => {
+                let folder_id = super::w16_b2_more::attachment_hash(&call)
+                    .map_err(|f| {
+                        crate::after_write::note_error_at(ErrorAt { before_format: true, ..in_question(aq) });
+                        crate::after_write::note_context("AssessmentQuestion", aq);
+                        f
+                    })?
+                    .and_then(|h| h.get("folder_id"))
+                    .filter(|v| !matches!(v, crate::api::Param::Null));
+                if folder_id.is_some() {
+                    return Err(no_folders(aq));
+                }
+                if json {
+                    return super::web_refuse(&call, true, Default::default());
+                }
+                question_refusal(&call, aq)
+            }
+            // `@context.attachments.find` raises after `get_context`
+            None => Err(Fallback::not_found_at(in_question(aq))),
         }
     })
     .await
@@ -256,10 +287,13 @@ async fn show_relative(
         return crate::proxy::forward_parts(&app, parts, body, "files download.:type or file_preview outside a files context").await;
     }
     api::serve(app, req, move |call| async move {
-        if kind == Kind::Nil || question(&call, &raw).await?.is_none() {
+        let Some(aq) = (if kind == Kind::Nil { None } else { question(&call, &raw).await? }) else {
             return Err(not_found_in_tab());
-        }
-        Err(Fallback("files#show_relative in an assessment question"))
+        };
+        // a question's file has no folder (`infer_folder` skips a context
+        // without folders), so its paths never match and the folder lookup
+        // raises
+        Err(no_folders(aq))
     })
     .await
 }

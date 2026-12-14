@@ -259,7 +259,8 @@ impl<'a> Policy<'a> {
     }
 
     /// `User#check_accounts`: try `test` on the user's associated accounts,
-    /// else their login accounts, else `User#account`.
+    /// else the active user they were merged into, else their login
+    /// accounts, else `User#account`.
     fn check_accounts(&self, target: &User, test: impl Fn(AccountId) -> bool) -> bool {
         if self.fake_student(target.id) {
             return test(self.home_account(target.id));
@@ -271,6 +272,12 @@ impl<'a> Policy<'a> {
             .filter(|(u, _, _)| *u == target.id)
             .map(|&(_, a, _)| a)
             .collect();
+        if search.is_empty()
+            && let Some(merged) = target.active_merged_into.and_then(|m| self.facts.users.get(&m))
+            && merged.id != target.id
+        {
+            return self.check_accounts(merged, test);
+        }
         if search.is_empty() {
             search = self.pseudonyms_of(target.id).map(|p| p.account).collect();
         }

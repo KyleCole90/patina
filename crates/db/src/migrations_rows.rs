@@ -170,49 +170,6 @@ pub async fn folder_exists_in_context(
     .await
 }
 
-/// Ensures at least one active root folder exists for `context` (`Folder.root_folders(context)`).
-// write-safety: a lazy find-or-create; Rails' rerun finds the row
-pub async fn ensure_root_folder(
-    pool: &PgPool,
-    context_type: &str,
-    context_id: i64,
-    root_account_id: Option<i64>,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM folders \
-         WHERE context_type = $1 AND context_id = $2 \
-           AND parent_folder_id IS NULL AND workflow_state <> 'deleted')",
-    )
-    .bind(context_type)
-    .bind(context_id)
-    .fetch_one(pool)
-    .await?;
-    if exists {
-        return Ok(());
-    }
-    let name = match context_type {
-        "Course" => "course files",
-        "User" => "my files",
-        "Group" => "group files",
-        "Account" => "account files",
-        _ => "files",
-    };
-    sqlx::query(
-        "INSERT INTO folders (name, full_name, context_type, context_id, parent_folder_id, \
-         workflow_state, created_at, updated_at, locked, position, root_account_id) \
-         VALUES ($1, $1, $2, $3, NULL, 'visible', $4, $4, false, 1, $5)",
-    )
-    .bind(name)
-    .bind(context_type)
-    .bind(context_id)
-    .bind(now)
-    .bind(root_account_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 pub async fn find_progress_by_contexts(
     pool: &PgPool,
     context_type: &str,

@@ -94,34 +94,46 @@ pub(super) async fn render(
         now: Some(now),
     };
     let arows = AttachmentRows::load(pool, &need, domain_root.0).await?;
-    let facts = &perm.facts;
     let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
-    let body = perm
-        .flags
-        .settle(&perm.env, |features| {
-            let p = Policy::new(facts, features, now);
-            attachment_json(
-                &p,
-                &arows,
-                viewer,
-                domain_root.0,
-                &call.origin,
-                att.id,
-                &AttachmentUrlOpts {
-                    verifier,
-                    location: None,
-                },
-                &AttachmentOpts {
-                    includes: &includes,
-                    in_app,
-                    encryption_key: enc_key,
-                    ..AttachmentOpts::default()
-                },
-            )
-        })
-        .await
-        .map_err(crate::api::raised::db_err)?
-        .map_err(|u| Fallback(u.0))?;
+    super::attachment_json_raises(&arows, att.id, viewer, &includes)?;
+    let mut retried = false;
+    let body = loop {
+        let facts = &perm.facts;
+        let r = perm
+            .flags
+            .settle(&perm.env, |features| {
+                let p = Policy::new(facts, features, now);
+                attachment_json(
+                    &p,
+                    &arows,
+                    viewer,
+                    domain_root.0,
+                    &call.origin,
+                    att.id,
+                    &AttachmentUrlOpts {
+                        verifier,
+                        location: None,
+                    },
+                    &AttachmentOpts {
+                        includes: &includes,
+                        in_app,
+                        encryption_key: enc_key,
+                        avatar_api_request: Some(call.ctx.api),
+                        ..AttachmentOpts::default()
+                    },
+                )
+            })
+            .await
+            .map_err(crate::api::raised::db_err)?;
+        match r {
+            Err(u) if u.0 == super::MODULE_GATED_ATTACHMENT && !retried => {
+                retried = true;
+                let locks = super::module_gate_locks(&call.ctx, &perm.facts, att.id, viewer).await?;
+                perm.facts.files.gated_tag_locks.extend(locks);
+            }
+            r => break r.map_err(super::attachment_json_unported)?,
+        }
+    };
 
     if let Some(u) = public_url {
         out.insert("public_url".into(), Value::String(u));
