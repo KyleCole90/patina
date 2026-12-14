@@ -1168,6 +1168,11 @@ impl serde_json::ser::Formatter for RailsJson {
         let precision = (15 - exponent) as usize;
         let decimal = format!("{value:.precision$}");
         let digits = if precision == 0 { &decimal } else { decimal.trim_end_matches('0').trim_end_matches('.') };
+        // `oj_dump_float_printf`: a 16-digit print of 17+ characters ending in
+        // 0001 or 9999 is a round-off, so Oj prints `Float#to_s` (shortest) instead
+        if digits.len() >= 17 && (digits.ends_with("0001") || digits.ends_with("9999")) {
+            return write!(writer, "{value}");
+        }
         writer.write_all(digits.as_bytes())
     }
 }
@@ -1272,6 +1277,8 @@ mod tests {
     fn json_matches_oj_for_notification_preferences() {
         assert_eq!(json_for_html(&json!([1e-5, 1e18, 1e19, 1.25, 1e-4, -0.0, 0.12345678901234568])),
                    "[1e-05,1000000000000000000.0,1e+19,1.25,0.0001,0.0,0.1234567890123457]");
+        // the round-off check: 0.94 prints 0.9399999999999999 at 16 digits
+        assert_eq!(json_for_html(&json!([0.94, 0.1 + 0.7, 0.1 + 0.2])), "[0.94,0.7999999999999999,0.3]");
     }
 
     #[test]

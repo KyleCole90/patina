@@ -4562,7 +4562,7 @@ fn render_launch_iframe_inner<K: AsRef<str>, V: AsRef<str>>(
         None => ("tool_content".to_string(), "tool_form".to_string()),
     };
     html.push_str(&format!(
-        r#"<div class="tool_content_wrapper {cls}" data-tool-wrapper-id="{pmt}"{hattr}>
+        r#"<div class="tool_content_wrapper {cls}" data-tool-wrapper-id="{pmt}"{hattr} >
   <form action="{action}" class="hide" method="POST" target="{target}" id="{fid}" data-tool-launch-type="{ltype}" data-tool-id="{aid}" data-tool-path="{rpath}" data-message-type="{mtype}">
 "#,
         cls = custom_cls,
