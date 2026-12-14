@@ -2,11 +2,11 @@
 # (rust/scripts/w24-auth-routes/idp.py). One root per client: basic auth,
 # post auth with an unknown_user_url, and userinfo by email.
 IDP = "http://w24-idp-1:8080"
-def oidc_root(name, client_id, secret, **settings)
+def oidc_root(name, client_id, secret, token_host: IDP, **settings)
   a = Account.create!(name:)
   a.authentication_providers.create!(auth_type: "canvas")
   aac = AuthenticationProvider::OpenIDConnect.create!(account: a, client_id:, client_secret: secret,
-                                                       authorize_url: "#{IDP}/authorize", token_url: "#{IDP}/token",
+                                                       authorize_url: "#{IDP}/authorize", token_url: "#{token_host}/token",
                                                        issuer: IDP, **settings)
   [a, aac]
 end
@@ -32,4 +32,9 @@ proot.save!
 oidc_user(proot, paac, "oidc.user")
 uroot, uaac = oidc_root("Oidc Userinfo Root", "oidc-u", "uek", login_attribute: "email", userinfo_endpoint: "#{IDP}/userinfo")
 oidc_user(uroot, uaac, "oidc.mail@example.com")
+# cp24: JIT provisioning, with the IdP reachable (Rails' answer) and not
+jroot, = oidc_root("Oidc Jit Root", "oidc-c", "sek", token_endpoint_auth_method: "client_secret_basic", jit_provisioning: true)
+droot, = oidc_root("Oidc Jit Dead Root", "oidc-c", "sek", token_endpoint_auth_method: "client_secret_basic", jit_provisioning: true,
+                   token_host: "http://no-such-idp.invalid:8080")
+ids.merge!(jroot: jroot.id, droot: droot.id)
 ids.merge!(oroot: oroot.id, oaac: oaac.id, proot: proot.id, paac: paac.id, uroot: uroot.id, uaac: uaac.id)

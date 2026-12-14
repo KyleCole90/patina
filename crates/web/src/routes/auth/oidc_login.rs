@@ -45,10 +45,19 @@ enum Failed {
     Unknown(String),
 }
 
-/// What reaches the controller before the code is spent: Rails' answer
-/// needs more than this port has (provisioning, federated attributes,
-/// a JWKS to check an RSA signature).
-pub(super) fn unported(aac: &AuthProviderRow, settings: &Value) -> Option<Fallback> {
+/// A token request this port can't send, checked before the code is spent.
+pub(super) fn unported_exchange(settings: &Value) -> Option<Fallback> {
+    if settings.get("token_endpoint_auth_method").is_some_and(|m| !m.is_null() && !matches!(m.as_str(), Some("client_secret_basic" | "client_secret_post"))) {
+        return Some(Fallback("oidc token_endpoint_auth_method"));
+    }
+    None
+}
+
+/// What a successful exchange would need that this port lacks
+/// (provisioning, federated attributes, a JWKS to check an RSA
+/// signature). Checked before the code is spent, but none of it matters
+/// when the exchange fails to connect.
+pub(super) fn unported_after_exchange(aac: &AuthProviderRow, settings: &Value) -> Option<Fallback> {
     if aac.jit_provisioning {
         return Some(Fallback("oidc jit provisioning"));
     }
@@ -58,9 +67,6 @@ pub(super) fn unported(aac: &AuthProviderRow, settings: &Value) -> Option<Fallba
     let present = |k: &str| settings.get(k).is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
     if present("jwks") || present("jwks_uri") {
         return Some(Fallback("oidc jwks"));
-    }
-    if settings.get("token_endpoint_auth_method").is_some_and(|m| !m.is_null() && !matches!(m.as_str(), Some("client_secret_basic" | "client_secret_post"))) {
-        return Some(Fallback("oidc token_endpoint_auth_method"));
     }
     None
 }

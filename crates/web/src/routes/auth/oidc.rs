@@ -608,8 +608,19 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
     }
 
     let settings: Value = serde_json::from_str(&aac.settings).map_err(|_| Fallback("oidc settings json"))?;
-    if let Some(f) = super::oidc_login::unported(&aac, &settings) {
+    if let Some(f) = super::oidc_login::unported_exchange(&settings) {
         return Err(f);
+    }
+    if let Some(f) = super::oidc_login::unported_after_exchange(&aac, &settings) {
+        // an IdP that can't be reached fails `get_token` with the
+        // ConnectionError `finish` answers, and spends no code
+        let unreachable = match token_endpoint(aac.auth_base.as_deref()) {
+            Some(ep) => connect_failure(&ep).await.is_some(),
+            None => false,
+        };
+        if !unreachable {
+            return Err(f);
+        }
     }
     let code = text("code")?.unwrap_or_default().to_string();
     super::oidc_login::finish(

@@ -670,6 +670,8 @@ def w24_oidc(s):
         "badsig", "expired", "err400", "err500text", "empty", "text200", "notoken", "garbage", "noid"]]
     out += [cb(f"oidc post {sc}", sc, root="proot") for sc in ["ok", "unknown", "nosub", "err400"]]
     out += [cb(f"oidc userinfo {sc}", sc, root="uroot") for sc in ["ok", "uinfo_other", "uinfo_500"]]
+    # cp24: JIT goes to Rails unless the token endpoint can't be reached
+    out += [cb("oidc jit unknown", "unknown", root="jroot"), cb("oidc jit unreachable", "ok", root="droot")]
     out += [
         Case("oidc ok then /courses", "/courses", root="oroot", pre=[Case("new", "/login/openid_connect", root="oroot"), Case("cb", callback("ok"), root="oroot")], write=True),
         Case("oidc sid then /courses", "/courses", root="oroot", pre=[Case("new", "/login/openid_connect", root="oroot"), Case("cb", callback("sid"), root="oroot")], write=True),
