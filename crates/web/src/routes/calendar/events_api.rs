@@ -1334,11 +1334,111 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
 // create
 // ============================================================================
 
+const CONF_KEY: &str = "calendar_event[web_conference]";
+
+/// The conference every event of one create shares: each event's save points
+/// at it and runs `sync_conference` (a new event's title and start count as
+/// changed). `before` keeps the invitees the first sync saw, which the
+/// response's cached association shows.
+struct ConfSync {
+    id: i64,
+    loaded: Option<crate::routes::groups_collab::conf_writes::Plugin>,
+    /// the object's context when this request moved it
+    moved_to: Option<crate::routes::groups_collab::conf_writes::EventCtx>,
+    /// the object's `users` when authorizing it loaded them (then each
+    /// participant added after), else `None`
+    users: Option<Vec<i64>>,
+    synced: bool,
+    built: bool,
+    before: Option<Vec<i64>>,
+}
+
+impl ConfSync {
+    /// A new event's sync: its title and start count as changed.
+    async fn sync(&mut self, call: &Call, row: &CalendarEventRow) -> Result<(), Fallback> {
+        let title = row.title.clone().unwrap_or_default();
+        let start = row.start_at.is_some().then_some(row.start_at);
+        self.sync_changes(call, Some(&title), start).await
+    }
+
+    async fn sync_changes(
+        &mut self,
+        call: &Call,
+        title: Option<&str>,
+        start: Option<Option<NaiveDateTime>>,
+    ) -> Result<(), Fallback> {
+        use crate::routes::groups_collab::conf_writes as cw;
+        if !self.synced && self.users.is_some() {
+            self.users = Some(cw::participant_ids(call, self.id).await.map_err(Fallback::after_write)?);
+        }
+        self.synced = true;
+        let before = cw::sync_event_conference_in(call, self.id, self.loaded, self.moved_to, title, start)
+            .await
+            .map_err(Fallback::after_write)?;
+        self.before.get_or_insert(before);
+        if let Some(users) = self.users.as_mut() {
+            for u in cw::participant_ids(call, self.id).await.map_err(Fallback::after_write)? {
+                if !users.contains(&u) {
+                    users.push(u);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `replace_child_events`' `cache_child_event_ranges!` reloads the parent:
+    /// its own sync sees no saved changes and the conference as its row loads,
+    /// and the response its invitees then.
+    async fn reload(&mut self, call: &Call) -> Result<(), Fallback> {
+        let (_, loaded) = crate::routes::groups_collab::conf_writes::attached_conference(call, self.id)
+            .await
+            .map_err(Fallback::after_write)?;
+        self.loaded = loaded;
+        self.moved_to = None;
+        self.users = None;
+        self.built = false;
+        self.before = None;
+        Ok(())
+    }
+
+    /// Points `row` at the conference and syncs it.
+    async fn attach(&mut self, call: &Call, mut row: CalendarEventRow) -> Result<CalendarEventRow, Fallback> {
+        cdb::set_calendar_event_web_conference(call.ctx.app.db.default_pool(), row.id, Some(self.id)).await?;
+        row.web_conference_id = Some(self.id);
+        self.sync(call, &row).await?;
+        Ok(row)
+    }
+}
+
+/// An event save's errors: the autosaved conference's (`web_conference.*`),
+/// the event's own, then `validate_conference_visibility`'s.
+pub(super) fn merge_conference_errors(
+    conference: &[(&'static str, &'static str, &'static str)],
+    event: Map<String, Value>,
+    visibility: Option<&'static str>,
+) -> Value {
+    let mut out = match crate::api::error::record_errors(conference) {
+        Value::Object(mut m) => match m.remove("errors") {
+            Some(Value::Object(e)) => e,
+            _ => Map::new(),
+        },
+        _ => Map::new(),
+    };
+    out.extend(event);
+    if let Some(msg) = visibility {
+        out.insert(
+            "web_conference_id".into(),
+            json!([{ "attribute": "web_conference_id", "message": msg, "type": msg }]),
+        );
+    }
+    json!({ "errors": Value::Object(out) })
+}
+
 /// True when `calendar_event[web_conference]` carries non-empty conference params.
 /// Rails `calendar_event_params` permits `web_conference: strong_anything` (a Hash) and
 /// `find_or_initialize_conference` returns `nil` when blank or non-Hash (e.g. `""` sent
 /// by the Calendar UI when no web conference is attached).
-fn has_nonempty_web_conference(params: &crate::api::Params) -> bool {
+pub(super) fn has_nonempty_web_conference(params: &crate::api::Params) -> bool {
     match params.value("calendar_event[web_conference]") {
         None | Some(crate::api::Param::Null) => false,
         Some(crate::api::Param::Str(s)) if s.trim().is_empty() => false,
@@ -1708,7 +1808,15 @@ pub(super) async fn replace_child_events(
 pub(crate) async fn find_event_conference(
     call: &Call,
 ) -> Result<Option<canvas_db::groups_collab_store::WebConferenceRow>, Fallback> {
-    let Some(Param::Hash(fields)) = call.params.value("calendar_event[web_conference]") else {
+    find_conference_param(call, "calendar_event[web_conference]").await
+}
+
+/// [`find_event_conference`] for the conference hash under `key`.
+pub(crate) async fn find_conference_param(
+    call: &Call,
+    key: &str,
+) -> Result<Option<canvas_db::groups_collab_store::WebConferenceRow>, Fallback> {
+    let Some(Param::Hash(fields)) = call.params.value(key) else {
         return Ok(None);
     };
     if let Some(raw) = fields.get("id").filter(|v| !matches!(v, Param::Null | Param::Bool(false))) {
@@ -1856,6 +1964,18 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             context_grants(p, ctx, Some(UserId(viewer_id)), right, None)
         })
         .await?;
+    // `find_or_initialize_conference` runs before the event's authorization
+    let conf_ctx = if has_nonempty_web_conference(&call.params) {
+        // `get_calendar_context` set `@context` (the error report's)
+        crate::after_write::note_context(ctx.context_type(), ctx.id());
+        let ec = crate::routes::groups_collab::conf_writes::event_ctx(&call, ctx.context_type(), ctx.id()).await?;
+        let present = |k: &str| call.params.get(k).is_some_and(|v| !v.trim().is_empty());
+        let dates = present("calendar_event[start_at]") || present("calendar_event[end_at]");
+        crate::routes::groups_collab::conf_writes::event_conference_pre_auth(&call, ec, CONF_KEY, dates, true).await?;
+        Some(ec)
+    } else {
+        None
+    };
     if !can_create {
         find_event_conference(&call).await?;
         return Ok(unauthorized(&call));
@@ -1953,30 +2073,38 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     } else {
         HashMap::new()
     };
-    // `find_or_initialize_conference`, then `authorize_user_for_conference`
-    // (before the save that validates event and conference together)
-    let conference = if has_nonempty_web_conference(&call.params) {
-        let ContextRef::Course(course_id) = ctx else {
-            return Err(Fallback("web_conference create outside a course"));
-        };
-        if rrule_param.is_some() || dup_count > 0 || child_specs.as_ref().is_some_and(|c| !c.is_empty()) {
-            return Err(Fallback("web_conference create for several events"));
-        }
-        use crate::routes::groups_collab::conf_writes::{self as cw, EventConference};
-        match cw::prepare_event_conference(&call, course_id, base_start, base_end).await? {
-            EventConference::Detach => None,
-            EventConference::Respond(res) if res.status() == StatusCode::UNAUTHORIZED => return Ok(res),
-            EventConference::Respond(_) if !val_errors.is_empty() => {
-                return Err(Fallback("web_conference and event validation errors"));
+    // `find_or_initialize_conference`, then (for every event built)
+    // `authorize_user_for_conference`, before the saves that validate event
+    // and conference together
+    // `create_event_series` passes the found conference object back through
+    // `find_or_initialize_conference`, which drops it (no `merge`): no series
+    // event gets one
+    let conf_ctx = conf_ctx.filter(|_| rrule_param.is_none());
+    if conf_ctx.is_some() && dup_count > 0 {
+        // each duplicate finds or builds its own conference, with
+        // `user_settings` replaced by its `scheduled_date`
+        return Err(Fallback("web_conference duplicates"));
+    }
+    let conference = match conf_ctx {
+        Some(ec) => {
+            use crate::routes::groups_collab::conf_writes::{self as cw, EventConference};
+            match cw::prepare_event_conference(&call, ec, CONF_KEY, base_start, base_end, None, None).await? {
+                EventConference::Detach => None,
+                EventConference::Respond(res) => return Ok(res),
+                EventConference::Invalid(errors) => {
+                    // the autosaved conference's errors come before the event's own
+                    return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, merge_conference_errors(&errors, val_errors, None))));
+                }
+                EventConference::Plan(plan) => {
+                    if let Some(msg) = plan.visibility_error {
+                        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, merge_conference_errors(&[], val_errors, Some(msg)))));
+                    }
+                    cw::event_conference_precheck(&call, ec).await?;
+                    Some(plan)
+                }
             }
-            EventConference::Respond(res) => return Ok(res),
-            EventConference::Plan(plan) => {
-                cw::event_conference_precheck(&call).await?;
-                Some(plan)
-            }
         }
-    } else {
-        None
+        None => None,
     };
     if !val_errors.is_empty() {
         return Ok(call.error(ApiError::Json(
@@ -2002,6 +2130,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let context_code = ctx.asset_string();
     let mut created: Vec<CalendarEventRow>;
+    let mut conf_sync: Option<ConfSync> = None;
 
     if let Some(ref rr_str) = rrule_param {
         // `create_event_series`: expand RRULE in `edited_tz` (which matches
@@ -2112,6 +2241,21 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             created.push(row);
         }
     } else {
+        // write-safety-reset: the series branch above is the other arm
+        // the event's save autosaves the conference (`belongs_to ..., autosave:
+        // true` saves it before the event row); a series has none
+        if let Some(plan) = &conference {
+            let id = crate::routes::groups_collab::conf_writes::save_event_conference(&call, plan).await?;
+            conf_sync = Some(ConfSync {
+                id,
+                loaded: plan.loaded(),
+                moved_to: plan.moved_to(),
+                users: Some(Vec::new()),
+                synced: false,
+                built: plan.is_new(),
+                before: None,
+            });
+        }
         let dup_interval = call
             .params
             .get("calendar_event[duplicate][interval]")
@@ -2224,6 +2368,14 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 },
             )
             .await?;
+            if let Some(cs) = conf_sync.as_mut() {
+                cdb::set_calendar_event_web_conference(pool, row.id, Some(cs.id)).await?;
+                row.web_conference_id = Some(cs.id);
+                // children (`replace_child_events`) save before the parent's `sync_conference`
+                if !child_specs.as_ref().is_some_and(|c| !c.is_empty()) {
+                    cs.sync(&call, &row).await?;
+                }
+            }
             // `broadcast_notifications` runs in the event's after_save
             if let Some(b) = &new_event {
                 b.send(&call, &row, now).await.map_err(Fallback::after_write)?;
@@ -2253,6 +2405,16 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 )
                 .await.map_err(Fallback::after_write)?;
                 row = reloaded;
+                // each child copies the parent's `web_conference` and syncs it
+                // after it saves, then the parent's own `sync_conference`
+                if let Some(cs) = conf_sync.as_mut() {
+                    for child in &inserted_children {
+                        cdb::set_calendar_event_web_conference(pool, child.id, Some(cs.id)).await?;
+                        cs.sync(&call, child).await?;
+                    }
+                    cs.reload(&call).await?;
+                    cs.sync_changes(&call, None, None).await?;
+                }
                 child_callbacks.apply(&call, &inserted_children, &[]).await?;
             }
             created.push(row);
@@ -2260,20 +2422,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     }
     cdb::touch_context(pool, ctx.context_type(), ctx.id(), now).await?;
 
-    let mut original = created.remove(0);
-    let mut conference_patch: Option<(bool, Vec<i64>)> = None;
-    // the autosaved conference, then `sync_conference` (a new event's title
-    // and start count as changed)
-    if let Some(plan) = &conference {
-        use crate::routes::groups_collab::conf_writes as cw;
-        let conf_id = cw::save_event_conference(&call, plan).await.map_err(Fallback::after_write)?;
-        cdb::set_calendar_event_web_conference(pool, original.id, Some(conf_id)).await?;
-        original.web_conference_id = Some(conf_id);
-        let title = original.title.clone().unwrap_or_default();
-        let start = original.start_at.is_some().then_some(original.start_at);
-        let before = cw::sync_event_conference(&call, conf_id, plan.is_new(), Some(&title), start).await.map_err(crate::api::Fallback::after_write)?;
-        conference_patch = Some((plan.is_new(), before));
-    }
+    let original = created.remove(0);
+    let conference_patch = conf_sync.map(|cs| (cs.built, cs.before.unwrap_or_default(), cs.moved_to, cs.users));
     let includes = compute_includes(&call, Some(&["web_conference", "series_natural_language"]));
     let excludes = param_strings(&call.params, "excludes");
     let mut all_for_render = vec![original.clone()];
@@ -2301,8 +2451,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         })
         .await??;
     let mut body = body;
-    if let Some((built, before)) = &conference_patch {
-        crate::routes::groups_collab::conf_writes::patch_event_conference_json(&mut body, *built, before);
+    if let Some((built, before, moved_to, users)) = &conference_patch {
+        crate::routes::groups_collab::conf_writes::patch_event_conference_json(&mut body, *built, before, *moved_to, users.as_deref());
     }
     Ok(call.enc.render(StatusCode::CREATED, body))
 }
@@ -2645,27 +2795,6 @@ async fn event_context_root(pool: &canvas_db::PgPool, ctx: ContextRef) -> Result
     })
 }
 
-/// The shared conference writer handles one course event. Guard
-/// before either controller writes the event or a conference.
-pub(super) async fn check_conference_update(call: &Call, event: &CalendarEventRow) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let moving = call
-        .params
-        .get("calendar_event[context_code]")
-        .is_some_and(|c| Some(c) != event.context_code.as_deref());
-    if event.context_type != "Course"
-        || event.series_uuid.is_some()
-        || event.parent_calendar_event_id.is_some()
-        || call.params.get("calendar_event[rrule]").is_some_and(|r| !r.trim().is_empty())
-        || call.params.has("calendar_event[child_event_data]")
-        || moving
-        || !cdb::calendar_events_by_parent_ids(pool, &[event.id]).await?.is_empty()
-    {
-        return Err(Fallback("web_conference calendar_event update"));
-    }
-    Ok(())
-}
-
 async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -2740,8 +2869,11 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     // and an empty rrule) with every edit
     let conference_param = call.params.value("calendar_event[web_conference]").is_some()
         && (has_nonempty_web_conference(&call.params) || event.web_conference_id.is_some());
-    if conference_param || event.web_conference_id.is_some() {
-        check_conference_update(&call, &event).await?;
+    // `update_from_series` saves every event of the series
+    let series = event.series_uuid.is_some()
+        || call.params.get("calendar_event[rrule]").is_some_and(|r| !r.trim().is_empty());
+    if series && (conference_param || event.web_conference_id.is_some()) {
+        return Err(Fallback("web_conference series event update"));
     }
     let orig_event = event.clone();
     let (orig_title, orig_start) = (event.title.clone(), event.start_at);
@@ -2895,9 +3027,10 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         event.effective_context_code = Some(codes.join(","));
     }
 
-    // `find_or_initialize_conference(@event.context, ...)` and `authorize_user_for_conference`
+    // `find_or_initialize_conference(@event.context, ...)` and
+    // `authorize_user_for_conference`, in the (moved) event's context
     use crate::routes::groups_collab::conf_writes::{self as cw, EventConference};
-    let mut conference_invalid: Option<Response> = None;
+    let mut conference_errors: Option<(Vec<(&'static str, &'static str, &'static str)>, Option<&'static str>)> = None;
     let conference: Option<EventConference> = if conference_param {
         let parse = |name: &str| -> Result<Option<NaiveDateTime>, Fallback> {
             match call.params.get(name).filter(|s| !s.is_empty()) {
@@ -2906,10 +3039,15 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             }
         };
         let (s0, e0) = (parse("calendar_event[start_at]")?, parse("calendar_event[end_at]")?);
-        match cw::prepare_event_conference(&call, event.context_id, s0, e0).await? {
-            EventConference::Respond(res) if res.status() == StatusCode::UNAUTHORIZED => return Ok(res),
-            EventConference::Respond(res) => {
-                conference_invalid = Some(res);
+        let ec = cw::event_ctx(&call, &event.context_type, event.context_id).await?;
+        match cw::prepare_event_conference(&call, ec, CONF_KEY, s0, e0, orig_event.web_conference_id, Some(raw_id.as_str())).await? {
+            EventConference::Respond(res) => return Ok(res),
+            EventConference::Invalid(errors) => {
+                conference_errors = Some((errors, None));
+                None
+            }
+            EventConference::Plan(plan) if plan.visibility_error.is_some() => {
+                conference_errors = Some((Vec::new(), plan.visibility_error));
                 None
             }
             other => Some(other),
@@ -2917,13 +3055,26 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     } else {
         None
     };
-    let syncs = match &conference {
-        Some(EventConference::Plan(_)) => true,
-        Some(EventConference::Detach) => false,
-        _ => event.web_conference_id.is_some(),
+    // a child event's `populate_with_parent_event` (before_save, after the
+    // conference's autosave) assigns the parent's conference
+    let parent_conf: Option<Option<i64>> = event
+        .parent_calendar_event_id
+        .map(|pid| data.parent_events.get(&pid).and_then(|p| p.web_conference_id));
+    // the conference `sync_conference` saves: its context and loaded class
+    let attached = match parent_conf {
+        Some(Some(id)) => Some(cw::attached_conference(&call, id).await?),
+        Some(None) => None,
+        None => match &conference {
+            Some(EventConference::Plan(plan)) => Some((plan.conference_ctx(), plan.loaded())),
+            Some(_) => None,
+            None => match event.web_conference_id {
+                Some(id) => Some(cw::attached_conference(&call, id).await?),
+                None => None,
+            },
+        },
     };
-    if syncs {
-        cw::event_conference_precheck(&call).await?;
+    if let Some((ec, _)) = attached {
+        cw::event_conference_precheck(&call, ec).await?;
     }
 
     let remove_child_events = call.params.boolean("calendar_event[remove_child_events]");
@@ -3073,11 +3224,8 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     } else {
         HashMap::new()
     };
-    if let Some(res) = conference_invalid {
-        if !val_errors.is_empty() {
-            return Err(Fallback("web_conference and event validation errors"));
-        }
-        return Ok(res);
+    if let Some((errors, visibility)) = conference_errors {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, merge_conference_errors(&errors, val_errors, visibility))));
     }
     if !val_errors.is_empty() {
         return Ok(call.error(ApiError::Json(
@@ -3108,34 +3256,45 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     } else {
         event.clone()
     };
-    let mut conference_patch: Option<(bool, Vec<i64>)> = None;
-    // the autosave, the assignment of `web_conference`, then `sync_conference`
-    let title_change = (updated.title != orig_title).then(|| updated.title.clone().unwrap_or_default());
-    let start_change = (updated.start_at != orig_start).then_some(updated.start_at);
-    match &conference {
-        Some(EventConference::Detach) => {
-            cdb::set_calendar_event_web_conference(pool, updated.id, None).await?;
-            updated.web_conference_id = None;
-        }
+    // the autosave and the assignment of `web_conference`, then the after_saves:
+    // `replace_child_events` (each child copies the conference and syncs it),
+    // the event's own `sync_conference`, `sync_child_events`
+    // `users_loaded`: authorizing the param's conference loaded its `users`
+    let (fk, built, moved_to, users_loaded) = match &conference {
+        Some(EventConference::Detach) => (None, false, None, false),
         Some(EventConference::Plan(plan)) => {
             let conf_id = cw::save_event_conference(&call, plan).await.map_err(Fallback::after_write)?;
-            cdb::set_calendar_event_web_conference(pool, updated.id, Some(conf_id)).await?;
-            updated.web_conference_id = Some(conf_id);
-            let before = cw::sync_event_conference(&call, conf_id, plan.is_new(), title_change.as_deref(), start_change).await.map_err(crate::api::Fallback::after_write)?;
-            conference_patch = Some((plan.is_new(), before));
+            (Some(conf_id), plan.is_new(), plan.moved_to(), true)
         }
-        _ => {
-            if let Some(conf_id) = updated.web_conference_id {
-                let before = cw::sync_event_conference(&call, conf_id, false, title_change.as_deref(), start_change).await.map_err(crate::api::Fallback::after_write)?;
-                conference_patch = Some((false, before));
-            }
-        }
+        _ => (updated.web_conference_id, false, None, false),
+    };
+    let (fk, built, moved_to, users_loaded) = match parent_conf {
+        Some(parent) => (parent, false, None, false),
+        None => (fk, built, moved_to, users_loaded),
+    };
+    if fk != orig_event.web_conference_id {
+        cdb::set_calendar_event_web_conference(pool, updated.id, fk).await.map_err(Fallback::after_write)?;
     }
+    updated.web_conference_id = fk;
+    let mut conf_sync = match (fk, attached) {
+        (Some(id), Some((_, loaded))) => {
+            Some(ConfSync { id, loaded, moved_to, users: users_loaded.then(Vec::new), synced: false, built, before: None })
+        }
+        _ => None,
+    };
     if let Some(a) = &associations {
         a.apply(&crate::user_content::Req::from(&call), event.id).await?;
     }
-    cdb::sync_child_events_from_parent(pool, &updated).await?;
+    // `after_update :sync_child_events` runs before the after_saves
+    cdb::sync_child_events_from_parent(pool, &updated).await.map_err(Fallback::after_write)?;
+    let mut parent_reloaded = false;
     if let Some(ref specs) = child_specs {
+        let prior: HashMap<i64, CalendarEventRow> = cdb::calendar_events_by_parent_ids(pool, &[updated.id])
+            .await
+            .map_err(Fallback::after_write)?
+            .into_iter()
+            .map(|c| (c.id, c))
+            .collect();
         let (reloaded, inserted_children, updated_children) = replace_child_events(
             pool,
             &updated,
@@ -3147,7 +3306,33 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         )
         .await.map_err(Fallback::after_write)?;
         updated = reloaded;
+        if let Some(cs) = conf_sync.as_mut() {
+            for child in updated_children.iter().chain(&inserted_children) {
+                let before = prior.get(&child.id);
+                if before.and_then(|b| b.web_conference_id) != Some(cs.id) {
+                    cdb::set_calendar_event_web_conference(pool, child.id, Some(cs.id)).await?;
+                }
+                let title = child.title.clone().unwrap_or_default();
+                let title_change = before.is_none_or(|b| b.title != child.title).then_some(title.as_str());
+                let start_change = before.is_none_or(|b| b.start_at != child.start_at).then_some(child.start_at);
+                cs.sync_changes(&call, title_change, start_change).await?;
+                // an updated child's `sync_parent_event` reloads the parent
+                if before.is_some_and(|b| b.start_at != child.start_at || b.end_at != child.end_at) {
+                    cs.reload(&call).await?;
+                }
+            }
+            if !updated_children.is_empty() || !inserted_children.is_empty() {
+                cs.reload(&call).await?;
+                parent_reloaded = true;
+            }
+        }
         child_callbacks.apply(&call, &inserted_children, &updated_children).await?;
+    }
+    if let Some(cs) = conf_sync.as_mut() {
+        let title = updated.title.clone().unwrap_or_default();
+        let title_change = (updated.title != orig_title && !parent_reloaded).then_some(title.as_str());
+        let start_change = (updated.start_at != orig_start && !parent_reloaded).then_some(updated.start_at);
+        cs.sync_changes(&call, title_change, start_change).await?;
     }
     if let Some(pid) = updated.parent_calendar_event_id {
         if dates_changed {
@@ -3179,8 +3364,8 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         })
         .await??;
     let mut body = body;
-    if let Some((built, before)) = &conference_patch {
-        crate::routes::groups_collab::conf_writes::patch_event_conference_json(&mut body, *built, before);
+    if let Some(cs) = &conf_sync {
+        cw::patch_event_conference_json(&mut body, cs.built, cs.before.as_deref().unwrap_or_default(), cs.moved_to, cs.users.as_deref());
     }
     Ok(call.json(body))
 }

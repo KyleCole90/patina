@@ -96,44 +96,106 @@ pub(crate) async fn page_context(
     crate::page::error_pages::not_found_page(req, headers, None).await.map(Err)
 }
 
-/// WebConference.config checks plugin types first. Only search the
-/// context and its parents for conference placements if no plugin won.
+/// `WebConference.lti_types(context)` is non-empty: the site admin's
+/// `conference_selection_lti_placement` flag and a visible tool.
 pub(super) async fn conference_tool_configured(
     ctx: &crate::ctx::Ctx,
     kind: &str,
     id: i64,
 ) -> Result<bool, Fallback> {
+    Ok(!conference_selection_tools(ctx, kind, id, "en").await?.is_empty())
+}
+
+/// `WebConference.lti_tools(context)` when the site admin's
+/// `conference_selection_lti_placement` flag is on, else none:
+/// `Lti::ContextToolFinder.new(context, placements: :conference_selection)
+/// .all_tools_sorted_array`. Active tools in `contexts_to_search` (the group,
+/// its course, the account chain) with a `conference_selection` placement
+/// row, without 1.3 tools whose context controls make them unavailable,
+/// sorted by `[Canvas::ICU.collation_key(name), global_id]` in `locale`.
+pub(crate) async fn conference_selection_tools(
+    ctx: &crate::ctx::Ctx,
+    kind: &str,
+    id: i64,
+    locale: &str,
+) -> Result<Vec<canvas_db::lti_rows::ExternalToolRow>, Fallback> {
     use canvas_db::groups_collab_store as db;
     let pool = ctx.app.db.default_pool();
     let site_admin = crate::site_admin::id(ctx).await?;
-    let env = canvas_flags::Env {
-        pool,
-        registry: &ctx.app.flags,
-        site_admin_id: Some(site_admin),
-        domain_root_account_id: Some(ctx.domain_root_account.id),
-        local: ctx.app.test_mode,
-    };
-    let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(site_admin))
-        .await
-        .map_err(crate::routes::courses::flag_error)?;
-    let Some(t) = target else { return Ok(false) };
-    if !env.feature_enabled(&t, "conference_selection_lti_placement").await.map_err(crate::routes::courses::flag_error)? {
-        return Ok(false);
+    if !account_flag(ctx, site_admin, "conference_selection_lti_placement").await? {
+        return Ok(Vec::new());
     }
-    let (account, course) = if kind == "Group" {
-        let Some(g) = db::find_active_group(pool, id).await? else { return Ok(false) };
-        (g.account_id, (g.context_type == "Course").then_some(g.context_id))
-    } else {
-        let Some(c) = db::find_course(pool, id).await? else { return Ok(false) };
-        (c.account_id, Some(id))
+    let (group, course, account) = match kind {
+        "Group" => {
+            let Some(g) = db::find_active_group(pool, id).await? else { return Ok(Vec::new()) };
+            (Some(id), (g.context_type == "Course").then_some(g.context_id), g.account_id)
+        }
+        "Account" => (None, None, id),
+        _ => {
+            let Some(c) = db::find_course(pool, id).await? else { return Ok(Vec::new()) };
+            (None, Some(id), c.account_id)
+        }
     };
     let chain = canvas_db::enrollments_store::account_chain_ids(pool, account).await?;
-    Ok(canvas_db::nav_tabs::active_tools(pool).await?.iter().any(|tool| {
-        tool.placements.iter().any(|p| p == "conference_selection")
-            && ((tool.context_type == kind && tool.context_id == id)
-                || (tool.context_type == "Course" && Some(tool.context_id) == course)
-                || (tool.context_type == "Account" && chain.contains(&tool.context_id)))
-    }))
+    // the chain ends at the root account
+    let Some(&root) = chain.last() else { return Ok(Vec::new()) };
+    let tools = canvas_db::lti_rows::list_active_tools_for_contexts(pool, course.as_slice(), &chain, group.as_slice()).await?;
+    let ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+    let placed: std::collections::HashSet<i64> = canvas_db::lti_rows::placements_for_tools(pool, &ids)
+        .await?
+        .into_iter()
+        .filter(|(_, p)| p == "conference_selection")
+        .map(|(t, _)| t)
+        .collect();
+    let mut tools: Vec<_> = tools.into_iter().filter(|t| placed.contains(&t.id)).collect();
+    if tools.iter().any(|t| t.lti_version != "1.1") && account_flag(ctx, root, "lti_registrations_next").await? {
+        let paths = crate::routes::lti::lti_apps::context_control_paths(&chain, course);
+        let available = canvas_db::lti_rows::context_control_available_deployment_ids(pool, &paths).await?;
+        tools.retain(|t| t.lti_version == "1.1" || available.contains(&t.id));
+    }
+    tools.sort_by(|a, b| canvas_core::icu_collation::compare_in(locale, &a.name, &b.name).then(a.id.cmp(&b.id)));
+    Ok(tools)
+}
+
+/// `conference_types_json(WebConference.lti_types(context))`: one entry per
+/// tool, its `lti_settings` being `tool.conference_selection.merge(tool_id:)`
+/// (`{enabled: true}` merged with the placement's settings).
+pub(crate) async fn lti_conference_types_json(
+    ctx: &crate::ctx::Ctx,
+    kind: &str,
+    id: i64,
+    locale: &str,
+) -> Result<Vec<serde_json::Value>, Fallback> {
+    let mut out = Vec::new();
+    for tool in conference_selection_tools(ctx, kind, id, locale).await? {
+        let settings = match tool.settings.as_deref() {
+            Some(raw) => crate::api::raised::yaml(raw)?,
+            None => canvas_core::yaml::Value::Nil,
+        };
+        let mut lti = serde_json::Map::new();
+        match settings.get("conference_selection") {
+            None | Some(canvas_core::yaml::Value::Nil) => {
+                return Err(Fallback::raised("NoMethodError", "undefined method 'merge' for nil".into()));
+            }
+            Some(placement) => {
+                lti.insert("enabled".into(), serde_json::Value::Bool(true));
+                for (k, v) in placement.as_hash().unwrap_or_default() {
+                    lti.insert(crate::api::raised::yaml_key(k)?, crate::api::raised::yaml_json(v)?);
+                }
+            }
+        }
+        lti.insert("tool_id".into(), serde_json::json!(tool.id));
+        out.push(serde_json::json!({
+            "name": tool.name,
+            "type": "LtiConference",
+            "settings": [],
+            "free_trial": false,
+            "send_avatar": false,
+            "lti_settings": lti,
+            "contexts": null,
+        }));
+    }
+    Ok(out)
 }
 
 /// Loading a `web_conferences` row instantiates its `type`: a class that
@@ -390,4 +452,40 @@ pub(crate) fn find_id(raw: &str) -> Result<Option<i64>, Fallback> {
     }
     let Ok(id) = raw.parse::<i64>() else { return Ok(None) };
     Ok(Some(id))
+}
+
+/// `add_conference_types_to_js_env(contexts)` over the contexts (asset
+/// strings, in order) that grant `:create_conferences`: each context's
+/// `WebConference.conference_types` (`plugin_types`, then its LTI types),
+/// `uniq`, and each type's `contexts`.
+pub(crate) async fn conference_types_for_contexts(
+    ctx: &crate::ctx::Ctx,
+    locale: &str,
+    plugin_types: &[serde_json::Value],
+    contexts: &[String],
+) -> Result<Vec<serde_json::Value>, Fallback> {
+    let mut types: Vec<(serde_json::Value, Vec<String>)> = Vec::new();
+    for asset in contexts {
+        let (kind, id) = match asset.rsplit_once('_') {
+            Some(("course", id)) => ("Course", id),
+            Some(("group", id)) => ("Group", id),
+            Some(("account", id)) => ("Account", id),
+            _ => continue,
+        };
+        let Ok(id) = id.parse::<i64>() else { continue };
+        let lti = lti_conference_types_json(ctx, kind, id, locale).await?;
+        for t in plugin_types.iter().cloned().chain(lti) {
+            match types.iter_mut().find(|(seen, _)| *seen == t) {
+                Some((_, cs)) => cs.push(asset.clone()),
+                None => types.push((t, vec![asset.clone()])),
+            }
+        }
+    }
+    Ok(types
+        .into_iter()
+        .map(|(mut t, cs)| {
+            t["contexts"] = serde_json::json!(cs);
+            t
+        })
+        .collect())
 }

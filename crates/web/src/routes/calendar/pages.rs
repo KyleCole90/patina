@@ -140,17 +140,10 @@ async fn calendars_show_page(
             (cids, gids)
         });
 
-    // `add_conference_types_to_js_env`: plugin types this port renders are
-    // BigBlueButton and Wimba; LTI conference types need the site admin flag
-    let conference_plugins = {
-        use crate::routes::groups_collab::collab_conf_html as conf;
-        if cdb::any_enabled_web_conference_plugin_except_bbb(pool).await?
-            || conf::account_flag_enabled(&req, &shell, shell.site_admin, "conference_selection_lti_placement").await?
-        {
-            return Err(Fallback("calendars#show web conference plugin"));
-        }
-        conf::plugin_conference_types_json(&canvas_db::groups_collab_store::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?)
-    };
+    // `add_conference_types_to_js_env`: the plugin types (BigBlueButton, Wimba)
+    let conference_plugins = crate::routes::groups_collab::collab_conf_html::plugin_conference_types_json(
+        &canvas_db::groups_collab_store::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?,
+    );
 
     let Some(user_row) = cdb::users_by_ids(pool, &[me]).await?.pop() else {
         return Err(Fallback::NOT_FOUND);
@@ -1002,17 +995,13 @@ async fn calendars_show_page(
             js_env.insert(k, v);
         }
     }
-    let conference_types: Vec<Value> = if conference_contexts.is_empty() {
-        Vec::new()
-    } else {
-        conference_plugins
-            .into_iter()
-            .map(|mut t| {
-                t["contexts"] = json!(conference_contexts);
-                t
-            })
-            .collect()
-    };
+    let conference_types = crate::routes::groups_collab::before::conference_types_for_contexts(
+        &req.ctx,
+        &shell.locale,
+        &conference_plugins,
+        &conference_contexts,
+    )
+    .await?;
     js_env.insert("conferences".into(), json!({ "conference_types": conference_types }));
     js_env.insert(
         "CALENDAR".into(),
@@ -1422,15 +1411,17 @@ pub(super) async fn calendar_event_form_page(
     let new_event_crumb = crate::i18n::t(l, "calendar_events.crumbs.new", "New Calendar Event", &[]);
     let new_event_title = crate::i18n::t(l, "calendar_events.new.page_title", "New Calendar Event", &[]);
     let pool = req.ctx.app.db.default_pool();
-    // add_conference_types_to_js_env: BigBlueButton/Wimba plugins are rendered directly.
-    let conference_types = if invalid.is_some() { Vec::new() } else {
-        use crate::routes::groups_collab::collab_conf_html as conf;
-        let lti_conference = shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "conference_selection"))
-            && conf::account_flag_enabled(&req, &shell, shell.site_admin, "conference_selection_lti_placement").await?;
-        if lti_conference || cdb::any_enabled_web_conference_plugin_except_bbb(pool).await? {
-            return Err(Fallback("calendar_events form conference types"));
+    // `add_conference_types_to_js_env([@context])`: the plugin types, and
+    // each branch adds its context's LTI types when it grants `:create_conferences`
+    let plugin_types = crate::routes::groups_collab::collab_conf_html::plugin_conference_types_json(
+        &canvas_db::groups_collab_store::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?,
+    );
+    let conference_types = |asset: Option<String>| {
+        let (ctx, locale, plugin_types) = (&req.ctx, shell.locale.clone(), &plugin_types);
+        async move {
+            let contexts: Vec<String> = asset.into_iter().collect();
+            crate::routes::groups_collab::before::conference_types_for_contexts(ctx, &locale, plugin_types, &contexts).await
         }
-        conf::plugin_conference_types_json(&canvas_db::groups_collab_store::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?)
     };
 
     if let Some(raw_user) = path.get("user_id") {
@@ -1530,7 +1521,7 @@ pub(super) async fn calendar_event_form_page(
             // create renders :new without the new/edit before actions.
             env.clear();
         } else {
-            env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+            env.insert("conferences".into(), json!({ "conference_types": conference_types(None).await? }));
         }
         let base = &shell.base_url;
         let asset = format!("user_{uid}");
@@ -1607,7 +1598,7 @@ pub(super) async fn calendar_event_form_page(
             &req,
             &shell,
             gid,
-            &["manage_calendar", "manage_files_add", "manage_files_edit"],
+            &["manage_calendar", "manage_files_add", "manage_files_edit", "create_conferences"],
         )
         .await?;
         let title = match event_id {
@@ -1633,6 +1624,10 @@ pub(super) async fn calendar_event_form_page(
             Ok(t) => t,
             Err(why) => {
                 let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
+                // `new` adds the conference types before its authorization
+                if event_id.is_none() {
+                    env.insert("conferences".into(), json!({ "conference_types": conference_types(ctx.can("create_conferences").then(|| format!("group_{gid}"))).await? }));
+                }
                 let wrap = Box::new(move |p| ctx.page(p));
                 return form_refused(&req, &shell, &headers, why, event_id.is_some(), env, wrap, public).await;
             }
@@ -1641,7 +1636,7 @@ pub(super) async fn calendar_event_form_page(
             // create renders :new without the new/edit before actions.
             env.clear();
         } else {
-            env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+            env.insert("conferences".into(), json!({ "conference_types": conference_types(ctx.can("create_conferences").then(|| format!("group_{gid}"))).await? }));
         }
         let base = &shell.base_url;
         env.insert(
@@ -1685,7 +1680,7 @@ pub(super) async fn calendar_event_form_page(
             &req,
             &shell,
             aid,
-            &["manage_account_calendar_events", "manage_files_add", "manage_files_edit"],
+            &["manage_account_calendar_events", "manage_files_add", "manage_files_edit", "create_conferences"],
         )
         .await?;
         // an account's events: `:create` and `:update_content` need
@@ -1724,6 +1719,10 @@ pub(super) async fn calendar_event_form_page(
         let title = match title {
             Ok(t) => t,
             Err(why) => {
+                // `new` adds the conference types before its authorization
+                if event_id.is_none() {
+                    env.insert("conferences".into(), json!({ "conference_types": conference_types(ctx.can("create_conferences").then(|| format!("account_{aid}"))).await? }));
+                }
                 let wrap = Box::new(move |p| ctx.page(p));
                 return form_refused(&req, &shell, &headers, why, event_id.is_some(), env, wrap, None).await;
             }
@@ -1732,7 +1731,7 @@ pub(super) async fn calendar_event_form_page(
             // create renders :new without the new/edit before actions.
             env.clear();
         } else {
-            env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+            env.insert("conferences".into(), json!({ "conference_types": conference_types(ctx.can("create_conferences").then(|| format!("account_{aid}"))).await? }));
         }
         let base = &shell.base_url;
         env.insert(
@@ -1782,7 +1781,7 @@ pub(super) async fn calendar_event_form_page(
         &req,
         &shell,
         cid,
-        &["manage_calendar", "manage_files_add", "manage_files_edit", "read_as_admin"],
+        &["manage_calendar", "manage_files_add", "manage_files_edit", "read_as_admin", "create_conferences"],
         page::LoadOpts { k5: true, ..Default::default() },
     )
     .await?;
@@ -1820,6 +1819,10 @@ pub(super) async fn calendar_event_form_page(
         Err(why) => {
             let course = cdb::courses_by_ids(pool, &[cid]).await?.pop();
             let public = course.filter(|c| c.is_public == Some(true)).map(|c| c.name.unwrap_or_default());
+            // `new` adds the conference types before its authorization
+            if event_id.is_none() {
+                env.insert("conferences".into(), json!({ "conference_types": conference_types(ctx.can("create_conferences").then(|| format!("course_{cid}"))).await? }));
+            }
             let wrap = Box::new(move |p| ctx.page(p));
             return form_refused(&req, &shell, &headers, why, event_id.is_some(), env, wrap, public).await;
         }
@@ -1828,7 +1831,7 @@ pub(super) async fn calendar_event_form_page(
         // create renders :new without the new/edit before actions.
         env.clear();
     } else {
-        env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+        env.insert("conferences".into(), json!({ "conference_types": conference_types(ctx.can("create_conferences").then(|| format!("course_{cid}"))).await? }));
     }
     let base = &shell.base_url;
     env.insert(
@@ -1894,7 +1897,7 @@ async fn form_refused(
     public_name: Option<String>,
 ) -> Result<Response, Fallback> {
     if !edit {
-        env.insert("conferences".into(), json!({ "conference_types": [] }));
+        env.entry("conferences").or_insert_with(|| json!({ "conference_types": [] }));
     }
     match why {
         Refused::NotFound => {

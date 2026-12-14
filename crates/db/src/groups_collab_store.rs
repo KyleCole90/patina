@@ -3185,6 +3185,7 @@ pub async fn active_calendar_conference_ids(
     .await
 }
 
+/// `current_enrollments.not_fake.active_by_date` users but the viewer.
 pub async fn conference_course_users(
     pool: &PgPool,
     course_id: i64,
@@ -3194,11 +3195,11 @@ pub async fn conference_course_users(
         "SELECT u.id, u.sortable_name FROM public.users u \
          WHERE u.id IN ( \
              SELECT e.user_id FROM public.enrollments e \
-             LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+             JOIN public.enrollment_states es ON es.enrollment_id = e.id \
              WHERE e.course_id = $1 AND e.type <> 'StudentViewEnrollment' \
                AND e.user_id <> $2 \
                AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
-               AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited', 'creation_pending') \
+               AND es.state = 'active' \
          ) \
          ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
     )
@@ -3215,7 +3216,7 @@ pub async fn conference_course_sections(
     sqlx::query_as(
         "SELECT id, name FROM public.course_sections \
          WHERE course_id = $1 AND workflow_state <> 'deleted' \
-         ORDER BY id",
+         ORDER BY ctid",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -4238,6 +4239,49 @@ pub async fn set_web_conference_dates(
         .map(drop)
 }
 
+/// `conference.context = context` for a conference a calendar event moves
+/// (`CalendarConferencesHelper#find_or_initialize_conference`), with the
+/// `context_code` `infer_conference_details` writes.
+/// `conf.context = other` then a save: `attr_readonly :context_id, :context_type`
+/// leaves the context, and `before_save` writes the new `context_code`.
+pub async fn set_web_conference_context_code(
+    conn: &mut PgConnection,
+    conference_id: i64,
+    context_code: &str,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE public.web_conferences SET context_code = $2 WHERE id = $1")
+        .bind(conference_id)
+        .bind(context_code)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A conference's users through `web_conference_participants` in the order the
+/// association's own join returns them (no ORDER BY, as in Rails; the select
+/// list steers the plan). `participation_type` `None` for every participant;
+/// `records`: the association loads (`users.*`), else `*_ids` plucks (`users.id`).
+pub async fn conference_user_ids(
+    pool: &PgPool,
+    conference_id: i64,
+    participation_type: Option<&str>,
+    records: bool,
+) -> Result<Vec<i64>, Error> {
+    use sqlx::Row;
+    let select = if records { "users.*" } else { "users.id" };
+    let filter = if participation_type.is_some() { " AND web_conference_participants.participation_type = $2" } else { "" };
+    let sql = format!(
+        "SELECT {select} FROM public.users INNER JOIN public.web_conference_participants \
+         ON users.id = web_conference_participants.user_id \
+         WHERE web_conference_participants.web_conference_id = $1{filter}"
+    );
+    let mut q = sqlx::query(&sql).bind(conference_id);
+    if let Some(t) = participation_type {
+        q = q.bind(t);
+    }
+    q.fetch_all(pool).await?.iter().map(|r| r.try_get::<i64, _>("id")).collect()
+}
+
 /// A later `save` of a conference a calendar event changed, with `touch_context`.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_web_conference_fields(
@@ -4966,6 +5010,11 @@ pub async fn drive_service_id(pool: &PgPool, user_id: i64) -> Result<Option<Stri
     .fetch_optional(pool)
     .await
     .map(Option::flatten)
+}
+
+/// A section's `course_id`.
+pub async fn section_course_id(pool: &PgPool, id: i64) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar("SELECT course_id FROM public.course_sections WHERE id = $1").bind(id).fetch_optional(pool).await
 }
 
 /// The attributes Rails includes when inspecting a section in a route

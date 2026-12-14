@@ -1499,9 +1499,9 @@ pub(crate) async fn render_conferences_index(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    if super::before::conference_tool_configured(&req.ctx, info.context_type, info.context_id).await? {
-        return Err(Fallback("conference index LTI launch tools"));
-    }
+    // `WebConference.conference_types(@context)`: the plugin types, then a
+    // type per conference_selection tool
+    let lti_types = super::before::lti_conference_types_json(&req.ctx, info.context_type, info.context_id, &shell.locale).await?;
 
     let plugins = gdb::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?;
     let wimba = plugins.iter().find(|p| p.name == "wimba");
@@ -1513,6 +1513,9 @@ pub(crate) async fn render_conferences_index(
     }
     if wimba.is_some() {
         enabled_types.push("Wimba".to_string());
+    }
+    if !lti_types.is_empty() {
+        enabled_types.push("LtiConference".to_string());
     }
     if let Some(headers) = &info.student_view {
         return super::pages::reject_student_view_in(req, shell, headers, info.wrap_page, Some("conferences")).await;
@@ -1549,11 +1552,11 @@ pub(crate) async fn render_conferences_index(
     let mut attendees_map: HashMap<i64, Vec<i64>> = HashMap::new();
     for p in participants {
         users_map.entry(p.web_conference_id).or_default().push(p.user_id);
-        match p.participation_type.as_deref() {
-            Some("invitee") => invitees_map.entry(p.web_conference_id).or_default().push(p.user_id),
-            Some("attendee") => attendees_map.entry(p.web_conference_id).or_default().push(p.user_id),
-            _ => {}
-        }
+    }
+    // `invitee_ids` / `attendee_ids`: each association's own join
+    for &id in &conf_ids {
+        invitees_map.insert(id, gdb::conference_user_ids(pool, id, Some("invitee"), false).await?);
+        attendees_map.insert(id, gdb::conference_user_ids(pool, id, Some("attendee"), false).await?);
     }
 
     // `preload_recordings`, then each conference's `as_json`: its recordings,
@@ -1715,6 +1718,11 @@ pub(crate) async fn render_conferences_index(
         }));
     }
 
+    if !lti_types.is_empty() {
+        // an LTI type has no `replace_with_alternatives`
+        all_replace_with_alt = false;
+        conference_type_details.extend(lti_types);
+    }
     let render_alternatives = all_replace_with_alt || info.show_conference_alternatives;
 
     // `default_conference_json`: built unsaved `WebConference` (`has_advanced_settings: 0`, `user_settings: {}`)

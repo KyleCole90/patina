@@ -962,18 +962,18 @@ async fn render_conferences_json(
 ) -> Result<Vec<Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let ids: Vec<i64> = confs.iter().map(|c| c.id).collect();
-    let participants = gdb::list_conference_participants(pool, &ids).await?;
     let on_calendar: HashSet<i64> = gdb::active_calendar_conference_ids(pool, &ids).await?.into_iter().collect();
+    // `invitee_ids`, `attendee_ids`: each association's own join
     let mut users_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut invitees_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut attendees_map: HashMap<i64, Vec<i64>> = HashMap::new();
-    for p in participants {
+    // `user_ids`: the participants' physical order
+    for p in gdb::list_conference_participants(pool, &ids).await? {
         users_map.entry(p.web_conference_id).or_default().push(p.user_id);
-        match p.participation_type.as_deref() {
-            Some("invitee") => invitees_map.entry(p.web_conference_id).or_default().push(p.user_id),
-            Some("attendee") => attendees_map.entry(p.web_conference_id).or_default().push(p.user_id),
-            _ => {}
-        }
+    }
+    for &id in &ids {
+        invitees_map.insert(id, gdb::conference_user_ids(pool, id, Some("invitee"), false).await?);
+        attendees_map.insert(id, gdb::conference_user_ids(pool, id, Some("attendee"), false).await?);
     }
 
     let mut out = Vec::with_capacity(confs.len());

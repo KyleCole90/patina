@@ -39,7 +39,7 @@ fn twz(t: NaiveDateTime, zone: RubyValue, tz: &CalTz) -> RubyValue {
 
 /// A conference plugin the port models.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Plugin {
+pub(crate) enum Plugin {
     Wimba,
     BigBlueButton,
     /// `conference_type = "LtiConference"` sets the class with or without a
@@ -210,6 +210,7 @@ impl Ctx {
 }
 
 /// Context rights the conference policy reads.
+#[derive(Clone)]
 struct Rights {
     read: bool,
     create_conferences: bool,
@@ -627,7 +628,7 @@ async fn create_action(
         // the event's save autosaves the conference (its settings changed) first
         gdb::update_conference_settings(&mut tx, conf_id, &second_settings, ctx.type_name(), ctx.id, now).await?;
         tx.commit().await?;
-        save_conference_event(&call, plan, ctx.id, ctx.root_account_id, conf_id, &title, now, true).await?;
+        save_conference_event(&call, plan, ctx.id, ctx.root_account_id, conf_id, &title, now, None).await?;
         tx = pool.begin().await?;
     }
 
@@ -732,7 +733,7 @@ async fn save_conference_event(
     conf_id: i64,
     title: &str,
     now: NaiveDateTime,
-    built_here: bool,
+    loaded: Option<Plugin>,
 ) -> Result<(), Fallback> {
     use canvas_db::calendar_rows as cdb;
     let pool = call.ctx.app.db.default_pool();
@@ -771,7 +772,7 @@ async fn save_conference_event(
     .await?;
     cdb::set_calendar_event_web_conference(pool, row.id, Some(conf_id)).await?;
     cdb::touch_context(pool, "Course", course_id, now).await?;
-    sync_event_conference(call, conf_id, built_here, Some(title), Some(plan.start_at))
+    sync_event_conference(call, conf_id, loaded, Some(title), Some(plan.start_at))
         .await
         .map_err(crate::api::Fallback::after_write)?;
     if let Some((n, p, course_name, root, zones)) = &plan.broadcast {
@@ -861,7 +862,7 @@ pub(super) async fn apply_calendar_change(
     let now = call.ctx.clock.now_naive();
     match change {
         CalendarChange::Create(plan) => {
-            save_conference_event(call, &plan, conf.context_id, conf.root_account_id, conf.id, title, now, false).await?;
+            save_conference_event(call, &plan, conf.context_id, conf.root_account_id, conf.id, title, now, plugin_of_kind(conf.kind.as_deref())).await?;
         }
         CalendarChange::Delete(ids) => {
             for id in ids {
@@ -888,7 +889,7 @@ pub(super) async fn apply_calendar_change(
             }
             let title_change = (previous.title != row.title).then_some(title);
             let start_change = (previous.start_at != row.start_at).then_some(row.start_at);
-            sync_event_conference(call, conf.id, false, title_change, start_change).await.map_err(Fallback::after_write)?;
+            sync_event_conference(call, conf.id, plugin_of_kind(conf.kind.as_deref()), title_change, start_change).await.map_err(Fallback::after_write)?;
             if let Some(b) = broadcast {
                 b.send(&call.ctx).await?;
             }
@@ -1066,20 +1067,85 @@ impl StreamData<'_> {
 // autosave: true`, and `CalendarEvent#sync_conference`. Course events only.
 // ============================================================================
 
+/// A calendar event's context as `find_or_initialize_conference` and
+/// `validate_conference_visibility` see it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EventCtx {
+    Course(i64),
+    Group(i64),
+    /// A section's event: its course's conference, but `conf.context =` the section.
+    Section { id: i64, course: i64 },
+    /// A user's event: no conference context.
+    User,
+    /// An account's or appointment group's event: that class has no
+    /// `web_conferences` (its name).
+    Other(&'static str),
+}
+
+impl EventCtx {
+    fn kind(self) -> Kind {
+        match self {
+            EventCtx::Group(_) => Kind::Group,
+            _ => Kind::Course,
+        }
+    }
+    fn id(self) -> i64 {
+        match self {
+            EventCtx::Course(id) | EventCtx::Group(id) | EventCtx::Section { course: id, .. } => id,
+            EventCtx::User | EventCtx::Other(_) => 0,
+        }
+    }
+    fn of(context_type: &str, id: i64) -> Option<EventCtx> {
+        match context_type {
+            "Course" => Some(EventCtx::Course(id)),
+            "Group" => Some(EventCtx::Group(id)),
+            _ => None,
+        }
+    }
+    /// `case context when Course, Group then context when CourseSection then context.course end`
+    fn conference_context(self) -> Option<EventCtx> {
+        match self {
+            EventCtx::Course(_) | EventCtx::Group(_) => Some(self),
+            EventCtx::Section { course, .. } => Some(EventCtx::Course(course)),
+            EventCtx::User | EventCtx::Other(_) => None,
+        }
+    }
+}
+
+/// [`EventCtx`] for a calendar event's context.
+pub(crate) async fn event_ctx(call: &Call, context_type: &str, id: i64) -> Result<EventCtx, Fallback> {
+    Ok(match context_type {
+        "Course" => EventCtx::Course(id),
+        "Group" => EventCtx::Group(id),
+        "User" => EventCtx::User,
+        "CourseSection" => {
+            let pool = call.ctx.app.db.default_pool();
+            let course = gdb::section_course_id(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+            EventCtx::Section { id, course }
+        }
+        "AppointmentGroup" => EventCtx::Other("AppointmentGroup"),
+        _ => EventCtx::Other("Account"),
+    })
+}
+
 /// What `find_or_initialize_conference` makes of `calendar_event[web_conference]`.
 pub(crate) enum EventConference {
     /// Blank params: the event's `web_conference` becomes `nil`.
     Detach,
-    /// Rails answers before saving: 401 (`authorize_user_for_conference`) or
-    /// 400 (the autosaved conference's validation errors).
+    /// `authorize_user_for_conference` refused: Rails answers before saving.
     Respond(Response),
+    /// The autosaved conference's validation errors (`web_conference.*`),
+    /// which the event's save reports before its own.
+    Invalid(Vec<(&'static str, &'static str, &'static str)>),
     Plan(ConferencePlan),
 }
 
 /// A conference the event will point at, not yet written.
 pub(crate) struct ConferencePlan {
-    course_id: i64,
+    ctx: EventCtx,
     kind: PlanKind,
+    /// `validate_conference_visibility`'s error on the event, if any.
+    pub(crate) visibility_error: Option<&'static str>,
 }
 
 enum PlanKind {
@@ -1092,9 +1158,13 @@ enum PlanKind {
         start_at: Option<NaiveDateTime>,
         end_at: Option<NaiveDateTime>,
         user_settings: Option<indexmap::IndexMap<String, Param>>,
+        lti_settings: Option<Param>,
+        /// `default_return_url`'s path when not the context's own
+        return_path: Option<String>,
     },
-    /// `WebConference.find(id)`, with `assign_attributes` when the user may update it.
-    Existing { id: i64, assign: Option<Assign> },
+    /// `WebConference.find(id)`, with `context=` and `assign_attributes` when
+    /// the user may update it. `loaded` is the class the row instantiates.
+    Existing { id: i64, assign: Option<Assign>, changed: bool, loaded: Option<Plugin> },
 }
 
 struct Assign {
@@ -1104,14 +1174,36 @@ struct Assign {
     start_at: Option<NaiveDateTime>,
     end_at: Option<NaiveDateTime>,
     user_settings: Option<indexmap::IndexMap<String, Param>>,
+    lti_settings: Option<Param>,
+    /// `conf.context = context` moved it from another course or group.
+    move_to: Option<EventCtx>,
 }
 
 /// The response's `web_conference` for the conference object this request
 /// holds: `invitees` as loaded before `invite_users_from_context`, and a built
 /// `WebConference`'s `user_settings` (the base class has no fields).
-pub(crate) fn patch_event_conference_json(body: &mut Value, built_here: bool, invitees_before: &[i64]) {
+pub(crate) fn patch_event_conference_json(
+    body: &mut Value,
+    built_here: bool,
+    invitees_before: &[i64],
+    moved_to: Option<EventCtx>,
+    users: Option<&[i64]>,
+) {
     if let Some(Value::Object(wc)) = body.get_mut("web_conference") {
         wc.insert("invitees".into(), json!(invitees_before));
+        // a `users` association loaded before the invitations keeps its rows
+        // first, the participants added after
+        if let Some(u) = users {
+            wc.insert("users".into(), json!(u));
+        }
+        // the object's context, which the row (`attr_readonly`) didn't take
+        if let Some(to) = moved_to.and_then(EventCtx::conference_context) {
+            let (kind, path) = if to.kind() == Kind::Group { ("Group", "groups") } else { ("Course", "courses") };
+            let id = wc.get("id").cloned().unwrap_or(Value::Null);
+            wc.insert("context_type".into(), json!(kind));
+            wc.insert("context_id".into(), json!(to.id()));
+            wc.insert("url".into(), json!(format!("/{path}/{}/conferences/{id}", to.id())));
+        }
         if built_here {
             wc.insert("user_settings".into(), json!({}));
         }
@@ -1123,52 +1215,97 @@ impl ConferencePlan {
     pub(crate) fn is_new(&self) -> bool {
         matches!(self.kind, PlanKind::New { .. })
     }
+    /// The context the conference ends up in.
+    pub(crate) fn conference_ctx(&self) -> EventCtx {
+        match &self.kind {
+            PlanKind::Existing { assign: Some(Assign { move_to: Some(to), .. }), .. } => *to,
+            _ => self.ctx,
+        }
+    }
+    /// The context an existing conference's object moved to in this request.
+    pub(crate) fn moved_to(&self) -> Option<EventCtx> {
+        match &self.kind {
+            PlanKind::Existing { assign: Some(Assign { move_to, .. }), .. } => *move_to,
+            _ => None,
+        }
+    }
+    /// The class `sync_conference` sees: `None` for the built base class.
+    pub(crate) fn loaded(&self) -> Option<Plugin> {
+        match self.kind {
+            PlanKind::New { .. } => None,
+            PlanKind::Existing { loaded, .. } => loaded,
+        }
+    }
 }
 
-/// `find_or_initialize_conference(@context, calendar_event[web_conference])` and
-/// `authorize_user_for_conference`, before anything is written. `start_at` and
-/// `end_at` are the event params the controller copies into a non-empty hash.
+/// The conference's participants in their physical order (`users` as the
+/// association loads them).
+pub(crate) async fn participant_ids(call: &Call, conf_id: i64) -> Result<Vec<i64>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    Ok(gdb::list_conference_participants(pool, &[conf_id]).await?.into_iter().map(|p| p.user_id).collect())
+}
+
+/// `web_conference.grants_right?(user, :read)` from its context's rights.
+fn reads(r: &Rights, participant: bool) -> bool {
+    (participant && r.read) || (r.create_conferences && (r.content_add || r.content_delete || r.content_edit))
+}
+
+/// `find_or_initialize_conference(context, params[:web_conference])` and
+/// `authorize_user_for_conference`, before anything is written. `start_at`
+/// and `end_at` are the event params the API copies into a non-empty hash
+/// (`None` from the web controller, which copies nothing). `current` is the
+/// event's `web_conference_id` before this request (the visibility check runs
+/// only when it changes). `key` is the params key of the conference hash;
+/// `route_id` the request path's `:id`, if it has one.
 pub(crate) async fn prepare_event_conference(
     call: &Call,
-    course_id: i64,
+    ectx: EventCtx,
+    key: &str,
     start_at: Option<NaiveDateTime>,
     end_at: Option<NaiveDateTime>,
+    current: Option<i64>,
+    route_id: Option<&str>,
 ) -> Result<EventConference, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call).expect("require_user");
-    let h = match call.params.value("calendar_event[web_conference]") {
+    let h = match call.params.value(key) {
         Some(Param::Hash(h)) if !h.is_empty() => h,
         // `return nil if conference_params.blank?` / `unless respond_to?(:merge)`
         _ => return Ok(EventConference::Detach),
     };
-    if h.contains_key("lti_settings") || h.get("conference_type").and_then(Param::text) == Some("LtiConference") {
-        return Err(Fallback("calendar web_conference lti_settings"));
-    }
-    let (ctx, r) = load_ctx(call, Kind::Course, &course_id.to_string()).await?;
+    // the object `conf.context =` assigns, and what it grants
+    let built_in = match ectx {
+        EventCtx::User | EventCtx::Other(_) => None,
+        _ => Some(load_ctx(call, ectx.kind(), &ectx.id().to_string()).await?),
+    };
+    let r = match (ectx, &built_in) {
+        (EventCtx::Course(_) | EventCtx::Group(_), Some((_, r))) => r.clone(),
+        _ => rights([false; 5]),
+    };
     let text = |key: &str| h.get(key).filter(|v| !matches!(v, Param::Null)).map(Param::ruby_to_s);
     let title = text("title");
     let description = text("description");
-    if let Some(conf) = crate::routes::calendar::events_api::find_event_conference(call).await? {
+    let lti_settings = h.get("lti_settings").filter(|p| !matches!(p, Param::Null)).cloned();
+    let enabled: Vec<String> =
+        gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys).await?.into_iter().map(|p| p.name).collect();
+    if let Some(conf) = crate::routes::calendar::events_api::find_conference_param(call, key).await? {
         let id = conf.id;
-        if conf.context_type != "Course" || conf.context_id != course_id {
-            return Err(Fallback("calendar web_conference from another context"));
-        }
-        let finished = conf.started_at.is_some() && !super::conf_extra::active_for_policy(&call.ctx, &conf).await?;
-        let can_update = !finished && r.create_conferences && r.content_edit;
-        let requested = text("conference_type").filter(|t| can_update && Some(t) != conf.conference_type.as_ref());
-        let new_plugin = match requested.as_deref().and_then(Plugin::from_type) {
-            Some(plugin) => gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys).await?.iter()
-                .any(|p| p.name == plugin.plugin_name()).then_some(plugin),
-            None => None,
+        super::before::web_conference_class(conf.kind.as_deref())?;
+        let loaded = plugin_of_kind(conf.kind.as_deref());
+        let own = EventCtx::of(&conf.context_type, conf.context_id);
+        // the conference's own context decides `:update` and an unchanged `:read`
+        let cr = match own {
+            Some(o) if o == ectx => r.clone(),
+            Some(o) => load_ctx(call, o.kind(), &o.id().to_string()).await?.1,
+            None => rights([false; 5]),
         };
-        if !matches!(conf.kind.as_deref(), Some("BigBlueButtonConference" | "WimbaConference")) {
-            return Err(Fallback("calendar web_conference plugin"));
-        }
-        // Rails keeps the loaded class's settings while saving the new type's.
-        if new_plugin.is_some() {
-            return Err(Fallback("calendar web_conference type change"));
-        }
+        let finished = conf.started_at.is_some() && !super::conf_extra::active_for_policy(&call.ctx, &conf).await?;
+        let can_update = !finished && cr.create_conferences && cr.content_edit;
+        // `conference_type=`: a type that's configured now
+        let requested = text("conference_type").filter(|t| can_update && Some(t) != conf.conference_type.as_ref());
+        let new_plugin = requested.as_deref().and_then(Plugin::from_type).filter(|p| p.assignable(&enabled));
         let user_settings = if can_update { user_settings(h.get("user_settings"))? } else { None };
+        let move_to = (can_update && own != Some(ectx)).then_some(ectx);
         let assign = can_update.then(|| Assign {
             new_plugin,
             title: title.clone(),
@@ -1176,92 +1313,206 @@ pub(crate) async fn prepare_event_conference(
             start_at,
             end_at,
             user_settings: user_settings.clone(),
+            lti_settings: lti_settings.clone(),
+            move_to,
         });
         let changed = assign.as_ref().is_some_and(|a| {
             a.new_plugin.is_some()
+                || a.move_to.is_some()
                 || a.title.as_ref().is_some_and(|t| Some(t.as_str()) != conf.title.as_deref())
                 || a.description.as_ref().is_some_and(|d| d.as_deref() != conf.description.as_deref())
                 || a.start_at != conf.start_at
                 || a.end_at != conf.end_at
                 || a.user_settings.is_some()
+                || a.lti_settings.is_some()
         });
-        // `authorize_user_for_conference`: :update when changed, else :read
-        if !changed {
-            let participants = gdb::conference_participants(pool, id).await?;
-            let participant = participants.iter().any(|(u, _)| *u == me);
-            let read = (participant && r.read) || (r.create_conferences && (r.content_add || r.content_delete || r.content_edit));
-            if !read {
-                return Ok(EventConference::Respond(unauthorized(call)));
-            }
+        let participant = gdb::conference_participants(pool, id).await?.iter().any(|(u, _)| *u == me);
+        // `authorize_user_for_conference`: :update (in the context it now has) when
+        // changed, else :read
+        let (now_rights, now_ctx) = if move_to.is_some() { (&r, Some(ectx)) } else { (&cr, own) };
+        let allowed = if changed {
+            !finished && now_rights.create_conferences && now_rights.content_edit
+        } else {
+            reads(&cr, participant)
+        };
+        if !allowed {
+            return Ok(EventConference::Respond(unauthorized(call)));
         }
-        return Ok(EventConference::Plan(ConferencePlan { course_id: ctx.id, kind: PlanKind::Existing { id, assign } }));
+        // `validate_conference_visibility` when the event's conference changes
+        let visibility_error = if current == Some(id) {
+            None
+        } else if !reads(now_rights, participant) {
+            Some("cannot add web conference without read access for user")
+        } else if now_ctx.and_then(EventCtx::conference_context) != ectx.conference_context() || now_ctx.is_none() {
+            Some("cannot add web conference from different context")
+        } else {
+            None
+        };
+        return Ok(EventConference::Plan(ConferencePlan {
+            ctx: ectx,
+            kind: PlanKind::Existing { id, assign, changed, loaded },
+            visibility_error,
+        }));
     }
     let user_settings = user_settings(h.get("user_settings"))?;
-    // `valid_params.values.any?(&:present?)`, start_at/end_at included
-    let present = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
     let raw_type = text("conference_type");
-    if !(present(&title) || present(&description) || present(&raw_type) || start_at.is_some() || end_at.is_some()
-        || user_settings.as_ref().is_some_and(|u| !u.is_empty()))
-    {
+    if !builds(h, start_at.is_some() || end_at.is_some()) {
         return Ok(EventConference::Detach);
     }
+    let Some((ctx, r)) = built_in else {
+        if let EventCtx::Other(class) = ectx {
+            return Err(Fallback::raised("NoMethodError", format!("undefined method 'web_conferences' for an instance of {class}")));
+        }
+        // `User#web_conferences.build` leaves `context` nil, and
+        // `authorized_action(conference, user, :create)` asks it
+        return Err(Fallback::raised("NoMethodError", "undefined method 'grants_right?' for nil".into()));
+    };
+    // `named_context_url(section, :context_url)`: `course_section_url` with the
+    // section as `course_id`, and `id` only from the request's own path
+    let return_path = match (ectx, route_id) {
+        (EventCtx::Section { id, .. }, Some(rid)) => Some(format!("/courses/{id}/sections/{rid}")),
+        (EventCtx::Section { id, .. }, None) => return Err(section_url_error(call, id, true).await?),
+        _ => None,
+    };
     // `authorized_action(conference, user, :create)`
     if !r.create_conferences {
         return Ok(EventConference::Respond(unauthorized(call)));
     }
-    let enabled: Vec<String> = gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys).await?.into_iter().map(|p| p.name).collect();
-    let plugin = raw_type
-        .as_deref()
-        .and_then(Plugin::from_type)
-        .filter(|p| enabled.iter().any(|n| n == p.plugin_name()));
-    let Some(plugin) = plugin else {
-        return Ok(EventConference::Respond(call.error(crate::api::ApiError::Json(
-            axum::http::StatusCode::BAD_REQUEST,
-            crate::api::error::record_errors(&[("web_conference.conference_type", "can't be blank", "blank")]),
-        ))));
-    };
+    let plugin = raw_type.as_deref().and_then(Plugin::from_type).filter(|p| p.assignable(&enabled));
+    // validation order: description, presence, title length, the LTI tool
     let mut errors = Vec::new();
     if description.as_ref().is_some_and(|d| d.len() > 64 * 1024) {
         errors.push(("web_conference.description", "is too long (maximum is 65535 characters)", "too_long"));
     }
+    if plugin.is_none() {
+        errors.push(("web_conference.conference_type", "can't be blank", "blank"));
+    }
     if title.as_ref().is_some_and(|t| t.chars().count() > 255) {
         errors.push(("web_conference.title", "is too long (maximum is 255 characters)", "too_long"));
     }
-    if !errors.is_empty() {
-        return Ok(EventConference::Respond(call.error(crate::api::ApiError::Json(
-            axum::http::StatusCode::BAD_REQUEST,
-            crate::api::error::record_errors(&errors),
-        ))));
+    if plugin == Some(Plugin::Lti) {
+        let lti = lti_settings.as_ref().map(strong_anything_ruby);
+        if let Some(msg) = super::before::lti_tool_error(&call.ctx, ctx.type_name(), ctx.id, lti.as_ref()).await? {
+            errors.push(("web_conference.settings", msg, msg));
+        }
     }
+    let Some(plugin) = plugin.filter(|_| errors.is_empty()) else {
+        return Ok(EventConference::Invalid(errors));
+    };
     Ok(EventConference::Plan(ConferencePlan {
-        course_id: ctx.id,
-        kind: PlanKind::New { plugin, title, description, start_at, end_at, user_settings },
+        ctx: ectx,
+        kind: PlanKind::New { plugin, title, description, start_at, end_at, user_settings, lti_settings, return_path },
+        visibility_error: None,
     }))
 }
 
-/// Writes nothing; refuses what `sync_conference`'s saves would broadcast.
-pub(crate) async fn event_conference_precheck(call: &Call) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    // `web_conference_invitation` goes to the invitees `invite_users_from_context` adds,
-    // unless the course's root account suppresses notifications
-    if gdb::notification_exists(pool, "Web Conference Invitation").await? {
-        if let Some(cid) = call
-            .params
-            .get("calendar_event[context_code]")
-            .and_then(|c| c.strip_prefix("course_"))
-            .and_then(|c| c.parse::<i64>().ok())
-        {
-            // every member `invite_users_from_context` could add must be one the writer
-            // can plan for (the real recipients, planned again after the event saves,
-            // are a subset)
-            let members = gdb::course_participating_user_ids(pool, cid, &gdb::course_user_ids(pool, cid).await?).await?;
-            let users = gdb::course_active_member_ids(pool, cid, &members).await?;
-            let root = canvas_db::notify_store::course_root_account_id(pool, cid).await?;
-            crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?;
+/// `valid_params.values.any?(&:present?)` on a hash without `id`
+/// (`dates`: the API copied a present `start_at` or `end_at` in).
+fn builds(h: &indexmap::IndexMap<String, Param>, dates: bool) -> bool {
+    let present = |p: Option<&Param>| match p {
+        None | Some(Param::Null) => false,
+        Some(Param::Str(s)) => !s.trim().is_empty(),
+        Some(Param::Hash(h)) => !h.is_empty(),
+        Some(Param::List(l)) => !l.is_empty(),
+        Some(Param::Bool(b)) => *b,
+        Some(_) => true,
+    };
+    dates || ["title", "description", "conference_type", "lti_settings", "user_settings"].iter().any(|k| present(h.get(*k)))
+}
+
+/// What `find_or_initialize_conference` raises before the event's own
+/// authorization: a missing `id` (the 404), or `named_context_url` for a
+/// section's new conference.
+pub(crate) async fn event_conference_pre_auth(call: &Call, ectx: EventCtx, key: &str, dates: bool, format_json: bool) -> Result<(), Fallback> {
+    let Some(Param::Hash(h)) = call.params.value(key).filter(|p| matches!(p, Param::Hash(h) if !h.is_empty())) else {
+        return Ok(());
+    };
+    if crate::routes::calendar::events_api::find_conference_param(call, key).await?.is_some() {
+        return Ok(());
+    }
+    match ectx {
+        EventCtx::Section { id, .. } if builds(h, dates) => Err(section_url_error(call, id, format_json).await?),
+        EventCtx::Other(class) if builds(h, dates) => {
+            Err(Fallback::raised("NoMethodError", format!("undefined method 'web_conferences' for an instance of {class}")))
         }
+        _ => Ok(()),
+    }
+}
+
+/// `named_context_url(section, :context_url)`: `course_section_url` needs `id`.
+async fn section_url_error(call: &Call, id: i64, format_json: bool) -> Result<Fallback, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let raw = gdb::section_route_attributes(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let attrs: Map<String, Value> = serde_json::from_str(&raw).map_err(crate::api::raised::db_err)?;
+    let fields = attrs
+        .iter()
+        .map(|(k, v)| {
+            let value = match v {
+                Value::Null => "nil".to_string(),
+                Value::String(s) => crate::api::params::ruby_str_inspect(s),
+                _ => v.to_string(),
+            };
+            format!("{k}: {value}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let format = if format_json { ", format: \"json\"" } else { "" };
+    crate::after_write::note_context("CourseSection", id);
+    Ok(Fallback::raised(
+        "ActionController::UrlGenerationError",
+        format!(r#"No route matches {{action: "show", controller: "sections", course_id: #<CourseSection {fields}>{format}}}, missing required keys: [:id]"#),
+    ))
+}
+
+/// An attached conference's context and the class its row loads as.
+pub(crate) async fn attached_conference(call: &Call, conf_id: i64) -> Result<(EventCtx, Option<Plugin>), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let conf = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[conf_id])
+        .await?
+        .pop()
+        .ok_or(Fallback::NOT_FOUND)?;
+    let ectx = EventCtx::of(&conf.context_type, conf.context_id).ok_or(Fallback("web_conference outside a course or group"))?;
+    Ok((ectx, plugin_of_kind(conf.kind.as_deref())))
+}
+
+/// Writes nothing; refuses what `sync_conference`'s saves would broadcast.
+pub(crate) async fn event_conference_precheck(call: &Call, ectx: EventCtx) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(ectx) = ectx.conference_context() else {
+        return Ok(());
+    };
+    // `web_conference_invitation` goes to the invitees `invite_users_from_context` adds,
+    // unless the context's root account suppresses notifications
+    if gdb::notification_exists(pool, "Web Conference Invitation").await? {
+        // every member `invite_users_from_context` could add must be one the writer
+        // can plan for (the real recipients, planned again after the event saves,
+        // are a subset)
+        let (users, root) = match ectx {
+            EventCtx::Course(cid) => {
+                let members = gdb::course_participating_user_ids(pool, cid, &gdb::course_user_ids(pool, cid).await?).await?;
+                let users = gdb::course_active_member_ids(pool, cid, &members).await?;
+                (users, canvas_db::notify_store::course_root_account_id(pool, cid).await?)
+            }
+            EventCtx::Group(gid) => {
+                let (ctx, _) = load_ctx(call, Kind::Group, &gid.to_string()).await?;
+                let members = group_participants(pool, gid, ctx.course_id).await?;
+                (gdb::group_active_member_ids(pool, gid, &members).await?, ctx.root_account_id)
+            }
+            _ => unreachable!("conference_context is a course or group"),
+        };
+        crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?;
     }
     crate::time_parse::request_zone(&call.ctx).await?;
     Ok(())
+}
+
+/// `group.participating_users_in_context(group.user_ids)`.
+async fn group_participants(pool: &canvas_db::PgPool, gid: i64, course_id: Option<i64>) -> Result<Vec<i64>, Fallback> {
+    let ids = gdb::group_user_ids(pool, gid).await?;
+    Ok(match course_id {
+        Some(cid) => gdb::group_participating_user_ids_in_course(pool, gid, cid, &ids).await?,
+        None => gdb::group_participating_user_ids_in_context(pool, gid, None).await?.into_iter().filter(|u| ids.contains(u)).collect(),
+    })
 }
 
 /// `cast_setting(value, type)` for one user setting field.
@@ -1279,8 +1530,9 @@ fn cast_user_setting(value: RubyValue, boolean: bool) -> RubyValue {
     RubyValue::Bool(matches!(text.as_str(), "1" | "on" | "true"))
 }
 
-/// `merge_user_settings` on a `settings` hash: each field of `plugin` set to the
-/// cast of `user`'s value (the given user settings, else the stored ones).
+/// `merge_user_settings` on a `settings` hash: each field of `plugin` (the
+/// `type` column's class) set to the cast of `user`'s value (the given user
+/// settings, else the stored ones).
 fn merge_user_settings(settings: &mut Vec<(RubyValue, RubyValue)>, plugin: Plugin, user: Option<&[(String, RubyValue)]>) {
     for (name, boolean) in plugin.user_setting_fields() {
         let key = RubyValue::Symbol((*name).to_string());
@@ -1293,6 +1545,26 @@ fn merge_user_settings(settings: &mut Vec<(RubyValue, RubyValue)>, plugin: Plugi
             Some(entry) => entry.1 = v,
             None => settings.push((key, v)),
         }
+    }
+}
+
+/// `user_settings` of a loaded object: its class's fields read from `settings`.
+fn loaded_user_settings(settings: &[(RubyValue, RubyValue)], loaded: Plugin) -> Vec<(String, RubyValue)> {
+    loaded
+        .user_setting_fields()
+        .iter()
+        .map(|(n, _)| {
+            let key = RubyValue::Symbol((*n).to_string());
+            (n.to_string(), settings.iter().find(|(k, _)| *k == key).map_or(RubyValue::Nil, |(_, v)| v.clone()))
+        })
+        .collect()
+}
+
+/// `merge_user_settings` before a save: `unless user_settings.empty?`, the
+/// `type` class's fields from `user` (the loaded class's view of them).
+fn merge_before_save(settings: &mut Vec<(RubyValue, RubyValue)>, type_plugin: Option<Plugin>, user: &[(String, RubyValue)]) {
+    if let (Some(p), false) = (type_plugin, user.is_empty()) {
+        merge_user_settings(settings, p, Some(user));
     }
 }
 
@@ -1391,21 +1663,28 @@ fn plugin_of_kind(kind: Option<&str>) -> Option<Plugin> {
 }
 
 /// The autosave: a built conference's first save (row, stream item for its
-/// author, `touch_context`), or an assigned existing one's save. Returns its id.
+/// author, `touch_context`), or an assigned existing one's save when it
+/// changed. Returns its id.
 pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call).expect("require_user");
     let tz = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
-    let (ctx, _) = load_ctx(call, Kind::Course, &plan.course_id.to_string()).await?;
+    let (ctx, _) = load_ctx(call, plan.ctx.kind(), &plan.ctx.id().to_string()).await?;
     match &plan.kind {
-        PlanKind::New { plugin, title, description, start_at, end_at, user_settings } => {
+        PlanKind::New { plugin, title, description, start_at, end_at, user_settings, lti_settings, return_path } => {
             let title = match title.as_deref().filter(|t| !t.trim().is_empty()) {
                 Some(t) => t.to_string(),
-                None => "Course Web Conference".to_string(),
+                None => default_title(ctx.kind).to_string(),
             };
             let conference_type = plugin.conference_type();
-            let settings = initial_settings(format!("{}{}", call.origin, ctx.path()), *plugin, user_settings.as_ref());
+            let path = return_path.clone().unwrap_or_else(|| ctx.path());
+            let mut settings = initial_settings(format!("{}{path}", call.origin), *plugin, user_settings.as_ref());
+            // `lti_settings=` writes `settings` while the conference is built, before
+            // `default_return_url`
+            if let Some(p) = lti_settings {
+                settings.insert(0, ("lti_settings", p.clone()));
+            }
             let uuid = securish_uuid();
             let context_code = ctx.code();
             let encoded = yaml::encode_ruby(&settings_ruby(&settings));
@@ -1452,25 +1731,41 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
             Ok(conf_id)
         }
         // write-safety-reset: the insert above is the New arm
-        PlanKind::Existing { id, assign } => {
-            let Some(a) = assign else { return Ok(*id) };
+        PlanKind::Existing { id, assign, changed, loaded } => {
+            let Some(a) = assign.as_ref().filter(|_| *changed) else { return Ok(*id) };
             let conf = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[*id])
                 .await?
                 .pop()
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-            let plugin = plugin_of_kind(conf.kind.as_deref()).ok_or(crate::api::Fallback::AFTER_WRITE)?;
+            let target = a.move_to.unwrap_or(EventCtx::of(&conf.context_type, conf.context_id).unwrap_or(plan.ctx));
             let title = a.title.clone().or(conf.title.clone()).unwrap_or_default();
-            let title = if title.trim().is_empty() { "Course Web Conference".to_string() } else { title };
+            let title = if title.trim().is_empty() { default_title(target.kind()).to_string() } else { title };
             let description = a.description.clone().unwrap_or(conf.description.clone());
             let mut settings = decode_settings(conf.settings.as_deref())?;
-            let given: Option<Vec<(String, RubyValue)>> = a.user_settings.as_ref().map(|u| {
-                u.iter().map(|(k, v)| (k.clone(), crate::routes::migrations::param_to_ruby_value(v))).collect()
-            });
-            merge_user_settings(&mut settings, plugin, given.as_deref());
+            if let Some(p) = &a.lti_settings {
+                let key = RubyValue::Symbol("lti_settings".into());
+                let v = strong_anything_ruby(p);
+                match settings.iter_mut().find(|(k, _)| *k == key) {
+                    Some(e) => e.1 = v,
+                    None => settings.push((key, v)),
+                }
+            }
+            // `merge_user_settings`: the given hash, else the loaded class's view
+            let user: Vec<(String, RubyValue)> = match a.user_settings.as_ref() {
+                Some(u) => u.iter().map(|(k, v)| (k.clone(), crate::routes::migrations::param_to_ruby_value(v))).collect(),
+                None => loaded.map(|p| loaded_user_settings(&settings, p)).unwrap_or_default(),
+            };
+            let type_plugin = a.new_plugin.or(plugin_of_kind(conf.kind.as_deref()));
+            merge_before_save(&mut settings, type_plugin, &user);
             let encoded = yaml::encode_ruby(&RubyValue::Hash(settings));
             let mut tx = pool.begin().await?;
+            if let Some(to) = a.move_to {
+                let code = format!("{}_{}", if to.kind() == Kind::Group { "group" } else { "course" }, to.id());
+                gdb::set_web_conference_context_code(&mut tx, *id, &code).await?;
+            }
             gdb::update_web_conference_fields(
-                &mut tx, *id, &title, description.as_deref(), a.start_at, a.end_at, &encoded, "Course", conf.context_id, now,
+                &mut tx, *id, &title, description.as_deref(), a.start_at, a.end_at, &encoded,
+                target.kind().type_name(), target.id(), now,
                 a.new_plugin.map(|p| (p.class_name(), p.conference_type())),
             )
             .await?;
@@ -1480,15 +1775,37 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
     }
 }
 
+/// `infer_conference_details`' title for a blank one.
+fn default_title(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Course => "Course Web Conference",
+        Kind::Group => "Group Web Conference",
+    }
+}
+
 /// `CalendarEvent#sync_conference` after the event saved: a changed event title,
-/// a changed start as `scheduled_date` (on a conference loaded from the
-/// database), `invite_users_from_context`, and its saves. Returns the invitees
-/// before the invitations: the `invitees` association the response reads was
-/// loaded then.
+/// a changed start as `scheduled_date` (when the loaded class has that field),
+/// `invite_users_from_context` (not for a loaded `LtiConference`), and its
+/// saves. `loaded` is the class of the conference object (`None` for the built
+/// base class). Returns the invitees before the invitations: the `invitees`
+/// association the response reads was loaded then.
 pub(crate) async fn sync_event_conference(
     call: &Call,
     conf_id: i64,
-    built_here: bool,
+    loaded: Option<Plugin>,
+    title_change: Option<&str>,
+    start_change: Option<Option<NaiveDateTime>>,
+) -> Result<Vec<i64>, Fallback> {
+    sync_event_conference_in(call, conf_id, loaded, None, title_change, start_change).await
+}
+
+/// [`sync_event_conference`] on the object this request moved to `moved_to`
+/// (`attr_readonly` kept the row's context, but the object has the new one).
+pub(crate) async fn sync_event_conference_in(
+    call: &Call,
+    conf_id: i64,
+    loaded: Option<Plugin>,
+    moved_to: Option<EventCtx>,
     title_change: Option<&str>,
     start_change: Option<Option<NaiveDateTime>>,
 ) -> Result<Vec<i64>, Fallback> {
@@ -1499,27 +1816,20 @@ pub(crate) async fn sync_event_conference(
         .await?
         .pop()
         .ok_or(Fallback::AFTER_WRITE)?;
-    if conf.context_type != "Course" {
-        return Err(Fallback("calendar web_conference non-course context"));
-    }
-    let course_id = conf.context_id;
+    let ectx = match moved_to.and_then(EventCtx::conference_context) {
+        Some(to) => to,
+        None => EventCtx::of(&conf.context_type, conf.context_id).ok_or(Fallback::AFTER_WRITE)?,
+    };
+    let (ctx, _) = load_ctx(call, ectx.kind(), &ectx.id().to_string()).await.map_err(Fallback::after_write)?;
     let root = conf.root_account_id;
     let mut title = title_change.map(str::to_string).or(conf.title.clone()).unwrap_or_default();
     if title.trim().is_empty() {
-        title = "Course Web Conference".to_string();
+        title = default_title(ctx.kind).to_string();
     }
     let mut settings = decode_settings(conf.settings.as_deref())?;
-    // a conference loaded from the database merges its type's fields on every save
-    let loaded_plugin = if built_here { None } else { plugin_of_kind(conf.kind.as_deref()) };
-    if let Some(plugin) = loaded_plugin {
-        let mut user: Vec<(String, RubyValue)> = plugin
-            .user_setting_fields()
-            .iter()
-            .map(|(n, _)| {
-                let key = RubyValue::Symbol((*n).to_string());
-                (n.to_string(), settings.iter().find(|(k, _)| *k == key).map_or(RubyValue::Nil, |(_, v)| v.clone()))
-            })
-            .collect();
+    // `user_settings` is the loaded class's view; `merge_user_settings` the type's fields
+    if let Some(plugin) = loaded {
+        let mut user = loaded_user_settings(&settings, plugin);
         if let Some(start) = start_change {
             if let Some(slot) = user.iter_mut().find(|(k, _)| k == "scheduled_date") {
                 let zone = RubyValue::Object {
@@ -1529,26 +1839,48 @@ pub(crate) async fn sync_event_conference(
                 slot.1 = start.map_or(RubyValue::Nil, |t| twz(t, zone, &tz));
             }
         }
-        merge_user_settings(&mut settings, plugin, Some(&user));
+        merge_before_save(&mut settings, plugin_of_kind(conf.kind.as_deref()), &user);
     }
+    let participants: Vec<(i64, Option<String>)> = gdb::conference_participants(pool, conf_id).await?;
+    // the `invitees` association `members - invitees` loads (the response shows it)
+    let invitees: Vec<i64> = gdb::conference_user_ids(pool, conf_id, Some("invitee"), true).await?;
     // `invite_users_from_context`: participating members who aren't invitees yet
-    let members = gdb::course_participating_user_ids(pool, course_id, &gdb::course_user_ids(pool, course_id).await?).await?;
-    let invitees: Vec<i64> = gdb::conference_participants(pool, conf_id)
-        .await?
-        .into_iter()
-        .filter(|(_, t)| t.as_deref() == Some("invitee"))
-        .map(|(u, _)| u)
-        .collect();
-    // `web_conference_invitation`: the new participants with an active membership,
-    // when the course is available
-    let participants: Vec<i64> = gdb::conference_participants(pool, conf_id).await?.into_iter().map(|(u, _)| u).collect();
-    let new_participants: Vec<i64> = members.iter().copied().filter(|u| !participants.contains(u)).collect();
-    let invitation = if !new_participants.is_empty() && canvas_db::notify_store::course_available(pool, course_id).await? {
-        let users = gdb::course_active_member_ids(pool, course_id, &new_participants).await?;
-        let users: Vec<i64> = new_participants.iter().copied().filter(|u| users.contains(u)).collect();
-        crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?
+    let members: Vec<i64> = if loaded == Some(Plugin::Lti) {
+        Vec::new()
     } else {
+        match ectx {
+            EventCtx::Course(cid) => gdb::course_participating_user_ids(pool, cid, &gdb::course_user_ids(pool, cid).await?).await?,
+            EventCtx::Group(gid) => group_participants(pool, gid, ctx.course_id).await?,
+            _ => unreachable!("EventCtx::of is a course or group"),
+        }
+    };
+    // `web_conference_invitation`: the new participants with an active membership,
+    // when the context is available
+    let new_participants: Vec<i64> =
+        members.iter().copied().filter(|u| !participants.iter().any(|(p, _)| p == u)).collect();
+    let invitation = if new_participants.is_empty() {
         None
+    } else {
+        let (available, active) = match ectx {
+            EventCtx::Course(cid) => (
+                canvas_db::notify_store::course_available(pool, cid).await?,
+                gdb::course_active_member_ids(pool, cid, &new_participants).await?,
+            ),
+            EventCtx::Group(gid) => (
+                match ctx.course_id {
+                    Some(cid) => gdb::course_available_and_not_concluded(pool, cid, now).await?,
+                    None => true,
+                },
+                gdb::group_active_member_ids(pool, gid, &new_participants).await?,
+            ),
+            _ => unreachable!("EventCtx::of is a course or group"),
+        };
+        if available {
+            let users: Vec<i64> = new_participants.iter().copied().filter(|u| active.contains(u)).collect();
+            crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?
+        } else {
+            None
+        }
     };
     let mut tx = pool.begin().await?;
     for uid in members.iter().filter(|u| !invitees.contains(u)) {
@@ -1556,14 +1888,24 @@ pub(crate) async fn sync_event_conference(
     }
     let encoded = yaml::encode_ruby(&RubyValue::Hash(settings));
     gdb::update_web_conference_fields(
-        &mut tx, conf_id, &title, conf.description.as_deref(), conf.start_at, conf.end_at, &encoded, "Course", course_id, now, None,
+        &mut tx, conf_id, &title, conf.description.as_deref(), conf.start_at, conf.end_at, &encoded,
+        ctx.type_name(), ctx.id, now, None,
     )
     .await?;
     tx.commit().await?;
     if let Some((n, plan)) = invitation {
-        let course_name = canvas_db::notify_store::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
         let base = crate::notifications::base_url(&call.ctx);
-        let r = crate::notifications::web_conference_invitation(&base, course_id, &course_name, &title);
+        let r = match ectx {
+            EventCtx::Course(cid) => {
+                let course_name = canvas_db::notify_store::names(pool, "courses", &[cid]).await?.pop().unwrap_or_default();
+                crate::notifications::web_conference_invitation(&base, cid, &course_name, &title)
+            }
+            EventCtx::Group(gid) => {
+                let name = canvas_db::notify_store::names(pool, "groups", &[gid]).await?.pop().unwrap_or_default();
+                render_conference_invitation(&base, &ctx.path(), &name, &title)
+            }
+            _ => unreachable!("EventCtx::of is a course or group"),
+        };
         let rendered = vec![r; plan.deliveries.len()];
         canvas_db::notify_store::write_in_zone(pool, &n, &plan, "WebConference", conf_id, Some(root), &rendered, now, &tz.iana, tz.utc_to_local(now)).await?;
     }
