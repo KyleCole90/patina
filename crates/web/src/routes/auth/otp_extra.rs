@@ -128,7 +128,7 @@ pub(super) fn check_csrf_for_write(
             header_str(&parts.headers, "x-csrf-token"),
         ];
         if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-            return Err(Fallback("CSRF token"));
+            return Err(Fallback::INVALID_AUTHENTICITY);
         }
     }
     Ok(())
@@ -169,12 +169,10 @@ where
     let origin = format!("{scheme}://{host}");
     match handler(ctx, parts.clone(), params, origin).await {
         Ok(res) => res,
-        Err(Fallback("CSRF token")) => {
+        Err(f) if f.0 == Fallback::INVALID_AUTHENTICITY.0 => {
             crate::page::error_pages::invalid_authenticity(app, parts, bytes).await
         }
-        Err(Fallback(why)) => {
-            crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await
-        }
+        Err(f) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), f.0).await,
     }
 }
 
@@ -485,9 +483,21 @@ pub async fn external_auth_observer_redirect_login(
             attach_session_and_csrf(&ctx, &parts, &mut res, None);
             return Ok(super::login_redirect::cache_buster(is_xhr(&parts.headers), res));
         }
-        // Valid case stores ActionController::Parameters in session[:parent_registration], which
-        // in Rails 8 raises TypeError during EncryptedCookieStore marshaling; defer to Rails
-        Err(Fallback("external_auth_observers redirect_login session params"))
+        // the valid case stores `ActionController::Parameters` in
+        // `session[:parent_registration]`, which can't be marshaled: the
+        // session's commit raises outside the controller, so ShowExceptions
+        // answers with a GET of /500 and no session cookies
+        let mut dispatch = parts.clone();
+        dispatch.extensions.insert(crate::api::error_report::OriginalRequestPath(parts.uri.path().into()));
+        dispatch.method = axum::http::Method::GET;
+        dispatch.uri = axum::http::Uri::from_static("/500");
+        let mut res = crate::page::error_pages::exception_page(
+            ctx.app.clone(), dispatch, axum::body::Bytes::new(), "TypeError", "can't dump IO".into(), "", &[],
+        )
+        .await;
+        res.headers_mut().remove(axum::http::header::SET_COOKIE);
+        res.extensions_mut().insert(crate::proxy::RoutingError);
+        Ok(res)
     })
     .await
 }
@@ -508,10 +518,27 @@ pub async fn oauth1_callback(State(app): State<AppState>, req: Request) -> Respo
         else {
             return Err(Fallback::NOT_FOUND);
         };
-        if ap.auth_type.as_deref() != Some("oauth") {
-            return Err(Fallback::NOT_FOUND);
+        // `find_sti_class`: no type Rails loads is an `AuthenticationProvider::OAuth`,
+        // and a row of a type it can't load raises before the class check
+        const STI: &[&str] = &[
+            "cas", "ldap", "saml", "apple", "clever", "facebook", "google", "microsoft", "saml_idp_discovery",
+            "canvas", "github", "linkedin", "openid_connect",
+        ];
+        match ap.auth_type.as_deref().filter(|t| !t.is_empty()) {
+            None => Err(Fallback::NOT_FOUND),
+            Some(t) if STI.contains(&t) => Err(Fallback::NOT_FOUND),
+            Some(t) => Err(Fallback::raised(
+                "ActiveRecord::SubclassNotFound",
+                format!(
+                    "The single-table inheritance mechanism failed to locate the subclass: '{t}'. This error is raised \
+                     because the column 'auth_type' is reserved for storing the class in case of inheritance. Please \
+                     rename this column if you didn't intend it to be used for storing the inheritance class or \
+                     overwrite AuthenticationProvider.inheritance_column to use another column for that information. \
+                     If you wish to disable single-table inheritance for AuthenticationProvider set \
+                     AuthenticationProvider.inheritance_column to nil"
+                ),
+            )),
         }
-        Err(Fallback("oauth1 provider callback"))
     })
     .await
 }

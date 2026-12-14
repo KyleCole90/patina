@@ -436,6 +436,36 @@ pub(crate) fn strip_host(link: &str, host: &str, port: u16) -> String {
     out
 }
 
+/// The components `URI.parse` gives a string, as `URI::Generic` keeps
+/// them (`None` where it raises `URI::InvalidURIError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Parsed {
+    /// Downcased, as `URI::Generic#set_scheme` stores it.
+    pub scheme: Option<String>,
+    pub userinfo: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<String>,
+    /// `nil` for an opaque URI (`mailto:x`), and for `scheme:` alone.
+    pub path: Option<String>,
+    pub query: Option<String>,
+    pub fragment: Option<String>,
+}
+
+pub(crate) fn parse(raw: &str) -> Option<Parsed> {
+    let u = raw.is_ascii().then(|| split(raw)).flatten()?;
+    // `split` keeps no path for an opaque URI; a `scheme:` alone reads the same
+    let opaque = u.scheme.is_some() && u.host.is_none() && u.path.is_empty();
+    Some(Parsed {
+        scheme: u.scheme.map(str::to_ascii_lowercase),
+        userinfo: u.userinfo.map(str::to_string),
+        host: u.host.map(str::to_string),
+        port: u.port.map(str::to_string),
+        path: (!opaque).then(|| u.path.to_string()),
+        query: u.query.map(str::to_string),
+        fragment: u.fragment.map(str::to_string),
+    })
+}
+
 /// `URI.parse` accepts relative references as well as absolute URLs.
 pub(crate) fn valid_reference(raw: &str) -> bool {
     raw.is_ascii() && split(raw).is_some()

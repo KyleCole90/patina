@@ -91,8 +91,8 @@ where
             })
             .await
         }
-        Err(Fallback("CSRF token")) => crate::page::error_pages::invalid_authenticity(app, parts, bytes).await,
-        Err(Fallback(why)) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+        Err(f) if f.0 == Fallback::INVALID_AUTHENTICITY.0 => crate::page::error_pages::invalid_authenticity(app, parts, bytes).await,
+        Err(f) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), f.0).await,
     }
 }
 

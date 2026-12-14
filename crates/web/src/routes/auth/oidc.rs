@@ -55,19 +55,6 @@ pub(super) fn host_with_port(parts: &Parts) -> (String, String) {
     (scheme, host.strip_suffix(default).unwrap_or(host).to_string())
 }
 
-/// `aac.debugging?` (a `failsafe:` Redis read: unreachable reads as unset).
-fn debugging(ctx: &Ctx, gid: i64) -> bool {
-    RedisClient::connect(ctx.app.test_mode)
-        .ok()
-        .and_then(|mut r| r.get(&format!("auth_provider_debugging/{gid}/debugging")).ok().flatten())
-        .is_some()
-}
-
-/// `Canvas::Plugin.value_to_boolean`, true side.
-fn truthy(v: &str) -> bool {
-    matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "on" | "1")
-}
-
 /// `Faraday::Utils.escape`: `[a-zA-Z0-9.~_-]` stay, everything else (a
 /// space too) is `%XX`.
 fn faraday_escape(s: &str) -> String {
@@ -161,47 +148,17 @@ pub(super) fn end_session_url(endpoint: &str, client_id: Option<&str>, login_url
     Some(out)
 }
 
-/// An absolute `http(s)://host[:port]/path` URL Faraday's `build_url` keeps
-/// as written: a lowercase host, no userinfo, query, fragment or default
-/// port, and a non-empty path of plain characters.
-fn plain_absolute_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else { return false };
-    if !matches!(scheme, "http" | "https") {
-        return false;
-    }
-    let Some(slash) = rest.find('/') else { return false };
-    let (authority, path) = rest.split_at(slash);
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    let default = if scheme == "https" { "443" } else { "80" };
-    if port.is_some_and(|p| p.is_empty() || p == default || !p.bytes().all(|b| b.is_ascii_digit()) || p.starts_with('0')) {
-        return false;
-    }
-    !host.is_empty()
-        && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~'))
-}
-
 /// `scope_for_options`: `openid` first, then the configured scopes, plus
 /// what `requested_claims` (the login attribute and federated attributes) need.
 fn scope_for_options(aac: &AuthProviderRow) -> Result<String, Fallback> {
     let login_attribute = aac.login_attribute.as_deref().filter(|s| !s.is_empty()).unwrap_or("sub");
     // `requested_claims`: the login attribute, then each federated attribute's claim
-    let settings: Value = serde_json::from_str(&aac.settings).map_err(|_| Fallback("oidc settings json"))?;
+    let settings = provider_settings(aac)?;
     let mut claims = vec![login_attribute.to_string()];
-    match settings.get("federated_attributes") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(m)) => {
-            for d in m.values() {
-                match d.get("attribute") {
-                    Some(Value::String(a)) => claims.push(a.clone()),
-                    _ => return Err(Fallback("oidc federated attribute shape")),
-                }
-            }
+    for (_, attr) in federated_attributes(&settings).map_err(crate::api::raised::before_write)? {
+        if let Some(Value::String(a)) = attr {
+            claims.push(a);
         }
-        Some(_) => return Err(Fallback("oidc federated attribute shape")),
     }
     let has = |c: &str| claims.iter().any(|x| x == c);
     let mut result: Vec<&str> = vec!["openid"];
@@ -231,7 +188,7 @@ fn scope_for_options(aac: &AuthProviderRow) -> Result<String, Fallback> {
     Ok(seen.join(" "))
 }
 
-/// `Login::Shared.set_return_to_from_provider` with no pseudonym: a same-host
+/// SAML's reading of `Login::Shared.set_return_to_from_provider` with no pseudonym: a same-host
 /// URL or an absolute path outside `/login` becomes `session[:return_to]`.
 /// `Some(true)` when it set it; `None` for a URL this doesn't read as
 /// `URI.parse` does, or one only a pseudonym's account could match.
@@ -295,80 +252,184 @@ pub(super) fn set_return_to_from_provider(
     Some(true)
 }
 
+/// `Login::Shared.set_return_to_from_provider(request, session, pseudonym,
+/// domain_root_account, url)`. `url` is `None` for a value that isn't a
+/// string (`URI.parse` raises `InvalidURIError` for it, which is rescued);
+/// `pseudonym` is the login's global id and its user's.
+pub(super) async fn set_return_to(
+    ctx: &Ctx,
+    parts: &Parts,
+    sess: &mut SessionHash,
+    pseudonym: Option<(i64, i64)>,
+    url: Option<&str>,
+) -> Result<bool, Fallback> {
+    let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let Some(uri) = crate::ruby_uri::parse(url) else { return Ok(false) };
+    let Some(path) = uri.path.as_deref() else { return Ok(false) };
+    let (scheme, host_with_port) = host_with_port(parts);
+    if path.starts_with("/login") || uri.scheme.as_deref().is_some_and(|s| s != scheme && s != "https") {
+        return Ok(false);
+    }
+    let Some(host) = uri.host.as_deref() else {
+        // absolute paths on the same domain
+        if path.starts_with('/') {
+            sess.set_str("return_to", url);
+            return Ok(true);
+        }
+        return Ok(false);
+    };
+    if host == host_with_port {
+        sess.set_str("return_to", url);
+        return Ok(true);
+    }
+    // `Account.find_by_domain(uri.host)`: `Account.default` on the default host
+    if crate::routes::modules::default_host(ctx).as_deref() != Some(host) {
+        return Ok(false);
+    }
+    let pool = ctx.app.db.default_pool();
+    let default_id = canvas_db::accounts::special(pool, "default").await.map_err(crate::api::raised::db_err)?.map(|a| a.id);
+    let same_root = default_id == Some(ctx.domain_root_account.id);
+    // `pseudonym&.works_for_account?` is true for any login
+    if !same_root && pseudonym.is_none() {
+        return Ok(false);
+    }
+    let Some((pseudonym_gid, user_gid)) = pseudonym else {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'global_id' for nil".into()));
+    };
+    let token = session_token(ctx, pseudonym_gid, Some(user_gid));
+    let query = match uri.query.as_deref() {
+        Some(q) => format!("{q}&session_token={token}"),
+        None => format!("session_token={token}"),
+    };
+    sess.set_str("return_to", &uri_to_s(&uri, Some(&query)));
+    Ok(true)
+}
+
+/// `URI::Generic#to_s` with `query` in place of the URI's own.
+pub(super) fn uri_to_s(uri: &crate::ruby_uri::Parsed, query: Option<&str>) -> String {
+    let mut s = String::new();
+    if let Some(sc) = &uri.scheme {
+        s.push_str(sc);
+        s.push(':');
+    }
+    if let Some(h) = &uri.host {
+        s.push_str("//");
+        if let Some(u) = &uri.userinfo {
+            s.push_str(u);
+            s.push('@');
+        }
+        s.push_str(h);
+        let default = match uri.scheme.as_deref() {
+            Some("http" | "ws") => Some(80),
+            Some("https" | "wss") => Some(443),
+            Some("ftp") => Some(21),
+            _ => None,
+        };
+        if let Some(p) = uri.port.as_deref().filter(|p| !p.is_empty()) {
+            let n: u64 = p.parse().unwrap_or(0);
+            if Some(n) != default {
+                s.push_str(&format!(":{n}"));
+            }
+        }
+    }
+    s.push_str(uri.path.as_deref().unwrap_or(""));
+    if let Some(q) = query {
+        s.push('?');
+        s.push_str(q);
+    }
+    if let Some(f) = &uri.fragment {
+        s.push('#');
+        s.push_str(f);
+    }
+    s
+}
+
+/// `SessionToken.new(pseudonym_id, current_user_id:).to_s` (`JSONToken`,
+/// HMAC-SHA1 signed with the first encryption key).
+fn session_token(ctx: &Ctx, pseudonym_id: i64, current_user_id: Option<i64>) -> String {
+    use base64::Engine;
+    let key = &ctx.app.encryption_keys[0];
+    let created_at = ctx.clock.now().timestamp();
+    let user = current_user_id.map(|u| u.to_string()).unwrap_or_default();
+    let sig = canvas_core::token::hashed(&format!("{created_at}::{pseudonym_id}::{user}::"), key);
+    let mut b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_bytes());
+    b64.push('\n');
+    let token = serde_json::json!({
+        "created_at": created_at,
+        "pseudonym_id": pseudonym_id,
+        "current_user_id": current_user_id,
+        "used_remember_me_token": null,
+        "consent_from_mobile": null,
+        "signature": { "_binary": b64 },
+    });
+    let enc = base64::engine::general_purpose::STANDARD.encode(token.to_string());
+    enc.replace('+', "-").replace('/', "_").replace('=', "")
+}
+
 pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String, path_id: Option<String>) -> Outcome {
+    use crate::api::Param;
     // `fix_ms_office_redirects`
     if super::login_redirect::ms_office(header(&parts.headers, "user-agent")) {
         return Ok(super::login_redirect::ms_office_page(&ctx));
     }
     let key = &ctx.app.cookie_key;
-    if ctx.voided_session {
-        return Err(Fallback("oidc voided session"));
-    }
     let now = ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
-    let (scheme, host_port) = host_with_port(&parts);
-    if params.value("target_link_uri").is_some() && params.get("target_link_uri").is_none() {
-        return Err(Fallback("oidc non-scalar target_link_uri"));
-    }
-    let set_return_to = set_return_to_from_provider(
-        &mut sess,
-        &scheme,
-        &host_port,
-        crate::routes::modules::default_host(&ctx).as_deref(),
-        params.get("target_link_uri"),
-    )
-    .ok_or(Fallback("oidc target_link_uri"))?;
+    // `invalidate_session` keeps a login controller's `new` going on an
+    // empty session
+    let mut sess = if ctx.voided_session {
+        SessionHash::default()
+    } else {
+        SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after)
+    };
+    let (_, host_port) = host_with_port(&parts);
+    let target = match params.value("target_link_uri") {
+        Some(Param::Str(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    set_return_to(&ctx, &parts, &mut sess, None, target).await?;
+    let nonce = random_hex(24);
+    push_nonce(&mut sess, &nonce)?;
 
-    // `aac`: by `iss` first, else `params[:id]`, else the first active one
+    // `aac`: by `iss` first, else `params[:id]`, else the first active one;
+    // `RecordNotFound` answers with the session as it now is
     let pool = ctx.app.db.default_pool();
     let root_id = ctx.domain_root_account.id;
-    let aac = if let Some(iss) = params.value("iss") {
-        let Some(iss) = iss.text() else { return Err(Fallback("oidc non-scalar iss")) };
-        db::find_active_auth_provider_by_type_and_issuer(pool, root_id, "openid_connect", iss).await.map_err(crate::api::raised::db_err)?
-    } else if let Some(id) = path_id.as_deref().or_else(|| params.get("id")) {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Fallback("oidc provider id shape"));
+    let truthy = |p: &Param| !matches!(p, Param::Null | Param::Bool(false));
+    let aac = if let Some(iss) = params.value("iss").filter(|p| truthy(p)) {
+        // `where(idp_entity_id: params[:iss])`: a list is `IN (...)`
+        let values: Vec<String> = match iss {
+            Param::Str(s) | Param::Num(s) => vec![s.clone()],
+            Param::Bool(b) => vec![if *b { "t".into() } else { "f".into() }],
+            Param::List(items) => items.iter().filter_map(|i| i.text().map(str::to_string)).collect(),
+            _ => return Err(Fallback::raised("TypeError", "can't quote ActionController::Parameters".into())),
+        };
+        let mut found = None;
+        for v in &values {
+            found = db::find_active_auth_provider_by_type_and_issuer(pool, root_id, "openid_connect", v)
+                .await
+                .map_err(crate::api::raised::db_err)?;
+            if found.is_some() {
+                break;
+            }
         }
-        let id: i64 = id.parse().map_err(|_| Fallback("oidc provider id shape"))?;
-        db::find_active_auth_provider_by_id(pool, root_id, id)
-            .await
-            .map_err(crate::api::raised::db_err)?
-            .filter(|ap| ap.auth_type.as_deref() == Some("openid_connect"))
+        found
+    } else if let Some(raw) = path_id.clone().or_else(|| params.value("id").filter(|p| truthy(p)).map(Param::ruby_to_s)) {
+        match crate::api::find::find_id(&raw)? {
+            Some(id) => db::find_active_auth_provider_by_id(pool, root_id, id)
+                .await
+                .map_err(crate::api::raised::db_err)?
+                .filter(|ap| ap.auth_type.as_deref() == Some("openid_connect")),
+            None => None,
+        }
     } else {
         db::find_active_auth_provider_by_type(pool, root_id, "openid_connect").await.map_err(crate::api::raised::db_err)?
     };
     let Some(aac) = aac else {
-        if set_return_to {
-            return Err(Fallback("oidc provider not found with return_to"));
-        }
-        return super::login::not_found_page(ctx, &parts).await;
+        return not_found_with_session(ctx, &parts, sess).await;
     };
     let gid = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)? + aac.id;
-    if debugging(&ctx, gid) {
-        return Err(Fallback("oidc provider debugging"));
-    }
-    let Some(client_id) = aac.entity_id.as_deref() else {
-        return Err(Fallback("oidc without a client_id"));
-    };
-    let Some(authorize_url) = aac.log_in_url.as_deref().filter(|u| plain_absolute_url(u)) else {
-        return Err(Fallback("oidc authorize_url shape"));
-    };
-
-    // `push_nonce`
-    let nonce = random_hex(24);
-    let mut nonces = match sess.get("oauth2_nonce") {
-        None | Some(SessionVal::Nil) => Vec::new(),
-        Some(SessionVal::Array(items)) => {
-            let mut out = Vec::new();
-            for v in items {
-                out.push(v.as_str().ok_or(Fallback("oidc stored nonce shape"))?);
-            }
-            out
-        }
-        Some(_) => return Err(Fallback("oidc stored nonce shape")),
-    };
-    nonces.push(nonce.clone());
-    sess.set("oauth2_nonce", marshal_str_array(&nonces));
 
     // `Canvas::Security.create_jwt({aac_id:, nonce:, host:}, 10.minutes.from_now)`
     let mut claims = Map::new();
@@ -378,28 +439,129 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String, 
     claims.insert("exp".into(), Value::from(now + 600));
     let state = sign_jwt_hs256(&Value::Object(claims), crate::security_yml::jwt_encryption_key()?);
 
-    // `additional_authorize_params`
-    let mut query: Vec<(&str, String)> = vec![
-        ("response_type", "code".into()),
-        ("client_id", client_id.to_string()),
-        ("redirect_uri", format!("{origin}/login/oauth2/callback")),
-        ("state", state),
-        ("nonce", nonce),
-        ("scope", scope_for_options(&aac)?),
+    // `generate_authorize_url` with `additional_authorize_params`:
+    // `params.permit(:login_hint)` keeps a scalar (a JSON null too)
+    let mut query: Vec<(String, Option<String>)> = vec![
+        ("response_type".into(), Some("code".into())),
+        ("client_id".into(), aac.entity_id.clone()),
+        ("redirect_uri".into(), Some(format!("{origin}/login/oauth2/callback"))),
+        ("state".into(), Some(state)),
+        ("nonce".into(), Some(nonce.clone())),
+        ("scope".into(), Some(scope_for_options(&aac)?)),
     ];
-    if let Some(hint) = params.value("login_hint") {
-        let Some(hint) = hint.text() else { return Err(Fallback("oidc non-scalar login_hint")) };
-        query.push(("login_hint", hint.to_string()));
+    match params.value("login_hint") {
+        Some(Param::Null) => query.push(("login_hint".into(), None)),
+        Some(p @ (Param::Str(_) | Param::Num(_) | Param::Bool(_))) => query.push(("login_hint".into(), Some(p.ruby_to_s()))),
+        _ => {}
     }
-    if super::session_cookie::force_login_after_logout(&mut sess, ctx.clock.now()) || params.get("force_login").is_some_and(truthy) {
-        query.push(("prompt", "login".into()));
-    } else if params.value("force_login").is_some_and(|v| v.text().is_none()) {
-        return Err(Fallback("oidc non-scalar force_login"));
+    let force = match params.value("force_login") {
+        Some(p) => p.text().is_some_and(truthy_str),
+        None => false,
+    };
+    if super::session_cookie::force_login_after_logout(&mut sess, ctx.clock.now()) || force {
+        query.push(("prompt".into(), Some("login".into())));
     }
-    // Faraday's `NestedParamsEncoder` sorts the keys
-    query.sort_by(|a, b| a.0.cmp(b.0));
-    let qs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", faraday_escape(v))).collect();
-    rails_redirect(&ctx, &format!("{authorize_url}?{}", qs.join("&")), sess.to_set_cookie(key, now))
+    let authorize_url = faraday_build_url(aac.log_in_url.as_deref(), query)?;
+
+    let mut debug = super::aac_debug::AacDebug::new(ctx.app.test_mode, gid);
+    if debug.debugging() && debug.set("nonce", &nonce, false) {
+        let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+        debug.set("debugging", &crate::i18n::t_inferred(&locale, "Redirected to identity provider", &[]), true);
+        debug.set("authorize_url", &authorize_url, true);
+    }
+    let mut res = rails_redirect(&ctx, &authorize_url, sess.to_set_cookie(key, now))?;
+    if ctx.voided_session
+        && let Some(c) = super::login::destroy_remember_me_cookie(pool, &parts.headers, ctx.session_writes.as_ref()).await
+    {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    Ok(res)
+}
+
+/// `Canvas::Plugin.value_to_boolean`, true side, for a string.
+fn truthy_str(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "on" | "1")
+}
+
+/// `Faraday::Connection#build_url(url, params)` on OAuth2's connection (no
+/// site, so `url_prefix` is `http:/`): the URL's own query decoded, the
+/// params merged over it, and the keys sorted (`NestedParamsEncoder`).
+/// A param with no value is its key alone.
+fn faraday_build_url(url: Option<&str>, params: Vec<(String, Option<String>)>) -> Result<String, Fallback> {
+    let url = url.unwrap_or("");
+    let invalid = || Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {}", crate::api::raised::ruby_inspect_str(url)));
+    let mut uri = crate::ruby_uri::parse(url).ok_or_else(invalid)?;
+    if uri.scheme.is_none() {
+        // `URI("http:/") + url`
+        uri.scheme = Some("http".into());
+        if uri.host.is_none() {
+            let path = uri.path.clone().unwrap_or_default();
+            let merged = if path.starts_with('/') {
+                path
+            } else {
+                format!("/{path}")
+            };
+            uri.path = Some(remove_dot_segments(&merged));
+        }
+    }
+    let mut pairs: Vec<(String, Option<String>)> = Vec::new();
+    for seg in uri.query.as_deref().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = match seg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (seg, None),
+        };
+        let key = String::from_utf8_lossy(&www_form_unescape(k)).into_owned();
+        if key.contains(['[', ']']) {
+            return Err(Fallback("oidc authorize_url query with nested keys"));
+        }
+        let val = v.map(|v| String::from_utf8_lossy(&www_form_unescape(v)).into_owned());
+        match pairs.iter_mut().find(|(x, _)| *x == key) {
+            Some(e) => e.1 = val,
+            None => pairs.push((key, val)),
+        }
+    }
+    for (k, v) in params {
+        match pairs.iter_mut().find(|(x, _)| *x == k) {
+            Some(e) => e.1 = v,
+            None => pairs.push((k, v)),
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let qs: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| match v {
+            Some(v) => format!("{}={}", faraday_escape(k), faraday_escape(v)),
+            None => faraday_escape(k),
+        })
+        .collect();
+    Ok(uri_to_s(&uri, Some(&qs.join("&"))))
+}
+
+/// RFC 3986 `remove_dot_segments`, as `URI::Generic#merge` runs it.
+fn remove_dot_segments(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let segs: Vec<&str> = path.split('/').collect();
+    for (i, seg) in segs.iter().enumerate() {
+        let last = i == segs.len() - 1;
+        match *seg {
+            "." => {
+                if last {
+                    out.push("");
+                }
+            }
+            ".." => {
+                if out.len() > 1 {
+                    out.pop();
+                }
+                if last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    let joined = out.join("/");
+    if joined.starts_with('/') { joined } else { format!("/{joined}") }
 }
 
 /// A redirect from these controllers, with the session cookie.
@@ -487,131 +649,80 @@ pub(super) async fn connect_failure(ep: &TokenEndpoint) -> Option<String> {
 
 pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: String) -> Outcome {
     let key = &ctx.app.cookie_key;
-    if ctx.voided_session {
-        return Err(Fallback("oidc voided session"));
-    }
-    // every answer below is a translated flash: English only
     let pool = ctx.app.db.default_pool();
     let root = db::find_account(pool, ctx.domain_root_account.id).await.map_err(crate::api::raised::db_err)?;
-    if root.as_ref().is_some_and(|r| r.default_locale.is_some()) || ctx.login.is_some() {
-        return Err(Fallback("oidc callback locale or session"));
-    }
-    crate::page::english_only(header(&parts.headers, "accept-language"), None)?;
+    let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+    let tr = |s: &str| crate::i18n::t_inferred(&locale, s, &[]);
     let now = ctx.clock.now();
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now.timestamp(), ctx.session_expire_after);
 
     // `validate_request`
-    let text = |name: &str| -> Result<Option<&str>, Fallback> {
-        match params.value(name) {
-            None => Ok(None),
-            Some(v) => v.text().map(Some).ok_or(Fallback("oidc non-scalar callback param")),
-        }
-    };
-    if let Some(desc) = text("error_description")? {
-        // `Sanitize.clean`: plain text passes through unchanged
-        if desc.bytes().any(|b| matches!(b, b'<' | b'>' | b'&' | b'"') || b < 0x20) {
-            return Err(Fallback("oidc error_description markup"));
-        }
-        return flash_redirect(&ctx, sess, &origin, desc);
+    let truthy = |p: &crate::api::Param| !matches!(p, crate::api::Param::Null | crate::api::Param::Bool(false));
+    // `blank?`: `false.blank?` too
+    let blank = |name: &str| params.value(name).is_none_or(|p| p.blank() || matches!(p, crate::api::Param::Bool(false)));
+    if let Some(desc) = params.value("error_description").filter(|p| truthy(p)) {
+        // `Sanitize.clean` reads `to_s` (a hash or an array's `inspect`)
+        let clean = crate::user_content::sanitize_default(&desc.ruby_to_s())?;
+        return flash_redirect(&ctx, sess, &origin, &clean);
     }
-    let blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
-    let state = text("state")?;
-    if blank(state) {
-        return flash_redirect(&ctx, sess, &origin, "Missing state parameter from external authentication service");
+    if blank("state") {
+        return flash_redirect(&ctx, sess, &origin, &tr("Missing state parameter from external authentication service"));
     }
-    if blank(text("code")?) {
-        return flash_redirect(&ctx, sess, &origin, "Missing code parameter from external authentication service");
+    if blank("code") {
+        return flash_redirect(&ctx, sess, &origin, &tr("Missing code parameter from external authentication service"));
     }
     // `rescue Canvas::Security::TokenExpired`, an alias of
     // `AuthenticationError`: an invalid token is answered as an expired one
-    let Ok(jwt) = decode_canvas_jwt(state.unwrap_or_default(), now, false) else {
-        return flash_redirect(&ctx, sess, &origin, "It took too long to login. Please try again");
+    let jwt = match params.value("state").map(|p| p.ruby_to_s()).map(|st| decode_canvas_jwt(&st, now, false)) {
+        Some(Ok(j)) => j,
+        _ => return flash_redirect(&ctx, sess, &origin, &tr("It took too long to login. Please try again")),
     };
     let nonce = jwt.get("nonce").unwrap_or(&Value::Null);
-    let blank = match nonce {
+    let nonce_blank = match nonce {
         Value::Null | Value::Bool(false) => true,
         Value::String(s) => s.trim().is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
         Value::Bool(true) | Value::Number(_) => false,
     };
-    if blank {
-        return flash_redirect(&ctx, sess, &origin, "Missing nonce from external authentication service");
+    if nonce_blank {
+        return flash_redirect(&ctx, sess, &origin, &tr("Missing nonce from external authentication service"));
     }
-    // a stored nonce is a string: any other claim is never found
-    let nonce = nonce.as_str();
-    // `pop_nonce`; a miss raises `InvalidAuthenticityToken`
-    let mut nonces: Vec<String> = match sess.get("oauth2_nonce") {
-        None | Some(SessionVal::Nil) => return Err(Fallback("CSRF token")),
-        Some(SessionVal::Array(items)) => {
-            let mut out = Vec::new();
-            for v in items {
-                out.push(v.as_str().ok_or(Fallback("oidc stored nonce shape"))?);
-            }
-            out
-        }
-        Some(v) => vec![v.as_str().ok_or(Fallback("oidc stored nonce shape"))?],
-    };
-    let Some(found) = nonces.iter().position(|n| Some(n.as_str()) == nonce) else {
-        // an empty list is deleted before the raise: a session write
-        if nonces.is_empty() {
-            return Err(Fallback("oidc nonce mismatch"));
-        }
-        return Err(Fallback("CSRF token"));
-    };
-    nonces.remove(found);
-    if nonces.is_empty() {
-        sess.delete("oauth2_nonce");
-    } else {
-        sess.set("oauth2_nonce", marshal_str_array(&nonces));
+    match pop_nonce(&mut sess, nonce) {
+        PopNonce::Found => {}
+        // `raise ActionController::InvalidAuthenticityToken`
+        PopNonce::Missing => return Err(Fallback::INVALID_AUTHENTICITY),
+        PopNonce::MissingAfterDelete => return invalid_authenticity_with(&ctx, &parts, sess).await,
     }
     sess.reset_saving_keys(LOGIN_SAVED_SESSION_KEYS);
 
-    // `AuthenticationProvider.find(jwt["aac_id"])`, an OAuth2 provider
-    let Some(gid) = jwt.get("aac_id").and_then(Value::as_i64) else {
-        return Err(Fallback("oidc aac_id shape"));
-    };
+    // `AuthenticationProvider.find(jwt["aac_id"])`, an OAuth2 provider;
+    // `RecordNotFound` comes after the reset session
     let base = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)?;
-    let local = if gid >= base && gid < base + canvas_core::id::IDS_PER_SHARD {
-        gid - base
-    } else if gid < canvas_core::id::IDS_PER_SHARD {
-        gid
-    } else {
-        return Err(Fallback("oidc aac on another shard"));
+    let local = match jwt.get("aac_id").and_then(ar_find_id) {
+        Some(gid) if gid >= base && gid < base + canvas_core::id::IDS_PER_SHARD => Some(gid - base),
+        Some(gid) if gid < canvas_core::id::IDS_PER_SHARD => Some(gid),
+        // another shard's id: this deployment has one shard
+        _ => None,
     };
-    let Some(aac) = db::find_auth_provider_by_id_any(pool, local).await.map_err(crate::api::raised::db_err)? else {
-        return Err(Fallback("oidc aac not found"));
+    let aac = match local {
+        Some(id) => db::find_auth_provider_by_id_any(pool, id).await.map_err(crate::api::raised::db_err)?,
+        None => None,
+    };
+    let Some(aac) = aac.filter(|a| oauth2_type(a.auth_type.as_deref())) else {
+        return not_found_with_session(ctx, &parts, sess).await;
     };
     if aac.auth_type.as_deref() != Some("openid_connect") {
-        return Err(Fallback("oidc callback for another provider type"));
+        return Err(Fallback("oauth2 callback for google, microsoft, clever or another OAuth2 provider"));
     }
     let gid = base + aac.id;
-    if debugging(&ctx, gid) {
-        return Err(Fallback("oidc provider debugging"));
+    let mut debug = super::aac_debug::AacDebug::new(ctx.app.test_mode, gid);
+    let debugging = debug.debugging() && debug.get("nonce").as_deref() == nonce.as_str();
+    if debugging {
+        debug.set("debugging", &tr("Received callback from identity provider"), true);
     }
-    // `Canvas.timeout_protection("oauth:<id>")`'s cutoff and settings
-    let tripped = RedisClient::connect(ctx.app.test_mode)
-        .ok()
-        .and_then(|mut r| r.get(&format!("service:timeouts:oauth:{gid}:error_count")).ok().flatten())
-        .is_some();
-    if tripped {
-        return Err(Fallback("oidc timeout protection"));
-    }
-    let setting = |name: String| async move { canvas_db::settings::get(pool, &name).await.ok().flatten() };
-    if setting(format!("service_oauth:{gid}_timeout_protection_method")).await.is_some()
-        || setting(format!("service_oauth:{gid}_timeout")).await.is_some()
-    {
-        return Err(Fallback("oidc timeout protection settings"));
-    }
-    if aac.settings.contains("oauth2_timeout_retries") {
-        return Err(Fallback("oidc timeout retries"));
-    }
-
-    let settings: Value = serde_json::from_str(&aac.settings).map_err(|_| Fallback("oidc settings json"))?;
-    if let Some(f) = super::oidc_login::unported_exchange(&settings) {
-        return Err(f);
-    }
-    if let Some(f) = super::oidc_login::unported_after_exchange(&aac, &settings) {
+    let settings = provider_settings(&aac)?;
+    if let Some(f) = super::oidc_login::unported_after_exchange(&settings) {
         // an IdP that can't be reached fails `get_token` with the
         // ConnectionError `finish` answers, and spends no code
         let unreachable = match token_endpoint(aac.auth_base.as_deref()) {
@@ -622,7 +733,7 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
             return Err(f);
         }
     }
-    let code = text("code")?.unwrap_or_default().to_string();
+    let code = params.value("code").map(|p| p.ruby_to_s()).unwrap_or_default();
     super::oidc_login::finish(
         super::oidc_login::Callback {
             ctx: &ctx,
@@ -631,13 +742,164 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
             sess,
             aac: &aac,
             gid,
-            nonce: nonce.unwrap_or_default().to_string(),
+            nonce: nonce.as_str().unwrap_or_default().to_string(),
             root,
             code,
+            locale: locale.clone(),
+            debug: debugging.then_some(debug),
         },
         &settings,
     )
     .await
+}
+
+/// `AuthenticationProvider::OAuth2` and its subclasses.
+fn oauth2_type(auth_type: Option<&str>) -> bool {
+    matches!(
+        auth_type,
+        Some("openid_connect" | "google" | "microsoft" | "apple" | "clever" | "facebook" | "github" | "linkedin")
+    )
+}
+
+/// `ActiveRecord::Base.find(value)` on a JSON claim: an integer, or a
+/// string of digits (its leading integer, as the id column casts it).
+fn ar_find_id(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)),
+        Value::String(s) => crate::api::find::find_id(s).ok().flatten(),
+        _ => None,
+    }
+}
+
+/// The provider's `settings` (a JSON column; Rails can't load a provider
+/// whose column isn't JSON at all).
+pub(super) fn provider_settings(aac: &AuthProviderRow) -> Result<Value, Fallback> {
+    match serde_json::from_str::<Value>(&aac.settings) {
+        Ok(Value::Null) => Ok(Value::Object(Map::new())),
+        Ok(v) => Ok(v),
+        Err(_) => Err(Fallback::raised("JSON::ParserError", "unexpected token".into())),
+    }
+}
+
+/// `federated_attributes.values.pluck("attribute")`, by canvas name.
+pub(super) fn federated_attributes(settings: &Value) -> Result<Vec<(String, Option<Value>)>, crate::after_write::RubyError> {
+    Ok(super::federated::attributes(settings)?.into_iter().map(|a| (a.canvas, a.provider)).collect())
+}
+
+enum PopNonce {
+    Found,
+    /// `pop_nonce` found nothing and left the session as it was.
+    Missing,
+    /// `pop_nonce` found nothing in an empty array, and deleted it.
+    MissingAfterDelete,
+}
+
+/// `pop_nonce(expected_nonce)` over the session's `oauth2_nonce`, as Ruby
+/// runs it on whatever the key holds (`Array.wrap` of a non-array).
+fn pop_nonce(sess: &mut SessionHash, expected: &Value) -> PopNonce {
+    let matches = |v: &SessionVal| match (v, expected) {
+        (SessionVal::Str(b, _), Value::String(s)) => b == s.as_bytes(),
+        (SessionVal::Int(i), Value::Number(n)) => n.as_i64() == Some(*i),
+        (SessionVal::Bool(b), Value::Bool(e)) => b == e,
+        _ => false,
+    };
+    match sess.get("oauth2_nonce").cloned() {
+        None | Some(SessionVal::Nil | SessionVal::Bool(false)) => PopNonce::Missing,
+        Some(SessionVal::Array(mut items)) => match items.iter().position(matches) {
+            Some(i) => {
+                items.remove(i);
+                if items.is_empty() {
+                    sess.delete("oauth2_nonce");
+                } else {
+                    sess.set("oauth2_nonce", SessionVal::Array(items));
+                }
+                PopNonce::Found
+            }
+            None if items.is_empty() => {
+                sess.delete("oauth2_nonce");
+                PopNonce::MissingAfterDelete
+            }
+            None => PopNonce::Missing,
+        },
+        Some(v) if matches(&v) => {
+            sess.delete("oauth2_nonce");
+            PopNonce::Found
+        }
+        Some(_) => PopNonce::Missing,
+    }
+}
+
+/// `push_nonce`: `(session[:oauth2_nonce] ||= []) << nonce`, as Ruby runs
+/// it on whatever the key holds.
+fn push_nonce(sess: &mut SessionHash, nonce: &str) -> Result<(), Fallback> {
+    match sess.get("oauth2_nonce").cloned() {
+        None | Some(SessionVal::Nil | SessionVal::Bool(false)) => {
+            sess.set("oauth2_nonce", marshal_str_array(&[nonce.to_string()]));
+        }
+        Some(SessionVal::Array(mut items)) => {
+            items.push(SessionVal::str_utf8(nonce));
+            sess.set("oauth2_nonce", SessionVal::Array(items));
+        }
+        // `String#<<` appends in place
+        Some(SessionVal::Str(mut b, enc)) => {
+            b.extend_from_slice(nonce.as_bytes());
+            sess.set("oauth2_nonce", SessionVal::Str(b, enc));
+        }
+        // `Integer#<<` is a shift: the session keeps its integer, and the
+        // string shift count raises
+        Some(SessionVal::Int(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()));
+        }
+        Some(v) => {
+            let class = match v {
+                SessionVal::Bool(_) => "true",
+                SessionVal::Symbol(_) => "Symbol",
+                SessionVal::Hash(..) => "Hash",
+                _ => "Time",
+            };
+            let message = match class {
+                "true" => "undefined method '<<' for true".to_string(),
+                c => format!("undefined method '<<' for an instance of {c}"),
+            };
+            return Err(Fallback::raised("NoMethodError", message));
+        }
+    }
+    Ok(())
+}
+
+/// The AUT page for an `InvalidAuthenticityToken` raised after the action
+/// changed the session: the page, with the action's session cookie.
+async fn invalid_authenticity_with(ctx: &Ctx, parts: &Parts, sess: SessionHash) -> Outcome {
+    let mut req = crate::page::Req::from_parts(ctx.clone(), parts);
+    let res = crate::page::error_pages::authenticity_error(&mut req, &parts.headers, crate::page::error_pages::ErrorAt::default()).await?;
+    Ok(with_session_cookie(ctx, res, sess))
+}
+
+/// Rails' 404 page for a `RecordNotFound` raised after the action changed
+/// the session: `rescue_action_in_public` sets `session[:last_error_id] = nil`
+/// on the action's session.
+async fn not_found_with_session(ctx: Ctx, parts: &Parts, mut sess: SessionHash) -> Outcome {
+    let res = super::login::not_found_page(ctx.clone(), parts).await?;
+    sess.set("last_error_id", SessionVal::Nil);
+    Ok(with_session_cookie(&ctx, res, sess))
+}
+
+/// `res` with `sess` as its session cookie in place of the one it set.
+fn with_session_cookie(ctx: &Ctx, mut res: Response, mut sess: SessionHash) -> Response {
+    let others: Vec<HeaderValue> = res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter(|c| !c.as_bytes().starts_with(b"_normandy_session="))
+        .cloned()
+        .collect();
+    res.headers_mut().remove(header::SET_COOKIE);
+    for c in others {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    let cookie = sess.to_set_cookie(&ctx.app.cookie_key, ctx.clock.now().timestamp());
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    res
 }
 
 /// `GET /login/google/{id}` (`Login::GoogleController#new`).
@@ -711,34 +973,6 @@ async fn oauth2_provider_new(
     if super::login_redirect::ms_office(header(&parts.headers, "user-agent")) {
         return Ok(super::login_redirect::ms_office_page(&ctx));
     }
-    let pool = ctx.app.db.default_pool();
-    let root_id = ctx.domain_root_account.id;
-    let aac = if let Some(raw_id) = path_id.as_deref().or_else(|| params.get("id")) {
-        let Some(pid) = crate::api::find::find_id(raw_id)? else {
-            return super::login::not_found_page(ctx, &parts).await;
-        };
-        db::find_active_auth_provider_by_id(pool, root_id, pid)
-            .await
-            .map_err(crate::api::raised::db_err)?
-            .filter(|ap| ap.auth_type.as_deref() == Some(auth_type))
-    } else {
-        db::find_active_auth_provider_by_type(pool, root_id, auth_type)
-            .await
-            .map_err(crate::api::raised::db_err)?
-    };
-    let Some(aac) = aac else {
-        return super::login::not_found_page(ctx, &parts).await;
-    };
-    let gid = crate::session_sync::global_base(pool)
-        .await
-        .map_err(crate::api::raised::db_err)?
-        + aac.id;
-    if debugging(&ctx, gid) {
-        return Err(Fallback("oauth2 provider debugging"));
-    }
-    let Some(client_id) = aac.entity_id.as_deref().filter(|s| !s.is_empty()) else {
-        return Err(Fallback("oauth2 provider without client_id"));
-    };
     let key = &ctx.app.cookie_key;
     let now = ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
@@ -746,19 +980,30 @@ async fn oauth2_provider_new(
     // no `prompt`, and `just_logged_out` stays
     let (_, host_port) = host_with_port(&parts);
     let nonce = random_hex(24);
-    let mut nonces = match sess.get("oauth2_nonce") {
-        None | Some(SessionVal::Nil) => Vec::new(),
-        Some(SessionVal::Array(items)) => {
-            let mut out = Vec::new();
-            for v in items {
-                out.push(v.as_str().ok_or(Fallback("oidc stored nonce shape"))?);
-            }
-            out
+    push_nonce(&mut sess, &nonce)?;
+
+    let pool = ctx.app.db.default_pool();
+    let root_id = ctx.domain_root_account.id;
+    let aac = if let Some(raw_id) = path_id.as_deref().or_else(|| params.get("id")) {
+        match crate::api::find::find_id(raw_id)? {
+            Some(pid) => db::find_active_auth_provider_by_id(pool, root_id, pid)
+                .await
+                .map_err(crate::api::raised::db_err)?
+                .filter(|ap| ap.auth_type.as_deref() == Some(auth_type)),
+            None => None,
         }
-        Some(_) => return Err(Fallback("oidc stored nonce shape")),
+    } else {
+        db::find_active_auth_provider_by_type(pool, root_id, auth_type)
+            .await
+            .map_err(crate::api::raised::db_err)?
     };
-    nonces.push(nonce.clone());
-    sess.set("oauth2_nonce", marshal_str_array(&nonces));
+    let Some(aac) = aac else {
+        return not_found_with_session(ctx, &parts, sess).await;
+    };
+    let gid = crate::session_sync::global_base(pool)
+        .await
+        .map_err(crate::api::raised::db_err)?
+        + aac.id;
 
     let mut claims = Map::new();
     claims.insert("aac_id".into(), Value::from(gid));
@@ -767,7 +1012,7 @@ async fn oauth2_provider_new(
     claims.insert("exp".into(), Value::from(now + 600));
     let state = sign_jwt_hs256(&Value::Object(claims), crate::security_yml::jwt_encryption_key()?);
 
-    let settings: Value = serde_json::from_str(&aac.settings).unwrap_or(Value::Null);
+    let settings = provider_settings(&aac)?;
     let (authorize_url, redirect_uri, scope, extra_params) = match auth_type {
         "google" => {
             let login_attr = aac.login_attribute.as_deref().unwrap_or("");
@@ -787,7 +1032,7 @@ async fn oauth2_provider_new(
             if has_name_fed {
                 scopes.push("profile");
             }
-            let mut extra = vec![("nonce", nonce)];
+            let mut extra = vec![("nonce", nonce.clone())];
             if let Some(h) = hd {
                 let hd_val = if h.contains(',') { "*" } else { h };
                 extra.push(("hd", hd_val.to_string()));
@@ -833,10 +1078,11 @@ async fn oauth2_provider_new(
                 format!("https://login.microsoftonline.com/{tenant_val}/oauth2/v2.0/authorize"),
                 format!("{origin}/login/oauth2/callback"),
                 scopes.join(" "),
-                vec![("nonce", nonce)],
+                vec![("nonce", nonce.clone())],
             )
         }
-        "clever" => {
+        // "clever": the routes pass no other type
+        _ => {
             let mut extra = Vec::new();
             if let Some(d) = aac.auth_filter.as_deref().filter(|s| !s.is_empty()) {
                 extra.push(("district_id", d.to_string()));
@@ -848,25 +1094,45 @@ async fn oauth2_provider_new(
                 extra,
             )
         }
-        _ => return Err(Fallback("unknown oauth2 provider")),
     };
 
-    let mut query: Vec<(&str, String)> = vec![
-        ("response_type", "code".into()),
-        ("client_id", client_id.to_string()),
-        ("redirect_uri", redirect_uri),
-        ("state", state),
-        ("scope", scope),
+    let mut query: Vec<(String, Option<String>)> = vec![
+        ("response_type".into(), Some("code".into())),
+        ("client_id".into(), aac.entity_id.clone()),
+        ("redirect_uri".into(), Some(redirect_uri)),
+        ("state".into(), Some(state)),
+        ("scope".into(), Some(scope)),
     ];
-    query.extend(extra_params);
-    query.sort_by(|a, b| a.0.cmp(b.0));
-    let qs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", faraday_escape(v))).collect();
-    rails_redirect(&ctx, &format!("{authorize_url}?{}", qs.join("&")), sess.to_set_cookie(key, now))
+    query.extend(extra_params.into_iter().map(|(k, v)| (k.to_string(), Some(v))));
+    let url = faraday_build_url(Some(&authorize_url), query)?;
+    let mut debug = super::aac_debug::AacDebug::new(ctx.app.test_mode, gid);
+    if debug.debugging() && debug.set("nonce", &nonce, false) {
+        let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+        debug.set("debugging", &crate::i18n::t_inferred(&locale, "Redirected to identity provider", &[]), true);
+        debug.set("authorize_url", &url, true);
+    }
+    rails_redirect(&ctx, &url, sess.to_set_cookie(key, now))
 }
 
 /// `POST /login/openid_connect/logout` (`Login::OpenidConnectController#destroy`).
 pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Response {
-    super::login::run_web(app, req, |ctx, _parts, params, _origin| async move {
+    // `request.request_parameters["logout_token"]`: the body's, never the query's
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
+    };
+    let body_params = crate::api::Params::from_query("");
+    let body_params = match header(&parts.headers, "content-type") {
+        Some(ct) if ct.starts_with("application/x-www-form-urlencoded") => body_params.with_form(&bytes),
+        Some(ct) if ct.starts_with("application/json") => match serde_json::from_slice(&bytes) {
+            Ok(Value::Object(m)) => body_params.with_json(m),
+            _ => body_params,
+        },
+        _ => body_params,
+    };
+    let token = body_params.value("logout_token").cloned();
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    super::login::run_web(app, req, |ctx, _parts, _params, origin| async move {
         let plain = |status: StatusCode, body: &str| {
             let mut res = (status, body.to_string()).into_response();
             res.headers_mut()
@@ -876,41 +1142,31 @@ pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Re
         let Ok(mut redis) = RedisClient::connect(ctx.app.test_mode) else {
             return plain(StatusCode::METHOD_NOT_ALLOWED, "NOT SUPPORTED");
         };
-        let Some(jwt_str) = params.get("logout_token") else {
-            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
-        };
+        let invalid = || plain(StatusCode::BAD_REQUEST, "Invalid logout token");
         // `Canvas::Security.decode_jwt(jwt_string, [:skip_verification])`
-        let segs: Vec<&str> = jwt_str.split('.').collect();
-        if segs.len() != 3 {
-            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
-        }
-        let Ok(payload_bytes) = base64::Engine::decode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            segs[1].trim_end_matches('='),
-        ) else {
-            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
+        let Some(jwt_str) = token.as_ref().and_then(|t| t.text()) else {
+            return invalid();
         };
-        let Ok(Value::Object(claims)) = serde_json::from_slice::<Value>(&payload_bytes) else {
-            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
+        let Ok((jwt_header, Value::Object(claims))) = crate::routes::lti::crypto::decode_jwt_unverified(jwt_str) else {
+            return invalid();
         };
         let now = ctx.clock.now().timestamp();
-        if let Some(exp) = claims.get("exp").and_then(Value::as_i64)
-            && exp < now
-        {
-            return plain(StatusCode::UNAUTHORIZED, "An error occurred.");
+        match crate::routes::lti::crypto::verify_canvas_jwt_timestamps(&claims, now, false) {
+            Ok(_) => {}
+            // `CanvasSecurity::TokenExpired` isn't `InvalidToken`: the
+            // controller's `rescue_from` answers it
+            Err(crate::routes::lti::crypto::JwtError::TokenExpired) => {
+                let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+                let sess = SessionHash::from_headers_with_expiry(&ctx.app.cookie_key, &_parts.headers, now, ctx.session_expire_after);
+                return flash_redirect(&ctx, sess, &origin, &crate::i18n::t_inferred(&locale, "It took too long to login. Please try again", &[]));
+            }
+            Err(_) => return invalid(),
         }
         let required = ["aud", "iss", "iat", "exp", "events", "jti"];
-        let missing: Vec<&str> = required
-            .iter()
-            .copied()
-            .filter(|k| !claims.contains_key(*k))
-            .collect();
+        let missing: Vec<&str> = required.iter().copied().filter(|k| !claims.contains_key(*k)).collect();
         if !missing.is_empty() {
             let plural = if missing.len() > 1 { "s" } else { "" };
-            return plain(
-                StatusCode::BAD_REQUEST,
-                &format!("Missing claim{plural} {}", missing.join(", ")),
-            );
+            return plain(StatusCode::BAD_REQUEST, &format!("Missing claim{plural} {}", missing.join(", ")));
         }
         let valid_events = claims
             .get("events")
@@ -920,109 +1176,84 @@ pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Re
         if !valid_events {
             return plain(StatusCode::BAD_REQUEST, "Invalid events");
         }
-        let has_sid = claims.get("sid").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
-        let has_sub = claims.get("sub").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
-        if !has_sid && !has_sub {
+        let truthy = |k: &str| claims.get(k).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        if !truthy("sid") && !truthy("sub") {
             return plain(StatusCode::BAD_REQUEST, "Missing session information");
         }
-        if claims.get("nonce").is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
+        if truthy("nonce") {
             return plain(StatusCode::BAD_REQUEST, "Nonce must not be provided");
         }
-        let jti_str = match claims.get("jti") {
-            Some(Value::String(s)) => s.clone(),
-            Some(v) => v.to_string(),
-            None => String::new(),
-        };
-        let exp_str = claims
-            .get("exp")
-            .and_then(Value::as_i64)
-            .unwrap_or(now + 60)
-            .to_string();
-        let dup_key = format!("oidc_slo_jti_{}", md5_hex(jti_str.as_bytes()));
-        if redis.get(&dup_key).ok().flatten().is_some() {
+        let jti = cache_param(&claims["jti"]);
+        let digest: String = crate::routes::lti::crypto::md5_digest(jti.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let dup_key = format!("oidc_slo_jti_{digest}");
+        let exat = cache_param(&claims["exp"]);
+        if !matches!(redis.cmd(&["SET", &dup_key, "true", "NX", "EXAT", &exat]), Ok(super::redis_client::Resp::Simple(_))) {
             return plain(StatusCode::BAD_REQUEST, "Received duplicate logout token");
         }
-        let aud = claims.get("aud").and_then(Value::as_str).unwrap_or("");
-        let iss = claims.get("iss").and_then(Value::as_str).unwrap_or("");
+        // `find_by(entity_id: aud, idp_entity_id: iss)`: a list is `IN (...)`
+        let values = |v: &Value| -> Vec<String> {
+            match v {
+                Value::Array(a) => a.iter().filter(|x| !x.is_array() && !x.is_object()).map(cache_param).collect(),
+                v => vec![cache_param(v)],
+            }
+        };
         let pool = ctx.app.db.default_pool();
-        let ap = db::find_active_auth_provider_by_entity_and_issuer(
-            pool,
-            ctx.domain_root_account.id,
-            "openid_connect",
-            aud,
-            iss,
-        )
-        .await
-        .map_err(crate::api::raised::db_err)?;
-        if ap.is_some() {
-            return Err(Fallback("oidc backchannel logout signature validation"));
+        let mut ap = None;
+        'find: for aud in values(&claims["aud"]) {
+            for iss in values(&claims["iss"]) {
+                ap = db::find_active_auth_provider_by_entity_and_issuer(pool, ctx.domain_root_account.id, "openid_connect", &aud, &iss)
+                    .await
+                    .map_err(crate::api::raised::db_err)?;
+                if ap.is_some() {
+                    break 'find;
+                }
+            }
         }
-        let set_res = redis.cmd(&["SET", &dup_key, "true", "NX", "EXAT", &exp_str]);
-        match set_res {
-            Ok(super::redis_client::Resp::Simple(_)) => {}
-            _ => return plain(StatusCode::BAD_REQUEST, "Received duplicate logout token"),
+        let Some(ap) = ap else {
+            return plain(StatusCode::NOT_FOUND, "Invalid audience/issuer pair");
+        };
+        let settings = provider_settings(&ap)?;
+        let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+        let secret = match (&ap.auth_crypted_password, &ap.auth_password_salt) {
+            (Some(c), Some(s)) => canvas_core::security::decrypt_password(c, s, "instructure_auth", &ctx.app.encryption_keys),
+            _ => None,
+        };
+        let sig = super::oidc_login::validate_signature(&ctx, &ap, &locale, &settings, jwt_str, &jwt_header, secret.as_deref()).await?;
+        match sig {
+            Ok(None) => {}
+            Ok(Some(e)) => return plain(StatusCode::BAD_REQUEST, &format!("Invalid signature: {e}")),
+            Err(f) => return Err(f.raise()),
         }
-        plain(StatusCode::NOT_FOUND, "Invalid audience/issuer pair")
+        // `Pseudonym.expire_oidc_session`
+        let sid = truthy("sid").then(|| cache_param(&claims["sid"]));
+        let subkeys = match &sid {
+            Some(sid) => format!("{}/sid/{sid}", cache_param(&claims["iss"])),
+            None => format!("{}/sub/{}", cache_param(&claims["iss"]), cache_param(claims.get("sub").unwrap_or(&Value::Null))),
+        };
+        let hex: String = {
+            use sha2::Digest;
+            sha2::Sha512::digest(subkeys.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let key = format!("oidc_session_slo/{hex}");
+        if !matches!(redis.cmd(&["SET", &key, "true", "EX", "86400"]), Ok(super::redis_client::Resp::Simple(_))) {
+            return plain(StatusCode::NOT_FOUND, "No session found");
+        }
+        plain(StatusCode::OK, "OK")
     })
     .await
 }
 
-/// Minimal RFC 1321 MD5 hex digest for `oidc_slo_jti_#{Digest::MD5.hexdigest(jti)}`.
-fn md5_hex(data: &[u8]) -> String {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+/// `ActiveSupport::Cache.expand_cache_key(v)` (and `to_s`) for a JSON claim:
+/// nil is empty, a hash or an array its `to_param`.
+fn cache_param(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => crate::api::params::ruby_num_to_s(&n.to_string()),
+        Value::Array(a) => a.iter().map(cache_param).collect::<Vec<_>>().join("/"),
+        Value::Object(o) => o.iter().map(|(k, v)| format!("{k}={}", cache_param(v))).collect::<Vec<_>>().join("&"),
     }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, w) in m.iter_mut().enumerate() {
-            *w = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(f.rotate_left(S[i]));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut digest = [0u8; 16];
-    digest[0..4].copy_from_slice(&a0.to_le_bytes());
-    digest[4..8].copy_from_slice(&b0.to_le_bytes());
-    digest[8..12].copy_from_slice(&c0.to_le_bytes());
-    digest[12..16].copy_from_slice(&d0.to_le_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -1073,15 +1304,6 @@ mod tests {
         assert_eq!((ep.host.as_str(), ep.port), ("::1", 443));
         assert!(token_endpoint(Some("/token")).is_none());
         assert!(token_endpoint(Some("http://Somewhere/t")).is_none());
-    }
-
-    #[test]
-    fn authorize_urls() {
-        assert!(plain_absolute_url("http://somewhere/oidc"));
-        assert!(plain_absolute_url("https://idp.example.com:8443/a/b"));
-        assert!(!plain_absolute_url("http://somewhere"));
-        assert!(!plain_absolute_url("http://somewhere:80/x"));
-        assert!(!plain_absolute_url("http://somewhere/x?y=1"));
     }
 
     #[test]

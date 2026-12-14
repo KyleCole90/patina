@@ -8,6 +8,7 @@
 //!
 //! External SSO login callbacks (SAML/CAS/LDAP) remain proxied to Rails.
 
+mod aac_debug;
 mod auth_providers_page;
 mod cas;
 pub(crate) use cas::ruby_uri_ok;
@@ -15,6 +16,7 @@ mod cc_extra;
 pub(crate) use cc_extra::delete_platform_endpoint;
 pub(crate) use sns::creds as sns_credentials;
 mod communication_channels;
+mod federated;
 mod sns;
 pub mod crypto;
 mod jwts;
@@ -27,6 +29,7 @@ mod mobile_login;
 pub(crate) mod oauth2;
 mod oidc;
 mod oidc_login;
+mod oidc_jwks;
 pub(crate) mod otp;
 mod otp_extra;
 mod login_success;

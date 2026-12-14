@@ -38,7 +38,7 @@ pub use env::stringify_ids;
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};
 pub(crate) use shell::resolve_brand_account;
-pub(crate) use shell::{english_only, root_service_enabled};
+pub(crate) use shell::root_service_enabled;
 
 use crate::api::{Fallback, Params};
 use crate::ctx::{Ctx, CtxError};

@@ -16,7 +16,8 @@ use crate::api::Fallback;
 use crate::canvas_http::{self, HttpError, HttpFullResponse};
 use crate::ctx::Ctx;
 use crate::routes::auth::Outcome;
-use crate::routes::auth::session_cookie::SessionHash;
+use crate::canvas_http::Protected;
+use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
 use crate::routes::lti::crypto::{JwtError, decode_jwt_unverified, verify_canvas_jwt_timestamps, verify_jwt_hmac};
 use crate::routes::lti::schema::ruby_inspect;
 
@@ -33,10 +34,27 @@ pub(super) struct Callback<'a> {
     pub nonce: String,
     pub root: Option<AuthAccountRow>,
     pub code: String,
+    /// `I18n.locale` for the flashes and messages.
+    pub locale: String,
+    /// The provider's debugging keys, when this login is the one an admin
+    /// watches (`instance_debugging`).
+    pub debug: Option<super::aac_debug::AacDebug>,
+}
+
+impl Callback<'_> {
+    fn t(&self, default: &str, vars: &[(&str, &str)]) -> String {
+        crate::i18n::t_inferred(&self.locale, default, vars)
+    }
+
+    fn debug_set(&mut self, key: &str, value: &str) {
+        if let Some(d) = self.debug.as_mut() {
+            d.set(key, value, true);
+        }
+    }
 }
 
 /// How the exchange ended short of a login.
-enum Failed {
+pub(super) enum Failed {
     /// `rescue => e`: an ErrorReport and the "problem logging in" flash
     Raised(&'static str, String),
     /// `rescue Timeout::Error, Faraday::TimeoutError`
@@ -45,52 +63,95 @@ enum Failed {
     Unknown(String),
 }
 
-/// A token request this port can't send, checked before the code is spent.
-pub(super) fn unported_exchange(settings: &Value) -> Option<Fallback> {
-    if settings.get("token_endpoint_auth_method").is_some_and(|m| !m.is_null() && !matches!(m.as_str(), Some("client_secret_basic" | "client_secret_post"))) {
-        return Some(Fallback("oidc token_endpoint_auth_method"));
+impl Failed {
+    /// The raise, where nothing rescues it (Rails' 500).
+    pub(super) fn raise(self) -> Fallback {
+        match self {
+            Failed::Raised(class, message) | Failed::Timeout(class, message) => Fallback::raised(class, message),
+            Failed::Unknown(message) => Fallback::raised("OAuthValidationError", message),
+        }
+    }
+}
+
+/// One run of the `Canvas.timeout_protection` block.
+enum Attempt {
+    Done(axum::response::Response),
+    Failed(Failed),
+}
+
+/// What a successful exchange would need that this port lacks (a key
+/// type `json-jwt` reads that this doesn't, such as P-521 or Ed25519).
+/// Checked before the code is spent, but it doesn't matter when the
+/// exchange fails to connect.
+pub(super) fn unported_after_exchange(settings: &Value) -> Option<Fallback> {
+    if let Some(jwks) = settings.get("jwks").and_then(Value::as_str)
+        && super::oidc_jwks::parse_set(jwks).is_some_and(|k| super::oidc_jwks::unsupported_key(&k))
+    {
+        return Some(Fallback("oidc jwks key type"));
     }
     None
 }
 
-/// What a successful exchange would need that this port lacks
-/// (provisioning, federated attributes, a JWKS to check an RSA
-/// signature). Checked before the code is spent, but none of it matters
-/// when the exchange fails to connect.
-pub(super) fn unported_after_exchange(aac: &AuthProviderRow, settings: &Value) -> Option<Fallback> {
-    if aac.jit_provisioning {
-        return Some(Fallback("oidc jit provisioning"));
+/// `x.to_i` on a settings value.
+fn setting_to_i(v: Option<&Value>) -> Result<i64, Fallback> {
+    match v {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::String(s)) => Ok(crate::api::paginate::ruby_to_i(s)),
+        Some(Value::Number(n)) => Ok(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64)),
+        Some(other) => Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'to_i' for {}", if other == &Value::Bool(true) { "true" } else { "an instance of Array" }),
+        )),
     }
-    if settings.get("federated_attributes").is_some_and(|f| f.as_object().is_none_or(|o| !o.is_empty())) {
-        return Some(Fallback("oidc federated attributes"));
-    }
-    let present = |k: &str| settings.get(k).is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-    if present("jwks") || present("jwks_uri") {
-        return Some(Fallback("oidc jwks"));
-    }
-    None
 }
 
-pub(super) async fn finish(cb: Callback<'_>, settings: &Value) -> Outcome {
+pub(super) async fn finish(mut cb: Callback<'_>, settings: &Value) -> Outcome {
     let ctx = cb.ctx;
     let pool = ctx.app.db.default_pool();
-    let name = cb.root.as_ref().and_then(|r| r.name.clone()).unwrap_or_default();
-    let failed = match exchange(&cb, settings).await? {
-        Ok(found) => return log_in(cb, found).await,
-        Err(f) => f,
+    let retries = setting_to_i(settings.get("oauth2_timeout_retries"))?;
+    let service = format!("oauth:{}", cb.gid);
+    let mut attempts = 0;
+    // `Canvas.timeout_protection("oauth:<id>", creation_timeout_options)`
+    // around `get_token` and `process_token`, retried on a timeout
+    let (report, flash) = loop {
+        let run = crate::canvas_http::protect(pool, &service, ctx.app.test_mode, ctx.clock, 10.0, attempt(&mut cb, settings)).await?;
+        let timeout = match run {
+            Protected::Ran(attempt) => match attempt? {
+                Attempt::Done(res) => return Ok(res),
+                Attempt::Failed(Failed::Unknown(msg)) => return unknown_user(&mut cb, &msg),
+                Attempt::Failed(Failed::Raised(class, message)) => {
+                    let name = cb.root.as_ref().and_then(|r| r.name.clone()).unwrap_or_default();
+                    break (Some((class, message)), cb.t("There was a problem logging in at %{institution}", &[("institution", &name)]));
+                }
+                Attempt::Failed(Failed::Timeout(class, message)) => (class, message),
+            },
+            Protected::TimedOut => ("Timeout::Error", "execution expired".to_string()),
+            // `Canvas::TimeoutCutoff`: no retry, no report
+            Protected::Cutoff => break (None, cb.t("A timeout occurred contacting external authentication service", &[])),
+        };
+        if attempts < retries {
+            attempts += 1;
+            continue;
+        }
+        break (Some(timeout), cb.t("A timeout occurred contacting external authentication service", &[]));
     };
-    let (class, message, flash) = match failed {
-        Failed::Unknown(msg) => return unknown_user(cb, &msg),
-        Failed::Raised(class, message) => (class, message, format!("There was a problem logging in at {name}")),
-        Failed::Timeout(class, message) => (class, message, "A timeout occurred contacting external authentication service".to_string()),
-    };
-    let s = |v: &str| Y::Str(v.into());
-    let extra = vec![(s("type"), Y::Symbol("oauth_consumer".into())), (s("aac_id"), Y::Int(cb.gid.into()))];
-    let base = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)?;
-    crate::api::error_report::capture(ctx, cb.parts, class, &message, extra, Some(base + cb.aac.account_id))
-        .await
-        .map_err(Fallback::after_write)?;
-    super::oidc::flash_redirect(ctx, cb.sess, cb.origin, &flash).map_err(Fallback::after_write)
+    if let Some((class, message)) = report {
+        let s = |v: &str| Y::Str(v.into());
+        let extra = vec![(s("type"), Y::Symbol("oauth_consumer".into())), (s("aac_id"), Y::Int(cb.gid.into()))];
+        let base = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)?;
+        crate::api::error_report::capture(ctx, cb.parts, class, &message, extra, Some(base + cb.aac.account_id))
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    super::oidc::flash_redirect(ctx, std::mem::take(&mut cb.sess), cb.origin, &flash).map_err(Fallback::after_write)
+}
+
+/// `get_token`, then `process_token`.
+async fn attempt(cb: &mut Callback<'_>, settings: &Value) -> Result<Attempt, Fallback> {
+    match exchange(cb, settings).await? {
+        Ok(found) => log_in(cb, found).await,
+        Err(f) => Ok(Attempt::Failed(f)),
+    }
 }
 
 /// The login the token named: its claims and `unique_id`.
@@ -100,7 +161,7 @@ struct Found {
     unique_id: Option<String>,
 }
 
-async fn exchange(cb: &Callback<'_>, settings: &Value) -> Result<Result<Found, Failed>, Fallback> {
+async fn exchange(cb: &mut Callback<'_>, settings: &Value) -> Result<Result<Found, Failed>, Fallback> {
     let aac = cb.aac;
     let ctx = cb.ctx;
     let secret = match (&aac.auth_crypted_password, &aac.auth_password_salt) {
@@ -110,20 +171,46 @@ async fn exchange(cb: &Callback<'_>, settings: &Value) -> Result<Result<Found, F
     let client_id = aac.entity_id.clone();
     let token = match get_token(cb, settings, client_id.as_deref(), secret.as_deref()).await {
         Ok(t) => t,
-        Err(f) => return Ok(Err(f)),
+        Err(f) => {
+            // `@aac.debug_set(:get_token_response, e) if debugging`
+            if let Failed::Raised(_, m) | Failed::Timeout(_, m) = &f {
+                cb.debug_set("get_token_response", m);
+            }
+            return Ok(Err(f));
+        }
     };
     // `unverified_id_token`
     let jwt_string = token.params.get("id_token").and_then(Value::as_str).map(str::to_string).unwrap_or(token.access.clone());
-    let claims = match claims(cb, settings, &token, &jwt_string, client_id.as_deref(), secret.as_deref()).await {
+    let claims = match claims(cb, settings, &token, &jwt_string, client_id.as_deref(), secret.as_deref()).await? {
         Ok(c) => c,
-        Err(f) => return Ok(Err(f)),
+        Err(f) => {
+            match &f {
+                Failed::Unknown(m) => cb.debug_set("validation_error", m),
+                Failed::Raised(_, m) | Failed::Timeout(_, m) => cb.debug_set("claims_response", m),
+            }
+            return Ok(Err(f));
+        }
     };
     let attr = aac.login_attribute.as_deref().filter(|a| !a.is_empty()).unwrap_or("sub");
-    let unique_id = match claims.get(attr) {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        Some(_) => return Err(Fallback::after_write(Fallback("oidc unique_id shape"))),
+    // `find_pseudonym`: an array's first element, a hash's login attribute
+    let mut v = claims.get(attr).cloned().unwrap_or(Value::Null);
+    if let Value::Array(a) = &v {
+        v = a.first().cloned().unwrap_or(Value::Null);
+    }
+    if let Value::Object(o) = &v {
+        v = o.get(attr).cloned().unwrap_or(Value::Null);
+        if !v.is_null() {
+            // `for_auth_configuration` saves the hash as the login's `unique_ids`
+            return Err(Fallback::after_write(Fallback("oidc unique_id hash claim")));
+        }
+    }
+    let unique_id = match v {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(crate::api::params::ruby_num_to_s(&n.to_string())),
+        // `Pseudonym.normalize(array.to_s)`
+        other => Some(ruby_inspect(&other)),
     };
     Ok(Ok(Found { jwt_string, claims, unique_id }))
 }
@@ -244,8 +331,12 @@ async fn get_token(cb: &Callback<'_>, settings: &Value, client_id: Option<&str>,
     }
     let url = cb.aac.auth_base.clone().unwrap_or_default();
     let redirect_uri = format!("{}/login/oauth2/callback", cb.origin);
-    // `token_endpoint_auth_method`: unset is `client_secret_post`
-    let post_auth = settings.get("token_endpoint_auth_method").and_then(Value::as_str) != Some("client_secret_basic");
+    // `token_endpoint_auth_method`: unset is `client_secret_post`; a value
+    // `client_options` doesn't name leaves oauth2's default, basic auth
+    let post_auth = match settings.get("token_endpoint_auth_method") {
+        None | Some(Value::Null | Value::Bool(false)) => true,
+        Some(v) => v.as_str() == Some("client_secret_post"),
+    };
     let mut form: Vec<(&str, &str)> = Vec::new();
     if post_auth {
         if let Some(id) = client_id {
@@ -297,91 +388,202 @@ async fn get_token(cb: &Callback<'_>, settings: &Value, client_id: Option<&str>,
     Ok(Token { access, params: p })
 }
 
-/// `AuthenticationProvider::OpenIDConnect#claims`.
+/// `AuthenticationProvider::OpenIDConnect#claims`. `Err` is a raise the
+/// controller answers itself (a validation or a request error); a Rust
+/// error past the code is answered too (the code is spent).
 async fn claims(
-    cb: &Callback<'_>,
+    cb: &mut Callback<'_>,
     settings: &Value,
     token: &Token,
     jwt_string: &str,
     client_id: Option<&str>,
     secret: Option<&str>,
-) -> Result<Map<String, Value>, Failed> {
+) -> Result<Result<Map<String, Value>, Failed>, Fallback> {
     let now = cb.ctx.clock.now().timestamp();
+    cb.debug_set("id_token", jwt_string);
     let (header, mut claims) = if jwt_string.trim().is_empty() {
-        (Value::Null, Map::new())
+        (Value::Object(Map::new()), Map::new())
     } else {
         // `Canvas::Security.decode_jwt(jwt_string, [:skip_verification])`
-        let (header, body) = decode_jwt_unverified(jwt_string).map_err(|e| Failed::Unknown(jwt_message(e)))?;
-        let Value::Object(body) = body else { unreachable!("decode_jwt_unverified checks for an object") };
-        verify_canvas_jwt_timestamps(&body, now, false).map_err(|e| Failed::Unknown(jwt_message(e)))?;
-        (header, body)
+        let decoded = decode_jwt_unverified(jwt_string).and_then(|(h, body)| {
+            let Value::Object(body) = body else { unreachable!("decode_jwt_unverified checks for an object") };
+            verify_canvas_jwt_timestamps(&body, now, false).map(|_| (h, body))
+        });
+        match decoded {
+            Ok(d) => d,
+            Err(e) => return Ok(Err(Failed::Unknown(jwt_message(e)))),
+        }
     };
+    cb.debug_set("header", &header.to_string());
+    cb.debug_set("claims", &Value::Object(claims.clone()).to_string());
     let missing: Vec<&str> = ["aud", "iss", "iat", "exp", "nonce"].into_iter().filter(|k| !claims.contains_key(*k)).collect();
     if !missing.is_empty() {
-        let word = if missing.len() == 1 { "claim" } else { "claims" };
-        return Err(Failed::Unknown(format!("Missing {word} {}", missing.join(", "))));
+        let joined = missing.join(", ");
+        let (form, default) = if missing.len() == 1 { ("one", "Missing claim %{claims}") } else { ("other", "Missing claims %{claims}") };
+        let key = format!("{}.{form}", crate::i18n::inferred_key("Missing claims %{claims}").unwrap_or_default());
+        return Ok(Err(Failed::Unknown(crate::i18n::t(&cb.locale, &key, default, &[("claims", &joined)]))));
     }
     let aud = &claims["aud"];
     let ok = match aud {
-        Value::Array(a) => a.iter().any(|v| v.as_str().is_some_and(|s| Some(s) == client_id)),
+        // `Array(aud).include?(client_id)`
+        Value::Array(a) => a.iter().any(|v| match v {
+            Value::String(s) => Some(s.as_str()) == client_id,
+            Value::Null => client_id.is_none(),
+            _ => false,
+        }),
         Value::Null => false,
         v => v.as_str().is_some_and(|s| Some(s) == client_id),
     };
     if !ok {
-        return Err(Failed::Unknown(format!("Invalid JWT audience: {}", ruby_inspect(aud))));
+        return Ok(Err(Failed::Unknown(cb.t("Invalid JWT audience: %{audience}", &[("audience", &ruby_inspect(aud))]))));
     }
     let issuer = cb.aac.idp_entity_id.as_deref().filter(|i| !i.trim().is_empty());
     let Some(issuer) = issuer else {
-        return Err(Failed::Unknown("No issuer configured for OpenID Connect provider".into()));
+        return Ok(Err(Failed::Unknown(cb.t("No issuer configured for OpenID Connect provider", &[]))));
     };
     if claims["iss"].as_str() != Some(issuer) {
         let iss = match &claims["iss"] {
             Value::String(s) => s.clone(),
             Value::Null => String::new(),
-            v => v.to_string(),
+            Value::Number(n) => crate::api::params::ruby_num_to_s(&n.to_string()),
+            v => ruby_inspect(v),
         };
-        return Err(Failed::Unknown(format!("Invalid JWT issuer: {iss}")));
+        return Ok(Err(Failed::Unknown(cb.t("Invalid JWT issuer: %{issuer}", &[("issuer", &iss)]))));
     }
     if claims["nonce"].as_str() != Some(cb.nonce.as_str()) {
-        return Err(Failed::Unknown("Invalid nonce claim in ID Token".into()));
+        return Ok(Err(Failed::Unknown(cb.t("Invalid nonce claim in ID Token", &[]))));
     }
     // `validate_signature`
-    let alg = header.get("alg").and_then(Value::as_str);
-    let signature_error = match alg {
-        Some("none") => Some("Token is not signed".to_string()),
-        Some("HS256" | "HS384" | "HS512") => match secret {
-            Some(s) if verify_jwt_hmac(jwt_string, s).is_ok() => None,
-            _ => Some("JSON::JWS::VerificationFailed".to_string()),
-        },
-        _ => Some("No JWKS available to validate signature".to_string()),
-    };
-    if let Some(e) = signature_error {
-        return Err(Failed::Unknown(format!("Invalid signature: {e}")));
+    match validate_signature(cb.ctx, cb.aac, &cb.locale, settings, jwt_string, &header, secret).await? {
+        Ok(None) => {}
+        Ok(Some(e)) => return Ok(Err(Failed::Unknown(cb.t("Invalid signature: %{signature_error}", &[("signature_error", &e)])))),
+        Err(f) => return Ok(Err(f)),
     }
-    // `userinfo` when a requested claim (the login attribute) is missing
+    // `userinfo` when a requested claim (the login attribute or a
+    // federated attribute's) is missing
     let attr = cb.aac.login_attribute.as_deref().filter(|a| !a.is_empty()).unwrap_or("sub");
+    let mut requested = vec![Value::String(attr.to_string())];
+    let federated = match super::oidc::federated_attributes(settings) {
+        Ok(f) => f,
+        Err(e) => return Ok(Err(Failed::Raised(e.class, e.message))),
+    };
+    for (_, a) in federated {
+        requested.push(a.unwrap_or(Value::Null));
+    }
+    let wants_more = requested.iter().any(|c| c.as_str().is_none_or(|c| !claims.contains_key(c)));
     let userinfo = settings.get("userinfo_endpoint").and_then(Value::as_str).filter(|u| !u.trim().is_empty());
     if let Some(url) = userinfo
-        && !claims.contains_key(attr)
+        && wants_more
     {
         let auth = format!("Bearer {}", token.access);
-        let res = canvas_http::send_with_headers("GET", url, &[("User-Agent", "Faraday v2.14.1"), ("Authorization", &auth)], b"", Duration::from_secs(10))
-            .await
-            .map_err(|e| http_failure(e, url))?;
+        let res = match canvas_http::send_with_headers("GET", url, &[("User-Agent", "Faraday v2.14.1"), ("Authorization", &auth)], b"", Duration::from_secs(10)).await {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(http_failure(e, url))),
+        };
         let text = String::from_utf8_lossy(&res.body).into_owned();
         if res.status >= 400 {
             let p = parsed(&res).ok().flatten();
-            return Err(Failed::Raised("OAuth2::Error", oauth2_error(p.as_ref(), &text)));
+            return Ok(Err(Failed::Raised("OAuth2::Error", oauth2_error(p.as_ref(), &text))));
         }
-        let info = parsed(&res)?;
+        let info = match parsed(&res) {
+            Ok(i) => i,
+            Err(f) => return Ok(Err(f)),
+        };
+        cb.debug_set("userinfo", &info.as_ref().map_or(Value::Null, |i| Value::Object(i.clone())).to_string());
         let Some(info) = info else {
-            return Err(Failed::Raised("NoMethodError", "undefined method '[]' for nil".into()));
+            return Ok(Err(Failed::Raised("NoMethodError", "undefined method '[]' for nil".into())));
         };
         if info.get("sub") == claims.get("sub") {
             claims.extend(info);
         }
     }
-    Ok(claims)
+    Ok(Ok(claims))
+}
+
+/// `validate_signature(id_token)`: `None` when the signature checks out,
+/// else the error message; `Err` for what it raises.
+pub(super) async fn validate_signature(
+    ctx: &Ctx,
+    aac: &AuthProviderRow,
+    locale: &str,
+    settings: &Value,
+    jwt_string: &str,
+    header: &Value,
+    secret: Option<&str>,
+) -> Result<Result<Option<String>, Failed>, Fallback> {
+    use super::oidc_jwks::{Verified, parse_set, verify};
+    let t = |s: &str| crate::i18n::t_inferred(locale, s, &[]);
+    let alg = header.get("alg").and_then(Value::as_str);
+    match alg {
+        Some("none") => return Ok(Ok(Some(t("Token is not signed")))),
+        Some("HS256" | "HS384" | "HS512") => {
+            return Ok(Ok(match secret {
+                Some(s) if verify_jwt_hmac(jwt_string, s).is_ok() => None,
+                _ => Some("JSON::JWS::VerificationFailed".to_string()),
+            }));
+        }
+        _ => {}
+    }
+    let jwks_uri = settings.get("jwks_uri").and_then(Value::as_str).filter(|u| !u.is_empty());
+    let mut jwks = settings.get("jwks").and_then(Value::as_str).map(str::to_string);
+    if jwks.is_none() && let Some(uri) = jwks_uri {
+        // `jwks` downloads implicitly when validation hasn't run
+        jwks = download_jwks(ctx, uri).await?;
+    }
+    let mut tries = 1;
+    loop {
+        let Some(text) = jwks.as_deref() else {
+            return Ok(Ok(Some(t("No JWKS available to validate signature"))));
+        };
+        let Some(keys) = parse_set(text) else {
+            return Ok(Err(Failed::Raised("JSON::ParserError", "unexpected token".into())));
+        };
+        match verify(jwt_string, header, &keys) {
+            Verified::Ok => {
+                // `save! if changed? && tries == 2`
+                if tries == 2 && jwks.as_deref() != settings.get("jwks").and_then(Value::as_str) {
+                    save_jwks(ctx, aac, settings, jwks.as_deref()).await?;
+                }
+                return Ok(Ok(None));
+            }
+            Verified::Failed(m) => return Ok(Ok(Some(m))),
+            Verified::KidNotFound if tries == 1 => {
+                tries = 2;
+                // `download_jwks(force: true)`: no URI clears the keys
+                jwks = match jwks_uri {
+                    Some(uri) => download_jwks(ctx, uri).await?.or(jwks),
+                    None => None,
+                };
+            }
+            Verified::KidNotFound => return Ok(Ok(Some("JSON::JWK::Set::KidNotFound".to_string()))),
+        }
+    }
+}
+
+/// `download_jwks`: `CanvasHttp.get(jwks_uri)` inside
+/// `timeout_protection("oidc_jwks_fetch")`. `None` when the request
+/// failed (the error goes to the model's `errors`) or timed out.
+async fn download_jwks(ctx: &Ctx, uri: &str) -> Result<Option<String>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let fetched = crate::canvas_http::timeout_protection(pool, "oidc_jwks_fetch", ctx.app.test_mode, ctx.clock, canvas_http::get(uri, 3, ctx.app.test_mode))
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(match fetched {
+        Some(Ok(res)) if (200..300).contains(&res.status) => Some(String::from_utf8_lossy(&res.body).into_owned()),
+        _ => None,
+    })
+}
+
+/// The provider's `save!` with the keys a forced download replaced.
+async fn save_jwks(ctx: &Ctx, aac: &AuthProviderRow, settings: &Value, jwks: Option<&str>) -> Result<(), Fallback> {
+    let mut settings = settings.clone();
+    if let Value::Object(o) = &mut settings {
+        o.insert("jwks".into(), jwks.map_or(Value::Null, |j| Value::String(j.to_string())));
+    }
+    let now = ctx.clock.now().naive_utc();
+    db::update_auth_provider_settings(ctx.app.db.default_pool(), aac.id, &settings.to_string(), now)
+        .await
+        .map_err(Fallback::after_write)
 }
 
 /// `CanvasSecurity::InvalidToken`/`TokenExpired`'s message for an ID token.
@@ -394,8 +596,9 @@ fn jwt_message(e: JwtError) -> String {
 }
 
 /// `redirect_to_unknown_user_url(message)`.
-fn unknown_user(cb: Callback<'_>, message: &str) -> Outcome {
-    unknown_user_url(cb.ctx, cb.sess, cb.origin, cb.root.as_ref(), message)
+fn unknown_user<'a>(mut cb: impl std::ops::DerefMut<Target = Callback<'a>>, message: &str) -> Outcome {
+    let sess = std::mem::take(&mut cb.sess);
+    unknown_user_url(cb.ctx, sess, cb.origin, cb.root.as_ref(), message)
 }
 
 /// `redirect_to_unknown_user_url(message)`: the root's `unknown_user_url`
@@ -425,52 +628,74 @@ fn uri_escape(s: &str) -> String {
 }
 
 /// `find_pseudonym(unique_id, provider_attributes, token)`.
-async fn log_in(mut cb: Callback<'_>, found: Found) -> Outcome {
+async fn log_in(cb: &mut Callback<'_>, found: Found) -> Result<Attempt, Fallback> {
     let ctx = cb.ctx;
     let pool = ctx.app.db.default_pool();
     let Some(unique_id) = found.unique_id.clone() else {
-        return unknown_user(
-            cb,
-            "Authentication with OpenID Connect was successful, but no unique ID for logging in to Canvas was provided.",
+        let msg = cb.t(
+            "Authentication with %{provider} was successful, but no unique ID for logging in to Canvas was provided.",
+            &[("provider", "OpenID Connect")],
         );
+        return unknown_user(cb, &msg).map(Attempt::Done);
     };
-    let Some((ps, user)) = find_login(pool, cb.aac.account_id, cb.aac.id, false, &unique_id).await? else {
-        return unknown_user(cb, &format!("Canvas doesn't have an account for user: {unique_id}"));
+    let settings = super::oidc::provider_settings(cb.aac).map_err(Fallback::after_write)?;
+    // `for_auth_configuration`, then the provider's attributes on what it
+    // found, or a JIT-provisioned login
+    let mut ps = match super::crypto::normalize_unique_id(&unique_id) {
+        Ok(n) => canvas_db::auth_login_rows::provider_pseudonym(pool, cb.aac.account_id, cb.aac.id, false, &n)
+            .await
+            .map_err(Fallback::after_write)?,
+        Err(_) => None,
+    };
+    let applied = match &ps {
+        Some(p) => super::federated::apply(ctx, &settings, false, p, &found.claims).await?.map(|()| None),
+        None if cb.aac.jit_provisioning => {
+            super::federated::provision(ctx, cb.parts, cb.aac, &settings, false, &unique_id, &found.claims).await?.map(Some)
+        }
+        None => Ok(None),
+    };
+    match applied {
+        Ok(Some(p)) => ps = Some(p),
+        Ok(None) => {}
+        Err(e) => return Ok(Attempt::Failed(Failed::Raised(e.class, e.message))),
+    }
+    let user = match &ps {
+        Some(p) => db::find_user(pool, p.user_id).await.map_err(Fallback::after_write)?.filter(|u| u.workflow_state != "deleted"),
+        None => None,
+    };
+    let (Some(ps), Some(user)) = (ps, user) else {
+        let msg = cb.t("Canvas doesn't have an account for user: %{user}", &[("user", &unique_id)]);
+        return unknown_user(cb, &msg).map(Attempt::Done);
     };
     start_session(ctx, cb.parts, &mut cb.sess, ps.clone(), &user).await?;
     cb.sess.set_i64("login_aac", cb.gid);
     // `persist_to_session`
     cb.sess.set_str("oidc_id_token", &found.jwt_string);
-    let claim_str = |k: &str| match found.claims.get(k) {
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => None,
-    };
     for k in ["iss", "sub"] {
-        match found.claims.get(k) {
-            Some(Value::String(s)) => cb.sess.set_str(&format!("oidc_id_token_{k}"), s),
-            None | Some(Value::Null) => cb.sess.set(&format!("oidc_id_token_{k}"), super::session_cookie::SessionVal::Nil),
-            Some(_) => return Err(Fallback::after_write(Fallback("oidc claim shape"))),
-        }
+        let v = json_session_val(found.claims.get(k).unwrap_or(&Value::Null))?;
+        cb.sess.set(&format!("oidc_id_token_{k}"), v);
     }
     match found.claims.get("sid") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        Some(Value::String(s)) => cb.sess.set_str("oidc_id_token_sid", s),
-        Some(_) => return Err(Fallback::after_write(Fallback("oidc sid shape"))),
+        Some(v) => {
+            let v = json_session_val(v)?;
+            cb.sess.set("oidc_id_token_sid", v);
+        }
     }
-    if found.claims.get(POST_LOGIN_REDIRECT_CLAIM).is_some_and(|v| !v.is_string() && !v.is_null()) {
-        return Err(Fallback::after_write(Fallback("oidc post_login_redirect shape")));
-    }
-    let (scheme, host) = super::oidc::host_with_port(cb.parts);
-    let default_host = crate::routes::modules::default_host(ctx);
-    if super::oidc::set_return_to_from_provider(&mut cb.sess, &scheme, &host, default_host.as_deref(), claim_str(POST_LOGIN_REDIRECT_CLAIM).as_deref()).is_none() {
-        return Err(Fallback::after_write(Fallback("oidc post_login_redirect to another domain")));
-    }
+    let base = crate::session_sync::global_base(pool).await.map_err(Fallback::after_write)?;
+    let redirect = match found.claims.get(POST_LOGIN_REDIRECT_CLAIM) {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    super::oidc::set_return_to(ctx, cb.parts, &mut cb.sess, Some((base + ps.id, base + user.id)), redirect)
+        .await
+        .map_err(Fallback::after_write)?;
     super::login_success::successful_login(super::login_success::Success {
         ctx,
         parts: cb.parts,
         origin: cb.origin,
         is_json: false,
-        sess: cb.sess,
+        sess: std::mem::take(&mut cb.sess),
         user: &user,
         pseudonym_id: ps.id,
         pseudonym_account_id: ps.account_id,
@@ -481,6 +706,25 @@ async fn log_in(mut cb: Callback<'_>, found: Found) -> Outcome {
         json_pseudonym: Value::Null,
     })
     .await
+    .map(Attempt::Done)
+}
+
+/// A claim as the session's Marshal stores it.
+fn json_session_val(v: &Value) -> Result<SessionVal, Fallback> {
+    Ok(match v {
+        Value::Null => SessionVal::Nil,
+        Value::Bool(b) => SessionVal::Bool(*b),
+        Value::String(s) => SessionVal::str_utf8(s),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => SessionVal::Int(i),
+            None => return Err(Fallback::after_write(Fallback("oidc float claim in the session"))),
+        },
+        Value::Array(a) => SessionVal::Array(a.iter().map(json_session_val).collect::<Result<_, _>>()?),
+        Value::Object(o) => SessionVal::Hash(
+            o.iter().map(|(k, v)| Ok((SessionVal::str_utf8(k), json_session_val(v)?))).collect::<Result<_, Fallback>>()?,
+            None,
+        ),
+    })
 }
 
 /// `scope.pseudonyms.for_auth_configuration(unique_id, aac)` and

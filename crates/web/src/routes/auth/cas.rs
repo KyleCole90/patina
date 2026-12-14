@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
@@ -89,8 +89,20 @@ pub(super) fn logout_url(auth_base: Option<&str>, service: &str) -> Result<Strin
         Some((h, q)) => (h, Some(q)),
         None => (before_frag, None),
     };
-    // `CGI.parse`: each key's values in order; a key without `=` has none
-    let mut h: Vec<(String, Vec<String>)> = Vec::new();
+    let query = merge_query(query, &[("url", service), ("service", service)]);
+    let mut out = format!("{head}?{query}");
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Ok(out)
+}
+
+/// rubycas-client's `hash_to_query(query_to_hash(query).merge(set))`:
+/// `CGI.parse` keeps each key's values in order (none for a key without
+/// `=`, which then writes nothing), and `set` replaces a key's values.
+fn merge_query(query: Option<&str>, set: &[(&str, &str)]) -> String {
+    let mut h: Vec<(String, Vec<Option<String>>)> = Vec::new();
     for pair in query.unwrap_or("").split(['&', ';']) {
         let (k, v) = match pair.split_once('=') {
             Some((k, v)) => (cgi_unescape(k), Some(cgi_unescape(v))),
@@ -103,22 +115,25 @@ pub(super) fn logout_url(auth_base: Option<&str>, service: &str) -> Result<Strin
                 h.len() - 1
             }
         };
-        h[i].1.extend(v);
-    }
-    for key in ["url", "service"] {
-        match h.iter_mut().find(|(x, _)| x == key) {
-            Some(e) => e.1 = vec![service.to_string()],
-            None => h.push((key.to_string(), vec![service.to_string()])),
+        if v.is_some() {
+            h[i].1.push(v);
         }
     }
-    let pairs: Vec<String> =
-        h.iter().flat_map(|(k, vs)| vs.iter().map(move |v| format!("{}={}", cgi_escape(k), cgi_escape(v)))).collect();
-    let mut out = format!("{head}?{}", pairs.join("&"));
-    if let Some(f) = frag {
-        out.push('#');
-        out.push_str(f);
+    for (key, value) in set {
+        match h.iter_mut().find(|(x, _)| x == key) {
+            Some(e) => e.1 = vec![Some(value.to_string())],
+            None => h.push((key.to_string(), vec![Some(value.to_string())])),
+        }
     }
-    Ok(out)
+    h.iter()
+        .flat_map(|(k, vs)| {
+            vs.iter().map(move |v| match v {
+                Some(v) => format!("{}={}", cgi_escape(k), cgi_escape(v)),
+                None => cgi_escape(k),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn header<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
@@ -222,83 +237,125 @@ async fn new_action_inner(
     let Some(aac) = aac else {
         return super::login::not_found_page(ctx, &parts).await;
     };
-    let base = aac.auth_base.clone().unwrap_or_default();
-    let Ok(base_uri) = base.parse::<Uri>() else {
-        return Err(Fallback("cas auth_base unparsable"));
+    // `CASClient::Client.new(cas_base_url: auth_base)`
+    let Some(auth_base) = aac.auth_base.as_deref() else {
+        return Err(Fallback::raised("ArgumentError", "Missing :cas_base_url parameter!".into()));
     };
-    if base_uri.query().is_some() || !matches!(base_uri.scheme_str(), Some("http" | "https")) || base_uri.host().is_none() {
-        return Err(Fallback("cas auth_base shape"));
-    }
+    // `gsub(/\/$/, "")`
+    let base = auth_base.strip_suffix('/').unwrap_or(auth_base).to_string();
+    // `cas_login_url`: `url_for` with the permitted `id`
     let service_raw = match explicit_id {
-        Some(_) => format!("{origin}/login/cas/{}", aac.id),
+        Some(raw) => format!("{origin}/login/cas/{}", path_segment(raw)),
         None => format!("{origin}/login/cas"),
     };
-    let service = cgi_escape(&service_raw);
     let Some(ticket) = params.get("ticket") else {
+        let login_url = format!("{base}/login");
+        let Some(uri) = crate::ruby_uri::parse(&login_url) else {
+            return Err(Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {login_url:?}")));
+        };
         let key = &ctx.app.cookie_key;
         let now = ctx.clock.now();
         let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now.timestamp(), ctx.session_expire_after);
-        let mut url = format!("{base}/login?service={service}");
+        let mut query = match uri.query.as_deref() {
+            Some(q) => format!("{q}&service={}", cgi_escape(&service_raw)),
+            None => format!("service={}", cgi_escape(&service_raw)),
+        };
         if super::session_cookie::force_login_after_logout(&mut sess, now)
             || params.get("force_login").is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "TRUE" | "True"))
         {
-            url.push_str("&renew=true");
+            query.push_str("&renew=true");
         }
         // `session.delete(:just_logged_out)` loads the session, so it is written
-        let mut res = redirect::found(&url);
+        let mut res = redirect::found(&super::oidc::uri_to_s(&uri, Some(&query)));
         res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now.timestamp()));
         return Ok(super::login_redirect::cache_buster(false, res));
     };
 
-    // the flash is translated: English only
     let root = db::find_account(pool, ctx.domain_root_account.id).await.map_err(crate::api::raised::db_err)?;
-    if root.as_ref().is_some_and(|r| r.default_locale.is_some()) || ctx.login.is_some() {
-        return Err(Fallback("cas ticket locale or session"));
-    }
-    crate::page::english_only(header(&parts.headers, "accept-language"), None)?;
-    // `aac.debugging?` and `Canvas.timeout_protection("cas:<id>")`'s cutoff;
-    // both reads pass `failsafe:`, so an unreachable Redis reads as unset
-    let mut redis = RedisClient::connect(ctx.app.test_mode).ok();
-    let mut get = |key: String| redis.as_mut().and_then(|r| r.get(&key).ok().flatten());
-    if get(format!("auth_provider_debugging/{}/debugging", aac.id)).is_some()
-        || get(format!("service:timeouts:cas:{}:error_count", aac.id)).is_some()
-    {
-        return Err(Fallback("cas debugging or timeout protection"));
-    }
-    let setting = |name: String| async move { canvas_db::settings::get(pool, &name).await.ok().flatten() };
-    if setting(format!("service_cas:{}_timeout_protection_method", aac.id)).await.is_some() {
-        return Err(Fallback("cas percentage timeout protection"));
-    }
-    let timeout: f64 = match setting(format!("service_cas:{}_timeout", aac.id)).await {
-        Some(t) => t.parse().map_err(|_| Fallback("cas timeout setting"))?,
-        None => 10.0,
-    };
-    // `URI.parse(validate_url)`'s host and port
-    let https = base_uri.scheme_str() == Some("https");
-    let port = base_uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-    let host_name = base_uri.host().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_string();
-    let attempt =
-        tokio::time::timeout(Duration::from_secs_f64(timeout), tokio::net::TcpStream::connect((host_name.as_str(), port))).await;
-    match attempt {
-        Ok(Ok(_open)) => {
-            // what the port can't answer goes to Rails before the ticket is spent
-            let settings: serde_json::Value = serde_json::from_str(&aac.settings).unwrap_or_default();
-            if aac.jit_provisioning || settings.get("federated_attributes").is_some_and(|f| f.as_object().is_none_or(|o| !o.is_empty())) {
-                return Err(Fallback("cas jit provisioning or federated attributes"));
-            }
-            let url = format!("{base}/proxyValidate?service={service}&ticket={}", cgi_escape(ticket));
-            if let Some(user) = validate(&url, timeout).await? {
-                return log_in(ctx, parts, origin, root, &aac, ticket, user).await;
-            }
+    let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+    let t = |s: &str, vars: &[(&str, &str)]| crate::i18n::t_inferred(&locale, s, vars);
+    let gid = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)? + aac.id;
+    // `debug_set(:ticket_received, ticket, overwrite: false) if aac.debugging?`
+    let mut debug = super::aac_debug::AacDebug::new(ctx.app.test_mode, gid);
+    let debugging = debug.debugging() && debug.set("ticket_received", ticket, false);
+    let validate_url = format!("{base}/proxyValidate");
+    let checked = crate::canvas_http::protect(
+        pool,
+        &format!("cas:{gid}"),
+        ctx.app.test_mode,
+        ctx.clock,
+        10.0,
+        validate(&validate_url, &service_raw, ticket),
+    )
+    .await?;
+    // `rescue => e`: the error the debugging page shows, then the flash
+    let failed = match checked {
+        crate::canvas_http::Protected::Ran(Ok(st)) => Ok(st),
+        crate::canvas_http::Protected::Ran(Err(Checked::Raised(class, message))) => {
+            return Err(Fallback::raised(class, message));
         }
-        Err(_) => return Err(Fallback("cas ticket validation timeout")),
-        Ok(Err(e)) => tracing::warn!(ticket, "Failed to validate CAS ticket: {e}"),
+        crate::canvas_http::Protected::Ran(Err(Checked::Failed(message))) => Err(message),
+        // `Canvas::TimeoutCutoff`'s message is the error count
+        crate::canvas_http::Protected::Cutoff => Err("Canvas::TimeoutCutoff".to_string()),
+        crate::canvas_http::Protected::TimedOut => Err("execution expired".to_string()),
+    };
+    let st = match failed {
+        Ok(st) if st.valid => st,
+        Ok(st) => {
+            if debugging {
+                let msg = match (&st.failure_code, &st.failure_message) {
+                    (None, None) => t("CAS server rejected ticket.", &[]),
+                    (code, message) => t(
+                        "CAS server rejected ticket: %{message} (%{code})",
+                        &[("message", message.as_deref().unwrap_or("")), ("code", code.as_deref().unwrap_or(""))],
+                    ),
+                };
+                debug.set("validate_service_ticket", &msg, true);
+            }
+            tracing::warn!(ticket, "Failed CAS login attempt.");
+            return problem_flash(&ctx, &parts, &origin, root.as_ref(), &t);
+        }
+        Err(e) => {
+            tracing::warn!(ticket, "Failed to validate CAS ticket: {e}");
+            if debugging {
+                debug.set("validate_service_ticket", &t("Failed to validate CAS ticket: %{error}", &[("error", &e)]), true);
+            }
+            return problem_flash(&ctx, &parts, &origin, root.as_ref(), &t);
+        }
+    };
+    if debugging {
+        let user = st.user.as_deref().unwrap_or("");
+        debug.set("validate_service_ticket", &t("Validated ticket for %{username}", &[("username", user)]), true);
     }
-    let name = root.and_then(|r| r.name).unwrap_or_default();
+    log_in(ctx, parts, origin, root, &aac, ticket, st, &locale).await
+}
+
+/// `url_for`'s escaping of a path segment.
+fn path_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'('
+            | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The "problem logging in" flash and the redirect to `/login`.
+fn problem_flash(
+    ctx: &Ctx,
+    parts: &Parts,
+    origin: &str,
+    root: Option<&db::AuthAccountRow>,
+    t: &dyn Fn(&str, &[(&str, &str)]) -> String,
+) -> Outcome {
+    let name = root.and_then(|r| r.name.clone()).unwrap_or_default();
     let key = &ctx.app.cookie_key;
     let now = ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
-    let msg = format!("There was a problem logging in at {name}");
+    let msg = t("There was a problem logging in at %{institution}", &[("institution", &name)]);
     sess.set(
         "flash",
         marshal_hash(vec![
@@ -317,59 +374,164 @@ async fn new_action_inner(
     Ok(super::login_redirect::cache_buster(false, res))
 }
 
-/// `client.validate_service_ticket(st)` and `st.is_valid?`: the user a
-/// valid ticket names (`None` inside for no `cas:user`), or `None` for
-/// every answer Rails turns into the "problem logging in" flash (an error
-/// status, a rejected ticket, a timeout). A response rubycas can't read
-/// raises `CASClient::BadResponseException`, an `Exception` the
-/// controller's `rescue => e` doesn't catch: Rails' 500.
-async fn validate(url: &str, timeout: f64) -> Result<Option<Option<String>>, Fallback> {
+/// What `client.validate_service_ticket(st)` leaves on the ticket.
+struct ServiceTicket {
+    valid: bool,
+    user: Option<String>,
+    /// `extra_attributes`: `nil` for a CAS 1.0 answer
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+    failure_code: Option<String>,
+    failure_message: Option<String>,
+}
+
+/// How validation fails.
+enum Checked {
+    /// a `StandardError` the controller rescues, by its message
+    Failed(String),
+    /// `CASClient::BadResponseException`, which it doesn't: Rails' 500
+    Raised(&'static str, String),
+}
+
+/// `Net::HTTPResponse#inspect`'s class for a status.
+fn net_http_class(status: u16) -> &'static str {
+    match status {
+        400 => "Net::HTTPBadRequest",
+        401 => "Net::HTTPUnauthorized",
+        403 => "Net::HTTPForbidden",
+        404 => "Net::HTTPNotFound",
+        405 => "Net::HTTPMethodNotAllowed",
+        500 => "Net::HTTPInternalServerError",
+        501 => "Net::HTTPNotImplemented",
+        502 => "Net::HTTPBadGateway",
+        503 => "Net::HTTPServiceUnavailable",
+        504 => "Net::HTTPGatewayTimeout",
+        300..=399 => "Net::HTTPRedirection",
+        400..=499 => "Net::HTTPClientError",
+        _ => "Net::HTTPServerError",
+    }
+}
+
+/// `client.validate_service_ticket(st)`: `<base>/proxyValidate` with the
+/// base's own query, `service` and `ticket`, over `Net::HTTP`; then
+/// rubycas' `ValidationResponse`. A response it can't read raises
+/// `CASClient::BadResponseException`, an `Exception` the controller's
+/// `rescue => e` doesn't catch.
+async fn validate(validate_url: &str, service: &str, ticket: &str) -> Result<ServiceTicket, Checked> {
     const BAD: &str = "CASClient::BadResponseException";
+    let Some(uri) = crate::ruby_uri::parse(validate_url) else {
+        return Err(Checked::Failed(format!("bad URI (is not URI?): {validate_url:?}")));
+    };
+    let query = merge_query(uri.query.as_deref(), &[("service", service), ("ticket", ticket)]);
+    let display = super::oidc::uri_to_s(&uri, Some(&query));
+    let https = uri.scheme.as_deref() == Some("https");
+    let port = uri.port.as_deref().and_then(|p| p.parse::<u16>().ok()).unwrap_or(if https { 443 } else { 80 });
+    let host = uri.host.clone().unwrap_or_default();
+    let url = format!("{}://{host}:{port}{}?{query}", if https { "https" } else { "http" }, uri.path.as_deref().unwrap_or(""));
     let headers = [("Accept-Encoding", "gzip;q=1.0,deflate;q=0.6,identity;q=0.3"), ("Accept", "*/*"), ("User-Agent", "Ruby")];
-    let Ok(res) = crate::canvas_http::send_with_headers("GET", url, &headers, b"", Duration::from_secs_f64(timeout)).await else {
-        return Ok(None);
+    let res = match crate::canvas_http::send_with_headers("GET", &url, &headers, b"", Duration::from_secs(60)).await {
+        Ok(r) => r,
+        Err(crate::canvas_http::HttpError::Io(e)) if e.contains("refused") => {
+            return Err(Checked::Failed(format!("The CAS authentication server at {display} is not responding!")));
+        }
+        Err(e) => return Err(Checked::Failed(format!("{e:?}"))),
     };
     if !(200..300).contains(&res.status) && res.status != 422 {
-        return Ok(None);
+        let reason = axum::http::StatusCode::from_u16(res.status).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
+        return Err(Checked::Failed(format!(
+            "The CAS authentication server at {display} responded with an error (#<{} {} {reason} readbody=true>)!",
+            net_http_class(res.status),
+            res.status
+        )));
     }
     let text = String::from_utf8_lossy(&res.body).into_owned();
     if text.trim().is_empty() {
-        return Err(Fallback::raised(BAD, "CAS response is empty/blank.".into()));
+        return Err(Checked::Raised(BAD, "CAS response is empty/blank.".into()));
     }
+    let mut st = ServiceTicket { valid: false, user: None, extra: None, failure_code: None, failure_message: None };
     // CAS 1.0: `/^(yes|no)\n(.*?)\n$/m`
     static V1: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?ms)^(yes|no)\n(.*?)\n$").expect("CAS 1.0 pattern"));
     if let Some(c) = V1.captures(&text) {
-        return Ok((&c[1] == "yes").then(|| Some(c[2].to_string())));
+        st.valid = &c[1] == "yes";
+        st.user = Some(c[2].to_string());
+        return Ok(st);
     }
     let inspect = crate::api::raised::ruby_inspect_str(&text);
     let doc = match roxmltree::Document::parse(&text) {
         Ok(d) => d,
-        Err(e) => return Err(Fallback::raised(BAD, format!("MALFORMED CAS RESPONSE:\n{inspect}\n\nEXCEPTION:\n{e}"))),
+        Err(e) => return Err(Checked::Raised(BAD, format!("MALFORMED CAS RESPONSE:\n{inspect}\n\nEXCEPTION:\n{e}"))),
     };
     let root = doc.root_element();
     let cas = root.lookup_namespace_uri(Some("cas"));
     let is_cas = |n: &roxmltree::Node, name: &str| n.tag_name().name() == name && n.tag_name().namespace() == cas;
     if !is_cas(&root, "serviceResponse") {
         let msg = format!("This does not appear to be a valid CAS response (missing cas:serviceResponse root element)!\nXML DOC:\n{}", text.trim_end());
-        return Err(Fallback::raised(BAD, msg));
+        return Err(Checked::Raised(BAD, msg));
     }
     // a `NoMethodError` on a missing text, or the `NameError` of the
-    // `else` branch's undefined `doc`, is rescued: the flash
+    // `else` branch's undefined `doc`, is rescued
     let Some(first) = root.children().find(|n| n.is_element()) else {
-        return Ok(None);
+        return Err(Checked::Failed("undefined method 'name' for nil".into()));
     };
-    if first.tag_name().name() != "authenticationSuccess" {
-        return Ok(None);
-    }
-    match first.children().find(|n| n.is_element() && is_cas(n, "user")) {
-        None => Ok(Some(None)),
-        Some(u) => Ok(u.text().map(|t| Some(t.trim().to_string()))),
+    match first.tag_name().name() {
+        "authenticationSuccess" => {
+            st.valid = true;
+            if let Some(u) = first.children().find(|n| n.is_element() && is_cas(n, "user")) {
+                match u.text() {
+                    Some(t) => st.user = Some(t.trim().to_string()),
+                    None => return Err(Checked::Failed("undefined method 'strip' for nil".into())),
+                }
+            }
+            st.extra = Some(extra_attributes(first));
+            Ok(st)
+        }
+        "authenticationFailure" => {
+            st.failure_code = first.attribute("code").map(str::to_string);
+            match first.text() {
+                Some(t) => st.failure_message = Some(t.trim().to_string()),
+                None => return Err(Checked::Failed("undefined method 'strip' for nil".into())),
+            }
+            Ok(st)
+        }
+        _ => Err(Checked::Failed("undefined local variable or method 'doc'".into())),
     }
 }
 
+/// rubycas' `extra_attributes` with `encode_extra_attributes_as: :raw`:
+/// the `cas:attributes` children and any other child of
+/// `authenticationSuccess`, by name (or their `name`/`value` attributes),
+/// the last of a name winning; a blank value is `nil`.
+fn extra_attributes(success: roxmltree::Node) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut out = serde_json::Map::new();
+    let mut els: Vec<roxmltree::Node> = Vec::new();
+    for c in success.children().filter(|n| n.is_element()) {
+        match c.tag_name().name() {
+            "attributes" => els.extend(c.children().filter(|n| n.is_element())),
+            "proxies" | "proxyGrantingTicket" | "user" => {}
+            _ => els.push(c),
+        }
+    }
+    for el in els {
+        let mut name = el.tag_name().name().to_string();
+        let mut text = el.text().map(str::to_string);
+        if el.attributes().len() > 0 {
+            name = el.attribute("name").unwrap_or("").to_string();
+            text = el.attribute("value").map(str::to_string);
+        }
+        let value = match text {
+            Some(t) if !t.chars().all(char::is_whitespace) => Value::String(t),
+            _ => Value::Null,
+        };
+        out.insert(name, value);
+    }
+    out
+}
+
 /// `find_pseudonym(st)`: the ticket's user among the root's pseudonyms
-/// (this provider's or none's), then `successful_login`.
+/// (this provider's or none's), with the provider's attributes, or a
+/// JIT-provisioned login; then `successful_login`.
+#[allow(clippy::too_many_arguments)]
 async fn log_in(
     ctx: Ctx,
     parts: Parts,
@@ -377,16 +539,48 @@ async fn log_in(
     root: Option<db::AuthAccountRow>,
     aac: &db::AuthProviderRow,
     ticket: &str,
-    user: Option<String>,
+    st: ServiceTicket,
+    locale: &str,
 ) -> Outcome {
     let pool = ctx.app.db.default_pool();
     let key = &ctx.app.cookie_key;
     let now = ctx.clock.now();
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now.timestamp(), ctx.session_expire_after);
     sess.reset_saving_keys(super::oidc::LOGIN_SAVED_SESSION_KEYS);
-    let unique_id = user.unwrap_or_default();
-    let Some((ps, user)) = super::oidc_login::find_login(pool, ctx.domain_root_account.id, aac.id, true, &unique_id).await? else {
-        let msg = format!("Canvas doesn't have an account for user: {unique_id}");
+    let unique_id = st.user.clone().unwrap_or_default();
+    let settings = super::oidc::provider_settings(aac)?;
+    let mut ps = match (&st.user, super::crypto::normalize_unique_id(&unique_id)) {
+        (Some(_), Ok(n)) => canvas_db::auth_login_rows::provider_pseudonym(pool, ctx.domain_root_account.id, aac.id, true, &n)
+            .await
+            .map_err(crate::api::raised::db_err)?,
+        _ => None,
+    };
+    // `extra_attributes` is nil for CAS 1.0: Ruby's `nil.key?`
+    let attrs = st.extra.clone().unwrap_or_default();
+    let fed = super::federated::attributes(&settings).map_err(crate::api::raised::before_write)?;
+    if st.extra.is_none() && !fed.is_empty() && (ps.is_some() || aac.jit_provisioning) {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'key?' for nil".into()));
+    }
+    let applied = match &ps {
+        Some(p) => super::federated::apply(&ctx, &settings, false, p, &attrs).await?.map(|()| None),
+        None if aac.jit_provisioning => match &st.user {
+            Some(u) => super::federated::provision(&ctx, &parts, aac, &settings, false, u, &attrs).await?.map(Some),
+            // a login without a unique ID fails `save!` before any write
+            None => return Err(Fallback::RECORD_INVALID),
+        },
+        None => Ok(None),
+    };
+    match applied {
+        Ok(Some(p)) => ps = Some(p),
+        Ok(None) => {}
+        Err(e) => return Err(Fallback::after_write(Fallback::raised(e.class, e.message))),
+    }
+    let user = match &ps {
+        Some(p) => db::find_user(pool, p.user_id).await.map_err(Fallback::after_write)?.filter(|u| u.workflow_state != "deleted"),
+        None => None,
+    };
+    let (Some(ps), Some(user)) = (ps, user) else {
+        let msg = crate::i18n::t_inferred(locale, "Canvas doesn't have an account for user: %{user}", &[("user", &unique_id)]);
         return super::oidc_login::unknown_user_url(&ctx, sess, &origin, root.as_ref(), &msg);
     };
     super::oidc_login::start_session(&ctx, &parts, &mut sess, ps.clone(), &user).await?;

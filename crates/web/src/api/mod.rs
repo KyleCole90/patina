@@ -116,6 +116,11 @@ impl Fallback {
         Fallback::UNKNOWN_FORMAT
     }
 
+    /// `ActionController::InvalidAuthenticityToken` raised by the handler
+    /// itself (a failed nonce check) before any write: the login wrappers
+    /// answer Rails' AUT page (`page::error_pages::invalid_authenticity`).
+    pub const INVALID_AUTHENTICITY: Fallback = Fallback("CSRF token");
+
     /// A `POST` that `Rack::MethodOverride` turns into another verb before
     /// routing, which this handler doesn't serve: [`method_override`]
     /// routes it again as that verb.

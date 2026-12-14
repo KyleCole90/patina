@@ -698,10 +698,39 @@ pub async fn timeout_protection<T, F>(
 where
     F: std::future::Future<Output = T>,
 {
+    Ok(match protect(pool, service, test_mode, clock, 15.0, call).await? {
+        Protected::Ran(v) => Some(v),
+        Protected::Cutoff | Protected::TimedOut => None,
+    })
+}
+
+/// How a `Canvas.timeout_protection` block ended.
+pub enum Protected<T> {
+    Ran(T),
+    /// `Canvas::TimeoutCutoff`: the error count reached the cutoff, so the
+    /// block never ran.
+    Cutoff,
+    /// `Timeout::Error`: the block ran past the timeout (counted).
+    TimedOut,
+}
+
+/// `Canvas.timeout_protection(service, fallback_timeout_length:)`, telling
+/// a cutoff from a timeout (what `raise_on_timeout` callers rescue).
+pub async fn protect<T, F>(
+    pool: &canvas_db::PgPool,
+    service: &str,
+    test_mode: bool,
+    clock: crate::ctx::Clock,
+    fallback_timeout: f64,
+    call: F,
+) -> Result<Protected<T>, crate::api::Fallback>
+where
+    F: std::future::Future<Output = T>,
+{
     use crate::api::paginate::ruby_to_i;
     let setting = |name: String| async move { canvas_db::settings::get(pool, &name).await };
     let timeout = setting(format!("service_{service}_timeout")).await?
-        .map_or(15.0, |s| s.trim().parse::<f64>().unwrap_or(0.0));
+        .map_or(fallback_timeout, |s| ruby_to_f(&s));
     let mut redis = redis(test_mode);
     let key = format!("service:timeouts:{service}:error_count");
     let mut percent = None;
@@ -713,7 +742,7 @@ where
             let base = format!("service:timeouts:{service}:percent_counter");
             let active = format!("{base}:protection_activated");
             if client.get(&active).ok().flatten().is_some() {
-                return Ok(None);
+                return Ok(Protected::Cutoff);
             }
             let threshold = service_setting(pool, service, "failure_rate_cutoff", ".2").await?;
             let min = ruby_to_i(&service_setting(pool, service, "min_samples", "100").await?);
@@ -729,7 +758,7 @@ where
             if counter.rate(client, min) >= threshold.trim().parse::<f64>().unwrap_or(0.0) {
                 let _ = client.cmd(&["SET", &active, "true"]);
                 let _ = client.expire(&active, ttl);
-                return Ok(None);
+                return Ok(Protected::Cutoff);
             }
             counter.increment(client, &counter.count);
             percent = Some(counter);
@@ -737,16 +766,16 @@ where
             let cutoff = ruby_to_i(&service_setting(pool, service, "cutoff", "3").await?);
             let count = client.get(&key).ok().flatten().as_deref().map_or(0, ruby_to_i);
             if count >= cutoff {
-                return Ok(None);
+                return Ok(Protected::Cutoff);
             }
         }
     }
     // Timeout.timeout(nil or 0) runs the block without a deadline.
     if timeout == 0.0 {
-        return Ok(Some(call.await));
+        return Ok(Protected::Ran(call.await));
     }
     match tokio::time::timeout(Duration::try_from_secs_f64(timeout).unwrap_or_default(), call).await {
-        Ok(v) => Ok(Some(v)),
+        Ok(v) => Ok(Protected::Ran(v)),
         Err(_) => {
             if let Some(client) = redis.as_mut() {
                 if let Some(counter) = percent {
@@ -756,7 +785,46 @@ where
                     let _ = client.expire(&key, ttl);
                 }
             }
-            Ok(None)
+            Ok(Protected::TimedOut)
         }
     }
+}
+
+/// Ruby's `String#to_f`: the longest leading decimal number, else 0.0.
+pub fn ruby_to_f(s: &str) -> f64 {
+    let t = s.trim_start();
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while *i < b.len() && (b[*i].is_ascii_digit() || (b[*i] == b'_' && *i > start && *i + 1 < b.len() && b[*i + 1].is_ascii_digit())) {
+            *i += 1;
+        }
+        *i > start
+    };
+    let int = digits(&mut i);
+    let mut end = i;
+    if i < b.len() && b[i] == b'.' {
+        let mut j = i + 1;
+        if digits(&mut j) {
+            end = j;
+            i = j;
+        }
+    }
+    if !int && end == 0 {
+        return 0.0;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < b.len() && matches!(b[j], b'+' | b'-') {
+            j += 1;
+        }
+        if digits(&mut j) {
+            end = j;
+        }
+    }
+    t[..end].replace('_', "").parse().unwrap_or(0.0)
 }

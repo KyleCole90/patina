@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::api::{Fallback, json as api_json};
 use crate::ctx::Ctx;
 use crate::redirect;
-use crate::routes::auth::session_cookie::{SessionHash, SessionVal, clean_return_to, fresh_csrf_cookie};
+use crate::routes::auth::session_cookie::{SessionHash, SessionVal, fresh_csrf_cookie};
 use crate::routes::auth::{Outcome, eval_policy};
 
 pub(crate) struct Success<'a> {
@@ -82,7 +82,13 @@ async fn inner(s: Success<'_>) -> Outcome {
             .and_then(|c| canvas_core::cookie::rack_unescape(&c));
         super::login::otp_remember_me_valid(pool, &ctx.app.encryption_keys, user.id, cookie.as_deref(), ip.as_deref(), now_dt).await?
     };
-    let pending_otp = !otp_passed && super::login::mfa_required_at_login(pool, user, login_aac_id).await?;
+    let pending_otp = !otp_passed && super::login::mfa_required_at_login(
+        pool,
+        user,
+        login_aac_id,
+        ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.id),
+    )
+    .await?;
 
     let is_xhr = parts
         .headers
@@ -191,12 +197,12 @@ async fn inner(s: Success<'_>) -> Outcome {
         let qs: String = form_urlencoded::Serializer::new(String::new()).extend_pairs(q).finish();
         format!("/register/{confirm}?{qs}")
     } else {
-        // `redirect_back_or_default`: `clean_return_to` blocks open redirects
-        let raw_return_to = sess.delete("return_to").and_then(|v| v.as_str());
-        raw_return_to
-            .as_deref()
-            .and_then(|rt| clean_return_to(rt, origin))
-            .unwrap_or_else(|| format!("{origin}/?login_success=1"))
+        // `redirect_back_or_default` redirects to `session[:return_to]` as stored;
+        // `set_return_to_from_provider` may store another host with a session token
+        match sess.delete("return_to").and_then(|v| v.as_str()) {
+            Some(rt) => absolute_redirect(&rt, origin),
+            None => format!("{origin}/?login_success=1"),
+        }
     };
     let res = if is_json {
         let mut body = serde_json::Map::new();
@@ -207,4 +213,14 @@ async fn inner(s: Success<'_>) -> Outcome {
         redirect_to(&redirect_target)
     };
     Ok(finish(res, &mut sess, &extra))
+}
+
+/// `redirect_to(String)`: a URL with a scheme or `//` stays as is; anything
+/// else gets the request's protocol and host.
+fn absolute_redirect(url: &str, origin: &str) -> String {
+    let scheme_len = url.find(':').filter(|&i| {
+        url.as_bytes()[0].is_ascii_alphabetic()
+            && url[..i].bytes().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
+    });
+    if scheme_len.is_some() || url.starts_with("//") { url.to_string() } else { format!("{origin}{url}") }
 }

@@ -2195,3 +2195,15 @@ pub async fn find_active_auth_provider_by_entity_and_issuer(
     .fetch_optional(pool)
     .await
 }
+
+/// `AuthenticationProvider#save!` after `settings` changed in memory (a
+/// login's forced JWKS download).
+pub async fn update_auth_provider_settings(pool: &PgPool, id: i64, settings: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.authentication_providers SET settings = $2::jsonb, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(settings)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

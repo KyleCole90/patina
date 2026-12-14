@@ -1185,12 +1185,19 @@ pub(super) async fn mfa_required_at_login(
     pool: &canvas_db::PgPool,
     user: &db::AuthUserRow,
     login_aac_id: i64,
+    current_pseudonym: Option<i64>,
 ) -> Result<bool, Fallback> {
     let provider_settings = db::find_auth_provider_settings(pool, login_aac_id).await.map_err(crate::api::raised::db_err)?;
     if provider_flag(provider_settings.as_deref(), "skip_internal_mfa") {
         return Ok(false);
     }
-    let setting = mfa_settings(pool, user.id, None).await?;
+    // `user.mfa_settings(pseudonym_hint: @current_pseudonym)`: the login
+    // the request came in with, if any
+    let hint = match current_pseudonym {
+        Some(id) => canvas_db::auth_login_rows::pseudonym_hint(pool, id).await.map_err(crate::api::raised::db_err)?,
+        None => None,
+    };
+    let setting = mfa_settings(pool, user.id, hint.as_ref()).await?;
     let login_provider_account = db::find_auth_provider_account_settings(pool, login_aac_id)
         .await
         .map_err(crate::api::raised::db_err)?;

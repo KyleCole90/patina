@@ -1466,22 +1466,6 @@ fn page_locale(req: &Req, locale: String) -> Result<String, Fallback> {
     Ok(locale)
 }
 
-/// `infer_locale` for a user and root with no locale of their own: the
-/// browser's `Accept-Language`, then `browser_locale`, then `en`. The port
-/// renders English only. `Ok(true)` means Rails would save
-/// `browser_locale = "en"` on this request.
-pub(crate) fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> Result<bool, Fallback> {
-    let inferred = super::locale::infer_browser_locale(accept_language.unwrap_or_default())?;
-    if inferred.is_some_and(|l| l != "en") {
-        return Err(Fallback("page in a locale"));
-    }
-    match (inferred, browser_locale) {
-        (Some(_), Some("en")) | (None, None | Some("en")) => Ok(false),
-        (Some(_), _) => Ok(true),
-        (None, Some(_)) => Err(Fallback("browser locale")),
-    }
-}
-
 /// Replaces an `:external` preference entry in a user's Psych YAML hash with
 /// the resolved value from `user_preference_values`, so callers reading
 /// `shell.prefs` (e.g. `routes/files.rs`) see the actual value.
@@ -1637,7 +1621,7 @@ pub(crate) async fn k5_account_lists(pool: &canvas_db::PgPool) -> Result<(Vec<i6
 
 #[cfg(test)]
 mod tests {
-    use super::{brand_chain, english_only, replace_external_pref, root_service_enabled};
+    use super::{brand_chain, replace_external_pref, root_service_enabled};
 
     #[test]
     fn brand_chain_matches_brand_account_chain_resolver() {
@@ -1670,19 +1654,5 @@ mod tests {
         assert!(s.truthy("collapse_global_nav"));
         let s_none = replace_external_pref(Some(raw), "files_ui_version", None).unwrap();
         assert_eq!(s_none.str("files_ui_version"), None);
-    }
-
-    #[test]
-    fn english_browsers_only() {
-        assert_eq!(english_only(Some("en-US,en;q=0.9"), Some("en")).ok(), Some(false));
-        assert_eq!(english_only(None, None).ok(), Some(false));
-        assert_eq!(english_only(Some("en-US"), None).ok(), Some(false));
-        // Rails would save browser_locale = "en"
-        assert_eq!(english_only(Some("en-US,en;q=0.9"), None).ok(), Some(true));
-        assert_eq!(english_only(Some("en"), Some("fr")).ok(), Some(true));
-        assert_eq!(english_only(Some("en,es;q=0.4"), None).ok(), Some(true));
-        assert_eq!(english_only(Some("zz-ZZ"), None).ok(), Some(false));
-        assert!(english_only(Some("es"), Some("en")).is_err());
-        assert!(english_only(None, Some("fr")).is_err());
     }
 }
