@@ -600,14 +600,16 @@ pub struct TopicUpdate<'a> {
     pub locked: bool,
     pub workflow_state: &'a str,
     pub last_reply_at: Option<NaiveDateTime>,
+    /// `publish` stamps it; otherwise the stored value
+    pub posted_at: Option<NaiveDateTime>,
     pub edited_at: Option<NaiveDateTime>,
     pub editor_id: Option<i64>,
     pub now: NaiveDateTime,
 }
 
 /// The `discussion_topic.save!` row write of `Mutations::UpdateDiscussionTopic`,
-/// plus `touch_context`.
-pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, course_id: i64) -> Result<(), Error> {
+/// plus `touch_context` (a `Course` or `Group`).
+pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, context_type: &str, context_id: i64) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE discussion_topics SET title = $2, message = $3, discussion_type = $4, \
@@ -615,7 +617,8 @@ pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, course_id: i64) ->
            podcast_enabled = $8, podcast_has_student_posts = $9, expanded = $10, expanded_locked = $11, \
            sort_order = $12, sort_order_locked = $13, todo_date = $14, delayed_post_at = $15, \
            lock_at = $16, locked = $17, workflow_state = $18, last_reply_at = $19, edited_at = $20, \
-           editor_id = $21, updated_at = $22, unlock_at = $23, anonymous_state = $24, only_visible_to_overrides = $25 \
+           editor_id = $21, updated_at = $22, unlock_at = $23, anonymous_state = $24, only_visible_to_overrides = $25, \
+           posted_at = $26 \
          WHERE id = $1",
     )
     .bind(u.id)
@@ -643,14 +646,41 @@ pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, course_id: i64) ->
     .bind(u.unlock_at)
     .bind(u.anonymous_state)
     .bind(u.only_visible_to_overrides)
+    .bind(u.posted_at)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
-        .bind(course_id)
-        .bind(u.now)
-        .execute(&mut *tx)
-        .await?;
+    let touch = if context_type == "Group" {
+        "UPDATE groups SET updated_at = $2 WHERE id = $1"
+    } else {
+        "UPDATE courses SET updated_at = $2 WHERE id = $1"
+    };
+    sqlx::query(touch).bind(context_id).bind(u.now).execute(&mut *tx).await?;
     tx.commit().await
+}
+
+/// `can_unpublish?` for a course group's topic: an active entry by one of
+/// `Group#all_real_student_enrollments` (the course's student enrollments of
+/// the group's non-deleted members).
+pub async fn group_topic_has_student_entries(
+    pool: &PgPool,
+    topic_id: i64,
+    course_id: i64,
+    group_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.discussion_entries de \
+           INNER JOIN public.enrollments e ON e.user_id = de.user_id AND e.course_id = $2 \
+             AND e.type = 'StudentEnrollment' AND e.workflow_state <> 'deleted' \
+           WHERE de.discussion_topic_id = $1 AND de.workflow_state <> 'deleted' \
+             AND de.user_id IN (SELECT user_id FROM public.group_memberships \
+               WHERE group_id = $3 AND workflow_state <> 'deleted'))",
+    )
+    .bind(topic_id)
+    .bind(course_id)
+    .bind(group_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// `Course#short_name` (`course_code`).

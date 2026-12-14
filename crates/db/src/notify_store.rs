@@ -751,8 +751,10 @@ async fn write_on_zoned(
     };
     if !ids.is_empty() {
         sqlx::query(
-            "INSERT INTO public.delayed_jobs (priority, attempts, handler, queue, run_at, created_at, updated_at, tag, max_attempts) \
-             VALUES (25, 0, $1, 'canvas_queue', $2, $3, $3, $4, 15)",
+            "INSERT INTO public.delayed_jobs (priority, attempts, handler, queue, run_at, created_at, updated_at, tag, max_attempts, \
+               shard_id) \
+             VALUES (25, 0, $1, 'canvas_queue', $2, $3, $3, $4, 15, \
+               (SELECT id FROM public.switchman_shards WHERE \"default\" LIMIT 1))",
         )
         .bind(handler)
         .bind(dispatch_at)

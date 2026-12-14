@@ -3112,6 +3112,44 @@ fn update_stream_attributes(vars: &Map<String, Value>, graded: bool) -> Vec<&'st
     leading
 }
 
+/// The leading attribute order of an announcement's stream item: `set_sections`
+/// reads `is_section_specific` first, then the inputs (announcements skip
+/// `todo_date` and `group_category_id`); `respect_context_lock_rules` writing
+/// `locked` (an unlocked announcement, no `locked` input) puts it after `title`.
+fn announcement_stream_attributes(vars: &Map<String, Value>, rule_locks: bool) -> Vec<&'static str> {
+    let mut leading = vec!["is_section_specific"];
+    if vars.get("published") == Some(&Value::Bool(true)) {
+        leading.push("last_reply_at");
+    }
+    for (var, column) in [
+        ("discussionType", "discussion_type"), ("title", "title"),
+        ("requireInitialPost", "require_initial_post"), ("allowRating", "allow_rating"),
+        ("onlyGradersCanRate", "only_graders_can_rate"), ("onlyVisibleToOverrides", "only_visible_to_overrides"),
+        ("podcastEnabled", "podcast_enabled"), ("podcastHasStudentPosts", "podcast_has_student_posts"),
+        ("expanded", "expanded"), ("expandedLocked", "expanded_locked"),
+        ("sortOrderLocked", "sort_order_locked"), ("message", "message"),
+        ("published", "workflow_state"), ("sortOrder", "sort_order"),
+    ] {
+        if vars.contains_key(var) {
+            leading.push(column);
+        }
+    }
+    leading.extend(["unlock_at", "delayed_post_at", "lock_at"]);
+    let locked_input = vars.contains_key("locked");
+    if locked_input {
+        leading.push("locked");
+    }
+    if !vars.contains_key("groupCategoryId") {
+        leading.push("editor_id");
+    }
+    leading.extend(["workflow_state", "reply_to_entry_required_count", "context_code", "discussion_type",
+        "assignment_id", "edited_at", "context_type", "title"]);
+    if rule_locks && !locked_input {
+        leading.push("locked");
+    }
+    leading
+}
+
 async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let vars = &req.variables;
     let pool = req.call.ctx.app.db.default_pool();
@@ -3174,16 +3212,24 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         topic.assignment_id.is_some() || input.get("setAssignment") != Some(&Value::Bool(false))
     });
     let creating_assignment = topic.assignment_id.is_none() && graded_input.is_some();
-    let state_reason = if topic.context_type != "Course" {
+    // `publish!` saves the unpublished topic before the inputs are applied
+    let publishing = topic.workflow_state == "unpublished" && vars.get("published") == Some(&Value::Bool(true));
+    // a course group's topic: ungraded, no announcement or group set, and
+    // `update_ungraded_discussion` skips it
+    let in_group = topic.context_type == "Group";
+    let group_reason = in_group
+        && (topic.is_announcement()
+            || topic.assignment_id.is_some()
+            || graded_input.is_some()
+            || !checkpoints.is_empty()
+            || vars.contains_key("setCheckpoints")
+            || input_group_category.flatten().is_some()
+            || topic.group_category_id.is_some()
+            || publishing);
+    let state_reason = if !matches!(topic.context_type.as_str(), "Course" | "Group") || group_reason {
         Some("graphql: UpdateDiscussionTopic topic state: context")
     } else if topic.is_announcement() && (topic.workflow_state != "active" || topic.is_section_specific) {
         Some("graphql: UpdateDiscussionTopic topic state: announcement")
-    } else if notify_users && !topic.is_announcement() {
-        // `notify_users` re-sends `new_discussion_topic`
-        Some("graphql: UpdateDiscussionTopic notifyUsers")
-    } else if topic.workflow_state == "unpublished" && vars.get("published") == Some(&Value::Bool(true)) {
-        // `publish!` sends the new topic's notifications
-        Some("graphql: UpdateDiscussionTopic publish")
     } else if !matches!(topic.workflow_state.as_str(), "active" | "unpublished" | "post_delayed") {
         Some("graphql: UpdateDiscussionTopic topic state: unpublished")
     } else if topic.root_topic_id.is_some() {
@@ -3206,10 +3252,26 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     {
         return fb("graphql: UpdateDiscussionTopic topic links");
     }
-    let course = gdisc::find_course_meta(pool, topic.context_id)
+    let group = if in_group {
+        let Some(g) = gdisc::find_group_context(pool, topic.context_id).await.map_err(db_err)? else {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'grants_all_rights?' for nil".into()));
+        };
+        if g.context_type != "Course" {
+            return fb("graphql: UpdateDiscussionTopic topic state: context");
+        }
+        Some(g)
+    } else {
+        None
+    };
+    let course = gdisc::find_course_meta(pool, group.as_ref().map_or(topic.context_id, |g| g.context_id))
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: UpdateDiscussionTopic course"))?;
+    // the topic's context: the stream item's, and the one `touch_context` touches
+    let (context_type, context_id) = match &group {
+        Some(g) => ("Group", g.id),
+        None => ("Course", course.id),
+    };
     let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
     let course_unavail = course.workflow_state != "available" || course.conclude_at.is_some_and(|d| d < now);
 
@@ -3217,6 +3279,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
         courses: vec![CourseId(course.id)],
+        groups: group.iter().map(|g| g.id).collect(),
         accounts: vec![AccountId(topic.root_account_id)],
         ..Default::default()
     };
@@ -3234,7 +3297,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let ptopic = PolicyTopic {
         id: topic.id,
-        context: TopicContext::Course(CourseId(course.id)),
+        context: match &group {
+            Some(g) => TopicContext::Group(g.id),
+            None => TopicContext::Course(CourseId(course.id)),
+        },
         is_announcement: topic.is_announcement(),
         user_id: topic.user_id.map(UserId),
         workflow_state: topic.workflow_state.clone(),
@@ -3277,6 +3343,40 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             (state != "off").then_some(state)
         }
     };
+    // `unpublish!` saves before `process_common_inputs`; its validation refuses
+    // an announcement, or a topic with student posts (`can_unpublish?`)
+    let unpublishing = vars.get("published") == Some(&Value::Bool(false))
+        && topic.workflow_state != "unpublished";
+    let can_unpublish = if unpublishing || delete_checkpoints {
+        if let Some(id) = topic.assignment_id {
+            !canvas_db::assignments_store::assignment_has_student_submissions(pool, id).await.map_err(db_err)?
+                && !canvas_db::assignments_store::assignment_subs_have_student_submissions(pool, id).await.map_err(db_err)?
+        } else {
+            let ids = if topic.is_root_topic() {
+                gdisc::child_topics_for_root(pool, topic.id).await.map_err(db_err)?
+                    .into_iter().map(|t| t.id).collect::<Vec<_>>()
+            } else {
+                vec![topic.id]
+            };
+            !match &group {
+                // `Group#all_real_student_enrollments`: the course's, for the members
+                Some(g) => gw12::group_topic_has_student_entries(pool, topic.id, course.id, g.id).await.map_err(db_err)?,
+                None => gdisc::topic_has_student_entries(pool, &ids, Some(course.id), None).await.map_err(db_err)?,
+            }
+        }
+    } else {
+        true
+    };
+    if unpublishing && (topic.is_announcement() || !can_unpublish) {
+        const ANN: &str = "This topic cannot be set to draft state because it is an announcement.";
+        const POSTS: &str = "This topic cannot be set to draft state because it contains posts.";
+        let mut errors = vec![if topic.is_announcement() { ("workflow_state", ANN, ANN) } else { ("workflow_state", POSTS, POSTS) }];
+        // `Announcement` also `validates :message, presence: true`
+        if topic.is_announcement() && topic.message.as_deref().is_none_or(|m| m.trim().is_empty()) {
+            errors.push(("message", "can't be blank", "blank"));
+        }
+        return Ok(crate::api::error::record_invalid(&req.call, &errors));
+    }
     // `refresh_subtopics`: the groups whose child topics the save keeps in sync
     let sub_groups = if grouped {
         let groups = match final_group_category {
@@ -3332,35 +3432,16 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     // `Announcement`'s own policy is planned once the new dates are known.
     // Non-announcement updates that don't transition `unpublished -> active`
     // and don't set `notify_users` never trigger `new_discussion_topic`.
-    if topic.is_announcement() {
-        // `respect_context_lock_rules` would lock it on save
-        if canvas_db::notify_store::course_locks_announcements(pool, course.id).await.map_err(db_err)? {
-            return fb("graphql: UpdateDiscussionTopic announcement lock rules");
-        }
-    }
+    // `Announcement#respect_context_lock_rules` (before every save) locks it
+    // in a course that locks all announcements
+    let lock_rules = topic.is_announcement()
+        && canvas_db::notify_store::course_locks_announcements(pool, course.id).await.map_err(db_err)?;
 
     // unpublish! saves before process_common_inputs, clearing the
     // stream and syncing the previous title to the assignment first.
-    let unpublishing = vars.get("published") == Some(&Value::Bool(false))
-        && topic.workflow_state != "unpublished";
-    let unpublished = topic.workflow_state == "unpublished" || unpublishing;
-    if unpublishing || delete_checkpoints {
-        let can_unpublish = if let Some(id) = topic.assignment_id {
-            !canvas_db::assignments_store::assignment_has_student_submissions(pool, id).await.map_err(db_err)?
-                && !canvas_db::assignments_store::assignment_subs_have_student_submissions(pool, id).await.map_err(db_err)?
-        } else {
-            let ids = if topic.is_root_topic() {
-                gdisc::child_topics_for_root(pool, topic.id).await.map_err(db_err)?
-                    .into_iter().map(|t| t.id).collect::<Vec<_>>()
-            } else {
-                vec![topic.id]
-            };
-            !gdisc::topic_has_student_entries(pool, &ids, Some(course.id), None).await.map_err(db_err)?
-        };
-        if unpublishing && (!can_unpublish || topic.is_announcement()) {
-            return fb("graphql: UpdateDiscussionTopic publish change");
-        }
-        if delete_checkpoints && !can_unpublish {
+    let unpublished = (topic.workflow_state == "unpublished" && !publishing) || unpublishing;
+    if delete_checkpoints {
+        if !can_unpublish {
             return update_topic_field_error(req, "message", "Checkpoints cannot be disabled after replies have been made.");
         }
         if delete_checkpoints && graded_input.is_none() {
@@ -3426,11 +3507,12 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let podcast_enabled = bool_in("podcastEnabled", topic.podcast_enabled);
     let podcast_has_student_posts = bool_in("podcastHasStudentPosts", topic.podcast_has_student_posts);
     let sort_order_locked = bool_in("sortOrderLocked", topic.sort_order_locked);
-    let locked = match vars.get("locked") {
-        None | Some(Value::Null) => topic.locked,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => topic.locked,
-    };
+    let locked = lock_rules
+        || match vars.get("locked") {
+            None | Some(Value::Null) => topic.locked,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => topic.locked,
+        };
     let sort_order = match vars.get("sortOrder") {
         None => topic.sort_order.clone(),
         Some(Value::String(s)) if s == "asc" || s == "desc" => s.clone(),
@@ -3555,7 +3637,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 course_id: course.id,
                 root_account_id: topic.root_account_id,
                 author: topic.user_id,
-                locked: false,
+                locked,
                 section_specific: false,
                 message: message.as_deref(),
             },
@@ -3564,6 +3646,50 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     } else {
         None
     };
+
+    // `publish!`'s save: an unpublished topic becomes active (or post_delayed by
+    // its stored date). Becoming active sends `New Discussion Topic` with the
+    // stored title and message, and streams the topic as that save left it.
+    let first_state = if cur_delayed.is_some_and(|d| d > now) { "post_delayed" } else { "active" };
+    let mut first_row = None;
+    let mut publish_recips = Vec::new();
+    let mut publish_broadcast = None;
+    if publishing && first_state == "active" {
+        use crate::routes::discussions::{ResolvedContext, topic_stream};
+        let Some(course_row) = canvas_db::serializer_rows::courses(pool, &[course.id]).await.map_err(db_err)?.pop() else {
+            return root_field_error(req, "updateDiscussionTopic", "not found");
+        };
+        let ctx = ResolvedContext::Course(course_row);
+        let mut row = topic.clone();
+        row.workflow_state = "active".into();
+        row.last_reply_at = Some(now);
+        row.posted_at = Some(now);
+        row.updated_at = now;
+        row.anonymous_state = anonymous_state.map(str::to_string);
+        if topic.cloned_item_id.is_none()
+            && !canvas_db::discussions_store::topic_in_unpublished_module(pool, topic.id).await.map_err(db_err)?
+            && !canvas_db::discussions_store::topic_locked_by_module(pool, topic.id, now).await.map_err(db_err)?
+        {
+            publish_recips = topic_stream::participants_with_visibility(pool, &ctx, &row, now).await?;
+        }
+        if gw7::has_any_notification(pool, &["New Discussion Topic"]).await.map_err(db_err)?
+            && canvas_db::notify_store::course_available(pool, course.id).await.map_err(db_err)?
+        {
+            let plain = topic.assignment_id.is_none()
+                && topic.group_category_id.is_none()
+                && topic.attachment_id.is_none()
+                && !topic.lock_at.is_some_and(|d| d < now)
+                && !gw7::has_active_overrides_for_topic(pool, topic.id).await.map_err(db_err)?;
+            let (true, Some(author)) = (plain, topic.user_id) else {
+                return fb("graphql: UpdateDiscussionTopic publish broadcast");
+            };
+            publish_broadcast = crate::notifications::plan_new_topic(
+                pool, course.id, topic.root_account_id, author, topic.message.as_deref(),
+            )
+            .await?;
+        }
+        first_row = Some(row);
+    }
 
     // a11y scan job (same guard as create)
     if automatic_scanning(&env, topic.root_account_id).await?
@@ -3611,7 +3737,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     // `update_ungraded_discussion` (ungraded course topics, or a graded topic
     // being ungraded here; validate before any write)
     let (ungraded_before, deferred_ungraded) = match &ungraded_overrides {
-        Some(_) if topic.is_announcement() => (None, None),
+        Some(_) if topic.is_announcement() || in_group => (None, None),
         Some(list) if topic.assignment_id.is_none() && graded_input.is_none() => (
             Some(super::ops_w12_writes::apply_ungraded_overrides(req, course.id, topic.id, list).await?),
             None,
@@ -3768,6 +3894,17 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     };
     let content_changed = message != topic.message || Some(&title) != topic.title.as_ref();
     let edited_at = if content_changed { Some(now) } else { topic.edited_at };
+    // the assignment save's `save_submittable` set the state from the
+    // assignment, and the final partial save leaves it alone
+    let final_state = if let Some(published) = graded_published {
+        if published { "active" } else { "unpublished" }
+    } else if unpublished {
+        "unpublished"
+    } else if post_delayed {
+        "post_delayed"
+    } else {
+        "active"
+    };
 
     gw12::update_topic(
         pool,
@@ -3792,24 +3929,16 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             unlock_at: assignment_dates.map_or(unlock_at, |(_, u)| u),
             lock_at: assignment_dates.map_or(lock_at, |(l, _)| l),
             locked,
-            // the assignment save's `save_submittable` set the state from the
-            // assignment, and the final partial save leaves it alone
-            workflow_state: if let Some(published) = graded_published {
-                if published { "active" } else { "unpublished" }
-            } else if unpublished {
-                "unpublished"
-            } else if post_delayed {
-                "post_delayed"
-            } else {
-                "active"
-            },
+            workflow_state: final_state,
             last_reply_at,
+            posted_at: if publishing { Some(now) } else { topic.posted_at },
             edited_at,
             // The validation payload skips the final save with editor set.
             editor_id: if missing_checkpoint_flag || assignment_validation.is_some() { topic.editor_id } else { Some(req.user_id) },
             now,
         },
-        course.id,
+        context_type,
+        context_id,
     )
     .await
     .map_err(db_err)?;
@@ -3847,6 +3976,13 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     } else if remove_attachment && topic.attachment_id.is_some() {
         gw12::detach_topic_file(pool, topic.id).await.map_err(db_err)?;
     } else if let Some(att) = &kept_file {
+        // `publish!`'s save syncs it by the stored dates first
+        if publishing {
+            let first_locked = cur_delayed.is_some_and(|d| d > now) || topic.lock_at.is_some_and(|d| d < now);
+            canvas_db::discussions_store::sync_attachment_publish_state(pool, att.id, first_locked, now)
+                .await.map_err(Fallback::after_write)?;
+        }
+        let state_changes = if publishing { final_state != first_state } else { state_changes };
         if state_changes || locked != topic.locked {
             canvas_db::discussions_store::sync_attachment_publish_state(pool, att.id, file_locked, now)
                 .await.map_err(Fallback::after_write)?;
@@ -3863,6 +3999,62 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             .map_err(db_err)?;
     }
 
+    // `publish!`'s save fixes the attribute order every later stream item of
+    // this request keeps (a saved record's attributes no longer move)
+    let publish_leading = publishing.then(|| {
+        let mut leading = vec![];
+        if vars.get("anonymousState").is_some_and(Value::is_string) {
+            leading.push("anonymous_state");
+        }
+        leading.extend(["workflow_state", "last_reply_at", "posted_at", "reply_to_entry_required_count"]);
+        leading
+    });
+    // `publish!`'s save streams the topic it just made active
+    if let (Some(row), false) = (&first_row, publish_recips.is_empty()) {
+        if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await.map_err(Fallback::after_write)? {
+            let (total_root, latest) = gw7::latest_root_entries_for_stream(pool, topic.id, 3)
+                .await
+                .map_err(Fallback::after_write)?;
+            let short_name = gw12::course_short_name(pool, course.id).await.map_err(Fallback::after_write)?;
+            let can_see = if row.require_initial_post {
+                Some(gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, Some(course.id)).await.map_err(Fallback::after_write)?)
+            } else {
+                None
+            };
+            let leading = publish_leading.clone().unwrap_or_default();
+            // the stored attachment, before `remove_attachment` or `file_id`
+            let stored_file = match topic.attachment_id {
+                Some(a) => gw7::topic_attachment_summary(pool, a).await.map_err(Fallback::after_write)?,
+                None => None,
+            };
+            let yaml = super::ops_wave7::topic_stream_yaml_ordered(
+                row,
+                &extra,
+                total_root,
+                &latest,
+                short_name.as_deref().unwrap_or(""),
+                can_see.as_deref(),
+                stored_file.as_ref().map(|(id, name)| (*id, name.as_deref())),
+                crate::routes::graphql::StreamTimes::Loaded,
+                &leading,
+            );
+            let read_states = gw7::topic_participant_read_states(pool, topic.id, &publish_recips)
+                .await
+                .map_err(Fallback::after_write)?;
+            gw7::upsert_discussion_topic_stream_item(
+                pool, topic.id, "Course", course.id, &yaml, &publish_recips, &read_states, now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        }
+    }
+    if let Some(b) = publish_broadcast {
+        let base = crate::notifications::base_url(&req.call.ctx);
+        b.send(pool, &base, topic.id, topic.title.as_deref().unwrap_or(""), topic.message.as_deref(), now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+
     // `on_update_send_to_streams`: content changes regenerate the stream item.
     let fresh = gdisc::find_topic(pool, topic.id)
         .await
@@ -3870,7 +4062,14 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     // `should_send_to_stream`: not before its date, and not unpublished
     if content_changed && !not_yet && !unpublished {
-        let recips = if admins_only {
+        let recips = if let Some(g) = &group {
+            // `DiscussionTopic#participants`: the group's, plus the author
+            let mut users = gw7::active_group_participant_ids(pool, g.id, Some(course.id), now).await.map_err(db_err)?;
+            users.extend(fresh.user_id);
+            users.sort_unstable();
+            users.dedup();
+            users
+        } else if admins_only {
             gw12::active_course_admin_ids(pool, course.id, now).await.map_err(db_err)?
         } else {
             gw7::active_course_participant_ids(pool, course.id, now).await.map_err(db_err)?
@@ -3896,13 +4095,22 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     streamed.delayed_post_at = delayed_col;
                     streamed.lock_at = lock_at;
                 }
-                let short_name = gw12::course_short_name(pool, course.id).await.map_err(db_err)?;
+                let short_name = match &group {
+                    Some(g) => g.name.clone(),
+                    None => gw12::course_short_name(pool, course.id).await.map_err(db_err)?,
+                };
                 let can_see = if fresh.require_initial_post {
-                    Some(gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, Some(course.id)).await.map_err(db_err)?)
+                    let cid = group.is_none().then_some(course.id);
+                    Some(gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, cid).await.map_err(db_err)?)
                 } else {
                     None
                 };
-                let leading = update_stream_attributes(vars, topic.assignment_id.is_some());
+                let leading = publish_leading
+                    .clone()
+                    .unwrap_or_else(|| match topic.is_announcement() {
+                        true => announcement_stream_attributes(vars, lock_rules && !topic.locked),
+                        false => update_stream_attributes(vars, topic.assignment_id.is_some()),
+                    });
                 let yaml = super::ops_wave7::topic_stream_yaml_ordered(
                     &streamed,
                     &extra,
@@ -3922,7 +4130,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 let sync = !early_save && !sync_only && graded.is_some() && message != topic.message;
                 for _ in 0..=usize::from(sync) {
                     gw7::upsert_discussion_topic_stream_item(
-                        pool, topic.id, "Course", course.id, &yaml, &recips, &read_states, now,
+                        pool, topic.id, context_type, context_id, &yaml, &recips, &read_states, now,
                     )
                     .await
                     .map_err(Fallback::after_write)?;
@@ -3938,7 +4146,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
 
     let mut dt = Map::new();
     dt.insert("_id".into(), Value::String(fresh.id.to_string()));
-    dt.insert("contextType".into(), Value::String("Course".into()));
+    dt.insert("contextType".into(), Value::String(context_type.into()));
     dt.insert("title".into(), json!(fresh.title));
     dt.insert("message".into(), json!(fresh.message));
     dt.insert("published".into(), Value::Bool(fresh.workflow_state != "unpublished"));

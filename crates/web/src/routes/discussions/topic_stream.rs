@@ -95,7 +95,7 @@ pub(super) async fn entry_recipients(
     Ok(users)
 }
 
-pub(super) async fn participants_with_visibility(
+pub(crate) async fn participants_with_visibility(
     pool: &canvas_db::PgPool,
     ctx: &ResolvedContext,
     topic: &gdisc::DiscussionTopicFullRow,
