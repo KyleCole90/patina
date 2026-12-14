@@ -1716,7 +1716,7 @@ async fn delegated_logout_redirect(
 /// row named by the `pseudonym_credentials` cookie (or freshly rotated by
 /// `persist_by_cookie` on this request) and returns the cookie-clearing
 /// `Set-Cookie` header when the cookie was present.
-pub(super) async fn destroy_remember_me_cookie(
+pub(crate) async fn destroy_remember_me_cookie(
     pool: &canvas_db::PgPool,
     headers: &HeaderMap,
     slot: Option<&crate::session_sync::UserIdSlot>,

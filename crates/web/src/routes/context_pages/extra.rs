@@ -68,7 +68,7 @@ pub async fn object_snippet(State(app): State<AppState>, req: Request) -> Respon
 
 /// `config/domain.yml`'s section for the Rails env (`ConfigFile.load("domain")`):
 /// its `domain` and `files_domain`, read once.
-fn domain_config(test_mode: bool) -> &'static (Option<String>, Option<String>) {
+pub(crate) fn domain_config(test_mode: bool) -> &'static (Option<String>, Option<String>) {
     static CFG: std::sync::OnceLock<(Option<String>, Option<String>)> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
         let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());

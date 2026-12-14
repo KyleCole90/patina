@@ -82,6 +82,10 @@ pub struct AccountShell {
 }
 
 impl CourseShell {
+    pub(crate) fn smart_search_available(&self) -> bool {
+        self.course_facts.content.smart_search
+    }
+
     /// For a course page that still formats its times in UTC: refuses a
     /// non-UTC `Time.zone` or course zone (`datetime_string`'s course tooltip).
     pub fn utc_only(&self, shell: &Shell) -> Result<(), Fallback> {

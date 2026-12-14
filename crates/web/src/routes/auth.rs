@@ -25,7 +25,7 @@ mod ldap_net;
 mod ldap_provider;
 pub(crate) use ldap_provider::account_feature;
 mod login;
-pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptance_of_terms};
+pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptance_of_terms, destroy_remember_me_cookie};
 pub(crate) mod login_redirect;
 mod login_pages;
 mod mobile_login;
