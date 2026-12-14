@@ -2497,14 +2497,22 @@ async fn stream_assessment(
         Some(t) => flags.feature_enabled(&t, "assignments_2_student").await?,
         None => false,
     } || review.unsubmitted.ok_or_else(|| Fallback::nil_method("unsubmitted?"))?;
-    let anon = if anonymous {
-        Some(review.anonymous_id.as_deref().ok_or(Fallback::NOT_FOUND)?)
-    } else {
-        None
+    let path = match (anonymous, review.anonymous_id.as_deref(), assignment_page) {
+        (true, Some(id), _) => super::planner::peer_review_path(
+            review.course_id, review.assignment_id, review.user_id, assignment_page, Some(id),
+        ),
+        // `anonymous_asset_id: nil` drops out of the query
+        (true, None, true) => format!("/courses/{}/assignments/{}", review.course_id, review.assignment_id),
+        (true, None, false) => {
+            return Err(view_raise(format!(
+                "No route matches {{action: \"show\", anonymous_id: nil, assignment_id: {}, controller: \"anonymous_submissions\", course_id: {}}}, possible unmatched constraints: [:anonymous_id]",
+                review.assignment_id, review.course_id
+            )));
+        }
+        (false, ..) => super::planner::peer_review_path(
+            review.course_id, review.assignment_id, review.user_id, assignment_page, None,
+        ),
     };
-    let path = super::planner::peer_review_path(
-        review.course_id, review.assignment_id, review.user_id, assignment_page, anon,
-    );
     let title = review.title.unwrap_or_default();
     let name = if show_name { review.user_name.unwrap_or_default() } else { "Anonymous User".into() };
     Ok(Some((path, format!("{title} for {name}"))))
@@ -2564,6 +2572,27 @@ pub(crate) async fn recent_activity_list(
         0,
     )
     .await?;
+
+    // `recent_stream_items`, before `stale?`: `preload(stream_item: :context)`
+    // loads each class, then a course item asks its context `concluded?`
+    let present = || raw_rows.iter().filter(|r| r.stream_item_id.is_some() && r.data.is_some());
+    for r in present() {
+        if let Err(e) = super::activity::context_table(r.context_type.as_deref().unwrap_or("")) {
+            crate::after_write::clear_after_stale();
+            return Err(e);
+        }
+    }
+    for r in present().filter(|r| r.asset_type.as_deref() != Some("Submission")) {
+        if r.context_type.as_deref() == Some("Course")
+            && !match r.context_id {
+                Some(cid) => db::context_row_exists(pool, "courses", cid).await?,
+                None => false,
+            }
+        {
+            crate::after_write::clear_after_stale();
+            return Err(Fallback::nil_method("concluded?"));
+        }
+    }
 
     let participating_cids: HashSet<i64> = db::participating_course_ids(pool, target_user)
         .await?
@@ -2678,7 +2707,8 @@ pub(crate) async fn recent_activity_list(
             if author_id == Some(target_user) {
                 continue;
             }
-            let author_id = author_id.ok_or(Fallback("dashboard_stream_items conversation author"))?;
+            // `extract_context`: `last_author.id`
+            let author_id = author_id.ok_or_else(|| view_raise("undefined method 'id' for nil".into()))?;
             categorized.entry("Conversation").or_default().push(StreamPresenter {
                 stream_item_id: si_id,
                 course_id,
@@ -2692,13 +2722,13 @@ pub(crate) async fn recent_activity_list(
             });
             continue;
         }
-        let Some(ctx_type) = r.context_type.as_deref() else { continue };
-        let Some(ctx_id) = r.context_id else { continue };
-        let ctx_plural = match ctx_type {
-            "Course" => "courses",
-            "Group" => "groups",
-            "Account" => "accounts",
-            _ => return Err(Fallback("dashboard_stream_items unknown context_type")),
+        // `extract_path`: `polymorphic_path([item.context_type.underscore, ..],
+        // "#{..}_id": Shard.short_id_for(item.context_id), id: ..)`; a peer
+        // review's path doesn't use the stream item's context
+        let (ctx_plural, ctx_key) = if category == "AssessmentRequest" {
+            ("", String::new())
+        } else {
+            stream_item_context_route(r.context_type.as_deref(), category)?
         };
         let unread = r.instance_workflow_state.as_deref() == Some("unread");
         let updated_at = yv
@@ -2718,7 +2748,7 @@ pub(crate) async fn recent_activity_list(
                 (path, None, summary)
             }
             "Announcement" => {
-                let aid = r.asset_id.ok_or(Fallback("dashboard_stream_items asset_id"))?;
+                let (ctx_id, aid) = show_route(&ctx_key, "announcements", r.context_id, r.asset_id)?;
                 topic_ids_to_check.push(aid);
                 topic_snapshots.insert(aid, TopicSnapshot::of(&yv));
                 (
@@ -2728,7 +2758,7 @@ pub(crate) async fn recent_activity_list(
                 )
             }
             "DiscussionTopic" => {
-                let aid = r.asset_id.ok_or(Fallback("dashboard_stream_items asset_id"))?;
+                let (ctx_id, aid) = show_route(&ctx_key, "discussion_topics", r.context_id, r.asset_id)?;
                 topic_ids_to_check.push(aid);
                 topic_snapshots.insert(aid, TopicSnapshot::of(&yv));
                 (
@@ -2738,11 +2768,12 @@ pub(crate) async fn recent_activity_list(
                 )
             }
             "DiscussionEntry" => {
-                let topic = yv.get("discussion_topic_id").and_then(Yaml::as_i64).ok_or(Fallback::NOT_FOUND)?;
+                let (ctx_id, topic) =
+                    show_route(&ctx_key, "discussion_topics", r.context_id, yv.get("discussion_topic_id").and_then(Yaml::as_i64))?;
                 let entry = yv.get("id").and_then(Yaml::as_i64).or(r.asset_id).ok_or(Fallback::NOT_FOUND)?;
-                let uid = yv.get("user_id").and_then(Yaml::as_i64).ok_or_else(|| Fallback::nil_method("short_name"))?;
+                let uid = yv.get("user_id").and_then(Yaml::as_i64).ok_or_else(|| view_raise("undefined method 'short_name' for nil".into()))?;
                 let (_, user) = db::user_short_names(pool, &[uid]).await?.pop()
-                    .ok_or_else(|| Fallback::nil_method("short_name"))?;
+                    .ok_or_else(|| view_raise("undefined method 'short_name' for nil".into()))?;
                 let title = yv.get("title").and_then(Yaml::as_str).unwrap_or("");
                 (
                     format!("/{ctx_plural}/{ctx_id}/discussion_topics/{topic}?entry_id={entry}"),
@@ -2751,10 +2782,8 @@ pub(crate) async fn recent_activity_list(
                 )
             }
             "Assignment" => {
-                let target_aid = yv
-                    .get("context_id")
-                    .and_then(|v| v.as_i64())
-                    .ok_or(Fallback("dashboard_stream_items assignment context_id"))?;
+                let (ctx_id, target_aid) =
+                    show_route(&ctx_key, "assignments", r.context_id, yv.get("context_id").and_then(|v| v.as_i64()))?;
                 (
                     format!("/{ctx_plural}/{ctx_id}/assignments/{target_aid}"),
                     Some(format!("/{ctx_plural}/{ctx_id}/assignments")),
@@ -2944,6 +2973,8 @@ async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::h
         } else {
             (me, None)
         };
+    // `stale?(etag: @stream_items)` comes before the partial that can raise
+    crate::after_write::note_after_stale();
     let (mut html, total_items) =
         recent_activity_html(&call, me, target_user, obs_course_ids.as_deref(), None, "Recent Activity").await?;
     if total_items == 0 {
@@ -3054,6 +3085,59 @@ fn cookie_value<'a>(cookie_hdr: Option<&'a str>, name: &str) -> Option<&'a str> 
     None
 }
 
+/// What an ERB partial's raise becomes (`ActionView::Template::Error`).
+fn view_raise(message: String) -> Fallback {
+    Fallback::raised("ActionView::Template::Error", format!("{message} caused by {message}"))
+}
+
+/// The anonymous view class a missing route helper names. Rails prints the
+/// process's own address here, which no other process can match.
+const ANONYMOUS_VIEW: &str = "#<Class:0x0000000000000000>";
+
+/// `polymorphic_path([context_type, category], ..)` for a stream item: the
+/// path segment and id key of the routes Rails has (courses for every
+/// category; groups for topics, entries and announcements; accounts for
+/// announcements), raising as the partial does otherwise.
+fn stream_item_context_route(ctx_type: Option<&str>, category: &str) -> Result<(&'static str, String), Fallback> {
+    let Some(ct) = ctx_type else {
+        return Err(view_raise("undefined method 'underscore' for nil".into()));
+    };
+    let plural = match (ct, category) {
+        ("Course", _) => Some("courses"),
+        ("Group", "Announcement" | "DiscussionTopic" | "DiscussionEntry") => Some("groups"),
+        ("Account", "Announcement") => Some("accounts"),
+        _ => None,
+    };
+    let prefix = crate::inflector::underscore(ct);
+    let Some(plural) = plural else {
+        let route = match category {
+            "Announcement" => "announcement",
+            "Assignment" => "assignment",
+            _ => "discussion_topic",
+        };
+        return Err(view_raise(format!("undefined method '{prefix}_{route}_path' for an instance of {ANONYMOUS_VIEW}")));
+    };
+    Ok((plural, format!("{prefix}_id")))
+}
+
+/// The context and record ids of a `show` route, raising the
+/// `UrlGenerationError` the partial's `polymorphic_path` does when
+/// `Shard.short_id_for` gave nil.
+fn show_route(ctx_key: &str, controller: &str, ctx_id: Option<i64>, id: Option<i64>) -> Result<(i64, i64), Fallback> {
+    if let (Some(c), Some(i)) = (ctx_id, id) {
+        return Ok((c, i));
+    }
+    let show = |v: Option<i64>| v.map_or("nil".to_string(), |v| v.to_string());
+    let missing: Vec<String> =
+        [(ctx_key, ctx_id), ("id", id)].iter().filter(|(_, v)| v.is_none()).map(|(k, _)| format!(":{k}")).collect();
+    Err(view_raise(format!(
+        "No route matches {{action: \"show\", controller: \"{controller}\", {ctx_key}: {}, id: {}}}, possible unmatched constraints: [{}]",
+        show(ctx_id),
+        show(id),
+        missing.join(", "),
+    )))
+}
+
 async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
@@ -3062,9 +3146,6 @@ async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Out
     let pool = call.ctx.app.db.default_pool();
     if !canvas_db::accounts::any_k5(pool).await? {
         return Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })));
-    }
-    if canvas_db::calendar_rows::multiple_shards(pool).await? {
-        return Err(Fallback("K5 multi-shard"));
     }
 
     let state = observed_dashboard(&call, me, cookie_hdr.as_deref()).await?;
@@ -3229,6 +3310,103 @@ pub(crate) enum TodoScope {
 /// false); its wrapping lines are removed after rendering.
 const NO_CONTEXT: &str = "\u{1}no-context\u{1}";
 
+/// `presenter.needs_reviewing` items of `courses/_to_do_list` (at most one,
+/// so none is hidden).
+async fn render_reviews(
+    call: &Call,
+    me: i64,
+    root_id: i64,
+    reviews: &[db::TodoPeerReviewRow],
+    short_names: &HashMap<i64, String>,
+    show_context: bool,
+    event_string: &impl Fn(chrono::NaiveDateTime) -> String,
+) -> Result<String, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let mut out = String::new();
+    for r in reviews {
+        // `student_peer_review_url`
+        let a2 = r.assessor_workflow_state == "unsubmitted" || {
+            let env = Env {
+                pool,
+                registry: &call.ctx.app.flags,
+                site_admin_id: canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id),
+                domain_root_account_id: Some(root_id),
+                local: call.ctx.app.test_mode,
+            };
+            match Target::load(&env, canvas_db::feature_flags::ContextRef::Course(r.course_id)).await? {
+                Some(t) => env.feature_enabled(&t, "assignments_2_student").await?,
+                None => false,
+            }
+        };
+        let anonymous = r.anonymous_peer_reviews == Some(true);
+        let path = match (anonymous, r.asset_anonymous_id.as_deref(), a2) {
+            (true, Some(id), _) => super::planner::peer_review_path(r.course_id, r.assignment_id, r.user_id, a2, Some(id)),
+            (true, None, true) => format!("/courses/{}/assignments/{}", r.course_id, r.assignment_id),
+            (true, None, false) => {
+                return Err(view_raise(format!(
+                    "No route matches {{action: \"show\", anonymous_id: nil, assignment_id: {}, controller: \"anonymous_submissions\", course_id: {}}}, possible unmatched constraints: [:anonymous_id]",
+                    r.assignment_id, r.course_id
+                )));
+            }
+            (false, ..) => super::planner::peer_review_path(r.course_id, r.assignment_id, r.user_id, a2, None),
+        };
+        // `submission_author_name_for(ar, "#{t("user")}: ")`: `can_read_assessment_user_name?`
+        let named = !anonymous || r.user_id == me || {
+            let scope = GroupScope {
+                users: vec![UserId(me)],
+                courses: vec![CourseId(r.course_id)],
+                accounts: vec![AccountId(root_id)],
+                ..GroupScope::default()
+            };
+            let mut perm = Perm::load(call, &scope).await?;
+            perm.ask(|p| {
+                p.facts
+                    .courses
+                    .get(&CourseId(r.course_id))
+                    .is_some_and(|c| p.grants(c, Some(UserId(me)), "view_all_grades"))
+            })
+            .await?
+        };
+        let author = if named {
+            let root = canvas_db::accounts::layout(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
+            let allowed = canvas_policy::facts::Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
+            let base = r.reviewee_short_name.as_deref().or(r.reviewee_name.as_deref()).unwrap_or("");
+            // `User#pronouns`, translated defaults
+            let pronouns = r.reviewee_pronouns.as_deref().filter(|p| allowed && !p.is_empty()).map(|p| match p {
+                "she_her" => "She/Her",
+                "he_him" => "He/Him",
+                "they_them" => "They/Them",
+                other => other,
+            });
+            match pronouns {
+                Some(p) => format!("user: {base} ({p})"),
+                None => format!("user: {base}"),
+            }
+        } else {
+            "user: Anonymous User".to_string()
+        };
+        let title = r.title.as_deref().unwrap_or("");
+        let pts_html = match r.points_possible {
+            Some(pp) => {
+                let pts = if (pp - 1.0).abs() < 1e-9 { "1 point".to_string() } else { format!("{} points", fmt_score_num(pp)) };
+                format!("{pts}\n                    &bullet;\n                  ")
+            }
+            None => String::new(),
+        };
+        let due = r.peer_reviews_due_at.map_or_else(|| "No Due Date".to_string(), event_string);
+        let ignore_href = format!("{}/api/v1/users/self/todo/assessment_request_{}/reviewing?permanent=1", call.origin, r.id);
+        out.push_str(&format!(
+            "          <li class=\"todo\" style=\"\">\n            <a\n              class=\"item\"\n              href=\"{path}\"\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs reviewing\"\n              title=\"{}\"\n            >\n              <i class=\"icon-peer-review\"></i>\n              <div class=\"todo-details\">\n                <b class=\"todo-details__title\">Peer Review for {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore this assignment\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
+            erb_escape(&author),
+            erb_escape(title),
+            ctx_arg(show_context, short_names.get(&r.course_id).map(String::as_str).unwrap_or("")),
+            erb_escape(&due),
+            erb_escape(&format!("Ignore {title}")),
+        ));
+    }
+    Ok(out)
+}
+
 fn ctx_arg(show_context: bool, name: &str) -> String {
     if show_context { erb_escape(name) } else { NO_CONTEXT.to_string() }
 }
@@ -3296,10 +3474,6 @@ pub(crate) async fn teacher_todo_and_coming_up(
     if db::ungraded_quizzes_needing_submitting_count(pool, me, &student_cids, now - Duration::days(28), end_at, now).await? > 0 {
         return Err(Fallback("dashboard_sidebar ungraded quizzes"));
     }
-    let pr_rows = db::planner_peer_reviews(pool, me, &student_cids, &[], now - Duration::days(14), now + Duration::days(14), None).await?;
-    if !pr_rows.is_empty() {
-        return Err(Fallback("dashboard_sidebar peer reviews"));
-    }
     // Peer review sub-assignments (`peer_review_allocation_and_grading` courses): the
     // coming-up list shows them; the to-do lists, which aren't ported, must be empty.
     let mut pr_cids: Vec<i64> = Vec::new();
@@ -3320,6 +3494,19 @@ pub(crate) async fn teacher_todo_and_coming_up(
         }
     }
     let in_pr = |list: &[i64]| -> Vec<i64> { list.iter().copied().filter(|c| pr_cids.contains(c)).collect() };
+    // `needs_reviewing`: published assignments only, taken without an ORDER BY
+    let reviews = db::todo_peer_reviews(
+        pool,
+        me,
+        &student_cids,
+        &in_pr(&student_cids),
+        now - Duration::days(14),
+        now + Duration::days(14),
+    )
+    .await?;
+    if reviews.len() > 1 {
+        return Err(Fallback("dashboard_sidebar peer reviews without ORDER BY"));
+    }
     let prsa_submitting = db::todo_peer_review_sub_assignments_needing_submitting(
         pool,
         me,
@@ -3565,6 +3752,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
     let mut course_short_names: HashMap<i64, String> = HashMap::new();
     let mut all_sn_cids: Vec<i64> = cids.to_vec();
     all_sn_cids.extend(uc_cids.iter().copied());
+    all_sn_cids.extend(reviews.iter().map(|r| r.course_id));
     all_sn_cids.sort_unstable();
     all_sn_cids.dedup();
     for (cid, name, _, code, _, _) in db::course_sidebar_info(pool, &all_sn_cids).await? {
@@ -3680,7 +3868,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
     // Render `courses/_to_do_list.html.erb`
     let mut out = String::new();
     let visible_limit = 5usize;
-    if !grading_rows.is_empty() || !moderation_rows.is_empty() || !submitting_rows.is_empty() {
+    if !grading_rows.is_empty() || !moderation_rows.is_empty() || !submitting_rows.is_empty() || !reviews.is_empty() {
         let heading = if matches!(scope, TodoScope::Dashboard { render_both: true, has_student_enrollment: true }) {
             "Teacher To Do"
         } else {
@@ -3858,9 +4046,11 @@ pub(crate) async fn teacher_todo_and_coming_up(
                 erb_escape(&sr_ignore),
             ));
         }
+        out.push_str(&render_reviews(&call, me, root_id, &reviews, &course_short_names, show_context, &event_string).await?);
         let hidden_count = grading_rows.len().saturating_sub(visible_limit)
             + moderation_rows.len().saturating_sub(visible_limit)
-            + submitting_rows.len().saturating_sub(visible_limit);
+            + submitting_rows.len().saturating_sub(visible_limit)
+            + reviews.len().saturating_sub(visible_limit);
         if hidden_count > 0 {
             out.push_str(&format!(
                 "          <li>\n          <a href=\"#\" class=\"more_link\">\n            {hidden_count} more...\n          </a>\n          </li>\n"

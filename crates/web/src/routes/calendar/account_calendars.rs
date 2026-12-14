@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::json::account_calendar_json;
 use super::{
-    CalPerm, Outcome, ensure_single_shard, icu_ranks, invalid_page,
+    CalPerm, Outcome, icu_ranks, invalid_page,
     require_user, unauthorized,
 };
 use crate::AppState;
@@ -170,7 +170,6 @@ async fn index_action(call: Call, lang: Option<String>) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let mut accounts = cdb::user_all_account_calendars(pool, user_id).await?;
     if let Some(term) = call.params.get("search_term").filter(|s| !s.trim().is_empty()) {
@@ -216,7 +215,6 @@ async fn show_action(call: Call, raw_account: String, lang: Option<String>) -> O
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let account = match find_active_account(&call, &raw_account).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),
@@ -249,7 +247,6 @@ async fn update_action(call: Call, raw_account: String, lang: Option<String>) ->
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let account = match find_active_account(&call, &raw_account).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),
@@ -308,7 +305,6 @@ async fn all_calendars_action(call: Call, raw_account: String, lang: Option<Stri
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let account = match find_active_account(&call, &raw_account).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),
@@ -410,7 +406,6 @@ async fn visible_calendars_count_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let account = match find_active_account(&call, &raw_account).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),
@@ -450,7 +445,6 @@ async fn bulk_update_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let account = match find_active_account(&call, &raw_account).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),

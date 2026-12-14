@@ -202,15 +202,12 @@ async fn web_update(
     req: Request,
 ) -> Response {
     let xhr = is_xhr(&req);
-    let req_headers = req.headers().clone();
-    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     api::serve_json(app, req, move |call| async move {
         let e = match Env::new(&call).await? {
             Ok(e) => e,
             Err(err) => return Ok(web_json_error(&call, err, xhr)),
         };
-        let mut res = apply_cache_buster(handle_json_update(&e, &course_id, &id).await?, xhr, false);
-        crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        let res = apply_cache_buster(handle_json_update(&e, &course_id, &id).await?, xhr, false);
         Ok(res)
     })
     .await

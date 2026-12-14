@@ -50,7 +50,7 @@ mod gradebook;
 pub(crate) mod raw_request;
 mod microfrontends;
 mod misc;
-pub(crate) use misc::{ensure_web_session_cookie, has_session_cookie};
+pub(crate) use misc::has_session_cookie;
 mod bookmarks;
 mod gated;
 pub(crate) use gated::{career_redirect, show_career_switch};

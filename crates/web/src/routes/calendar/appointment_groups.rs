@@ -28,7 +28,7 @@ use super::events_api::load_render_data;
 use super::json::{EventJsonOpts, EventRenderData, appointment_group_json, calendar_event_json};
 use super::{
     CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, icu_ranks,
-    course_concluded, ensure_single_shard, invalid_page, param_strings, parse_id,
+    course_concluded, invalid_page, param_strings, parse_id,
     require_user, unauthorized, user_appointment_context_codes,
     user_manageable_appointment_context_codes,
 };
@@ -110,7 +110,6 @@ async fn index_action(call: Call, lang: Option<String>) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
 
@@ -293,7 +292,6 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
@@ -565,7 +563,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
 
     let context_codes = param_strings(&call.params, "appointment_group[context_codes]");
@@ -923,7 +920,6 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
 
     let id = parse_id(&raw_id)?;
@@ -1257,7 +1253,6 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let id = parse_id(&raw_id)?;
     let Some(mut ag) = cdb::appointment_group_by_id(pool, id).await? else {
@@ -1351,7 +1346,6 @@ async fn next_appointment_action(call: Call, lang: Option<String>) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
 
@@ -1450,7 +1444,6 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
@@ -1608,7 +1601,6 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {

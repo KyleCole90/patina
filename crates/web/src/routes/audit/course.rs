@@ -20,7 +20,7 @@ use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::courses::{Outcome, Perm, require_user, unauthorized, view};
 
 pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>, facts: crate::rescue::RequestFacts) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -75,7 +75,7 @@ pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>,
 }
 
 pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String>, facts: crate::rescue::RequestFacts) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -197,6 +197,30 @@ async fn render_compound(
             None => Value::Null,
         };
         parsed_data.push(v);
+    }
+
+    // copied/reset events link the other course by
+    // `Shard.relative_id_for(id, Shard.current, Shard.current)`
+    for (e, data) in events.iter().zip(parsed_data.iter_mut()) {
+        if !matches!(e.event_type.as_str(), "copied_to" | "copied_from" | "reset_to" | "reset_from") {
+            continue;
+        }
+        let Some(v) = data.as_object_mut().and_then(|m| m.get_mut(e.event_type.as_str())) else {
+            continue;
+        };
+        let id = match &*v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+            _ => None,
+        };
+        *v = match id {
+            Some(id) => match canvas_db::shards::home(pool, id).await? {
+                canvas_db::shards::Home::Default(local) => json!(local),
+                _ => json!(id),
+            },
+            None if v.is_number() => v.clone(),
+            None => Value::Null,
+        };
     }
 
     let mut course_id_set: BTreeSet<i64> = events.iter().map(|e| e.course_id).collect();

@@ -1242,9 +1242,7 @@ async fn destroy_action(
         None => json!({}),
     };
     let xhr = parts.headers.get("x-requested-with").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    let mut res = super::login_redirect::cache_buster(xhr, with_cookies(api_json::Encoding::default().render(StatusCode::OK, body)));
-    let rc = ctx.request_context.clone();
-    crate::routes::misc::ensure_web_session_cookie(&ctx, &parts.headers, rc.as_ref(), &mut res).await;
+    let res = super::login_redirect::cache_buster(xhr, with_cookies(api_json::Encoding::default().render(StatusCode::OK, body)));
     Ok(res)
 }
 

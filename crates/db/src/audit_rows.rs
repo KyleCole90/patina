@@ -57,13 +57,6 @@ fn push_time_and_cursor(
     }
 }
 
-/// Whether any `switchman_shards` row exists (multi-shard test/deploy).
-pub async fn has_shards(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.switchman_shards)")
-        .fetch_one(pool)
-        .await
-}
-
 /// `PageView.pv4?`: `enable_page_views == 'pv4'` or `read_from_pv4 == 'true'`.
 pub async fn page_views_pv4(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let method = crate::settings::get(pool, "enable_page_views").await?;
@@ -708,11 +701,12 @@ pub async fn page_views_by_request_ids(
     .await
 }
 
+/// `Course.where(id: ids)` has no ORDER BY: rows come in heap order.
 pub async fn existing_course_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1) ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await

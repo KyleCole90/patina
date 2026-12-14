@@ -113,10 +113,8 @@ async fn equation_image(State(app): State<AppState>, req: Request) -> Response {
                 format!("{base}{latex}")
             }
         };
-        let mut res = cache_buster(xhr, found_bytes(&url));
-        if call.ctx.login.is_some() {
-            ensure_web_session_cookie(&call.ctx, &headers, rc.as_ref(), &mut res).await;
-        } else if !has_session_cookie(&headers) && let Some(rc) = rc {
+        let res = cache_buster(xhr, found_bytes(&url));
+        if call.ctx.login.is_none() && !has_session_cookie(&headers) && let Some(rc) = rc {
             rc.forget_session_id();
         }
         Ok(res)
@@ -738,66 +736,6 @@ pub(crate) fn fresh_session_id() -> String {
     s
 }
 
-/// On a non-`/api/` route authenticated without an incoming `_normandy_session`
-/// cookie (e.g. `X-Canvas-Test-Pseudonym`), Rails' `load_user` writes
-/// `session[:user_id] = @current_user.global_id` into a fresh session cookie.
-pub(crate) async fn ensure_web_session_cookie(
-    ctx: &crate::ctx::Ctx,
-    req_headers: &axum::http::HeaderMap,
-    rc: Option<&crate::request_context::RequestContext>,
-    res: &mut Response,
-) {
-    let Some(login) = ctx.login.as_ref() else {
-        return;
-    };
-    if has_session_cookie(req_headers) {
-        return;
-    }
-    let prefix = format!("{}=", crate::session::COOKIE);
-    if res
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix)))
-    {
-        return;
-    }
-    let sid = rc
-        .and_then(|r| r.session_id())
-        .unwrap_or_else(fresh_session_id);
-    let pool = ctx.app.db.default_pool();
-    let Ok(base) = crate::session_sync::global_base(pool).await else {
-        return;
-    };
-    let uid = login.real.as_ref().map_or(login.user.id, |r| r.user.id);
-    let gid = base + uid;
-    let now = ctx.clock.now().timestamp();
-    let entries = vec![
-        (
-            canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
-                bytes: b"session_id".to_vec(),
-                encoding: canvas_core::marshal::Encoding::Utf8,
-            })),
-            canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
-                bytes: sid.into_bytes(),
-                encoding: canvas_core::marshal::Encoding::Utf8,
-            })),
-        ),
-        (
-            canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
-                bytes: b"user_id".to_vec(),
-                encoding: canvas_core::marshal::Encoding::Utf8,
-            })),
-            canvas_core::marshal::Value::int(gid),
-        ),
-    ];
-    if let Some(cookie) = crate::session::fresh(&ctx.app.cookie_key, now, entries)
-        && let Ok(hv) = HeaderValue::from_str(&cookie)
-    {
-        res.headers_mut().append(header::SET_COOKIE, hv);
-    }
-}
-
 /// `GET /external_content/retrieve/oembed` (`ExternalContentController#oembed_retrieve`).
 async fn oembed_retrieve(State(app): State<AppState>, req: Request) -> Response {
     let xhr = is_xhr(&req);
@@ -845,13 +783,12 @@ async fn oembed_retrieve(State(app): State<AppState>, req: Request) -> Response 
                 serde_json::json!({ "message": "This endpoint is no longer supported." }),
             );
             res = cache_buster(xhr, res);
-            ensure_web_session_cookie(&r.ctx, &req_headers, rc.as_ref(), &mut res).await;
             return Ok(res);
         }
         let Some(token) = r.params.get("oembed_token").filter(|s| !s.trim().is_empty()) else {
             return render_400_page_req(r, None, false).await;
         };
-        let mut res = match retrieve_oembed(&r, token).await? {
+        let res = match retrieve_oembed(&r, token).await? {
             Oembed::Invalid => {
                 let mut res = StatusCode::BAD_REQUEST.into_response();
                 res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
@@ -866,7 +803,6 @@ async fn oembed_retrieve(State(app): State<AppState>, req: Request) -> Response 
             ),
             Oembed::Item(item) => cache_buster(xhr, api::Encoding::default().render(StatusCode::OK, serde_json::json!([item]))),
         };
-        ensure_web_session_cookie(&r.ctx, &req_headers, rc.as_ref(), &mut res).await;
         Ok(res)
     })
     .await
@@ -1051,17 +987,10 @@ pub(crate) async fn render_400_page_req(
 // ---------------------------------------------------------------------------
 
 async fn block_editor_show(State(app): State<AppState>, Path(raw_id): Path<String>, req: Request) -> Response {
-    let req_headers = req.headers().clone();
-    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
-    page::serve(app, req, move |req| block_editor_show_page(req, raw_id, req_headers, rc)).await
+    page::serve(app, req, move |req| block_editor_show_page(req, raw_id)).await
 }
 
-async fn block_editor_show_page(
-    mut req: Req,
-    raw_id: String,
-    req_headers: axum::http::HeaderMap,
-    rc: Option<crate::request_context::RequestContext>,
-) -> Result<Response, Fallback> {
+async fn block_editor_show_page(mut req: Req, raw_id: String) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     if req.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -1130,7 +1059,6 @@ async fn block_editor_show_page(
         };
         let mut res = page::render(&req, &shell, p).await?;
         *res.status_mut() = StatusCode::UNAUTHORIZED;
-        ensure_web_session_cookie(&req.ctx, &req_headers, rc.as_ref(), &mut res).await;
         return Ok(res);
     }
 
@@ -1155,7 +1083,6 @@ async fn block_editor_show_page(
     let mut res = page::render(&req, &shell, p).await?;
     // `@embeddable = true` skips `frame-ancestors` CSP header.
     res.headers_mut().remove(header::CONTENT_SECURITY_POLICY);
-    ensure_web_session_cookie(&req.ctx, &req_headers, rc.as_ref(), &mut res).await;
     Ok(res)
 }
 
@@ -1445,9 +1372,8 @@ enum CareerCtx {
 
 async fn career_show_dispatch(app: AppState, req: Request, cctx: CareerCtx) -> Response {
     let req_headers = req.headers().clone();
-    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
-    page::serve(app, req, move |req| career_show_page(req, cctx, req_headers, rc, activity)).await
+    page::serve(app, req, move |req| career_show_page(req, cctx, req_headers, activity)).await
 }
 
 async fn career_show_root(State(app): State<AppState>, req: Request) -> Response {
@@ -1486,7 +1412,6 @@ async fn career_show_page(
     mut req: Req,
     cctx: CareerCtx,
     req_headers: axum::http::HeaderMap,
-    rc: Option<crate::request_context::RequestContext>,
     activity: Option<crate::activity::ActivitySlot>,
 ) -> Result<Response, Fallback> {
     req.ctx.localized = true;
@@ -1542,8 +1467,7 @@ async fn career_show_page(
     };
     if app == "academic" {
         let loc = format!("{}/?{THEME}", req.base_url());
-        let mut res = cache_buster(false, crate::redirect::found(&loc));
-        ensure_web_session_cookie(&req.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        let res = cache_buster(false, crate::redirect::found(&loc));
         return Ok(res);
     }
     let shell = if public { Shell::load_anonymous(&req).await? } else { Shell::load_k5(&req).await? };

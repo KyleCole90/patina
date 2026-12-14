@@ -68,7 +68,6 @@ pub(super) async fn context_required(State(app): State<AppState>, req: Request) 
             h.remove(header::PRAGMA);
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             h.insert(header::VARY, HeaderValue::from_static("Accept"));
-            crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
             Ok(res)
         })
         .await;

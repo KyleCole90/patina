@@ -48,10 +48,6 @@ async fn inbox_index_page(mut req: Req, headers: axum::http::HeaderMap) -> Resul
         return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;
     }
     let pool = req.ctx.app.db.default_pool();
-    if inbox_store::shard_count(pool).await? > 1 {
-        return Err(Fallback("multi-shard environment"));
-    }
-
     let me = shell.user.id;
     let root_id = shell.root.id;
     let site_admin_id = shell.site_admin;

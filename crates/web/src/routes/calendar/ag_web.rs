@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use super::events_api::load_render_data;
 use super::tz::CalTz;
 use super::{
-    Outcome, calendar_event_grants, ensure_single_shard, parse_id, user_appointment_context_codes,
+    Outcome, calendar_event_grants, parse_id, user_appointment_context_codes,
 };
 use crate::AppState;
 use crate::api::params::Param;
@@ -59,7 +59,6 @@ fn redirect(call: &Call, query: &str, anchor: &str) -> Outcome {
 
 async fn web_index_action(call: Call) -> Outcome {
     let me = viewer(&call)?;
-    ensure_single_shard(&call).await?;
     let restrict: Option<Vec<&str>> = match call.params.value("context_codes") {
         None | Some(Param::Null) => None,
         Some(Param::List(items)) => Some(items.iter().filter_map(Param::text).collect()),
@@ -104,7 +103,6 @@ async fn web_index_action(call: Call) -> Outcome {
 
 async fn web_show_action(call: Call, raw_id: String) -> Outcome {
     let me = viewer(&call)?;
-    ensure_single_shard(&call).await?;
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {

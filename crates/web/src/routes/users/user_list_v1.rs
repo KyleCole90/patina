@@ -64,9 +64,30 @@ impl UserList {
     }
 }
 
-/// `Switchman::DefaultShard#as_json`.
-fn shard() -> Value {
-    json!({ "name": "public" })
+/// `Shard.current.as_json`: `Switchman::DefaultShard` names the schema; a
+/// real default row is an ActiveRecord with its root (`include_root_in_json`).
+async fn shard_json(pool: &canvas_db::PgPool) -> Result<Value, Fallback> {
+    let Some(row) = canvas_db::shards::default_shard_row(pool).await? else {
+        return Ok(json!({ "name": "public" }));
+    };
+    let settings = match row.settings.as_deref() {
+        None => json!({}),
+        Some(raw) => crate::api::raised::yaml_json_utc(&crate::api::raised::yaml(raw)?)?,
+    };
+    Ok(json!({ "shard": {
+        "id": row.id,
+        // `Shard#name` falls back to the database server's `shard_name`
+        "name": row.name.as_deref().unwrap_or("public"),
+        "database_server_id": row.database_server_id,
+        "default": true,
+        "settings": settings,
+        "delayed_jobs_shard_id": row.delayed_jobs_shard_id,
+        "created_at": canvas_serializers::time(Some(row.created_at)),
+        "updated_at": canvas_serializers::time(Some(row.updated_at)),
+        "block_stranded": row.block_stranded,
+        "jobs_held": row.jobs_held,
+        "migrate_from_delayed_jobs_shard_id": row.migrate_from_delayed_jobs_shard_id,
+    }}))
 }
 
 fn has_user(a: &Map<String, Value>) -> bool {
@@ -104,6 +125,7 @@ pub(crate) async fn resolve_in(
     list: Option<&Param>,
 ) -> Result<UserList, Fallback> {
     let parsed = parse_list(list, true)?;
+    let shard = shard_json(pool).await?;
     let mut errors = parsed.errors;
     let mut addrs: Vec<Map<String, Value>> = parsed
         .addrs
@@ -149,7 +171,7 @@ pub(crate) async fn resolve_in(
                 a.insert("account_id".into(), json!(login.account_id));
                 a.insert("sis_user_id".into(), json!(login.sis_user_id));
                 a.insert("type".into(), json!("pseudonym"));
-                a.insert("shard".into(), shard());
+                a.insert("shard".into(), shard.clone());
             }
         }
     }
@@ -182,7 +204,7 @@ pub(crate) async fn resolve_in(
                     a.insert("name".into(), json!(cc.name));
                     a.insert("user_id".into(), json!(cc.user_id));
                     a.insert("workflow_state".into(), json!(cc.workflow_state));
-                    a.insert("shard".into(), shard());
+                    a.insert("shard".into(), shard.clone());
                 }
             }
         }
@@ -218,7 +240,7 @@ pub(crate) async fn resolve_in(
                 }
                 a.insert("name".into(), json!(sms.name));
                 a.insert("user_id".into(), json!(sms.user_id));
-                a.insert("shard".into(), shard());
+                a.insert("shard".into(), shard.clone());
             }
         }
     }
@@ -255,10 +277,6 @@ pub(crate) async fn resolve_in(
             let details = a.get("details").cloned().unwrap_or_else(|| json!("not_found"));
             errors.push(json!({ "address": a["address"], "type": a["type"], "details": details }));
         }
-    }
-    // `Switchman::DefaultShard#as_json` names the schema; real shards stay in Rails
-    if duplicates.iter().any(|d| d.get("shard").is_some()) && db::any_switchman_shard(pool).await? {
-        return Err(Fallback("user_list v1 duplicate on a real shard"));
     }
     Ok(UserList { addresses: kept.into_iter().map(Resolved::from_map).collect(), duplicates, errors })
 }

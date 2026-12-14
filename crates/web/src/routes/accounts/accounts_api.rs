@@ -470,10 +470,11 @@ pub(super) async fn render_accounts_list(
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
     )
     .await?;
+    let global_base = crate::session_sync::global_base(pool).await?;
     perm.ask(|p| {
         let v = view(call, p, &rows);
         ids.iter()
-            .map(|&id| Ok(Value::Object(build_account_json(&v, id, includes, read_only)?)))
+            .map(|&id| Ok(Value::Object(build_account_json(&v, id, includes, read_only, global_base)?)))
             .collect::<Result<Vec<Value>, Fallback>>()
     })
     .await?
@@ -502,9 +503,6 @@ async fn index_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
-    if adb::is_multi_shard(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let includes = extract_includes(&call.params);
 
@@ -531,9 +529,6 @@ async fn horizon_accounts_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(call.json(Value::Array(vec![])));
     };
     let pool = call.ctx.app.db.default_pool();
-    if adb::is_multi_shard(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
 
     let adminable_ids = adb::user_adminable_account_ids(pool, me, false).await?;
     let adminable_set: HashSet<i64> = adminable_ids.iter().copied().collect();
@@ -595,9 +590,6 @@ async fn manageable_accounts_action(call: Call, lang: Option<String>) -> Outcome
         return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
-    if adb::is_multi_shard(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
 
     let mut all_ids: Vec<i64> = Vec::new();
     let mut seen: HashSet<i64> = HashSet::new();
@@ -659,9 +651,6 @@ async fn course_accounts_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
-    if adb::is_multi_shard(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
     let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
         return Ok(call.json(Value::Array(vec![])));
     };
@@ -994,9 +983,6 @@ async fn manually_created_courses_account_action(call: Call, lang: Option<String
         return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
-    if adb::is_multi_shard(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
 
     let root = adb::find_account(pool, call.ctx.domain_root_account.id)
         .await?

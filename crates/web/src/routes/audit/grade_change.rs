@@ -34,7 +34,7 @@ use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::courses::{Outcome, Perm, require_user, ruby_array, unauthorized, view};
 
 pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -57,7 +57,7 @@ pub async fn for_assignment(
     raw_assignment_id: String,
     lang: Option<String>,
 ) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -86,7 +86,7 @@ pub async fn for_assignment(
 }
 
 pub async fn for_student(call: Call, raw_student_id: String, lang: Option<String>) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -112,7 +112,7 @@ pub async fn for_student(call: Call, raw_student_id: String, lang: Option<String
 }
 
 pub async fn for_grader(call: Call, raw_grader_id: String, lang: Option<String>) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -150,7 +150,7 @@ pub async fn for_course_and_other(
     p: CourseOtherParams,
     lang: Option<String>,
 ) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -254,7 +254,7 @@ pub async fn for_course_and_other(
 }
 
 pub async fn query(call: Call, lang: Option<String>) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }

@@ -848,9 +848,6 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     // Note: `conferences#for_user` calls `log_api_asset_access(["conferences"], ...)`,
     // which returns immediately in Rails because `@context` is nil.
     let pool = call.ctx.app.db.default_pool();
-    if gdb::count_shards(pool).await? > 1 {
-        return Err(Fallback("multi-shard conferences#for_user"));
-    }
     // `BookmarkedCollection.merge(["courses", ...], ["groups", ...])` with
     // `Plannable::Bookmarker.new(WebConference, true, :created_at, :id)`
     // `page_to_bookmark`: a digits page past 1 raises `InvalidPage` (once the

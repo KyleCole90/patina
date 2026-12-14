@@ -14,7 +14,6 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use canvas_core::id::GlobalId;
-use canvas_db::inbox_store;
 use canvas_policy::facts::Settings;
 use serde_json::{Value, json};
 
@@ -392,7 +391,7 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
 }
 
 /// Common pre-checks for `ConversationsController` and `SearchController#recipients`:
-/// single-shard check, English locale check, `require_user`,
+/// English locale check, `require_user`,
 /// no masquerading, and optional `reject_student_view_student`.
 pub(crate) async fn require_inbox_user<'a>(
     call: &'a Call,
@@ -400,9 +399,6 @@ pub(crate) async fn require_inbox_user<'a>(
     reject_fake_student: bool,
 ) -> Result<Result<&'a Login, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if inbox_store::shard_count(pool).await? > 1 {
-        return Err(Fallback("multi-shard environment"));
-    }
     crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
     let Some(login) = &call.ctx.login else {
         return Ok(Err(call.error(ApiError::Unauthenticated)));
@@ -579,13 +575,18 @@ async fn search_rubrics_web(State(app): State<AppState>, req: Request) -> Respon
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    let req_headers = req.headers().clone();
+    let headers = req.headers().clone();
     let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     api::serve(app, req, move |call| async move {
-        let mut res = search_rubrics_inner_ref(&call).await?;
-        res = crate::routes::auth::login_redirect::cache_buster(xhr, res);
-        crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
-        Ok(res)
+        let res = search_rubrics_inner_ref(&call).await?;
+        if call.ctx.login.is_none() {
+            // `require_user` halts before `cache_buster`, with no session to keep
+            if !crate::routes::has_session_cookie(&headers) && let Some(rc) = rc {
+                rc.forget_session_id();
+            }
+            return Ok(res);
+        }
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
     })
     .await
 }

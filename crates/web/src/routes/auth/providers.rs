@@ -2147,7 +2147,6 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
     let lang = crate::routes::courses::accept_language(&req);
-    let req_headers = req.headers().clone();
     let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve(app, req, move |call| async move {
         crate::routes::courses::english(&call, lang.as_deref()).await?;
@@ -2173,9 +2172,7 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
                 "errors": error.map(|e| vec![json!({ "ldap_connection_test": e })]).unwrap_or_default(),
             }));
         }
-        let mut res = super::login_redirect::cache_buster(xhr, call.json(Value::Array(results)));
-        let rc = call.ctx.request_context.clone();
-        crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        let res = super::login_redirect::cache_buster(xhr, call.json(Value::Array(results)));
         Ok(res)
     })
     .await

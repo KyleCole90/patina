@@ -73,3 +73,63 @@ pub async fn default_shard_id(pool: &PgPool) -> Result<i64, sqlx::Error> {
             .await?;
     Ok(id.unwrap_or(0))
 }
+
+/// Where Switchman's `Shard.local_id_for` puts an id a request names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    /// A local id, or a global id on the default shard (as its local id).
+    Default(i64),
+    /// A global id on another shard that exists.
+    Other,
+    /// A global id whose shard doesn't exist: `relative_id_for` leaves it
+    /// whole, and it matches no row.
+    Nowhere,
+}
+
+pub async fn home(pool: &PgPool, id: i64) -> Result<Home, sqlx::Error> {
+    let gid = GlobalId(id.abs());
+    if gid.shard() == 0 {
+        return Ok(Home::Default(id));
+    }
+    let default: Option<bool> = sqlx::query_scalar("SELECT \"default\" FROM public.switchman_shards WHERE id = $1")
+        .bind(gid.shard())
+        .fetch_optional(pool)
+        .await?;
+    Ok(match default {
+        None => Home::Nowhere,
+        Some(true) => Home::Default(id.signum() * gid.local()),
+        Some(false) => Home::Other,
+    })
+}
+
+/// The ids of every `switchman_shards` row but the default one.
+pub async fn other_shard_ids(pool: &PgPool) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.switchman_shards WHERE NOT \"default\"")
+        .fetch_all(pool)
+        .await
+}
+
+/// The `switchman_shards` row marked default, for `Shard#as_json`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ShardRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub database_server_id: Option<String>,
+    pub settings: Option<String>,
+    pub delayed_jobs_shard_id: Option<i64>,
+    pub created_at: chrono::NaiveDateTime,
+    pub updated_at: chrono::NaiveDateTime,
+    pub block_stranded: Option<bool>,
+    pub jobs_held: Option<bool>,
+    pub migrate_from_delayed_jobs_shard_id: Option<i64>,
+}
+
+pub async fn default_shard_row(pool: &PgPool) -> Result<Option<ShardRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, database_server_id, settings, delayed_jobs_shard_id, created_at, updated_at,
+                block_stranded, jobs_held, migrate_from_delayed_jobs_shard_id
+           FROM public.switchman_shards WHERE \"default\" LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+}

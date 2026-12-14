@@ -76,9 +76,6 @@ async fn ada_chat_popup(State(app): State<AppState>, req: Request) -> Response {
             h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
             h.insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
         }
-        if success {
-            super::misc::ensure_web_session_cookie(&r.ctx, &headers, r.ctx.request_context.as_ref(), &mut res).await;
-        }
         Ok(res)
     })
     .await
@@ -258,8 +255,7 @@ pub(crate) async fn career_redirect(
         return Ok(None);
     }
     let loc = format!("{}/career{}", req.base_url(), req.fullpath);
-    let mut res = super::auth::login_redirect::halted_before_cache_buster(crate::redirect::found(&loc));
-    super::misc::ensure_web_session_cookie(&req.ctx, headers, req.ctx.request_context.as_ref(), &mut res).await;
+    let res = super::auth::login_redirect::halted_before_cache_buster(crate::redirect::found(&loc));
     Ok(Some(res))
 }
 

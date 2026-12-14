@@ -206,7 +206,7 @@ pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body, context_to_
     };
     let mut res = raised_page(app.clone(), parts, bytes, raise, &[], context_to_rails, at).await;
     // the rescue renders on a fresh response: `no-cache`, no `Pragma`
-    res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    res.headers_mut().insert(header::CACHE_CONTROL, crate::after_write::raised_cache_control());
     res.headers_mut().remove(header::PRAGMA);
     res
 }
@@ -730,7 +730,7 @@ pub async fn render_404_message_with(
     let mut res = if is_xhr(headers) {
         let mut partial = axum::response::Html(p.content).into_response();
         fresh_cache_headers(&mut partial);
-        finish_layoutless_session(req, headers, &mut partial).await;
+        finish_layoutless_session(req, headers);
         partial
     } else {
         crate::page::render(req, shell, p).await?
@@ -740,11 +740,9 @@ pub async fn render_404_message_with(
 }
 
 /// Without a layout, load_user is the only source of a new session.
-async fn finish_layoutless_session(req: &crate::page::Req, headers: &axum::http::HeaderMap, res: &mut Response) {
+fn finish_layoutless_session(req: &crate::page::Req, headers: &axum::http::HeaderMap) {
     let rc = req.ctx.request_context.as_ref();
-    if req.ctx.login.is_some() {
-        crate::routes::ensure_web_session_cookie(&req.ctx, headers, rc, res).await;
-    } else if !crate::routes::has_session_cookie(headers) && let Some(rc) = rc {
+    if req.ctx.login.is_none() && !crate::routes::has_session_cookie(headers) && let Some(rc) = rc {
         rc.forget_session_id();
     }
 }
@@ -1524,7 +1522,7 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
                     crate::redirect::found(&format!("{}{path}", req.base_url()))
                 }
                 _ => {
-                    let mut response = if format == Some("json") && at.reject_student_view && req.ctx.login.is_some() {
+                    let response = if format == Some("json") && at.reject_student_view && req.ctx.login.is_some() {
                         // `render_json_unauthorized` with `reject_student_view_student`'s message
                         let locale = crate::api::locale::infer(&req.ctx, crate::api::locale::Context::None).await?;
                         let msg = crate::i18n::t(
@@ -1544,7 +1542,7 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
                             (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
                         )
                     };
-                    finish_layoutless_session(&req, &headers, &mut response).await;
+                    finish_layoutless_session(&req, &headers);
                     response
                 }
             }
@@ -1592,7 +1590,7 @@ async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::
         if !matches!(format, Some("html" | "pdf")) {
             let mut res = (StatusCode::UNAUTHORIZED, "Unauthenticated").into_response();
             fresh_cache_headers(&mut res);
-            finish_layoutless_session(&req, &headers, &mut res).await;
+            finish_layoutless_session(&req, &headers);
             return Ok(res);
         }
         crate::routes::auth::login_redirect::redirect_to_login(&req, cookie.as_deref())

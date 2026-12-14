@@ -187,9 +187,6 @@ async fn course_creation_accounts_action(call: Call, lang: Option<String>) -> Ou
         return Ok(call.json(Value::Array(vec![])));
     };
     let pool = call.ctx.app.db.default_pool();
-    if adb::is_multi_shard(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
 
     let mut ids: Vec<i64> = Vec::new();
     let mut seen: HashSet<i64> = HashSet::new();

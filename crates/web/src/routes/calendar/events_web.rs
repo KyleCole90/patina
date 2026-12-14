@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use super::events_api::{apply_date_defaults, load_render_data};
 use super::tz::CalTz;
 use super::{
-    ContextRef, Outcome, calendar_event_grants, ensure_single_shard, parse_id, require_user,
+    ContextRef, Outcome, calendar_event_grants, parse_id, require_user,
     unauthorized,
 };
 use crate::AppState;
@@ -561,7 +561,6 @@ async fn create_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let Some(resolved) = resolve_context(&call, kind, &raw_ctx, viewer_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
@@ -814,7 +813,6 @@ async fn update_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let Some(resolved) = resolve_context(&call, kind, &raw_ctx, viewer_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
@@ -1134,7 +1132,6 @@ async fn destroy_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let Some(resolved) = resolve_context(&call, kind, &raw_ctx, viewer_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };

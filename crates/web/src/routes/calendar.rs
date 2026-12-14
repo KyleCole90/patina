@@ -354,13 +354,6 @@ pub(crate) async fn require_assignment_groups(
     Ok(())
 }
 
-/// Checks if multiple shards exist in DB; falls back if so.
-pub(crate) async fn ensure_single_shard(call: &Call) -> Result<(), Fallback> {
-    if cdb::multiple_shards(call.ctx.app.db.default_pool()).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
-    Ok(())
-}
 
 /// `require_user` before_action.
 pub(crate) fn require_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {

@@ -747,7 +747,6 @@ async fn error_reports_get(app: AppState, show_id: Option<String>, req: Request)
                 ));
                 res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
                 res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept"));
-                crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
                 return Ok(res);
             }
             // Implicit rendering on index raises UnknownFormat. Show
@@ -1488,7 +1487,6 @@ pub async fn horizon_validate_course(
                 ));
                 res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
                 res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                super::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
                 return Ok(res);
             }
             return Err(Fallback::unauthorized_at(ErrorAt::new("Course", cid, None)));
@@ -1527,8 +1525,7 @@ pub async fn horizon_validate_course(
             }
             errors.insert(key.to_owned(), Value::Array(values));
         }
-        let mut res = call.json(json!({ "errors": errors }));
-        super::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        let res = call.json(json!({ "errors": errors }));
         Ok(res)
     })
     .await

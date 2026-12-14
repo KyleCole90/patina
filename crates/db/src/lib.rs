@@ -125,7 +125,7 @@ pub mod submissions_grading;
 pub mod submission_comment_files;
 pub mod submissions_rows;
 pub mod turnitin_rows;
-mod shards;
+pub mod shards;
 pub mod unported;
 pub mod users;
 pub mod users_profile_form;

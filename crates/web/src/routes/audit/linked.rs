@@ -2,27 +2,17 @@
 //! ID parsing, `pseudonym_json`, `page_view_json`, and `LoggingFilter.filter_uri`.
 
 use canvas_core::id::GlobalId;
-use canvas_db::audit_rows::{self, AuditPageView, AuditPseudonym};
+use canvas_db::audit_rows::{AuditPageView, AuditPseudonym};
 use canvas_serializers::{Rows, time};
 use serde_json::{Map, Value, json};
 
 use crate::api::{Call, Fallback};
 use crate::routes::courses;
 
-/// Checks `set_locale` (English only), plus a single-shard guard when
-/// `require_single_shard` is true. `Time.zone` reaches only the bookmarks
-/// (`bookmark::Zone`); the JSON prints UTC.
-pub async fn check_request_env(
-    call: &Call,
-    accept_language: Option<&str>,
-    require_single_shard: bool,
-) -> Result<(), Fallback> {
-    courses::english(call, accept_language).await?;
-    let pool = call.ctx.app.db.default_pool();
-    if require_single_shard && audit_rows::has_shards(pool).await? {
-        return Err(Fallback("multi-shard audit query"));
-    }
-    Ok(())
+/// Checks `set_locale` (English only). `Time.zone` reaches only the
+/// bookmarks (`bookmark::Zone`); the JSON prints UTC.
+pub async fn check_request_env(call: &Call, accept_language: Option<&str>) -> Result<(), Fallback> {
+    courses::english(call, accept_language).await
 }
 
 /// In test mode (`rails_test_mode.rb:165`), `Account.time_zone_attribute_defaults[:default_time_zone] = "UTC"`.

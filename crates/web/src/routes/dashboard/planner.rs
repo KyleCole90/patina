@@ -80,7 +80,9 @@ fn linked_object_api_type(class_name: &str) -> Option<(&'static str, &'static st
     }
 }
 
-fn planner_note_json(note: &PlannerNoteRow, origin: &str) -> Result<Value, Fallback> {
+/// `planner_note_json`. `req_id` is the request's `:id` path parameter,
+/// which `url_for` recalls into a failed route's options.
+fn planner_note_json(note: &PlannerNoteRow, origin: &str, req_id: Option<&str>) -> Result<Value, Fallback> {
     let mut m = Map::new();
     m.insert("id".into(), json!(note.id));
     m.insert("todo_date".into(), opt_time(note.todo_date));
@@ -92,11 +94,12 @@ fn planner_note_json(note: &PlannerNoteRow, origin: &str) -> Result<Value, Fallb
     m.insert("created_at".into(), json!(fmt_time(note.created_at)));
     m.insert("updated_at".into(), json!(fmt_time(note.updated_at)));
     if let (Some(ltype), Some(lid)) = (note.linked_object_type.as_deref(), note.linked_object_id) {
+        // `note.linked_object_type.constantize`
         let Some((api_type, _)) = linked_object_api_type(ltype) else {
-            return Err(Fallback("unknown planner_note linked_object_type"));
+            return Err(unknown_linked_type(ltype));
         };
         let Some(cid) = note.course_id else {
-            return Err(Fallback("linked planner_note without course_id"));
+            return Err(linked_route_error(ltype, lid, req_id));
         };
         let (api_url, html_url) = match ltype {
             "Assignment" => (
@@ -123,6 +126,58 @@ fn planner_note_json(note: &PlannerNoteRow, origin: &str) -> Result<Value, Fallb
         m.insert("linked_object_html_url".into(), json!(html_url));
     }
     Ok(Value::Object(m))
+}
+
+/// `constantize` of a type no planner note links to: a name that can't be
+/// a constant raises; a class name links whatever model it names, by its
+/// table name and route helpers, which stays with Rails.
+fn unknown_linked_type(name: &str) -> Fallback {
+    let constant = name.strip_prefix("::").unwrap_or(name).split("::").all(|part| {
+        part.starts_with(|c: char| c.is_ascii_uppercase()) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    });
+    if constant {
+        Fallback("unknown planner_note linked_object_type")
+    } else {
+        Fallback::raised("NameError", format!("wrong constant name {name}"))
+    }
+}
+
+/// `api_v1_course_*_url(nil, ..)`: the `UrlGenerationError` its options
+/// show, keys sorted, with the request's `format` and `:id` recalled.
+fn linked_route_error(ltype: &str, lid: i64, req_id: Option<&str>) -> Fallback {
+    let req = |m: &mut Vec<(&str, String)>| {
+        if let Some(id) = req_id {
+            m.push(("id", format!("{:?}", id)));
+        }
+    };
+    let (controller, mut opts): (&str, Vec<(&str, String)>) = match ltype {
+        "Assignment" => ("assignments_api", vec![("id", lid.to_string())]),
+        "Quizzes::Quiz" => ("quizzes/quizzes_api", vec![("id", lid.to_string())]),
+        "WikiPage" => {
+            let mut m = Vec::new();
+            req(&mut m);
+            m.push(("url_or_id", format!("\"page_id:{lid}\"")));
+            ("wiki_pages_api", m)
+        }
+        _ => {
+            let mut m = Vec::new();
+            req(&mut m);
+            m.push(("topic_id", lid.to_string()));
+            ("discussion_topics_api", m)
+        }
+    };
+    let mut all = vec![
+        ("action", "\"show\"".to_string()),
+        ("controller", format!("\"{controller}\"")),
+        ("course_id", "nil".to_string()),
+        ("format", "\"json\"".to_string()),
+    ];
+    all.append(&mut opts);
+    let shown: Vec<String> = all.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    Fallback::raised(
+        "ActionController::UrlGenerationError",
+        format!("No route matches {{{}}}, possible unmatched constraints: [:course_id]", shown.join(", ")),
+    )
 }
 
 pub(crate) fn planner_override_json(
@@ -1243,6 +1298,9 @@ async fn planner_items_action(
     if entries.is_empty() {
         return Ok(api::with_link(call.json(json!([])), &link_header));
     }
+    // `stale?(etag:)` and `Api.paginate` ran before the items serialize
+    crate::after_write::note_link(&link_header);
+    crate::after_write::note_after_stale();
 
     // Batch-load planner overrides, submission statuses, discussion topic statuses, and context metadata
     let all_overrides: HashMap<(String, i64), PlannerOverrideRow> =
@@ -1652,7 +1710,15 @@ async fn planner_items_action(
                         // `anonymous_asset_id: nil` drops out of the query
                         (None, true) => format!("/courses/{}/assignments/{}", r.course_id, r.assignment_id),
                         // `context_assignment_anonymous_submission_url` with a nil id
-                        (None, false) => return Err(Fallback("anonymous peer review without anonymous_id")),
+                        (None, false) => {
+                            return Err(Fallback::raised(
+                                "ActionController::UrlGenerationError",
+                                format!(
+                                    "No route matches {{action: \"show\", anonymous_id: nil, assignment_id: {}, controller: \"anonymous_submissions\", course_id: {}}}, possible unmatched constraints: [:anonymous_id]",
+                                    r.assignment_id, r.course_id
+                                ),
+                            ));
+                        }
                     }
                 } else {
                     peer_review_path(r.course_id, r.assignment_id, r.user_id, a2, None)
@@ -1691,6 +1757,12 @@ async fn planner_items_action(
                 Value::Object(item)
             }
             Entry::Note(n) => {
+                // the items preload `linked_object`, which constantizes its type
+                if let (Some(ltype), Some(_)) = (n.linked_object_type.as_deref(), n.linked_object_id)
+                    && linked_object_api_type(ltype).is_none()
+                {
+                    return Err(unknown_linked_type(ltype));
+                }
                 let mut item = Map::new();
                 item.insert("plannable_id".into(), json!(n.id));
                 let ov_val = all_overrides
@@ -2929,7 +3001,7 @@ async fn notes_index_action(call: Call) -> Outcome {
     let notes = db::list_planner_notes(pool, me, filter_ref, start_at, end_at).await?;
     let mut out = Vec::with_capacity(notes.len());
     for n in &notes {
-        out.push(planner_note_json(n, &call.origin)?);
+        out.push(planner_note_json(n, &call.origin, None)?);
     }
     Ok(call.json(Value::Array(out)))
 }
@@ -2951,17 +3023,25 @@ async fn notes_show_action(call: Call, raw_id: String) -> Outcome {
     let Some(note) = db::find_planner_note(pool, me, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    Ok(call.json(planner_note_json(&note, &call.origin)?))
+    Ok(call.json(planner_note_json(&note, &call.origin, Some(&raw_id))?))
 }
 
 /// `render json: note.errors, status: :bad_request` for PlannerNote's
 /// `validates :title, :todo_date, presence: true`, in validation order.
 fn planner_note_blank_errors(
     call: &Call,
+    linked_type: Option<&str>,
     title: &str,
     todo_date: Option<NaiveDateTime>,
 ) -> Option<Response> {
     let mut errors = Map::new();
+    // `belongs_to :linked_object, polymorphic: [...]`'s inclusion check
+    if linked_type.is_some_and(|t| linked_object_api_type(t).is_none()) {
+        errors.insert(
+            "linked_object_type".into(),
+            json!([{ "attribute": "linked_object_type", "message": "is not included in the list", "type": "inclusion" }]),
+        );
+    }
     if title.trim().is_empty() {
         errors.insert("title".into(), json!([{ "attribute": "title", "message": "can't be blank", "type": "blank" }]));
     }
@@ -3120,7 +3200,7 @@ async fn notes_create_action(call: Call) -> Outcome {
             .as_deref()
             .and_then(|s| crate::time_parse::zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
     };
-    if let Some(res) = planner_note_blank_errors(&call, &title, todo_date) {
+    if let Some(res) = planner_note_blank_errors(&call, None, &title, todo_date) {
         return Ok(res);
     }
     let todo_date = todo_date.expect("checked above");
@@ -3148,7 +3228,7 @@ async fn notes_create_action(call: Call) -> Outcome {
     };
     Ok(call.enc.render(
         StatusCode::CREATED,
-        planner_note_json(&note, &call.origin).map_err(crate::api::Fallback::after_write)?,
+        planner_note_json(&note, &call.origin, None).map_err(crate::api::Fallback::after_write)?,
     ))
 }
 
@@ -3236,7 +3316,7 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
     } else {
         note.todo_date
     };
-    if let Some(res) = planner_note_blank_errors(&call, &title, todo_date) {
+    if let Some(res) = planner_note_blank_errors(&call, note.linked_object_type.as_deref(), &title, todo_date) {
         return Ok(res);
     }
     let todo_date = todo_date.expect("checked above");
@@ -3246,7 +3326,7 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
         && note.course_id == course_id
         && note.todo_date == Some(todo_date)
     {
-        return Ok(call.json(planner_note_json(&note, &call.origin)?));
+        return Ok(call.json(planner_note_json(&note, &call.origin, Some(&raw_id))?));
     }
 
     let updated = db::update_planner_note(
@@ -3260,7 +3340,7 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
     )
     .await?;
     Ok(call.json(
-        planner_note_json(&updated, &call.origin).map_err(crate::api::Fallback::after_write)?,
+        planner_note_json(&updated, &call.origin, Some(&raw_id)).map_err(crate::api::Fallback::after_write)?,
     ))
 }
 
@@ -3299,7 +3379,7 @@ async fn notes_destroy_action(call: Call, raw_id: String) -> Outcome {
     }
     let deleted = db::soft_delete_planner_note(pool, id, call.ctx.clock.now_naive()).await?;
     Ok(call.json(
-        planner_note_json(&deleted, &call.origin).map_err(crate::api::Fallback::after_write)?,
+        planner_note_json(&deleted, &call.origin, Some(&raw_id)).map_err(crate::api::Fallback::after_write)?,
     ))
 }
 

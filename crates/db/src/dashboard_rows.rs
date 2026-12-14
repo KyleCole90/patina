@@ -5639,3 +5639,88 @@ pub async fn user_current_groups_for_planner(pool: &PgPool, user_id: i64) -> Res
     .fetch_all(pool)
     .await
 }
+
+/// Whether a polymorphic context row exists (`table` is one of the
+/// context tables a caller names, never request text).
+pub async fn context_row_exists(pool: &PgPool, table: &str, id: i64) -> Result<bool, sqlx::Error> {
+    let table = match table {
+        "courses" | "groups" | "accounts" | "users" | "assignments" | "assignment_overrides" => table,
+        _ => return Ok(false),
+    };
+    sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM public.{table} WHERE id = $1)"))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+/// One `courses/_to_do_list` peer review (`User#submissions_needing_peer_review`).
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct TodoPeerReviewRow {
+    pub id: i64,
+    /// The reviewee.
+    pub user_id: i64,
+    pub course_id: i64,
+    pub assignment_id: i64,
+    pub title: Option<String>,
+    pub points_possible: Option<f64>,
+    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub anonymous_peer_reviews: Option<bool>,
+    pub asset_anonymous_id: Option<String>,
+    pub assessor_workflow_state: String,
+    pub reviewee_name: Option<String>,
+    pub reviewee_short_name: Option<String>,
+    pub reviewee_pronouns: Option<String>,
+}
+
+/// `submissions_needing_peer_review(contexts:, limit: 100)`: the user's
+/// incomplete, unignored requests on published peer-review assignments in
+/// `course_ids` (minus `exclude_course_ids`, the peer review allocation
+/// courses) whose reviewer submission is due in `(due_after, due_before]`.
+/// Rails takes them without an ORDER BY.
+pub async fn todo_peer_reviews(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    exclude_course_ids: &[i64],
+    due_after: NaiveDateTime,
+    due_before: NaiveDateTime,
+) -> Result<Vec<TodoPeerReviewRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ar.id, ar.user_id, s.course_id, a.id AS assignment_id, a.title, a.points_possible,
+                a.peer_reviews_due_at, a.anonymous_peer_reviews, s.anonymous_id AS asset_anonymous_id,
+                assessor_asset.workflow_state AS assessor_workflow_state,
+                u.name AS reviewee_name, u.short_name AS reviewee_short_name, u.pronouns AS reviewee_pronouns
+         FROM public.assessment_requests ar
+         JOIN public.submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission'
+         JOIN public.assignments a ON a.id = s.assignment_id
+         JOIN public.submissions assessor_asset
+           ON ar.assessor_asset_id = assessor_asset.id AND assessor_asset.assignment_id = a.id
+         JOIN public.enrollments e
+           ON e.user_id = ar.user_id AND e.course_id = assessor_asset.course_id
+          AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+         LEFT JOIN public.users u ON u.id = s.user_id
+         WHERE NOT EXISTS (SELECT 1 FROM public.ignores i
+                           WHERE i.asset_type = 'AssessmentRequest' AND i.asset_id = ar.id
+                             AND i.user_id = $1 AND i.purpose = 'reviewing')
+           AND ar.assessor_id = $1
+           AND assessor_asset.course_id = ANY($2)
+           AND ar.workflow_state = 'assigned'
+           AND s.course_id = ANY($2)
+           AND NOT (assessor_asset.course_id = ANY($3))
+           AND s.workflow_state <> 'deleted'
+           AND a.workflow_state = 'published' AND a.peer_reviews = TRUE
+           AND assessor_asset.cached_due_date <= $5
+           AND assessor_asset.cached_due_date > $4
+         LIMIT 100",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .bind(exclude_course_ids)
+    .bind(due_after)
+    .bind(due_before)
+    .fetch_all(pool)
+    .await
+}

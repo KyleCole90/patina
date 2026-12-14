@@ -230,9 +230,6 @@ async fn self_groups_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
-    if gdb::count_shards(pool).await? > 1 {
-        return Err(Fallback("multi-shard self groups"));
-    }
     // ShardedBookmarkedCollection.build returns its sole relation directly.
     // The ordinary page parser handles even a stale multi-shard bookmark.
     let me = viewer_id(&call).expect("require_user");

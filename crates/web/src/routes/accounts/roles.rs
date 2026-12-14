@@ -609,7 +609,7 @@ pub(crate) async fn render_roles_json(
                 m.insert("permissions".into(), Value::Object(perms_map));
                 m.insert("is_account_role".into(), role.is_account_role().into());
                 if let Some(aid) = role.account_id {
-                    let aj = build_account_json(&v, aid, &[], false)?;
+                    let aj = build_account_json(&v, aid, &[], false, 0)?;
                     m.insert("account".into(), Value::Object(aj));
                 }
                 if let Some(base) = add_base_label_for_base {
@@ -1596,7 +1596,7 @@ pub(crate) async fn build_permissions_page_env(
                         m.insert("permissions".into(), Value::Object(perms_map));
                         m.insert("is_account_role".into(), role.is_account_role().into());
                         if let Some(aid) = role.account_id {
-                            let aj = build_account_json(&v, aid, &[], false)?;
+                            let aj = build_account_json(&v, aid, &[], false, 0)?;
                             m.insert("account".into(), Value::Object(aj));
                         }
                         Ok(Value::Object(m))

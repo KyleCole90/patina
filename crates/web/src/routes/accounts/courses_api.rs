@@ -478,7 +478,8 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
 
     // Pagination: `in_app?` uses total_entries (count), token API uses `total_entries: nil` (limit+1)
     let in_app = matches!(call.ctx.login.as_ref().unwrap().source, Source::Session);
-    let route_path = format!("/api/v1/accounts/{}/courses", account.id);
+    // `api_v1_account_courses_url` fills `account_id` from the path params
+    let route_path = format!("/api/v1/accounts/{}/courses", crate::routes::pages::json::escape_url_segment(&raw_account));
 
     let (page_course_ids, link) = if in_app {
         let total = adb::count_account_courses(pool, &filter).await? as usize;

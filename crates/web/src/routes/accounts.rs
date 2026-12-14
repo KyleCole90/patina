@@ -594,9 +594,6 @@ pub(crate) async fn resolve_account(
 ) -> Result<Result<AccountRow, Response>, Fallback> {
     let raw = strip_json(raw);
     let pool = call.ctx.app.db.default_pool();
-    if adb::is_multi_shard(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
 
     if raw == "self" {
         let Some(acct) = adb::find_account(pool, call.ctx.domain_root_account.id).await? else {
@@ -674,7 +671,11 @@ pub(crate) async fn resolve_account(
         return Ok(Ok(acct));
     }
 
-    let Some(id) = crate::api::find::plain_id(raw)? else {
+    let id = match crate::api::find::global_id(raw) {
+        Some(global) => crate::shard::local_id(pool, global).await?,
+        None => crate::api::find::plain_id(raw)?,
+    };
+    let Some(id) = id else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     let Some(acct) = adb::find_account(pool, id).await? else {
@@ -964,6 +965,7 @@ pub(crate) fn build_account_json(
     id: i64,
     includes: &[String],
     read_only: bool,
+    global_base: i64,
 ) -> Result<Map<String, Value>, Fallback> {
     let want_global_id = !read_only && includes.iter().any(|i| i == "global_id");
     let want_horizon = !read_only && includes.iter().any(|i| i == "horizon_account");
@@ -979,7 +981,7 @@ pub(crate) fn build_account_json(
     }
     let mut obj = v.account_json(id, &filtered, read_only)?;
     if want_global_id {
-        obj.insert("global_id".into(), id.into());
+        obj.insert("global_id".into(), (global_base + id).into());
         if want_horizon {
             let on = v.p.inherited_setting(AccountId(id), "horizon_account", false).0;
             obj.insert("horizon_account".into(), on.into());

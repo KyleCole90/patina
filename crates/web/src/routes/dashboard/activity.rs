@@ -194,6 +194,78 @@ fn yaml_str_or_null(v: Option<&canvas_core::yaml::Value>) -> Value {
     }
 }
 
+/// The context and asset a topic stream item links to, raising as
+/// `stream_item_json` does on rows only direct SQL makes: `stream_item.context`
+/// loads the polymorphic class (a NameError for an unknown one) and is nil
+/// without a type, an id or a row, which `api_user_content` calls `shard` on;
+/// only courses and groups have a `*_discussion_topic_url` helper; a nil
+/// asset id can't build the route.
+async fn topic_item_route<'r>(
+    pool: &canvas_db::PgPool,
+    context: Option<(&str, i64)>,
+    r: &'r db::StreamItemPageRow,
+    data_type: &str,
+) -> Result<(&'r str, &'static str, i64, i64), Fallback> {
+    let ct_name = r.context_type.as_deref().unwrap_or("");
+    let table = context_table(ct_name)?;
+    let cid = match (table, r.context_id) {
+        (Some(table), Some(cid)) if db::context_row_exists(pool, table, cid).await? => cid,
+        _ => return Err(Fallback::nil_method("shard")),
+    };
+    let (helper, controller) = if data_type == "DiscussionTopic" {
+        ("discussion_topic_url", "discussion_topics")
+    } else {
+        ("announcement_url", "announcements")
+    };
+    let ct = match ct_name {
+        "Course" => "courses",
+        "Group" => "groups",
+        _ => {
+            let api = match context {
+                Some(("Course", _)) => "CoursesController",
+                Some(("Group", _)) => "GroupsController",
+                _ => "UsersController",
+            };
+            let prefix = crate::inflector::underscore(ct_name);
+            return Err(Fallback::raised("NoMethodError", format!("undefined method '{prefix}_{helper}' for an instance of {api}")));
+        }
+    };
+    let Some(aid) = r.asset_id else {
+        let key = if ct == "courses" { "course_id" } else { "group_id" };
+        return Err(Fallback::raised(
+            "ActionController::UrlGenerationError",
+            format!("No route matches {{action: \"show\", controller: \"{controller}\", {key}: \"{cid}\", id: nil}}, missing required keys: [:id]"),
+        ));
+    };
+    Ok((ct_name, ct, cid, aid))
+}
+
+/// The table of a stream item's polymorphic `context_type` (`None` for no
+/// type), raising the `NameError` loading an unknown class does.
+pub(super) fn context_table(ct_name: &str) -> Result<Option<&'static str>, Fallback> {
+    Ok(match ct_name {
+        "" => None,
+        "Course" => Some("courses"),
+        "Group" => Some("groups"),
+        "Account" => Some("accounts"),
+        "User" => Some("users"),
+        "Assignment" => Some("assignments"),
+        "AssignmentOverride" => Some("assignment_overrides"),
+        t if is_constant_path(t) => {
+            return Err(Fallback::raised("NameError", format!("uninitialized constant {t}")));
+        }
+        t => return Err(Fallback::raised("NameError", format!("wrong constant name {t}"))),
+    })
+}
+
+/// `String#constantize` reads `Foo` or `Foo::Bar`; anything else is a
+/// "wrong constant name".
+fn is_constant_path(name: &str) -> bool {
+    name.strip_prefix("::").unwrap_or(name).split("::").all(|part| {
+        part.starts_with(|c: char| c.is_ascii_uppercase()) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 fn context_plural_path(ct: &str) -> Option<&'static str> {
     match ct {
         "Course" => Some("courses"),
@@ -488,18 +560,7 @@ pub(crate) async fn render_activity_stream(
 
         match at {
             "DiscussionTopic" | "Announcement" => {
-                let Some(ct_name) = r.context_type.as_deref() else {
-                    return Err(Fallback("activity_stream dt context"));
-                };
-                let Some(ct) = context_plural_path(ct_name) else {
-                    return Err(Fallback("activity_stream dt context"));
-                };
-                let Some(cid) = r.context_id else {
-                    return Err(Fallback("activity_stream dt context_id"));
-                };
-                let Some(aid) = r.asset_id else {
-                    return Err(Fallback("activity_stream dt asset_id"));
-                };
+                let (ct_name, ct, cid, aid) = topic_item_route(pool, context, r, data_type).await?;
                 let stream_loc = format!("stream_item_{si_id}");
                 let resolve_media_ctx = async |html_str: &str| -> Result<Option<(&'static str, i64)>, Fallback> {
                     if !html_str.contains("instructure_inline_media_comment") {
@@ -640,7 +701,10 @@ pub(crate) async fn render_activity_stream(
             "ContextMessage" => {}
             "Conversation" => {
                 let Some(aid) = r.asset_id else {
-                    return Err(Fallback("activity_stream conv asset_id"));
+                    return Err(Fallback::raised(
+                        "ActionController::UrlGenerationError",
+                        "No route matches {action: \"show\", controller: \"conversations\", id: nil}, missing required keys: [:id]".into(),
+                    ));
                 };
                 h.insert("conversation_id".into(), json!(aid));
                 h.insert(

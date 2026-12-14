@@ -22,7 +22,7 @@ use crate::routes::courses::{self, Outcome, Perm, require_user, unauthorized, vi
 const DEFAULT_DB_FINGERPRINT: &str = "public";
 
 pub async fn for_login(call: Call, raw_login_id: String, lang: Option<String>) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -87,7 +87,7 @@ pub async fn for_login(call: Call, raw_login_id: String, lang: Option<String>) -
 }
 
 pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String>) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -147,7 +147,7 @@ pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String
 }
 
 pub async fn for_user(call: Call, raw_user_id: String, lang: Option<String>) -> Outcome {
-    check_request_env(&call, lang.as_deref(), true).await?;
+    check_request_env(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -200,7 +200,9 @@ pub async fn for_user(call: Call, raw_user_id: String, lang: Option<String>) -> 
         vec![(Value::String(DEFAULT_DB_FINGERPRINT.to_string()), AuthFilter::User(user_id))]
     } else {
         let p_ids = audit_rows::user_active_pseudonym_ids_in_accounts(pool, user_id, &visible_accounts).await?;
-        p_ids.into_iter().map(|pid| (Value::from(pid), AuthFilter::Pseudonym(pid))).collect()
+        // Labelled by `pseudonym.global_id`.
+        let base = crate::session_sync::global_base(pool).await?;
+        p_ids.into_iter().map(|pid| (Value::from(base + pid), AuthFilter::Pseudonym(pid))).collect()
     };
 
     let start_index = page

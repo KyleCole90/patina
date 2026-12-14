@@ -31,7 +31,7 @@ use super::{
     ag_rights, calendar_event_grants, check_limited_access, icu_ranks,
     check_restricted_file_access, context_grants, course_concluded,
     course_friendly_name, course_is_public_for_calendar, course_section_visibility,
-    ensure_single_shard, get_enabled_account_calendar_ids, get_selected_calendar_contexts,
+    get_enabled_account_calendar_ids, get_selected_calendar_contexts,
     get_user_course_nicknames, get_user_custom_colors, needs_api_user_content, invalid_page,
     param_strings, parse_api_date, parse_id, require_user, set_user_pref, unauthorized,
     user_appointment_context_codes, user_is_root_account_admin,
@@ -694,7 +694,6 @@ pub(crate) async fn load_render_data<'a>(
 
 async fn index_action(call: Call, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    ensure_single_shard(&call).await?;
     if let Some(res) = check_limited_access(&call, LimitedAccessCtx::None).await? {
         return Ok(res);
     }
@@ -709,7 +708,6 @@ async fn user_index_action(call: Call, raw_user_id: String, lang: Option<String>
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     // `api_find(User, params[:user_id])` (`self` is the viewer, SIS ids too)
     let observee_id = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(viewer_id), &raw_user_id)
@@ -1271,7 +1269,6 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     if let Some(res) = check_limited_access(&call, LimitedAccessCtx::None).await? {
         return Ok(res);
     }
@@ -1842,7 +1839,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
 
     let Some(code) = call.params.get("calendar_event[context_code]") else {
@@ -2801,7 +2797,6 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     if let Some(res) = check_limited_access(&call, LimitedAccessCtx::None).await? {
         return Ok(res);
     }
@@ -4226,7 +4221,6 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
 
     // `get_event` without `search_assignments`: an `assignment_` id isn't found
@@ -4492,7 +4486,6 @@ async fn participants_action(call: Call, raw_id: String, lang: Option<String>) -
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
@@ -4736,7 +4729,6 @@ async fn reserve_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let id = parse_id(&raw_id)?;
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
@@ -5069,7 +5061,6 @@ async fn visible_contexts_action(call: Call, lang: Option<String>) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = cdb::users_by_ids(pool, &[user_id]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -5352,7 +5343,6 @@ async fn get_course_timetable_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     // `get_context`: `api_find(Course.active, params[:course_id])`
     let course_id = crate::api::find::course_id(&call, &raw_course_id).await?.unwrap_or(crate::api::find::NO_ROW);
     let pool = call.ctx.app.db.default_pool();
@@ -5410,7 +5400,6 @@ async fn set_course_timetable_events_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     // `get_context`: `api_find(Course.active, params[:course_id])`
     let course_id = crate::api::find::course_id(&call, &raw_course_id).await?.unwrap_or(crate::api::find::NO_ROW);
     let pool = call.ctx.app.db.default_pool();
@@ -5636,7 +5625,6 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    ensure_single_shard(&call).await?;
     // `get_context`: `api_find(Course.active, params[:course_id])`
     let course_id = crate::api::find::course_id(&call, &raw_course_id).await?.unwrap_or(crate::api::find::NO_ROW);
     let pool = call.ctx.app.db.default_pool();

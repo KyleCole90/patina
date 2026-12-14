@@ -29,6 +29,9 @@ struct State {
     nested: Option<(String, String)>,
     /// Api.paginate may have set Link before serialization raised.
     link: Option<String>,
+    /// `stale?(etag:)` ran before the raise: the 500 keeps its
+    /// `max-age=0, private, must-revalidate`.
+    after_stale: bool,
     /// A web exception with a rescue page, after a committed write.
     rescue: Option<crate::api::Fallback>,
     page: Option<Box<crate::page::Page>>,
@@ -120,6 +123,22 @@ pub(crate) fn note_team(team: &'static str) {
 
 pub(crate) fn note_link(link: &str) {
     let _ = STATE.try_with(|s| s.borrow_mut().link = Some(link.to_owned()));
+}
+
+pub(crate) fn note_after_stale() {
+    let _ = STATE.try_with(|s| s.borrow_mut().after_stale = true);
+}
+
+/// The raise came before `stale?` after all.
+pub(crate) fn clear_after_stale() {
+    let _ = STATE.try_with(|s| s.borrow_mut().after_stale = false);
+}
+
+/// The 500's `Cache-Control`: a fresh response's `no-cache`, or what
+/// [`note_after_stale`]'s `stale?` left.
+pub(crate) fn raised_cache_control() -> axum::http::HeaderValue {
+    let after_stale = STATE.try_with(|s| s.borrow().after_stale).unwrap_or(false);
+    axum::http::HeaderValue::from_static(if after_stale { "max-age=0, private, must-revalidate" } else { "no-cache" })
 }
 
 /// A web action failed after committing. Keep its existing authentication
@@ -368,12 +387,15 @@ pub(crate) async fn respond(app: &AppState, parts: &Parts, body: Body) -> Respon
         if let Some(id) = id {
             body["error_report_id"] = id.into();
         }
-        let response = (
+        let mut response = (
             status,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
             body.to_string(),
         )
             .into_response();
+        if STATE.try_with(|s| s.borrow().after_stale).unwrap_or(false) {
+            response.headers_mut().insert(header::CACHE_CONTROL, raised_cache_control());
+        }
         if let Ok(Some(link)) = STATE.try_with(|s| s.borrow_mut().link.take()) {
             crate::api::with_link(response, &link)
         } else {

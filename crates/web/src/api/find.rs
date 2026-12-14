@@ -337,6 +337,16 @@ pub(crate) async fn enrollment_term_id(
     }
 }
 
+/// An `ID_REGEX` id past the shard width (`sis_parse_id` reads it as an id;
+/// Switchman then finds its shard). Resolve it with `crate::shard::local_id`.
+pub fn global_id(raw: &str) -> Option<i64> {
+    let id = ruby_strip(raw);
+    if id.is_empty() || id.len() > 19 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse::<i64>().ok().filter(|n| *n >= IDS_PER_SHARD)
+}
+
 /// `api_find`'s id for a numeric-only caller: the plain id, or `Ok(None)`
 /// for anything `sis_parse_id` doesn't read as one. SIS-style ids still go to
 /// Rails; use [`account_id`] or [`group_id`] to look those up.

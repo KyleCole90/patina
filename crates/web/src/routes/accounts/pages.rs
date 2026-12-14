@@ -494,8 +494,7 @@ async fn course_user_search_page(
             let param = if account_id == shell.site_admin { "site_admin".to_string() } else { account_id.to_string() };
             // `set_no_cache_headers`: the cache buster runs on every HTML response
             let to = format!("{}/accounts/{param}/settings", req.base_url());
-            let mut res = crate::routes::lti::ims_services::with_no_store(redirect::found(&to));
-            crate::routes::ensure_web_session_cookie(&req.ctx, &headers, req.ctx.request_context.as_ref(), &mut res).await;
+            let res = crate::routes::lti::ims_services::with_no_store(redirect::found(&to));
             return Ok(res);
         }
         return render_unauthorized_html(&req, &shell, ctx).await;

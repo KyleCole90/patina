@@ -81,9 +81,6 @@ async fn calendars_show_page(
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    if cdb::multiple_shards(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let cal_ctx = match path.as_ref() {
@@ -1248,9 +1245,6 @@ async fn appointment_group_edit_page(mut req: Req, headers: HeaderMap, raw_id: S
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    if cdb::multiple_shards(pool).await? {
-        return Err(Fallback("multi-shard environment"));
-    }
     // `get_appointment_group`'s `AppointmentGroup.find`, before any context
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
         return page::error_pages::not_found_page(&req, &headers, None).await;
