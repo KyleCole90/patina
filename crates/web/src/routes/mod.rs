@@ -1,7 +1,7 @@
 //! The Rust-handled routes. A path listed here with a method it doesn't
 //! handle still goes to Rails, so a route only takes what it ports.
 
-mod accessibility;
+pub(crate) mod accessibility;
 mod action_not_found;
 mod block_editor_templates;
 mod accounts;

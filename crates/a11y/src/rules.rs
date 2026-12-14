@@ -220,7 +220,7 @@ fn search_prev_siblings(dom: &Dom, e: Id) -> Result<Option<Id>, Unsupported> {
         match dom.node(sib).kind {
             // Ruby calls the DOM adapter on a comment it never extended,
             // raises NoMethodError, and swallows it.
-            Kind::Comment => return Err(Unsupported("headings-sequence-comment-sibling")),
+            Kind::Comment(_) => return Err(crate::COMMENT_NO_METHOD),
             Kind::Text(_) => {}
             Kind::Element(_) => {
                 if let Some(h) = dom
@@ -337,7 +337,7 @@ fn contrast_test(dom: &Dom, e: Id, rule: &Contrast) -> Result<bool, Unsupported>
 fn contrast_form(dom: &Dom, e: Id, rule: &Contrast) -> Result<Value, Unsupported> {
     let style = dom.attr(e, "style").unwrap_or("");
     let background =
-        css::background_color(style)?.ok_or(Unsupported("contrast-form-without-background"))?;
+        css::background_color(style)?.ok_or(crate::RAISED)?;
     let foreground = if css::contrast_ratio("000000", &background)? >= rule.threshold {
         "#000000"
     } else {
@@ -427,7 +427,7 @@ fn list_structure(dom: &Dom, e: Id) -> Result<bool, Unsupported> {
 fn first_descendant(dom: &Dom, e: Id, name: &str) -> Option<Id> {
     dom.descendants(e).into_iter().find(|&d| {
         dom.element(d)
-            .is_some_and(|el| el.prefix.is_none() && el.name == name)
+            .is_some_and(|el| el.name == name)
     })
 }
 

@@ -21,14 +21,39 @@ pub struct FixOutcome {
     pub metadata: Map<String, Value>,
 }
 
+/// What Ruby raises out of a preview or fix action, or input this port
+/// doesn't model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Failure {
+    /// Exception class and message.
+    Raised(&'static str, String),
+    Unsupported(Unsupported),
+}
+
+impl From<Unsupported> for Failure {
+    fn from(u: Unsupported) -> Self {
+        match u.rails_raises() {
+            Some((class, message)) => Failure::Raised(class, message.to_string()),
+            None => Failure::Unsupported(u),
+        }
+    }
+}
+
+/// `HtmlFixer#find_element_at_path` parses (and recurses through) the
+/// content before it reads `path`, so a content too deep for that recursion
+/// raises `SystemStackError` before any path or rule error.
+pub fn fix_parse_overflows(html: &str) -> bool {
+    Dom::parse_for_fix(html).err() == Some(crate::STACK_TOO_DEEP)
+}
+
 /// `Accessibility::ContentLoader#extract_element_from_content`.
 /// Returns `Ok(None)` when the element at `path` is not found.
 pub fn preview_element(
     html: &str,
     rule_id: &str,
     path: &str,
-) -> Result<Option<(String, Map<String, Value>)>, Unsupported> {
-    let dom = Dom::parse(html)?;
+) -> Result<Option<(String, Map<String, Value>)>, Failure> {
+    let dom = Dom::parse_for_fix(html)?;
     let Some(elem) = find_at_path(&dom, path) else {
         return Ok(None);
     };
@@ -38,15 +63,30 @@ pub fn preview_element(
 }
 
 /// `Accessibility::Issue::HtmlFixer#preview_fix` (`element_only: true` or `false`)
-/// and `#apply_fix!` (`element_only: false`).
+/// and `#apply_fix!` (`element_only: false`). `fix_content_base` rescues
+/// every `StandardError` into the outcome's `error`.
 pub fn run_fix(
     html: &str,
     rule_id: &str,
     path: &str,
     value: Option<&str>,
     element_only: bool,
-) -> Result<FixOutcome, Unsupported> {
-    let mut dom = Dom::parse(html)?;
+) -> Result<FixOutcome, Failure> {
+    let known = rules::REGISTRY.iter().any(|r| r.id == rule_id);
+    // the rescue logs `rule.class.id`, which raises for a nil rule
+    let nil_rule = || Failure::Raised("NoMethodError", "undefined method 'id' for class NilClass".into());
+    let mut dom = match Dom::parse_for_fix(html) {
+        Ok(d) => d,
+        Err(u) if !known && u != crate::STACK_TOO_DEEP => return Err(nil_rule()),
+        // gumbo's `ArgumentError`, rescued before `element` is set
+        Err(u) if matches!(u.rails_raises(), Some(("ArgumentError", _))) => {
+            return Ok(FixOutcome { content: None, path: None, error: Some(u.0.to_string()), metadata: Map::new() });
+        }
+        Err(u) => return Err(u.into()),
+    };
+    if !known {
+        return Err(nil_rule());
+    }
     let Some(elem) = find_at_path(&dom, path) else {
         return Ok(FixOutcome {
             content: None,
@@ -55,46 +95,42 @@ pub fn run_fix(
             metadata: Map::new(),
         });
     };
-    if !rules::REGISTRY.iter().any(|r| r.id == rule_id) {
-        return Err(Unsupported("unknown-rule"));
-    }
-    match apply_rule_fix(&mut dom, rule_id, elem, value)? {
-        Ok(applied) => {
-            let error = match applied.changed {
-                None => None,
-                Some(ch) => test_message(&dom, rule_id, ch)?,
-            };
-            let fixed_path = applied.changed.map(|c| dom.path(c));
-            let content = if !element_only {
-                Some(inner_html(&dom, dom.body)?)
-            } else if let Some(p) = applied.content_preview {
-                Some(p)
-            } else if let Some(c) = applied.changed {
-                Some(to_html(&dom, c)?)
-            } else {
-                None
-            };
-            Ok(FixOutcome {
-                content,
-                path: fixed_path,
-                error,
-                metadata: applied.metadata,
-            })
-        }
-        Err(fe) => {
-            let preview_content = if !element_only {
-                Some(inner_html(&dom, dom.body)?)
-            } else {
-                issue_preview_opt(&dom, rule_id, elem)?
-            };
-            Ok(FixOutcome {
-                content: preview_content,
-                path: None,
-                error: Some(fe.message),
-                metadata: fe.metadata,
-            })
-        }
-    }
+    let rescued = |dom: &Dom, message: String, metadata: Map<String, Value>| FixOutcome {
+        content: if element_only {
+            // `rule.issue_preview(element) rescue nil`
+            issue_preview_opt(dom, rule_id, elem).ok().flatten()
+        } else {
+            Some(inner_html(dom, dom.body))
+        },
+        path: None,
+        error: Some(message),
+        metadata,
+    };
+    let message = |u: Unsupported| match u.rails_raises() {
+        Some((_, m)) => Ok(m.to_string()),
+        None => Err(Failure::Unsupported(u)),
+    };
+    let applied = match apply_rule_fix(&mut dom, rule_id, elem, value) {
+        Ok(Ok(applied)) => applied,
+        Ok(Err(fe)) => return Ok(rescued(&dom, fe.message, fe.metadata)),
+        Err(u) => return Ok(rescued(&dom, message(u)?, Map::new())),
+    };
+    let error = match applied.changed {
+        None => None,
+        Some(ch) => match test_message(&dom, rule_id, ch) {
+            Ok(m) => m,
+            Err(u) => return Ok(rescued(&dom, message(u)?, Map::new())),
+        },
+    };
+    let fixed_path = applied.changed.map(|c| dom.path(c));
+    let content = if !element_only {
+        Some(inner_html(&dom, dom.body))
+    } else if let Some(p) = applied.content_preview {
+        Some(p)
+    } else {
+        applied.changed.map(|c| to_html(&dom, c))
+    };
+    Ok(FixOutcome { content, path: fixed_path, error, metadata: applied.metadata })
 }
 
 /// Resolve `./div[2]/p/img` or `/html/body/...` to an element `Id`.
@@ -173,17 +209,49 @@ fn escape_attr(s: &str, out: &mut String) {
     }
 }
 
-fn write_node_html(dom: &Dom, id: Id, out: &mut String) -> Result<(), Unsupported> {
+/// Elements whose text Nokogiri's HTML5 serializer writes unescaped.
+const RAW_TEXT_PARENTS: &[&str] = &["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext", "noscript"];
+
+/// The HTML fragment serialization algorithm, as `html_standard_serialize`
+/// writes it; `highlight` gets the table-header preview outline.
+fn write_node(dom: &Dom, id: Id, highlight: Option<Id>, out: &mut String) {
     match &dom.nodes[id].kind {
-        Kind::Comment => return Err(Unsupported("comment-node-serialization")),
-        Kind::Text(t) => escape_text(t, out),
+        Kind::Comment(c) => {
+            out.push_str("<!--");
+            out.push_str(c);
+            out.push_str("-->");
+        }
+        Kind::Text(t) => {
+            let raw = dom.nodes[id]
+                .parent
+                .and_then(|p| dom.element(p))
+                .is_some_and(|p| p.prefix.is_none() && RAW_TEXT_PARENTS.contains(&p.name.as_str()));
+            if raw {
+                out.push_str(t);
+            } else {
+                escape_text(t, out);
+            }
+        }
         Kind::Element(el) => {
-            if el.prefix.is_some() {
-                return Err(Unsupported("foreign-element-serialization"));
+            let mut attrs = el.attrs.clone();
+            if highlight == Some(id) {
+                let outline = "outline: 3px solid #000000 !important; outline-offset: -3px !important;";
+                if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == "style") {
+                    let existing = v.trim();
+                    *v = if existing.is_empty() {
+                        outline.to_string()
+                    } else if existing.ends_with(';') {
+                        format!("{existing} {outline}")
+                    } else {
+                        format!("{existing}; {outline}")
+                    };
+                } else {
+                    attrs.push(("style".into(), outline.to_string()));
+                }
             }
             out.push('<');
             out.push_str(&el.name);
-            for (k, v) in &el.attrs {
+            for (k, v) in &attrs {
                 out.push(' ');
                 out.push_str(k);
                 out.push_str("=\"");
@@ -191,33 +259,31 @@ fn write_node_html(dom: &Dom, id: Id, out: &mut String) -> Result<(), Unsupporte
                 out.push('"');
             }
             out.push('>');
-            let lower = el.name.to_lowercase();
-            if VOID_ELEMENTS.contains(&lower.as_str()) {
-                return Ok(());
+            if el.prefix.is_none() && VOID_ELEMENTS.contains(&el.name.to_lowercase().as_str()) {
+                return;
             }
             for &child in &dom.nodes[id].children {
-                write_node_html(dom, child, out)?;
+                write_node(dom, child, highlight, out);
             }
             out.push_str("</");
             out.push_str(&el.name);
             out.push('>');
         }
     }
-    Ok(())
 }
 
-fn to_html(dom: &Dom, id: Id) -> Result<String, Unsupported> {
+fn to_html(dom: &Dom, id: Id) -> String {
     let mut out = String::new();
-    write_node_html(dom, id, &mut out)?;
-    Ok(out)
+    write_node(dom, id, None, &mut out);
+    out
 }
 
-fn inner_html(dom: &Dom, id: Id) -> Result<String, Unsupported> {
+fn inner_html(dom: &Dom, id: Id) -> String {
     let mut out = String::new();
     for &child in &dom.nodes[id].children {
-        write_node_html(dom, child, &mut out)?;
+        write_node(dom, child, None, &mut out);
     }
-    Ok(out)
+    out
 }
 
 // --- DOM mutators ---
@@ -307,7 +373,7 @@ fn ancestor_by_tag(dom: &Dom, id: Id, tag: &str) -> Option<Id> {
 
 fn adjust_img_style(dom: &Dom, elem: Id) -> Result<String, Unsupported> {
     let Kind::Element(el) = &dom.nodes[elem].kind else {
-        return to_html(dom, elem);
+        return Ok(to_html(dom, elem));
     };
     let mut attrs = el.attrs.clone();
     let style_val = "max-width: 100%; max-height: 100%; object-fit: contain;".to_string();
@@ -343,41 +409,44 @@ fn issue_preview_opt(dom: &Dom, rule_id: &str, elem: Id) -> Result<Option<String
             let Some(next_elem) = adjacent_link(dom, elem) else {
                 return Ok(None);
             };
-            let mut html = to_html(dom, elem)?;
+            let mut html = to_html(dom, elem);
             for node in collect_intermediate_nodes(dom, elem, next_elem) {
-                html.push_str(&to_html(dom, node)?);
+                html.push_str(&to_html(dom, node));
             }
-            html.push_str(&to_html(dom, next_elem)?);
+            html.push_str(&to_html(dom, next_elem));
             Some(html)
         }
         "list-structure" => {
             let mut html = String::new();
             for item in collect_list_sequence(dom, elem) {
-                html.push_str(&to_html(dom, item)?);
+                html.push_str(&to_html(dom, item));
             }
             Some(html)
         }
         "table-header-scope" => {
             let Some(table) = ancestor_by_tag(dom, elem, "table") else {
-                return Ok(Some(to_html(dom, elem)?));
+                return Ok(Some(to_html(dom, elem)));
             };
-            Some(table_html_with_th_highlight(dom, table, elem)?)
+            Some(table_html_with_th_highlight(dom, table, elem))
         }
-        _ => Some(to_html(dom, elem)?),
+        _ => Some(to_html(dom, elem)),
     })
 }
 
 fn issue_preview(dom: &Dom, rule_id: &str, elem: Id) -> Result<String, Unsupported> {
     match issue_preview_opt(dom, rule_id, elem)? {
         Some(html) => Ok(html),
-        None => to_html(dom, elem),
+        None => Ok(to_html(dom, elem)),
     }
 }
 
-fn issue_metadata(dom: &Dom, rule_id: &str, elem: Id) -> Result<Map<String, Value>, Unsupported> {
+fn issue_metadata(dom: &Dom, rule_id: &str, elem: Id) -> Result<Map<String, Value>, Failure> {
     let mut m = Map::new();
     if matches!(rule_id, "small-text-contrast" | "large-text-contrast") {
         let style = dom.attr(elem, "style").unwrap_or("");
+        if let Some(message) = css::parse_error(style) {
+            return Err(Failure::Raised("ArgumentError", message));
+        }
         let fg = css::color(style, "color")?.unwrap_or_else(|| "#000000".into());
         let bg = css::background_color(style)?;
         m.insert("foreground".into(), json!(fg));
@@ -386,59 +455,10 @@ fn issue_metadata(dom: &Dom, rule_id: &str, elem: Id) -> Result<Map<String, Valu
     Ok(m)
 }
 
-fn table_html_with_th_highlight(dom: &Dom, table: Id, target_th: Id) -> Result<String, Unsupported> {
+fn table_html_with_th_highlight(dom: &Dom, table: Id, target_th: Id) -> String {
     let mut out = String::new();
-    write_node_html_highlight(dom, table, target_th, &mut out)?;
-    Ok(out)
-}
-
-fn write_node_html_highlight(dom: &Dom, id: Id, highlight: Id, out: &mut String) -> Result<(), Unsupported> {
-    match &dom.nodes[id].kind {
-        Kind::Comment => return Err(Unsupported("comment-node-serialization")),
-        Kind::Text(t) => escape_text(t, out),
-        Kind::Element(el) => {
-            if el.prefix.is_some() {
-                return Err(Unsupported("foreign-element-serialization"));
-            }
-            let mut attrs = el.attrs.clone();
-            if id == highlight {
-                let outline = "outline: 3px solid #000000 !important; outline-offset: -3px !important;";
-                if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == "style") {
-                    let existing = v.trim();
-                    *v = if existing.is_empty() {
-                        outline.to_string()
-                    } else if existing.ends_with(';') {
-                        format!("{existing} {outline}")
-                    } else {
-                        format!("{existing}; {outline}")
-                    };
-                } else {
-                    attrs.push(("style".into(), outline.to_string()));
-                }
-            }
-            out.push('<');
-            out.push_str(&el.name);
-            for (k, v) in &attrs {
-                out.push(' ');
-                out.push_str(k);
-                out.push_str("=\"");
-                escape_attr(v, out);
-                out.push('"');
-            }
-            out.push('>');
-            let lower = el.name.to_lowercase();
-            if VOID_ELEMENTS.contains(&lower.as_str()) {
-                return Ok(());
-            }
-            for &child in &dom.nodes[id].children {
-                write_node_html_highlight(dom, child, highlight, out)?;
-            }
-            out.push_str("</");
-            out.push_str(&el.name);
-            out.push('>');
-        }
-    }
-    Ok(())
+    write_node(dom, table, Some(target_th), &mut out);
+    out
 }
 
 // --- Rule fix! implementations ---
@@ -551,7 +571,7 @@ fn fix_table_caption(dom: &mut Dom, elem: Id, value: Option<&str>) -> Result<Fix
     let caption = dom
         .descendants(elem)
         .into_iter()
-        .find(|&d| dom.element(d).is_some_and(|e| e.prefix.is_none() && e.name == "caption"));
+        .find(|&d| dom.element(d).is_some_and(|e| e.name == "caption"));
     let cap_id = match caption {
         Some(c) => {
             let old_children = std::mem::take(&mut dom.nodes[c].children);
@@ -579,7 +599,7 @@ fn fix_table_header(dom: &mut Dom, elem: Id, value: Option<&str>) -> Result<FixA
     let all_th: Vec<Id> = dom
         .descendants(elem)
         .into_iter()
-        .filter(|&d| dom.element(d).is_some_and(|e| e.prefix.is_none() && e.name == "th"))
+        .filter(|&d| dom.element(d).is_some_and(|e| e.name == "th"))
         .collect();
     for th in all_th {
         set_name(dom, th, "td");
@@ -588,12 +608,12 @@ fn fix_table_header(dom: &mut Dom, elem: Id, value: Option<&str>) -> Result<FixA
         if let Some(first_row) = dom
             .descendants(elem)
             .into_iter()
-            .find(|&d| dom.element(d).is_some_and(|e| e.prefix.is_none() && e.name == "tr"))
+            .find(|&d| dom.element(d).is_some_and(|e| e.name == "tr"))
         {
             let tds: Vec<Id> = dom
                 .descendants(first_row)
                 .into_iter()
-                .filter(|&d| dom.element(d).is_some_and(|e| e.prefix.is_none() && e.name == "td"))
+                .filter(|&d| dom.element(d).is_some_and(|e| e.name == "td"))
                 .collect();
             for td in tds {
                 set_name(dom, td, "th");
@@ -605,13 +625,13 @@ fn fix_table_header(dom: &mut Dom, elem: Id, value: Option<&str>) -> Result<FixA
         let rows: Vec<Id> = dom
             .descendants(elem)
             .into_iter()
-            .filter(|&d| dom.element(d).is_some_and(|e| e.prefix.is_none() && e.name == "tr"))
+            .filter(|&d| dom.element(d).is_some_and(|e| e.name == "tr"))
             .collect();
         for row in rows {
             if let Some(first_td) = dom
                 .descendants(row)
                 .into_iter()
-                .find(|&d| dom.element(d).is_some_and(|e| e.prefix.is_none() && e.name == "td"))
+                .find(|&d| dom.element(d).is_some_and(|e| e.name == "td"))
             {
                 set_name(dom, first_td, "th");
                 set_attr(dom, first_td, "scope", "row".into());
@@ -645,8 +665,8 @@ fn fix_table_header_scope(
         )));
     }
     let preview = match ancestor_by_tag(dom, elem, "table") {
-        Some(table) => to_html(dom, table)?,
-        None => to_html(dom, elem)?,
+        Some(table) => to_html(dom, table),
+        None => to_html(dom, elem),
     };
     Ok(Ok(FixApplied {
         changed: Some(elem),
@@ -743,11 +763,11 @@ fn fix_adjacent_links(
         append_child(dom, elem, ch);
     }
     unlink(dom, next_elem);
-    let mut html = to_html(dom, elem)?;
+    let mut html = to_html(dom, elem);
     if let Some(parent) = dom.nodes[elem].parent {
         if let Some(pos) = dom.nodes[parent].children.iter().position(|&c| c == elem) {
             if let Some(&next_sib) = dom.nodes[parent].children.get(pos + 1) {
-                html.push_str(&to_html(dom, next_sib)?);
+                html.push_str(&to_html(dom, next_sib));
             }
         }
     }
@@ -790,7 +810,7 @@ fn strip_list_marker_from_node(dom: &mut Dom, id: Id) {
                 strip_list_marker_from_node(dom, k);
             }
         }
-        Kind::Comment => {}
+        Kind::Comment(_) => {}
     }
 }
 
@@ -848,7 +868,7 @@ fn fix_list_structure(
                 let non_empty = grp.iter().any(|&n| match &dom.nodes[n].kind {
                     Kind::Text(t) => !t.trim().is_empty(),
                     Kind::Element(_) => true,
-                    Kind::Comment => false,
+                    Kind::Comment(_) => false,
                 });
                 if !non_empty {
                     continue;
@@ -897,25 +917,24 @@ fn fix_contrast(
     value: Option<&str>,
     threshold: f64,
 ) -> Result<Result<FixApplied, FixError>, Unsupported> {
-    let val = value.unwrap_or("");
     let old_style = dom.attr(elem, "style").unwrap_or("").to_string();
+    // `style_str.split(";").to_h { |s| s.strip.split(":") }`
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for seg in old_style.split(';') {
-        let s = seg.trim();
-        if s.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = s.split_once(':') else {
-            return Err(Unsupported("malformed-style-declaration"));
+    for (i, seg) in css::ruby_split(&old_style, ';').into_iter().enumerate() {
+        let parts = css::ruby_split(crate::ruby_strip(seg), ':');
+        let [k, v] = parts[..] else {
+            let msg = format!("wrong array length at {i} (expected 2, was {})", parts.len());
+            return Ok(Err(FixError::msg(msg)));
         };
-        let key = k.to_string();
-        let val_s = v.to_string();
-        if let Some(slot) = pairs.iter_mut().find(|(ek, _)| ek == &key) {
-            slot.1 = val_s;
-        } else {
-            pairs.push((key, val_s));
+        match pairs.iter_mut().find(|(ek, _)| ek == k) {
+            Some(slot) => slot.1 = v.to_string(),
+            None => pairs.push((k.to_string(), v.to_string())),
         }
     }
+    // `styles["color"] = nil`, then `v.strip`
+    let Some(val) = value else {
+        return Ok(Err(FixError::msg("undefined method 'strip' for nil")));
+    };
     if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == "color") {
         slot.1 = val.to_string();
     } else {
@@ -923,11 +942,14 @@ fn fix_contrast(
     }
     let new_style = pairs
         .iter()
-        .map(|(k, v)| format!("{}: {}", k.trim(), v.trim()))
+        .map(|(k, v)| format!("{}: {}", crate::ruby_strip(k), crate::ruby_strip(v)))
         .collect::<Vec<_>>()
         .join("; ")
         + ";";
     set_attr(dom, elem, "style", new_style.clone());
+    if let Some(m) = css::parse_error(&new_style).or_else(|| css::parse_error(&old_style)) {
+        return Ok(Err(FixError::msg(m)));
+    }
     let fg = css::color(&new_style, "color")?.unwrap_or_else(|| "#000000".into());
     let bg = css::background_color(&old_style)?.unwrap_or_default();
     let mut meta = Map::new();

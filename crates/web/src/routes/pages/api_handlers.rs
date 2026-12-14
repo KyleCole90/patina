@@ -2369,12 +2369,18 @@ pub(crate) async fn accessibility_scan(
 
     let body_html = page.body.as_deref().unwrap_or("");
     let now = call.ctx.clock.now_naive();
-    // Checking HTML can require the Ruby checker. Do this before even
-    // allocating a scan id, since sequence values survive a rollback.
     let checked = if body_html.len() > MAX_A11Y_HTML_SIZE {
         Vec::new()
     } else {
-        canvas_a11y::check_content(body_html).map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?
+        match canvas_a11y::check_content(body_html) {
+            Ok(c) => c,
+            Err(u) => {
+                let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
+                db::upsert_page_a11y_scan(&mut tx, course.id, course.root_account_id, &page, now).await?;
+                tx.commit().await.map_err(Fallback::after_write)?;
+                return Err(crate::routes::accessibility::check_raised(u));
+            }
+        }
     };
     let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
     let scan = db::upsert_page_a11y_scan(&mut tx, course.id, course.root_account_id, &page, now).await?;

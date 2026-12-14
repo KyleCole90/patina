@@ -36,7 +36,7 @@ pub fn html_to_text(html: &str) -> Result<String, Unsupported> {
     if html.chars().all(ruby_space) {
         return Ok(String::new());
     }
-    let dom = Dom::parse(html)?;
+    let dom = Dom::parse_bounded(html)?;
     check(&dom, dom.body, false)?;
     let mut text = String::new();
     for &kid in &dom.node(dom.body).children {
@@ -70,7 +70,7 @@ fn check(dom: &Dom, id: Id, in_inline_or_p: bool) -> Result<(), Unsupported> {
 fn node_text(dom: &Dom, id: Id, pre: bool) -> String {
     let el = match &dom.node(id).kind {
         Kind::Text(t) => return if pre { t.clone() } else { squash_space(t) },
-        Kind::Comment => return String::new(),
+        Kind::Comment(_) => return String::new(),
         Kind::Element(el) => el,
     };
     let name = el.name.as_str();

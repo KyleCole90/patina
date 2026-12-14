@@ -32,6 +32,19 @@ pub const TREE_TOO_DEEP: Unsupported = Unsupported("Document tree depth limit ex
 /// Gumbo's `max_attributes` limit (400): Nokogiri raises this `ArgumentError`.
 pub const TOO_MANY_ATTRIBUTES: Unsupported = Unsupported("Attributes per element limit exceeded");
 
+/// Ruby's recursive `walk_dom_tree` overflows a Puma thread's VM stack:
+/// `SystemStackError`, which `HtmlChecker` does not rescue.
+pub const STACK_TOO_DEEP: Unsupported = Unsupported("stack level too deep");
+
+/// An input on which Ruby raises an error its caller rescues: the checker
+/// skips that element (or the whole document, for a parse).
+pub const RAISED: Unsupported = Unsupported("raised");
+
+/// `search_prev_siblings` asks a comment, which the DOM adapter never
+/// extended, for its headings.
+pub const COMMENT_NO_METHOD: Unsupported =
+    Unsupported("undefined method 'query_selector_all' for an instance of Nokogiri::XML::Comment");
+
 /// `Float#to_i` on an infinite `String#to_f`: Ruby raises `FloatDomainError`.
 pub const FLOAT_INFINITY: Unsupported = Unsupported("Infinity");
 pub const FLOAT_NEG_INFINITY: Unsupported = Unsupported("-Infinity");
@@ -41,6 +54,10 @@ impl Unsupported {
     pub fn rails_raises(self) -> Option<(&'static str, &'static str)> {
         if self == TREE_TOO_DEEP || self == TOO_MANY_ATTRIBUTES {
             Some(("ArgumentError", self.0))
+        } else if self == COMMENT_NO_METHOD {
+            Some(("NoMethodError", self.0))
+        } else if self == STACK_TOO_DEEP {
+            Some(("SystemStackError", self.0))
         } else if self == FLOAT_INFINITY || self == FLOAT_NEG_INFINITY {
             Some(("FloatDomainError", self.0))
         } else {
@@ -73,36 +90,51 @@ pub(crate) fn gumbo_limits(roots: &[markup5ever_rcdom::Handle], max_depth: usize
     Ok(())
 }
 
+/// Deepest element below `body` (its children are 1) that `walk_dom_tree`
+/// reaches in a Puma thread; one level more raises `SystemStackError`.
+/// Measured on the pages and assignments scan endpoints (Ruby 3.4).
+const RUBY_WALK_DEPTH: usize = 1010;
+
 /// `check_content_accessibility(html)[:issues]`: after `process_issues` dedupe, same order as Ruby.
 /// `form` is `rule.form(element).to_h` as Ruby's `to_json` would write it.
+/// Ruby rescues every `StandardError`: a failed parse yields no issues and a
+/// failed rule skips that element. The only error is [`STACK_TOO_DEEP`].
 pub fn check_content(html: &str) -> Result<Vec<Issue>, Unsupported> {
     if ruby_blank(html) || !html.contains('<') {
         return Ok(Vec::new());
     }
-    let dom = Dom::parse(html)?;
+    let Ok(dom) = Dom::parse(html) else {
+        return Ok(Vec::new());
+    };
+    if dom.max_depth > RUBY_WALK_DEPTH {
+        return Err(STACK_TOO_DEEP);
+    }
     let elements = dom.descendants(dom.body);
     let mut seen = HashSet::new();
     let mut issues = Vec::new();
     for rule in rules::REGISTRY {
         for &e in &elements {
-            if !(rule.test)(&dom, e)? {
+            let Ok(Some(issue)) = check_one(&dom, rule, e) else {
                 continue;
-            }
-            let issue = Issue {
-                rule_id: rule.id,
-                element: dom.name(e).to_string(),
-                path: dom.path(e),
-                form: (rule.form)(&dom, e)?,
             };
-            if seen.insert(format!(
-                "{}-{}-{}",
-                issue.rule_id, issue.element, issue.path
-            )) {
+            if seen.insert(format!("{}-{}-{}", issue.rule_id, issue.element, issue.path)) {
                 issues.push(issue);
             }
         }
     }
     Ok(issues)
+}
+
+fn check_one(dom: &Dom, rule: &rules::Rule, e: dom::Id) -> Result<Option<Issue>, Unsupported> {
+    if !(rule.test)(dom, e)? {
+        return Ok(None);
+    }
+    Ok(Some(Issue {
+        rule_id: rule.id,
+        element: dom.name(e).to_string(),
+        path: dom.path(e),
+        form: (rule.form)(dom, e)?,
+    }))
 }
 
 /// Ruby `String#strip`.

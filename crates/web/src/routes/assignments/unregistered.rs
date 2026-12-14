@@ -1097,10 +1097,7 @@ async fn accessibility_scan_action(
 
     let body_html = asg.description.as_deref().unwrap_or("");
     let checked = if body_html.len() <= MAX_A11Y_HTML_SIZE {
-        Some(
-            canvas_a11y::check_content(body_html)
-                .map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?,
-        )
+        Some(canvas_a11y::check_content(body_html))
     } else {
         None
     };
@@ -1119,6 +1116,13 @@ async fn accessibility_scan_action(
     )
     .await?;
 
+    let checked = match checked.transpose() {
+        Ok(c) => c,
+        Err(u) => {
+            tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+            return Err(crate::routes::accessibility::check_raised(u));
+        }
+    };
     let (final_scan, issues) = match checked {
         None => {
             let msg = "This content is too large to check. HTML body must not be greater than 125 KB.";

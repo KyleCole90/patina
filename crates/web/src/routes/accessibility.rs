@@ -2,6 +2,21 @@
 //! checker, scans, previews and fixes.
 
 mod extra;
+
+/// The `SystemStackError` Ruby's checker raises past its walk depth, which
+/// `HtmlChecker` does not rescue; the scan row Rails saved first stays.
+pub(crate) fn check_raised(u: canvas_a11y::Unsupported) -> Fallback {
+    // write-safety: Rails' 500 page, never a proxy (callers commit first)
+    Fallback::raised("SystemStackError", u.0.to_string())
+}
+
+/// What `ContentLoader` or `HtmlFixer` raises out of the action.
+fn fix_failure(f: canvas_a11y::fix::Failure) -> Fallback {
+    match f {
+        canvas_a11y::fix::Failure::Raised(class, message) => Fallback::raised(class, message),
+        canvas_a11y::fix::Failure::Unsupported(u) => crate::user_content::html_error(u, "a11y fix input"),
+    }
+}
 mod rules;
 
 use std::collections::HashMap;
@@ -826,7 +841,7 @@ async fn show_preview(call: Call, x: Extra) -> Outcome {
     }
     if let Some(path) = issue.node_path.as_deref().filter(|p| !p.trim().is_empty()) {
         let html = res.html.as_deref().unwrap_or("");
-        match canvas_a11y::fix::preview_element(html, &issue.rule_type, path).map_err(|u| Fallback(u.0))? {
+        match canvas_a11y::fix::preview_element(html, &issue.rule_type, path).map_err(fix_failure)? {
             Some((content, metadata)) => {
                 let mut obj = Map::new();
                 obj.insert("content".into(), json!(content));
@@ -890,6 +905,9 @@ async fn create_preview(call: Call, x: Extra) -> Outcome {
             ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
         }));
     };
+    if canvas_a11y::fix::fix_parse_overflows(res.html.as_deref().unwrap_or("")) {
+        return Err(check_raised(canvas_a11y::STACK_TOO_DEEP));
+    }
     let Some(rule) = rule.filter(|r| rules::RULES.iter().any(|k| k.id == r)) else {
         return Err(Fallback::raised(
             "NoMethodError",
@@ -919,7 +937,7 @@ async fn create_preview(call: Call, x: Extra) -> Outcome {
         value.as_deref(),
         true,
     )
-    .map_err(|u| Fallback(u.0))?;
+    .map_err(fix_failure)?;
 
     let mut obj = Map::new();
     obj.insert("content".into(), json!(outcome.content));
@@ -1002,7 +1020,7 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
                     json!({ "error": "Value is required for resolved state" }),
                 ));
             }
-            Some(v) => Some(canvas_a11y::sanitize::clean_default(v).map_err(|u| Fallback(u.0))?),
+            Some(v) => Some(canvas_a11y::sanitize::clean_default(v).map_err(crate::user_content::gumbo_limit)?),
         };
 
         let target = issue_resource(&issue)?;
@@ -1019,6 +1037,9 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
         };
         if matches!(target, IssueResource::DiscussionTopic(_)) && res.extra_id.is_some() {
             return Err(Fallback("graded discussion topic fix"));
+        }
+        if canvas_a11y::fix::fix_parse_overflows(res.html.as_deref().unwrap_or("")) {
+            return Err(check_raised(canvas_a11y::STACK_TOO_DEEP));
         }
         let Some(path_str) = issue.node_path.as_deref() else {
             return Ok(call.enc.render(
@@ -1039,7 +1060,7 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
             sanitized_value.as_deref(),
             false,
         )
-        .map_err(|u| Fallback(u.0))?;
+        .map_err(fix_failure)?;
         if let Some(err) = outcome.error {
             return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "error": err })));
         }

@@ -12,13 +12,13 @@ pub(crate) type Id = usize;
 /// gumbo's `max_attributes` default; past it Nokogiri raises and Ruby
 /// returns no issues.
 const MAX_ATTRIBUTES: usize = 400;
-/// Keeps Ruby's recursive walks and gumbo's `max_tree_depth` far away.
-const MAX_DEPTH: usize = 1000;
+/// gumbo's `max_tree_depth` as Canvas sets it, counting `html` as 1.
+const GUMBO_MAX_DEPTH: usize = 10_000;
 
 pub(crate) enum Kind {
     Element(Element),
     Text(String),
-    Comment,
+    Comment(String),
 }
 
 pub(crate) struct Element {
@@ -39,24 +39,50 @@ pub(crate) struct Node {
 pub(crate) struct Dom {
     pub(crate) nodes: Vec<Node>,
     pub body: Id,
+    /// Deepest element nesting below `body`, whose children are 1.
+    pub max_depth: usize,
+    /// Deepest node of any kind below `body`, as `traverse` reaches it.
+    pub max_node_depth: usize,
 }
-
-/// Foreign elements whose local names a rule matches on. Whether
-/// Nokogiri's CSS lookups see them is unported.
-const FOREIGN_RULE_NAMES: &[&str] = &[
-    "a", "img", "table", "th", "caption", "p", "h1", "h2", "h3", "h4", "h5", "h6",
-];
 
 impl Dom {
     pub(crate) fn parse(html: &str) -> Result<Dom, Unsupported> {
-        let rc = html5ever::parse_document(RcDom::default(), Default::default()).one(html);
-        let html_el = child_element(&rc.document, "html").ok_or(Unsupported("no-html-element"))?;
-        let body = child_element(&html_el, "body").ok_or(Unsupported("no-body-element"))?;
+        // gumbo parses with scripting disabled (`<noscript>` holds markup)
+        let opts = html5ever::ParseOpts {
+            tree_builder: html5ever::tree_builder::TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
+            ..Default::default()
+        };
+        let rc = html5ever::parse_document(RcDom::default(), opts).one(html);
+        // html5ever always builds both, as gumbo does.
+        let html_el = child_element(&rc.document, "html").ok_or(crate::RAISED)?;
+        let body = child_element(&html_el, "body").ok_or(crate::RAISED)?;
         let mut dom = Dom {
             nodes: Vec::new(),
             body: 0,
+            max_depth: 0,
+            max_node_depth: 0,
         };
         dom.body = dom.import(&body)?;
+        Ok(dom)
+    }
+
+    /// [`Dom::parse`] for `HtmlFixer` and `ContentLoader`, whose
+    /// `extend_nokogiri_with_dom_adapter` recurses through every node: past
+    /// 1012 levels below `body` a Puma thread raises `SystemStackError`.
+    pub(crate) fn parse_for_fix(html: &str) -> Result<Dom, Unsupported> {
+        let dom = Dom::parse(html)?;
+        if dom.max_node_depth > 1012 {
+            return Err(crate::STACK_TOO_DEEP);
+        }
+        Ok(dom)
+    }
+
+    /// [`Dom::parse`] for the walks whose Ruby depth limit is unmeasured.
+    pub(crate) fn parse_bounded(html: &str) -> Result<Dom, Unsupported> {
+        let dom = Dom::parse(html)?;
+        if dom.max_depth > 1000 {
+            return Err(Unsupported("tree-too-deep"));
+        }
         Ok(dom)
     }
 
@@ -64,8 +90,12 @@ impl Dom {
         let root_id = self.push(root, None)?.expect("body is an element");
         let mut stack = vec![(root.clone(), root_id, 0usize)];
         while let Some((handle, id, depth)) = stack.pop() {
-            if depth > MAX_DEPTH {
-                return Err(Unsupported("tree-too-deep"));
+            self.max_node_depth = self.max_node_depth.max(depth);
+            if self.element(id).is_some() {
+                if depth + 2 > GUMBO_MAX_DEPTH {
+                    return Err(crate::TREE_TOO_DEEP);
+                }
+                self.max_depth = self.max_depth.max(depth);
             }
             let kids = match &handle.data {
                 NodeData::Element {
@@ -91,29 +121,34 @@ impl Dom {
             NodeData::Element { name, attrs, .. } => {
                 let attrs = attrs.borrow();
                 if attrs.len() > MAX_ATTRIBUTES {
-                    return Err(Unsupported("too-many-attributes"));
+                    return Err(crate::TOO_MANY_ATTRIBUTES);
                 }
                 let prefix = match &*name.ns {
                     "http://www.w3.org/1999/xhtml" => None,
                     "http://www.w3.org/2000/svg" => Some("svg"),
                     "http://www.w3.org/1998/Math/MathML" => Some("math"),
-                    _ => return Err(Unsupported("unknown-element-namespace")),
+                    // html5ever builds no other element namespace.
+                    _ => return Err(crate::RAISED),
                 };
                 let local = name.local.to_string();
-                if prefix.is_some() && FOREIGN_RULE_NAMES.contains(&local.to_lowercase().as_str()) {
-                    return Err(Unsupported("foreign-element-with-rule-name"));
-                }
                 Kind::Element(Element {
                     name: local,
                     prefix,
                     attrs: attrs
                         .iter()
-                        .map(|a| (a.name.local.to_string(), a.value.to_string()))
+                        // Nokogiri names an adjusted foreign attribute `xlink:href`
+                        .map(|a| {
+                            let name = match &a.name.prefix {
+                                Some(p) => format!("{p}:{}", a.name.local),
+                                None => a.name.local.to_string(),
+                            };
+                            (name, a.value.to_string())
+                        })
                         .collect(),
                 })
             }
             NodeData::Text { contents } => Kind::Text(contents.borrow().to_string()),
-            NodeData::Comment { .. } => Kind::Comment,
+            NodeData::Comment { contents } => Kind::Comment(contents.to_string()),
             _ => return Ok(None),
         };
         self.nodes.push(Node {
@@ -179,7 +214,7 @@ impl Dom {
             match &self.nodes[n].kind {
                 Kind::Text(t) => out.push_str(t),
                 Kind::Element(_) => stack.extend(self.nodes[n].children.iter().rev()),
-                Kind::Comment => {}
+                Kind::Comment(_) => {}
             }
         }
         out

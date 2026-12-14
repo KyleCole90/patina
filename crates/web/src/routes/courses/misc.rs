@@ -2075,8 +2075,13 @@ async fn syllabus_a11y_scan_action(
         let s = cdb::finish_syllabus_a11y_scan(&mut tx, scan.id, "failed", 0, Some(msg), now).await?;
         (s, vec![])
     } else {
-        let checked = canvas_a11y::check_content(body_html)
-            .map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?;
+        let checked = match canvas_a11y::check_content(body_html) {
+            Ok(c) => c,
+            Err(u) => {
+                tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+                return Err(crate::routes::accessibility::check_raised(u));
+            }
+        };
         cdb::delete_syllabus_rescannable_issues(&mut tx, scan.id).await?;
         if ga2 && !checked.is_empty() {
             let limit: i64 = canvas_db::settings::get(pool, "a11y_checker_course_issue_limit")

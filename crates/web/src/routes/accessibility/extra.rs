@@ -541,7 +541,7 @@ async fn check_issues_tab(call: &Call, c: &Checked<'_>) -> Result<bool, Fallback
 }
 
 fn legacy_check_html(html: &str) -> Result<Map<String, Value>, Fallback> {
-    let issues = canvas_a11y::check_content(html).map_err(|u| Fallback(u.0))?;
+    let issues = canvas_a11y::check_content(html).map_err(super::check_raised)?;
     let count = issues.len();
     let severity = if count > 30 {
         "high"
@@ -787,7 +787,7 @@ async fn issues_update_action(call: Call, x: Extra) -> Outcome {
         value.as_deref(),
         false,
     )
-    .map_err(|u| Fallback(u.0))?;
+    .map_err(super::fix_failure)?;
     if let Some(err) = outcome.error {
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "error": err })));
     }
