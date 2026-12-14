@@ -60,7 +60,8 @@ old_cm = ContentMigration.create!(context: site_admin, user: importer, root_acco
 
 # Outcomes Service (fakes.py `outcomes.fake.test`). Variants: os (results
 # flag), osalign (alignment-summary flag only), osdown (500s), ospages
-# (two alignment pages), osnone (no provision).
+# (two alignment pages), osnone (no provision), osext (plain external tool
+# assignments: OS alignments without OS results).
 os = {}
 if variant.start_with?("os")
   require "net/http"
@@ -84,7 +85,11 @@ if variant.start_with?("os")
   course.root_outcome_group.add_outcome(o2)
   classic = course.assignments.create!(title: "Classic", points_possible: 3)
   o1.align(classic, course)
-  tool = course.context_external_tools.create!(name: "Quizzes 2", tool_id: "Quizzes 2", consumer_key: "k", shared_secret: "s",
+  # outcome_service_results_to_canvas is locked on, so a quiz_lti assignment
+  # sends results through OS; osext's plain external tool keeps them in
+  # Canvas while OS still reports the external alignments.
+  tool_name = (variant == "osext") ? "Other Tool" : "Quizzes 2"
+  tool = course.context_external_tools.create!(name: tool_name, tool_id: tool_name, consumer_key: "k", shared_secret: "s",
                                                url: "https://quiz.example.com/launch", domain: "quiz.example.com")
   nq = course.assignments.create!(title: "NQ", submission_types: "external_tool", points_possible: 3,
                                   external_tool_tag_attributes: { content: tool, url: tool.url })

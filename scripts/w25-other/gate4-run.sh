@@ -3,5 +3,5 @@
 # the AB queue error, the Quizzes.Next contributing ids and the walk depth.
 d=$(dirname "$0")
 VARIANT=abnoworker "$d/run.sh" ab
-VARIANT=os "$d/run.sh" os
+VARIANT=osext "$d/run.sh" os
 VARIANT=a11y "$d/run.sh" a11y

@@ -36,7 +36,7 @@ use super::ported;
 use crate::AppState;
 use crate::api::Fallback;
 use crate::api::raised::db_err;
-use crate::routes::auth::crypto::{normalize_unique_id_ascii, verify_pseudonym_password};
+use crate::routes::auth::crypto::verify_pseudonym_password;
 use crate::routes::auth::{LoginError, audit_login_registry};
 
 /// Rack hands the whole upload to soap4r; past this, Rails takes it.
@@ -607,7 +607,10 @@ impl Api<'_> {
         // Base64Binary allows invalid UTF-8. It cannot match a Canvas
         // password, but is still a failed attempt for this pseudonym.
         let plain = password.text().unwrap_or_default();
-        let normalized = normalize_unique_id_ascii(login).ok_or(Fallback("respondus non-ASCII login"))?;
+        // `by_unique_id`'s `Pseudonym.normalize`; a prohibited codepoint raises
+        let Ok(normalized) = crate::routes::auth::crypto::normalize_unique_id(login) else {
+            return Ok(Auth::Raised);
+        };
         let Some(ps) = adb::find_pseudonym_for_canvas_login(pool, self.root.id, &normalized).await.map_err(db_err)? else {
             return Ok(Auth::Refused);
         };
