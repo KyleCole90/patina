@@ -826,10 +826,10 @@ pub async fn editor_buttons(
                 form_urlencoded::byte_serialize(tool.name.as_bytes()).collect();
             icon_url = Some(format!("{base_url}/lti/tool_default_icon?name={encoded_name}"));
         }
+        // `Sanitize.clean(markdown.render(tool.description), CanvasSanitize::SANITIZE)`
         let desc = match tool.description.as_deref() {
-            None | Some("") => String::new(),
-            Some(d) if is_plain_paragraph(d) => format!("<p>{d}</p>\n"),
-            Some(_) => return Err(Fallback("editor_button markdown description")),
+            None => String::new(),
+            Some(d) => crate::user_content::sanitize(&redcarpet::render_html(d, " target=\"_blank\""))?,
         };
         let global_tool_id = shard * 10_000_000_000_000 + tool.id;
         let favorite = match &favorite_ids {
@@ -976,12 +976,6 @@ pub(super) async fn top_navigation_tools(
 
 /// Text Redcarpet renders as one bare `<p>` that Sanitize leaves as is:
 /// starts with a letter, then only letters, digits, spaces, commas, periods.
-fn is_plain_paragraph(d: &str) -> bool {
-    d.starts_with(|c: char| c.is_ascii_alphabetic())
-        && !d.ends_with(' ')
-        && d.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ',' | '.'))
-}
-
 /// `ContextExternalTool.visible?(visibility, user, context)`.
 fn tool_visible(visibility: Option<&str>, can_right: &impl Fn(&str) -> bool) -> bool {
     match visibility {

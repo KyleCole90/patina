@@ -11,6 +11,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 base64 = "0.22"
 bcrypt = "0.17"
 canvas-a11y = { path = "../a11y" }
+redcarpet = { path = "../redcarpet" }
 canvas-xmlsec = { path = "../xmlsec" }
 canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
