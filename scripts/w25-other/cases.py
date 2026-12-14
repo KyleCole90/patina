@@ -1,0 +1,112 @@
+"""Gate 1 case sets for w25-other."""
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Case:
+    name: str
+    path: str
+    who: str = None
+    token: str = None
+    method: str = "GET"
+    accept: str = "application/json, text/javascript, */*; q=0.01"
+    headers: dict = field(default_factory=dict)
+    form: dict = None
+    json_body: object = None
+    write: bool = False
+    rows: object = None
+    raw_body: bytes = None
+
+
+HTML = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+SETS = {}
+
+CC = "A8000000-0000-0000-0000-00000000000C"
+PUB = "B1000000-0000-0000-0000-000000000001"
+
+
+def ab(s):
+    """AcademicBenchmark import API (fakes.py); GATE_VARIANT picks the config."""
+    out = []
+    for who in ["sa", "admin", "teacher", None]:
+        out.append(Case(f"available {who}", "/api/v1/global/outcomes_import/available", who))
+    out.append(Case("status old", f"/api/v1/global/outcomes_import/migration_status/{s['old_cm']}", "sa"))
+    out.append(Case("status missing", "/api/v1/global/outcomes_import/migration_status/999999", "sa"))
+    imp = "/api/v1/global/outcomes_import"
+    forms = {
+        "authority": {"guid": CC},
+        "publication": {"guid": PUB},
+        "unknown guid": {"guid": "C9999999-0000-0000-0000-000000000000"},
+        "bad guid": {"guid": "nope"},
+        "no guid": {},
+        "options": {"guid": CC, "calculation_method": "n_mastery", "calculation_int": "0x5",
+                    "mastery_points": " 3 ", "points_possible": "1_0",
+                    "ratings[][description]": "Good", "ratings[][points]": "3"},
+        "sda": {"guid": CC, "calculation_method": "standard_decaying_average", "calculation_int": "65"},
+        "bad method": {"guid": CC, "calculation_method": "median"},
+        "bad int": {"guid": CC, "calculation_method": "decaying_average", "calculation_int": "100"},
+        "int for highest": {"guid": CC, "calculation_method": "highest", "calculation_int": "1"},
+        "bad mastery": {"guid": CC, "mastery_points": "3.5"},
+        "ratings not array": {"guid": CC, "ratings": "x"},
+        "rating no desc": {"guid": CC, "ratings[][points]": "3"},
+        "rating bad points": {"guid": CC, "ratings[][description]": "a", "ratings[][points]": "x"},
+    }
+    for name, form in forms.items():
+        out.append(Case(f"import {name}", imp, "sa", method="POST", form=form, write=True))
+    out.append(Case("import teacher", imp, "teacher", method="POST", form={"guid": CC}, write=True))
+    out.append(Case("import anon", imp, None, method="POST", form={"guid": CC}, write=True))
+    out.append(Case("import json options", imp, "sa", method="POST", write=True,
+                    json_body={"guid": CC, "calculation_method": "decaying_average", "calculation_int": 70,
+                               "mastery_points": 2.9, "ratings": [{"description": "x", "points": 1}]}))
+    return out
+
+
+SETS["ab"] = ab
+
+
+def os_cases(s):
+    """Outcomes Service fakes (fakes.py); GATE_VARIANT picks the config."""
+    out = []
+    if "course" not in s:
+        return out
+    c, st, o1, nq = s["course"], s["student"], s["o1"], s["nq"]
+    base = f"/api/v1/courses/{c}"
+    for who in ["teacher", "student", None]:
+        out.append(Case(f"alignments student {who}", f"{base}/outcome_alignments?student_id={st}", who))
+    out.append(Case("alignments student+asg", f"{base}/outcome_alignments?student_id={st}&assignment_id={nq}", "teacher"))
+    out.append(Case("alignments missing user", f"{base}/outcome_alignments?student_id=999999", "teacher"))
+    out.append(Case("results include outcomes", f"{base}/outcome_results?include[]=outcomes&include[]=outcomes.alignments", "teacher"))
+    out.append(Case("rollups include outcomes", f"{base}/outcome_rollups?include[]=outcomes", "teacher"))
+    out.append(Case("mastery alignment dists", f"{base}/outcome_mastery_distribution?include[]=alignment_distributions", "teacher"))
+    out.append(Case("mastery alignment dists unpublished", f"{base}/outcome_mastery_distribution?include[]=alignment_distributions&show_unpublished_assignments=true", "teacher"))
+    out.append(Case("contributing", f"{base}/outcomes/{o1}/contributing_scores", "teacher"))
+    out.append(Case("contributing unpublished", f"{base}/outcomes/{o1}/contributing_scores?show_unpublished_assignments=true", "teacher"))
+    out.append(Case("contributing o2", f"{base}/outcomes/{s['o2']}/contributing_scores?only_assignment_alignments=true", "teacher"))
+    return out
+
+
+SETS["os"] = os_cases
+
+
+def a11y(s):
+    """Accessibility checks and fix previews on pages deeper than Ruby's stack."""
+    out = []
+    if not s.get("a11y"):
+        return out
+    c, pages = s["a11y"]["course"], s["a11y"]["pages"]
+    for name, pid in pages.items():
+        out.append(Case(f"scan {name}", f"/api/v1/courses/{c}/pages/{pid}/accessibility/scan", "teacher",
+                        method="POST", write=True))
+    for name in [n for n in ["img1011", "img1012"] if n in pages]:
+        depth = int(name[3:])
+        form = {"rule": "img-alt", "content_type": "Page", "content_id": str(pages[name]), "value": "cat",
+                "path": "." + "/div" * depth + "/img"}
+        out.append(Case(f"preview {name}", f"/courses/{c}/accessibility/preview", "teacher", method="POST", form=form))
+        out.append(Case(f"preview whole {name}", f"/courses/{c}/accessibility/preview", "teacher", method="POST",
+                        form={k: v for k, v in form.items() if k != "path"}))
+    out.append(Case("scan logged out", f"/api/v1/courses/{c}/pages/{next(iter(pages.values()))}/accessibility/scan", None,
+                    method="POST", write=True))
+    return out
+
+
+SETS["a11y"] = a11y

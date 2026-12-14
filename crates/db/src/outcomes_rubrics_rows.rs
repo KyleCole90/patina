@@ -1303,17 +1303,7 @@ pub async fn find_course_section(
 }
 
 pub async fn course_has_quiz_lti_assignments(pool: &PgPool, course_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM assignments \
-         WHERE context_type = 'Course' AND context_id = $1 \
-           AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating', 'migrating') \
-           AND submission_types = 'external_tool' \
-           AND (external_tool_tag_attributes IS NOT NULL OR EXISTS(SELECT 1 FROM content_tags ct WHERE ct.content_id = assignments.id AND ct.content_type = 'Assignment' AND ct.tag_type = 'external_tool' AND ct.url LIKE '%quizzes-lti%')))",
-    )
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
-    .or_else(|_| Ok(false))
+    Ok(!quiz_lti_assignments(pool, course_id, None).await?.is_empty())
 }
 
 /// Polymorphic page URLs use WikiPage#to_param, the page slug.
@@ -2269,6 +2259,100 @@ pub async fn rubric_learning_outcome_ids_from_results(
          WHERE ra.rubric_id = $1 AND lor.workflow_state <> 'deleted'",
     )
     .bind(rubric_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `AcademicBenchmark.queue_migration_for`'s `cm.save!`: a site admin
+/// migration with `root_account_id = 0` and no `migration_type` column.
+pub async fn insert_global_migration(
+    pool: &PgPool,
+    site_admin_id: i64,
+    user_id: i64,
+    settings: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.content_migrations
+            (context_id, context_type, user_id, workflow_state, migration_settings, root_account_id, created_at, updated_at)
+         VALUES ($1, 'Account', $2, 'created', $3, 0, $4, $4) RETURNING id",
+    )
+    .bind(site_admin_id)
+    .bind(user_id)
+    .bind(settings)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_uuid(pool: &PgPool, course_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn user_uuid(pool: &PgPool, user_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// `ContentTag.active.where(context: course).learning_outcome_links.pluck(:content_id)`.
+pub async fn course_outcome_link_ids(pool: &PgPool, course_id: i64, not_deleted: bool) -> Result<Vec<i64>, Error> {
+    // `ContentTag.active` is `workflow_state = 'active'`; `not_deleted` is `<> 'deleted'`
+    let state = if not_deleted { "workflow_state <> 'deleted'" } else { "workflow_state = 'active'" };
+    sqlx::query_scalar(&format!(
+        "SELECT content_id FROM public.content_tags
+         WHERE context_type = 'Course' AND context_id = $1 AND {state}
+           AND tag_type = 'learning_outcome_association' AND associated_asset_type = 'LearningOutcomeGroup'
+           AND content_type = 'LearningOutcome'
+         ORDER BY id"
+    ))
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Assignment.active.where(context: course, submission_types: "external_tool").pluck(:id)`.
+pub async fn active_external_tool_assignment_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+           AND submission_types = 'external_tool'
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(FromRow, Clone)]
+pub struct QuizLtiAssignment {
+    pub id: i64,
+    pub title: Option<String>,
+    pub submission_types: Option<String>,
+}
+
+/// `Assignment.active.where(context: course).quiz_lti` (one id when `only`).
+pub async fn quiz_lti_assignments(pool: &PgPool, course_id: i64, only: Option<i64>) -> Result<Vec<QuizLtiAssignment>, Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.title, a.submission_types FROM public.assignments a
+         WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
+           AND a.submission_types = 'external_tool'
+           AND EXISTS (SELECT 1 FROM public.content_tags ct
+                       WHERE ct.context_id = a.id AND ct.context_type = 'Assignment'
+                         AND ct.content_type = 'ContextExternalTool'
+                         AND EXISTS (SELECT 1 FROM public.context_external_tools t
+                                     WHERE t.id = ct.content_id AND t.tool_id = 'Quizzes 2'))
+           AND ($2::bigint IS NULL OR a.id = $2)
+         ORDER BY a.id",
+    )
+    .bind(course_id)
+    .bind(only)
     .fetch_all(pool)
     .await
 }

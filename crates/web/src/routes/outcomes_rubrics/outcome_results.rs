@@ -1493,7 +1493,7 @@ async fn build_linked_collections(
                 }
 
                 // Build alignment_asset_string_map per outcome (published assignments only)
-                let align_map = outcome_assignment_asset_strings(pool, &perm, setup.course.id, setup.course.root_account_id, &oids).await?;
+                let align_map = outcome_assignment_asset_strings(call, pool, &perm, setup.course.id, setup.course.root_account_id, &oids).await?;
                 let mut o_to_g: HashMap<i64, i64> = HashMap::new();
                 for l in &setup.outcome_links {
                     if let (Some(oid), Some(gid)) = (l.content_id, l.associated_asset_id) {
@@ -1642,39 +1642,45 @@ async fn build_linked_collections(
     Ok(Value::Object(linked))
 }
 
+/// `find_all_outcome_alignments` per outcome, kept to published assignments,
+/// as asset strings. `.uniq` keys on the alignment type, so one assignment
+/// both directly and externally aligned is listed twice.
 async fn outcome_assignment_asset_strings(
+    call: &Call,
     pool: &canvas_db::PgPool,
     perm: &Perm<'_>,
     course_id: i64,
     root_account_id: i64,
     outcome_ids: &[i64],
 ) -> Result<HashMap<i64, Vec<String>>, Fallback> {
-    if perm
-        .account_feature_enabled(
-            root_account_id,
-            "outcome_alignment_summary_with_new_quizzes",
-        )
+    let external = if perm
+        .account_feature_enabled(root_account_id, "outcome_alignment_summary_with_new_quizzes")
         .await?
-        && db::course_has_quiz_lti_assignments(pool, course_id).await?
     {
-        return Err(Fallback("external new quiz outcome alignments"));
-    }
+        let now = call.ctx.clock.now_naive();
+        super::outcomes_service::active_os_alignments(pool, course_id, root_account_id, now, call.ctx.app.test_mode).await?
+    } else {
+        Vec::new()
+    };
     let tags = db::direct_outcome_alignments(pool, course_id, outcome_ids).await?;
-    let direct_aids: Vec<i64> = tags
+    let mut aids: Vec<i64> = tags
         .iter()
         .filter(|t| t.content_type.as_deref() == Some("Assignment"))
         .filter_map(|t| t.content_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
         .collect();
-    let assigns = db::assignments_by_ids(pool, &direct_aids).await?;
+    for &oid in outcome_ids {
+        aids.extend(super::outcomes_service::external_quiz_ids(&external, oid));
+    }
+    aids.sort_unstable();
+    aids.dedup();
+    let assigns = db::assignments_by_ids(pool, &aids).await?;
     let assign_map: HashMap<i64, AssignmentBriefRow> =
         assigns.into_iter().map(|a| (a.id, a)).collect();
 
     let mut out: HashMap<i64, Vec<String>> = HashMap::new();
     for &oid in outcome_ids {
-        let mut seen: HashSet<i64> = HashSet::new();
         let mut list: Vec<String> = Vec::new();
+        let mut seen: HashSet<i64> = HashSet::new();
         let mut bank_ids: Vec<i64> = Vec::new();
         for t in tags.iter().filter(|t| t.learning_outcome_id == Some(oid)) {
             if t.content_type.as_deref() == Some("Assignment") {
@@ -1692,11 +1698,24 @@ async fn outcome_assignment_asset_strings(
             }
         }
         if !bank_ids.is_empty() {
+            let mut seen: HashSet<i64> = HashSet::new();
             let indirect = db::indirect_quiz_assignments_for_banks(pool, course_id, &bank_ids).await?;
             for a in indirect {
                 if a.workflow_state != "unpublished" && seen.insert(a.id) {
                     list.push(format!("assignment_{}", a.id));
                 }
+            }
+        }
+        // `Assignment.active.where(context:, id: ids)`
+        let mut quiz_ids = super::outcomes_service::external_quiz_ids(&external, oid);
+        quiz_ids.sort_unstable();
+        for id in quiz_ids {
+            if let Some(a) = assign_map.get(&id)
+                && a.context_id == course_id
+                && a.workflow_state != "deleted"
+                && a.workflow_state != "unpublished"
+            {
+                list.push(format!("assignment_{}", a.id));
             }
         }
         out.insert(oid, list);
@@ -2589,16 +2608,19 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
             &OutcomesRubricsScope::default(),
         )
         .await?;
-        if perm
+        let external = if perm
             .account_feature_enabled(
                 setup.course.root_account_id,
                 "outcome_alignment_summary_with_new_quizzes",
             )
             .await?
-            && db::course_has_quiz_lti_assignments(pool, setup.course.id).await?
         {
-            return Err(Fallback("external new quiz outcome alignments"));
-        }
+            let now = call.ctx.clock.now_naive();
+            let (course_id, root_id) = (setup.course.id, setup.course.root_account_id);
+            super::outcomes_service::active_os_alignments(pool, course_id, root_id, now, call.ctx.app.test_mode).await?
+        } else {
+            Vec::new()
+        };
 
         let only_assign = call.params.boolean("only_assignment_alignments");
         let show_unpublished = call.params.boolean("show_unpublished_assignments");
@@ -2617,6 +2639,9 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
                 }
                 _ => {}
             }
+        }
+        for o in &setup.outcomes {
+            assign_ids.extend(super::outcomes_service::external_quiz_ids(&external, o.id));
         }
         let assigns: HashMap<i64, AssignmentBriefRow> = db::assignments_by_ids(pool, &assign_ids)
             .await?
@@ -2707,6 +2732,28 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
                             content_id: a.id,
                         });
                     }
+                }
+            }
+
+            // `find_external_quiz_alignments`: `Assignment.active.where(context:, id:)`
+            let mut quiz_ids = super::outcomes_service::external_quiz_ids(&external, outcome.id);
+            quiz_ids.sort_unstable();
+            for id in quiz_ids {
+                let Some(a) = assigns.get(&id) else { continue };
+                if a.context_id != setup.course.id || a.workflow_state == "deleted" {
+                    continue;
+                }
+                if !show_unpublished && a.workflow_state == "unpublished" {
+                    continue;
+                }
+                let pid = format!("E_{id}");
+                if seen_keys.insert((pid.clone(), "Assignment", id)) {
+                    alignments.push(AlignMeta {
+                        prefixed_id: pid,
+                        tag_id: None,
+                        content_type: "Assignment",
+                        content_id: id,
+                    });
                 }
             }
 
@@ -2822,6 +2869,17 @@ async fn contributing_scores_action(
     let show_unpublished = call.params.boolean("show_unpublished_assignments");
 
     let direct_tags = db::direct_outcome_alignments(pool, setup.course.id, &[outcome.id]).await?;
+    let perm = Perm::load(&call, scope_for_context(&setup.ctx, setup.me), &OutcomesRubricsScope::default()).await?;
+    let external = if perm
+        .account_feature_enabled(setup.course.root_account_id, "outcome_alignment_summary_with_new_quizzes")
+        .await?
+    {
+        let now = call.ctx.clock.now_naive();
+        let (course_id, root_id) = (setup.course.id, setup.course.root_account_id);
+        super::outcomes_service::active_os_alignments(pool, course_id, root_id, now, call.ctx.app.test_mode).await?
+    } else {
+        Vec::new()
+    };
     let mut bank_ids = Vec::new();
     let mut assign_ids = Vec::new();
     for t in &direct_tags {
@@ -2925,6 +2983,25 @@ async fn contributing_scores_action(
         }
         alignments.push(AlignEntry {
             prefixed_id: format!("I_{}", a.id),
+            tag_id: None,
+            content_type: "Assignment".into(),
+            content_id: a.id,
+            name: a.title.clone().unwrap_or_default(),
+            html_url: format!("{}/courses/{}/assignments/{}", call.origin, a.context_id, a.id),
+        });
+    }
+    // `find_external_quiz_alignments`: `Assignment.active.where(context:, id:)`
+    let mut external_assigns = db::assignments_by_ids(pool, &super::outcomes_service::external_quiz_ids(&external, outcome.id)).await?;
+    external_assigns.sort_by_key(|a| a.id);
+    for a in external_assigns {
+        if a.context_id != setup.course.id || a.workflow_state == "deleted" {
+            continue;
+        }
+        if !show_unpublished && a.workflow_state == "unpublished" {
+            continue;
+        }
+        alignments.push(AlignEntry {
+            prefixed_id: format!("E_{}", a.id),
             tag_id: None,
             content_type: "Assignment".into(),
             content_id: a.id,

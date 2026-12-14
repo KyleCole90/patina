@@ -398,7 +398,16 @@ pub(super) async fn serialize_content_migrations_core(
         obj.insert("started_at".into(), iso8601_opt(m.started_at));
         obj.insert("finished_at".into(), iso8601_opt(m.finished_at));
         let mtype_str = m.migration_type.clone().or_else(|| {
-            ms.and_then(|v| v.get("migration_type").and_then(|s| s.as_str()).map(str::to_string))
+            // `migration_settings["migration_type"]`: a plain Hash saved with
+            // symbol keys misses, so only string keys count.
+            ms.and_then(|v| v.as_hash())
+                .and_then(|h| {
+                    h.iter().find_map(|(k, v)| match k {
+                        YVal::Str(k) if k == "migration_type" => v.as_str(),
+                        _ => None,
+                    })
+                })
+                .map(str::to_string)
         });
         obj.insert("migration_type".into(), json!(mtype_str));
         obj.insert("created_at".into(), json!(iso8601(m.created_at)));

@@ -1024,10 +1024,84 @@ pub(crate) async fn queue_migration(
     plugin: Option<MigrationPluginDef>,
     root_account_settings: Option<&str>,
 ) -> Result<(), Fallback> {
+    let ms = yaml_hash_entries(cm.migration_settings.as_deref());
+    let plugin = plugin.map(|p| QueuePlugin {
+        worker: Worker::Class(p.worker_class.to_string()),
+        skip_conversion_step: p.skip_conversion_step,
+    });
+    // only a `Worker::Nil` raises
+    let _ = queue_migration_core(pool, now, cm, ms, plugin, root_account_settings).await?;
+    Ok(())
+}
+
+/// `plugin.settings["worker"]` resolved by `Canvas::Migration::Worker.const_get`.
+pub(crate) enum Worker {
+    Class(String),
+    /// `NameError`: the migration fails with "doesn't have a worker".
+    Unknown,
+    /// `const_get(nil)`: a `TypeError` escapes `queue_migration`.
+    Nil,
+}
+
+impl Worker {
+    pub(crate) fn from_setting(name: Option<&str>) -> Worker {
+        match name {
+            None => Worker::Nil,
+            // `Canvas::Migration::Worker::CCWorker` is an alias, so YAML
+            // dumps the real class name.
+            Some("CCWorker") => Worker::Class("CC::Importer::CCWorker".into()),
+            Some(n @ ("CourseCopyWorker" | "ZipFileWorker" | "QtiWorker")) => {
+                Worker::Class(format!("Canvas::Migration::Worker::{n}"))
+            }
+            Some(_) => Worker::Unknown,
+        }
+    }
+}
+
+pub(crate) struct QueuePlugin {
+    pub worker: Worker,
+    pub skip_conversion_step: bool,
+}
+
+/// `ContentMigration#queue_migration` for a migration whose plugin settings
+/// come from its `PluginSetting` (AcademicBenchmark), with the settings it
+/// was saved with. `Ok(Err(message))` is the `TypeError` a nil worker raises.
+pub(crate) async fn queue_migration_with_settings(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    cm: &mut ContentMigrationRow,
+    ms: Vec<(RubyValue, RubyValue)>,
+    worker: Option<&str>,
+    root_account_settings: Option<&str>,
+) -> Result<Result<(), String>, Fallback> {
+    let plugin = QueuePlugin { worker: Worker::from_setting(worker), skip_conversion_step: false };
+    queue_migration_core(pool, now, cm, ms, Some(plugin), root_account_settings).await
+}
+
+/// `migration_settings` as Rails saves them; a `!ruby/class` value needs the
+/// Ruby value encoder.
+fn encode_settings(ms: Vec<(RubyValue, RubyValue)>) -> String {
+    if ms.iter().any(|(_, v)| matches!(v, RubyValue::Class(_))) {
+        let entries = ms
+            .into_iter()
+            .map(|(k, v)| (if let RubyValue::Symbol(s) = k { RubyValue::Str(s) } else { k }, v))
+            .collect();
+        return canvas_core::yaml::encode_ruby(&RubyValue::HashWithIndifferentAccess(entries));
+    }
+    encode_hwia(ms)
+}
+
+async fn queue_migration_core(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    cm: &mut ContentMigrationRow,
+    mut ms: Vec<(RubyValue, RubyValue)>,
+    plugin: Option<QueuePlugin>,
+    root_account_settings: Option<&str>,
+) -> Result<Result<(), String>, Fallback> {
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
 
-    let mut ms = yaml_hash_entries(cm.migration_settings.as_deref());
     let skip_job_progress = ruby_truthy(hash_get(&ms, "skip_job_progress"));
 
     let mut progress_row = None;
@@ -1064,7 +1138,7 @@ pub(crate) async fn queue_migration(
             let cutoff = now - TimeDelta::hours(block_hours);
             if db::has_blocking_migration(pool, ct, cm.context_id, cm.id, cutoff).await? {
                 cm.workflow_state = "queued".into();
-                let ms_yaml = encode_hwia(ms);
+                let ms_yaml = encode_settings(ms);
                 *cm = db::update_content_migration(
                     pool,
                     cm.id,
@@ -1105,7 +1179,7 @@ pub(crate) async fn queue_migration(
                 if let (Some(p), Some(jid)) = (progress_row, enq.id()) {
                     db::set_progress_delayed_job_id(pool, p.id, jid, now).await?;
                 }
-                return Ok(());
+                return Ok(Ok(()));
             }
         }
     }
@@ -1180,7 +1254,7 @@ pub(crate) async fn queue_migration(
     let Some(plugin) = plugin else {
         let message = format!("No migration plugin of type {mtype} found.");
         hash_set_str(&mut ms, "last_error", RubyValue::Str(message));
-        let ms_yaml = encode_hwia(ms);
+        let ms_yaml = encode_settings(ms);
         cm.workflow_state = "failed".into();
         *cm = db::update_content_migration(
             pool,
@@ -1195,10 +1269,38 @@ pub(crate) async fn queue_migration(
             now,
         )
         .await?;
-        return Ok(());
+        return Ok(Ok(()));
     };
-    let ms_yaml = encode_hwia(ms);
     let ready_to_import = cm.workflow_state == "exported" && !plugin.skip_conversion_step;
+    let worker_class = match (&plugin.worker, ready_to_import) {
+        (_, true) => String::new(),
+        (Worker::Class(c), false) => c.clone(),
+        (Worker::Nil, false) => return Ok(Err("no implicit conversion of nil into String".into())),
+        (Worker::Unknown, false) => {
+            let message = format!("The migration plugin {mtype} doesn't have a worker.");
+            hash_set_str(&mut ms, "last_error", RubyValue::Str(message));
+            let ms_yaml = encode_settings(ms);
+            cm.workflow_state = "failed".into();
+            if cm.finished_at.is_none() {
+                cm.finished_at = Some(now);
+            }
+            *cm = db::update_content_migration(
+                pool,
+                cm.id,
+                &cm.workflow_state,
+                Some(&ms_yaml),
+                cm.started_at,
+                cm.finished_at,
+                cm.source_course_id,
+                cm.attachment_id,
+                cm.progress,
+                now,
+            )
+            .await?;
+            return Ok(Ok(()));
+        }
+    };
+    let ms_yaml = encode_settings(ms);
 
     if ready_to_import {
         cm.workflow_state = "importing".into();
@@ -1245,7 +1347,7 @@ pub(crate) async fn queue_migration(
         )
         .await?;
         let job = RubyJob::MigrationWorker {
-            class: plugin.worker_class.into(),
+            class: worker_class,
             migration_id: cm.id,
         };
         let mut conn = pool.acquire().await?;
@@ -1254,7 +1356,7 @@ pub(crate) async fn queue_migration(
             .map_err(Fallback::after_write)?;
     }
 
-    Ok(())
+    Ok(Ok(()))
 }
 
 fn default_migration_n_strand(

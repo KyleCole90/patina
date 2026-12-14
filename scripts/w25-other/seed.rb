@@ -1,0 +1,133 @@
+# frozen_string_literal: true
+
+# Seeds canvas_test_<SLOT> for w25-other gate 1 cases. GATE_VARIANT picks
+# the external-service configuration (see `variant` below).
+require "json"
+
+conn = ActiveRecord::Base.connection
+tables = conn.tables - %w[schema_migrations ar_internal_metadata switchman_shards]
+non_empty = tables.select { |t| conn.select_value("SELECT 1 FROM #{conn.quote_table_name(t)} LIMIT 1") }
+conn.execute("TRUNCATE #{non_empty.map { |t| conn.quote_table_name(t) }.join(", ")} RESTART IDENTITY CASCADE") unless non_empty.empty?
+Rails.cache.clear
+Account.clear_special_account_cache!(force: true)
+Setting.reset_cache!
+RequestStore.clear!
+
+variant = ENV.fetch("GATE_VARIANT", "")
+root = Account.default(force_create: true)
+site_admin = Account.site_admin(force_create: true)
+root.update!(default_time_zone: "UTC")
+Account.clear_special_account_cache!(force: true)
+
+def make_user(root, name)
+  u = User.create!(name:, workflow_state: "registered")
+  p = u.pseudonyms.create!(account: root, unique_id: "#{name.downcase.tr(" ", ".")}@example.com", password: "password123", password_confirmation: "password123")
+  u.communication_channels.create!(path: p.unique_id, path_type: "email", workflow_state: "active")
+  [u, p]
+end
+
+sa, sa_p = make_user(root, "Site Admin")
+site_admin.account_users.create!(user: sa)
+admin, admin_p = make_user(root, "Admin One")
+root.account_users.create!(user: admin)
+teacher, teacher_p = make_user(root, "Teacher One")
+importer, = make_user(root, "AB Importer")
+site_admin.account_users.create!(user: importer)
+plain, = make_user(root, "No Rights")
+
+# AcademicBenchmark (fakes.py: partner key `abkey`)
+ab = { partner_id: "abid", partner_key: "abkey" }
+ab[:partner_id] = "ab500" if variant == "ab500"
+ab[:partner_id] = "abnull" if variant == "abnull"
+ab[:partner_key] = "wrong" if variant == "abbadsig"
+ab[:partner_key] = "" if variant == "abnokey"
+unless variant == "abnone"
+  ps = PluginSetting.new(name: "academic_benchmark_importer")
+  ps.posted_settings = ab
+  ps.disabled = true if variant == "abdisabled"
+  ps.save!
+  if variant == "abnoworker"
+    conn.execute("UPDATE public.plugin_settings SET settings = #{conn.quote({ partner_id: "abid", partner_key: "abkey" }.with_indifferent_access.to_yaml)} WHERE id = #{ps.id}")
+  end
+  if variant == "absymbols"
+    conn.execute("UPDATE public.plugin_settings SET settings = #{conn.quote({ partner_id: "abid", partner_key: "abkey", worker: "CCWorker" }.to_yaml)} WHERE id = #{ps.id}")
+  end
+end
+uid = { "abnouser" => nil, "abbaduser" => "999999", "abnoright" => plain.id.to_s, "abjunkuser" => "x#{importer.id}" }.fetch(variant, importer.id.to_s)
+Setting.set("academic_benchmark_migration_user_id", uid) if uid
+old_cm = ContentMigration.create!(context: site_admin, user: importer, root_account_id: 0, workflow_state: "imported",
+                                  migration_settings: { migration_type: "academic_benchmark_importer" })
+
+# Outcomes Service (fakes.py `outcomes.fake.test`). Variants: os (results
+# flag), osalign (alignment-summary flag only), osdown (500s), ospages
+# (two alignment pages), osnone (no provision).
+os = {}
+if variant.start_with?("os")
+  require "net/http"
+  unless variant == "osnone"
+    root.settings[:provision] = { "outcomes" => { consumer_key: "ck", jwt_secret: "secret", domain: "outcomes.fake.test" } }
+    root.save!
+  end
+  if variant == "osalign" || variant == "ospages"
+    root.enable_feature!(:outcome_alignment_summary_with_new_quizzes)
+  else
+    root.enable_feature!(:outcome_service_results_to_canvas)
+    root.enable_feature!(:outcome_alignment_summary_with_new_quizzes)
+  end
+  course = Course.create!(account: root, name: "OS Course", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  student, student_p = make_user(root, "Student One")
+  course.enroll_student(student, enrollment_state: "active")
+  o1 = LearningOutcome.create!(context: course, short_description: "O1", title: "O1")
+  o2 = LearningOutcome.create!(context: course, short_description: "O2", title: "O2")
+  course.root_outcome_group.add_outcome(o1)
+  course.root_outcome_group.add_outcome(o2)
+  classic = course.assignments.create!(title: "Classic", points_possible: 3)
+  o1.align(classic, course)
+  tool = course.context_external_tools.create!(name: "Quizzes 2", tool_id: "Quizzes 2", consumer_key: "k", shared_secret: "s",
+                                               url: "https://quiz.example.com/launch", domain: "quiz.example.com")
+  nq = course.assignments.create!(title: "NQ", submission_types: "external_tool", points_possible: 3,
+                                  external_tool_tag_attributes: { content: tool, url: tool.url })
+  nq2 = course.assignments.create!(title: "NQ2", submission_types: "external_tool", points_possible: 3,
+                                   external_tool_tag_attributes: { content: tool, url: tool.url })
+  nq3 = course.assignments.create!(title: "NQ unpublished", submission_types: "external_tool", workflow_state: "unpublished",
+                                   external_tool_tag_attributes: { content: tool, url: tool.url })
+  aq = ->(id, artifact, type = "quizzes.quiz") { { artifact_type: type, artifact_id: artifact, associated_asset_type: "canvas.assignment.quizzes", associated_asset_id: id&.to_s } }
+  state = {
+    outcomes: [
+      { external_id: o1.id.to_s, alignments: [aq.(nq.id, "art1"), aq.(nil, "art2"), aq.(999_999, "art3"), aq.(nq3.id, "art4"), aq.(classic.id, "art5")] },
+      { external_id: o2.id.to_s, alignments: [aq.(nq2.id, "item9", "quizzes.item")] },
+      { external_id: o2.id, alignments: [aq.(nq.id, "artx")] },
+    ],
+    results: [
+      { external_outcome_id: o1.id, associated_asset_id: nq2.id.to_s, artifact_id: "art2", artifact_type: "quizzes.quiz",
+        user_uuid: student.uuid, points: 2, points_possible: 3, submitted_at: "2026-05-01T00:00:00Z",
+        attempts: [{ submitted_at: "2026-05-01T00:00:00Z", metadata: { question_metadata: [{ quiz_item_id: "qi9", points: 1 }] } }] },
+      { external_outcome_id: o2.id, associated_asset_id: nq.id.to_s, artifact_id: "artz", artifact_type: "quizzes.quiz",
+        user_uuid: student.uuid, points: 1, points_possible: 3, submitted_at: "2026-05-02T00:00:00Z",
+        attempts: [{ created_at: "2026-05-02T00:00:00Z", metadata: "{\"quiz_metadata\":{}}" }] },
+    ],
+    alignments_pages: variant == "ospages" ? 2 : 1,
+    status: variant == "osdown" ? 500 : 200,
+  }
+  Net::HTTP.post(URI("http://outcomes.fake.test/__state"), state.to_json, "Content-Type" => "application/json")
+  os = { course: course.id, student: student.id, student_p: student_p.id, o1: o1.id, o2: o2.id, nq: nq.id, classic: classic.id }
+end
+
+# Accessibility checker past Ruby's stack: walk_dom_tree overflows with an
+# img leaf deeper than ~1005 divs, the fix preview's traverse past 1011.
+a11y = {}
+if variant.start_with?("a11y")
+  root.enable_feature!(:a11y_checker_ga1)
+  course = Course.create!(account: root, name: "A11y", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  deep = ->(n, leaf) { ("<div>" * n) + leaf + ("</div>" * n) }
+  pages = { "img1004" => deep[1004, "<img src=a.png>"], "img1006" => deep[1006, "<img src=a.png>"],
+            "txt1010" => deep[1010, "x"], "txt1011" => deep[1011, "x"],
+            "img1011" => deep[1011, "<img src=a.png>"], "img1012" => deep[1012, "<img src=a.png>"] }
+  pages = (990..1003).to_h { |n| ["img#{n}", deep[n, "<img src=a.png>"]] } if variant == "a11yimg"
+  a11y = { course: course.id, pages: pages.to_h { |k, body| [k, course.wiki_pages.create!(title: k, body:).id] } }
+end
+
+puts({ root: root.id, site_admin: site_admin.id, sa: sa.id, sa_p: sa_p.id, admin_p: admin_p.id,
+       teacher_p: teacher_p.id, importer: importer.id, old_cm: old_cm.id, a11y:, **os }.to_json)

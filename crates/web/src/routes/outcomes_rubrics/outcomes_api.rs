@@ -523,6 +523,10 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
 }
 
 async fn alignments_action(call: Call, raw_course_id: String) -> Outcome {
+    // ApplicationController's `before_action :require_user`
+    if call.ctx.login.is_none() {
+        return Ok(call.error(ApiError::Unauthenticated));
+    }
     let ctx = match load_context(&call, ScopeKind::Course, Some(&raw_course_id)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -610,23 +614,6 @@ async fn alignments_action(call: Call, raw_course_id: String) -> Outcome {
         }
     }
 
-    // Validate student exists (Rails `User.find(student_id)` inside `find_outcomes_service_assignment_alignments`)
-    if !db::user_exists(pool, student_id).await? {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": format!("Couldn't find User with 'id'={student_id}") }),
-        )));
-    }
-
-    // Check Outcomes Service quiz_lti assignments
-    if perm
-        .account_feature_enabled(course.root_account_id, "outcome_service_results_to_canvas")
-        .await?
-        && db::course_has_quiz_lti_assignments(pool, course.id).await?
-    {
-        return Err(Fallback("outcomes_service assignment alignments"));
-    }
-
     let assignment_filter = if has_assignment {
         let aid = api::paginate::ruby_to_i(call.params.get("assignment_id").unwrap_or(""));
         if aid > 0 {
@@ -688,6 +675,19 @@ async fn alignments_action(call: Call, raw_course_id: String) -> Outcome {
         }
     }
 
+    // `find_outcomes_service_assignment_alignments`: `User.find(student_id)` first
+    let Some(student_uuid) = db::user_exists(pool, student_id)
+        .await?
+        .then_some(())
+        .map(|()| db::user_uuid(pool, student_id))
+    else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": format!("Couldn't find User with 'id'={student_id}") }),
+        )));
+    };
+    let student_uuid = student_uuid.await?.unwrap_or_default();
+
     if assignment_filter.is_none() {
         let la_rows = db::student_live_assessment_alignments(pool, course.id, student_id).await?;
         for r in la_rows {
@@ -700,5 +700,116 @@ async fn alignments_action(call: Call, raw_course_id: String) -> Outcome {
         }
     }
 
+    if perm.course_feature_enabled(course.id, "outcome_service_results_to_canvas").await? {
+        out.extend(os_assignment_alignments(&call, course.id, course.root_account_id, &student_uuid, assignment_filter).await?);
+    }
     Ok(call.json(Value::Array(out)))
+}
+
+/// `find_outcomes_service_assignment_alignments` where the course has the
+/// `outcome_service_results_to_canvas` feature (else both requests are nil).
+async fn os_assignment_alignments(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    student_uuid: &str,
+    assignment_filter: Option<i64>,
+) -> Result<Vec<Value>, Fallback> {
+    use super::outcomes_service as os;
+    let pool = call.ctx.app.db.default_pool();
+    let outcome_ids = db::course_outcome_link_ids(pool, course_id, false).await?;
+    let assignments = db::quiz_lti_assignments(pool, course_id, assignment_filter).await?;
+    let Some(provision) = os::Provision::for_account(pool, root_account_id).await? else {
+        return Ok(Vec::new());
+    };
+    let client = os::Client {
+        provision: &provision,
+        context_id: course_id,
+        now: call.ctx.clock.now_naive(),
+        test_mode: call.ctx.app.test_mode,
+    };
+    let join = |ids: &mut dyn Iterator<Item = i64>| ids.map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let outcome_list = join(&mut outcome_ids.iter().copied());
+    let course_uuid = db::course_uuid(pool, course_id).await?.unwrap_or_default();
+    let alignments = os::outcome_alignments(
+        &client,
+        &course_uuid,
+        &outcome_list,
+        vec![("includes".into(), json!("alignments")), ("list_groups".into(), json!(false))],
+    )
+    .await?;
+    let asg_list = join(&mut assignments.iter().map(|a| a.id));
+    let results = os::lmgb_results(&client, &asg_list, &outcome_list, student_uuid).await?;
+
+    // composite `outcomeId_artifactId_artifactType` keys from each result's latest attempt
+    let key_s = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    let mut from_results: HashMap<String, Value> = HashMap::new();
+    for r in results.iter().flatten() {
+        if r.get("associated_asset_id").is_none_or(Value::is_null) {
+            continue;
+        }
+        let Some(Value::Array(attempts)) = r.get("attempts") else { continue };
+        // `max_by { |a| a[:submitted_at] || a[:created_at] }` (the first maximum)
+        let stamp = |a: &Value| key_s(a.get("submitted_at").filter(|v| !v.is_null()).or(a.get("created_at")));
+        let Some(attempt) = attempts.iter().reduce(|best, a| if stamp(a) > stamp(best) { a } else { best }) else {
+            continue;
+        };
+        let meta = attempt.get("metadata");
+        if meta.is_none_or(|m| m.is_null() || m.as_object().is_some_and(|o| o.is_empty()) || m.as_str() == Some("")) {
+            continue;
+        }
+        let oid = key_s(r.get("external_outcome_id"));
+        from_results.insert(format!("{oid}_{}_{}", key_s(r.get("artifact_id")), key_s(r.get("artifact_type"))), r.clone());
+        if let Some(Value::Array(questions)) = meta.and_then(|m| m.get("question_metadata")) {
+            for q in questions {
+                from_results.insert(format!("{oid}_{}_quizzes.item", key_s(q.get("quiz_item_id"))), r.clone());
+            }
+        }
+    }
+    let find = |id: &Value| {
+        let n = match id {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        };
+        n.and_then(|n| assignments.iter().find(|a| a.id == n))
+    };
+    let add = |a: &db::QuizLtiAssignment, outcome: &Value, asset: &Value| {
+        json!({
+            "learning_outcome_id": outcome,
+            "title": a.title,
+            "assignment_id": asset,
+            "submission_types": a.submission_types,
+            "url": format!("{}/courses/{course_id}/assignments/{}", call.origin, key_s(Some(asset))),
+        })
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for o in alignments.iter().flatten() {
+        let Some(Value::Array(list)) = o.get("alignments") else { continue };
+        let outcome = o.get("external_id").cloned().unwrap_or(Value::Null);
+        for a in list {
+            let asset = a.get("associated_asset_id").cloned().unwrap_or(Value::Null);
+            let row = if asset.is_null() && !from_results.is_empty() {
+                let k = format!("{}_{}_{}", key_s(Some(&outcome)), key_s(a.get("artifact_id")), key_s(a.get("artifact_type")));
+                let Some(r) = from_results.get(&k) else { continue };
+                let asset = r.get("associated_asset_id").cloned().unwrap_or(Value::Null);
+                let Some(found) = find(&asset) else {
+                    return Err(Fallback::nil_method("title"));
+                };
+                add(found, &outcome, &asset)
+            } else {
+                let Some(found) = find(&asset) else { continue };
+                add(found, &outcome, &asset)
+            };
+            // `.uniq`
+            if !out.contains(&row) {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
 }
