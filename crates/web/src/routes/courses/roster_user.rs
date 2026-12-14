@@ -108,26 +108,53 @@ struct UserRights {
     root_manage_site_settings: bool,
     site_admin_logins: bool,
     root_subset: bool,
+    reset_mfa: bool,
+    /// `User#can_masquerade?`'s permission checks on the root account
+    root_masq_subset: bool,
+    login_perms: Vec<crate::routes::users::show_page::LoginPerms>,
 }
 
-async fn user_rights(req: &Req, shell: &Shell, ctx: &CourseShell, target: i64) -> Result<UserRights, Fallback> {
+async fn user_rights(
+    req: &Req,
+    shell: &Shell,
+    ctx: &CourseShell,
+    target: i64,
+    logins: &[cdb::LoginPseudonymRow],
+) -> Result<UserRights, Fallback> {
     let cid = ctx.course.id;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
+    let mut accounts = vec![
+        AccountId(shell.root.id),
+        AccountId(shell.site_admin),
+        AccountId(ctx.course.root_account_id),
+        AccountId(ctx.course.account_id),
+    ];
+    let mut login_acct_ids: Vec<i64> = logins.iter().map(|p| p.account_id).collect();
+    login_acct_ids.sort_unstable();
+    login_acct_ids.dedup();
+    accounts.extend(login_acct_ids.iter().copied().map(AccountId));
+    accounts.sort_unstable_by_key(|a| a.0);
+    accounts.dedup();
     let facts = load(
         pool,
         &Scope {
             users: vec![UserId(me), UserId(target)],
-            accounts: vec![
-                AccountId(shell.root.id),
-                AccountId(shell.site_admin),
-                AccountId(ctx.course.root_account_id),
-                AccountId(ctx.course.account_id),
-            ],
+            accounts,
             courses: vec![CourseId(cid)],
         },
     )
     .await?;
+    let login_accts: std::collections::HashMap<i64, sdb::ShowLoginAccount> = sdb::show_login_accounts(pool, &login_acct_ids)
+        .await?
+        .into_iter()
+        .map(|a| (a.id, a))
+        .collect();
+    let mut provider_ids: Vec<i64> = logins.iter().filter_map(|p| p.authentication_provider_id).collect();
+    provider_ids.sort_unstable();
+    provider_ids.dedup();
+    let provider_types: std::collections::HashMap<i64, String> =
+        sdb::show_auth_provider_types(pool, &provider_ids).await?.into_iter().collect();
     let Some(t) = facts.users.get(&UserId(target)) else {
         return Err(Fallback("roster_user target user facts"));
     };
@@ -142,6 +169,8 @@ async fn user_rights(req: &Req, shell: &Shell, ctx: &CourseShell, target: i64) -
     let me_id = Some(UserId(me));
     let root_id = AccountId(shell.root.id);
     let site_id = AccountId(shell.site_admin);
+    let root_target = canvas_flags::Target::account(&env, shell.root.id).await?;
+    let course_admin_masq_check = env.feature_enabled(&root_target, "course_admin_role_masquerade_permission_check").await?;
     let r = PolicyFlags::new(&req.ctx.app.flags)
         .settle(&env, |flags| {
             let p = Policy::new(&facts, flags, now);
@@ -167,39 +196,71 @@ async fn user_rights(req: &Req, shell: &Shell, ctx: &CourseShell, target: i64) -
                 root_manage_site_settings: p.grants(ra, me_id, "manage_site_settings"),
                 site_admin_logins: p.grants(sa, me_id, "manage_user_logins"),
                 root_subset: p.has_subset_of_account_permissions(UserId(target), me_id, root_id),
+                reset_mfa: g("reset_mfa"),
+                root_masq_subset: p.has_subset_of_account_permissions_for_masquerade(UserId(target), me_id, root_id)
+                    && (!course_admin_masq_check
+                        || p.includes_subset_of_course_admin_permissions(UserId(target), me_id, root_id)),
+                login_perms: crate::routes::users::show_page::login_perms(
+                    &p, logins, &login_accts, &provider_types, target, me, g("read"),
+                ),
             }
         })
         .await?;
     Ok(r)
 }
 
-/// `AvatarHelper#avatar_image_attrs` URL for the target under the root
-/// account's avatar setting.
-pub(crate) fn avatar_url(req: &Req, shell: &Shell, u: &cdb::RosterUserRow) -> Result<String, Fallback> {
-    let default = format!("{}/images/messages/avatar-50.png", req.base_url());
+/// `AvatarHelper.avatar_url_for_user(user, request, root_account:)` for a
+/// viewer whose root has avatars on (`avatar_image_attrs`' URL).
+pub(crate) async fn avatar_url(req: &Req, shell: &Shell, u: &cdb::RosterUserRow) -> Result<String, Fallback> {
+    let origin = req.base_url();
+    let fallback = format!("{origin}/images/messages/avatar-50.png");
     let settings = Settings::parse(shell.root.settings.as_deref());
+    // `root_account.settings[:avatars] || "enabled"`, compared as a String
     let setting = match settings.get("avatars") {
         None => "enabled",
-        Some(v) => v.as_str().ok_or(Fallback("roster_user avatar setting"))?,
+        Some(v) => v.as_str().unwrap_or(""),
     };
-    let approved = u.avatar_state.as_deref() == Some("approved");
-    let use_stored = match setting {
-        "enabled" | "sis_only" => true,
-        "enabled_pending" => approved,
-        "disabled" => false,
-        _ => return Err(Fallback("roster_user avatar setting")),
-    };
-    match u.avatar_image_url.as_deref().filter(|s| !s.is_empty() && use_stored) {
-        None => Ok(default),
-        Some(img) if img.contains("/images/thumbnails/") || img.contains("/files/") || img.contains("gravatar") => {
-            Err(Fallback("roster_user avatar attachment or gravatar"))
-        }
-        Some(img) if img.starts_with("http://") || img.starts_with("https://") => Ok(img.to_string()),
-        Some(img) => Ok(format!("{}{img}", req.base_url())),
+    if setting == "disabled" {
+        return Ok(fallback);
     }
+    let source = u.avatar_image_source.as_deref();
+    let approved = u.avatar_state.as_deref() == Some("approved");
+    let pool = req.ctx.app.db.default_pool();
+    let mut url = None;
+    if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
+        // `avatar_location`
+        url = match u.avatar_image_url.as_deref() {
+            Some(image)
+                if matches!(source, Some("attachment" | "external"))
+                    && crate::routes::users::profile_api::file_association_access_any_ctx(&req.ctx, u.id).await? =>
+            {
+                Some(canvas_serializers::avatar::avatar_location(u.id, image).unwrap_or_else(|| image.into()))
+            }
+            other => other.map(str::to_string),
+        };
+    }
+    if url.is_none() && setting == "enabled" && source == Some("gravatar") {
+        let email = canvas_db::serializer_rows::emails(pool, &[u.id]).await?.pop().map(|(_, e)| e);
+        url = Some(canvas_serializers::avatar::gravatar_url(email.as_deref(), 50, Some(&fallback), &origin));
+    }
+    let Some(mut url) = url else { return Ok(fallback) };
+    // a stored URL on this root's own domain becomes a relative path
+    if let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))
+        && let Some((host, path)) = rest.split_once('/')
+        && path.strip_prefix("images/thumbnails/").is_some_and(|p| !p.is_empty())
+        && host == req.test_host.as_deref().unwrap_or("localhost")
+        && canvas_db::accounts::special(pool, "default").await?.is_some_and(|a| a.id == shell.root.id)
+    {
+        url = format!("/{path}");
+    }
+    // a relative URL gets the request's base URL
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+        url = format!("{origin}{url}");
+    }
+    Ok(url)
 }
 
-pub(crate) fn profile_avatar(
+pub(crate) async fn profile_avatar(
     req: &Req,
     shell: &Shell,
     user: &cdb::RosterUserRow,
@@ -211,7 +272,7 @@ pub(crate) fn profile_avatar(
         let (url, alt) = if reported {
             ("/images/messages/avatar-50.png".to_string(), String::new())
         } else {
-            (avatar_url(req, shell, user)?, short_name.to_string())
+            (avatar_url(req, shell, user).await?, short_name.to_string())
         };
         Some(format!(
             "<div class=\"image-block-image profile-avatar-wrapper\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({});width: 128px;height: 128px\"><span class=\"screenreader-only\">{}</span></span>\n</div>\n",
@@ -321,20 +382,20 @@ pub(super) async fn page(
     if facts.any_user_services {
         return Err(Fallback("roster_user user services"));
     }
-    let rights = user_rights(&req, &shell, &ctx, target).await?;
-    if rights.read_profile && facts.target_has_entries {
-        return Err(Fallback("roster_user recent messages"));
-    }
+    let login_rows = cdb::login_pseudonyms(pool, target).await?;
+    let rights = user_rights(&req, &shell, &ctx, target, &login_rows).await?;
+    // `roster_user_custom_links`: only `TOOL_IDS` (admin-analytics) tools count
     if facts.target_has_been_student {
+        let chain: Vec<i64> = cdb::account_chain(pool, ctx.course.account_id).await?.iter().map(|a| a.id).collect();
         let tools = canvas_db::page_env_store::active_tools_with_placement(
             pool,
             "Course",
             cid,
-            &[ctx.course.account_id, shell.root.id],
+            &chain,
             "student_context_card",
         )
         .await?;
-        if !tools.is_empty() {
+        if tools.iter().any(|t| t.tool_id.as_deref() == Some("admin-analytics")) {
             return Err(Fallback("roster_user custom links"));
         }
     }
@@ -344,38 +405,7 @@ pub(super) async fn page(
     let show_name = can_manage_students || can_manage_admins;
     let show_logins = show_name && (rights.manage || rights.manage_user_details);
 
-    let fenv = FlagEnv {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: Some(shell.site_admin),
-        domain_root_account_id: Some(shell.root.id),
-        local: req.ctx.app.test_mode,
-    };
-    if show_name && target != me && rights.root_become_user {
-        let root_target = canvas_flags::Target::account(&fenv, shell.root.id).await?;
-        if fenv.feature_enabled(&root_target, "course_admin_role_masquerade_permission_check").await? {
-            return Err(Fallback("roster_user masquerade course admin check"));
-        }
-    }
-
-    let login_rows = if show_logins || (show_name && target != me && rights.root_become_user) {
-        cdb::login_pseudonyms(pool, target).await?
-    } else {
-        Vec::new()
-    };
-
     let (logins, site_admin_login_env) = if show_logins {
-        if cdb::user_has_otp_secret(pool, target).await? {
-            return Err(Fallback("roster_user logins reset_mfa"));
-        }
-        for p in &login_rows {
-            if p.authentication_provider_id.is_some() || p.account_id != shell.root.id {
-                return Err(Fallback("roster_user logins sso icon or other root"));
-            }
-            if p.unique_ids.as_deref().is_some_and(|u| u != "{}") {
-                return Err(Fallback("roster_user logins unique_ids"));
-            }
-        }
         let site_env = if rights.site_admin_logins {
             let roots = sdb::active_root_accounts(pool).await?;
             let policies: Map<String, Value> = roots
@@ -386,46 +416,38 @@ pub(super) async fn page(
                 .iter()
                 .map(|(id, name, _)| (name.clone().unwrap_or_else(|| format!("Unnamed Account ({id})")), *id))
                 .collect();
+            // as users#show: `sort_by(&:first)` over the SQL row order
             options.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            if options.windows(2).any(|w| w[0].0 == w[1].0) {
-                return Err(Fallback("roster_user site admin login options name ties"));
-            }
             let options: Vec<Value> = options.into_iter().map(|(label, value)| json!({ "label": label, "value": value })).collect();
             Some((Value::Object(policies), Value::Array(options)))
         } else {
             None
         };
-        let canvas_auth = sdb::canvas_auth_provider_self_registration(pool, shell.root.id).await?.is_some();
         let ps_update = rights.root_manage_user_logins && rights.root_subset && rights.read;
-        let ps_manage_sis = rights.root_manage_sis && ps_update;
-        let ps_read_sis = rights.root_read_sis;
-        let can_add = ps_update;
-        let passwordable = canvas_auth
-            && (target == me || (ps_update && root_settings.truthy("admins_can_change_passwords")));
         let when = |t: Option<NaiveDateTime>| match t {
             Some(t) => crate::i18n::datetime_string_event(&shell.locale, zone.utc_to_local(t), zone.utc_to_local(now)),
             None => "never".to_string(),
         };
-        let html = logins_fieldset(
+        let can_reset_mfa = rights.reset_mfa && cdb::user_has_otp_secret(pool, target).await?;
+        let html = crate::routes::users::show_page::logins_fieldset(
             &zone,
             &when,
             &base,
+            req.test_host.as_deref().unwrap_or("localhost"),
+            shell.root.id,
             target,
             &login_rows,
+            &rights.login_perms,
             ps_update,
-            ps_manage_sis,
-            ps_read_sis,
-            can_add,
-            shell.root.name.as_deref().unwrap_or(""),
-            passwordable,
-            canvas_auth,
+            rights.root_manage_sis && ps_update,
+            can_reset_mfa,
         );
         (Some(html), site_env)
     } else {
         (None, None)
     };
 
-    let can_masquerade = target != me && rights.root_become_user && rights.root_subset && !login_rows.is_empty();
+    let can_masquerade = target != me && rights.root_become_user && rights.root_masq_subset && !login_rows.is_empty();
     let splittable = if show_name && !profiles && rights.merge {
         let split_days = canvas_db::accounts_ext_rows::setting_get(pool, "user_merge_to_split_time")
             .await?
@@ -439,10 +461,29 @@ pub(super) async fn page(
     let pairing =
         rights.generate_observer_pairing_code && facts.target_has_student_enrollment && facts.root_self_registration;
     let reported = req.ctx.session.as_ref().is_some_and(|s| s.reported_avatars.contains(&target));
+    // `@messages`: with profiles, only under the site admin flag
+    let show_messages = rights.read_profile && (!profiles || {
+        let fenv = FlagEnv {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let sa = canvas_flags::Target::account(&fenv, shell.site_admin).await?;
+        fenv.feature_enabled(&sa, "show_recent_messages_on_new_roster_user_page").await?
+    });
+    let messages = if show_messages && facts.target_has_entries {
+        let mc = crate::routes::context_pages::messages::MsgContext { kind: "Course", id: cid, courses: vec![cid] };
+        crate::routes::context_pages::messages::recent_in(&req, &shell, &mc, &user, reported && !rights.remove_avatar).await?
+    } else {
+        String::new()
+    };
+    let messages = show_messages.then_some(messages.as_str());
 
     let mut own_profile = None;
     let (right, content) = if profiles {
-        let avatar = profile_avatar(&req, &shell, &user, &short_name, reported)?;
+        let avatar = profile_avatar(&req, &shell, &user, &short_name, reported).await?;
         profiles_view(
             &req,
             &shell,
@@ -459,6 +500,7 @@ pub(super) async fn page(
             &zone,
             avatar.as_deref(),
             &mut own_profile,
+            messages,
         )
         .await?
     } else {
@@ -480,6 +522,7 @@ pub(super) async fn page(
             can_masquerade,
             splittable,
             reported,
+            messages,
         )
         .await?
     };
@@ -618,7 +661,7 @@ async fn name_partial(
         let (url, alt) = if reported && !rights.remove_avatar {
             ("/images/messages/avatar-50.png".to_string(), String::new())
         } else {
-            (avatar_url(req, shell, user)?, short.to_string())
+            (avatar_url(req, shell, user).await?, short.to_string())
         };
         out.push_str(&format!(
             "<tr>\n<th>Profile Picture:</th>\n<td>\n<span class=\"avatar_image\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({})\"><span class=\"screenreader-only\">{}</span></span>\n</span>\n",
@@ -829,128 +872,6 @@ fn ts(zone: &CalTz, t: Option<NaiveDateTime>) -> Value {
     t.map_or(Value::Null, |t| json!(crate::time_parse::oj_time(zone, t)))
 }
 
-fn login_json(zone: &CalTz, p: &cdb::LoginPseudonymRow) -> Value {
-    let stuck: Vec<&str> = p.stuck_sis_fields.as_deref().map_or(vec![], |s| s.split(',').filter(|f| !f.is_empty()).collect());
-    let mut m = Map::new();
-    m.insert("id".into(), json!(p.id));
-    m.insert("user_id".into(), json!(p.user_id));
-    m.insert("account_id".into(), json!(p.account_id));
-    m.insert("workflow_state".into(), json!(p.workflow_state));
-    m.insert("unique_id".into(), json!(p.unique_id));
-    m.insert("login_count".into(), json!(p.login_count));
-    m.insert("failed_login_count".into(), json!(p.failed_login_count));
-    m.insert("last_request_at".into(), ts(zone, p.last_request_at));
-    m.insert("last_login_at".into(), ts(zone, p.last_login_at));
-    m.insert("current_login_at".into(), ts(zone, p.current_login_at));
-    m.insert("last_login_ip".into(), json!(p.last_login_ip));
-    m.insert("current_login_ip".into(), json!(p.current_login_ip));
-    m.insert("position".into(), json!(p.position));
-    m.insert("created_at".into(), ts(zone, Some(p.created_at)));
-    m.insert("updated_at".into(), ts(zone, Some(p.updated_at)));
-    m.insert("password_auto_generated".into(), json!(p.password_auto_generated));
-    m.insert("deleted_at".into(), ts(zone, p.deleted_at));
-    m.insert("sis_batch_id".into(), json!(p.sis_batch_id));
-    m.insert("sis_user_id".into(), json!(p.sis_user_id));
-    m.insert("communication_channel_id".into(), json!(p.communication_channel_id));
-    m.insert("sis_communication_channel_id".into(), json!(p.sis_communication_channel_id));
-    m.insert("stuck_sis_fields".into(), json!(stuck));
-    m.insert("integration_id".into(), json!(p.integration_id));
-    m.insert("authentication_provider_id".into(), json!(p.authentication_provider_id));
-    m.insert("declared_user_type".into(), json!(p.declared_user_type));
-    m.insert("unique_ids".into(), json!({}));
-    m.insert("unique_id_normalized".into(), json!(p.unique_id_normalized));
-    json!({ "pseudonym": Value::Object(m) })
-}
-
-fn last_login_html(when: &dyn Fn(Option<NaiveDateTime>) -> String, p: &cdb::LoginPseudonymRow) -> String {
-    format!(
-        "<ul class=\"login_details_list\">\n<li class='login_details'>\n<span class=\"login_details_label\">Last request:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Current login:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Current login IP:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Last login:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Last login IP:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n</ul>\n<a href=\"#\" class=\"login_details_link\">more...</a>\n",
-        esc(&when(p.last_request_at)),
-        esc(&when(p.current_login_at)),
-        esc(p.current_login_ip.as_deref().unwrap_or("none")),
-        esc(&when(p.last_login_at)),
-        esc(p.last_login_ip.as_deref().unwrap_or("none")),
-    )
-}
-
-/// `users/_logins` for Canvas-authenticated logins in the domain root account.
-#[allow(clippy::too_many_arguments)]
-fn logins_fieldset(
-    zone: &CalTz,
-    when: &dyn Fn(Option<NaiveDateTime>) -> String,
-    base: &str,
-    target: i64,
-    logins: &[cdb::LoginPseudonymRow],
-    update: bool,
-    manage_sis: bool,
-    read_sis: bool,
-    can_add: bool,
-    root_name: &str,
-    passwordable: bool,
-    canvas_auth: bool,
-) -> String {
-    let mut o = String::from(
-        "<fieldset\nid=\"login_information\"\nclass=\"responsive\"\n>\n<legend>\n<h4 class=\"profileHeader\">\nLogin Information\n</h4>\n</legend>\n<table class=\"ic-Table\">\n",
-    );
-    let rows = logins.len() + 1;
-    for p in logins {
-        o.push_str(&format!(
-            "<tr class=\"login\" >\n<td class=\"sso-icon\" data-pseudonym-id=\"{}\">\n</td>\n<th class='overview' scope='row'>\n<b class='unique_id'>{}</b>\n",
-            p.id,
-            esc(&p.unique_id)
-        ));
-        if (p.sis_user_id.is_some() && read_sis) || manage_sis {
-            o.push_str(&format!(
-                "<div>\nSIS ID: <span id=\"sis_user_id_{id}\" class=\"sis_user_id\">{}</span>\n</div>\n<div style=\"display:none\" class=\"can_edit_sis_user_id\">{manage_sis}</div>\n",
-                esc(p.sis_user_id.as_deref().unwrap_or("")),
-                id = p.id,
-            ));
-        }
-        if (p.integration_id.is_some() && read_sis) || manage_sis {
-            o.push_str(&format!(
-                "<div>\nIntegration ID: <span id=\"integration_id_{id}\" class=\"integration_id\">{}</span>\n</div>\n",
-                esc(p.integration_id.as_deref().unwrap_or("")),
-                id = p.id,
-            ));
-        }
-        o.push_str(&format!(
-            "</th>\n<td class='account'>\n<a class=\"account_name\" href=\"{base}/accounts/{}\">{}</a>\n</td>\n<td class='details'>\n{}</td>\n",
-            p.account_id,
-            esc(p.account_name.as_deref().unwrap_or(root_name)),
-            if rows > 2 { last_login_html(when, p) } else { String::new() },
-        ));
-        if update {
-            let delete = if p.sis_user_id.is_some() { manage_sis } else { update };
-            o.push_str(&format!(
-                "<td class='links {pw} {da}'>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"edit_pseudonym_link\" data-account-id=\"{aid}\"><i class=\"icon-edit standalone-icon\"></i></a>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"delete_pseudonym_link\" style=\"{hide}\"><i class=\"icon-end standalone-icon\"></i></a>\n<div id=\"edit_pseudonym_mount_point\"></div>\n</td>\n",
-                id = p.id,
-                aid = p.account_id,
-                hide = if rows <= 2 || !delete { "display: none;" } else { "" },
-                pw = if passwordable { "passwordable" } else { "" },
-                da = if canvas_auth { "" } else { "delegated-auth" },
-            ));
-        } else {
-            o.push_str("<td>&nbsp;</td>\n");
-        }
-        o.push_str("</tr>\n");
-    }
-    o.push_str(&format!(
-        "<tr class=\"login blank\" style=\"display: none\">\n<td class=\"sso-icon\" >\n</td>\n<th class='overview' scope='row'>\n<b class='unique_id'></b>\n</th>\n<td class='account'>\n<a class=\"account_name\" href=\"{base}/accounts/%7B%7B%20account_id%20%7D%7D\">&nbsp;</a>\n</td>\n<td class='details'>\n</td>\n<td class='links  '>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/%7B%7B%20id%20%7D%7D\" class=\"edit_pseudonym_link\" data-account-id=\"\"><i class=\"icon-edit standalone-icon\"></i></a>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/%7B%7B%20id%20%7D%7D\" class=\"delete_pseudonym_link\" style=\"{}\"><i class=\"icon-end standalone-icon\"></i></a>\n<div id=\"edit_pseudonym_mount_point\"></div>\n</td>\n</tr>\n",
-        if rows <= 2 { "display: none;" } else { "" },
-    ));
-    if can_add {
-        o.push_str(&format!(
-            "<tr class=\"add_holder\">\n<td colspan=\"5\">\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms\" data-can-manage-sis=\"{manage_sis}\"  class=\"add_pseudonym_link\">Add Login</a>\n<div id=\"add_pseudonym_mount_point\"></div>\n</td>\n</tr>\n"
-        ));
-    }
-    let mut details: Vec<Value> = logins.iter().map(|p| login_json(zone, p)).collect();
-    details.push(Value::Null);
-    o.push_str(&format!(
-        "</table>\n<div class='inst-extension-login-information' data-extension-details=\"{}\"></div>\n</fieldset>\n",
-        esc(&as_json(&Value::Array(details)))
-    ));
-    o
-}
 
 async fn enrollment_user(pool: &canvas_db::PgPool, enrollment_id: i64) -> Result<i64, Fallback> {
     cdb::enrollment_user_id(pool, enrollment_id)
@@ -978,6 +899,7 @@ async fn classic_view(
     can_masquerade: bool,
     splittable: bool,
     reported: bool,
+    messages: Option<&str>,
 ) -> Result<(String, String), Fallback> {
     let cid = ctx.course.id;
     let me = shell.user.id;
@@ -1101,7 +1023,7 @@ async fn classic_view(
         let (url, alt) = if reported && !rights.remove_avatar {
             ("/images/messages/avatar-50.png".to_string(), String::new())
         } else {
-            (avatar_url(req, shell, user)?, short_name.clone())
+            (avatar_url(req, shell, user).await?, short_name.clone())
         };
         content.push_str(&format!(
             "<div style=\"margin-bottom: 20px;\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({})\"><span class=\"screenreader-only\">{}</span></span>\n",
@@ -1120,8 +1042,9 @@ async fn classic_view(
     if rights.view_user_generated_access_tokens {
         content.push_str("<fieldset id=\"access_tokens\">\n<legend>Access Tokens</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n");
     }
-    if rights.read_profile {
-        content.push_str("<h2>Recent Messages</h2>\nNo Messages\n");
+    if let Some(messages) = messages {
+        let messages = if messages.is_empty() { "No Messages" } else { messages };
+        content.push_str(&format!("<h2>Recent Messages</h2>\n{messages}\n"));
     }
 
     Ok((right, content))
@@ -1147,6 +1070,7 @@ async fn profiles_view(
     zone: &CalTz,
     avatar: Option<&str>,
     own_profile: &mut Option<Option<Map<String, Value>>>,
+    messages: Option<&str>,
 ) -> Result<(String, String), Fallback> {
     let cid = ctx.course.id;
     let me = shell.user.id;
@@ -1291,19 +1215,9 @@ async fn profiles_view(
         content.push_str("</div>\n");
     }
 
-    // ---- `@messages`: with profiles, only under the site admin flag
-    if rights.read_profile {
-        let fenv = FlagEnv {
-            pool,
-            registry: &req.ctx.app.flags,
-            site_admin_id: Some(shell.site_admin),
-            domain_root_account_id: Some(shell.root.id),
-            local: req.ctx.app.test_mode,
-        };
-        let sa = canvas_flags::Target::account(&fenv, shell.site_admin).await?;
-        if fenv.feature_enabled(&sa, "show_recent_messages_on_new_roster_user_page").await? {
-            content.push_str("<div class=\"more_user_information\">\n<fieldset>\n<legend>\n<h4 class=\"profileHeader\">\nRecent Messages\n</h4>\n</legend>\nNo Messages\n</fieldset>\n</div>\n");
-        }
+    if let Some(messages) = messages {
+        let messages = if messages.is_empty() { "No Messages" } else { messages };
+        content.push_str(&format!("<div class=\"more_user_information\">\n<fieldset>\n<legend>\n<h4 class=\"profileHeader\">\nRecent Messages\n</h4>\n</legend>\n{messages}\n</fieldset>\n</div>\n"));
     }
     Ok((right, content))
 }

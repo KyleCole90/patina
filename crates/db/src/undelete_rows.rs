@@ -1029,8 +1029,8 @@ pub struct ProfileMessage {
 
 /// ContextController#roster_user filters locked topics and unreadable
 /// entries before taking ten. Page through candidates in newest_first order.
-pub async fn group_profile_messages(
-    pool: &PgPool, group: i64, author: i64, viewer: i64, offset: i64,
+pub async fn profile_messages(
+    pool: &PgPool, context_type: &str, context_id: i64, author: i64, viewer: i64, offset: i64,
 ) -> Result<Vec<ProfileMessage>, sqlx::Error> {
     sqlx::query_as("SELECT e.id, e.discussion_topic_id, t.title, e.parent_id, e.message, e.created_at,
         COALESCE(p.workflow_state, 'unread') AS read_state, e.editor_id, u.short_name AS editor_name,
@@ -1040,9 +1040,9 @@ pub async fn group_profile_messages(
         LEFT JOIN public.discussion_entry_participants p ON p.discussion_entry_id = e.id AND p.user_id = $3
         LEFT JOIN public.users u ON u.id = e.editor_id
         LEFT JOIN public.attachments a ON a.id = e.attachment_id
-        WHERE t.context_type = 'Group' AND t.context_id = $1 AND t.workflow_state <> 'deleted'
+        WHERE t.context_type = $5 AND t.context_id = $1 AND t.workflow_state <> 'deleted'
           AND (t.anonymous_state IS NULL OR t.anonymous_state = 'partial_anonymity')
           AND e.workflow_state = 'active' AND e.user_id = $2 AND NOT e.is_anonymous_author
         ORDER BY e.created_at DESC, e.id DESC LIMIT 25 OFFSET $4")
-        .bind(group).bind(author).bind(viewer).bind(offset).fetch_all(pool).await
+        .bind(context_id).bind(author).bind(viewer).bind(offset).bind(context_type).fetch_all(pool).await
 }

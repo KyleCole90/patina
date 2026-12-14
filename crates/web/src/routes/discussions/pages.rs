@@ -214,6 +214,33 @@ pub(super) async fn course_denied(
     render_course_unauthorized(req, shell, ctx, headers, opts).await
 }
 
+/// `render_unauthorized_action`'s "has not started yet" message for a
+/// pending enrollment's `available_at` still in the future.
+pub(crate) async fn not_started_message(
+    req: &Req,
+    l: &str,
+    start: Option<chrono::NaiveDateTime>,
+) -> Result<Option<String>, Fallback> {
+    let now = req.ctx.clock.now_naive();
+    let Some(start) = start.filter(|date| *date > now) else { return Ok(None) };
+    let zone = crate::time_parse::request_zone(&req.ctx).await?;
+    let date = zone.utc_to_local(start);
+    let today = zone.utc_to_local(now);
+    let display = match date.date().signed_duration_since(today.date()).num_days() {
+        0 => crate::i18n::t(l, "date.days.today", "Today", &[]),
+        1 => crate::i18n::t(l, "date.days.tomorrow", "Tomorrow", &[]),
+        _ if chrono::Datelike::iso_week(&date) == chrono::Datelike::iso_week(&today) => {
+            crate::i18n::date_format(l, date, "weekday", "%a")
+        }
+        _ => crate::i18n::date_string(l, date, today),
+    };
+    Ok(Some(crate::i18n::t(
+        l, "application.errors.unauthorized.not_started_yet",
+        "The course you are trying to access has not started yet.  It will start %{date}.",
+        &[("date", &display)],
+    )))
+}
+
 /// `ApplicationController#render_unauthorized_action` (`shared/unauthorized.html.erb`)
 /// for an authenticated HTML request on a `Course` context.
 pub(crate) async fn render_course_unauthorized(
@@ -254,27 +281,7 @@ pub(crate) async fn render_course_unauthorized(
             let start = state.and_then(|(_, state, until)| {
                 until.filter(|_| matches!(state.as_str(), "pending_active" | "pending_invited"))
             });
-            let now = req.ctx.clock.now_naive();
-            if let Some(start) = start.filter(|date| *date > now) {
-                let zone = crate::time_parse::request_zone(&req.ctx).await?;
-                let date = zone.utc_to_local(start);
-                let today = zone.utc_to_local(now);
-                let display = match date.date().signed_duration_since(today.date()).num_days() {
-                    0 => crate::i18n::t(l, "date.days.today", "Today", &[]),
-                    1 => crate::i18n::t(l, "date.days.tomorrow", "Tomorrow", &[]),
-                    _ if chrono::Datelike::iso_week(&date) == chrono::Datelike::iso_week(&today) => {
-                        crate::i18n::date_format(l, date, "weekday", "%a")
-                    }
-                    _ => crate::i18n::date_string(l, date, today),
-                };
-                Some(crate::i18n::t(
-                    l, "application.errors.unauthorized.not_started_yet",
-                    "The course you are trying to access has not started yet.  It will start %{date}.",
-                    &[("date", &display)],
-                ))
-            } else {
-                None
-            }
+            not_started_message(req, l, start).await?
         }
     } else {
         None

@@ -120,7 +120,7 @@ struct EnrollmentView {
     display: String,
 }
 
-struct LoginPerms {
+pub(crate) struct LoginPerms {
     read_sis: bool,
     update: bool,
     manage_sis: bool,
@@ -457,35 +457,7 @@ async fn show_page(
                 enr_map.insert(e.id, EnrPolicy { readable, can_delete, k5_enabled });
             }
 
-            let login_perms: Vec<LoginPerms> = logins
-                .iter()
-                .map(|ps| {
-                    let acct_p = p.account(AccountId(ps.account_id));
-                    let info = login_accts.get(&ps.account_id);
-                    let acct_settings = Settings::parse(info.and_then(|a| a.settings.as_deref()));
-                    let canvas_auth = info.is_some_and(|a| a.canvas_auth);
-                    let auth_type = ps.authentication_provider_id.and_then(|id| provider_types.get(&id).cloned());
-                    let read_sis = p.grants(acct_p, me_id, "read_sis");
-                    let update = p.grants(acct_p, me_id, "manage_user_logins")
-                        && p.has_subset_of_account_permissions(UserId(target_id), me_id, AccountId(ps.account_id))
-                        && u_read;
-                    let manage_sis = p.grants(acct_p, me_id, "manage_sis") && update;
-                    let delete = if ps.sis_user_id.is_some() { manage_sis } else { update };
-                    let passwordable = auth_type.as_deref() == Some("canvas") || (auth_type.is_none() && canvas_auth);
-                    let change_password = passwordable
-                        && (target_id == me || (acct_settings.truthy("admins_can_change_passwords") && update));
-                    LoginPerms {
-                        read_sis,
-                        update,
-                        manage_sis,
-                        delete,
-                        change_password,
-                        canvas_auth,
-                        account_name: info.and_then(|a| a.name.clone()).unwrap_or_default(),
-                        auth_type,
-                    }
-                })
-                .collect();
+            let login_perms = login_perms(&p, &logins, &login_accts, &provider_types, target_id, me, u_read);
 
             Rights {
                 user: user_vec,
@@ -1252,7 +1224,7 @@ fn last_login_html(when: &dyn Fn(Option<chrono::NaiveDateTime>) -> String, t: &L
 
 /// `users/_logins`, with SSO icons, other-root account links, per-login permissions and MFA reset.
 #[allow(clippy::too_many_arguments)]
-fn logins_fieldset(
+pub(crate) fn logins_fieldset(
     zone: &CalTz,
     when: &dyn Fn(Option<chrono::NaiveDateTime>) -> String,
     base: &str,
@@ -1352,6 +1324,49 @@ fn logins_fieldset(
         esc(&serde_json::to_string(&details).unwrap_or_default())
     ));
     o
+}
+
+/// `users/_logins`' per-login rights: `can_do(pseudonym, @current_user, ...)`
+/// and the login's account's name and auth provider type.
+pub(crate) fn login_perms(
+    p: &Policy,
+    logins: &[cdb::LoginPseudonymRow],
+    login_accts: &HashMap<i64, sdb::ShowLoginAccount>,
+    provider_types: &HashMap<i64, String>,
+    target_id: i64,
+    me: i64,
+    u_read: bool,
+) -> Vec<LoginPerms> {
+    let me_id = Some(UserId(me));
+    logins
+        .iter()
+        .map(|ps| {
+            let acct_p = p.account(AccountId(ps.account_id));
+            let info = login_accts.get(&ps.account_id);
+            let acct_settings = Settings::parse(info.and_then(|a| a.settings.as_deref()));
+            let canvas_auth = info.is_some_and(|a| a.canvas_auth);
+            let auth_type = ps.authentication_provider_id.and_then(|id| provider_types.get(&id).cloned());
+            let read_sis = p.grants(acct_p, me_id, "read_sis");
+            let update = p.grants(acct_p, me_id, "manage_user_logins")
+                && p.has_subset_of_account_permissions(UserId(target_id), me_id, AccountId(ps.account_id))
+                && u_read;
+            let manage_sis = p.grants(acct_p, me_id, "manage_sis") && update;
+            let delete = if ps.sis_user_id.is_some() { manage_sis } else { update };
+            let passwordable = auth_type.as_deref() == Some("canvas") || (auth_type.is_none() && canvas_auth);
+            let change_password = passwordable
+                && (target_id == me || (acct_settings.truthy("admins_can_change_passwords") && update));
+            LoginPerms {
+                read_sis,
+                update,
+                manage_sis,
+                delete,
+                change_password,
+                canvas_auth,
+                account_name: info.and_then(|a| a.name.clone()).unwrap_or_default(),
+                auth_type,
+            }
+        })
+        .collect()
 }
 
 /// `users/_enrollment`.

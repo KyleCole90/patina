@@ -18,7 +18,6 @@ use canvas_db::feature_flags::ContextRef;
 use canvas_db::modules_rows as mdb;
 use canvas_db::page_env_store as pedb;
 use canvas_db::pages_store as pgdb;
-use canvas_db::unported;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
 use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -365,9 +364,6 @@ async fn course_show_page(
     if shell.k5_user {
         return Err(Fallback("k5 user"));
     }
-    if unported::account_notifications(pool).await? {
-        return Err(Fallback("courses#show global announcements"));
-    }
     let mut course = claim_created(&req, course).await?;
     if course.horizon_course || course.homeroom_course {
         return Err(Fallback("horizon or homeroom course"));
@@ -694,7 +690,6 @@ async fn course_show_page(
     let mut env = Map::new();
     if let Some(me) = viewer {
         let email = cdb::user_primary_email(pool, me).await?;
-        let user_created = shell.user.created_at;
         let user_sortable = cdb::user_sortable_name(pool, me)
             .await?
             .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default());
@@ -714,23 +709,7 @@ async fn course_show_page(
                 .collect();
             Value::Array(list)
         } else if cdb::course_user_has_own_current_enrollment(pool, cid, me).await? {
-            let mut me_json = json!({
-                "id": me.to_string(),
-                "name": shell.user.name.as_deref().unwrap_or(""),
-                "created_at": iso8601(user_created),
-                "sortable_name": user_sortable,
-                "short_name": shell.user.short_name(),
-            });
-            if let Some(pronouns) = super::roster_user::translate_pronouns(
-                l, shell.user.pronouns.as_deref(), shell.root_settings.truthy("can_add_pronouns"),
-            ) {
-                me_json["pronouns"] = json!(pronouns);
-            }
-            // `user_json`'s `avatar_url` include: `avatar_url_for_user`, as the shell has it
-            if avatars_service_enabled(shell.root.allowed_services.as_deref()) {
-                me_json["avatar_url"] = json!((!shell.avatar_url.is_empty()).then_some(&shell.avatar_url));
-            }
-            json!([me_json])
+            json!([self_observed_json(&shell, &user_sortable)])
         } else {
             json!([])
         };
@@ -3877,6 +3856,29 @@ fn invitation_row(
     )
 }
 
+/// `observed_users`' first entry for a viewer with their own enrollments:
+/// their `user_json` with the `avatar_url` include.
+fn self_observed_json(shell: &Shell, sortable_name: &str) -> Value {
+    let me = shell.user.id;
+    let mut me_json = json!({
+        "id": me.to_string(),
+        "name": shell.user.name.as_deref().unwrap_or(""),
+        "created_at": iso8601(shell.user.created_at),
+        "sortable_name": sortable_name,
+        "short_name": shell.user.short_name(),
+    });
+    if let Some(pronouns) = super::roster_user::translate_pronouns(
+        shell.locale.as_str(), shell.user.pronouns.as_deref(), shell.root_settings.truthy("can_add_pronouns"),
+    ) {
+        me_json["pronouns"] = json!(pronouns);
+    }
+    // `user_json`'s `avatar_url` include: `avatar_url_for_user`, as the shell has it
+    if avatars_service_enabled(shell.root.allowed_services.as_deref()) {
+        me_json["avatar_url"] = json!((!shell.avatar_url.is_empty()).then_some(&shell.avatar_url));
+    }
+    me_json
+}
+
 /// `courses#show` for someone who can't read the course:
 /// `authorized_action(@context, @current_user, :read)` renders the 401 page
 /// (no badge counts: show sets them only once authorized). Also the K-5
@@ -3890,57 +3892,77 @@ pub(crate) async fn render_show_unauthorized(
     invited: bool,
 ) -> Result<Response, Fallback> {
     let cid = course.id;
-    // `render :description` for an indexed course; `?invitation=` sets
-    // `@unauthorized_message`
-    if (course.indexed.unwrap_or(false) && course.workflow_state == "available") || req.params.get("invitation").is_some() {
+    // `render :description` for an indexed course
+    if course.indexed.unwrap_or(false) && course.workflow_state == "available" {
         return Err(Fallback("courses#show not authorized"));
     }
     if invited {
         return Err(Fallback("courses#show not authorized after an invitation"));
     }
-    // `render_unauthorized_action` shows "Not Yet Available" (with the
-    // observer options set earlier) to someone enrolled in a claimed course
-    if course.workflow_state == "claimed"
-        && shell.facts.enrollments.iter().any(|e| {
-            e.user == shell.me() && e.course == CourseId(cid) && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
-        })
-    {
-        return Err(Fallback("courses#show unpublished course 401"));
-    }
-    // a pending enrollment's "has not started yet" message isn't modeled
-    if shell.facts.enrollments.iter().any(|e| {
-        e.user == shell.me()
-            && e.course == CourseId(cid)
-            && matches!(e.date_state, canvas_policy::facts::DateState::PendingInvited | canvas_policy::facts::DateState::PendingActive)
-    }) {
-        return Err(Fallback("courses#show unauthorized pending enrollment start date"));
-    }
+    // `render_unauthorized_action`: "Not Yet Available" for `@context_enrollment`
+    // (the first by id) in a claimed course or still pending; otherwise
+    // `?invitation=`'s `@unauthorized_message`
+    let l = shell.locale.as_str();
+    let first = if shell.anonymous {
+        None
+    } else {
+        cdb::first_context_enrollment_state(req.ctx.app.db.default_pool(), cid, shell.user.id).await?
+    };
+    // `observed_users(@current_user, session, @context.id)`
+    let observed = match first {
+        None => json!([]),
+        Some(_) => {
+            let pool = req.ctx.app.db.default_pool();
+            if !cdb::course_observed_users_for_observer(pool, cid, shell.user.id).await?.is_empty() {
+                return Err(Fallback("courses#show 401 observer"));
+            }
+            if cdb::course_user_has_own_current_enrollment(pool, cid, shell.user.id).await? {
+                let sortable = cdb::user_sortable_name(pool, shell.user.id)
+                    .await?
+                    .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default());
+                json!([self_observed_json(shell, &sortable)])
+            } else {
+                json!([])
+            }
+        }
+    };
+    let unpublished = match first {
+        Some(_) if course.workflow_state == "claimed" => Some(crate::i18n::t(
+            l, "application.errors.unauthorized.unpublished",
+            "This course has not been published by the instructor yet.", &[],
+        )),
+        Some((Some(state), until)) if matches!(state.as_str(), "pending_active" | "pending_invited") => {
+            crate::routes::discussions::pages::not_started_message(req, l, until).await?
+        }
+        _ => None,
+    };
+    let message = unpublished.clone().or_else(|| req.params.get("invitation").is_some().then(|| crate::i18n::t(
+        l, "courses.unauthorized.invalid_link",
+        "The enrollment link you used appears to no longer be valid.  Please contact the course instructor and make sure you're still correctly enrolled.",
+        &[],
+    )));
     // `flash[:notice] = nil`, then `authorized_action(@context, @current_user, :read)`
     let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
     let k5_css = ctx.k5_css_bundles(shell);
     let can_add_observee = shell.root_settings.get("self_registration").is_some_and(|v| {
         matches!(v.as_str(), Some("all" | "observer"))
     });
-    crate::routes::groups_collab::pages::render_unauthorized_page(
-        req,
-        shell,
-        headers,
-        Box::new(move |mut p| {
-            // `set_k5_mode` ran before the 401
-            p.css_bundles.splice(0..0, k5_css);
-            p.flash_cleared.push("notice");
-            p.env.insert(
-                "OBSERVER_OPTIONS".into(),
-                json!({
-                    "OBSERVED_USERS_LIST": [],
-                    "CAN_ADD_OBSERVEE": can_add_observee,
-                }),
-            );
-            ctx.page(p)
-        }),
-        public.as_deref(),
-        None,
-        false,
-    )
-    .await
+    let wrap: Box<dyn FnOnce(crate::page::Page) -> crate::page::Page + Send + '_> = Box::new(move |mut p| {
+        // `set_k5_mode` ran before the 401
+        p.css_bundles.splice(0..0, k5_css);
+        p.flash_cleared.push("notice");
+        p.env.insert(
+            "OBSERVER_OPTIONS".into(),
+            json!({
+                "OBSERVED_USERS_LIST": observed,
+                "CAN_ADD_OBSERVEE": can_add_observee,
+            }),
+        );
+        ctx.page(p)
+    });
+    use crate::routes::groups_collab::pages as unauth;
+    match message {
+        Some(m) => unauth::render_unauthorized_page_message(req, shell, headers, wrap, &m, unpublished.is_some()).await,
+        None => unauth::render_unauthorized_page(req, shell, headers, wrap, public.as_deref(), None, false).await,
+    }
 }

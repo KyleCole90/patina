@@ -440,7 +440,7 @@ pub fn account_tabs(a: &AccountFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
     account_tabs_with_links(a, can, vec![])
 }
 
-pub(super) fn account_tabs_with_links(a: &AccountFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>) -> Vec<Tab> {
+pub(crate) fn account_tabs_with_links(a: &AccountFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>) -> Vec<Tab> {
     // `Account#to_param`
     let base = if a.site_admin { "/accounts/site_admin".to_string() } else { format!("/accounts/{}", a.id) };
     let p = |suffix: &str| format!("{base}{suffix}");
@@ -539,7 +539,7 @@ pub const TAB_NOTEBOOK: i64 = 26;
 
 /// Course.canvas_k6_tab_configuration partitions Course.default_tabs
 /// before feature-specific tabs are added.
-pub(super) fn canvas_k6_tab_configuration() -> Vec<(TabId, Option<bool>)> {
+pub(crate) fn canvas_k6_tab_configuration() -> Vec<(TabId, Option<bool>)> {
     let visible = [TAB_HOME, TAB_ANNOUNCEMENTS, TAB_GRADES, TAB_MODULES];
     let hidden = [
         TAB_ASSIGNMENTS, TAB_DISCUSSIONS, TAB_PEOPLE, TAB_PAGES, TAB_FILES, TAB_SYLLABUS,
@@ -553,7 +553,7 @@ pub(super) fn canvas_k6_tab_configuration() -> Vec<(TabId, Option<bool>)> {
 
 /// NewQuizzesHelper.override_item_banks_tab preserves the tool's position
 /// and visibility while changing its destination to a native route.
-pub(super) fn override_item_banks(tabs: &mut [Tab], label: &str, href: &str, ams: bool) {
+pub(crate) fn override_item_banks(tabs: &mut [Tab], label: &str, href: &str, ams: bool) {
     if let Some(t) = tabs.iter_mut().find(|t| t.label == label) {
         t.id = TabId::Builtin(TAB_ITEM_BANKS);
         t.href = href.to_owned();
@@ -734,7 +734,7 @@ fn add_youtube_migration(c: &CourseFacts, tabs: &mut Vec<Tab>, can: &dyn Fn(&str
 }
 
 /// `reorder`: `for_reordering: true` skips the access filters.
-pub(super) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, reorder: bool, links: Vec<Tab>) -> Vec<Tab> {
+pub(crate) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, reorder: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
@@ -816,7 +816,7 @@ pub(super) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, hori
     if !reorder {
         filter_course_tabs(&mut tabs, can, api);
     }
-    available_section_tabs(c, &mut tabs);
+    available_section_tabs(c, &mut tabs, api);
     add_youtube_migration(c, &mut tabs, can);
     tabs
 }
@@ -883,13 +883,14 @@ fn filter_course_tabs(out: &mut Vec<Tab>, can: &dyn Fn(&str) -> bool, api: bool)
     *out = tabs;
 }
 
-/// `AvailableSectionTabs`' filter.
-fn available_section_tabs(c: &CourseFacts, tabs: &mut Vec<Tab>) {
+/// `AvailableSectionTabs`' filter. The tabs API (`api`) filters
+/// conferences by plugin only and keeps People in a template course.
+fn available_section_tabs(c: &CourseFacts, tabs: &mut Vec<Tab>, api: bool) {
     tabs.retain(|t| match t.id {
         TabId::Builtin(TAB_COLLABORATIONS) => !c.new_collaborations && c.content.has_collaborations,
-        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin() || c.content.conference_lti,
+        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin() || (!api && c.content.conference_lti),
         TabId::Builtin(TAB_COLLABORATIONS_NEW) => c.new_collaborations,
-        TabId::Builtin(TAB_PEOPLE) => !c.template,
+        TabId::Builtin(TAB_PEOPLE) => api || !c.template,
         _ => true,
     });
 }
@@ -898,6 +899,12 @@ fn available_section_tabs(c: &CourseFacts, tabs: &mut Vec<Tab>) {
 /// K-5 subject course: `Course.course_subject_tabs` (Home, Schedule, Modules,
 /// Grades, Groups) plus the dynamic tabs, merged with `tab_configuration`.
 pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_active_groups: bool) -> Vec<Tab> {
+    course_subject_tabs_with_links(c, can, has_active_groups, vec![])
+}
+
+/// [`course_subject_tabs`] with the course's nav menu links among the
+/// external tabs.
+pub(crate) fn course_subject_tabs_with_links(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_active_groups: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let b = format!("/courses/{}", c.id);
@@ -928,6 +935,7 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
         defaults.push(t);
     }
     let mut external: Vec<Tab> = c.tools.iter().map(|t| t.tab("courses", c.id)).collect();
+    external.extend(links);
     let mut tabs = vec![];
     for (id, hidden) in &c.config {
         let found = defaults.iter().chain(external.iter()).find(|t| &t.id == id).cloned();
@@ -991,10 +999,11 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
 /// for a K-5 subject course's left-hand course nav (`elementary_course_nav_tabs`),
 /// then `AvailableSectionTabs`' filter.
 pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    elementary_course_nav_tabs_with_links(c, can, vec![])
+    elementary_course_nav_tabs_with_links(c, can, vec![], false)
 }
 
-pub(super) fn elementary_course_nav_tabs_with_links(c: &CourseFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>) -> Vec<Tab> {
+/// `api`: the tabs API keeps hidden tools for a user who can `read_as_admin`.
+pub(crate) fn elementary_course_nav_tabs_with_links(c: &CourseFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>, api: bool) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
@@ -1031,17 +1040,9 @@ pub(super) fn elementary_course_nav_tabs_with_links(c: &CourseFacts, can: &dyn F
         .iter()
         .filter_map(|(id, hidden)| hidden.then_some(id))
         .collect();
-    let mut external: Vec<Tab> = c
-        .tools
-        .iter()
-        .map(|t| {
-            let mut tab = t.tab("courses", c.id);
-            if hidden_in_config.contains(&tab.id) {
-                tab.hidden = true;
-            }
-            tab
-        })
-        .collect();
+    // tools keep their own `hidden` (`default: disabled`); only nav menu
+    // links take it from the configuration
+    let mut external: Vec<Tab> = c.tools.iter().map(|t| t.tab("courses", c.id)).collect();
 
     external.extend(links.into_iter().map(|mut t| {
         t.hidden = hidden_in_config.contains(&t.id);
@@ -1095,7 +1096,10 @@ pub(super) fn elementary_course_nav_tabs_with_links(c: &CourseFacts, can: &dyn F
     if !can("read_as_admin") {
         tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
     }
-    tabs.retain(|t| !(t.external && t.hidden && !matches!(t.id, TabId::NavMenuLink(_))));
+    // `hidden_external_tabs` reads the configuration's hidden ids here
+    if !(api && can("read_as_admin")) {
+        tabs.retain(|t| !(t.external && !matches!(t.id, TabId::NavMenuLink(_)) && hidden_in_config.contains(&t.id)));
+    }
     delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
     delete_unless(&mut tabs, &[TAB_PEOPLE], &[&["read_roster"]]);
     delete_unless(&mut tabs, &[TAB_DISCUSSIONS], &[&["read_forum", "post_to_forum", "create_forum", "moderate_forum"]]);

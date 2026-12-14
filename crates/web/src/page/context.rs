@@ -395,7 +395,7 @@ impl CourseShell {
             in_chain(t) && t.placements.iter().any(|p| p == "conference_selection")
                 && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
         });
-        content.smart_search = flags.get(ctx, "smart_search").await? && bedrock_client_present(req).await?;
+        content.smart_search = flags.get(ctx, "smart_search").await? && bedrock_client_present(&req.ctx).await?;
         content.youtube_migration = flags.get(ctx, "youtube_migration").await? && shell.tools.iter().any(|t| {
             in_chain(t) && t.domain.as_deref() == Some("arc.instructure.com")
                 && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
@@ -437,7 +437,7 @@ impl CourseShell {
         let mut tabs = if k5_homeroom {
             nav::elementary_homeroom_nav_tabs(&cf, &can)
         } else if k5_subject {
-            nav::elementary_course_nav_tabs_with_links(&cf, &can, links.clone())
+            nav::elementary_course_nav_tabs_with_links(&cf, &can, links.clone(), false)
         } else {
             nav::course_tabs_full(&cf, &can, horizon, false, false, links.clone())
         };
@@ -1429,7 +1429,7 @@ pub(crate) fn tab_configuration_opt(text: Option<&str>) -> Result<Vec<(TabId, Op
 
 /// `Lti::ContextControl.self_and_all_parent_paths(context)` (`a1.a2.c3.`,
 /// root first) and the deployments available there.
-pub(super) async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], course: Option<i64>) -> Result<Vec<i64>, Fallback> {
+pub(crate) async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], course: Option<i64>) -> Result<Vec<i64>, Fallback> {
     let mut paths = vec![];
     let mut path = String::new();
     for a in root_first {
@@ -1664,7 +1664,7 @@ pub(crate) struct ToolScope<'a> {
 }
 
 impl ToolScope<'_> {
-    fn has(&self, t: &NavTool) -> bool {
+    pub(crate) fn has(&self, t: &NavTool) -> bool {
         (t.context_type == "Course" && Some(t.context_id) == self.course)
             || (t.context_type == "Account" && self.chain.contains(&t.context_id))
     }
@@ -2090,11 +2090,11 @@ mod tests {
 
 /// `SmartSearch.bedrock_client.present?`: `Canvas::AwsCredentialProvider`
 /// over `bedrock.yml`'s vault path, else the `bedrock_creds` credential.
-async fn bedrock_client_present(req: &Req) -> Result<bool, Fallback> {
-    let test = req.ctx.app.test_mode;
+pub(crate) async fn bedrock_client_present(ctx: &crate::ctx::Ctx) -> Result<bool, Fallback> {
+    let test = ctx.app.test_mode;
     let raw = crate::dynamic_settings::find(None)
         .tree("private")
-        .get_failsafe(Some(req.ctx.app.db.default_pool()), test, "bedrock.yml")
+        .get_failsafe(Some(ctx.app.db.default_pool()), test, "bedrock.yml")
         .await;
     let settings = raw
         .as_deref()

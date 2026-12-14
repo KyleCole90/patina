@@ -154,6 +154,20 @@ async fn api_show_action(
     if includes.iter().any(|i| i == "syllabus_body") {
         crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
     }
+    // `needs_grading_count` when an enrollment is a participating instructor's
+    if includes.iter().any(|i| i == "needs_grading_count") {
+        let states = cdb::enrollment_participation(pool, &enrollment_ids).await?;
+        let instructor = states.iter().any(|(kind, state, restricted)| {
+            matches!(kind.as_str(), "TeacherEnrollment" | "TaEnrollment")
+                && state.as_deref() == Some("active")
+                && *restricted != Some(true)
+        });
+        let count = match me {
+            Some(uid) if instructor => Some(needs_grading_total(pool, course.id, uid).await?),
+            _ => None,
+        };
+        rows.course_needs_grading = Some(HashMap::from([(course.id, count)]));
+    }
     if includes.iter().any(|i| i == "tabs") {
         if let Some(full) = cdb::course_by_id(pool, course.id).await? {
             if let Some(tabs) = super::tabs::course_tabs_values(&call, &full).await? {
@@ -199,6 +213,24 @@ async fn api_show_action(
     }
 
     Ok(call.json(Value::Object(body)))
+}
+
+/// `Assignments::NeedsGradingCountQuery` summed over the course's active
+/// assignments, limited to the viewer's sections when every visibility is
+/// section-limited.
+async fn needs_grading_total(pool: &canvas_db::PgPool, cid: i64, viewer: i64) -> Result<i64, Fallback> {
+    use canvas_db::serializer_assignment_rows as adb;
+    let mut vis = canvas_db::serializer_rows::visibilities(pool, cid, viewer).await?;
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    let vis_secs = (!vis.is_empty() && vis.iter().all(|v| v.1)).then(|| vis.into_iter().map(|v| v.0).collect::<Vec<_>>());
+    let asgs = canvas_db::courses_self_enroll::course_grading_assignments(pool, cid).await?;
+    let moderated: Vec<i64> = asgs.iter().filter(|a| a.1).map(|a| a.0).collect();
+    let subs: Vec<i64> = asgs.iter().filter(|a| !a.1 && a.2).map(|a| a.0).collect();
+    let normal: Vec<i64> = asgs.iter().filter(|a| !a.1 && !a.2).map(|a| a.0).collect();
+    let sum = |rows: Vec<(i64, i64)>| rows.iter().map(|(_, c)| c).sum::<i64>();
+    Ok(sum(adb::needs_grading_counts(pool, cid, &normal, vis_secs.as_deref()).await?)
+        + sum(adb::needs_grading_counts_for_sub_assignments(pool, cid, &subs, vis_secs.as_deref()).await?)
+        + sum(adb::needs_moderated_grading_counts(pool, cid, &moderated, viewer, vis_secs.as_deref()).await?))
 }
 
 // ============================================================================
@@ -604,19 +636,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
                 counts.insert(*cid, None);
                 continue;
             }
-            if instructor.iter().any(|e| rows.enrollments.get(&e.id).is_none_or(|r| r.limit_privileges_to_course_section)) {
-                return Err(Fallback("courses_for_user needs_grading_count section visibility"));
-            }
-            let asgs = canvas_db::courses_self_enroll::course_grading_assignments(pool, *cid).await?;
-            if asgs.iter().any(|a| a.1 || a.2) {
-                return Err(Fallback("courses_for_user needs_grading_count moderated or checkpoints"));
-            }
-            let ids: Vec<i64> = asgs.iter().map(|a| a.0).collect();
-            let n: i64 = canvas_db::serializer_assignment_rows::needs_grading_counts(pool, *cid, &ids, None)
-                .await?
-                .iter()
-                .map(|(_, c)| c)
-                .sum();
+            let n = needs_grading_total(pool, *cid, me.unwrap_or(subject_user_id)).await?;
             counts.insert(*cid, Some(n));
         }
         rows.course_needs_grading = Some(counts);

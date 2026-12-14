@@ -160,29 +160,12 @@ async fn self_unenrollment_action(
     let Some(e_row) = matched else {
         return Ok(empty_json_response(StatusCode::BAD_REQUEST, xhr));
     };
-    if !matches!(e_row.workflow_state.as_str(), "active" | "completed")
-        || e_row.temporary_enrollment_source_user_id.is_some()
-        || estore::has_enrollment_write_side_effects(pool, cid, me).await?
-    {
-        return Err(Fallback("courses#self_unenrollment callbacks"));
-    }
-    let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-    estore::update_enrollment_workflow_state(&mut *tx, e_row.id, "completed", Some(Some(now)), now).await?;
-    estore::upsert_enrollment_state(
-        &mut *tx,
-        e_row.id,
-        e_row.root_account_id,
-        "completed",
-        None,
-        None,
-        false,
-        now,
-    )
-    .await?;
-    estore::delete_student_allocation_rules(&mut *tx, me, cid).await?;
-    estore::touch_user(&mut *tx, me, now).await?;
-    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    // `@context_enrollment.conclude` and its save callbacks
+    let course_row = estore::course_by_id(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+    let e = estore::enrollment_in_course(pool, cid, e_row.id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let event = crate::routes::enrollments::callbacks::Event::Conclude;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    crate::routes::enrollments::callbacks::transition(pool, &course_row, &e, event, &zone, call.ctx.clock.now_naive()).await?;
 
     Ok(empty_json_response(StatusCode::OK, xhr))
 }

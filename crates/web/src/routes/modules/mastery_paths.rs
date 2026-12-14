@@ -417,7 +417,7 @@ async fn modules_tab_available(ctx: &crate::ctx::Ctx, origin: &str, course_id: i
     let Ok(course) = crate::routes::courses::find_course_full(&call, &course_id.to_string(), false).await? else {
         return Ok(false);
     };
-    let Some((_, tabs)) = crate::routes::courses::tabs::compute_course_tabs(&call, &course, false, false).await? else {
+    let Some((_, tabs)) = crate::routes::courses::tabs::compute_course_tabs(&call, &course, false).await? else {
         return Ok(false);
     };
     Ok(tabs.iter().any(|t| t.label == "Modules"))

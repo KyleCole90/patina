@@ -16,7 +16,6 @@ use canvas_db::courses_settings_rows as sdb;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::k5_rows as k5db;
 use canvas_db::page_env_store as pedb;
-use canvas_db::unported;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -31,7 +30,7 @@ use crate::page::env_helpers::{
     account_inherited_bool, course_inherited_bool, insert_tutorial_js_env,
 };
 use crate::page::nav::{
-    Crumb, TAB_ACCESSIBILITY, TAB_COURSE_PACES, TAB_DISCUSSIONS, TAB_GRADES, TAB_GROUPS, TAB_HOME,
+    Crumb, TAB_ACCESSIBILITY, TAB_COURSE_PACES, TAB_DISCUSSIONS, TAB_GRADES, TAB_GROUPS, TAB_HOME, TAB_ITEM_BANKS,
     TAB_MODULES, TAB_NOTEBOOK, TAB_SCHEDULE, TAB_SETTINGS, TabId,
 };
 use crate::page::{self, CourseShell, LoadOpts, Page, Req, Shell};
@@ -562,9 +561,6 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         Err(res) => return Ok(res),
     };
     let pool = req.ctx.app.db.default_pool();
-    if unported::account_notifications(pool).await? {
-        return Err(Fallback("courses#settings global announcements"));
-    }
 
     // Authorize `read_as_admin` BEFORE loading sensitive details or taking fast paths
     // the course's zone shows only in its `time_zone` select and `ENV.CONTEXT_TIMEZONE`
@@ -616,13 +612,15 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         &settings_sub_nav_tools, super::sub_navigation::Placement::Settings,
     )?;
 
-    let turnitin_enabled = aedb::find_plugin_setting(pool, "turnitin")
-        .await
-        .map_err(Fallback::after_write)?
-        .is_some_and(|r| !r.disabled.unwrap_or(false));
-    if turnitin_enabled {
-        return Err(Fallback("courses#settings turnitin enabled"));
-    }
+    // `Course#turnitin_enabled?`: the closest account with Turnitin credentials
+    let turnitin_enabled = {
+        let accounts = canvas_db::serializer_assignment_rows::accounts_turnitin_info(pool, &account_ids)
+            .await?
+            .into_iter()
+            .map(|a| (a.id, a))
+            .collect();
+        canvas_serializers::assignment::account_chain_turnitin_enabled(&accounts, course.account_id)
+    };
 
     let root_settings = account_chain
         .first()
@@ -1360,7 +1358,26 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                 sortable_tabs_json.push(tool_tab_json(t, cid, disabled_msg));
             }
         } else {
-            let raw_tabs = ctx.reorder_tabs().ok_or(Fallback("settings sortable tabs"))?;
+            // only a K-5 course (handled above) has no reordering tabs
+            let raw_tabs = ctx.reorder_tabs().unwrap_or(&[]);
+            // `NavMenuLinkTabs.course_tabs`: course links have `link_context_type` "course"
+            let course_links: std::collections::HashSet<i64> = if raw_tabs.iter().any(|t| matches!(t.id, TabId::NavMenuLink(_))) {
+                canvas_db::courses_self_enroll::course_nav_menu_links(pool, cid, &account_ids)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(id, _, _, course)| course.then_some(id))
+                    .collect()
+            } else {
+                Default::default()
+            };
+            let first_reorder_tab = sortable_tabs_json.len();
+            let cfg_items = match course.tab_configuration.as_deref().filter(|c| !c.trim().is_empty()) {
+                Some(raw) => match yaml::decode(raw).map_err(crate::api::raised::yaml_err)? {
+                    YamlVal::Array(items) => items,
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
+            };
             for t in raw_tabs {
                 if t.id == TabId::Builtin(TAB_SETTINGS) {
                     continue;
@@ -1374,10 +1391,45 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                 };
                 // Rails serializes the raw `tabs_available` hashes: the route
                 // helper name as `href`, plus `icon`, `visibility`, `hidden_unused`.
+                if let TabId::NavMenuLink(link) = t.id {
+                    let id = format!("nav_menu_link_{link}");
+                    let kind = if course_links.contains(&link) { "course" } else { "account" };
+                    // `NavMenuLinkTabs.make_tab`
+                    let mut obj = Map::new();
+                    obj.insert("href".into(), json!("nav_menu_link_url"));
+                    obj.insert("args".into(), json!([t.href]));
+                    obj.insert("id".into(), json!(id));
+                    obj.insert("label".into(), json!(t.label));
+                    obj.insert("external".into(), json!(true));
+                    obj.insert("css_class".into(), json!(t.css_class));
+                    obj.insert("target".into(), json!("_blank"));
+                    obj.insert("link_context_type".into(), json!(kind));
+                    obj.insert("disabled_message".into(), json!(disabled_msg));
+                    sortable_tabs_json.push(Value::Object(obj));
+                    continue;
+                }
                 let TabId::Builtin(n) = t.id else {
                     sortable_tabs_json.push(tool_tab_json(t, cid, disabled_msg));
                     continue;
                 };
+                if n == TAB_ITEM_BANKS {
+                    // `override_item_banks_tab`: the tool's tab without `args`
+                    let href = if t.href.ends_with("/item_banks") { "course_item_banks_path" } else { "course_new_quizzes_banks_path" };
+                    let mut obj = Map::new();
+                    obj.insert("id".into(), json!(n.to_string()));
+                    obj.insert("label".into(), json!(t.label));
+                    obj.insert("css_class".into(), json!(t.css_class));
+                    obj.insert("visibility".into(), t.visibility.as_ref().map_or(Value::Null, |v| json!(v)));
+                    obj.insert("href".into(), json!(href));
+                    obj.insert("external".into(), json!(false));
+                    obj.insert("hidden".into(), json!(t.hidden));
+                    if t.target.as_deref() == Some("_blank") {
+                        obj.insert("target".into(), json!("_blank"));
+                    }
+                    obj.insert("disabled_message".into(), json!(disabled_msg));
+                    sortable_tabs_json.push(Value::Object(obj));
+                    continue;
+                }
                 let (href_name, icon) = match n {
                     0 => ("course_path", None),
                     14 => ("course_announcements_path", Some("icon-announcement")),
@@ -1396,7 +1448,13 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                     12 => ("course_conferences_path", None),
                     16 => ("course_collaborations_path", None),
                     17 => ("course_lti_collaborations_path", None),
-                    _ => return Err(Fallback("courses#settings unmapped nav tab")),
+                    20 => ("course_course_pacing_path", None),
+                    21 => ("course_search_path", None),
+                    22 => ("course_accessibility_index_path", None),
+                    24 => ("course_youtube_migration_path", None),
+                    26 => ("course_notebook_path", None),
+                    // TAB_SETTINGS is skipped above; Schedule and Groups are K-5 only
+                    _ => unreachable!("course tab {n} outside K-5 reordering"),
                 };
                 let mut obj = Map::new();
                 obj.insert("id".into(), json!(n.to_string()));
@@ -1420,6 +1478,13 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                 }
                 obj.insert("disabled_message".into(), json!(disabled_msg));
                 sortable_tabs_json.push(Value::Object(obj));
+            }
+            for tab in &mut sortable_tabs_json[first_reorder_tab..] {
+                if let Value::Object(obj) = tab {
+                    if let Some(merged) = merge_saved_entry(&cfg_items, obj)? {
+                        *obj = merged;
+                    }
+                }
             }
         }
         if course_settings_nav_react {
@@ -2004,7 +2069,16 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     } else {
         let _ = write!(content, "{quota_mb}");
     }
-    content.push_str(" megabytes</div>\n      </div>\n");
+    content.push_str(" megabytes</div>\n");
+    if turnitin_enabled {
+        let disabled = if can_manage { "" } else { " disabled=\"disabled\"" };
+        let _ = write!(
+            content,
+            "      </div><div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_turnitin_comments\">Turnitin Comments:</label></div>\n        <div class=\"nobr\">\n          <span class=\"aside\">these comments will be shown to students when submitting a Turnitin-enabled assignment</span>\n          <br/>\n          <textarea style=\"width: 90%; height: 50px;\"{disabled} name=\"course[turnitin_comments]\" id=\"course_turnitin_comments\">\n{}</textarea>\n        </div>\n",
+            html_escape(course.turnitin_comments.as_deref().unwrap_or(""))
+        );
+    }
+    content.push_str("      </div>\n");
 
     // Large Course SpeedGrader filter
     if filter_sg_flag {
@@ -2803,4 +2877,40 @@ fn tool_tab_json(t: &crate::page::Tab, course_id: i64, disabled_msg: &str) -> Va
     }
     obj.insert("disabled_message".into(), json!(disabled_msg));
     Value::Object(obj)
+}
+
+/// `tabs_available` on a tab saved in `tab_configuration` (Home is
+/// re-added from the defaults): the saved hash keeps its own keys, gets the
+/// tab's label, href, css_class, args, visibility, external and icon (nil
+/// when absent), then target and link_context_type when set, then the keys
+/// added after (`hidden_unused`, `immovable`, `disabled_message`).
+fn merge_saved_entry(items: &[YamlVal], tab: &Map<String, Value>) -> Result<Option<Map<String, Value>>, Fallback> {
+    let Some(id) = tab.get("id").and_then(Value::as_str).filter(|id| *id != "0") else { return Ok(None) };
+    for item in items {
+        let Value::Object(mut saved) = crate::api::raised::yaml_json(item)? else { continue };
+        let saved_id = match saved.get("id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        if saved_id != id {
+            continue;
+        }
+        saved.insert("id".into(), json!(id));
+        for key in ["label", "href", "css_class", "args", "visibility", "external", "icon"] {
+            saved.insert(key.into(), tab.get(key).cloned().unwrap_or(Value::Null));
+        }
+        for key in ["target", "link_context_type"] {
+            if let Some(v) = tab.get(key).filter(|v| !v.is_null() && **v != Value::Bool(false)) {
+                saved.insert(key.into(), v.clone());
+            }
+        }
+        for key in ["hidden_unused", "immovable", "disabled_message"] {
+            if let Some(v) = tab.get(key) {
+                saved.insert(key.into(), v.clone());
+            }
+        }
+        return Ok(Some(saved));
+    }
+    Ok(None)
 }

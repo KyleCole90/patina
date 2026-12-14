@@ -132,11 +132,6 @@ async fn user_tabs_action(
     }
 
     let root_id = call.ctx.domain_root_account.id;
-    if facts.has_nav_menu_links
-        && flag_enabled(&call, ContextRef::Account(root_id), "nav_menu_links").await?
-    {
-        return Err(Fallback("user tabs nav_menu_links"));
-    }
 
     let root_chain = cdb::account_chain(pool, root_id).await?;
     let user_tools = user_tool_tabs(&call, root_id, me).await?;
@@ -206,12 +201,18 @@ async fn user_tabs_action(
         "past_global_announcements",
         "/account_notifications",
     ));
+    // `insert_nav_menu_link_tabs`: the root account's `user_nav` links
+    if flag_enabled(&call, ContextRef::Account(root_id), "nav_menu_links").await? {
+        for (id, label, url) in ndb::account_menu_links(pool, &[root_id], true).await? {
+            tabs.push(Tab::menu_link(id, &label, url));
+        }
+    }
 
     let ctx_origin = context_origin(host.as_deref());
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "users", target_uid))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "users", &target_uid.to_string()))
         .collect();
     Ok(call.json(Value::Array(out)))
 }
@@ -240,7 +241,7 @@ async fn course_tabs_action(
     // `course_subject_tabs` only changes a K-5 subject course
     let subject_tabs = includes.iter().any(|i| i == "course_subject_tabs");
 
-    let (can_read, tabs) = match compute_course_tabs(&call, &course, true, subject_tabs).await? {
+    let (can_read, tabs) = match compute_course_tabs(&call, &course, subject_tabs).await? {
         Some(v) => v,
         None => return Ok(call.error(ApiError::NotFound)),
     };
@@ -252,7 +253,7 @@ async fn course_tabs_action(
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "courses", course.id))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "courses", &course.id.to_string()))
         .collect();
     Ok(call.json(Value::Array(out)))
 }
@@ -260,14 +261,15 @@ async fn course_tabs_action(
 /// `tabs_available_json(course, user, session, ["external"])`, as
 /// `course_json`'s `tabs`; `None` when the user can't read the course.
 pub(crate) async fn course_tabs_values(call: &Call, course: &cdb::CourseFull) -> Result<Option<Vec<Value>>, Fallback> {
-    let Some((true, tabs)) = compute_course_tabs(call, course, true, false).await? else {
+    let subject_tabs = ruby_array(&call.params, "include").unwrap_or_default().iter().any(|i| i == "course_subject_tabs");
+    let Some((true, tabs)) = compute_course_tabs(call, course, subject_tabs).await? else {
         return Ok(None);
     };
     let ctx_origin = context_origin(call.ctx.test_host.as_deref());
     Ok(Some(
         tabs.iter()
             .enumerate()
-            .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "courses", course.id))
+            .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "courses", &course.id.to_string()))
             .collect(),
     ))
 }
@@ -312,7 +314,7 @@ async fn update_course_tab_action(
 
     // `context_tabs` reads `tab_configuration` first, so its raises come first
     let stored: Vec<TabCfgEntry> = parse_tab_config_entries(course.tab_configuration.as_deref())?;
-    let Some((_can_read, tabs)) = compute_course_tabs(&call, &course, false, false).await? else {
+    let Some((_can_read, tabs)) = compute_course_tabs(&call, &course, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -320,6 +322,14 @@ async fn update_course_tab_action(
     let Some(found_idx) = tabs.iter().position(|t| t.css_class == css_class) else {
         return Err(Fallback::nil_method("with_indifferent_access"));
     };
+    // `tab_configuration` is `canvas_k6_tab_configuration`'s full tab hashes
+    // when unset under canvas_k6_theme; they're kept only when the counts match
+    if course.tab_configuration.is_none()
+        && tabs.len() == crate::page::nav::canvas_k6_tab_configuration().len()
+        && flag_enabled(&call, ContextRef::Course(course.id), "canvas_k6_theme").await?
+    {
+        return Err(Fallback("tabs update on the canvas_k6_theme default configuration"));
+    }
     let mut tab = tabs[found_idx].clone();
     let mut tab_pos = found_idx + 1;
 
@@ -404,7 +414,7 @@ async fn update_course_tab_action(
     }
 
     let ctx_origin = context_origin(host.as_deref());
-    Ok(call.json(tab_to_json(&tab, tab_pos, &ctx_origin, &call.origin, "courses", course.id)))
+    Ok(call.json(tab_to_json(&tab, tab_pos, &ctx_origin, &call.origin, "courses", &course.id.to_string())))
 }
 
 // ============================================================================
@@ -432,23 +442,10 @@ async fn account_tabs_action(
         return Ok(call.error(ApiError::NotFound));
     }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
+    let is_site_admin = account.id == site_admin;
     let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
-    if root != call.ctx.domain_root_account.id || account.id == site_admin {
-        return Err(Fallback("account outside domain root"));
-    }
     let chain = cdb::account_chain(pool, account.id).await?;
     let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let conference_lti =
-        flag_enabled(&call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await?;
-    if ndb::unported_tab_sources_for(pool, "Account", account.id, &chain_ids, conference_lti).await? {
-        return Err(Fallback("LTI 2 apps or plugin settings"));
-    }
-    if cdb::has_nav_menu_links_for_context(pool, "Account", account.id).await? {
-        return Err(Fallback("account nav_menu_links"));
-    }
-    if flag_enabled(&call, ContextRef::Account(account.id), "new_quizzes_native_experience").await? {
-        return Err(Fallback("account navigation flag"));
-    }
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
@@ -479,7 +476,7 @@ async fn account_tabs_action(
     let granted = |p: &str| {
         canvas_policy::facts::Account::right(p).is_some_and(|r| rights.get(r).copied().unwrap_or(false))
     };
-    let (mut tools, quiz_tools) = scope_tool_tabs(
+    let (tools, quiz_tools) = scope_tool_tabs(
         pool,
         &all_tools,
         "account_navigation",
@@ -491,13 +488,6 @@ async fn account_tabs_action(
         granted,
     )
     .await?;
-    if !quiz_tools.is_empty()
-        && !(flag_enabled(&call, ContextRef::Account(site_admin), "new_quizzes_account_course_level_item_banks").await?
-            && flag_enabled(&call, ContextRef::Account(account.id), "quizzes_next").await?)
-    {
-        tools.retain(|t| t.lti2 || !quiz_tools.contains(&t.tool_id));
-    }
-
     let root_settings = Settings::parse(chain.last().and_then(|a| a.settings.as_deref()));
     let a11y = flag_enabled(&call, ContextRef::Account(account.id), "a11y_checker").await?
         || flag_enabled(&call, ContextRef::Account(site_admin), "a11y_checker_ga2_features").await?;
@@ -508,7 +498,7 @@ async fn account_tabs_action(
     let af = AccountFacts {
         id: account.id,
         root: is_root,
-        site_admin: false,
+        site_admin: is_site_admin,
         allow_sis_import: account.allow_sis_import,
         new_reports_ui: flag_enabled(&call, ContextRef::Account(account.id), "new_account_reports_ui").await?,
         grading_scheme_updates: flag_enabled(&call, ContextRef::Account(site_admin), "grading_scheme_updates").await?,
@@ -516,21 +506,44 @@ async fn account_tabs_action(
         branding_allowed: is_root || bool_setting(&root_settings, "sub_account_includes", false)?,
         sub_account_apps: flag_enabled(&call, ContextRef::Account(root), "canvas_apps_sub_account_access").await?
             && flag_enabled(&call, ContextRef::Account(root), "lti_registrations_usage_data").await?,
-        admin_tools: ["undelete_courses", "view_course_changes", "view_grade_changes", "view_notifications"]
+        // `can_see_admin_tools_tab?` is false on site admin
+        admin_tools: !is_site_admin && ["undelete_courses", "view_course_changes", "view_grade_changes", "view_notifications"]
             .iter()
             .any(|p| rights[p]),
         eportfolios_deprecated: root_settings.get("enable_eportfolios").and_then(|v| v.as_bool()) == Some(true)
             && flag_enabled(&call, ContextRef::Account(root), "eportfolio_deprecation_notice").await?,
-        release_notes: false,
+        release_notes: is_site_admin && crate::release_note::enabled(&call.ctx).await,
         tools,
     };
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
-    let tabs = nav::account_tabs(&af, &can);
+    // `NavMenuLinkTabs.account_tabs` under the root's `nav_menu_links`
+    let links = if flag_enabled(&call, ContextRef::Account(root), "nav_menu_links").await? {
+        ndb::account_menu_links(pool, &chain_ids, false)
+            .await?
+            .into_iter()
+            .map(|(id, label, url)| Tab::menu_link(id, &label, url))
+            .collect()
+    } else {
+        vec![]
+    };
+    let mut tabs = nav::account_tabs_with_links(&af, &can, links);
+    // `Account#to_param`
+    let param = if is_site_admin { "site_admin".to_string() } else { account.id.to_string() };
+    if flag_enabled(&call, ContextRef::Account(account.id), "new_quizzes_native_experience").await? {
+        nav::override_item_banks(&mut tabs, "Item Banks", &format!("/accounts/{param}/banks"), false);
+    }
+    // `context_tabs` drops quiz LTI tabs unless `new_quizzes_navigation_placements_enabled?`
+    if !quiz_tools.is_empty()
+        && !(flag_enabled(&call, ContextRef::Account(site_admin), "new_quizzes_account_course_level_item_banks").await?
+            && flag_enabled(&call, ContextRef::Account(account.id), "quizzes_next").await?)
+    {
+        tabs.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
+    }
     let ctx_origin = context_origin(host.as_deref());
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "accounts", account.id))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "accounts", &param))
         .collect();
     Ok(call.json(Value::Array(out)))
 }
@@ -596,33 +609,24 @@ pub(crate) async fn group_tabs_values(
     host: Option<&str>,
 ) -> Result<Vec<Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if ndb::unported_tab_sources_for(pool, "Group", group_id, &[], false).await? {
-        return Err(Fallback("LTI 2 apps or plugin settings"));
-    }
     let new_collab = if context_type == "Course" {
         flag_enabled(call, ContextRef::Course(context_id), "new_collaborations").await?
     } else {
         flag_enabled(call, ContextRef::Account(account_id), "new_collaborations").await?
     };
-
-    let b = format!("/groups/{group_id}");
-    let mut tabs = vec![
-        Tab::link(0, "Home", "home", b.clone()),
-        Tab::link(1, "Announcements", "announcements", format!("{b}/announcements")),
-        Tab::link(2, "Pages", "pages", format!("{b}/wiki")),
-        Tab::link(3, "People", "people", format!("{b}/users")),
-        Tab::link(4, "Discussions", "discussions", format!("{b}/discussion_topics")),
-        Tab::link(5, "Files", "files", format!("{b}/files")),
-    ];
-    if new_collab {
-        tabs.push(Tab::link(8, "Collaborations", "collaborations", format!("{b}/lti_collaborations")));
-    }
+    let chain: Vec<i64> = cdb::account_chain(pool, account_id).await?.iter().map(|a| a.id).collect();
+    // `context_tabs` keeps Conferences only under `WebConference.config`
+    // with no context: an enabled conference plugin
+    let content = ndb::group_content(pool, group_id, context_type, context_id, &chain).await?;
+    let g = nav::GroupFacts { id: group_id, new_collaborations: new_collab, content };
+    // the caller has `read`, so the conference and collaboration tabs are listed
+    let tabs = nav::group_tabs(&g, &|r| r == "read");
 
     let ctx_origin = context_origin(host);
     Ok(tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "groups", group_id))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "groups", &group_id.to_string()))
         .collect())
 }
 
@@ -633,49 +637,21 @@ pub(crate) async fn group_tabs_values(
 pub(crate) async fn compute_course_tabs(
     call: &Call,
     course: &cdb::CourseFull,
-    allow_k5: bool,
     subject_tabs: bool,
 ) -> Result<Option<(bool, Vec<Tab>)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if course.horizon_course || course.homeroom_course {
-        return Err(Fallback("horizon or homeroom course tabs"));
-    }
     let ctx = ContextRef::Course(course.id);
     let account = ContextRef::Account(course.account_id);
     let root = ContextRef::Account(course.root_account_id);
-    for (c, f) in [
-        (ctx, "smart_search"),
-        (ctx, "new_quizzes_native_experience"),
-        (ctx, "canvas_k6_theme"),
-        (ctx, "a11y_checker_eap"),
-        (root, "ams_root_account_integration"),
-        (root, "allow_limited_access_for_students"),
-    ] {
-        if flag_enabled(call, c, f).await? {
-            return Err(Fallback("course navigation flag"));
-        }
-    }
-
-    // the YouTube Migration tab also needs `has_studio_integration?`
-    if flag_enabled(call, ctx, "youtube_migration").await? && cdb::any_studio_tool(pool).await? {
-        return Err(Fallback("course navigation flag"));
-    }
-
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    if chain.iter().any(|a| Settings::parse(a.settings.as_deref()).truthy("horizon_account")) {
-        return Err(Fallback("horizon account"));
-    }
-    let k5_subject = resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0;
-    if k5_subject && !allow_k5 {
-        return Err(Fallback("canvas for elementary tabs"));
-    }
+    // `elementary_enabled?`, `elementary_homeroom_course?`, `elementary_subject_course?`
+    let k5 = resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0;
+    let k5_homeroom = k5 && course.homeroom_course;
+    let k5_subject = k5 && !course.homeroom_course;
+    // `horizon_course?`
+    let horizon = course.horizon_course && flag_enabled(call, account, "horizon_course_setting").await?;
     let site_admin = crate::site_admin::id(&call.ctx).await?;
-    let conference_lti =
-        flag_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await?;
-    if ndb::unported_tab_sources_for(pool, "Course", course.id, &chain_ids, conference_lti).await? {
-        return Err(Fallback("LTI 2 apps or plugin settings"));
-    }
     let all_tools = ndb::active_tools(pool).await?;
     let tool_scope = ToolScope { course: Some(course.id), chain: &chain_ids };
 
@@ -707,38 +683,62 @@ pub(crate) async fn compute_course_tabs(
     let granted = |p: &str| {
         canvas_policy::facts::Course::right(p).is_some_and(|r| rights.get(r).copied().unwrap_or(false))
     };
-    let (mut tools, quiz_tools) = scope_tool_tabs(
-        pool,
-        &all_tools,
-        "course_navigation",
-        &tool_scope,
-        flag_enabled(call, root, "lti_registrations_next").await?,
-        flag_enabled(call, ctx, "analytics_2").await?,
-        false,
-        "en",
-        granted,
-    )
-    .await?;
-    // `context_tabs` drops quiz LTI tabs unless
-    // `new_quizzes_navigation_placements_enabled?`
-    if !quiz_tools.is_empty()
-        && !(flag_enabled(call, ContextRef::Account(site_admin), "new_quizzes_account_course_level_item_banks").await?
-            && flag_enabled(call, ctx, "quizzes_next").await?)
-    {
-        tools.retain(|t| t.lti2 || !quiz_tools.contains(&t.tool_id));
-    }
-
-    // `tabs_available(api: true)` keeps hidden external tools for admins
-    let hidden_tools = tools.iter().any(|t| t.hidden);
-
-    let config = parse_tab_config_pairs(course.tab_configuration.as_deref())?;
+    let lti_next = flag_enabled(call, root, "lti_registrations_next").await?;
+    // `include_external` is false for a homeroom
+    let (tools, quiz_tools) = if k5_homeroom {
+        (vec![], vec![])
+    } else {
+        scope_tool_tabs(
+            pool,
+            &all_tools,
+            "course_navigation",
+            &tool_scope,
+            lti_next,
+            flag_enabled(call, ctx, "analytics_2").await?,
+            false,
+            "en",
+            granted,
+        )
+        .await?
+    };
+    // `Course#tab_configuration` under `canvas_k6_theme`
+    let config = if course.tab_configuration.is_none() && flag_enabled(call, ctx, "canvas_k6_theme").await? {
+        nav::canvas_k6_tab_configuration().into_iter().map(|(id, h)| (id, h.unwrap_or(false))).collect()
+    } else {
+        parse_tab_config_pairs(course.tab_configuration.as_deref())?
+    };
     let s = Settings::parse(course.settings.as_deref());
-    let content = ndb::course_content(pool, course.id).await?;
+    let mut content = ndb::course_content(pool, course.id).await?;
+    let ams = flag_enabled(call, root, "ams_root_account_integration").await?
+        && flag_enabled(call, ctx, "ams_course_integration").await?;
+    // `Context#active_record_types` counts AMS as quiz content
+    content.quizzes |= ams;
+    // `SmartSearch.smart_search_available?`
+    content.smart_search = flag_enabled(call, ctx, "smart_search").await?
+        && crate::page::context::bedrock_client_present(&call.ctx).await?;
+    // `has_studio_integration?`: an available arc.instructure.com tool
+    if flag_enabled(call, ctx, "youtube_migration").await? {
+        let deployments = if lti_next {
+            let mut root_first = chain_ids.clone();
+            root_first.reverse();
+            Some(crate::page::context::control_deployments(pool, &root_first, Some(course.id)).await?)
+        } else {
+            None
+        };
+        content.youtube_migration = all_tools.iter().any(|t| {
+            tool_scope.has(t)
+                && t.domain.as_deref() == Some("arc.instructure.com")
+                && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
+        });
+    }
+    let a11y_checker = (flag_enabled(call, account, "a11y_checker").await?
+        && flag_enabled(call, ctx, "a11y_checker_eap").await?)
+        || flag_enabled(call, account, "a11y_checker_ga1").await?;
     let cf = CourseFacts {
         id: course.id,
         config,
         course_paces: s.truthy("enable_course_paces"),
-        a11y_checker: flag_enabled(call, account, "a11y_checker_ga1").await?,
+        a11y_checker,
         ai_experiences: flag_enabled(call, ctx, "ai_experiences").await?,
         notebook: flag_enabled(call, account, "notebook").await?,
         new_collaborations: flag_enabled(call, ctx, "new_collaborations").await?,
@@ -750,29 +750,41 @@ pub(crate) async fn compute_course_tabs(
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
     // `NavMenuLinkTabs.course_tabs` under the root's `nav_menu_links`
     let mut links = Vec::new();
-    if flag_enabled(call, root, "nav_menu_links").await? {
+    if !k5_homeroom && flag_enabled(call, root, "nav_menu_links").await? {
         let rows = canvas_db::courses_self_enroll::course_nav_menu_links(pool, course.id, &chain_ids).await?;
-        if rows.iter().filter(|r| r.3).count() > 1 {
-            return Err(Fallback("course nav_menu_links without ORDER BY"));
-        }
         for (id, label, url, _) in rows {
             links.push(nav::Tab::menu_link(id, &label, url));
         }
     }
-    if !links.is_empty() && k5_subject {
-        return Err(Fallback("k5 course tabs with nav_menu_links"));
-    }
-    let tabs = if k5_subject && subject_tabs {
+    let mut tabs = if k5_homeroom {
+        nav::elementary_homeroom_nav_tabs(&cf, &can)
+    } else if k5_subject && subject_tabs {
         let groups = cdb::course_has_active_groups(pool, course.id).await?;
-        nav::course_subject_tabs(&cf, &can, groups)
+        nav::course_subject_tabs_with_links(&cf, &can, groups, links)
     } else if k5_subject {
-        if hidden_tools {
-            return Err(Fallback("k5 course tabs with hidden external tool"));
-        }
-        nav::elementary_course_nav_tabs(&cf, &can)
+        nav::elementary_course_nav_tabs_with_links(&cf, &can, links, true)
     } else {
-        nav::course_tabs_api_with_links(&cf, &can, links)
+        nav::course_tabs_full(&cf, &can, horizon, true, false, links)
     };
+    // `NewQuizzesHelper.override_item_banks_tab`
+    if ams || flag_enabled(call, ctx, "new_quizzes_native_experience").await? {
+        let href = format!("/courses/{}/{}", course.id, if ams { "item_banks" } else { "banks" });
+        nav::override_item_banks(&mut tabs, "Item Banks", &href, ams);
+    }
+    // the item banks tab only for a user who may manage content or assignments
+    if !nav::rights::GRANULAR_MANAGE_COURSE_CONTENT.iter().chain(nav::rights::GRANULAR_MANAGE_ASSIGNMENT).any(|r| can(r))
+        && let Some(at) = tabs.iter().position(|t| t.label == "Item Banks" && (t.external || t.id == TabId::Builtin(nav::TAB_ITEM_BANKS)))
+    {
+        tabs.remove(at);
+    }
+    // `context_tabs` then drops quiz LTI tabs (an overridden item banks tab
+    // no longer names its tool) unless `new_quizzes_navigation_placements_enabled?`
+    if !quiz_tools.is_empty()
+        && !(flag_enabled(call, ContextRef::Account(site_admin), "new_quizzes_account_course_level_item_banks").await?
+            && flag_enabled(call, ctx, "quizzes_next").await?)
+    {
+        tabs.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
+    }
     Ok(Some((true, tabs)))
 }
 
@@ -837,10 +849,16 @@ struct TabCfgEntry {
 impl TabCfgEntry {
     /// `{"id" => ..., "hidden" => ..., "position" => ...}` built from a tab.
     fn fresh(id: &TabId, hidden: bool, position: i64) -> TabCfgEntry {
-        // a shown tab has no `hidden`, so its entry stores `hidden: nil`
+        // a shown tab has no `hidden`, so its entry stores `hidden: nil`; a
+        // tool's tab always has one (`default: disabled`)
+        let hidden = match (hidden, id) {
+            (true, _) => YamlVal::Bool(true),
+            (false, TabId::Tool(_)) => YamlVal::Bool(false),
+            (false, _) => YamlVal::Nil,
+        };
         let pairs = vec![
             (YamlVal::Str("id".into()), tab_id_yaml(id)),
-            (YamlVal::Str("hidden".into()), if hidden { YamlVal::Bool(true) } else { YamlVal::Nil }),
+            (YamlVal::Str("hidden".into()), hidden),
             (YamlVal::Str("position".into()), YamlVal::Int(position)),
         ];
         TabCfgEntry { id: Some(id.clone()), pairs, indifferent: false }
@@ -995,7 +1013,7 @@ fn tab_to_json(
     ctx_origin: &str,
     req_origin: &str,
     ctx_plural: &str,
-    ctx_id: i64,
+    ctx_id: &str,
 ) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), json!(tab.css_class));

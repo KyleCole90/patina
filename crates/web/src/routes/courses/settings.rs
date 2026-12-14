@@ -204,6 +204,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     // `enable_course_paces` (a boolean setting); turning it off runs
     // `remove_course_pacing_overrides_if_disabled` after the save
     let mut remove_pacing_overrides = false;
+    let mut inline_pacing_removal: Vec<(i64, i64, String)> = Vec::new();
     if params.has("enable_course_paces") && is_scalar_param(params.value("enable_course_paces")) {
         let b = param_to_bool(params.value("enable_course_paces"))?;
         let was = get_yaml_val(&old_entries, "enable_course_paces") == Some(&YamlVal::Bool(true));
@@ -211,10 +212,10 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         if was && !b
             && flag_enabled(&call, ContextRef::Account(course.root_account_id), "course_pace_remove_overrides_on_disable").await?
         {
-            if call.ctx.app.test_mode && cdb::course_has_pacing_overrides(pool, course.id).await? {
+            if call.ctx.app.test_mode {
                 // `delay_if_production` runs the removal inline here: it
                 // destroys overrides and recomputes due dates
-                return Err(Fallback("update_settings remove course pacing overrides"));
+                inline_pacing_removal = cdb::course_pacing_overrides(pool, course.id).await?;
             }
             remove_pacing_overrides = !call.ctx.app.test_mode;
         }
@@ -467,6 +468,12 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         .map_err(Fallback::after_write)?;
     }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    if !inline_pacing_removal.is_empty() {
+        let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
+        super::writes::remove_pacing_overrides_inline(pool, course.id, course.root_account_id, &inline_pacing_removal, &zone, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     if disable_conditional_release && !call.ctx.app.test_mode {
         let default_shard = canvas_db::default_shard_id(pool).await?;

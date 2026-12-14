@@ -3,7 +3,7 @@
 //! `AccessibilityController#index`, and `ContextController#undelete_*`.
 
 mod extra;
-mod messages;
+pub(crate) mod messages;
 mod undelete;
 pub(super) use undelete::model_json;
 

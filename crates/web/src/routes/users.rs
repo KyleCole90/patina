@@ -25,7 +25,7 @@ mod profile_settings;
 pub(crate) use profile_settings::{other_profile_form, own_profile_main, readable_enrollment_type};
 pub(crate) use extra_actions::{become_user_redirect, become_user_redirect_at};
 mod profile_update;
-mod show_page;
+pub(crate) mod show_page;
 pub(crate) use show_page::password_policy_json;
 pub(crate) mod user_list;
 pub(crate) mod user_list_v1;

@@ -365,7 +365,7 @@ async fn group_roster_user_page(
         }
         if pairing { right.push_str("<div id=\"pairing-code\"></div>\n"); }
         right.push_str(&format!("</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n"));
-        let avatar = roster_user::profile_avatar(&req, &shell, &user, &short_name, reported)?;
+        let avatar = roster_user::profile_avatar(&req, &shell, &user, &short_name, reported).await?;
         let mut content = roster_user::profile_main(ctx.parent_course.as_ref().map(|c| c.id), &req, &shell, target, avatar.as_deref(), &mut own_profile).await?;
         if show_messages {
             let title = html_escape(&crate::i18n::t(l, "context.new_roster_user.legends.recent_messages", "Recent Messages", &[]));
@@ -484,7 +484,7 @@ async fn group_roster_user_page(
             let (url, alt) = if reported && !remove_avatar {
                 ("/images/messages/avatar-50.png".to_owned(), String::new())
             } else {
-                (roster_user::avatar_url(&req, &shell, &user)?, short_name.clone())
+                (roster_user::avatar_url(&req, &shell, &user).await?, short_name.clone())
             };
             content.push_str(&format!(r#"<div style="margin-bottom: 20px;">
     <span class="fs-exclude avatar " style="background-image: url({})"><span class="screenreader-only">{}</span></span>

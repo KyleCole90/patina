@@ -255,6 +255,22 @@ pub struct UserCourseEnrollment {
 }
 
 /// `Course#current_enrollments.where(user_id:)` for `courses#show`.
+/// `(type, enrollment_states.state, restricted_access)` per enrollment, for
+/// `participating_instructor?`.
+pub async fn enrollment_participation(
+    pool: &PgPool,
+    enrollment_ids: &[i64],
+) -> Result<Vec<(String, Option<String>, Option<bool>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.type, es.state, es.restricted_access FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.id = ANY($1) ORDER BY e.id",
+    )
+    .bind(enrollment_ids)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn course_current_enrollments_for_user(
     pool: &PgPool,
     course_id: i64,
@@ -4888,11 +4904,32 @@ pub struct RosterUserRow {
     pub avatar_image_url: Option<String>,
     pub avatar_state: Option<String>,
     pub preferences: Option<String>,
+    pub avatar_image_source: Option<String>,
+}
+
+/// courses#show's `@context_enrollment` (`enrollments.where(user_id:).first`)
+/// with its enrollment state: `(state, state_valid_until)`.
+pub async fn first_context_enrollment_state(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<(Option<String>, Option<NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT es.state, es.state_valid_until FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
+         ORDER BY e.id LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
 }
 
 pub async fn roster_user_row(pool: &PgPool, user_id: i64) -> Result<Option<RosterUserRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, short_name, sortable_name, pronouns, time_zone, avatar_image_url, avatar_state, preferences
+        "SELECT id, name, short_name, sortable_name, pronouns, time_zone, avatar_image_url, avatar_state, preferences,
+                avatar_image_source
          FROM public.users WHERE id = $1",
     )
     .bind(user_id)

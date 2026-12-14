@@ -1510,6 +1510,19 @@ pub(crate) async fn render_unauthorized_page(
     unauthorized_page_inner(req, shell, headers, wrap, public_name, active_tab, instui_topnav, true).await
 }
 
+/// [`render_unauthorized_page`] with `@unauthorized_message` set, under the
+/// "Not Yet Available" heading when `@unauthorized_reason` is `:unpublished`.
+pub(crate) async fn render_unauthorized_page_message(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    wrap: Box<dyn FnOnce(Page) -> Page + Send + '_>,
+    message: &str,
+    unpublished: bool,
+) -> Result<Response, Fallback> {
+    unauthorized_page_body(req, shell, headers, wrap, None, None, false, true, Some(message), unpublished).await
+}
+
 /// [`render_unauthorized_page`] with no `@context` (the dashboard): no
 /// message paragraph, and nothing set `@js_env`.
 pub(crate) async fn render_unauthorized_no_context(
@@ -1550,7 +1563,7 @@ pub(crate) async fn render_unauthorized_message(
     headers: &axum::http::HeaderMap,
     message: &str,
 ) -> Result<Response, Fallback> {
-    unauthorized_page_body(req, shell, headers, Box::new(|p| p), None, None, false, false, Some(message)).await
+    unauthorized_page_body(req, shell, headers, Box::new(|p| p), None, None, false, false, Some(message), false).await
 }
 
 /// `reject_student_view_student` after `require_context`: the 401 page in
@@ -1570,7 +1583,7 @@ pub(crate) async fn reject_student_view_in(
     );
     // nothing called `js_env` before the before_action: no head consent script
     let wrap = Box::new(move |p: Page| Page { js_env_from_view: true, ..wrap(p) });
-    let mut res = unauthorized_page_body(req, shell, headers, wrap, None, active_tab, false, true, Some(&msg)).await?;
+    let mut res = unauthorized_page_body(req, shell, headers, wrap, None, active_tab, false, true, Some(&msg), false).await?;
     // a before_action renders before `cache_buster`: `no-cache`, no Pragma
     let h = res.headers_mut();
     h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
@@ -1692,7 +1705,7 @@ async fn unauthorized_page_inner(
     instui_topnav: bool,
     with_context: bool,
 ) -> Result<Response, Fallback> {
-    unauthorized_page_body(req, shell, headers, wrap, public_name, active_tab, instui_topnav, with_context, None).await
+    unauthorized_page_body(req, shell, headers, wrap, public_name, active_tab, instui_topnav, with_context, None, false).await
 }
 
 /// `ms_office?`: `user_agent.include?("ms-office") || user_agent.match?(%r{Word/\d+\.\d+})`
@@ -1716,6 +1729,7 @@ async fn unauthorized_page_body(
     instui_topnav: bool,
     with_context: bool,
     unauthorized_message: Option<&str>,
+    unpublished: bool,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
     use axum::http::{StatusCode, header};
@@ -1733,10 +1747,13 @@ async fn unauthorized_page_body(
     let key = &req.ctx.app.cookie_key;
     let l = shell.locale.as_str();
     let access_denied = esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
-    let heading = if req.params.has("embedded") {
-        format!("        <h3>{access_denied}</h3>")
+    let (img, heading) = if unpublished {
+        let heading = esc(&crate::i18n::t(l, "shared.unauthorized.headings.unpublished", "Not Yet Available", &[]));
+        ("401_unpublished", format!("      <h1>{heading}</h1>"))
+    } else if req.params.has("embedded") {
+        ("401_permissions", format!("        <h3>{access_denied}</h3>"))
     } else {
-        format!("        <h1>{access_denied}</h1>")
+        ("401_permissions", format!("        <h1>{access_denied}</h1>"))
     };
     let pub_line = public_name.map_or(String::new(), |n| {
         let name = esc(n);
@@ -1762,7 +1779,7 @@ async fn unauthorized_page_body(
         String::new()
     };
     let content = format!(
-        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}{message}\n</div>"
+        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/{img}.svg\">\n{heading}{message}\n</div>"
     );
 
     // `store_location`; rendering sweeps the incoming flash

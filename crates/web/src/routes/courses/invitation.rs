@@ -41,7 +41,17 @@ pub(super) async fn pending(
         None => Vec::new(),
     };
     let pending = rows.iter().any(|r| matches!(r.workflow_state.as_str(), "invited" | "creation_pending"));
-    if !pending {
+    // `fetch_enrollment` skips `@context_enrollment` when `?invitation=` names
+    // another enrollment, then tries the user's temporary invitations
+    let mismatch = invitation.is_some_and(|u| !u.is_empty() && rows.iter().all(|r| r.uuid != u));
+    if pending && mismatch {
+        if let Some(login) = &ctx.login {
+            if cdb::user_has_temporary_invitations(pool, login.user.id).await? {
+                return Err(Fallback("invitation temporary invitations"));
+            }
+        }
+    }
+    if !pending || mismatch {
         // `?invitation=` looks up an invited or rejected enrollment of anyone's
         let Some(uuid) = invitation.filter(|u| !u.is_empty()) else { return Ok(None) };
         return match cdb::course_enrollment_state_by_uuid(pool, course.id, uuid).await?.as_deref() {
@@ -55,7 +65,6 @@ pub(super) async fn pending(
         || inv.self_enrolled == Some(true)
         || inv.state.as_deref() != Some("invited")
         || inv.restricted_access != Some(false)
-        || invitation.is_some_and(|u| !u.is_empty() && u != inv.uuid)
     {
         return Err(Fallback(UNPORTED));
     }
@@ -65,8 +74,9 @@ pub(super) async fn pending(
         return Err(Fallback("invitation session state"));
     }
     let chain = pedb::account_chain_settings(pool, course.account_id).await?;
-    let root = chain.iter().position(|a| a.parent_account_id.is_none()).ok_or(Fallback("root account"))?;
-    let previews = account_inherited_bool(&chain[root..=root], "allow_invitation_previews", false);
+    // the chain runs leaf to root; only the root's setting counts
+    let root = chain.iter().find(|a| a.parent_account_id.is_none());
+    let previews = account_inherited_bool(root.map(std::slice::from_ref).unwrap_or_default(), "allow_invitation_previews", false);
     Ok(Some(Pending { enrollment: inv, previews }))
 }
 
@@ -84,14 +94,11 @@ pub(super) async fn transition(ctx: &Ctx, course: &CourseFull, enrollment_id: i6
     let e = estore::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let now = ctx.clock.now_naive();
     if to != "active" {
-        if estore::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
-            return Err(Fallback("invitation reject with side effects"));
+        // `reject!` and its save callbacks, as the enrollments API rejects
+        if !crate::routes::enrollments::api::reject_invited_enrollment(pool, course.id, e.id, now).await? {
+            // write-safety: Ok(false) returns before any write.
+            return Err(Fallback::raised("RuntimeError", "can't reject".into()));
         }
-        let mut tx = pool.begin().await?;
-        estore::update_enrollment_workflow_state(&mut *tx, e.id, to, None, now).await?;
-        estore::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, "rejected", None, None, false, now).await?;
-        estore::touch_user(&mut *tx, e.user_id, now).await?;
-        tx.commit().await?;
         return Ok(());
     }
     // Share the API's cached due date refresh for enrolled students.
