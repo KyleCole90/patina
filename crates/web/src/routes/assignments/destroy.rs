@@ -15,6 +15,12 @@ pub(crate) struct RubricUnlink {
     rubric_id: i64,
     context_type: String,
     context_id: i64,
+    /// `update_assignment_points`: the rubric's points, which the association's
+    /// save assigns to this same (already deleted) record and saves
+    points: Option<f64>,
+    points_before: Option<f64>,
+    /// `assert_uniqueness`: the other grading associations, `(id, rubric_id)`
+    replaced: Vec<(i64, i64)>,
 }
 
 impl RubricUnlink {
@@ -31,21 +37,26 @@ impl RubricUnlink {
             return Ok(None);
         };
         let rubric = rubric_writes::find_rubric_full(pool, link.rubric_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        // `update_assignment_points` would save the deleted assignment
-        // itself (the association's object is this same record)
-        if link.use_for_grading == Some(true) && rubric.points_possible.is_some_and(|p| asg_points != Some(p)) {
-            return Err(Fallback("assignment destroy rubric points differ"));
-        }
+        // `update_assignment_points`: the association's object is this same
+        // record, so its save is the assignment's deleted save
+        let points = rubric.points_possible.filter(|p| link.use_for_grading == Some(true) && asg_points != Some(*p));
         // `assert_uniqueness` destroys every other grading association
-        if !rubric_writes::other_grading_rubric_associations(pool, "Assignment", asg_id, Some(link.id)).await?.is_empty() {
-            return Err(Fallback("assignment destroy duplicate grading rubric associations"));
-        }
+        let replaced = rubric_writes::other_grading_rubric_associations(pool, "Assignment", asg_id, Some(link.id)).await?;
         Ok(Some(Self {
             assoc_id: link.id,
             rubric_id: link.rubric_id,
             context_type: link.context_type,
             context_id: link.context_id,
+            points,
+            points_before: asg_points,
+            replaced,
         }))
+    }
+
+    /// The rubric's points and the assignment's before, when the
+    /// association's save folds them into the deleted save.
+    fn folded_points(&self) -> Option<(f64, Option<f64>)> {
+        self.points.map(|p| (p, self.points_before))
     }
 
     /// `SoftDeletable#destroy`: the deleted save, `update_alignments` (no
@@ -53,12 +64,24 @@ impl RubricUnlink {
     /// and the rubric's own destroy once nothing uses it).
     pub(crate) async fn apply(
         self,
-        pool: &canvas_db::PgPool,
+        call: &Call,
         asg_id: i64,
         root_account_id: i64,
         now: chrono::NaiveDateTime,
     ) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
         rubric_writes::ra_soft_delete(pool, self.assoc_id, now).await?;
+        if !self.replaced.is_empty() {
+            use crate::routes::outcomes_rubrics::{common::Perm, rubrics_writes};
+            let perm = Perm::load(
+                call,
+                canvas_policy::enrollment_facts::GroupScope::default(),
+                &canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope::default(),
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            rubrics_writes::replace_other_grading_associations(&perm, pool, &self.replaced, self.rubric_id, now).await?;
+        }
         rubric_writes::sync_content_outcome_alignments(
             pool, "Assignment", asg_id, &self.context_type, self.context_id, root_account_id, &[], now,
         )
@@ -159,30 +182,48 @@ pub(super) async fn destroy_cascade(
             "graders_anonymous_to_graders",
         ]
     };
+    let folded_points = rubric.as_ref().and_then(RubricUnlink::folded_points);
     if let Some(rubric) = rubric {
-        rubric.apply(pool, asg_id, course.root_account_id, now).await.map_err(guard(wrote))?;
+        rubric.apply(call, asg_id, course.root_account_id, now).await.map_err(guard(wrote))?;
         wrote = true;
     }
     if let Some((_, subs)) = &checkpoints {
         for (sub, rubric) in subs.iter().zip(sub_rubrics) {
+            let sub_points = rubric.as_ref().and_then(RubricUnlink::folded_points);
             if let Some(rubric) = rubric {
-                rubric.apply(pool, *sub, course.root_account_id, now).await.map_err(guard(wrote))?;
+                rubric.apply(call, *sub, course.root_account_id, now).await.map_err(guard(wrote))?;
                 wrote = true;
             }
             store::destroy_assignment_conditional_release(pool, *sub, now).await.map_err(|e| guard(wrote)(e.into()))?;
             wrote = true;
             store::destroy_assignment_extra_cascades(pool, *sub, now).await.map_err(|e| guard(wrote)(e.into()))?;
-            super::destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, SUB_LEAD, now)
-                .await
-                .map_err(guard(wrote))?;
+            if let Some((points, before)) = sub_points {
+                canvas_db::assignments_submittable::set_points_possible_column(pool, *sub, points)
+                    .await
+                    .map_err(Fallback::after_write)?;
+                super::api_crud::destroy_assignment_saves_folded(call, course.id, *sub, existing.assignment_group_id, SUB_LEAD, before, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            } else {
+                super::destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, SUB_LEAD, now)
+                    .await
+                    .map_err(guard(wrote))?;
+            }
         }
     }
     store::destroy_assignment_conditional_release(pool, asg_id, now).await.map_err(|e| guard(wrote)(e.into()))?;
     wrote = true;
     store::destroy_assignment_extra_cascades(pool, asg_id, now).await.map_err(|e| guard(wrote)(e.into()))?;
-    super::destroy_assignment_saves(call, course.id, course.root_account_id, asg_id, existing.assignment_group_id, lead, now)
-        .await
-        .map_err(guard(wrote))?;
+    if let Some((points, before)) = folded_points {
+        canvas_db::assignments_submittable::set_points_possible_column(pool, asg_id, points).await.map_err(Fallback::after_write)?;
+        super::api_crud::destroy_assignment_saves_folded(call, course.id, asg_id, existing.assignment_group_id, lead, before, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    } else {
+        super::destroy_assignment_saves(call, course.id, course.root_account_id, asg_id, existing.assignment_group_id, lead, now)
+            .await
+            .map_err(guard(wrote))?;
+    }
     if checkpoints.is_some() {
         // the sub-assignments' `sync_parent_has_sub_flag` (after commit): `update!` on
         // the same record, so its version keeps the destroy's leading keys

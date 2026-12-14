@@ -1,63 +1,64 @@
 <div id="sidebar_content">
 {% if has_submission %}<div class="details">
-  <h2>Submission</h2>
+  <h2>{{ t("Submission", key="assignments.submission_sidebar.titles.submission") }}</h2>
   {% if sub_excused %}<div class="header">
-      Excused!
+      {{ t("Excused!") }}
      </div>
   {% elif expects_submission %}<div class="header">
       {% if sub_has_submission %}<i class="icon-check" aria-hidden="true"></i>
-        Submitted!
+        {{ t("Submitted!", key="assignments.submission_sidebar.titles.submission_turned_in") }}
       {% else %}<i class="icon-x" aria-hidden="true"></i>
-        Not Submitted!
+        {{ t("Not Submitted!", key="assignments.submission_sidebar.titles.submission_not_turned_in") }}
       {% endif %}</div>
   {% endif %}<div class="content">
-    {% if proxy_submitter_name %}by {{ proxy_submitter_name }}
+    {% if proxy_submitter_name %}{{ t("by %{name}", name=proxy_submitter_name) }}
       <br />
     {% endif %}<span class="{% if sub_late %}late{% endif %}">
-      {% if sub_late %}{{ sub_submitted_at }} (late){% else %}{{ sub_submitted_at }}{% endif %}
+      {% if sub_late %}{{ t("%{submitted_at} (late)", key="assignments.submission_sidebar.messages.submission_late_timestamp", submitted_at=sub_submitted_at) }}{% else %}{{ sub_submitted_at }}{% endif %}
     </span>
 
     <div>
       <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}">
-        Submission Details
+        {{ t("Submission Details", key="assignments.submission_sidebar.links.submission.details") }}
       </a>
     </div>
 
     {% if sub_url %}<div>
         <a href="{{ sub_url }}" target="_new" id="view-original-link">
-          View the Original Page
+          {{ t("View the Original Page", key="assignments.submission_sidebar.links.submission.view_original_page") }}
         </a>
       </div>
     {% elif sub_attachments|length > 0 %}{% for att in sub_attachments %}<div>
           <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}?download={{ att.id }}">
-            Download {{ att.display_name }}
+            {{ t("Download %{attachment_display_name}", key="assignments.submission_sidebar.links.submission.download_attachment", attachment_display_name=att.display_name) }}
           </a>
         </div>
         <span class="assignment_presenter_for_submission" style="display: none;">{{ att.upload_status }}</span>
         <span class="react_pill_container"></span>
       {% endfor %}{% endif %}<div class="module">
-      {% if show_grade %}{% if sub_excused %}<span>This assignment has been excused.</span>
-        {% elif rqd_grade %}<div>Grade: {{ grade_display }}</div>
-          <div>Graded Anonymously: {% if graded_anonymously %}yes{% else %}no{% endif %}</div>
-        {% else %}<div>Grade: {{ grade_display }} <span style="font-size: 0.8em;">({{ points_possible_display }} pts possible)</span></div>
-          <div>Graded Anonymously: {% if graded_anonymously %}yes{% else %}no{% endif %}</div>
+      {% if show_grade %}{% if sub_excused %}<span>{{ t("This assignment has been excused.") }}</span>
+        {% elif rqd_grade %}<div>{{ t("Grade: %{grade}", key="assignments.submission_sidebar.labels.rqd_grade", grade=grade_display) }}</div>
+          <div>{{ t("Graded Anonymously: %{value}", key="assignments.submission_sidebar.labels.graded_anonymously", value=(t("yes", key="assignments.submission_sidebar.labels.yes") if graded_anonymously else t("no", key="assignments.submission_sidebar.labels.no"))) }}</div>
+        {% else %}<div>{{ t("Grade: %{grade} *(%{points_possible} pts possible)*", key="assignments.submission_sidebar.labels.grade", grade=grade_display, points_possible=points_possible_display, wrapper='<span style="font-size: 0.8em;">\\1</span>') }}</div>
+          <div>{{ t("Graded Anonymously: %{value}", key="assignments.submission_sidebar.labels.graded_anonymously", value=(t("yes", key="assignments.submission_sidebar.labels.yes") if graded_anonymously else t("no", key="assignments.submission_sidebar.labels.no"))) }}</div>
         {% endif %}{% endif %}{% if has_rubric_assessment %}<a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}#rubric" class='Submission__Link--has-icon'>
           <i class="icon-rubric" aria-hidden="true"></i>
-          View Rubric Evaluation
-        </a>{% endif %}</div>
+          {{ t("View Rubric Evaluation", key="assignments.submission_sidebar.links.view_rubric_evaluation") }}
+        </a>
+      {% endif %}</div>
 
-    {% if has_peer_reviews %}<h3>Assigned Peer Reviews</h3>
+    {% if has_peer_reviews %}<h3>{{ t("Assigned Peer Reviews", key="assignments.submission_sidebar.titles.assigned_peer_reviews") }}</h3>
 
       <ul class="unstyled_list Submission__List">
-        <li style="{% if peer_reviews|length > 0 %}display: none;{% endif %}">None Assigned</li>
+        <li style="{% if peer_reviews|length > 0 %}display: none;{% endif %}">{{ t("None Assigned", key="assignments.submission_sidebar.labels.none_assigned") }}</li>
         {% for pr in peer_reviews %}<li><a title="{{ pr.title }}" href="{{ pr.url }}"><i class="{{ pr.icon_class }}" aria-hidden="true"></i>{{ pr.label }}</a></li>
         {% endfor %}</ul>
     {% endif %}<div class="comments module">
       {% if hide_grade %}
-        <p>You may not see all comments right now because the assignment is currently being graded.</p>
-      {% else %}<h3>Comments: </h3>
+        <p>{{ t("You may not see all comments right now because the assignment is currently being graded.") }}</p>
+      {% else %}<h3>{{ t("Comments:", key="assignments.submission_sidebar.titles.comments") }} </h3>
 
-        {% if comments|length == 0 %}No Comments{% endif %}{% for c in comments %}<div id="comment-{{ c.id }}" class="comment">
+        {% if comments|length == 0 %}{{ t("No Comments", key="assignments.submission_sidebar.messages.no_comments") }}{% endif %}{% for c in comments %}<div id="comment-{{ c.id }}" class="comment">
             <div class="comment_content" data-content="{{ c.comment }}"></div>
             <div class="comment_attachments">
               {% for att in c.attachments %}<div class="comment_attachment">
@@ -66,7 +67,7 @@
               {% endfor %}
             </div>
             <div class="signature" style="font-size: 0.8em; text-align: right;">
-              {{ c.author }}, {{ c.created_at }}
+              {{ t("%{author}, %{created_at}", key="assignments.submission_sidebar.comment_signature", author=c.author, created_at=c.created_at) }}
             </div>
           </div>
         {% endfor %}{% endif %}

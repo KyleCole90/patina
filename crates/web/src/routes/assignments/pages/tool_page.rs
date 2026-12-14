@@ -17,6 +17,9 @@ pub(super) struct Overview {
     pub due: Option<(String, String)>,
     pub points: Option<String>,
     pub submitting: String,
+    /// (`@current_user_submission&.attempt || 0`, the allowed attempts plus
+    /// its extra attempts) when `allowed_attempts > 0`
+    pub attempts: Option<(i64, i64)>,
     pub available: Option<(String, Option<String>)>,
 }
 
@@ -284,6 +287,11 @@ fn overview_html(o: &Overview) -> String {
         "    <li>\n      <span class='title'>Submitting</span>\n      <span class='value'>{}</span>\n    </li>\n",
         esc(&o.submitting)
     ));
+    if let Some((attempt, allowed)) = o.attempts {
+        out.push_str(&format!(
+            "    <li>\n      <span class='title'>Attempts</span>\n      <span class='value'>{attempt}</span>\n    </li>\n    <li>\n      <span class='title'>Allowed Attempts</span>\n      <span class='value'>{allowed}</span>\n    </li>\n"
+        ));
+    }
     if let Some((avail, duration)) = &o.available {
         out.push_str(&format!(
             "<li>\n    <span class=\"title\">Available</span>\n    <span class=\"value\"> {}{} </span>\n  </li>",
@@ -363,9 +371,11 @@ pub(super) async fn homework_tools(
     let ids: Vec<i64> = display.iter().filter_map(|h| h.get("id").and_then(Value::as_i64)).collect();
     let mut rows = canvas_db::lti_rows::find_external_tools_by_ids(pool, &ids).await?;
     rows.sort_by_key(|r| ids.iter().position(|&i| i == r.id));
-    if rows.len() != ids.len() {
-        return Err(Fallback("assignments#show homework_submission tool rows"));
-    }
+    // the hashes come from these rows; one deleted since is dropped from both
+    let display: Vec<&Value> = display
+        .iter()
+        .filter(|h| h.get("id").and_then(Value::as_i64).is_some_and(|id| rows.iter().any(|r| r.id == id)))
+        .collect();
     let tabs = rows
         .iter()
         .zip(display)

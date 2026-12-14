@@ -585,7 +585,7 @@ async fn generate_criteria(
 
 /// `RubricAssociation#assert_uniqueness` (and each destroyed association's
 /// `after_destroy :update_rubric`), run after the grading association `keep_id` is saved.
-async fn replace_other_grading_associations(
+pub(crate) async fn replace_other_grading_associations(
     perm: &Perm<'_>,
     pool: &canvas_db::PgPool,
     others: &[(i64, i64)],

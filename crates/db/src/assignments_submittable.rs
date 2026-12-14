@@ -541,6 +541,16 @@ pub async fn delete_destroyed_assignment_alerts(pool: &PgPool, assignment_id: i6
 
 /// `AbstractAssignment#destroy`'s save: `workflow_state` deleted and the group
 /// touched (`touch_assignment_group`); overrides are left alone.
+/// `points_possible` alone, for a save that writes the rest of the row next.
+pub async fn set_points_possible_column(pool: &PgPool, assignment_id: i64, points: f64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET points_possible = $1 WHERE id = $2")
+        .bind(points)
+        .bind(assignment_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn soft_delete_assignment_row(pool: &PgPool, assignment_id: i64, assignment_group_id: Option<i64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.assignments SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2")
         .bind(now)

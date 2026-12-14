@@ -1097,9 +1097,9 @@ fn cr_assignment_attributes(id: i64, a: &adb::Assignment, grading_scheme: Map<St
 }
 
 /// `flash.now[:notice] = "Assignment successfully submitted." if params[:submitted]`
-fn show_flash_now(req: &Req) -> Vec<(&'static str, String)> {
+fn show_flash_now(req: &Req, locale: &str) -> Vec<(&'static str, String)> {
     if req.params.has("submitted") {
-        vec![("notice", "Assignment successfully submitted.".to_string())]
+        vec![("notice", crate::i18n::t(locale, "assignments.assignment_submit_success", "Assignment successfully submitted.", &[]))]
     } else {
         vec![]
     }
@@ -1380,10 +1380,6 @@ async fn peer_reviews_classic(
     let meta = store::peer_reviews_page_meta(pool, asg.id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    // `students_with_visibility` (differentiated assignments) in the sidebar
-    if meta.only_visible_to_overrides || store::assignment_in_any_context_module(pool, asg.id).await? {
-        return Err(Fallback("assignments#peer_reviews differentiated visibility"));
-    }
 
     // `students_visible_to(@current_user)`: `apply_enrollment_visibility`
     let vis_rows = gdb::user_course_visibilities(pool, course_id, me).await?;
@@ -1530,7 +1526,13 @@ async fn peer_reviews_classic(
     // `current_submissions_and_assessors[:submissions].count`: students of the
     // course (visible to everyone, checked above) with a submission
     let current_count = {
-        let student_ids = store::course_student_user_ids_not_fake(pool, course_id).await?;
+        let mut student_ids = store::course_student_user_ids_not_fake(pool, course_id).await?;
+        // `students_with_visibility`: the differentiated assignment's visible students
+        if !store::assignment_visible_to_everyone(pool, asg.id).await? {
+            let ids: Vec<i64> = student_ids.iter().copied().collect();
+            let visible = canvas_db::modules_rows::visible_students_for_assignment(pool, course_id, &ids, asg.id).await?;
+            student_ids.retain(|id| visible.contains(id));
+        }
         subs.iter()
             .filter(|s| s.submission_type.is_some())
             .filter(|s| {
@@ -2122,8 +2124,12 @@ fn to_sentence(l: &str, parts: &[&str], or: bool) -> Option<String> {
 
 /// `n(round_if_whole(points)) || t(:no_points, "None")`
 fn format_points_display(l: &str, pts: Option<f64>) -> String {
+    format_points_display_in(l, "assignments.show.no_points", pts)
+}
+
+fn format_points_display_in(l: &str, none_key: &str, pts: Option<f64>) -> String {
     match pts {
-        None => crate::i18n::t(l, "assignments.show.no_points", "None", &[]),
+        None => crate::i18n::t(l, none_key, "None", &[]),
         Some(v) if (v - v.round()).abs() < 1e-9 => format!("{}", v.round() as i64),
         Some(v) => format!("{v}").replace('.', &crate::i18n::t(l, "number.format.separator", ".", &[])),
     }
@@ -2855,10 +2861,6 @@ async fn show_assignment_inner(
     let has_pr_sub = store::peer_review_sub_for_parent(pool, asg_id).await?.is_some();
     let title = a_row.title.clone().unwrap_or_default();
 
-    // only the classic teacher view puts its strings through the catalogue
-    if shell.locale != "en" && !is_admin {
-        return Err(Fallback("assignments#show student view in a locale"));
-    }
     // --- Branch A: A2 Student View (`render_a2_student_view?`) ---
     let mut a2_fallthrough_obs: Option<Value> = None;
     let mut a2_fallthrough_notice: Option<String> = None;
@@ -2876,12 +2878,12 @@ async fn show_assignment_inner(
             if is_external_tool {
                 return Err(Fallback("assignments#show a2 external_tool"));
             }
-            let user_sub = store::find_user_submission_page(pool, asg_id, uid).await?;
-            let has_submitted_or_graded = user_sub.as_ref().is_some_and(|s| {
-                s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)
-            });
-            if has_submitted_or_graded && can_read_own_sub && ctx.can("read_grades") && in_module {
-                return Err(Fallback("assignments#show a2 submission module action"));
+            if can_read_own_sub && ctx.can("read_grades") {
+                let own = store::find_student_submission_for_page(pool, asg_id, uid).await?;
+                if let Some(sub) = own.filter(|s| submission_is_graded(s) || s.submission_type.is_some()) {
+                    // write-safety: see enqueue_submission_module_action
+                    enqueue_submission_module_action(pool, req.ctx.app.test_mode, sub.id, now).await?;
+                }
             }
             let (grading_scheme_json, gs_points_based, gs_scaling_factor) =
                 course_grading_standard_env(pool, course_id, index_meta.grading_standard_id, &account_ids, now).await?;
@@ -2970,7 +2972,7 @@ async fn show_assignment_inner(
                 .map(|s| Value::String(B64_STD.encode(format!("Submission-{}", s.id))))
                 .unwrap_or(Value::Null);
             let peer_display_name = if a_row.anonymous_peer_reviews {
-                Value::String("Anonymous student".into())
+                Value::String(crate::i18n::t_inferred(&shell.locale, "Anonymous student", &[]))
             } else if let Some(ref s) = target_a2_sub {
                 if s.user_id == uid {
                     Value::String(shell.user.name.clone().unwrap_or_default())
@@ -3096,7 +3098,7 @@ async fn show_assignment_inner(
             env.insert("PREREQS".into(), prereqs);
             env.insert("SUBMISSION_ID".into(), graphql_sub_id);
 
-            let mut flash_now = show_flash_now(&req);
+            let mut flash_now = show_flash_now(&req, &shell.locale);
             if a2_obs.active_enrollment.as_ref().is_some_and(|e| {
                 e.workflow_state == "invited" && e.state_based_on_date() == "invited"
             }) {
@@ -3104,8 +3106,12 @@ async fn show_assignment_inner(
                     "{}/courses/{course_id}/enrollment_invitation?accept=true",
                     shell.base_url
                 );
-                let html = format!(
-                    "You&#39;ll need to <a data-method=\"POST\" data-url=\"{accept_url}\" href=\"#\">accept the enrollment invitation</a> before you can fully participate in this course."
+                let html = crate::i18n::t_wrapped(
+                    &shell.locale,
+                    "",
+                    "You'll need to *accept the enrollment invitation* before you can fully participate in this course.",
+                    &[],
+                    &[&format!("<a data-method=\"POST\" data-url=\"{accept_url}\" href=\"#\">\\1</a>")],
                 );
                 flash_now.push(("html_notice", html));
             }
@@ -3120,7 +3126,7 @@ async fn show_assignment_inner(
                     env,
                     crumbs: vec![
                         Crumb::link(
-                            "Assignments",
+                            crate::i18n::t(&shell.locale, "crumbs.assignments", "Assignments", &[]),
                             format!("/courses/{course_id}/assignments"),
                         ),
                         Crumb::link(
@@ -3147,6 +3153,10 @@ async fn show_assignment_inner(
     }
 
     // --- Branch A2: Classic Student / Observer / Public View (`!is_admin`) ---
+    // `lock_explanation` (canvas-serializers) has no catalogue
+    if shell.locale != "en" && !is_admin && lock.is_some() {
+        return Err(Fallback("assignments#show student locked view in a locale"));
+    }
     if !is_admin {
         let lock_summary = lock.as_ref().map(|l| ClassicLockInfo {
             unlock_at: l.unlock_at,
@@ -3240,6 +3250,13 @@ async fn show_assignment_inner(
     .await?;
     let sections = penv::active_course_sections(pool, course_id).await?;
     let user_sub = store::find_user_submission_page(pool, asg_id, me).await?;
+    if can_read_own_sub && ctx.can("read_grades") {
+        let own = store::find_student_submission_for_page(pool, asg_id, me).await?;
+        if let Some(sub) = own.filter(|s| submission_is_graded(s) || s.submission_type.is_some()) {
+            // write-safety: see enqueue_submission_module_action
+            enqueue_submission_module_action(pool, req.ctx.app.test_mode, sub.id, now).await?;
+        }
+    }
 
     let large_roster_default =
         account_inherited_bool(&account_chain, "large_course_rosters", false);
@@ -3357,9 +3374,14 @@ async fn show_assignment_inner(
             user_sub.as_ref().is_some_and(|s| s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)),
         )
         .await?;
-        if ctx.can("participate_as_student") {
-            return Err(Fallback("assignments#show external_tool teacher as student"));
-        }
+        let overview = if ctx.can("participate_as_student") {
+            let zones = ShowZones::load(pool, &shell, course_id, course_env.root_account_id, now).await?;
+            let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id).await?;
+            let paces = course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
+            Some(tool_overview(a_row, eff_dates, paces, &zones, rqd))
+        } else {
+            None
+        };
         let non_scoring_rubrics = fenv.feature_enabled(&root_target, "non_scoring_rubrics").await?;
         let quiz_return_url = if is_quiz_lti {
             let referer = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok());
@@ -3377,7 +3399,7 @@ async fn show_assignment_inner(
             submission_types: a_row.submission_types.as_deref().unwrap_or(""),
             omit_from_final_grade: a_row.omit_from_final_grade,
             description: &desc,
-            overview: None,
+            overview,
             can_update,
             can_edit_assignments: ctx.can("manage_assignments_edit"),
             can_view_sg_link,
@@ -3449,7 +3471,7 @@ async fn show_assignment_inner(
         let page = ctx.page_k5_mode(
             &shell,
             Page {
-                flash_now: show_flash_now(&req),
+                flash_now: show_flash_now(&req, &shell.locale),
                 title: Some(title.clone()),
                 js_bundles: vec!["assignments_show_teacher_deprecated"],
                 css_bundles: vec!["assignments_2_teacher"],
@@ -3479,7 +3501,7 @@ async fn show_assignment_inner(
         let page = ctx.page_k5_mode(
             &shell,
             Page {
-                flash_now: show_flash_now(&req),
+                flash_now: show_flash_now(&req, &shell.locale),
                 title: Some(title.clone()),
                 js_bundles: vec!["assignments_show_teacher"],
                 css_bundles: vec!["assignment_enhancements_teacher_view"],
@@ -3511,10 +3533,6 @@ async fn show_assignment_inner(
     let active_rubric =
         super::rubric_views::load_active_rubric(&req, &shell, pool, &ctx, course_id, asg_id).await?;
     let has_active_rubric = active_rubric.is_some();
-    // the active rubric's partial isn't through the catalogue yet
-    if has_active_rubric && l != "en" {
-        return Err(Fallback("assignments#show teacher active rubric in a locale"));
-    }
     let enh_rubrics_site = fenv
         .feature_enabled(&site_admin_target, "enhanced_rubrics_assignments")
         .await?;
@@ -3533,9 +3551,30 @@ async fn show_assignment_inner(
         course_env.account_id,
     )
     .await?;
+    // `@external_tools`: the `homework_submission` tools for an upload or URL assignment
+    let hw_tools = if a_row
+        .submission_types
+        .as_deref()
+        .is_some_and(|st| st.contains("online_upload") || st.contains("online_url"))
+    {
+        external_tools_display_hashes(
+            pool,
+            &shell.base_url,
+            "homework_submission",
+            ToolContext::Course(course_id),
+            &account_ids,
+            &[],
+            |r: &str| ctx.try_can(r),
+        )
+        .await?
+    } else {
+        vec![]
+    };
+    let (hw_tool_tabs, external_tools_json) =
+        tool_page::homework_tools(&req, &shell, course_env.account_id, course_env.root_account_id, &hw_tools).await?;
     // `_submit_assignment` renders for a teacher who can also submit
     let submit = if can_submit {
-        Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me, &[], l).await?)
+        Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me, &hw_tool_tabs, l).await?)
     } else {
         None
     };
@@ -3601,27 +3640,6 @@ async fn show_assignment_inner(
     // `external_tools_menu_items(@assignment_menu_tools, in_list: true,
     // url_params: {assignments: [id]})`, rendered in the teacher's menu
     let assignment_menu_html = assignment_menu_items(&assignment_menu_tools, asg_id);
-    let hw_tools = if a_row
-        .submission_types
-        .as_deref()
-        .is_some_and(|st| st.contains("online_upload") || st.contains("online_url"))
-    {
-        external_tools_display_hashes(
-            pool,
-            &shell.base_url,
-            "homework_submission",
-            tool_ctx,
-            &account_ids,
-            &[],
-            can_right,
-        )
-        .await?
-    } else {
-        vec![]
-    };
-    if !hw_tools.is_empty() {
-        return Err(Fallback("assignments#show homework_submission external tools"));
-    }
 
     let confetti = fenv
         .feature_enabled(&root_target, "confetti_for_assignments")
@@ -3638,7 +3656,7 @@ async fn show_assignment_inner(
         .await?;
 
     env.insert("EULA_URL".into(), Value::Null);
-    env.insert("EXTERNAL_TOOLS".into(), json!([]));
+    env.insert("EXTERNAL_TOOLS".into(), external_tools_json);
     env.insert(
         "PERMISSIONS".into(),
         json!({
@@ -3896,6 +3914,7 @@ async fn show_assignment_inner(
                 &super::rubric_views::RenderRubricOpts {
                     course_id,
                     base_url: &shell.base_url,
+                    locale: &shell.locale,
                     find_png: &find_png,
                     rubric_comment_png: &rubric_comment_png,
                     editable: can_update,
@@ -4058,7 +4077,7 @@ async fn show_assignment_inner(
     let page = ctx.page_k5_mode(
         &shell,
         Page {
-            flash_now: show_flash_now(&req),
+            flash_now: show_flash_now(&req, &shell.locale),
             title: Some(title.clone()),
             js_bundles,
             css_bundles,
@@ -4101,35 +4120,42 @@ fn parse_comma_ids(raw: Option<&str>) -> Vec<i64> {
         .collect()
 }
 
-fn readable_duration(total_seconds: i64) -> String {
+/// `TextHelper#readable_duration`.
+fn readable_duration(l: &str, total_seconds: i64) -> String {
     let hours = total_seconds / 3600;
     let minutes = (total_seconds % 3600) / 60;
+    let tc = crate::i18n::t_count_inferred;
     if hours >= 1 && minutes == 0 {
-        if hours == 1 {
-            "1 hour".into()
-        } else {
-            format!("{hours} hours")
-        }
+        tc(l, "1 hour", "%{count} hours", hours, &[])
     } else if hours > 1 {
-        if minutes == 1 {
-            format!("{hours} hours and 1 minute")
-        } else {
-            format!("{hours} hours and {minutes} minutes")
-        }
+        let h = hours.to_string();
+        tc(l, "%{hours} hours and 1 minute", "%{hours} hours and %{count} minutes", minutes, &[("hours", &h)])
     } else if hours == 1 {
-        if minutes == 1 {
-            "1 hour and 1 minute".into()
-        } else {
-            format!("1 hour and {minutes} minutes")
-        }
+        tc(l, "1 hour and 1 minute", "1 hour and %{count} minutes", minutes, &[])
     } else if minutes >= 1 {
-        if minutes == 1 {
-            "1 minute".into()
-        } else {
-            format!("{minutes} minutes")
-        }
+        tc(l, "1 minute", "%{count} minutes", minutes, &[])
     } else {
-        "less than a minute".into()
+        crate::i18n::t_inferred(l, "less than a minute", &[])
+    }
+}
+
+/// `assignments/_student_assignment_overview` on the tool page. The page
+/// falls back on a current submission (its sidebar), so the attempt count
+/// is 0 and no extra attempts apply.
+fn tool_overview(
+    a_row: &adb::Assignment,
+    (unlock_at, lock_at, due_at): (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>),
+    enable_course_paces: bool,
+    zones: &ShowZones,
+    rqd: bool,
+) -> tool_page::Overview {
+    let (available, duration) = format_available_dates(unlock_at, lock_at, enable_course_paces, zones);
+    tool_page::Overview {
+        due: due_at.map(|d| (zones.date(d, false), zones.time(d))),
+        points: (!rqd).then(|| format_points_display("en", a_row.points_possible)),
+        submitting: readable_submission_types("en", a_row.submission_types.as_deref()).unwrap_or_default(),
+        attempts: a_row.allowed_attempts.filter(|n| *n > 0).map(|n| (0, i64::from(n))),
+        available: available.map(|a| (a, duration)),
     }
 }
 
@@ -4142,19 +4168,32 @@ fn format_available_dates(
     if enable_course_paces {
         return (None, None);
     }
+    let loc = zones.locale.as_str();
     match (unlock_at, lock_at) {
         (Some(u), Some(l)) => {
-            let main = format!("{} - {}", zones.datetime(u), zones.datetime(l));
+            let (start, end) = (zones.datetime(u), zones.datetime(l));
+            let main = crate::i18n::t(
+                loc,
+                "shared.available_dates.quiz_available_through",
+                "%{start_time} - %{end_time}",
+                &[("start_time", &start), ("end_time", &end)],
+            );
             let window = (l - u).num_seconds();
             let dur = if window <= 86400 {
-                Some(readable_duration(window))
+                Some(readable_duration(loc, window))
             } else {
                 None
             };
             (Some(main), dur)
         }
-        (None, Some(l)) => (Some(format!("until {}", zones.datetime(l))), None),
-        (Some(u), None) => (Some(format!("after {}", zones.datetime(u))), None),
+        (None, Some(l)) => {
+            let end = zones.datetime(l);
+            (Some(crate::i18n::t(loc, "shared.available_dates.quiz_available_until", "until %{end_time}", &[("end_time", &end)])), None)
+        }
+        (Some(u), None) => {
+            let start = zones.datetime(u);
+            (Some(crate::i18n::t(loc, "shared.available_dates.quiz_available_after", "after %{start_time}", &[("start_time", &start)])), None)
+        }
         (None, None) => (None, None),
     }
 }
@@ -4173,13 +4212,14 @@ fn format_locked_points(pts: Option<f64>) -> String {
     }
 }
 
-fn format_i18n_grade(grade: &str, grading_type: Option<&str>) -> String {
+/// `AssignmentsHelper#i18n_grade`: `I18n.n(round_if_whole(number), percentage:)`.
+fn format_i18n_grade_in(l: &str, grade: &str, grading_type: Option<&str>) -> String {
     let gt = grading_type.unwrap_or("");
     if gt == "pass_fail" {
         if grade == "complete" {
-            return "Complete".into();
+            return crate::i18n::t_inferred(l, "Complete", &[]);
         } else if grade == "incomplete" {
-            return "Incomplete".into();
+            return crate::i18n::t_inferred(l, "Incomplete", &[]);
         }
     }
     let trimmed = grade.strip_suffix('%').unwrap_or(grade);
@@ -4195,10 +4235,20 @@ fn format_i18n_grade(grade: &str, grading_type: Option<&str>) -> String {
             } else {
                 format!("{num}")
             };
+            if l == "en" {
+                return if eff_gt == "percent" { format!("{s}%") } else { s };
+            }
+            let sep = crate::i18n::t(l, "number.format.separator", ".", &[]);
             return if eff_gt == "percent" {
-                format!("{s}%")
+                // `number_to_percentage` (no delimiter)
+                let n = s.replace('.', &sep);
+                crate::i18n::lookup(l, "number.percentage.format.format")
+                    .unwrap_or_else(|| "%n%".into())
+                    .replace("%n", &n)
             } else {
-                s
+                let (int, frac) = s.split_once('.').map_or((s.as_str(), None), |(i, f)| (i, Some(f)));
+                let int = int.parse::<i64>().map_or_else(|_| int.to_string(), |i| crate::i18n::delimited(l, i));
+                frac.map_or(int.clone(), |f| format!("{int}{sep}{f}"))
             };
         }
     }
@@ -4206,6 +4256,27 @@ fn format_i18n_grade(grade: &str, grading_type: Option<&str>) -> String {
         return grade.replace('-', "\u{2212}");
     }
     grade.to_string()
+}
+
+/// `@current_user_submission.delay.context_module_action` in `show`: a plain
+/// `delay` from the controller (`Sender::Other` in a local env).
+// write-safety: a rerun's second job re-evaluates the same module requirements
+async fn enqueue_submission_module_action(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    sub_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, Sender, enqueue, shard_id_from_default};
+    let shard_id = shard_id_from_default(canvas_db::default_shard_id(pool).await?);
+    let sender = if test_mode { Sender::Other } else { Sender::Bypass };
+    let job = RubyJob::PerformableMethod(PerformableMethod::on_record("Submission", sub_id, "context_module_action").sender(sender));
+    let mut conn = pool.acquire().await?;
+    // write-safety: see above
+    enqueue(&mut conn, &job, &RubyOptions { shard_id, ..RubyOptions::default() }, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 fn submission_is_graded(sub: &store::StudentSubmissionPageRow) -> bool {
@@ -4393,6 +4464,7 @@ async fn show_classic_student_view(
     a2_delete_cookie: Option<axum::http::HeaderValue>,
     now: NaiveDateTime,
 ) -> Result<Response, Fallback> {
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let me: Option<i64> = (!shell.anonymous).then_some(shell.user.id);
 
@@ -4533,6 +4605,10 @@ async fn show_classic_student_view(
     } else {
         None
     };
+    if let Some(sub) = current_user_sub {
+        // write-safety: see enqueue_submission_module_action
+        enqueue_submission_module_action(pool, req.ctx.app.test_mode, sub.id, now).await?;
+    }
 
     let sidebar_peer_reviews: Vec<Value> = if let (Some(uid), Some(sub)) = (me, current_user_sub) {
         if a_row.peer_reviews && sub.user_id == uid {
@@ -4541,13 +4617,17 @@ async fn show_classic_student_view(
                 .into_iter()
                 .map(|pr| {
                     let completed = pr.workflow_state == "completed";
-                    let title = if completed { "finished" } else { "incomplete" };
+                    let title = if completed {
+                        crate::i18n::t(l, "tooltips.finished", "finished", &[])
+                    } else {
+                        crate::i18n::t(l, "tooltips.incomplete", "incomplete", &[])
+                    };
                     let icon_class = if completed { "icon-check" } else { "icon-warning" };
                     let (url, label) = if a_row.anonymous_peer_reviews {
                         let anon = pr.asset_anonymous_id.as_deref().unwrap_or("");
                         (
                             format!("/courses/{course_id}/assignments/{asg_id}/anonymous_submissions/{anon}"),
-                            "Anonymous User".to_string(),
+                            crate::i18n::t(l, "anonymous_user", "Anonymous User", &[]),
                         )
                     } else {
                         (
@@ -4640,7 +4720,11 @@ async fn show_classic_student_view(
     let sections = penv::active_course_sections(pool, course_id).await?;
 
     let mut env = Map::new();
-    env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
+    // `js_env({ ASSIGNMENT_POINTS_POSSIBLE: nil })`, then the points for `external_tool?`
+    env.insert(
+        "ASSIGNMENT_POINTS_POSSIBLE".into(),
+        if is_ext_tool { json!(a_row.points_possible) } else { Value::Null },
+    );
     if let Some(uid) = me {
         env.insert(
             "media_comment_asset_string".into(),
@@ -4720,11 +4804,8 @@ async fn show_classic_student_view(
         }
     }
 
-    if a_row.submission_types.as_deref() == Some("external_tool") {
-        // `content_tag_redirect` needs `@unlocked`; a locked one shows this page
-        if lock.is_some() {
-            return Err(Fallback("assignments#show external_tool locked"));
-        }
+    // `content_tag_redirect` needs `@unlocked`: a locked one renders this page
+    if a_row.submission_types.as_deref() == Some("external_tool") && lock.is_none() {
         let is_quiz_lti = tool_page::quiz_lti(req, rows.external_tool_tags.get(&asg_id)).await?;
         if is_quiz_lti {
             return Err(Fallback("assignments#show external_tool quiz_lti"));
@@ -4742,21 +4823,9 @@ async fn show_classic_student_view(
             current_user_sub.is_some(),
         )
         .await?;
-        if a_row.allowed_attempts.is_some_and(|n| n > 0) {
-            return Err(Fallback("assignments#show external_tool allowed attempts"));
-        }
-        let overview = if ctx.can("participate_as_student") {
-            let (available, duration) =
-                format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, &zones);
-            Some(tool_page::Overview {
-                due: eff_due_at.map(|d| (zones.date(d, false), zones.time(d))),
-                points: (!rqd).then(|| format_points_display("en", a_row.points_possible)),
-                submitting: readable_submission_types("en", a_row.submission_types.as_deref()).unwrap_or_default(),
-                available: available.map(|a| (a, duration)),
-            })
-        } else {
-            None
-        };
+        let overview = ctx
+            .can("participate_as_student")
+            .then(|| tool_overview(a_row, eff_dates, enable_course_paces, &zones, rqd));
         let non_scoring_rubrics = fenv.feature_enabled(root_target, "non_scoring_rubrics").await?;
         let title = a_row.title.clone().unwrap_or_default();
         let page = tool_page::ToolPage {
@@ -4983,7 +5052,7 @@ async fn show_classic_student_view(
     let allowed_ext_vec = allowed_extensions(a_row)?;
     let file_types_display = if has_online_upload && !allowed_ext_vec.is_empty() {
         let refs: Vec<&str> = allowed_ext_vec.iter().map(String::as_str).collect();
-        to_sentence("en", &refs, false)
+        to_sentence(l, &refs, false)
     } else {
         None
     };
@@ -5033,7 +5102,7 @@ async fn show_classic_student_view(
         .unwrap_or_default();
 
     let description_html = if desc_raw.trim().is_empty() {
-        "No additional details were added for this assignment.".to_string()
+        crate::i18n::t_inferred(l, "No additional details were added for this assignment.", &[])
     } else {
         desc_rewritten
     };
@@ -5071,6 +5140,7 @@ async fn show_classic_student_view(
             &super::rubric_views::RenderRubricOpts {
                 course_id,
                 base_url: &shell.base_url,
+                locale: &shell.locale,
                 find_png: &find_png,
                 rubric_comment_png: &rubric_comment_png,
                 editable: can_update,
@@ -5101,6 +5171,7 @@ async fn show_classic_student_view(
             show_external_tools_div => !show_external_tools_before_results,
             active_rubric_html => &active_rubric_html,
             has_active_rubric => has_active_rubric,
+            locale => l,
         })
         .map_err(|e| Fallback::template_error("rubrics_component", &e))?;
 
@@ -5122,13 +5193,14 @@ async fn show_classic_student_view(
             false,
             me.unwrap_or(0),
             &zones,
-            "en",
+            l,
         )
         .await?;
         let shown: Vec<&Value> = ov_rows.iter().take(10).collect();
         let hidden = ov_rows.len().saturating_sub(10);
         let mut h = format!(
-            "<span id=\"vdd_tooltip_mount\"></span>\n<a title class=\"vdd_tooltip_link\"\n  data-tooltip-selector=\"#vdd_tooltip_content_assignment_{asg_id}\"\n  >Multiple Due Dates</a>\n\n<div id=\"vdd_tooltip_content_assignment_{asg_id}\" style=\"display:none\">\n  <dl class=\"vdd_tooltip_content dl-horizontal\">\n"
+            "<span id=\"vdd_tooltip_mount\"></span>\n<a title class=\"vdd_tooltip_link\"\n  data-tooltip-selector=\"#vdd_tooltip_content_assignment_{asg_id}\"\n  >{}</a>\n\n<div id=\"vdd_tooltip_content_assignment_{asg_id}\" style=\"display:none\">\n  <dl class=\"vdd_tooltip_content dl-horizontal\">\n",
+            crate::redirect::html_escape(&crate::i18n::t(l, "assignments.multiple_due_dates", "Multiple Due Dates", &[])),
         );
         let esc = |s: &str| {
             s.replace('&', "&amp;")
@@ -5148,7 +5220,8 @@ async fn show_classic_student_view(
         }
         if hidden > 0 {
             h.push_str(&format!(
-                "      <div class=\"clearfix\">\n        <dd>and {hidden} more...</dd>\n      </div>\n"
+                "      <div class=\"clearfix\">\n        <dd>{}</dd>\n      </div>\n",
+                crate::redirect::html_escape(&crate::i18n::t(l, "tooltips.vdd.more_message", "and %{count} more...", &[("count", &hidden.to_string())])),
             ));
         }
         h.push_str("  </dl>\n</div>");
@@ -5159,6 +5232,7 @@ async fn show_classic_student_view(
 
     let content = template("show_student.html")
         .render(context! {
+            locale => l,
             annotated_document => annotated_document,
             first_annotation_submission => first_annotation_submission,
             annotatable_attachment_id => a_row.annotatable_attachment_id,
@@ -5183,9 +5257,9 @@ async fn show_classic_student_view(
             locked_due_title => locked_due_title,
             locked_points_display => format_locked_points(a_row.points_possible),
             restrict_quantitative_data => rqd,
-            points_display => format_points_display("en", a_row.points_possible),
+            points_display => format_points_display_in(l, "assignments.student_assignment_overview.no_points", a_row.points_possible),
             expects_submission_or_external => expects_submission_or_external,
-            submitting_display => readable_submission_types("en", a_row.submission_types.as_deref()).unwrap_or_default(),
+            submitting_display => readable_submission_types(l, a_row.submission_types.as_deref()).unwrap_or_default(),
             file_types_display => file_types_display,
             current_attempts => current_attempts,
             allowed_attempts => allowed_attempts,
@@ -5249,7 +5323,7 @@ async fn show_classic_student_view(
             None => sub
                 .grade
                 .as_deref()
-                .map(|g| format_i18n_grade(g, a_row.grading_type.as_deref()))
+                .map(|g| format_i18n_grade_in(l, g, a_row.grading_type.as_deref()))
                 .unwrap_or_default(),
         };
         let has_rubric_assessment =
@@ -5307,7 +5381,7 @@ async fn show_classic_student_view(
                 let author = if can_read_author {
                     c.author_name.clone().unwrap_or_default()
                 } else {
-                    "Anonymous User".into()
+                    crate::i18n::t_inferred(l, "Anonymous User", &[])
                 };
                 let c_atts: Vec<Value> = parse_comma_ids(c.attachment_ids.as_deref())
                     .into_iter()
@@ -5348,7 +5422,8 @@ async fn show_classic_student_view(
                 show_grade => show_grade,
                 grade_display => grade_display,
                 rqd_grade => rqd_grade.is_some(),
-                points_possible_display => format_points_display("en", a_row.points_possible),
+                points_possible_display => format_points_display(l, a_row.points_possible),
+                locale => l,
                 graded_anonymously => sub.graded_anonymously == Some(true),
                 has_rubric_assessment => has_rubric_assessment,
                 has_peer_reviews => a_row.peer_reviews && sub.user_id == me,
@@ -5359,7 +5434,7 @@ async fn show_classic_student_view(
             .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
     } else {
         template("submission_sidebar.html")
-            .render(context! { has_submission => false })
+            .render(context! { has_submission => false, locale => l })
             .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
     };
 
@@ -5410,7 +5485,7 @@ async fn show_classic_student_view(
         course_env.account_id,
     )
     .await?;
-    let mut flash_now = show_flash_now(&req);
+    let mut flash_now = show_flash_now(&req, &shell.locale);
     if let Some(ref notice) = a2_fallthrough_notice {
         flash_now.push(("notice", notice.clone()));
     }
@@ -5424,7 +5499,7 @@ async fn show_classic_student_view(
             env,
             crumbs: vec![
                 Crumb::link(
-                    "Assignments",
+                    crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]),
                     format!("/courses/{course_id}/assignments"),
                 ),
                 Crumb::link(
@@ -7564,6 +7639,7 @@ async fn rubric_inner(
             &super::rubric_views::RenderRubricOpts {
                 course_id,
                 base_url: &shell.base_url,
+                locale: &shell.locale,
                 find_png: &find_png,
                 rubric_comment_png: &rubric_comment_png,
                 editable: can_update,

@@ -989,12 +989,8 @@ async fn accessibility_scan_action(
     }
 
     let env = &perm.env;
-    let course_target = Target::load(env, ContextRef::Course(course.id))
-        .await?
-        .ok_or(Fallback("a11y course target missing"))?;
-    let account_target = Target::load(env, ContextRef::Account(course.account_id))
-        .await?
-        .ok_or(Fallback("a11y account target missing"))?;
+    let course_target = Target::existing(env, ContextRef::Course(course.id)).await?;
+    let account_target = Target::existing(env, ContextRef::Account(course.account_id)).await?;
     let acct_a11y = env.feature_enabled(&account_target, "a11y_checker").await?;
     let enabled = (acct_a11y
         && env
@@ -1241,8 +1237,8 @@ fn a11y_assignment_scan_json(
     let mut issue_vals = Vec::new();
     if completed {
         for iss in issues {
-            let meta: Value = serde_json::from_str(&iss.metadata)
-                .map_err(|_| Fallback("a11y issue metadata"))?;
+            // a `jsonb` column's text, which always parses
+            let meta: Value = serde_json::from_str(&iss.metadata).unwrap_or(Value::Null);
             let rule = a11y_rules::RULES.iter().find(|r| r.id == iss.rule_type);
             let why = match rule.and_then(|r| r.why.as_ref()) {
                 None => Value::Null,

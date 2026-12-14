@@ -969,6 +969,7 @@ async fn update_student_submissions(
     updating_user: Option<i64>,
     points_before: Option<f64>,
     ids: &[i64],
+    recompute: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -995,10 +996,49 @@ async fn update_student_submissions(
         .await
         .map_err(Fallback::after_write)?;
     }
+    if !recompute {
+        return Ok(());
+    }
     // `context.recompute_student_scores`, inside the save's transaction
     let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await.map_err(Fallback::after_write)?;
     let opts = canvas_db::grade_calculator::RecomputeOptions { score_statistics: false, ..Default::default() };
     canvas_db::grade_calculator::recompute_final_score(pool, &students, course_id, now, opts).await.map_err(Fallback::after_write)
+}
+
+/// A destroy whose grading rubric folded its points into the deleted save:
+/// that save's `update_submissions_and_grades_if_details_changed` (graded
+/// submissions regraded) and `update_submissions_later` (every submission saved).
+/// Whether it regraded.
+async fn points_changed_on_destroy(
+    call: &Call,
+    course_id: i64,
+    asg_id: i64,
+    points_before: Option<f64>,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let regrade_ids = store::assignment_graded_submission_ids(pool, asg_id).await?;
+    if !regrade_ids.is_empty() {
+        // its `recompute_student_scores` runs inside the save's transaction and
+        // reads (on the secondary) the scores from before the request: unchanged
+        update_student_submissions(call, course_id, asg_id, None, points_before, &regrade_ids, false, now).await?;
+    }
+    if !call.ctx.app.test_mode {
+        enqueue_update_submissions(pool, "Assignment", asg_id, now).await?;
+        return Ok(!regrade_ids.is_empty());
+    }
+    let post_manually = store::assignment_post_manually(pool, course_id, asg_id).await?;
+    let checkpoints = course_feature_enabled(call, course_id, "discussion_checkpoints").await?;
+    for sid in store::assignment_submission_ids(pool, asg_id).await? {
+        use canvas_db::submissions_grading::{resave_regraded_submission, resave_submission};
+        if regrade_ids.contains(&sid) {
+            resave_regraded_submission(pool, sid, post_manually, checkpoints, "MISSING", now).await
+        } else {
+            resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now).await
+        }
+        .map_err(Fallback::after_write)?;
+    }
+    Ok(!regrade_ids.is_empty())
 }
 
 async fn check_complex_assignment_params(
@@ -4095,7 +4135,7 @@ async fn update_action_as(
     // `update_submissions_and_grades_if_details_changed`: graded submissions get
     // their grades recomputed (`delay_if_production.update_student_submissions`)
     if regrade {
-        update_student_submissions(&call, course.id, asg_id, me, existing.points_possible, &regrade_ids, now)
+        update_student_submissions(&call, course.id, asg_id, me, existing.points_possible, &regrade_ids, true, now)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -4734,7 +4774,24 @@ pub(crate) async fn destroy_assignment_saves(
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, now).await
+    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, None, now).await
+}
+
+/// [`destroy_assignment_saves`] when the grading rubric's
+/// `update_assignment_points` folded its points into the deleted save
+/// (already written with the row): that save also regrades and resaves the
+/// submissions ([`points_changed_on_destroy`]).
+pub(super) async fn destroy_assignment_saves_folded(
+    call: &Call,
+    course_id: i64,
+    asg_id: i64,
+    group_id: Option<i64>,
+    version_lead: &[&str],
+    points_before: Option<f64>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, Some((call, points_before)), now).await
 }
 
 /// `AbstractAssignment#destroy` outside a web request (an LTI service's
@@ -4776,7 +4833,7 @@ pub(crate) async fn destroy_unlinked(
         "grader_comments_visible_to_graders",
         "graders_anonymous_to_graders",
     ];
-    destroy_row_saves(pool, test_mode, course_id, asg_id, existing.assignment_group_id, &lead, now).await
+    destroy_row_saves(pool, test_mode, course_id, asg_id, existing.assignment_group_id, &lead, None, now).await
 }
 
 async fn destroy_row_saves(
@@ -4786,6 +4843,7 @@ async fn destroy_row_saves(
     asg_id: i64,
     group_id: Option<i64>,
     version_lead: &[&str],
+    fold: Option<(&Call, Option<f64>)>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
@@ -4823,15 +4881,24 @@ async fn destroy_row_saves(
     // the workflow change: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course_id).await?;
     store::delete_assignment_embeddings(pool, asg_id).await?;
+    // the folded save's after_save regrade and resave, before `destroy` goes on
+    let regraded = match fold {
+        Some((call, points_before)) => {
+            points_changed_on_destroy(call, course_id, asg_id, points_before, now).await.map_err(Fallback::after_write)?
+        }
+        None => false,
+    };
     super::refresh_participation_counts(pool, course_id, 1, now).await?;
     // `ScheduledSmartAlert.where(context_type: "Assignment", ...)` (the literal, so a
     // SubAssignment's own reminder stays) and its overrides' reminders
     canvas_db::assignments_submittable::delete_destroyed_assignment_alerts(pool, asg_id).await?;
     // submissions stay: the lifecycle job removes them later; the scores are
     // recomputed after the save's commit (`update_grades_if_details_changed`),
-    // so the inline statistics see the new scores
+    // so the inline statistics see the new scores; after a regrade the
+    // recompute is the folded save's, inside its transaction
     if has_students {
-        super::recompute_student_scores(test_mode, pool, course_id, super::RecomputeFrom::Controller, now).await?;
+        let from = if regraded { super::RecomputeFrom::AfterSave } else { super::RecomputeFrom::Controller };
+        super::recompute_student_scores(test_mode, pool, course_id, from, now).await?;
     }
     Ok(())
 }

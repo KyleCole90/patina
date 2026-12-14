@@ -613,6 +613,42 @@ pub async fn assignment_in_any_context_module(
     Ok(exists)
 }
 
+/// `DatesOverridable#visible_to_everyone` for an assignment: a Course
+/// override, or not `only_visible_to_overrides` and some module of
+/// `assignment_context_modules` (its quiz's, topic's or page's when it has
+/// one) without an active override, or no module at all.
+pub async fn assignment_visible_to_everyone(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH a AS (SELECT id, only_visible_to_overrides FROM public.assignments WHERE id = $1), \
+         owner AS ( \
+           SELECT ctype, cid FROM ( \
+             (SELECT 1 AS pri, 'Quizzes::Quiz'::text AS ctype, q.id AS cid FROM public.quizzes q WHERE q.assignment_id = $1 ORDER BY q.id LIMIT 1) \
+             UNION ALL (SELECT 2, 'DiscussionTopic', t.id FROM public.discussion_topics t \
+               WHERE t.assignment_id = $1 AND t.root_topic_id IS NULL ORDER BY t.created_at, t.id LIMIT 1) \
+             UNION ALL (SELECT 3, 'WikiPage', w.id FROM public.wiki_pages w WHERE w.assignment_id = $1 ORDER BY w.id LIMIT 1) \
+             UNION ALL SELECT 4, 'Assignment', $1::bigint \
+           ) o ORDER BY pri LIMIT 1 \
+         ), \
+         mods AS ( \
+           SELECT DISTINCT cm.id FROM public.content_tags ct \
+           JOIN public.context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted' \
+           CROSS JOIN owner \
+           WHERE ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
+             AND ct.content_type = owner.ctype AND ct.content_id = owner.cid \
+         ) \
+         SELECT EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+                        WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active' AND ao.set_type = 'Course') \
+           OR (NOT (SELECT only_visible_to_overrides FROM a) \
+               AND (NOT EXISTS (SELECT 1 FROM mods) \
+                    OR EXISTS (SELECT 1 FROM mods WHERE NOT EXISTS ( \
+                      SELECT 1 FROM public.assignment_overrides ao \
+                      WHERE ao.context_module_id = mods.id AND ao.workflow_state = 'active'))))",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Whether the assignment has any graded submissions (`@assignment.submissions.graded.exists?`).
 pub async fn assignment_has_graded_submissions(
     pool: &PgPool,
@@ -5416,7 +5452,8 @@ pub async fn sync_content_tags(
 /// after the update, so it touches no users.)
 pub async fn mark_course_progressions_outdated(pool: &PgPool, course_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.context_module_progressions p SET current = false \
+        // optimistic locking: `update_all` bumps `lock_version` too
+        "UPDATE public.context_module_progressions p SET current = false, lock_version = COALESCE(p.lock_version, 0) + 1 \
          FROM public.context_modules m \
          WHERE m.id = p.context_module_id AND m.context_type = 'Course' AND m.context_id = $1 \
            AND p.current = true",

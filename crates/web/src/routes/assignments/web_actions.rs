@@ -1229,7 +1229,8 @@ async fn web_destroy_assignment_action(
         // outside `/api` a `RecordNotFound` renders the HTML 404 page
         return super::api_crud::destroy_action_inner(call, raw_course, raw_asg, lang)
             .await
-            .and_then(crate::routes::auth::login_redirect::web_not_found);
+            .and_then(crate::routes::auth::login_redirect::web_not_found)
+            .map(|res| crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res));
     }
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;

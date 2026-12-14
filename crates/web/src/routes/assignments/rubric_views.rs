@@ -57,6 +57,16 @@ fn format_rubric_num_raw(f: f64) -> String {
     }
 }
 
+/// `I18n.n` (`number_to_delimited`) on a number already printed the Ruby way.
+fn localize_num(locale: &str, printed: &str) -> String {
+    let (int, frac) = printed.split_once('.').map_or((printed, None), |(i, f)| (i, Some(f)));
+    let int = int.parse::<i64>().map_or_else(|_| int.to_string(), |i| crate::i18n::delimited(locale, i));
+    match frac {
+        Some(f) => format!("{int}{}{f}", crate::i18n::t(locale, "number.format.separator", ".", &[])),
+        None => int,
+    }
+}
+
 fn yaml_to_json(v: &YamlVal) -> Result<Value, Fallback> {
     // `as_json`, as checked against Rails in canvas-core's psych_diff
     crate::api::raised::yaml_json(v)
@@ -284,6 +294,7 @@ pub(crate) async fn insert_enhanced_rubrics_env(
 pub(super) struct RenderRubricOpts<'a> {
     pub course_id: i64,
     pub base_url: &'a str,
+    pub locale: &'a str,
     pub find_png: &'a str,
     pub rubric_comment_png: &'a str,
     pub editable: bool,
@@ -302,6 +313,9 @@ pub(super) async fn render_active_rubric_html(
     opts: &RenderRubricOpts<'_>,
 ) -> Result<String, Fallback> {
     let raw_criteria: &[Value] = ar.data_json.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let l = opts.locale;
+    let num = |f: f64| localize_num(l, &format_rubric_num(f));
+    let num_raw = |f: f64| localize_num(l, &format_rubric_num_raw(f));
 
     let mut outcome_ids: Vec<i64> = Vec::new();
     for c in raw_criteria {
@@ -363,8 +377,10 @@ pub(super) async fn render_active_rubric_html(
         let desc = c
             .get("description")
             .and_then(Value::as_str)
-            .unwrap_or("Description of criterion")
-            .to_string();
+            .map_or_else(
+                || crate::i18n::t(l, "shared.rubric_criterion.defaults.description", "Description of criterion", &[]),
+                str::to_string,
+            );
         let long_desc = c
             .get("long_description")
             .and_then(Value::as_str)
@@ -405,8 +421,8 @@ pub(super) async fn render_active_rubric_html(
         let raw_ratings: Vec<Value> = match c.get("ratings").and_then(Value::as_array) {
             Some(arr) if !arr.is_empty() => arr.clone(),
             _ => vec![
-                json!({"id": "blank", "description": "Full Marks", "long_description": "", "points": 5.0}),
-                json!({"id": "blank_2", "description": "No Marks", "long_description": "", "points": 0.0}),
+                json!({"id": "blank", "description": crate::i18n::t(l, "shared.rubric_criterion.full_marks", "Full Marks", &[]), "long_description": "", "points": 5.0}),
+                json!({"id": "blank_2", "description": crate::i18n::t(l, "shared.rubric_criterion.no_marks", "No Marks", &[]), "long_description": "", "points": 0.0}),
             ],
         };
         let mut ratings_ctx: Vec<Value> = Vec::with_capacity(raw_ratings.len());
@@ -433,11 +449,11 @@ pub(super) async fn render_active_rubric_html(
                 "id": rid,
                 "description": r.get("description").and_then(Value::as_str).unwrap_or(""),
                 "long_description": r.get("long_description").and_then(Value::as_str).unwrap_or(""),
-                "points_rounded": format_rubric_num(r_pts),
+                "points_rounded": num(r_pts),
                 // `n(next_rating&.points || 0)`: a Float point value prints as Ruby's `0.0`
                 "min_points": match raw_ratings.get(idx + 1).and_then(|nr| nr.get("points")) {
-                    Some(Value::Number(n)) if n.is_f64() => format_rubric_num_raw(next_pts),
-                    _ => format_rubric_num(next_pts),
+                    Some(Value::Number(n)) if n.is_f64() => num_raw(next_pts),
+                    _ => num(next_pts),
                 },
                 "edge": edge,
                 "last": last,
@@ -469,8 +485,8 @@ pub(super) async fn render_active_rubric_html(
             "ignore_for_scoring": ignore_for_scoring,
             // `n(criterion.mastery_points)`: a Float prints as Ruby's `3.0`
             "mastery_points_str": match c.get("mastery_points") {
-                Some(Value::Number(n)) if n.is_f64() => mastery_points.map(format_rubric_num_raw).unwrap_or_default(),
-                _ => mastery_points.map(format_rubric_num).unwrap_or_default(),
+                Some(Value::Number(n)) if n.is_f64() => mastery_points.map(num_raw).unwrap_or_default(),
+                _ => mastery_points.map(num).unwrap_or_default(),
             },
             "range_visible": opts.range_rating_enabled && lo_id.is_none(),
             "use_range_checked": crit_use_range && opts.range_rating_enabled,
@@ -478,8 +494,8 @@ pub(super) async fn render_active_rubric_html(
             "has_saved_comments": !sc_list.is_empty(),
             "saved_comments": sc_list,
             "ratings": ratings_ctx,
-            "points_rounded": format_rubric_num(points),
-            "points_str": format_rubric_num_raw(points),
+            "points_rounded": num(points),
+            "points_str": num_raw(points),
         }));
     }
 
@@ -491,13 +507,23 @@ pub(super) async fn render_active_rubric_html(
     let points_possible_rounded = ar
         .rubric
         .points_possible
-        .map(format_rubric_num)
+        .map(num)
         .unwrap_or_default();
+    let assessments_warning = crate::i18n::t_count(
+        l,
+        "shared.rubric.messages.rubric_in_use",
+        "Keep in mind that 1 student has already been assessed using this rubric.  Changing it will affect their evaluation.",
+        "Keep in mind that %{count} students have already been assessed using this rubric.  Changing it will affect their evaluations.",
+        ar.assessments_count,
+        &[],
+    );
 
     env_tpl
         .get_template("rubric_full.html")
         .expect("registered in templates()")
         .render(context! {
+            locale => l,
+            assessments_warning => assessments_warning,
             rubric_id => ar.rubric.id,
             rubric_title => rubric_title,
             association_id => ar.assoc.id,
