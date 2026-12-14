@@ -83,15 +83,15 @@ pub fn ruby_strip(s: &str) -> &str {
     s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\0'))
 }
 
-fn is(n: Node, uri: &str, name: &str) -> bool {
+pub(crate) fn is(n: Node, uri: &str, name: &str) -> bool {
     n.is_element() && n.tag_name().namespace() == Some(uri) && n.tag_name().name() == name
 }
 
-fn child<'a, 'i>(n: Node<'a, 'i>, uri: &str, name: &str) -> Option<Node<'a, 'i>> {
+pub(crate) fn child<'a, 'i>(n: Node<'a, 'i>, uri: &str, name: &str) -> Option<Node<'a, 'i>> {
     n.children().find(|c| is(*c, uri, name))
 }
 
-fn children<'a, 'i>(n: Node<'a, 'i>, uri: &'static str, name: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
+pub(crate) fn children<'a, 'i>(n: Node<'a, 'i>, uri: &'static str, name: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
     n.children().filter(move |c| is(*c, uri, name))
 }
 
@@ -224,7 +224,7 @@ impl SigningKey {
 }
 
 /// `x509=`: drops `-----BEGIN/END CERTIFICATE-----` armor.
-fn strip_pem_armor(s: &str) -> String {
+pub fn strip_pem_armor(s: &str) -> String {
     let mut out = s.to_string();
     for marker in ["BEGIN", "END"] {
         while let Some(i) = out.find(&format!("-----{marker} CERTIFICATE-----")) {
@@ -278,7 +278,7 @@ pub fn validate_signature<'a, 'i>(
     })
 }
 
-fn time_attr(n: Node, name: &str) -> Option<Time> {
+pub(crate) fn time_attr(n: Node, name: &str) -> Option<Time> {
     n.attribute(name).and_then(|v| parse_xs_datetime(ruby_strip(v)))
 }
 
@@ -684,6 +684,8 @@ pub struct ResponseData {
     pub in_response_to: Option<String>,
     pub destination: Option<String>,
     pub issuer: Option<String>,
+    /// the response's own `issuer` (not the assertion's)
+    pub response_issuer: Option<String>,
     /// the first assertion's
     pub name_id: Option<NameId>,
     /// `assertion.attribute_statements.first.to_h`; `None` when it raised
@@ -705,6 +707,7 @@ pub fn response_data(xml: &str) -> Option<ResponseData> {
         in_response_to: root.attribute("InResponseTo").map(str::to_string),
         destination: root.attribute("Destination").map(str::to_string),
         issuer: issuer(root).or_else(|| assertions.first().and_then(|a| issuer(*a))),
+        response_issuer: issuer(root),
         has_assertion: !assertions.is_empty(),
         ..Default::default()
     };
@@ -735,7 +738,7 @@ pub fn response_data(xml: &str) -> Option<ResponseData> {
 }
 
 /// The X500 attribute profile's OIDs (`SAML2::Attribute::X500`).
-const X500_OIDS: &[(&str, &str)] = &[
+pub const X500_OIDS: &[(&str, &str)] = &[
     ("urn:oid:2.5.4.42", "givenName"),
     ("urn:oid:2.5.4.4", "sn"),
     ("urn:oid:2.16.840.1.113730.3.1.241", "displayName"),

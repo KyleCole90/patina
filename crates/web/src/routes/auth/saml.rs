@@ -13,10 +13,10 @@ use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::auth_rows::{self as db, AuthProviderRow};
+use canvas_xmlsec::metadata::choose_endpoint;
+use canvas_xmlsec::{xml_attr, xml_text};
 
 use crate::AppState;
 use crate::api::{Fallback, Params};
@@ -24,6 +24,8 @@ use crate::ctx::Ctx;
 use crate::redirect;
 use crate::routes::auth::Outcome;
 use crate::routes::auth::login::run_web;
+use crate::routes::auth::saml_binding;
+use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
 
 const SAML_HTTP_REDIRECT_URN: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect";
 const SAML_HTTP_POST_URN: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
@@ -37,20 +39,6 @@ fn header_str<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
 }
 
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
 
 fn cgi_escape(s: &str) -> String {
     let mut out = String::new();
@@ -66,7 +54,7 @@ fn cgi_escape(s: &str) -> String {
     out
 }
 
-fn random_saml_id() -> String {
+pub(super) fn random_saml_id() -> String {
     let mut b = [0u8; 16];
     let _ = getrandom::fill(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -77,29 +65,6 @@ fn random_saml_id() -> String {
     )
 }
 
-fn ruby_decode64(s: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    out
-}
 
 fn setting_str(settings: Option<&str>, key: &str) -> Option<String> {
     let s = settings?;
@@ -118,22 +83,31 @@ fn ap_setting_str(settings_json: &str, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn ap_has_federated_attributes(settings_json: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(settings_json) else {
-        return false;
-    };
-    v.get("federated_attributes")
-        .and_then(|val| val.as_object())
-        .is_some_and(|m| !m.is_empty())
+
+
+/// A response that writes no session: a new session (none came in) has
+/// no id to log.
+pub(super) fn unwritten_session(ctx: &Ctx) {
+    if ctx.session.is_none()
+        && let Some(rc) = &ctx.request_context
+    {
+        rc.forget_session_id();
+    }
 }
 
-fn saml_config_exists() -> bool {
-    let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&format!("{root}/config/saml.yml")).exists()
+/// `render status:, plain:` from the action itself, which Rails answers
+/// uncacheable (`no-store` and `Pragma: no-cache`).
+pub(super) fn plain_no_store(ctx: &Ctx, status: StatusCode, msg: &str) -> Outcome {
+    let mut res = plain_status(ctx, status, msg)?;
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(res)
 }
 
-fn plain_bad_request(ctx: &Ctx, msg: &str) -> Result<Response, Fallback> {
-    let mut res = (StatusCode::BAD_REQUEST, msg.to_string()).into_response();
+/// `render status:, plain:` (with the CSRF cookie every Rails answer sets).
+pub(super) fn plain_status(ctx: &Ctx, status: StatusCode, msg: &str) -> Outcome {
+    unwritten_session(ctx);
+    let mut res = (status, msg.to_string()).into_response();
     let h = res.headers_mut();
     for (k, v) in [
         ("content-type", "text/plain; charset=utf-8"),
@@ -155,7 +129,8 @@ fn plain_bad_request(ctx: &Ctx, msg: &str) -> Result<Response, Fallback> {
     Ok(res)
 }
 
-async fn resolve_entity_id_and_hosts(
+// write-safety: persisting the default `saml_entity_id` is a lazy write Rails redoes identically
+pub(super) async fn resolve_entity_id_and_hosts(
     ctx: &Ctx,
     headers: &HeaderMap,
     persist_if_missing: bool,
@@ -213,20 +188,15 @@ async fn resolve_entity_id_and_hosts(
     Ok((entity_id, hosts, proto.to_string()))
 }
 
-/// `GET /saml2` (`Login::SamlController#metadata`)
+/// `GET /saml2` (`Login::SamlController#metadata`):
+/// `sp_metadata_for_account(include_all_encryption_certificates: false).to_xml`
 pub async fn metadata(State(app): State<AppState>, req: Request) -> Response {
     run_web(app, req, |ctx, parts, _params, _origin| async move {
-        if saml_config_exists() {
-            return Err(Fallback("saml config/saml.yml present"));
-        }
         let pool = ctx.app.db.default_pool();
         let aps = db::list_active_auth_providers(pool, ctx.domain_root_account.id)
             .await
             .map_err(crate::api::raised::db_err)?;
         let saml_aps: Vec<&AuthProviderRow> = aps.iter().filter(|a| a.auth_type.as_deref() == Some("saml")).collect();
-        if saml_aps.iter().any(|a| ap_has_federated_attributes(&a.settings)) {
-            return Err(Fallback("saml metadata federated_attributes"));
-        }
         let (entity_id, hosts, proto) =
             resolve_entity_id_and_hosts(&ctx, &parts.headers, !saml_aps.is_empty()).await?;
 
@@ -240,31 +210,52 @@ pub async fn metadata(State(app): State<AppState>, req: Request) -> Response {
             ""
         };
 
+        let mut keys_xml = String::new();
+        for (i, pem) in saml_binding::signing_certificate_files().iter().enumerate() {
+            let x509 = xml_text(&canvas_xmlsec::saml::strip_pem_armor(pem));
+            let key_info = format!(
+                "      <dsig:KeyInfo>\n        <dsig:X509Data>\n          <dsig:X509Certificate>{x509}</dsig:X509Certificate>\n        </dsig:X509Data>\n      </dsig:KeyInfo>\n"
+            );
+            if i == 0 {
+                keys_xml.push_str(&format!(
+                    "    <md:KeyDescriptor use=\"encryption\">\n{key_info}      <md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\">\n        <xenc:KeySize>128</xenc:KeySize>\n      </md:EncryptionMethod>\n    </md:KeyDescriptor>\n"
+                ));
+            }
+            keys_xml.push_str(&format!("    <md:KeyDescriptor use=\"signing\">\n{key_info}    </md:KeyDescriptor>\n"));
+        }
+
         let first_host = hosts.first().map(String::as_str).unwrap_or("localhost");
         let mut acs_xml = String::new();
         for (i, h) in hosts.iter().enumerate() {
-            let def = if i == 0 { " isDefault=\"true\"" } else { "" };
             acs_xml.push_str(&format!(
-                "    <md:AssertionConsumerService Location=\"{proto}://{host}/login/saml\" Binding=\"{SAML_HTTP_POST_URN}\" index=\"{i}\"{def}/>\n",
-                host = xml_escape(h),
+                "    <md:AssertionConsumerService Location=\"{loc}\" Binding=\"{SAML_HTTP_POST_URN}\" index=\"{i}\" isDefault=\"{def}\"/>\n",
+                loc = xml_attr(&format!("{proto}://{h}/login/saml")),
+                def = i == 0,
             ));
         }
+        acs_xml.push_str(&attribute_consuming_services(&saml_aps));
 
+        let (contact_name, contact_emails) = saml_binding::tech_contact();
+        let mut contact_xml = format!("    <md:SurName>{}</md:SurName>\n", xml_text(&contact_name));
+        for e in &contact_emails {
+            contact_xml.push_str(&format!("    <md:EmailAddress>{}</md:EmailAddress>\n", xml_text(e)));
+        }
+        let slo = xml_attr(&format!("{proto}://{first_host}/login/saml/logout"));
         let id = random_saml_id();
         let xml = format!(
             "<?xml version=\"1.0\"?>\n\
              <md:EntityDescriptor xmlns:md=\"{SAML_MD_URN}\" xmlns:dsig=\"http://www.w3.org/2000/09/xmldsig#\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\" entityID=\"{eid}\" ID=\"{id}\">\n\
              \x20 <md:SPSSODescriptor protocolSupportEnumeration=\"{SAML_PROTOCOL_URN}\"{signed_attr}>\n\
-             \x20   <md:SingleLogoutService Location=\"{proto}://{fh}/login/saml/logout\" Binding=\"{SAML_HTTP_REDIRECT_URN}\"/>\n\
-             \x20   <md:SingleLogoutService Location=\"{proto}://{fh}/login/saml/logout\" Binding=\"{SAML_HTTP_POST_URN}\"/>\n\
+             {keys_xml}\
+             \x20   <md:SingleLogoutService Location=\"{slo}\" Binding=\"{SAML_HTTP_REDIRECT_URN}\"/>\n\
+             \x20   <md:SingleLogoutService Location=\"{slo}\" Binding=\"{SAML_HTTP_POST_URN}\"/>\n\
              {acs_xml}\
              \x20 </md:SPSSODescriptor>\n\
              \x20 <md:ContactPerson contactType=\"technical\">\n\
-             \x20   <md:SurName>Webmaster</md:SurName>\n\
+             {contact_xml}\
              \x20 </md:ContactPerson>\n\
              </md:EntityDescriptor>\n",
-            eid = xml_escape(&entity_id),
-            fh = xml_escape(first_host),
+            eid = xml_attr(&entity_id),
         );
 
         let mut res = (
@@ -275,9 +266,45 @@ pub async fn metadata(State(app): State<AppState>, req: Request) -> Response {
             .into_response();
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        unwritten_session(&ctx);
         Ok(res)
     })
     .await
+}
+
+/// One `AttributeConsumingService` per distinct `federated_attributes`
+/// (indexed by the first provider's id), each attribute requested by name.
+fn attribute_consuming_services(aps: &[&AuthProviderRow]) -> String {
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    let mut out = String::new();
+    for ap in aps {
+        let settings: serde_json::Value = serde_json::from_str(&ap.settings).unwrap_or_default();
+        let Some(fa) = settings.get("federated_attributes").and_then(|f| f.as_object()).filter(|o| !o.is_empty()) else {
+            continue;
+        };
+        let fa_value = serde_json::Value::Object(fa.clone());
+        if seen.contains(&fa_value) {
+            continue;
+        }
+        seen.push(fa_value);
+        out.push_str(&format!(
+            "    <md:AttributeConsumingService index=\"{}\">\n      <md:ServiceName xml:lang=\"en\">Canvas</md:ServiceName>\n",
+            ap.id
+        ));
+        for cfg in fa.values() {
+            let name = cfg.get("attribute").and_then(|a| a.as_str()).unwrap_or_default();
+            let x500 = canvas_xmlsec::saml::X500_OIDS.iter().find(|(oid, friendly)| *oid == name || *friendly == name);
+            match x500 {
+                Some((oid, friendly)) => out.push_str(&format!(
+                    "      <md:RequestedAttribute Name=\"{oid}\" FriendlyName=\"{friendly}\" NameFormat=\"urn:oasis:names:tc:SAML:2.0:attrname-format:uri\"/>\n"
+                )),
+                None => out.push_str(&format!("      <md:RequestedAttribute Name=\"{}\"/>\n", xml_attr(name))),
+            }
+        }
+        out.push_str("    </md:AttributeConsumingService>\n");
+    }
+    out
 }
 
 /// `GET /login/saml` and `GET /login/saml/{id}` (`Login::SamlController#new`)
@@ -332,18 +359,25 @@ pub async fn new_inner(
     let Some(aac) = aac else {
         return crate::routes::auth::login::not_found_page(ctx, &parts).await;
     };
-    if ap_setting_str(&aac.settings, "sig_alg").is_some() && saml_config_exists() {
-        return Err(Fallback("saml signed authn request with config/saml.yml"));
-    }
-    let Some(log_in_url) = aac.log_in_url.as_deref().filter(|s| !s.is_empty()) else {
-        return Err(Fallback("saml missing log_in_url"));
+    // `idp_metadata.identity_providers.first.single_sign_on_services`
+    let destination = match saml_binding::idp_metadata(aac) {
+        Ok(Some(idp)) => choose_endpoint(&idp.sso, SAML_HTTP_REDIRECT_URN).and_then(|e| e.location.clone()),
+        Ok(None) => None,
+        Err(saml_binding::Failure::Raise(f)) => return Err(f),
+        Err(saml_binding::Failure::Invalid(m) | saml_binding::Failure::Certificate(m)) => {
+            return Err(Fallback::raised("RuntimeError", m));
+        }
     };
+    let signing = saml_binding::signing_key(aac)?;
+    let key = &ctx.app.cookie_key;
+    let now = ctx.clock.now();
+    let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now.timestamp(), ctx.session_expire_after);
     let (entity_id, hosts, proto) = resolve_entity_id_and_hosts(&ctx, &parts.headers, true).await?;
     let first_host = hosts.first().map(String::as_str).unwrap_or("localhost");
     let acs_url = format!("{proto}://{first_host}/login/saml");
-    let force_login = params
-        .get("force_login")
-        .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "TRUE" | "True"));
+    let force_login = super::session_cookie::force_login_after_logout(&mut sess, now)
+        || sess.get("parent_registration").is_some_and(|v| !matches!(v, SessionVal::Nil | SessionVal::Bool(false)))
+        || params.get("force_login").is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "TRUE" | "True"));
     let force_attr = if force_login { " ForceAuthn=\"true\"" } else { "" };
     let req_id = random_saml_id();
     let issue_instant = ctx.clock.now().format("%Y-%m-%dT%H:%M:%SZ");
@@ -359,78 +393,64 @@ pub async fn new_inner(
         .map(|ctx_ref| {
             format!(
                 "<samlp:RequestedAuthnContext Comparison=\"exact\"><saml:AuthnContextClassRef>{}</saml:AuthnContextClassRef></samlp:RequestedAuthnContext>",
-                xml_escape(ctx_ref)
+                xml_text(ctx_ref)
             )
         })
         .unwrap_or_default();
 
     let xml = format!(
-        "<samlp:AuthnRequest xmlns:samlp=\"{SAML_PROTOCOL_URN}\" xmlns:saml=\"{SAML_ASSERTION_URN}\" ID=\"{req_id}\" Version=\"2.0\" IssueInstant=\"{issue_instant}\" Destination=\"{dest}\" AssertionConsumerServiceURL=\"{acs}\" ProtocolBinding=\"{SAML_HTTP_POST_URN}\"{force_attr}><saml:Issuer>{eid}</saml:Issuer><samlp:NameIDPolicy Format=\"{fmt}\" AllowCreate=\"true\"/>{authn_ctx}</samlp:AuthnRequest>\n",
-        dest = xml_escape(log_in_url),
-        acs = xml_escape(&acs_url),
-        eid = xml_escape(&entity_id),
-        fmt = xml_escape(id_format),
+        "<samlp:AuthnRequest xmlns:samlp=\"{SAML_PROTOCOL_URN}\" xmlns:saml=\"{SAML_ASSERTION_URN}\" ID=\"{req_id}\" Version=\"2.0\" IssueInstant=\"{issue_instant}\"{dest} AssertionConsumerServiceURL=\"{acs}\"{force_attr} ProtocolBinding=\"{SAML_HTTP_POST_URN}\"><saml:Issuer>{eid}</saml:Issuer><samlp:NameIDPolicy Format=\"{fmt}\" AllowCreate=\"true\"/>{authn_ctx}</samlp:AuthnRequest>\n",
+        dest = destination.as_deref().map(|d| format!(" Destination=\"{}\"", xml_attr(d))).unwrap_or_default(),
+        acs = xml_attr(&acs_url),
+        eid = xml_text(&entity_id),
+        fmt = xml_attr(id_format),
     );
 
-    let deflated = canvas_core::cookie::raw_deflate(xml.as_bytes());
-    let b64 = B64.encode(&deflated);
-    let sep = if log_in_url.contains('?') { "&" } else { "?" };
-    let target = format!("{log_in_url}{sep}SAMLRequest={}", cgi_escape(&b64));
-    Ok(redirect::found(&target))
+    let target = saml_binding::redirect_encode(
+        destination.as_deref(),
+        canvas_xmlsec::saml::Kind::AuthnRequest,
+        &xml,
+        None,
+        signing.as_ref().map(|(k, a)| (k, a.as_str())),
+    )?;
+    debug_authn_request(&ctx, aac, &req_id, &target, &xml).await?;
+    // `session.delete(:just_logged_out)` loads the session, so it is written
+    let mut res = redirect::found(&target);
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now.timestamp()));
+    Ok(res)
+}
+
+/// `generate_authn_request_redirect`'s debug data, when debugging.
+async fn debug_authn_request(ctx: &Ctx, aac: &AuthProviderRow, req_id: &str, url: &str, xml: &str) -> Result<(), Fallback> {
+    let base = crate::session_sync::global_base(ctx.app.db.default_pool()).await.map_err(crate::api::raised::db_err)?;
+    let gid = base + aac.id;
+    let k = |name: &str| format!("auth_provider_debugging/{gid}/{name}");
+    let Ok(mut r) = super::redis_client::RedisClient::connect(ctx.app.test_mode) else { return Ok(()) };
+    if r.get(&k("debugging")).ok().flatten().is_none() {
+        return Ok(());
+    }
+    let ttl = "1800";
+    let set = r.cmd(&["SET", &k("request_id"), req_id, "EX", ttl, "NX"]);
+    if !matches!(set, Ok(super::redis_client::Resp::Simple(_))) {
+        return Ok(());
+    }
+    for (name, v) in [("to_idp_url", url), ("to_idp_xml", xml), ("debugging", "Forwarding user to IdP for authentication")] {
+        let _ = r.cmd(&["SET", &k(name), v, "EX", ttl]);
+    }
+    Ok(())
 }
 
 /// `POST /login/saml` and `POST /saml_consume` (`Login::SamlController#create`)
 pub async fn create(State(app): State<AppState>, req: Request) -> Response {
-    run_web(app, req, |ctx, _parts, params, origin| async move {
-        let Some(b64) = params.get("SAMLRequest").or_else(|| params.get("SAMLResponse")) else {
-            return plain_bad_request(&ctx, "SAML2::MissingMessage");
-        };
-        if b64.len() > 65536 {
-            return Err(Fallback("saml create large message"));
-        }
-        let xml_bytes = ruby_decode64(b64);
-        if xml_bytes
-            .first()
-            .is_none_or(|b| !matches!(b, b'<' | b' ' | b'\t' | b'\n' | b'\r' | 0xEF | 0xFE | 0xFF))
-        {
-            return plain_bad_request(&ctx, "SAML2::CorruptMessage");
-        }
-        // Valid-looking XML goes to Rails for full XMLDSig / encrypted assertion processing
-        // before any write happens.
-        let _ = origin;
-        Err(Fallback("saml create xml response"))
-    })
-    .await
+    run_web(app, req, super::saml_login::create).await
 }
 
 /// `GET/POST /login/saml/logout` and `GET /saml_logout` (`Login::SamlController#destroy`)
 pub async fn destroy(State(app): State<AppState>, req: Request) -> Response {
     let is_post = req.method() == axum::http::Method::POST;
-    run_web(app, req, move |ctx, _parts, params, _origin| async move {
-        let Some(b64) = params.get("SAMLRequest").or_else(|| params.get("SAMLResponse")) else {
-            return plain_bad_request(&ctx, "SAML2::MissingMessage");
-        };
-        if b64.is_empty() {
-            return plain_bad_request(&ctx, "SAML2::CorruptMessage");
-        }
-        let decoded = ruby_decode64(b64);
-        let xml_bytes = if is_post {
-            decoded
-        } else {
-            match canvas_core::cookie::raw_inflate(&decoded) {
-                Ok(v) => v,
-                Err(_) => return plain_bad_request(&ctx, "SAML2::CorruptMessage"),
-            }
-        };
-        if xml_bytes
-            .first()
-            .is_none_or(|b| !matches!(b, b'<' | b' ' | b'\t' | b'\n' | b'\r'))
-        {
-            return plain_bad_request(&ctx, "SAML2::CorruptMessage");
-        }
-        Err(Fallback("saml destroy xml message"))
-    })
-    .await
+    run_web(app, req, move |ctx, parts, params, origin| super::saml_slo::destroy(ctx, parts, params, origin, is_post)).await
 }
 
 /// `GET /saml_observee` (`Login::SamlController#observee_validation`)

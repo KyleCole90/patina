@@ -4,8 +4,10 @@
 pub mod c14n;
 pub mod dsig;
 pub mod keys;
+pub mod metadata;
 pub mod saml;
 pub mod schema;
+pub mod slo;
 pub mod xenc;
 
 pub mod ns {
@@ -29,3 +31,40 @@ pub fn parse(xml: &str) -> Result<roxmltree::Document<'_>, roxmltree::Error> {
         roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 1_000_000 },
     )
 }
+
+/// libxml2's attribute escaping; non-ASCII as character references (the
+/// built document has no encoding).
+pub fn xml_attr(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            c if !c.is_ascii() => out.push_str(&format!("&#x{:X};", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// libxml2's text escaping (`\r` as `&#xD;`).
+pub fn xml_text(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#xD;"),
+            c if !c.is_ascii() => out.push_str(&format!("&#x{:X};", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+

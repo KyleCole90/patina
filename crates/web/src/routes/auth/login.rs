@@ -143,10 +143,8 @@ pub async fn logout_destroy(State(app): State<AppState>, req: Request) -> Respon
     run_web(app, req, logout_destroy_action).await
 }
 
-/// `POST /login/saml` (`login/saml#create`). Only the `parse_response`
-/// before_action is ported: a message that can't be XML answers as
-/// `rescue_from SAML2::InvalidMessage` does. A message that may be XML (an
-/// IdP's real response) goes to Rails.
+/// `POST /login/{id}`: the providers whose `create` route shares the
+/// pattern (`/login/saml` itself is registered as its own route).
 pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
     if matches!(id.as_str(), "otp" | "otp.json") {
         return crate::routes::auth::otp::create(State(app), req).await;
@@ -160,53 +158,11 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
     if let Some(t) = ["google", "microsoft"].into_iter().find(|t| *t == id) {
         return crate::routes::auth::oidc::oauth2_provider_new_without_id(app, req, t).await;
     }
-    if id != "saml" {
-        let (parts, body) = req.into_parts();
-        return proxy::forward_parts(&app, parts, body, "POST /login/:id").await;
+    if id == "saml" {
+        return crate::routes::auth::saml::create(State(app), req).await;
     }
-    run_web(app, req, |ctx, _parts, params, _origin| async move {
-        if ctx.login.is_some() {
-            return Err(Fallback("saml create with a session"));
-        }
-        // `forbid_on_files_domain`: `HostUrl.is_file_host?` is false, as
-        // `config/domain.yml` sets no `files_domain` (and the test host is
-        // both hosts)
-        // `HTTP_POST.decode`: `SAMLRequest || SAMLResponse`, then `Base64.decode64`
-        let Some(b64) = params.get("SAMLRequest").or_else(|| params.get("SAMLResponse")) else {
-            return Err(Fallback("saml create without a message"));
-        };
-        if b64.len() > 65536 {
-            return Err(Fallback("saml create large message"));
-        }
-        let xml = canvas_core::security::ruby_decode64(b64);
-        // strict `Nokogiri::XML` fails on a document that can't start with `<`
-        // (allowing whitespace or a byte order mark first)
-        if xml.first().is_none_or(|b| matches!(b, b'<' | b' ' | b'\t' | b'\n' | b'\r' | 0xEF | 0xFE | 0xFF)) {
-            return Err(Fallback("saml create message may be XML"));
-        }
-        let mut res = (StatusCode::BAD_REQUEST, "SAML2::CorruptMessage").into_response();
-        let h = res.headers_mut();
-        for (k, v) in [
-            ("content-type", "text/plain; charset=utf-8"),
-            ("cache-control", "no-cache"),
-            ("vary", "Accept"),
-            ("x-content-type-options", "nosniff"),
-            ("x-xss-protection", "1; mode=block"),
-            ("referrer-policy", "no-referrer-when-downgrade"),
-            ("x-download-options", "noopen"),
-            ("x-permitted-cross-domain-policies", "none"),
-        ] {
-            h.insert(k, axum::http::HeaderValue::from_static(v));
-        }
-        // the masked `_csrf_token` every Rails response sets
-        let masked = crate::session::masked_csrf_token(&ctx.csrf.token);
-        h.append(
-            header::SET_COOKIE,
-            axum::http::HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("url-encoded token"),
-        );
-        Ok(res)
-    })
-    .await
+    let (parts, body) = req.into_parts();
+    proxy::forward_parts(&app, parts, body, "POST /login/:id").await
 }
 
 /// `GET /login/openid_connect/:id` (`Login::OpenidConnectController#new`).
@@ -683,7 +639,7 @@ pub(super) fn cache_busted_redirect(ctx: &Ctx, url: &str, session_cookie: Option
 
 /// `settings[:auth_discovery_url]` when truthy. The SSO settings API
 /// stores JSON scalars as given, so it can be a number or `true`.
-fn auth_discovery_url(settings: Option<&str>) -> Result<Option<Yaml>, Fallback> {
+pub(super) fn auth_discovery_url(settings: Option<&str>) -> Result<Option<Yaml>, Fallback> {
     let Some(raw) = settings else {
         return Ok(None);
     };
@@ -1579,7 +1535,7 @@ pub(super) async fn logout_current_user_for_idp(
                     redirect_url = Some(Value::String(format!("{origin}{suffix}")));
                 }
             }
-            Some(_) => redirect_url = Some(delegated_logout_redirect(ctx, &incoming, &ap, &origin).await?),
+            Some(_) => redirect_url = Some(delegated_logout_redirect(ctx, parts, &incoming, &ap, &origin).await?),
             // the base class has no `user_logout_redirect`
             None => {}
         }
@@ -1647,6 +1603,7 @@ pub(super) async fn logout_current_user_for_idp(
 /// type but canvas and LDAP).
 async fn delegated_logout_redirect(
     ctx: &Ctx,
+    parts: &axum::http::request::Parts,
     sess: &SessionHash,
     ap: &canvas_db::auth_rows::AuthProviderRow,
     origin: &str,
@@ -1661,13 +1618,9 @@ async fn delegated_logout_redirect(
                 return Ok(Value::String(url));
             }
         }
-        // `idp_metadata.identity_providers.first.single_logout_services`:
-        // the synthetic metadata has one only with a `log_out_url`
         Some("saml") => {
-            let settings: Value = serde_json::from_str(&ap.settings).unwrap_or(Value::Null);
-            let set = |k: &str| settings.get(k).is_some_and(|v| !v.is_null() && v != "" && v != &json!([]));
-            if set("metadata") || set("signing_keys") || !blank(ap.log_out_url.as_deref()) {
-                return Err(Fallback("SAML single logout redirect"));
+            if let Some(url) = super::saml_slo::user_logout_redirect(ctx, parts, sess, ap).await? {
+                return Ok(Value::String(url));
             }
         }
         _ => {}

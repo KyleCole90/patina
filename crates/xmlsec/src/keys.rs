@@ -200,3 +200,17 @@ pub fn rsa_private_key_from_pem(pem: &str) -> Result<RsaPrivateKey, KeyError> {
         other => Err(KeyError(format!("unsupported private key PEM {other}"))),
     }
 }
+
+/// `private_key.sign(digest, data)`: an RSA PKCS#1 v1.5 signature (the
+/// HTTP-Redirect binding's `Signature`).
+pub fn sign_rsa(key: &RsaPrivateKey, alg: DigestAlg, data: &[u8]) -> Result<Vec<u8>, KeyError> {
+    let hashed = alg.digest(data);
+    let scheme = match alg {
+        DigestAlg::Sha1 => Pkcs1v15Sign::new::<Sha1>(),
+        DigestAlg::Sha224 => Pkcs1v15Sign::new::<Sha224>(),
+        DigestAlg::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
+        DigestAlg::Sha384 => Pkcs1v15Sign::new::<Sha384>(),
+        DigestAlg::Sha512 => Pkcs1v15Sign::new::<Sha512>(),
+    };
+    key.sign(scheme, &hashed).map_err(|e| KeyError(e.to_string()))
+}
