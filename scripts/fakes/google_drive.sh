@@ -8,7 +8,7 @@ name=canvas-drive-fake-$slot
 dir=/scratch/wave26/drive-fake-$slot
 if [[ ${1:-} == --stop ]]; then
   docker rm -f "$name" >/dev/null
-  rm -f "$dir"/{cert.pem,key.pem}
+  rm -f "$dir"/{cert.pem,key.pem,hosts}
   rmdir "$dir"
   exit
 fi
@@ -21,5 +21,5 @@ docker run --rm -d --name "$name" --network canvas-lms_default -u 0 \
   -v "$dir:/fake:ro" -v "$(realpath "$(dirname "$0")/google_drive.py"):/drive.py:ro" \
   --entrypoint python3 canvas-lms-web /drive.py >/dev/null
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")
-for host in "${hosts[@]}"; do printf '%s ' "--add-host=$host:$ip"; done
-echo "-v $dir/cert.pem:/tmp/drive.pem:ro -e SSL_CERT_FILE=/tmp/drive.pem"
+printf '127.0.0.1 localhost\n%s %s\n' "$ip" "${hosts[*]}" >"$dir/hosts"
+echo "-v $dir/hosts:/etc/hosts:ro -v $dir/cert.pem:/tmp/drive.pem:ro -e SSL_CERT_FILE=/tmp/drive.pem"
