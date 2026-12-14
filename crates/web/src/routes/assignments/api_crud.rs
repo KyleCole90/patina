@@ -1009,7 +1009,7 @@ async fn update_student_submissions(
 /// that save's `update_submissions_and_grades_if_details_changed` (graded
 /// submissions regraded) and `update_submissions_later` (every submission saved).
 /// Whether it regraded.
-async fn points_changed_on_destroy(
+pub(crate) async fn points_changed_on_destroy(
     call: &Call,
     course_id: i64,
     asg_id: i64,

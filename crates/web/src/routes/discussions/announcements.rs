@@ -644,6 +644,7 @@ pub(crate) async fn queue_topic_scan(
     topic: &ddb::TopicRow,
     account_id: i64,
     now: NaiveDateTime,
+    local: bool,
 ) -> Result<ddb::A11yScanRow, Fallback> {
     let course_id = topic.context_id;
     let root_account_id = topic.root_account_id;
@@ -673,6 +674,7 @@ pub(crate) async fn queue_topic_scan(
             ivars,
             "scan_resource",
         )
+        .sender(if local { canvas_jobs::ruby::Sender::SelfObject } else { canvas_jobs::ruby::Sender::Bypass })
         .kwarg(
             "scan",
             canvas_jobs::ruby::RubyValue::ActiveRecord {
@@ -755,7 +757,7 @@ pub(crate) async fn topic_accessibility_scan(
     let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
     let is_ann = topic.is_announcement();
     if queued {
-        let scan = queue_topic_scan(pool, &topic, account_id, now).await?;
+        let scan = queue_topic_scan(pool, &topic, account_id, now, call.ctx.app.test_mode).await?;
         return Ok(call.json(
             a11y_scan_json_for(&scan, topic.id, is_ann, &[])
                 .map_err(crate::api::Fallback::after_write)?,

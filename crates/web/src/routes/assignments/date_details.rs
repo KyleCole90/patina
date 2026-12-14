@@ -92,13 +92,19 @@ pub async fn update_discussion(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_discussion_action(call, course, topic, lang)).await
+    api::serve_json(app, req, move |call| update_discussion_action(call, course, topic, lang, false)).await
 }
 
 /// `update_ungraded_discussion`: the date details update for a topic with only
 /// `assignment_overrides` in its params.
 pub(crate) async fn update_discussion_overrides(call: Call, course_id: i64, topic_id: i64) -> Outcome {
-    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None).await
+    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None, false).await
+}
+
+/// GraphQL saves the topic and overrides in a single transaction. Check
+/// the override batch before any writes to preserve rollback on failure.
+pub(crate) async fn validate_discussion_overrides(call: Call, course_id: i64, topic_id: i64) -> Outcome {
+    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None, true).await
 }
 
 /// The checks `update_discussion_overrides` makes on its `assignment_overrides`,
@@ -2166,6 +2172,7 @@ async fn update_discussion_action(
     raw_course: String,
     raw_topic: String,
     lang: Option<String>,
+    validate_only: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
@@ -2306,6 +2313,9 @@ async fn update_discussion_action(
         None
     };
 
+    if validate_only {
+        return Ok(call.json(serde_json::Value::Null));
+    }
     store::update_discussion_topic_dates(pool, topic.id, new_unlock, new_lock, new_ov, now).await?;
     // `DiscussionTopic#schedule_delayed_post`: enqueue `update_based_on_date` when delayed_post_at changes to non-nil
     if new_unlock != prev_unlock {

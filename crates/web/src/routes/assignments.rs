@@ -42,7 +42,7 @@ pub(crate) use pages::{course_inherited_string, will_paginate};
 pub(super) use pages::{insert_show_conditional_release_env, native_assignment_allowed, native_return_url};
 pub(crate) use date_details::{
     apply_quiz_override_batch, check_new_topic_overrides, prepare_quiz_override_batch,
-    update_discussion_overrides,
+    update_discussion_overrides, validate_discussion_overrides,
 };
 pub(crate) use overrides::{
     PreparedOverrideSync, ZoneNow, apply_sync_assignment_overrides, prepare_sync_assignment_overrides, version_override,
