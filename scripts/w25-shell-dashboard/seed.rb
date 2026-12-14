@@ -21,6 +21,8 @@ if sharded
   shard1 = server.shards.where(name: "canvas_test_shard_1").first || server.create_new_shard(name: "canvas_test_shard_1")
 else
   conn.execute("DELETE FROM public.switchman_shards")
+  # the next shard seed recreates it; a leftover schema stops create_new_shard
+  conn.execute("DROP SCHEMA IF EXISTS canvas_test_shard_1 CASCADE")
   Shard.default(reload: true)
 end
 Rails.cache.clear
