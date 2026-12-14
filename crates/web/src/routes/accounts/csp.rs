@@ -576,6 +576,12 @@ async fn set_course_csp_inner(call: Call, course_id: String, al: Option<String>)
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// `account.csp_locked?`
+pub(crate) async fn account_csp_locked(pool: &canvas_db::PgPool, account_id: i64) -> Result<bool, Fallback> {
+    let account = adb::find_account(pool, account_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    Ok(load_account_csp_state(pool, &account).await?.locked)
+}
+
 struct AccountCspState {
     enabled: bool,
     csp_account_id: i64,

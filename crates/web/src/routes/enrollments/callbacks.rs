@@ -16,6 +16,8 @@ pub(crate) enum Event {
     Conclude,
     Deactivate,
     Reactivate,
+    /// `unconclude`: back to active, clearing `completed_at`
+    Unconclude,
     Reject,
 }
 
@@ -25,7 +27,7 @@ impl Event {
             Event::Destroy => "deleted",
             Event::Conclude => "completed",
             Event::Deactivate => "inactive",
-            Event::Reactivate => "active",
+            Event::Reactivate | Event::Unconclude => "active",
             Event::Reject => "rejected",
         }
     }
@@ -151,6 +153,7 @@ pub(crate) async fn transition(
     }
     let completed_at = match event {
         Event::Conclude => Some(Some(now)),
+        Event::Unconclude if e.completed_at.is_some() => Some(None),
         _ => None,
     };
     let fake = crate::auth::is_fake_student(pool, e.user_id).await.map_err(Fallback::after_write)?;

@@ -174,7 +174,12 @@ pub async fn update_nav(
         .get("accept")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
-    api::serve_json(app, req, move |call| update_nav_action(call, course_id, accept_json, lang)).await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let res = super::non_api_json(update_nav_action(call, course_id, accept_json, lang).await)?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
 }
 
 // ============================================================================
@@ -272,6 +277,79 @@ fn ruby_to_f(s: &str) -> f64 {
     }
     out.parse().unwrap_or(0.0)
 }
+
+/// `@course.course_paces.find_each(&:create_publish_progress)`
+async fn republish_course_paces(
+    tx: &mut canvas_db::PgConnection,
+    pool: &canvas_db::PgPool,
+    pace_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if pace_ids.is_empty() {
+        return Ok(());
+    }
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let interval: i64 = canvas_db::settings::get(pool, "course_pace_publish_interval")
+        .await?
+        .map_or(300, |s| crate::api::paginate::ruby_to_i(&s));
+    let run_at = now + chrono::TimeDelta::seconds(interval);
+    for &pace_id in pace_ids {
+        let progress = progress::create(&mut *tx, "course_pace_publish", "CoursePace", pace_id, None, now).await?;
+        crate::routes::pacing::run_publish_progress(&mut *tx, shard, &progress, pace_id, None, run_at, now).await?;
+    }
+    Ok(())
+}
+
+/// `abstract_course` / `grading_standard` in `course_params` assign the
+/// `belongs_to` association: anything but nil raises.
+fn association_params(cm: &indexmap::IndexMap<String, Param>) -> Result<(), Fallback> {
+    for (key, class) in [("abstract_course", "AbstractCourse"), ("grading_standard", "GradingStandard")] {
+        let Some(p) = cm.get(key).filter(|p| !matches!(p, Param::Null)) else { continue };
+        let (inspect, given) = match p {
+            Param::Str(s) => (format!("{s:?}"), "String"),
+            Param::Num(n) if n.contains(['.', 'e', 'E']) => (n.clone(), "Float"),
+            Param::Num(n) => (n.clone(), "Integer"),
+            Param::Bool(b) => (b.to_string(), if *b { "TrueClass" } else { "FalseClass" }),
+            Param::List(_) => ("[...]".to_string(), "Array"),
+            Param::Hash(_) | Param::Null => ("{...}".to_string(), "ActionController::Parameters"),
+        };
+        return Err(Fallback::raised(
+            "ActiveRecord::AssociationTypeMismatch",
+            format!("{class}(#0) expected, got {inspect} which is an instance of {given}(#0)"),
+        ));
+    }
+    Ok(())
+}
+
+/// `course_params`: the keys `params_for_update` permits.
+const COURSE_PERMITTED: &[&str] = &[
+    "name", "group_weighting_scheme", "start_at", "conclude_at", "grading_standard_id", "grade_passback_setting",
+    "is_public", "is_public_to_auth_users", "allow_student_wiki_edits", "show_public_context_messages", "syllabus_body",
+    "syllabus_course_summary", "public_description", "allow_student_forum_attachments", "allow_student_discussion_topics",
+    "allow_student_discussion_editing", "show_total_grade_as_points", "default_wiki_editing_roles",
+    "allow_student_organized_groups", "course_code", "default_view", "open_enrollment", "allow_wiki_comments",
+    "turnitin_comments", "self_enrollment", "license", "indexed", "abstract_course", "storage_quota", "storage_quota_mb",
+    "restrict_enrollments_to_course_dates", "use_rights_required", "restrict_student_past_view",
+    "restrict_student_future_view", "restrict_quantitative_data", "grading_standard", "grading_standard_enabled",
+    "course_grading_standard_enabled", "locale", "integration_id", "hide_final_grades", "hide_distribution_graphs",
+    "hide_sections_on_course_users_page", "lock_all_announcements", "public_syllabus", "quiz_engine_selected",
+    "public_syllabus_to_auth", "course_format", "time_zone", "organize_epub_by_content_type",
+    "enable_offline_web_export", "show_announcements_on_home_page", "home_page_announcement_limit",
+    "allow_final_grade_override", "filter_speed_grader_by_student_group", "homeroom_course", "template", "course_color",
+    "homeroom_course_id", "sync_enrollments_from_homeroom", "friendly_name", "enable_course_paces", "default_due_time",
+    "conditional_release", "post_manually", "horizon_course", "career_learning_library_only", "disable_csp",
+    "default_student_gradebook_view",
+];
+
+/// Settings `update` assigns before `disable_csp!` / `inherit_csp!`.
+const PRE_CSP_SETTINGS: &[&str] = &[
+    "lock_all_announcements", "usage_rights_required", "course_color", "default_due_time",
+    "image_url", "image_id", "banner_image_url", "banner_image_id",
+];
+
+/// Permitted keys `update` also reads from `params[:course]` itself, so a
+/// content-only editor's request still applies them.
+const READ_FROM_COURSE_PARAMS: &[&str] = &["group_weighting_scheme", "lock_all_announcements", "course_color"];
 
 async fn run_course_update(
     call: Call,
@@ -372,14 +450,24 @@ async fn run_course_update(
         return render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await;
     }
 
-    // Content-only editors can only edit `syllabus_body`
-    if !can_update {
-        return Err(Fallback("course update content-only editor"));
-    }
-
-    let Some(cm) = course_map else {
+    let Some(raw_cm) = course_map else {
         // No `course[...]` params: render success immediately (like Rails no-op update)
         return render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await;
+    };
+    // Content-only editors: `params_for_update.slice(:syllabus_body)`. The
+    // keys Rails reads from `params[:course]` itself still apply.
+    let content_only;
+    let cm = if can_update {
+        raw_cm
+    } else {
+        content_only = raw_cm
+            .iter()
+            .filter(|(k, _)| {
+                k.as_str() == "syllabus_body" || !COURSE_PERMITTED.contains(&k.as_str()) || READ_FROM_COURSE_PARAMS.contains(&k.as_str())
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<indexmap::IndexMap<String, Param>>();
+        &content_only
     };
 
     let get_str = |k: &str| -> Option<String> {
@@ -437,8 +525,21 @@ async fn run_course_update(
             image_updates.push((setting, u, i));
         }
     }
-    if cm.contains_key("disable_csp") && param_to_bool(cm.get("disable_csp"))? {
-        return Err(Fallback("course update complex field disable_csp"));
+    // `disable_csp!` / `inherit_csp!`: the value their `save!` writes
+    let mut csp_save: Option<bool> = None;
+    let mut csp_late_color = false;
+    if let Some(v) = cm.get("disable_csp").filter(|p| !matches!(p, Param::Null))
+        && can_manage_courses_admin
+        && !crate::routes::accounts::csp::account_csp_locked(pool_early, course.account_id).await?
+    {
+        if param_to_bool(Some(v))? {
+            csp_save = Some(true);
+        } else if get_yaml_val(&super::settings::decode_settings_yaml(course.settings.as_deref())?, "csp_disabled")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            csp_save = Some(false);
+        }
     }
     // `process_incoming_html_content` + `sanitize_field :syllabus_body`, before any write
     let mut new_syllabus: Option<String> = None;
@@ -542,6 +643,7 @@ async fn run_course_update(
         default_view: course.default_view.clone(),
         syllabus_body: course.syllabus_body.clone(),
         public_description: course.public_description.clone(),
+        turnitin_comments: course.turnitin_comments.clone(),
         license: course.license.clone(),
         locale: course.locale.clone(),
         time_zone: course.time_zone.clone(),
@@ -814,6 +916,8 @@ async fn run_course_update(
         }
     }
 
+    // the scheme `disable_csp!`'s early `save!` would write
+    let grading_standard_pre_csp = fields.grading_standard_id;
     // `course_grading_standard_enabled=` comes later, with `attributes=`:
     // unchecked clears the scheme, checked keeps it or uses the default (0)
     if cm.contains_key("course_grading_standard_enabled") {
@@ -850,25 +954,47 @@ async fn run_course_update(
         }
     }
     // `@course.wiki.update_default_wiki_page_roles(new, was || "teachers")`
-    // re-saves each page still on the old roles; those saves stay in Rails
+    // re-saves each page still on the old roles (after the course save)
     let wiki_roles_was = course.default_wiki_editing_roles.clone().unwrap_or_else(|| "teachers".into());
+    let mut wiki_role_pages: Vec<i64> = Vec::new();
     if update_default_pages
         && fields.default_wiki_editing_roles.as_deref() != Some(wiki_roles_was.as_str())
         && let Some(wid) = course.wiki_id
-        && cdb::wiki_has_pages_with_roles(pool_early, wid, &wiki_roles_was).await?
     {
-        return Err(Fallback("course update default wiki page roles"));
+        let pages = cdb::wiki_pages_with_roles(pool_early, wid, &wiki_roles_was).await?;
+        if !pages.is_empty() {
+            let wiki = canvas_db::pages_store::find_wiki(pool_early, wid).await?;
+            let front_url = wiki.as_ref().and_then(|w| w.get_front_page_url()).map(str::to_string);
+            let site_admin = crate::site_admin::id(&call.ctx).await?;
+            let permanent_links = flag_enabled(&call, ContextRef::Account(site_admin), "permanent_page_links").await?;
+            for p in pages {
+                let deleted = p.workflow_state == "deleted";
+                // `validate_front_page_visibility` fails the save of an
+                // unpublished front page
+                if p.workflow_state != "active" && !deleted && front_url.is_some() && p.url == front_url {
+                    continue;
+                }
+                // blueprint child content marks downstream changes; a nil
+                // `revised_at` gets a version; a taken title is renamed;
+                // conditional release (inherited) may sync a page's assignment
+                if p.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_"))
+                    || p.revised_at_nil
+                    || (!deleted && !permanent_links && p.title_taken)
+                    || p.assignment_id.is_some()
+                {
+                    return Err(Fallback("course update default wiki page roles"));
+                }
+                wiki_role_pages.push(p.id);
+            }
+        }
     }
 
     // `sis_course_id` (API only) / `sis_source_id`
-    if (api_req && cm.contains_key("sis_course_id")) || cm.contains_key("sis_source_id") {
+    // (the API overwrites `sis_source_id` with `sis_course_id`)
+    let sis_key = if api_req { "sis_course_id" } else { "sis_source_id" };
+    if cm.contains_key(sis_key) {
         if can_manage_sis {
-            let next = if api_req {
-                get_str("sis_course_id").or_else(|| get_str("sis_source_id"))
-            } else {
-                get_str("sis_source_id")
-            }
-            .filter(|s| !s.is_empty());
+            let next = get_str(sis_key).filter(|s| !s.is_empty());
             if next != fields.sis_source_id {
                 if let Some(ref s) = next {
                     if cdb::sis_course_id_taken(pool, course.root_account_id, s, course.id).await? {
@@ -901,7 +1027,8 @@ async fn run_course_update(
         } else if old {
             set_yaml("lock_all_announcements", Some(YamlVal::Bool(false)));
             audit_changes.insert("lock_all_announcements".into(), json!([true, false]));
-        } else if get_yaml_val(&old_entries, "lock_all_announcements").is_none() {
+        } else if can_update && get_yaml_val(&old_entries, "lock_all_announcements").is_none() {
+            // `attributes = params_for_update` writes the `false`
             set_yaml("lock_all_announcements", Some(YamlVal::Bool(false)));
         }
     }
@@ -915,6 +1042,11 @@ async fn run_course_update(
             set_yaml("course_color", None);
         } else if let Some(norm) = normalize_hex_color(&color) {
             set_yaml("course_color", Some(YamlVal::Str(norm)));
+        } else if csp_save.is_some() {
+            // an invalid color stays in `params_for_update`, and the
+            // `disable_csp!` `save!` cleared its error
+            set_yaml("course_color", Some(YamlVal::Str(color.clone())));
+            csp_late_color = true;
         } else {
             add_err(&mut errors, "course_color", "Invalid hexcode provided");
         }
@@ -935,6 +1067,9 @@ async fn run_course_update(
             }
             set_yaml(&k, v.clone().map(YamlVal::Str));
         }
+    }
+    if let Some(disabled) = csp_save {
+        set_yaml("csp_disabled", Some(YamlVal::Bool(disabled)));
     }
 
     // `time_zone`
@@ -1059,10 +1194,7 @@ async fn run_course_update(
         && cdb::course_has_any_enrollments(pool, course.id).await?
     {
         if cdb::course_enrollment_state_precheck(pool, course.id).await? {
-            return Err(Fallback("course update invalidate temporary or stale access states"));
-        }
-        if chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("restrict_student_"))) {
-            return Err(Fallback("course update recalc inherited view restriction"));
+            return Err(Fallback("course update recalc temporary enrollment states"));
         }
         invalidate_enrollment_states = true;
     }
@@ -1189,9 +1321,21 @@ async fn run_course_update(
 
     // `horizon_course`
     let mut horizon_activated = false;
-    if cm.contains_key("horizon_course") {
-        let raw_hc = get_str("horizon_course").unwrap_or_default();
-        if !raw_hc.is_empty()
+    // the checks read `params[:course]`; the attributes `params_for_update`
+    let raw_text = |k: &str| raw_cm.get(k).and_then(|p| match p {
+        Param::Str(s) | Param::Num(s) => Some(s.clone()),
+        Param::Bool(b) => Some(b.to_string()),
+        _ => None,
+    });
+    if raw_cm.contains_key("horizon_course") {
+        let raw_hc = raw_text("horizon_course").unwrap_or_default();
+        if !cm.contains_key("horizon_course") {
+            if !raw_hc.is_empty()
+                && !flag_enabled(&call, ContextRef::Account(course.account_id), "horizon_course_setting").await?
+            {
+                add_err(&mut errors, "horizon_course", "Canvas Career cannot be set without the feature flag enabled");
+            }
+        } else if !raw_hc.is_empty()
             && !flag_enabled(&call, ContextRef::Account(course.account_id), "horizon_course_setting")
                 .await?
         {
@@ -1223,16 +1367,18 @@ async fn run_course_update(
     } else {
         None
     };
+    let asked_homeroom = raw_cm.contains_key("homeroom_course") && param_to_bool(raw_cm.get("homeroom_course"))?;
+    let asked_paces = raw_cm.contains_key("enable_course_paces") && param_to_bool(raw_cm.get("enable_course_paces"))?;
     let eff_homeroom = want_homeroom.unwrap_or(fields.homeroom_course);
     let eff_paces = want_paces.unwrap_or(cur_paces);
-    if want_homeroom == Some(true) && eff_paces {
+    if asked_homeroom && eff_paces {
         add_err(
             &mut errors,
             "homeroom_course",
             "Homeroom Course cannot be used with Course Pacing",
         );
     }
-    if want_paces == Some(true) && eff_homeroom {
+    if asked_paces && eff_homeroom {
         add_err(
             &mut errors,
             "enable_course_paces",
@@ -1281,9 +1427,27 @@ async fn run_course_update(
         }
     }
     if cm.contains_key("homeroom_course_id") {
-        let next = match get_str("homeroom_course_id").as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(v) => Some(v.parse::<i64>().map_err(|_| Fallback("course update complex field homeroom"))?),
+        // the integer attribute casts `true`/`false` to 1/0, a blank or
+        // non-numeric string (`/\A\s*[+-]?\d/`) to nil and anything else
+        // with `to_i`; save raises past 8 bytes
+        let numeric = |v: &str| {
+            let t = v.trim_start();
+            t.strip_prefix(['+', '-']).unwrap_or(t).starts_with(|c: char| c.is_ascii_digit())
+        };
+        let next = match cm.get("homeroom_course_id") {
+            Some(Param::Bool(b)) => Some(i64::from(*b)),
+            _ => match get_str("homeroom_course_id").filter(|v| numeric(v)) {
+                None => None,
+                Some(v) => {
+                    let n = crate::api::paginate::ruby_to_i128(&v);
+                    Some(i64::try_from(n).map_err(|_| {
+                        Fallback::raised(
+                            "ActiveModel::RangeError",
+                            format!("{n} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
+                        )
+                    })?)
+                }
+            },
         };
         if fields.homeroom_course_id != next {
             audit_changes.insert("homeroom_course_id".into(), json!([fields.homeroom_course_id, next]));
@@ -1321,6 +1485,14 @@ async fn run_course_update(
             fields.public_description = next;
         }
     }
+    if cm.contains_key("turnitin_comments") {
+        let next = get_str("turnitin_comments").filter(|_| !matches!(cm.get("turnitin_comments"), Some(Param::Null)));
+        if fields.turnitin_comments != next {
+            audit_changes.insert("turnitin_comments".into(), json!([fields.turnitin_comments, next]));
+            fields.turnitin_comments = next;
+        }
+    }
+    association_params(cm)?;
     if cm.contains_key("allow_student_wiki_edits") {
         let b = param_to_bool(cm.get("allow_student_wiki_edits"))?;
         if fields.allow_student_wiki_edits != Some(b) {
@@ -1498,15 +1670,7 @@ async fn run_course_update(
         if domain_root_settings.truthy("require_confirmed_email")
             && !cdb::user_has_active_email(pool, me).await?
         {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::UNAUTHORIZED,
-                json!({
-                    "status": "unverified",
-                    "errors": [{
-                        "message": "user not authorized to perform that action until verifying email"
-                    }]
-                }),
-            )));
+            return render_unverified_error(&call, api_req || accept_json, headers_opt.as_ref()).await;
         }
         let perm_right = match ev {
             "offer" | "claim" => Some("manage_courses_publish"),
@@ -1594,11 +1758,43 @@ async fn run_course_update(
                     fields.workflow_state = "claimed".to_string();
                     mixed_event_audit = Some("restored");
                 }
-                _ => return Err(Fallback("course update mixed event and fields")),
+                // `process_event`'s `update_attribute` saves mid-update
+                "complete" | "delete" | "unconclude" if transitions(norm_ev, &course.workflow_state) => {
+                    return Err(Fallback("course update mixed event and fields"));
+                }
+                _ => {
+                    return render_event_halt(&call, course.id, norm_ev, &course.workflow_state, api_req, headers_opt.as_ref(), accept_json);
+                }
             }
         }
     }
 
+    if csp_save.is_some() {
+        // `disable_csp!`/`inherit_csp!` `save!` the course mid-update: its
+        // validation clears the errors added so far and raises on its own,
+        // and `changes` later holds only what changed after that save
+        let pre_csp = ["template", "sis_source_id"];
+        let invalid: Vec<String> = pre_csp
+            .iter()
+            .filter_map(|a| errors.get(*a).and_then(Value::as_array).map(|l| (a, l)))
+            .flat_map(|(a, l)| {
+                let human = if *a == "template" { "Template" } else { "Sis source" };
+                l.iter().filter_map(move |e| e["message"].as_str().map(|m| format!("{human} {m}")))
+            })
+            .collect();
+        if !invalid.is_empty() {
+            return Err(Fallback::raised("ActiveRecord::RecordInvalid", format!("Validation failed: {}", invalid.join(", "))));
+        }
+        errors.remove("grade_passback_setting");
+        for col in ["group_weighting_scheme", "enrollment_term_id", "grade_passback_setting", "sis_source_id", "template"] {
+            audit_changes.remove(col);
+        }
+        if fields.grading_standard_id == grading_standard_pre_csp {
+            audit_changes.remove("grading_standard_id");
+        } else {
+            audit_changes.insert("grading_standard_id".into(), json!([grading_standard_pre_csp, fields.grading_standard_id]));
+        }
+    }
     for attr in too_long {
         push_too_long(&mut errors, attr);
     }
@@ -1612,11 +1808,23 @@ async fn run_course_update(
             json!([{ "attribute": "locale", "message": "is not included in the list", "type": "inclusion" }]),
         );
     }
-    if !errors.is_empty() && !republish_paces.is_empty() {
-        // Rails queued the publish jobs before the save failed
-        return Err(Fallback("course update republish course paces then fail"));
+    if csp_save.is_some() && !errors.is_empty() {
+        // the `disable_csp!` `save!` already wrote what was assigned
+        // before it; the failed save that follows keeps that write
+        return Err(Fallback("course update csp save then failed save"));
     }
     if !errors.is_empty() {
+        // the announcement lock and the pace publish jobs come before the
+        // failed save
+        if lock_announcements_now || !republish_paces.is_empty() {
+            let now = call.ctx.clock.now_naive();
+            let mut tx = pool.begin().await?;
+            if lock_announcements_now {
+                cdb::lock_course_announcements(&mut tx, course.id, now).await?;
+            }
+            republish_course_paces(&mut tx, pool, &republish_paces, now).await?;
+            tx.commit().await?;
+        }
         if !api_req && !accept_json {
             return render_web_update_redirect(
                 &call,
@@ -1632,27 +1840,44 @@ async fn run_course_update(
             json!({ "errors": errors }),
         )));
     }
-    // Non-API web JSON renders `@course.as_json(methods: ...)`: the readers it
-    // can't reproduce fall back before writing
-    if !api_req && accept_json {
-        precheck_web_course_json(
-            &call,
-            course.id,
-            course.tab_configuration.is_some(),
-        )
-        .await?;
-    }
-
     // `changed_settings`: the column changes, then each of
     // `Course.settings_options` whose raw stored value changed, in order
     let settings_keys = super::settings::COURSE_SETTINGS_ORDER;
     audit_changes.retain(|k, _| !settings_keys.contains(&k.as_str()));
     order_by_assignment(&mut audit_changes, cm, api_req);
     for key in settings_keys {
+        // set by `before_save` callbacks, after `changes` was taken
+        if matches!(*key, "syllabus_updated_at" | "syllabus_master_template_id") {
+            continue;
+        }
         let old_v = super::settings::yaml_to_json(get_yaml_val(&old_entries, key));
         let new_v = super::settings::yaml_to_json(get_yaml_val(&yaml_entries, key));
         if old_v != new_v {
             audit_changes.insert((*key).into(), json!([old_v, new_v]));
+        }
+    }
+    // `@changed_settings`: the raw stored value changed
+    let access_changed: Vec<&str> = ["restrict_student_future_view", "restrict_student_past_view"]
+        .into_iter()
+        .filter(|k| get_yaml_val(&old_entries, k) != get_yaml_val(&yaml_entries, k))
+        .collect();
+    if csp_save.is_some() {
+        // `disable_csp!`'s `save!` ran before the attributes assigned after
+        // it, so `csp_disabled` sits after the keys set up to then
+        let csp_key = YamlVal::Symbol("csp_disabled".into());
+        if !old_entries.iter().any(|(k, _)| *k == csp_key)
+            && let Some(i) = yaml_entries.iter().position(|(k, _)| *k == csp_key)
+        {
+            let entry = yaml_entries.remove(i);
+            let at = yaml_entries
+                .iter()
+                .rposition(|(k, _)| {
+                    old_entries.iter().any(|(o, _)| o == k)
+                        || matches!(k, YamlVal::Symbol(s) if PRE_CSP_SETTINGS.contains(&s.as_str())
+                            && !(csp_late_color && s == "course_color"))
+                })
+                .map_or(0, |j| j + 1);
+            yaml_entries.insert(at, entry);
         }
     }
     // the Hash-typed serialized column stores its default `{}` as NULL
@@ -1744,22 +1969,7 @@ async fn run_course_update(
         apply_blueprint(&mut tx, &course, bp, now).await?;
     }
 
-    if !republish_paces.is_empty() {
-        let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
-        let interval: i64 = canvas_db::settings::get(pool, "course_pace_publish_interval")
-            .await
-            .map_err(Fallback::after_write)?
-            .map_or(300, |s| crate::api::paginate::ruby_to_i(&s));
-        let run_at = now + chrono::TimeDelta::seconds(interval);
-        for &pace_id in &republish_paces {
-            let progress = progress::create(&mut tx, "course_pace_publish", "CoursePace", pace_id, None, now)
-                .await
-                .map_err(Fallback::after_write)?;
-            crate::routes::pacing::run_publish_progress(&mut tx, shard, &progress, pace_id, None, run_at, now)
-                .await
-                .map_err(Fallback::after_write)?;
-        }
-    }
+    republish_course_paces(&mut tx, pool, &republish_paces, now).await.map_err(Fallback::after_write)?;
     let nothing_changed = {
         let mut f = fields.clone();
         f.updated_at = unchanged_fields.updated_at;
@@ -1790,7 +2000,10 @@ async fn run_course_update(
     if update_default_pages {
         // `@course.wiki` creates the wiki it reads the pages from
         let name = fields.name.as_deref().unwrap_or("");
-        cdb::ensure_course_wiki_in_tx(&mut tx, course.id, name, course.root_account_id, now)
+        let wiki_id = cdb::ensure_course_wiki_in_tx(&mut tx, course.id, name, course.root_account_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        cdb::resave_wiki_page_roles(&mut tx, wiki_id, &wiki_role_pages, fields.default_wiki_editing_roles.as_deref(), now)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -1940,6 +2153,9 @@ async fn run_course_update(
     }
     if invalidate_enrollment_states {
         recalculate_course_enrollment_states(pool, course.id, now).await.map_err(Fallback::after_write)?;
+    }
+    if !access_changed.is_empty() {
+        recalculate_course_access(pool, course.id, &access_changed, now).await.map_err(Fallback::after_write)?;
     }
 
     render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await.map_err(Fallback::after_write)
@@ -2347,21 +2563,64 @@ pub(crate) async fn recalculate_course_enrollment_states_of(
     kind: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    recalc_course_states(pool, course_id, Invalidate::States(kind), now).await
+}
+
+/// `EnrollmentState.invalidate_access_for_course(course, changed_keys)`:
+/// a course's `restrict_student_future_view`/`past_view` changed.
+async fn recalculate_course_access(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    changed_keys: &[&str],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut states: Vec<&str> = Vec::new();
+    if changed_keys.contains(&"restrict_student_future_view") {
+        states.extend(["pending_invited", "pending_active"]);
+    }
+    if changed_keys.contains(&"restrict_student_past_view") {
+        states.push("completed");
+    }
+    recalc_course_states(pool, course_id, Invalidate::Access(&states), now).await
+}
+
+enum Invalidate<'a> {
+    /// `invalidate_states` on one enrollment type, or all
+    States(Option<&'a str>),
+    /// `invalidate_access` on student and observer enrollments in these states
+    Access(&'a [&'a str]),
+}
+
+async fn recalc_course_states(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    mode: Invalidate<'_>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     use canvas_db::enrollments_store as es;
     let course = es::course_by_id(pool, course_id)
         .await?
         .ok_or_else(|| Fallback::after_write("course update recalc course missing"))?;
+    // `Course#restrict_student_future_view?`: inherited from the account chain
     let cs = Settings::parse(course.settings.as_deref());
-    let restrict_future = cs.truthy("restrict_student_future_view");
-    let restrict_past = cs.truthy("restrict_student_past_view");
+    let chain = cdb::account_chain(pool, course.account_id).await?;
+    let restrict_future = super::course_inherited_bool(&cs, &chain, "restrict_student_future_view", false)?;
+    let restrict_past = super::course_inherited_bool(&cs, &chain, "restrict_student_past_view", false)?;
     let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-    if cdb::invalidate_course_enrollment_states_of(&mut tx, course_id, kind).await? == 0 {
+    let (invalidated, kind) = match mode {
+        Invalidate::States(kind) => (cdb::invalidate_course_enrollment_states_of(&mut tx, course_id, kind).await?, kind),
+        Invalidate::Access(states) => (cdb::invalidate_course_enrollment_access(&mut tx, course_id, states).await?, None),
+    };
+    if invalidated == 0 {
         tx.commit().await.map_err(Fallback::after_write)?;
         return Ok(());
     }
-    let rows = cdb::course_enrollments_needing_state_calc_of(&mut tx, course_id, kind).await?;
+    let mut rows = cdb::course_enrollments_needing_state_calc_of(&mut tx, course_id, kind).await?;
+    if matches!(mode, Invalidate::Access(_)) {
+        rows.retain(|e| matches!(e.kind.as_str(), "StudentEnrollment" | "ObserverEnrollment"));
+    }
     let mut sections: std::collections::HashMap<i64, es::SectionRow> = std::collections::HashMap::new();
     let mut touch: Vec<i64> = Vec::new();
     for e in &rows {
@@ -2373,7 +2632,8 @@ pub(crate) async fn recalculate_course_enrollment_states_of(
         }
         let sec = &sections[&e.course_section_id];
         let mut state = e.state.clone().unwrap_or_default();
-        let (mut started, mut until) = (None, None);
+        // a current state keeps its dates; only the access is recalculated
+        let (mut started, mut until) = (e.state_started_at, e.state_valid_until);
         let mut access_current = e.access_is_current;
         let mut restricted = e.restricted_access;
         let mut changed = false;
@@ -2451,6 +2711,9 @@ async fn render_course_update_success(
 /// `@course.as_json(methods: %i[readable_license quota account_name term_name
 /// grading_standard_title storage_quota_mb])` (with the `course` root).
 async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
+    // a raise below, after the update's write, is answered with the
+    // normal exception page
+    crate::after_write::note_committed_page(&call.ctx);
     let pool = call.ctx.app.db.default_pool();
     let mut r = cdb::course_as_json_row(pool, course_id)
         .await?
@@ -2468,9 +2731,28 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
             }
         }
     };
-    let tabs = match yaml_json(r.tab_configuration.as_deref(), json!([]))? {
-        Value::Array(a) => Value::Array(a.into_iter().filter(|v| !v.is_null()).collect()),
-        _ => return Err(Fallback("courses#update web json tab_configuration")),
+    // `Course#tab_configuration`: the k6 default when unset and the theme is
+    // on, else `super&.compact&.map(&:with_indifferent_access) || []`
+    let tabs = if r.tab_configuration.as_deref().is_none_or(|x| x.trim().is_empty())
+        && flag_enabled(call, ContextRef::Course(course_id), "canvas_k6_theme").await?
+    {
+        canvas_k6_tabs_json(call, course_id).await?
+    } else {
+        match yaml_json(r.tab_configuration.as_deref(), json!([]))? {
+            Value::Array(a) => {
+                let a: Vec<Value> = a.into_iter().filter(|v| !v.is_null()).collect();
+                if let Some(bad) = a.iter().find(|v| !v.is_object()) {
+                    return Err(no_method_for_json("with_indifferent_access", bad));
+                }
+                Value::Array(a)
+            }
+            // `Hash#compact.map` gives pairs
+            Value::Object(o) if !o.values().all(Value::is_null) => {
+                return Err(no_method_for_json("with_indifferent_access", &json!([])));
+            }
+            Value::Object(_) => json!([]),
+            other => return Err(no_method_for_json("compact", &other)),
+        }
     };
     let chain = cdb::account_chain(pool, r.account_id).await?;
     if r.self_enrollment_code.is_none() && r.self_enrollment == Some(true)
@@ -2591,15 +2873,74 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
     Ok(call.json(body))
 }
 
-async fn precheck_web_course_json(
-    call: &Call,
-    course_id: i64,
-    has_tab_config: bool,
-) -> Result<(), Fallback> {
-    if flag_enabled(call, ContextRef::Course(course_id), "canvas_k6_theme").await? && !has_tab_config {
-        return Err(Fallback("courses#update web json k6 tab_configuration"));
+/// Ruby's `NoMethodError` for a method called on a decoded yaml value.
+fn no_method_for_json(method: &str, v: &Value) -> Fallback {
+    let receiver = match v {
+        Value::Null => "nil".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::String(_) => "an instance of String".into(),
+        Value::Number(n) if n.is_f64() => "an instance of Float".into(),
+        Value::Number(_) => "an instance of Integer".into(),
+        Value::Array(_) => "an instance of Array".into(),
+        Value::Object(_) => "an instance of Hash".into(),
+    };
+    Fallback::raised("NoMethodError", format!("undefined method '{method}' for {receiver}"))
+}
+
+/// `Course#canvas_k6_tab_configuration`: `Course.default_tabs` (labels in
+/// the request's locale), the k6 ones first and the rest `hidden: true`.
+async fn canvas_k6_tabs_json(call: &Call, course_id: i64) -> Result<Value, Fallback> {
+    use crate::page::nav::{TabId, *};
+    let pool = call.ctx.app.db.default_pool();
+    let content = canvas_db::nav_tabs::course_content(pool, course_id).await?;
+    let locale = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::None).await?;
+    let defaults = course_defaults(course_id, content.conference_tab_name());
+    let routes: [(i64, &str, Option<&str>); 17] = [
+        (TAB_HOME, "course_path", None),
+        (TAB_ANNOUNCEMENTS, "course_announcements_path", Some("icon-announcement")),
+        (TAB_ASSIGNMENTS, "course_assignments_path", Some("icon-assignment")),
+        (TAB_DISCUSSIONS, "course_discussion_topics_path", Some("icon-discussion")),
+        (TAB_GRADES, "course_grades_path", None),
+        (TAB_PEOPLE, "course_users_path", None),
+        (TAB_PAGES, "course_wiki_path", None),
+        (TAB_FILES, "course_files_path", Some("icon-folder")),
+        (TAB_SYLLABUS, "syllabus_course_assignments_path", None),
+        (TAB_OUTCOMES, "course_outcomes_path", None),
+        (TAB_RUBRICS, "course_rubrics_path", None),
+        (TAB_QUIZZES, "course_quizzes_path", None),
+        (TAB_MODULES, "course_context_modules_path", None),
+        (TAB_CONFERENCES, "course_conferences_path", None),
+        (TAB_COLLABORATIONS, "course_collaborations_path", None),
+        (TAB_COLLABORATIONS_NEW, "course_lti_collaborations_path", None),
+        (TAB_SETTINGS, "course_settings_path", None),
+    ];
+    let visible_ids = [TAB_HOME, TAB_ANNOUNCEMENTS, TAB_GRADES, TAB_MODULES];
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    for tab in &defaults {
+        let TabId::Builtin(id) = tab.id else { continue };
+        let Some((_, href, icon)) = routes.iter().find(|(i, ..)| *i == id) else { continue };
+        let tab = tab.localized(&locale)?;
+        let mut o = Map::new();
+        o.insert("id".into(), json!(id));
+        o.insert("label".into(), json!(tab.label));
+        o.insert("css_class".into(), json!(tab.css_class));
+        o.insert("href".into(), json!(href));
+        if let Some(i) = icon {
+            o.insert("icon".into(), json!(i));
+        }
+        if let Some(v) = &tab.visibility {
+            o.insert("visibility".into(), json!(v));
+        }
+        if visible_ids.contains(&id) {
+            visible.push(Value::Object(o));
+        } else {
+            o.insert("hidden".into(), json!(true));
+            hidden.push(Value::Object(o));
+        }
     }
-    Ok(())
+    visible.extend(hidden);
+    Ok(Value::Array(visible))
 }
 
 fn render_web_update_redirect(
@@ -2769,11 +3110,14 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     }
 
     let params = &call.params;
+    // `create` loads `@account`, never `@context`
+    crate::after_write::note_no_context();
     let empty_map: indexmap::IndexMap<String, Param> = indexmap::IndexMap::new();
     let cm = match params.value("course") {
         None => &empty_map,
         Some(Param::Hash(m)) => m,
-        Some(_) => return Err(Fallback("course param not a map")),
+        // `params[:course].permit(...)`
+        Some(p) => return Err(Fallback::no_method_on("permit", p)),
     };
     let get_str = |k: &str| -> Option<String> {
         cm.get(k).and_then(|p| match p {
@@ -2790,16 +3134,8 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     if raw_syllabus.as_deref().is_some_and(|sb| sb.contains('\0') || sb.to_ascii_lowercase().contains("media_attachments_iframe")) {
         return Err(Fallback("courses#create syllabus_body rewrite"));
     }
-    // course_params does not permit image and banner attributes on create.
-    for complex_key in [
-        "abstract_course",
-        "turnitin_comments",
-        "grading_standard",
-    ] {
-        if cm.contains_key(complex_key) {
-            return Err(Fallback("courses#create complex course param"));
-        }
-    }
+    // the permitted `belongs_to` writers take only a record (or nil)
+    association_params(cm)?;
 
     // Sub-account (`course[account_id]`)
     let target_chain = if let Some(sub_raw) = get_str("account_id")
@@ -3021,6 +3357,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             default_view: existing.default_view.clone(),
             syllabus_body: existing.syllabus_body.clone(),
             public_description: existing.public_description.clone(),
+            turnitin_comments: existing.turnitin_comments.clone(),
             license: existing.license.clone(),
             locale: existing.locale.clone(),
             time_zone: existing.time_zone.clone(),
@@ -3398,6 +3735,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 .any(|r| r == "students"),
         );
         let public_description = get_str("public_description");
+        let turnitin_comments = get_str("turnitin_comments").filter(|_| !matches!(cm.get("turnitin_comments"), Some(Param::Null)));
         let template = if cm.contains_key("template") {
             param_to_bool(cm.get("template"))?
         } else {
@@ -3522,6 +3860,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         if let Some(ref value) = time_zone {
             audit_changes.insert("time_zone".into(), json!([Value::Null, value]));
         }
+        if let Some(ref value) = turnitin_comments {
+            audit_changes.insert("turnitin_comments".into(), json!([Value::Null, value]));
+        }
 
         // `LinkedAttachmentHandler` on `syllabus_body`, planned before any write
         let syllabus_associations = match &new_syllabus {
@@ -3578,6 +3919,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 default_view,
                 syllabus_body: new_syllabus.as_ref().map(|(_, html)| html.clone()),
                 public_description,
+                turnitin_comments,
                 license,
                 locale,
                 time_zone,
@@ -3671,61 +4013,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         // `after_create :copy_from_course_template`
         if !skip_course_template {
             if let Some(tpl) = template_course {
-                let ms_entries = vec![
-                    (RubyValue::Str("source_course_id".into()), RubyValue::Int(tpl.id)),
-                    (RubyValue::Str("import_immediately".into()), RubyValue::Bool(true)),
-                    (
-                        RubyValue::Str("copy_options".into()),
-                        RubyValue::Hash(vec![(
-                            RubyValue::Symbol("everything".into()),
-                            RubyValue::Bool(true),
-                        )]),
-                    ),
-                    (
-                        RubyValue::Str("migration_ids_to_import".into()),
-                        RubyValue::Hash(vec![(
-                            RubyValue::Symbol("copy".into()),
-                            RubyValue::Hash(vec![(
-                                RubyValue::Symbol("everything".into()),
-                                RubyValue::Bool(true),
-                            )]),
-                        )]),
-                    ),
-                    (
-                        RubyValue::Str("initiated_source".into()),
-                        RubyValue::Symbol("course_template".into()),
-                    ),
-                ];
-                let ms_yaml = crate::routes::migrations::encode_hwia(ms_entries);
-                let mut cm_row = mdb::insert_content_migration(
-                    pool,
-                    &NewContentMigration {
-                        context_type: "Course",
-                        context_id: course_id,
-                        user_id: None,
-                        workflow_state: "importing",
-                        migration_type: "course_copy_importer",
-                        migration_settings: Some(&ms_yaml),
-                        source_course_id: Some(tpl.id),
-                        root_account_id: target_root_id,
-                        started_at: None,
-                        finished_at: None,
-                        now,
-                    },
-                )
-                .await
-                .map_err(crate::api::Fallback::after_write)?;
-                if let Some(plugin) =
-                    crate::routes::migrations::find_migration_plugin("course_copy_importer")
-                {
-                    crate::routes::migrations::queue_content_migration(
-                        &call,
-                        &mut cm_row,
-                        plugin,
-                        target_root.settings.as_deref(),
-                    )
-                    .await?;
-                }
+                queue_course_template_copy(&call, course_id, tpl.id, target_root_id, target_root.settings.as_deref()).await?;
             }
         }
     }
@@ -4209,49 +4497,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
                 json!({ "delete": false }),
             )));
         }
-        let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
-        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-        if has_enrollments {
-            // `update_enrolled_users` in the course's before_save
-            let user_ids = cdb::delete_course_enrollments(&mut tx, course.id).await?;
-            if !cdb::update_account_associations(&mut tx, &user_ids).await? {
-                let _ = tx.rollback().await;
-                return Err(Fallback("courses#destroy delete with new account associations"));
-            }
-        }
-        cdb::delete_course_in_tx(&mut tx, course.id, now)
-            .await
-            .map_err(Fallback::after_write)?;
-        let audit_uuid = random_uuid();
-        let req_id = random_uuid();
-        let inserted = cdb::insert_course_audit_record(
-            &mut tx,
-            &CourseAuditRecord {
-                uuid: &audit_uuid,
-                account_id: course.account_id,
-                course_id: course.id,
-                data_json: "{}",
-                event_source: source,
-                event_type: "deleted",
-                request_id: &req_id,
-                user_id: Some(me),
-                created_at: now,
-            },
-        )
-        .await
-        .map_err(Fallback::after_write)?;
-        if !inserted {
-            let _ = tx.rollback().await;
-            return Err(Fallback::AFTER_WRITE);
-        }
-        cdb::touch_user(&mut tx, me, now)
-            .await
-            .map_err(Fallback::after_write)?;
-        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
-        if has_enrollments {
-            // the after_commit enrollment and user touches
-            cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
-        }
+        delete_course(&call, &course, me, source, true).await?;
         if let Some(w) = &web {
             return web_destroy_answer(&call, w, "delete", true, "Course successfully deleted");
         }
@@ -4290,6 +4536,73 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         }
         return Ok(call.json(json!({ "conclude": true })));
     }
+    conclude_course(&call, &course, me, source, true).await?;
+    if let Some(w) = &web {
+        return web_destroy_answer(&call, w, "conclude", true, "Course successfully concluded");
+    }
+    Ok(call.json(json!({ "conclude": true })))
+}
+
+/// `Course#destroy` (`destroy`) or courses#update's `process_event(:delete)`:
+/// `update_enrolled_users`, the deleted state and its `deleted` audit row.
+async fn delete_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &str, destroy: bool) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    if has_enrollments {
+        // `update_enrolled_users` in the course's before_save
+        let user_ids = cdb::delete_course_enrollments(&mut tx, course.id).await?;
+        if !cdb::update_account_associations(&mut tx, &user_ids).await? {
+            let _ = tx.rollback().await;
+            return Err(Fallback("courses#destroy delete with new account associations"));
+        }
+    }
+    cdb::delete_course_in_tx(&mut tx, course.id, destroy, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    let audit_uuid = random_uuid();
+    let req_id = random_uuid();
+    let inserted = cdb::insert_course_audit_record(
+        &mut tx,
+        &CourseAuditRecord {
+            uuid: &audit_uuid,
+            account_id: course.account_id,
+            course_id: course.id,
+            data_json: "{}",
+            event_source: source,
+            event_type: "deleted",
+            request_id: &req_id,
+            user_id: Some(me),
+            created_at: now,
+        },
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    if !inserted {
+        let _ = tx.rollback().await;
+        return Err(Fallback::AFTER_WRITE);
+    }
+    // courses#destroy's `@current_user.touch`
+    if destroy {
+        cdb::touch_user(&mut tx, me, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    if has_enrollments {
+        // the after_commit enrollment and user touches
+        cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
+    }
+    Ok(())
+}
+
+/// `@course.complete` and what courses#destroy and courses#update do after
+/// it: the default grading standard, the `concluded` audit row and, for
+/// destroy (`touch_me`), `@current_user.touch`.
+async fn conclude_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &str, touch_me: bool) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
     let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
     if has_enrollments {
         // the `update_enrolled_users` / enrollment-state paths this port covers
@@ -4298,16 +4611,12 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         {
             return Err(Fallback("courses#destroy conclude with enrollments"));
         }
-        let chain = cdb::account_chain(pool, course.account_id).await?;
-        if chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("restrict_student_"))) {
-            return Err(Fallback("courses#destroy conclude inherited view restriction"));
-        }
     }
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let root_gs = chain.last().and_then(|a| a.grading_standard_id);
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let default_acct_gs_flag =
-        flag_enabled(&call, ContextRef::Account(site_admin), "default_account_grading_scheme")
+        flag_enabled(call, ContextRef::Account(site_admin), "default_account_grading_scheme")
             .await?;
     let mut set_gs: Option<i64> = None;
     let mut snapshot_assignments = false;
@@ -4350,9 +4659,11 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         let _ = tx.rollback().await;
         return Err(Fallback::AFTER_WRITE);
     }
-    cdb::touch_user(&mut tx, me, now)
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
+    if touch_me {
+        cdb::touch_user(&mut tx, me, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+    }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     if has_enrollments {
         // As Rails runs it: `update_enrollment_states_if_necessary` recalculates
@@ -4364,10 +4675,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         cdb::complete_course_enrollments(pool, course.id, now).await?;
         cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
     }
-    if let Some(w) = &web {
-        return web_destroy_answer(&call, w, "conclude", true, "Course successfully concluded");
-    }
-    Ok(call.json(json!({ "conclude": true })))
+    Ok(())
 }
 
 /// The web `courses#destroy`'s answer: `flash[:notice]`, then a dashboard
@@ -4586,6 +4894,82 @@ pub async fn web_reset_content(
     .await
 }
 
+/// Ruby `present?` for a decoded yaml value.
+fn yaml_present(v: &YamlVal) -> bool {
+    match v {
+        YamlVal::Nil | YamlVal::Bool(false) => false,
+        YamlVal::Str(s) => !s.trim().is_empty(),
+        YamlVal::Array(a) => !a.is_empty(),
+        YamlVal::Hash(h) | YamlVal::HashWithIndifferentAccess(h) => !h.is_empty(),
+        _ => true,
+    }
+}
+
+/// `after_create :copy_from_course_template`: an importing course copy of
+/// the account's template, queued.
+async fn queue_course_template_copy(
+    call: &Call,
+    course_id: i64,
+    template_id: i64,
+    root_account_id: i64,
+    root_settings: Option<&str>,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    // `initiated_source:` goes in with `new`, before the other settings
+    let ms_entries = vec![
+        (
+            RubyValue::Str("initiated_source".into()),
+            RubyValue::Symbol("course_template".into()),
+        ),
+        (RubyValue::Str("source_course_id".into()), RubyValue::Int(template_id)),
+        (RubyValue::Str("import_immediately".into()), RubyValue::Bool(true)),
+        // hashes stored in `migration_settings` become indifferent
+        (
+            RubyValue::Str("copy_options".into()),
+            RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("everything".into()), RubyValue::Bool(true))]),
+        ),
+        (
+            RubyValue::Str("migration_ids_to_import".into()),
+            RubyValue::HashWithIndifferentAccess(vec![(
+                RubyValue::Str("copy".into()),
+                RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("everything".into()), RubyValue::Bool(true))]),
+            )]),
+        ),
+    ];
+    let ms_yaml = crate::routes::migrations::encode_hwia(ms_entries);
+    let mut cm_row = mdb::insert_content_migration(
+        pool,
+        &NewContentMigration {
+            context_type: "Course",
+            context_id: course_id,
+            user_id: None,
+            workflow_state: "importing",
+            migration_type: "course_copy_importer",
+            migration_settings: Some(&ms_yaml),
+            source_course_id: Some(template_id),
+            root_account_id,
+            started_at: None,
+            finished_at: None,
+            now,
+        },
+    )
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
+    if let Some(plugin) =
+        crate::routes::migrations::find_migration_plugin("course_copy_importer")
+    {
+        crate::routes::migrations::queue_content_migration(
+            call,
+            &mut cm_row,
+            plugin,
+            root_settings,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// `Course#reset_content` plus `Auditors::Course.record_reset`. The create
 /// callbacks that would change the copied columns fall back.
 async fn reset_course(
@@ -4600,13 +4984,24 @@ async fn reset_course(
     let src = cdb::reset_source(pool, course.id, &chain)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    if src.course_template {
-        return Err(Fallback("reset_content copy_from_course_template"));
-    }
-    // `validate_not_on_siteadmin` fails the new course's save
+    // `account.effective_course_template` (the association, any state)
+    let template = match accounts.iter().find_map(|a| a.course_template_id).filter(|&id| id != 0) {
+        Some(tid) if src.course_template => cdb::course_by_id(pool, tid).await?,
+        _ => None,
+    };
+    // `validate_not_on_siteadmin` fails the new course's `save!`, which
+    // rolls the whole reset back
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     if site_admin == Some(course.root_account_id) {
-        return Err(Fallback("reset_content course on site_admin"));
+        if source == "api" {
+            // `api_error_json`: a rescued `RecordInvalid` is a 422
+            let msg = "Courses cannot be created on the site_admin account.";
+            return Ok(Err(crate::api::error::record_invalid(call, &[("root_account_id", msg, msg)])));
+        }
+        return Err(Fallback::raised(
+            "ActiveRecord::RecordInvalid",
+            "Validation failed: Root account Courses cannot be created on the site_admin account.".into(),
+        ));
     }
     // the new course keeps the old code; only a missing one is generated
     let generated_code = if src.self_enrollment.unwrap_or(false) && !src.has_self_enrollment_code
@@ -4639,8 +5034,18 @@ async fn reset_course(
     if src.group_weighting_scheme.as_deref() == Some("percent") {
         set_course_setting(&mut settings, "show_total_grade_as_points", Some(YamlVal::Bool(false)));
     }
-    // A course template was ruled out above, so the discussion default
-    // snapshot has no work, even with default_discussion_options enabled.
+    // `snapshot_account_default_discussion_settings` (before_create)
+    if let Some(tpl) = &template
+        && flag_enabled(call, root.clone(), "default_discussion_options").await?
+    {
+        let tpl_settings = super::settings::decode_settings_yaml(tpl.settings.as_deref())?;
+        let use_default = get_yaml_val(&tpl_settings, "use_default_discussion_settings")
+            .is_some_and(|v| !matches!(v, YamlVal::Nil | YamlVal::Bool(false)));
+        set_course_setting(&mut settings, "use_default_discussion_settings", Some(YamlVal::Bool(use_default)));
+        if let Some(d) = get_yaml_val(&tpl_settings, "default_discussion_settings").filter(|d| yaml_present(d)) {
+            set_course_setting(&mut settings, "default_discussion_settings", Some(d.clone()));
+        }
+    }
     if flag_enabled(call, root.clone(), "restrict_quantitative_data").await?
         && super::settings::resolve_inherited_bool(&accounts, "restrict_quantitative_data", false)? == (true, true)
     {
@@ -4695,6 +5100,12 @@ async fn reset_course(
         }
     }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    if let Some(tpl) = &template {
+        let root_settings = accounts.last().and_then(|a| a.settings.clone());
+        queue_course_template_copy(call, new_id, tpl.id, course.root_account_id, root_settings.as_deref())
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     // after commit: `User.touch_and_clear_cache_keys(user_ids, :enrollments)`
     let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
     cdb::touch_users(&mut conn, &user_ids, now).await.map_err(Fallback::after_write)?;
@@ -4749,6 +5160,47 @@ fn render_event_halt(
     )))
 }
 
+/// Whether the Course workflow defines `event` in `state`.
+fn transitions(event: &str, state: &str) -> bool {
+    matches!(
+        (state, event),
+        ("created", "claim" | "offer" | "complete" | "delete")
+            | ("claimed", "offer" | "complete" | "delete")
+            | ("available", "complete" | "claim" | "delete")
+            | ("completed", "unconclude" | "offer" | "claim" | "delete")
+            | ("deleted", "undelete")
+    )
+}
+
+/// `verified_user_check`'s `render_unverified_error` for a signed-in user:
+/// JSON 401, else `flash[:warning]` and `redirect_back_or_to root_url`.
+async fn render_unverified_error(call: &Call, json: bool, headers: Option<&HeaderMap>) -> Outcome {
+    if json {
+        let mut res = call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "status": "unverified",
+                "errors": [{ "message": "user not authorized to perform that action until verifying email" }]
+            }),
+        ));
+        // `set_no_cache_headers`
+        let h = res.headers_mut();
+        h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        return Ok(res);
+    }
+    let l = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::None).await?;
+    let msg = crate::i18n::t_inferred(
+        &l,
+        "Complete registration by clicking the \u{201c}finish the registration process\u{201d} link sent to your email.",
+        &[],
+    );
+    let root = format!("{}/", call.origin);
+    let empty = HeaderMap::new();
+    let to = crate::redirect::back_or(headers.unwrap_or(&empty), &call.origin, root.clone()).unwrap_or(root);
+    crate::routes::auth::session_cookie::flash_redirect(&call.ctx, &to, "warning", &msg, true)
+}
+
 async fn handle_course_event_only(
     call: &Call,
     course: &canvas_db::courses_rows::CourseFull,
@@ -4765,18 +5217,7 @@ async fn handle_course_event_only(
     if domain_root_settings.truthy("require_confirmed_email")
         && !cdb::user_has_active_email(pool, me).await?
     {
-        if api_req {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::UNAUTHORIZED,
-                json!({
-                    "status": "unverified",
-                    "errors": [{
-                        "message": "user not authorized to perform that action until verifying email"
-                    }]
-                }),
-            )));
-        }
-        return Err(Fallback("web course event unverified user redirect"));
+        return render_unverified_error(call, api_req || accept_json, headers_opt).await;
     }
 
     let perm_right = match ev {
@@ -4802,14 +5243,6 @@ async fn handle_course_event_only(
     }
 
     // Pre-check web response guards before any write so no Fallback can happen after commit.
-    if !api_req && accept_json {
-        precheck_web_course_json(
-            call,
-            course.id,
-            course.tab_configuration.is_some(),
-        )
-        .await?;
-    }
 
     let norm_ev = if ev == "conclude" { "complete" } else { ev };
     let is_non_event = matches!(
@@ -4965,7 +5398,38 @@ async fn handle_course_event_only(
                 .map_err(|_| Fallback::AFTER_WRITE)
         }
         // write-safety-reset: the writes above are in the other arms
-        _ => Err(Fallback("course update state event")),
+        "complete" if matches!(course.workflow_state.as_str(), "created" | "claimed" | "available") => {
+            conclude_course(call, course, me, source, false).await?;
+            render_course_update_success(call, course.id, me, api_req, headers_opt, accept_json)
+                .await
+                .map_err(|_| Fallback::AFTER_WRITE)
+        }
+        // write-safety-reset: the writes above are in the other arms
+        "delete" => {
+            delete_course(call, course, me, source, false).await?;
+            render_course_update_success(call, course.id, me, api_req, headers_opt, accept_json)
+                .await
+                .map_err(|_| Fallback::AFTER_WRITE)
+        }
+        // write-safety-reset: the writes above are in the other arms
+        // no permission guards it, and no audit row follows
+        "unconclude" if course.workflow_state == "completed" => {
+            let mut tx = pool.begin().await?;
+            cdb::unconclude_course_in_tx(&mut tx, course.id, now).await?;
+            tx.commit().await.map_err(Fallback::after_write)?;
+            recalculate_course_enrollment_states(pool, course.id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            cdb::touch_course_enrollments_and_users(pool, course.id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            render_course_update_success(call, course.id, me, api_req, headers_opt, accept_json)
+                .await
+                .map_err(|_| Fallback::AFTER_WRITE)
+        }
+        // write-safety-reset: the writes above are in the other arms
+        // `process_event` on an event the state lacks: NoTransitionAllowed
+        _ => render_event_halt(call, course.id, norm_ev, &course.workflow_state, api_req, headers_opt, accept_json),
     }
 }
 
@@ -5044,6 +5508,9 @@ async fn update_nav_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() && !accept_json {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -5073,10 +5540,6 @@ async fn update_nav_action(
     if !can_update_nav {
         return Ok(unauthorized(&call));
     }
-    if can_manage_links {
-        // Check if tabs_json contains custom nav links; if not, handle cleanly
-    }
-
     let raw_tabs = call
         .params
         .get("tabs_json")
@@ -5084,62 +5547,78 @@ async fn update_nav_action(
     let parsed: Vec<Value> = serde_json::from_str(raw_tabs).map_err(|_| {
         Fallback::raised("JSON::ParserError", format!("unexpected token at '{raw_tabs}'"))
     })?;
-    let mut yaml_tabs: Vec<YamlVal> = Vec::new();
-    for item in parsed {
-        if item.is_null() {
-            continue;
-        }
-        let Some(obj) = item.as_object() else {
-            return Err(Fallback::raised(
-                "NoMethodError",
-                "undefined method 'with_indifferent_access'".into(),
-            ));
-        };
-        let is_link = obj.get("type").and_then(Value::as_str) == Some("link")
-            || obj.get("href").and_then(Value::as_str) == Some("context_nav_menu_link")
-            || obj
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.starts_with("context_nav_menu_link_"));
-        if is_link {
-            return Err(Fallback("update_nav custom nav_menu_link"));
-        }
-        let Some(id_val) = obj.get("id").filter(|v| !v.is_null()) else {
-            // `NavMenuLinkTabs.sync_course_links_with_tabs`: nil id (non-link) is skipped
-            continue;
-        };
-        let mut entry: Vec<(YamlVal, YamlVal)> = Vec::new();
-        for (k, v) in obj {
-            if k == "id" {
-                let yaml_id = match id_val {
-                    Value::Number(n) => n
-                        .as_i64()
-                        .map(YamlVal::Int)
-                        .unwrap_or_else(|| json_to_yaml(id_val)),
-                    Value::String(s) => s
-                        .parse::<i64>()
-                        .map(YamlVal::Int)
-                        .unwrap_or_else(|_| YamlVal::Str(s.clone())),
-                    other => json_to_yaml(other),
-                };
-                entry.push((YamlVal::Str("id".into()), yaml_id));
-            } else if k == "hidden" && obj.len() <= 2 {
-                if v.as_bool() == Some(true) {
-                    entry.push((YamlVal::Str("hidden".into()), YamlVal::Bool(true)));
-                }
-            } else {
-                entry.push((YamlVal::Str(k.clone()), json_to_yaml(v)));
-            }
-        }
-        yaml_tabs.push(if obj.keys().any(|k| k != "id" && k != "hidden") {
-            YamlVal::HashWithIndifferentAccess(entry)
-        } else {
-            YamlVal::Hash(entry)
-        });
-    }
-    let encoded = yaml::encode(&YamlVal::Array(yaml_tabs));
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    // `NavMenuLinkTabs.sync_course_links_with_tabs`
+    let items: Vec<Value> = parsed.into_iter().filter(|v| !v.is_null()).collect();
+    if items.iter().any(|v| !v.is_object()) {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'with_indifferent_access'".into()));
+    }
+    let chain: Vec<i64> = cdb::account_chain(pool, course.account_id).await?.iter().map(|a| a.id).collect();
+    let (course_links, account_links) = cdb::course_nav_link_ids(pool, course.id, &chain).await?;
+    // `tab_json_id_to_numeric_id`: `"nav_menu_link_<n>"` gives `n.to_i`
+    let link_id = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix("nav_menu_link_"))
+            .map(crate::api::paginate::ruby_to_i)
+    };
+    let referenced: Vec<i64> = items.iter().filter_map(|t| link_id(t.get("id"))).collect();
+    let to_delete: Vec<i64> = course_links.iter().copied().filter(|id| !referenced.contains(id)).collect();
+    let (req_host, req_port) = {
+        let (default, rest) = match call.origin.split_once("://") {
+            Some(("https", r)) => (443, r),
+            Some((_, r)) => (80, r),
+            None => (80, call.origin.as_str()),
+        };
+        match rest.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().unwrap_or(default)),
+            None => (rest.to_string(), default),
+        }
+    };
+    let mut tx = pool.begin().await?;
+    let mut yaml_tabs: Vec<YamlVal> = Vec::new();
+    for item in &items {
+        let obj = item.as_object().expect("checked above");
+        let new_link_url = match obj.get("args") {
+            Some(Value::Array(a)) => a.first().and_then(Value::as_str),
+            _ => None,
+        };
+        let href_is_link = match obj.get("href") {
+            Some(Value::String(h)) => h == "nav_menu_link_url",
+            _ => false,
+        };
+        if obj.get("id").is_none_or(Value::is_null) {
+            if href_is_link && new_link_url.is_some_and(|u| !u.trim().is_empty()) && can_manage_links {
+                let url = crate::ruby_uri::strip_host(new_link_url.unwrap_or_default(), &req_host, req_port);
+                let url = match url.find(|c| c != '/') {
+                    Some(i) if i > 1 => format!("/{}", &url[i..]),
+                    None if url.len() > 1 => "/".to_string(),
+                    _ => url,
+                };
+                let label = obj.get("label");
+                let id = create_course_nav_link(&call, &mut tx, &course, label, &url, now).await?;
+                let mut entry = vec![(YamlVal::Str("id".into()), YamlVal::Str(format!("nav_menu_link_{id}")))];
+                if let Some(h) = obj.get("hidden").filter(|h| !h.is_null()) {
+                    entry.push((YamlVal::Str("hidden".into()), json_to_yaml(h)));
+                }
+                yaml_tabs.push(YamlVal::HashWithIndifferentAccess(entry));
+            }
+            continue;
+        }
+        if let Some(n) = link_id(obj.get("id"))
+            && !course_links.contains(&n)
+            && !account_links.contains(&n)
+        {
+            continue;
+        }
+        // kept as given, `with_indifferent_access`
+        yaml_tabs.push(json_to_hwia(item));
+    }
+    if can_manage_links && !to_delete.is_empty() {
+        cdb::delete_nav_links(&mut tx, &to_delete, now).await?;
+    }
+    tx.commit().await?;
+    let encoded = yaml::encode(&YamlVal::Array(yaml_tabs));
     cdb::update_course_tab_configuration(pool, course.id, &encoded, now)
         .await
         .map_err(crate::api::Fallback::after_write)?;
@@ -5152,6 +5631,54 @@ async fn update_nav_action(
             call.origin, course.id
         )))
     }
+}
+
+/// `NavMenuLink.create!` for a course: its validations (a failure raises
+/// `RecordInvalid`, rolling the links back) and `validate_and_normalize_url`.
+async fn create_course_nav_link(
+    call: &Call,
+    tx: &mut canvas_db::PgConnection,
+    course: &cdb::CourseFull,
+    label: Option<&Value>,
+    url: &str,
+    now: NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let label = match label {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    };
+    // the label and url validations; the 422 page shows no messages
+    let mut invalid = label.trim().is_empty() || label.chars().count() > 255;
+    let pool = call.ctx.app.db.default_pool();
+    let mut normalized = url.to_string();
+    if url.trim().is_empty() || url.chars().count() > 2048 {
+        invalid = true;
+    } else {
+        let candidate = if url.starts_with("//") { format!("https:{url}") } else { url.to_string() };
+        if let Some(rel) = candidate.strip_prefix('/') {
+            let with_host = format!("https://canvas.instructure.com/{rel}");
+            match crate::ruby_uri::validate_url_with_encoding(pool, &with_host).await? {
+                Some(n) if n.starts_with("https://canvas.instructure.com/") => {
+                    let rest = n["https://canvas.instructure.com".len()..].trim_start_matches('/');
+                    normalized = format!("/{rest}");
+                }
+                _ => invalid = true,
+            }
+        } else {
+            match crate::ruby_uri::validate_url_with_encoding(pool, &candidate).await? {
+                Some(n) => normalized = n,
+                None => invalid = true,
+            }
+        }
+    }
+    if invalid {
+        // `update_nav` is outside the API: Rails' unreported 422 page, in
+        // the course
+        crate::after_write::note_error_at(ErrorAt::new("Course", course.id, None));
+        return Err(Fallback::RECORD_INVALID);
+    }
+    Ok(cdb::insert_course_nav_link(tx, course.id, course.root_account_id, &label, &normalized, now).await?)
 }
 
 /// `Auditors::Course.remove_empty_changes`: drop a change whose values are
@@ -5202,6 +5729,18 @@ async fn parse_course_timestamp(call: &Call, p: Option<&Param>) -> Result<Option
             Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
         }
         _ => Ok(None),
+    }
+}
+
+/// `JSON.parse(..).with_indifferent_access`: nested hashes (in arrays too)
+/// convert as well.
+fn json_to_hwia(v: &Value) -> YamlVal {
+    match v {
+        Value::Object(map) => YamlVal::HashWithIndifferentAccess(
+            map.iter().map(|(k, v)| (YamlVal::Str(k.clone()), json_to_hwia(v))).collect(),
+        ),
+        Value::Array(arr) => YamlVal::Array(arr.iter().map(json_to_hwia).collect()),
+        other => json_to_yaml(other),
     }
 }
 

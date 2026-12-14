@@ -648,7 +648,7 @@ pub struct CourseFacts {
 }
 
 /// `Course.default_tabs`, hrefs resolved.
-fn course_defaults(id: i64, conference_label: &str) -> Vec<Tab> {
+pub(crate) fn course_defaults(id: i64, conference_label: &str) -> Vec<Tab> {
     let b = format!("/courses/{id}");
     let p = |s: &str| format!("{b}{s}");
     let mut rubrics = Tab::link(TAB_RUBRICS, "Rubrics", "rubrics", p("/rubrics"));

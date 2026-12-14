@@ -18,7 +18,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use canvas_core::yaml::RubyValue;
-use canvas_db::courses_rows::{self as cdb, CourseAuditRecord, NewCourseRow};
+use canvas_db::courses_rows::{self as cdb, NewCourseRow};
 use canvas_db::courses_settings_rows::{self as sdb, ArEnrollmentRow};
 use canvas_db::enrollments_store as estore;
 use canvas_db::feature_flags::ContextRef;
@@ -95,8 +95,10 @@ pub async fn course_copy_post(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        course_copy_post_action(call, course_id, lang)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let res = course_copy_post_action(call, course_id, lang).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -116,8 +118,9 @@ pub async fn unenroll_user(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve_json(app, req, move |call| {
-        unenroll_user_action(call, course_id, id, lang)
+        unenroll_user_action(call, course_id, id, lang, xhr)
     })
     .await
 }
@@ -128,6 +131,7 @@ pub async fn unenroll_user_post(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let hdr_ov = req
         .headers()
         .get("x-http-method-override")
@@ -140,7 +144,7 @@ pub async fn unenroll_user_post(
             .map(|s| s.to_ascii_lowercase())
             .or(hdr_ov);
         if m.as_deref() == Some("delete") {
-            unenroll_user_action(call, course_id, id, lang).await
+            unenroll_user_action(call, course_id, id, lang, xhr).await
         } else {
             // config/routes.rb has only `delete "unenroll/:id"`
             Err(Fallback::method_override_or_no_route(m.as_deref()))
@@ -155,8 +159,9 @@ pub async fn conclude_user(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve_json(app, req, move |call| {
-        conclude_user_action(call, course_id, id, true, lang)
+        conclude_user_action(call, course_id, id, true, lang, xhr)
     })
     .await
 }
@@ -167,6 +172,7 @@ pub async fn conclude_user_post(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let hdr_ov = req
         .headers()
         .get("x-http-method-override")
@@ -179,7 +185,7 @@ pub async fn conclude_user_post(
             .map(|s| s.to_ascii_lowercase())
             .or(hdr_ov);
         if m.as_deref() == Some("delete") {
-            conclude_user_action(call, course_id, id, true, lang).await
+            conclude_user_action(call, course_id, id, true, lang, xhr).await
         } else {
             // config/routes.rb has only `delete "conclude_user/:id"`
             Err(Fallback::method_override_or_no_route(m.as_deref()))
@@ -194,8 +200,9 @@ pub async fn unconclude_user(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve_json(app, req, move |call| {
-        conclude_user_action(call, course_id, id, false, lang)
+        conclude_user_action(call, course_id, id, false, lang, xhr)
     })
     .await
 }
@@ -610,6 +617,17 @@ fn format_size_mb(bytes: i64) -> String {
     format!("{out} {}", UNITS[exponent])
 }
 
+/// `with_indifferent_access` all the way down.
+fn indifferent(v: RubyValue) -> RubyValue {
+    match v {
+        RubyValue::Hash(pairs) | RubyValue::HashWithIndifferentAccess(pairs) => {
+            RubyValue::HashWithIndifferentAccess(pairs.into_iter().map(|(k, v)| (k, indifferent(v))).collect())
+        }
+        RubyValue::Array(items) => RubyValue::Array(items.into_iter().map(indifferent).collect()),
+        other => other,
+    }
+}
+
 // ============================================================================
 // GET / POST /courses/:course_id/copy (`courses#copy` & `courses#copy_course`)
 // ============================================================================
@@ -1015,65 +1033,38 @@ async fn course_copy_post_action(
     // `set_date_shift_options(params[:date_shift_options])`, after `adjust_dates`
     // sets its operation to "1": `opts.slice(...)` (argument order) when it
     // shifts or removes dates
-    let mut shift: Vec<(String, String)> = Vec::new();
-    // `day_substitutions` is a hash (`{ "1" => "2" }`), kept apart in key order
-    let mut day_subs: Option<Vec<(String, String)>> = None;
+    let mut shift: Vec<(String, RubyValue)> = Vec::new();
     for key in ["shift_dates", "remove_dates", "old_start_date", "old_end_date", "new_start_date", "new_end_date", "day_substitutions", "time_zone"] {
-        if call.params.has(&format!("date_shift_options[{key}]")) {
-            let Some(v) = call.params.get(&format!("date_shift_options[{key}]")) else {
-                let nested = match call.params.value(&format!("date_shift_options[{key}]")) {
-                    Some(crate::api::Param::Hash(h)) if key == "day_substitutions" => h
-                        .iter()
-                        .map(|(k, v)| v.text().map(|t| (k.to_string(), t.to_string())))
-                        .collect::<Option<Vec<_>>>(),
-                    _ => None,
-                };
-                let Some(pairs) = nested else {
-                    return Err(Fallback("copy_course nested date_shift_options"));
-                };
-                day_subs = Some(pairs);
-                shift.push((key.to_string(), String::new()));
-                continue;
-            };
-            shift.push((key.to_string(), v.to_string()));
+        if let Some(v) = call.params.value(&format!("date_shift_options[{key}]")) {
+            // `to_unsafe_h`: nested hashes become indifferent too
+            shift.push((key.to_string(), indifferent(crate::routes::migrations::param_to_ruby_value(v))));
         }
     }
+    let mut missing_shift_options = false;
     if call.params.get("adjust_dates[enabled]").is_some_and(param_truthy) {
         if !call.params.has("date_shift_options") && shift.is_empty() {
-            // Rails indexes a missing `params[:date_shift_options]`
-            return Err(Fallback("copy_course adjust_dates without date_shift_options"));
+            // `params[:date_shift_options][...] = "1"` on nil, after the
+            // course and its teacher enrollment were saved
+            missing_shift_options = true;
         }
         if let Some(op) = call.params.get("adjust_dates[operation]").filter(|o| matches!(*o, "shift_dates" | "remove_dates")) {
             match shift.iter_mut().find(|(k, _)| k == op) {
-                Some(entry) => entry.1 = "1".into(),
+                Some(entry) => entry.1 = RubyValue::Str("1".into()),
                 None => {
-                    shift.push((op.to_string(), "1".into()));
+                    shift.push((op.to_string(), RubyValue::Str("1".into())));
                     let order = ["shift_dates", "remove_dates"];
                     shift.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(order.len()));
                 }
             }
         }
     }
-    let truthy = |k: &str| shift.iter().any(|(key, v)| key == k && param_truthy(v));
+    let truthy = |k: &str| shift.iter().any(|(key, v)| key == k && matches!(v, RubyValue::Str(t) if param_truthy(t)));
     if truthy("shift_dates") && truthy("remove_dates") {
         // `valid_date_shift_options` fails the save
         return Err(Fallback("copy_course shift and remove dates"));
     }
     let date_shift = (truthy("shift_dates") || truthy("remove_dates")).then(|| {
-        RubyValue::HashWithIndifferentAccess(
-            shift
-                .iter()
-                .map(|(k, v)| {
-                    let val = match (k.as_str(), &day_subs) {
-                        ("day_substitutions", Some(pairs)) => RubyValue::HashWithIndifferentAccess(
-                            pairs.iter().map(|(a, b)| (RubyValue::Str(a.clone()), RubyValue::Str(b.clone()))).collect(),
-                        ),
-                        _ => RubyValue::Str(v.clone()),
-                    };
-                    (RubyValue::Str(k.clone()), val)
-                })
-                .collect(),
-        )
+        RubyValue::HashWithIndifferentAccess(shift.iter().map(|(k, v)| (RubyValue::Str(k.clone()), v.clone())).collect())
     });
 
     let target_root_id = target_acct
@@ -1107,25 +1098,40 @@ async fn course_copy_post_action(
         None => estore::ensure_default_term_id(pool, target_root_id, call.ctx.clock.now_naive()).await?,
     };
 
+    // `Course#assert_defaults`
     let name = call
         .params
         .get("course[name]")
-        .map(str::to_string)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Unnamed Course".to_string());
-    let course_code = call
-        .params
-        .get("course[course_code]")
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| Some(name.clone()));
+        .unwrap_or("Unnamed Course")
+        .replace('\r', "");
+    let course_code = match call.params.get("course[course_code]").filter(|s| !s.is_empty()) {
+        Some(code) => code.to_string(),
+        // the name's first word and its first later word with a digit
+        None => {
+            let words: Vec<&str> = name.split(char::is_whitespace).collect();
+            let digit = words.iter().skip(1).find(|w| w.chars().any(|c| c.is_ascii_digit()));
+            words.first().into_iter().chain(digit).copied().collect::<Vec<_>>().join(" ")
+        }
+    };
+    // `set_sis_stickiness` on the create: the sticky fields it assigned
+    let mut stuck = vec!["account_id", "course_code", "enrollment_term_id", "name", "workflow_state"];
+    if start_at.is_some() {
+        stuck.push("start_at");
+    }
+    if conclude_at.is_some() {
+        stuck.push("conclude_at");
+    }
+    stuck.sort_unstable();
+    let stuck = stuck.join(",");
 
     let chain = cdb::account_chain(pool, target_acct.id).await?;
     let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
     let target_root_settings = chain.last().and_then(|a| a.settings.as_deref());
     let teacher_role_id = cdb::built_in_role_id(pool, "TeacherEnrollment", target_root_id)
         .await?
-        .ok_or(Fallback("TeacherEnrollment role missing"))?;
+        // a root account always has its built-in roles; without one `valid_role?` raises
+        .ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'built_in?' for nil".into()))?;
 
     let src_abstract_id = sdb::course_abstract_course_id(pool, course.id).await?;
     let now = call.ctx.clock.now_naive();
@@ -1135,7 +1141,7 @@ async fn course_copy_post_action(
         &mut tx,
         &NewCourseRow {
             name: name.clone(),
-            course_code,
+            course_code: Some(course_code),
             account_id: target_acct.id,
             root_account_id: target_root_id,
             enrollment_term_id: term_id,
@@ -1146,9 +1152,9 @@ async fn course_copy_post_action(
             allow_student_forum_attachments: Some(false),
             allow_student_organized_groups: Some(true),
             allow_student_wiki_edits: Some(false),
-            allow_wiki_comments: Some(false),
-            show_announcements_on_home_page: Some(false),
-            home_page_announcement_limit: Some(3),
+            allow_wiki_comments: None,
+            show_announcements_on_home_page: None,
+            home_page_announcement_limit: None,
             homeroom_course: false,
             sync_enrollments_from_homeroom: false,
             homeroom_course_id: None,
@@ -1159,22 +1165,23 @@ async fn course_copy_post_action(
             open_enrollment: None,
             self_enrollment: None,
             self_enrollment_code: None,
-            restrict_enrollments_to_course_dates: Some(false),
+            restrict_enrollments_to_course_dates: None,
             start_at,
             conclude_at,
-            default_view: Some("feed".into()),
+            default_view: Some("modules".into()),
             syllabus_body: None,
             public_description: None,
-            license: Some("private".into()),
+            turnitin_comments: None,
+            license: None,
             locale: None,
             time_zone: None,
             storage_quota: None,
             group_weighting_scheme: None,
             sis_source_id: None,
             integration_id: None,
-            indexed: Some(false),
-            default_wiki_editing_roles: Some("teachers".into()),
-            show_public_context_messages: Some(false),
+            indexed: None,
+            default_wiki_editing_roles: None,
+            show_public_context_messages: None,
             settings_yaml: None,
             now,
         },
@@ -1194,28 +1201,9 @@ async fn course_copy_post_action(
     cdb::upsert_course_post_policy_with_root(&mut tx, new_course_id, target_root_id, false, now)
         .await
         .map_err(Fallback::after_write)?;
-    cdb::ensure_default_assignment_group(&mut tx, new_course_id, target_root_id, now)
+    cdb::set_course_stuck_sis_fields(&mut tx, new_course_id, &stuck)
         .await
         .map_err(Fallback::after_write)?;
-
-    let audit_uuid = random_uuid();
-    let req_id = random_uuid();
-    let _ = cdb::insert_course_audit_record(
-        &mut tx,
-        &CourseAuditRecord {
-            uuid: &audit_uuid,
-            account_id: target_acct.id,
-            course_id: new_course_id,
-            data_json: "{}",
-            event_source: "manual",
-            event_type: "created",
-            request_id: &req_id,
-            user_id: Some(me),
-            created_at: now,
-        },
-    )
-    .await
-    .map_err(Fallback::after_write)?;
 
     let sec_id = cdb::find_or_create_default_section(&mut tx, new_course_id, target_root_id, &name, now)
         .await
@@ -1231,7 +1219,7 @@ async fn course_copy_post_action(
     .await
     .map_err(Fallback::after_write)?;
     let enr_uuid = random_uuid();
-    cdb::enroll_teacher_in_new_course(
+    let enrollment_id = cdb::enroll_teacher_in_new_course(
         &mut tx,
         me,
         new_course_id,
@@ -1244,18 +1232,27 @@ async fn course_copy_post_action(
     )
     .await
     .map_err(Fallback::after_write)?;
+    // the enrollment's `recalculate_enrollment_state` saves its state again
+    cdb::bump_enrollment_state_lock_version(&mut tx, enrollment_id)
+        .await
+        .map_err(Fallback::after_write)?;
     cdb::touch_user(&mut tx, me, now)
         .await
         .map_err(Fallback::after_write)?;
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    if missing_shift_options {
+        crate::after_write::note_committed_page(&call.ctx);
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method '[]=' for nil".into(),
+        }));
+    }
 
     let selective = call.params.get("selective_import").is_some_and(param_truthy);
+    // `initiated_source:` goes in with `build`, before the other settings
     let mut ms_entries = vec![
+        (RubyValue::Str("initiated_source".into()), RubyValue::Symbol("manual".into())),
         (RubyValue::Str("source_course_id".into()), RubyValue::Int(course.id)),
-        (
-            RubyValue::Str("initiated_source".into()),
-            RubyValue::Symbol("manual".into()),
-        ),
     ];
     if call
         .params
@@ -1283,21 +1280,16 @@ async fn course_copy_post_action(
         "exported"
     } else {
         ms_entries.push((RubyValue::Str("import_immediately".into()), RubyValue::Bool(true)));
+        // hashes stored in `migration_settings` become indifferent
         ms_entries.push((
             RubyValue::Str("copy_options".into()),
-            RubyValue::Hash(vec![(
-                RubyValue::Symbol("everything".into()),
-                RubyValue::Bool(true),
-            )]),
+            RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("everything".into()), RubyValue::Bool(true))]),
         ));
         ms_entries.push((
             RubyValue::Str("migration_ids_to_import".into()),
-            RubyValue::Hash(vec![(
-                RubyValue::Symbol("copy".into()),
-                RubyValue::Hash(vec![(
-                    RubyValue::Symbol("everything".into()),
-                    RubyValue::Bool(true),
-                )]),
+            RubyValue::HashWithIndifferentAccess(vec![(
+                RubyValue::Str("copy".into()),
+                RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("everything".into()), RubyValue::Bool(true))]),
             )]),
         ));
         "importing"
@@ -1410,7 +1402,23 @@ async fn roster_user_page(
 // POST /courses/:course_id/unconclude_user/:id (`courses#unconclude_user`)
 // ============================================================================
 
+/// The user actions' JSON outside `/api`: `cache_buster`, and no
+/// `WWW-Authenticate` on a 401.
+fn user_action_response(out: Outcome, xhr: bool) -> Outcome {
+    Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, super::non_api_json(out)?))
+}
+
 async fn unenroll_user_action(
+    call: Call,
+    raw_course: String,
+    raw_id: String,
+    lang: Option<String>,
+    xhr: bool,
+) -> Outcome {
+    user_action_response(unenroll_user_inner(call, raw_course, raw_id, lang).await, xhr)
+}
+
+async fn unenroll_user_inner(
     call: Call,
     raw_course: String,
     raw_id: String,
@@ -1483,27 +1491,27 @@ async fn unenroll_user_action(
             return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, ar_enrollment_json(&full))));
         }
     }
-    if e_row.temporary_enrollment_source_user_id.is_some()
-        || estore::has_enrollment_write_side_effects(pool, course.id, e_row.user_id).await?
-    {
-        return Err(Fallback("courses#unenroll_user destroy callbacks"));
-    }
-
-    let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-    estore::update_enrollment_workflow_state(&mut *tx, e_row.id, "deleted", None, now).await?;
-    estore::upsert_enrollment_state(&mut *tx, e_row.id, e_row.root_account_id, "deleted", None, None, false, now)
-        .await?;
-    estore::delete_student_allocation_rules(&mut *tx, e_row.user_id, course.id).await?;
-    estore::soft_delete_enrollment_scores(&mut *tx, e_row.id, now).await?;
-    estore::touch_user(&mut *tx, e_row.user_id, now).await?;
-    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    // `@enrollment.destroy` and its callbacks
+    let course_row = estore::course_by_id(pool, course.id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let event = crate::routes::enrollments::callbacks::Event::Destroy;
+    crate::routes::enrollments::callbacks::transition(pool, &course_row, &e_row, event, call.ctx.clock.now_naive()).await?;
 
     let full = sdb::load_ar_enrollment(pool, eid).await?;
     Ok(call.json(ar_enrollment_json(&full)))
 }
 
 async fn conclude_user_action(
+    call: Call,
+    raw_course: String,
+    raw_id: String,
+    is_conclude: bool,
+    lang: Option<String>,
+    xhr: bool,
+) -> Outcome {
+    user_action_response(conclude_user_inner(call, raw_course, raw_id, is_conclude, lang).await, xhr)
+}
+
+async fn conclude_user_inner(
     call: Call,
     raw_course: String,
     raw_id: String,
@@ -1549,55 +1557,11 @@ async fn conclude_user_action(
     let Some(e_row) = estore::enrollment_in_course(pool, course.id, eid).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if e_row.temporary_enrollment_source_user_id.is_some()
-        || estore::has_enrollment_write_side_effects(pool, course.id, e_row.user_id).await?
-    {
-        return Err(Fallback(if is_conclude {
-            "courses#conclude_user callbacks"
-        } else {
-            "courses#unconclude_user callbacks"
-        }));
-    }
-    if !is_conclude
-        && (course.restrict_enrollments_to_course_dates.unwrap_or(false)
-            || e_row.start_at.is_some()
-            || e_row.end_at.is_some())
-    {
-        return Err(Fallback("courses#unconclude_user date-restricted state"));
-    }
-
-    let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-    if is_conclude {
-        estore::update_enrollment_workflow_state(&mut *tx, e_row.id, "completed", Some(Some(now)), now).await?;
-        estore::upsert_enrollment_state(
-            &mut *tx,
-            e_row.id,
-            e_row.root_account_id,
-            "completed",
-            None,
-            None,
-            false,
-            now,
-        )
-        .await?;
-        estore::delete_student_allocation_rules(&mut *tx, e_row.user_id, course.id).await?;
-    } else {
-        estore::update_enrollment_workflow_state(&mut *tx, e_row.id, "active", Some(None), now).await?;
-        estore::upsert_enrollment_state(
-            &mut *tx,
-            e_row.id,
-            e_row.root_account_id,
-            "active",
-            None,
-            None,
-            false,
-            now,
-        )
-        .await?;
-    }
-    estore::touch_user(&mut *tx, e_row.user_id, now).await?;
-    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    // `@enrollment.conclude` / `unconclude` and their callbacks
+    use crate::routes::enrollments::callbacks::{Event, transition};
+    let course_row = estore::course_by_id(pool, course.id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let event = if is_conclude { Event::Conclude } else { Event::Unconclude };
+    transition(pool, &course_row, &e_row, event, call.ctx.clock.now_naive()).await?;
 
     let full = sdb::load_ar_enrollment(pool, eid).await?;
     Ok(call.json(ar_enrollment_json(&full)))
@@ -2410,6 +2374,10 @@ fn fmt_iso(dt: Option<NaiveDateTime>) -> Value {
 fn ar_enrollment_json(r: &ArEnrollmentRow) -> Value {
     let stuck = match r.stuck_sis_fields.as_deref() {
         None | Some("") => json!([]),
+        // the column is a comma-separated list
+        Some(s) if !s.starts_with("---") => {
+            Value::Array(s.split(',').filter(|f| !f.is_empty()).map(|f| Value::String(f.to_string())).collect())
+        }
         Some(s) => {
             let items: Vec<Value> = s
                 .lines()

@@ -17,7 +17,7 @@ mod apps_page;
 mod brand_configs;
 mod course_reports;
 mod courses_api;
-mod csp;
+pub(crate) mod csp;
 mod learn_platform;
 mod misc_api;
 mod notifications;

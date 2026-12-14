@@ -57,6 +57,7 @@ pub struct CourseFull {
     pub default_view: Option<String>,
     pub syllabus_body: Option<String>,
     pub public_description: Option<String>,
+    pub turnitin_comments: Option<String>,
     pub license: Option<String>,
     pub locale: Option<String>,
     pub time_zone: Option<String>,
@@ -87,7 +88,7 @@ const COURSE_FULL_COLS: &str = "
     horizon_course, template, is_public, open_enrollment, self_enrollment,
     self_enrollment_code,
     restrict_enrollments_to_course_dates, start_at, conclude_at,
-    default_view, syllabus_body, public_description, license, locale,
+    default_view, syllabus_body, public_description, turnitin_comments, license, locale,
     time_zone, storage_quota, group_weighting_scheme, sis_source_id,
     sis_batch_id, integration_id, indexed, tab_configuration, settings,
     uuid, created_at, updated_at, wiki_id, default_wiki_editing_roles,
@@ -895,6 +896,7 @@ pub struct CourseUpdateFields {
     pub default_view: Option<String>,
     pub syllabus_body: Option<String>,
     pub public_description: Option<String>,
+    pub turnitin_comments: Option<String>,
     pub license: Option<String>,
     pub locale: Option<String>,
     pub time_zone: Option<String>,
@@ -936,6 +938,7 @@ pub async fn update_course_full(
              settings = NULLIF($40, ''), updated_at = $41,
              self_enrollment_code = $42,
              career_learning_library_only = $43,
+             turnitin_comments = $44,
              -- `set_sis_stickiness` rewrites the column (sorted) only when
              -- the set of stuck fields changes
              stuck_sis_fields = CASE WHEN (SELECT bool_and(f = ANY(string_to_array(COALESCE(stuck_sis_fields, ''), ',')))
@@ -1011,6 +1014,7 @@ pub async fn update_course_full(
     .bind(f.updated_at)
     .bind(&f.self_enrollment_code)
     .bind(f.career_learning_library_only)
+    .bind(&f.turnitin_comments)
     .execute(conn)
     .await
     .map(drop)
@@ -3940,15 +3944,20 @@ pub async fn find_mcc_subaccount_by_id_or_name(
 // Course destroy / conclude & CourseProgress helpers
 // ============================================================================
 
+/// `Course#destroy` (`destroy`: gradebook filters go and `deleted_at` is
+/// set), or a bare `process_event(:delete)` from courses#update.
 pub async fn delete_course_in_tx(
     conn: &mut PgConnection,
     course_id: i64,
+    destroy: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.gradebook_filters WHERE course_id = $1")
-        .bind(course_id)
-        .execute(&mut *conn)
-        .await?;
+    if destroy {
+        sqlx::query("DELETE FROM public.gradebook_filters WHERE course_id = $1")
+            .bind(course_id)
+            .execute(&mut *conn)
+            .await?;
+    }
     sqlx::query(
         "UPDATE public.lti_context_controls
          SET workflow_state = 'deleted_with_context', updated_at = $2
@@ -3960,11 +3969,12 @@ pub async fn delete_course_in_tx(
     .await?;
     sqlx::query(
         "UPDATE public.courses
-         SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
+         SET workflow_state = 'deleted', deleted_at = CASE WHEN $3 THEN $2 ELSE deleted_at END, updated_at = $2
          WHERE id = $1",
     )
     .bind(course_id)
     .bind(now)
+    .bind(destroy)
     .execute(&mut *conn)
     .await
     .map(drop)
@@ -4137,6 +4147,7 @@ pub struct NewCourseRow {
     pub default_view: Option<String>,
     pub syllabus_body: Option<String>,
     pub public_description: Option<String>,
+    pub turnitin_comments: Option<String>,
     pub license: Option<String>,
     pub locale: Option<String>,
     pub time_zone: Option<String>,
@@ -4169,7 +4180,7 @@ pub async fn insert_course(
             default_view, syllabus_body, public_description, license, locale,
             time_zone, storage_quota, group_weighting_scheme, sis_source_id,
             integration_id, indexed, default_wiki_editing_roles,
-            show_public_context_messages, settings, created_at, updated_at
+            show_public_context_messages, settings, created_at, updated_at, turnitin_comments
         ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9,
@@ -4183,7 +4194,7 @@ pub async fn insert_course(
             $29, $30, $31, $32, $33,
             $34, $35, $36, $37,
             $38, $39, $40,
-            $41, $42, $43, $43
+            $41, $42, $43, $43, $44
         ) RETURNING id",
     )
     .bind(&c.name)
@@ -4229,6 +4240,7 @@ pub async fn insert_course(
     .bind(c.show_public_context_messages)
     .bind(&c.settings_yaml)
     .bind(c.now)
+    .bind(&c.turnitin_comments)
     .fetch_one(conn)
     .await
 }
@@ -4483,6 +4495,25 @@ pub async fn built_in_role_id(
     .await
 }
 
+/// `courses.stuck_sis_fields`, written as `set_sis_stickiness` stores it.
+pub async fn set_course_stuck_sis_fields(conn: &mut PgConnection, course_id: i64, stuck: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET stuck_sis_fields = $2 WHERE id = $1")
+        .bind(course_id)
+        .bind(stuck)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// One more `EnrollmentState#save` on an enrollment's state row.
+pub async fn bump_enrollment_state_lock_version(conn: &mut PgConnection, enrollment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.enrollment_states SET lock_version = COALESCE(lock_version, 0) + 1 WHERE enrollment_id = $1")
+        .bind(enrollment_id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
 pub async fn enroll_teacher_in_new_course(
     conn: &mut PgConnection,
     user_id: i64,
@@ -4592,11 +4623,34 @@ pub async fn invalidate_course_enrollment_states_of(
     sqlx::query(
         "UPDATE public.enrollment_states
          SET lock_version = COALESCE(lock_version, 0) + 1, state_is_current = FALSE
-         WHERE enrollment_id IN (SELECT id FROM public.enrollments WHERE course_id = $1 AND ($2::text IS NULL OR type = $2))
+         WHERE enrollment_id IN (SELECT id FROM public.enrollments
+                                 WHERE course_id = $1 AND workflow_state <> 'deleted' AND ($2::text IS NULL OR type = $2))
            AND state IN ('pending_invited', 'pending_active', 'invited', 'active', 'completed', 'inactive')",
     )
     .bind(course_id)
     .bind(kind)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// `EnrollmentState.invalidate_access` on a course's student and observer
+/// enrollments in `states`.
+pub async fn invalidate_course_enrollment_access(
+    conn: &mut PgConnection,
+    course_id: i64,
+    states: &[&str],
+) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollment_states
+         SET lock_version = COALESCE(lock_version, 0) + 1, access_is_current = FALSE
+         WHERE enrollment_id IN (SELECT id FROM public.enrollments
+                                 WHERE course_id = $1 AND workflow_state <> 'deleted'
+                                   AND type IN ('StudentEnrollment', 'ObserverEnrollment'))
+           AND state = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(states)
     .execute(conn)
     .await
     .map(|r| r.rows_affected())
@@ -4614,6 +4668,8 @@ pub struct EnrollmentNeedingStateCalc {
     pub end_at: Option<NaiveDateTime>,
     pub temporary_enrollment_pairing_id: Option<i64>,
     pub state: Option<String>,
+    pub state_started_at: Option<NaiveDateTime>,
+    pub state_valid_until: Option<NaiveDateTime>,
     pub state_is_current: bool,
     pub access_is_current: bool,
     pub restricted_access: bool,
@@ -4635,13 +4691,13 @@ pub async fn course_enrollments_needing_state_calc_of(
 ) -> Result<Vec<EnrollmentNeedingStateCalc>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id, e.user_id, e.course_section_id, e.workflow_state, e.type, e.start_at, e.end_at,
-                e.temporary_enrollment_pairing_id, es.state,
+                e.temporary_enrollment_pairing_id, es.state, es.state_started_at, es.state_valid_until,
                 COALESCE(es.state_is_current, FALSE) AS state_is_current,
                 COALESCE(es.access_is_current, FALSE) AS access_is_current,
                 COALESCE(es.restricted_access, FALSE) AS restricted_access
          FROM public.enrollments e
          INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         WHERE e.course_id = $1 AND ($2::text IS NULL OR e.type = $2)
+         WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND ($2::text IS NULL OR e.type = $2)
            AND (es.state_is_current = FALSE OR es.access_is_current = FALSE)
          ORDER BY e.id",
     )
@@ -4691,15 +4747,13 @@ pub async fn touch_users(conn: &mut PgConnection, user_ids: &[i64], now: NaiveDa
         .map(drop)
 }
 
-/// True when the course has a temporary enrollment or an enrollment state
-/// whose access is already stale (paths the course update recalc leaves to Rails).
+/// True when the course has a (not deleted) temporary enrollment: its state
+/// recalculation past the end date concludes, deactivates or destroys it.
 pub async fn course_enrollment_state_precheck(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM public.enrollments e
-                        LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
-                        WHERE e.course_id = $1
-                          AND (e.temporary_enrollment_pairing_id IS NOT NULL OR es.access_is_current = FALSE
-                               OR es.state_is_current = FALSE))",
+                        WHERE e.course_id = $1 AND e.workflow_state <> 'deleted'
+                          AND e.temporary_enrollment_pairing_id IS NOT NULL)",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -6963,6 +7017,115 @@ pub async fn course_pace_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, 
         .bind(course_id)
         .fetch_all(pool)
         .await
+}
+
+/// `NavMenuLink.active.where(context: course)` ids, and those of the
+/// account chain's `course_nav` links.
+pub async fn course_nav_link_ids(
+    pool: &PgPool,
+    course_id: i64,
+    chain: &[i64],
+) -> Result<(Vec<i64>, Vec<i64>), sqlx::Error> {
+    let course: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.nav_menu_links WHERE course_id = $1 AND workflow_state = 'active' ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let account: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.nav_menu_links
+          WHERE account_id = ANY($1) AND course_nav AND workflow_state = 'active' ORDER BY id",
+    )
+    .bind(chain)
+    .fetch_all(pool)
+    .await?;
+    Ok((course, account))
+}
+
+/// `NavMenuLink.create!(context: course, course_nav: true, url:, label:)`.
+pub async fn insert_course_nav_link(
+    conn: &mut PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    label: &str,
+    url: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.nav_menu_links
+            (course_id, root_account_id, label, url, course_nav, account_nav, user_nav, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, TRUE, FALSE, FALSE, 'active', $5, $5) RETURNING id",
+    )
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(label)
+    .bind(url)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+/// `NavMenuLink.where(id:).destroy_all` (soft delete).
+pub async fn delete_nav_links(conn: &mut PgConnection, ids: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.nav_menu_links SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
+        .bind(ids)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// A page `update_default_wiki_page_roles` re-saves.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WikiRolePage {
+    pub id: i64,
+    pub workflow_state: String,
+    pub url: Option<String>,
+    pub migration_id: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub revised_at_nil: bool,
+    /// another not-deleted page of the context has its title
+    pub title_taken: bool,
+}
+
+/// `wiki.wiki_pages` whose `editing_roles == roles` (deleted ones too).
+pub async fn wiki_pages_with_roles(pool: &PgPool, wiki_id: i64, roles: &str) -> Result<Vec<WikiRolePage>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id, p.workflow_state, p.url, p.migration_id, p.assignment_id, p.revised_at IS NULL AS revised_at_nil, \
+           EXISTS (SELECT 1 FROM public.wiki_pages o WHERE o.context_type = p.context_type AND o.context_id = p.context_id \
+             AND o.workflow_state <> 'deleted' AND o.title = p.title AND o.id <> p.id) AS title_taken \
+         FROM public.wiki_pages p WHERE p.wiki_id = $1 AND p.editing_roles = $2 ORDER BY p.id",
+    )
+    .bind(wiki_id)
+    .bind(roles)
+    .fetch_all(pool)
+    .await
+}
+
+/// The editing-roles-only save of each page: `updated_at`, the `revised_at
+/// ||=` default, and the `touch: true` wiki.
+pub async fn resave_wiki_page_roles(
+    conn: &mut PgConnection,
+    wiki_id: i64,
+    page_ids: &[i64],
+    roles: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if page_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE public.wiki_pages SET editing_roles = $2, updated_at = $3 WHERE id = ANY($1)")
+        .bind(page_ids)
+        .bind(roles)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE public.wikis SET updated_at = $2 WHERE id = $1")
+        .bind(wiki_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// `wiki.wiki_pages.any? { |p| p.editing_roles == roles }` (every page,

@@ -397,6 +397,45 @@ pub(crate) fn append_query_pair(raw: &str, name: &str, value: &str) -> Option<St
     Some(out)
 }
 
+/// `Api::Html::Link.strip_host`: a link `URI.parse` reads as this host and
+/// port becomes its `request_uri` (plus fragment); anything else, or one
+/// that doesn't parse, stays as given.
+pub(crate) fn strip_host(link: &str, host: &str, port: u16) -> String {
+    let Some(uri) = link.is_ascii().then(|| split(link)).flatten() else {
+        return link.to_string();
+    };
+    let scheme = uri.scheme.unwrap_or("").to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" | "ws" => 80,
+        "https" | "wss" => 443,
+        // other schemes have another default (or none) and no `request_uri`
+        _ => return link.to_string(),
+    };
+    if uri.host != Some(host) {
+        return link.to_string();
+    }
+    let given = match uri.port.filter(|p| !p.is_empty()) {
+        None => default_port,
+        Some(p) => match p.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => return link.to_string(),
+        },
+    };
+    if given != u32::from(port) {
+        return link.to_string();
+    }
+    let mut out = if uri.path.is_empty() { "/".to_string() } else { uri.path.to_string() };
+    if let Some(q) = uri.query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = uri.fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
 /// `URI.parse` accepts relative references as well as absolute URLs.
 pub(crate) fn valid_reference(raw: &str) -> bool {
     raw.is_ascii() && split(raw).is_some()
