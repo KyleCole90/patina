@@ -55,6 +55,7 @@ const EXTRA_RIGHTS: &[&'static str] = &[
     "manage_grades",
     "view_all_grades",
     "manage_rubrics",
+    "manage_outcomes",
     "manage_files_add",
     "manage_files_edit",
     "manage_files_delete",
@@ -231,15 +232,8 @@ pub(crate) async fn render_course_unauthorized(
             login_redirect::cache_buster(headers.contains_key("x-requested-with"), res)
         });
     }
-    // send_broken_content! needs an asset or a course home wiki page.
-    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
-        let path = referer.split_once("://").map_or(referer, |(_, rest)| {
-            rest.find('/').map_or("", |i| &rest[i..])
-        });
-        if ["/courses/", "/groups/", "/users/", "/api/", "/media_objects/"].iter().any(|prefix| path.starts_with(prefix)) {
-            return Err(Fallback("unauthorized referer send_broken_content"));
-        }
-    }
+    // `unauthorized.html.erb`'s `send_broken_content!` reads the referer
+    crate::page::error_pages::check_broken_link(headers)?;
     let key = &req.ctx.app.cookie_key;
     let pool = req.ctx.app.db.default_pool();
     let course_id = ctx.course.id;
@@ -2134,9 +2128,6 @@ async fn course_topic_show_inner(
         .await?;
 
     let enhanced_rubrics = fenv.feature_enabled(&course_target, "enhanced_rubrics").await?;
-    if enhanced_rubrics && topic.assignment_id.is_some() {
-        return Err(Fallback("discussion_topics#show enhanced_rubrics_assignments_js_env"));
-    }
     let lti_ap_disc = fenv
         .feature_enabled(&root_target, "lti_asset_processor_discussions")
         .await?;
@@ -2509,6 +2500,12 @@ async fn course_topic_show_inner(
     env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": can_manage_rubrics }));
     if let Some(urls) = eula_launch_urls {
         env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), urls);
+    }
+    // `enhanced_rubrics_assignments_js_env(@topic.assignment)` returns early
+    // unless `Rubric.enhanced_rubrics_assignments_enabled?(@context)`
+    let rubrics_env = enhanced_rubrics && fenv.feature_enabled(&site_admin_target, "enhanced_rubrics_assignments").await?;
+    if let (true, Some(aid)) = (rubrics_env, topic.assignment_id) {
+        crate::routes::quizzes::show_page::insert_enhanced_rubrics_env(&req, &shell, &ctx, &fenv, &course_env, aid, &mut env).await?;
     }
 
     insert_conditional_release_js_env(

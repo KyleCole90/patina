@@ -552,7 +552,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
                 };
                 let obj = dv
                     .discussion_topic_api_json(topic.id, &targs)
-                    .map_err(|e| Fallback(e.0))?;
+                    .map_err(Fallback::from)?;
                 let ovs_json = if let Some(aid) = topic.assignment_id {
                     let viewer = Some(UserId(me));
                     assignment_unlocked = facts.coursework.assignments.get(&aid).is_some_and(|a| {
@@ -566,7 +566,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
                     };
                     let overrides = av.overrides_for_viewer(aid, me)
                         .ok_or(Fallback("discussion_topics#edit assignment_overrides observer"))?;
-                    Some(av.assignment_overrides_json(&overrides).map_err(|e| Fallback(e.0))?)
+                    Some(av.assignment_overrides_json(&overrides).map_err(Fallback::from)?)
                 } else {
                     None
                 };

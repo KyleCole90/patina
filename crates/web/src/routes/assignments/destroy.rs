@@ -123,6 +123,29 @@ pub(super) async fn destroy_cascade(
     asg_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
+    let plan = DestroyPlan::plan(call, course.id, existing, asg_id, None).await?;
+    plan.apply(call, course, existing, asg_id, None, false, now).await
+}
+
+/// What `AbstractAssignment#destroy` will write, checked before any write.
+pub(crate) struct DestroyPlan {
+    checkpoints: Option<(i64, Vec<i64>)>,
+    submittable: Option<Submittable>,
+    tags: QuizTagsDestroy,
+    rubric: Option<RubricUnlink>,
+    sub_rubrics: Vec<Option<RubricUnlink>>,
+}
+
+impl DestroyPlan {
+    /// `deleted_topic`: the graded topic whose own `destroy` runs this one
+    /// after its deleted save, so `each_submission_type` skips it.
+    pub(crate) async fn plan(
+        call: &Call,
+        course_id: i64,
+        existing: &store::AssignmentWriteMeta,
+        asg_id: i64,
+        deleted_topic: Option<i64>,
+    ) -> Result<Self, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     // a checkpointed topic's parent: `before_soft_delete` destroys the sub-assignments
     let checkpoints = match existing.has_sub_assignments {
@@ -133,24 +156,29 @@ pub(super) async fn destroy_cascade(
         ),
         false => None,
     };
+    let topic = |id: i64| deleted_topic != Some(id);
     let submittable = match &checkpoints {
-        Some((topic_id, _)) => {
-            Some(Submittable::Topic(*topic_id, QuizTagsDestroy::plan_for(call, course.id, "DiscussionTopic", *topic_id).await?))
+        Some((topic_id, _)) if topic(*topic_id) => {
+            Some(Submittable::Topic(*topic_id, QuizTagsDestroy::plan_for(call, course_id, "DiscussionTopic", *topic_id).await?))
         }
-        None => match store::assignment_destroy_submittable(pool, asg_id).await? {
+        Some(_) => None,
+        None => match match deleted_topic {
+            Some(_) => canvas_db::discussions_store::graded_topic_assignment_submittable(pool, asg_id).await?,
+            None => store::assignment_destroy_submittable(pool, asg_id).await?,
+        } {
             store::DestroySubmittable::None => None,
             store::DestroySubmittable::Topic(id) => {
-                Some(Submittable::Topic(id, QuizTagsDestroy::plan_for(call, course.id, "DiscussionTopic", id).await?))
+                Some(Submittable::Topic(id, QuizTagsDestroy::plan_for(call, course_id, "DiscussionTopic", id).await?))
             }
             store::DestroySubmittable::Quiz(id) => {
-                Some(Submittable::Quiz(id, QuizTagsDestroy::plan_for(call, course.id, "Quizzes::Quiz", id).await?))
+                Some(Submittable::Quiz(id, QuizTagsDestroy::plan_for(call, course_id, "Quizzes::Quiz", id).await?))
             }
             store::DestroySubmittable::Other => {
                 return Err(Fallback("assignment destroy cascading submissions or linked items"));
             }
         },
     };
-    let tags = QuizTagsDestroy::plan_for(call, course.id, "Assignment", asg_id).await?;
+    let tags = QuizTagsDestroy::plan_for(call, course_id, "Assignment", asg_id).await?;
     let rubric = RubricUnlink::plan(pool, asg_id, existing.points_possible).await?;
     let mut sub_rubrics = Vec::new();
     if let Some((_, subs)) = &checkpoints {
@@ -160,15 +188,34 @@ pub(super) async fn destroy_cascade(
             sub_rubrics.push(RubricUnlink::plan(pool, *sub, points).await?);
         }
     }
+    Ok(Self { checkpoints, submittable, tags, rubric, sub_rubrics })
+    }
 
+    /// The writes. `lead` overrides the deleted save's version lead; `wrote`
+    /// says the caller already wrote, so any fallback answers Rails' 500.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn apply(
+        self,
+        call: &Call,
+        course: &canvas_db::serializer_rows::Course,
+        existing: &store::AssignmentWriteMeta,
+        asg_id: i64,
+        lead: Option<&[&str]>,
+        wrote: bool,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let Self { checkpoints, submittable, tags, rubric, sub_rubrics } = self;
+    let guard = |wrote: bool| move |f: Fallback| if wrote { Fallback::after_write(f) } else { f };
     // `ContentTag.delete_for(self)`: the first write; a fallback after any
     // write answers Rails' 500
-    tags.run(call, now).await?;
-    let mut wrote = !tags.is_empty();
-    let guard = |wrote: bool| move |f: Fallback| if wrote { Fallback::after_write(f) } else { f };
+    tags.run(call, now).await.map_err(guard(wrote))?;
+    let mut wrote = wrote || !tags.is_empty();
     // the association's `touch_association` touches this same record: the
     // save's version then leads with `updated_at`
-    let lead: &[&str] = if rubric.is_some() {
+    let lead: &[&str] = if let Some(lead) = lead {
+        lead
+    } else if rubric.is_some() {
         &["context_id", "workflow_state", "id", "updated_at"]
     } else {
         &[
@@ -258,4 +305,5 @@ pub(super) async fn destroy_cascade(
         None => {}
     }
     Ok(())
+}
 }

@@ -123,22 +123,13 @@ pub(crate) async fn group_topic_show_inner(
         let loc = format!("{}/groups/{group_id}/discussion_topics", shell.base_url);
         return super::pages::redirect_with_notice(&req, &headers, &loc, "That topic has been deleted");
     }
-    // a graded child topic shares its root's assignment
+    // a graded child topic shares its root's assignment (`belongs_to`, so a
+    // deleted one too)
     let asg = match topic.assignment_id {
-        Some(aid) => {
-            let a = ddb::group_topic_assignment(pool, aid)
-                .await?
-                .ok_or(Fallback("discussion_topics#show group graded topic"))?;
-            if a.has_sub_assignments
-                || a.course_may_be_concluded
-                || Some(a.context_id) != course_id
-            {
-                return Err(Fallback("discussion_topics#show group graded topic"));
-            }
-            Some((aid, a))
-        }
+        Some(aid) => ddb::group_topic_assignment(pool, aid).await?.map(|a| (aid, a)),
         None => None,
     };
+    let asg_course_id = asg.as_ref().map(|(_, a)| a.context_id);
     let preferred = req.params.get("module_item_id").and_then(|s| s.parse::<i64>().ok());
     let sequence_tag = ddb::find_topic_module_tag(
         pool, topic.id, topic.root_topic_id, topic.assignment_id, preferred,
@@ -148,7 +139,7 @@ pub(crate) async fn group_topic_show_inner(
     let gscope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id), AccountId(ctx.account_id)],
-        courses: course_id.into_iter().map(CourseId).collect(),
+        courses: course_id.into_iter().chain(asg_course_id.filter(|c| Some(*c) != course_id)).map(CourseId).collect(),
         groups: vec![group_id],
         ..Default::default()
     };
@@ -171,6 +162,8 @@ pub(crate) async fn group_topic_show_inner(
             let u = Some(UserId(me));
             let dt = &facts.coursework.discussion_topics[&topic.id];
             let c = course_id.map(|cid| &facts.courses[&CourseId(cid)]);
+            // `AssignmentPresenter#can_view_speed_grader_link?` on the assignment's course
+            let ac = asg_course_id.map(|cid| &facts.courses[&CourseId(cid)]);
             let a = topic.assignment_id.and_then(|aid| facts.coursework.assignments.get(&aid));
             (
                 p.grants(dt, u, "read") && p.topic_visible(dt, u),
@@ -179,7 +172,7 @@ pub(crate) async fn group_topic_show_inner(
                 c.is_some_and(|c| p.grants(c, u, "read_as_admin")),
                 p.grants(dt, u, "reply"),
                 a.is_some_and(|a| p.grants(a, u, "update")),
-                c.is_some_and(|c| p.grants(c, u, "manage_grades") || p.grants(c, u, "view_all_grades")),
+                ac.map(|c| (p.grants(c, u, "manage_grades") || p.grants(c, u, "view_all_grades"), p.grants(c, u, "read_as_admin"))),
             )
         })
         .await?;
@@ -382,8 +375,11 @@ pub(crate) async fn group_topic_show_inner(
     }
 
     // `allows_speed_grader?` and `can_view_speed_grader_link?` (course not concluded)
-    if let (Some((aid, a)), Some(cid)) = (&asg, course_id) {
-        if a.workflow_state == "published" && course_grader && ddb::course_allows_speed_grader(pool, cid).await? {
+    if let (Some((aid, a)), Some((grades, admin))) = (&asg, course_grader) {
+        let cid = a.context_id;
+        let concluded = canvas_db::notify_store::course_concluded(pool, cid, now).await?;
+        let grader = if concluded { admin } else { grades };
+        if a.workflow_state == "published" && grader && ddb::course_allows_speed_grader(pool, cid).await? {
             env.insert(
                 "SPEEDGRADER_URL_TEMPLATE".into(),
                 json!(format!("/courses/{cid}/gradebook/speed_grader?assignment_id={aid}&student_id=%3Astudent_id")),
@@ -432,7 +428,7 @@ pub(crate) async fn group_topic_show_inner(
         json!(format!("/groups/{group_id}/discussion_topics/{}/insights", topic.id)),
     );
     // graded topics only exist in course groups
-    let asg_course = course_id.unwrap_or_default();
+    let asg_course = asg_course_id.unwrap_or_default();
     env.insert(
         "PEER_REVIEWS_URL".into(),
         asg.as_ref().map_or(Value::Null, |(aid, _)| json!(format!("/courses/{asg_course}/assignments/{aid}/peer_reviews"))),
@@ -489,10 +485,9 @@ pub(crate) async fn group_topic_show_inner(
         json!(fenv.feature_enabled(&site_admin_target, "apollo_caching").await?),
     );
     env.insert("discussion_cache_key".into(), json!(cache_key));
-    // `has_sub_assignments?` topics fell back above
     env.insert(
         "checkpointed_discussion_without_feature_flag".into(),
-        if asg.is_some() { json!(false) } else { Value::Null },
+        asg.as_ref().map_or(Value::Null, |(_, a)| json!(a.has_sub_assignments && !disc_checkpoints)),
     );
     env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(disc_checkpoints));
     env.insert("DISCUSSION_DEFAULT_EXPAND_ENABLED".into(), json!(true));

@@ -13,6 +13,7 @@ pub(crate) mod checkpoints;
 mod checkpoint_dates;
 mod date_details;
 mod destroy;
+pub(crate) use destroy::DestroyPlan;
 mod duplicate;
 pub(crate) mod grading_periods;
 mod group_web;

@@ -3321,8 +3321,6 @@ pub struct GroupTopicAssignmentRow {
     pub only_visible_to_overrides: bool,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
-    /// Completed, or with an end date (course or term) that could soft conclude it.
-    pub course_may_be_concluded: bool,
 }
 
 pub async fn group_topic_assignment(
@@ -3331,11 +3329,8 @@ pub async fn group_topic_assignment(
 ) -> Result<Option<GroupTopicAssignmentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT a.context_id, a.workflow_state, COALESCE(a.has_sub_assignments, false) AS has_sub_assignments, \
-                COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides, a.unlock_at, a.lock_at, \
-                (c.workflow_state = 'completed' OR c.conclude_at IS NOT NULL OR t.end_at IS NOT NULL) AS course_may_be_concluded \
-         FROM public.assignments a JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course' \
-         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id \
-         WHERE a.id = $1 AND a.workflow_state <> 'deleted'",
+                COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides, a.unlock_at, a.lock_at \
+         FROM public.assignments a WHERE a.id = $1 AND a.context_type = 'Course'",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -6045,4 +6040,29 @@ pub async fn upsert_stream_item_preserving_seq(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// `each_submission_type` inside a graded topic's own `destroy`: the topic is
+/// the assignment's in-memory `discussion_topic` (`inverse_of`), already
+/// deleted, so only the quiz (or a page) is left to destroy.
+pub async fn graded_topic_assignment_submittable(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<crate::assignments_store::DestroySubmittable, sqlx::Error> {
+    use crate::assignments_store::DestroySubmittable;
+    let quizzes: Vec<(i64, String)> = sqlx::query_as("SELECT id, workflow_state FROM public.quizzes WHERE assignment_id = $1")
+        .bind(assignment_id)
+        .fetch_all(pool)
+        .await?;
+    let page: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(match quizzes.as_slice() {
+        _ if page || quizzes.len() > 1 => DestroySubmittable::Other,
+        [(id, state)] if state != "deleted" => DestroySubmittable::Quiz(*id),
+        _ => DestroySubmittable::None,
+    })
 }

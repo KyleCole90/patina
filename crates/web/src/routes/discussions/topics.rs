@@ -2814,16 +2814,14 @@ pub(crate) async fn destroy_topic(
     // active assignment. Check the full cascade before deleting the topic.
     let assignment = if let (ResolvedContext::Course(c), Some(aid), None) = (ctx, topic.assignment_id, topic.root_topic_id) {
         use canvas_db::assignments_store as store;
-        let meta = store::find_active_assignment_meta(pool, c.id, aid).await?;
-        if meta.is_some() {
-            if store::assignment_sole_graded_topic(pool, aid).await? != Some(topic.id)
-                || store::assignment_has_active_rubric_association(pool, aid).await?
-            {
-                return Err(Fallback("discussion_topic#destroy with assignment"));
+        match store::find_active_assignment_meta(pool, c.id, aid).await? {
+            Some(meta) => {
+                let plan = crate::routes::assignments::DestroyPlan::plan(call, c.id, &meta, aid, Some(topic.id)).await?;
+                canvas_db::assignment_versions::load_attrs(pool, aid).await?;
+                Some((c, meta, plan))
             }
-            canvas_db::assignment_versions::load_attrs(pool, aid).await?;
+            None => None,
         }
-        meta
     } else {
         None
     };
@@ -2837,16 +2835,21 @@ pub(crate) async fn destroy_topic(
     }
     let tags = canvas_db::modules_rows::content_tags_by_ids(pool, &tag_ids).await?;
     let mut module_items = Vec::new();
+    // `ContentTag#destroy` on a tag outside a module: its deleted save, and an
+    // outcome alignment's course touch
+    let mut plain_tags = Vec::new();
     for tag in &tags {
-        let Some(module_id) = tag.context_module_id.filter(|_| {
-            tag.tag_type.as_deref() == Some("context_module") && tag.context_type == "Course"
-        }) else {
-            return Err(Fallback("discussion_topic#destroy non-module content tag"));
+        let Some(module_id) = tag.context_module_id.filter(|_| tag.context_type == "Course") else {
+            if tag.context_module_id.is_some() {
+                return Err(Fallback::NOT_FOUND);
+            }
+            if !tag.deleted() {
+                plain_tags.push(tag);
+            }
+            continue;
         };
+        // `destroy_tag_db` resets the paced overrides the tag carried
         let course = canvas_db::modules_rows::find_course(pool, tag.context_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        if crate::routes::modules::deletes_need_rails(pool, &course, &[tag.id]).await? {
-            return Err(Fallback("content_tag destroy paced assignment overrides"));
-        }
         let modules = canvas_db::modules_rows::context_modules_by_ids(pool, &[module_id]).await?;
         let cm = modules.first().ok_or(Fallback::NOT_FOUND)?;
         canvas_db::modules_rows::parse_completion_requirements(cm.completion_requirements.as_deref())
@@ -2885,6 +2888,14 @@ pub(crate) async fn destroy_topic(
         crate::routes::modules::destroy_tag_db(call, &course, module_id, tag, Some(me), now)
             .await.map_err(Fallback::after_write)?;
     }
+    for tag in plain_tags {
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        canvas_db::modules_rows::soft_delete_content_tag(&mut conn, tag.id, now).await.map_err(Fallback::after_write)?;
+        drop(conn);
+        if tag.tag_type.as_deref() == Some("learning_outcome") && tag.context_type == "Course" {
+            canvas_db::assignments_store::touch_course(pool, tag.context_id, now).await.map_err(Fallback::after_write)?;
+        }
+    }
     if !stream_recipients.is_empty() {
         super::topic_stream::upsert_topic_stream_item(pool, ctx, topic.id, &stream_recipients, now)
             .await.map_err(Fallback::after_write)?;
@@ -2915,13 +2926,9 @@ pub(crate) async fn destroy_topic(
         now,
     )
     .await?;
-    if let Some(a) = assignment {
-        use canvas_db::assignments_store as store;
-        store::destroy_assignment_conditional_release(pool, a.id, now).await?;
-        store::destroy_assignment_extra_cascades(pool, a.id, now).await?;
-        crate::routes::assignments::destroy_assignment_saves(
-            call, a.context_id, topic.root_account_id, a.id, a.assignment_group_id, &[], now,
-        ).await.map_err(Fallback::after_write)?;
+    if let Some((course, meta, plan)) = assignment {
+        // loaded through `topic.assignment`: no attribute leads the version
+        plan.apply(call, course, &meta, meta.id, Some(&[]), true, now).await?;
     }
     for (child, mid) in children.iter().zip(child_mids) {
         soft_delete_topic_saves(call, child, &child.context_type, child.context_id, "DiscussionTopic", &[], subtopics_default)

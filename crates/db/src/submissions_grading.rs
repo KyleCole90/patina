@@ -1717,7 +1717,7 @@ async fn delete_ignores_after_save(
 // Checkpoints::SubmissionAggregatorService
 // ---------------------------------------------------------------------------
 
-async fn aggregate_checkpoint_submissions(
+pub async fn aggregate_checkpoint_submissions(
     pool: &PgPool,
     parent_assignment_id: i64,
     student_id: i64,

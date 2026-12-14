@@ -2984,8 +2984,8 @@ pub(super) fn redirect_with_flash(
 
 /// `enhanced_rubrics_assignments_js_env(@assignment)` for the quiz's
 /// assignment, then `enhanced_rubrics_context_js_env(assignment)`: a quiz
-/// isn't a self-assessment type.
-async fn insert_enhanced_rubrics_env(
+/// isn't a self-assessment type (nor is a discussion topic's).
+pub(crate) async fn insert_enhanced_rubrics_env(
     req: &Req,
     shell: &Shell,
     ctx: &CourseShell,
@@ -3016,7 +3016,13 @@ async fn insert_enhanced_rubrics_env(
     .await?;
     let mastery_scales = fenv.feature_enabled(&root_target, "account_level_mastery_scales").await?;
     env.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(mastery_scales));
-    env.insert("COURSE_ID".into(), json!(course_id));
+    // a new COURSE_ID lands right after the mastery flag, as in Ruby's hash
+    if let Some(v) = env.get_mut("COURSE_ID") {
+        *v = json!(course_id);
+    } else {
+        let at = env.keys().position(|k| k == "ACCOUNT_LEVEL_MASTERY_SCALES").map_or(env.len(), |i| i + 1);
+        env.shift_insert(at, "COURSE_ID".into(), json!(course_id));
+    }
     let root_group = super::question_banks::root_outcome_group_json(
         req,
         "Course",

@@ -1320,11 +1320,24 @@ pub(crate) async fn destroy_entry_saves(
     }
 
     let mut submission = None;
+    // a checkpointed topic's entry: the checkpoint submission it counted for,
+    // and whether `aggregate_checkpoint_submissions` runs on its save
+    let mut checkpoint = None;
     if let (Some(aid), Some(author)) = (topic.assignment_id, entry.user_id) {
-        if !canvas_db::graphql_wave10::checkpoint_sub_assignments(pool, aid).await?.is_empty() {
-            return Err(Fallback("discussion_entry#destroy submission/subscription side effects"));
-        }
-        if let Some((sid, _, _)) = canvas_db::graphql_wave10::find_submission_basic(pool, aid, author).await? {
+        let parent = canvas_db::graphql_wave7::find_graded_topic_assignment(pool, aid).await?;
+        let subs = canvas_db::graphql_wave10::checkpoint_sub_assignments(pool, aid).await?;
+        if parent.as_ref().is_some_and(|a| a.has_sub_assignments) && subs.len() == 2 {
+            let tag = if entry.parent_id.is_some() { "reply_to_entry" } else { "reply_to_topic" };
+            if let Some((cp_aid, _)) = subs.iter().find(|(_, t)| t == tag) {
+                if let Some((sid, _, _)) = canvas_db::graphql_wave10::find_submission_basic(pool, *cp_aid, author).await? {
+                    let aggregate = match ctx {
+                        ResolvedContext::Course(c) => checkpoints_enabled(call, c.account_id).await?,
+                        ResolvedContext::Group(_) => false,
+                    };
+                    checkpoint = Some((sid, author, aid, aggregate));
+                }
+            }
+        } else if let Some((sid, _, _)) = canvas_db::graphql_wave10::find_submission_basic(pool, aid, author).await? {
             submission = Some((sid, author));
         }
     }
@@ -1368,6 +1381,26 @@ pub(crate) async fn destroy_entry_saves(
         ddb::unsubscribe_author_without_posts(pool, topic.id, author, course_id, now).await?;
     }
     super::entry_create::enqueue_create_materialized_view(pool, topic.id, now).await?;
+    if let Some((sid, author, parent_id, aggregate)) = checkpoint {
+        use canvas_db::graphql_wave10 as gw10;
+        let replies = entry.parent_id.is_some();
+        let count = gw10::active_user_entries_summary(pool, topic.id, author)
+            .await?
+            .iter()
+            .filter(|(_, is_reply)| *is_reply == replies)
+            .count();
+        let unsubmit = count == 0 || (replies && (count as i64) < i64::from(topic.reply_to_entry_required_count));
+        if unsubmit {
+            gw10::mark_submission_unsubmitted(pool, sid, now).await?;
+            canvas_db::submission_callbacks::touch_user(pool, author, now).await?;
+            super::entry_create::refresh_submission_version(
+                pool, sid, &["assignment_id", "workflow_state", "submission_type", "submitted_at", "grade"],
+            ).await?;
+            if aggregate {
+                canvas_db::submissions_grading::aggregate_checkpoint_submissions(pool, parent_id, author, now).await?;
+            }
+        }
+    }
     if let Some((sid, author)) = submission {
         use canvas_db::graphql_wave10 as gw10;
         let active = gw10::active_user_entries_summary(pool, topic.id, author).await?;
@@ -1524,4 +1557,19 @@ fn include_mobile_overrides(v: &mut Value, css: &[String], js: &[String]) -> Res
         _ => {}
     }
     Ok(())
+}
+
+/// `context.discussion_checkpoints_enabled?`: the course account's flag.
+async fn checkpoints_enabled(call: &Call, account_id: i64) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let env = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let acct = canvas_flags::Target::account(&env, account_id).await?;
+    Ok(env.feature_enabled(&acct, "discussion_checkpoints").await?)
 }

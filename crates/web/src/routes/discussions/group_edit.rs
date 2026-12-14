@@ -313,7 +313,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
                         origin: &shell.base_url,
                     };
                     let dv = DiscussionView { view: &v, rows: &drows, encryption_key: enc_key, jwt_key };
-                    dv.discussion_topic_api_json(topic.id, &targs).map_err(|e| Fallback(e.0))
+                    dv.discussion_topic_api_json(topic.id, &targs).map_err(Fallback::from)
                 })
             })
             .await??;

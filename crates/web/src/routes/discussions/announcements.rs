@@ -29,6 +29,18 @@ use crate::api::{self, ApiError, Call, Fallback, Page};
 
 const MAX_A11Y_HTML_SIZE: usize = 125 * 1024;
 
+/// `Accessibility::Issue#check_content`, before the scan is written. An
+/// issue whose node path overflows `accessibility_issues.node_path` (1024
+/// chars) is refused: Rails rescues that insert into a failed scan with an
+/// error report and its backtrace.
+fn check_content(html: &str) -> Result<Result<Vec<canvas_a11y::Issue>, canvas_a11y::Unsupported>, Fallback> {
+    let checked = canvas_a11y::check_content(html);
+    if checked.as_ref().is_ok_and(|c| c.iter().any(|i| i.path.chars().count() > 1024)) {
+        return Err(Fallback("a11y issue node_path over 1024 chars"));
+    }
+    Ok(checked)
+}
+
 const SKIP_SECTION_PERMS: &[&str] = &[
     "read_as_admin",
     "manage_grades",
@@ -420,6 +432,7 @@ pub(crate) async fn accessibility_scan(
         && (acct_a11y || ga2);
 
     let body_html = topic.message.as_deref().unwrap_or("");
+    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE { None } else { Some(check_content(body_html)?) };
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = ddb::upsert_announcement_a11y_scan(
         &mut tx,
@@ -437,12 +450,13 @@ pub(crate) async fn accessibility_scan(
             .await?;
         (s, vec![])
     } else {
-        let checked = match canvas_a11y::check_content(body_html) {
-            Ok(c) => c,
-            Err(u) => {
+        let checked = match checked {
+            Some(Ok(c)) => c,
+            Some(Err(u)) => {
                 tx.commit().await.map_err(crate::api::Fallback::after_write)?;
                 return Err(crate::routes::accessibility::check_raised(u));
             }
+            None => unreachable!("the size check above"),
         };
         ddb::delete_rescannable_a11y_issues(&mut tx, scan.id).await?;
         if ga2 && !checked.is_empty() {
@@ -749,6 +763,7 @@ pub(crate) async fn topic_accessibility_scan(
         && (acct_a11y || ga2);
 
     let body_html = topic.message.as_deref().unwrap_or("");
+    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE { None } else { Some(check_content(body_html)?) };
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = ddb::upsert_topic_a11y_scan(&mut tx, course_id, root_account_id, &topic, "in_progress", now).await?;
 
@@ -757,12 +772,13 @@ pub(crate) async fn topic_accessibility_scan(
         let s = ddb::finish_topic_a11y_scan(&mut tx, scan.id, "failed", 0, Some(msg), now).await?;
         (s, vec![])
     } else {
-        let checked = match canvas_a11y::check_content(body_html) {
-            Ok(c) => c,
-            Err(u) => {
+        let checked = match checked {
+            Some(Ok(c)) => c,
+            Some(Err(u)) => {
                 tx.commit().await.map_err(crate::api::Fallback::after_write)?;
                 return Err(crate::routes::accessibility::check_raised(u));
             }
+            None => unreachable!("the size check above"),
         };
         ddb::delete_rescannable_a11y_issues(&mut tx, scan.id).await?;
         if ga2 && !checked.is_empty() {
