@@ -163,6 +163,11 @@ def norm(b):
     b = re.sub(r'id="form-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', 'id="form-UUID"', b)
     b = re.sub(r'"uuid":"[0-9A-Za-z]{40}"', '"uuid":"UUID"', b)
     b = re.sub(r'while\(1\);', '', b)
+    if 'id="k5-modules-container"' in b:
+        # The module partial omits ERB comments and spaces around text and class names.
+        b = re.sub(r'<!-- (?:progression_container|footer|dead code\?|/dead code|requirement description end) -->', '', b)
+        b = re.sub(r'class="([^"]*)"', lambda m: 'class="' + m[1].strip() + '"', b)
+        b = re.sub(r'(?<=>)\s+|\s+(?=<)', '', b)
     b = re.sub(r'>\s+<', '><', b)
     b = re.sub(r'"\s+>', '">', b)
     return re.sub(r'\s+', ' ', b).strip()
@@ -219,6 +224,7 @@ MASK = {"request_context_id", "backtrace", "uuid", "pid", "hostname", "request_i
         "confirmation_code", "code", "lti_id", "anonymous_id"}
 
 MASK_TABLE = {("user_account_associations", "updated_at"),
+              ("discussion_topic_summaries", "generation_time"),
               ("discussion_entry_participants", "created_at"), ("discussion_entry_participants", "updated_at")}
 
 def masked(cols, lines, table=""):
@@ -237,7 +243,7 @@ def masked(cols, lines, table=""):
         # version. Keep the rest of the serialized attributes byte-for-byte.
         if table.startswith("versions_") and "yaml" in names:
             i = names.index("yaml")
-            f[i] = re.sub(r"lti_id: '?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'?", 'lti_id: M', f[i])
+            f[i] = re.sub(r"(lti_(?:context_)?id): '?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'?", r'\1: M', f[i])
         if "data" in names:
             i = names.index("data")
             if i < len(f):
