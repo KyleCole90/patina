@@ -223,6 +223,24 @@ pub(super) async fn kaltura_configured(pool: &canvas_db::PgPool) -> Result<bool,
 pub(crate) struct KalturaConfig(Vec<(String, canvas_core::yaml::Value)>);
 
 impl KalturaConfig {
+    /// `config[key]` as JSON (`nil` when missing).
+    pub(crate) fn json(&self, key: &str) -> Result<serde_json::Value, Fallback> {
+        match self.0.iter().find(|(k, _)| k == key) {
+            None => Ok(serde_json::Value::Null),
+            Some((_, v)) => crate::api::raised::yaml_json_utc(v),
+        }
+    }
+
+    /// `config.slice(..)` keeps `key`.
+    pub(crate) fn has_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == key)
+    }
+
+    /// `config[key]` is present and not nil.
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, v)| k == key && !matches!(v, canvas_core::yaml::Value::Nil))
+    }
+
     /// `"#{config[key]}"`: `to_s` of a string or a number, `""` for nil.
     pub(crate) fn interp(&self, key: &str) -> Result<String, Fallback> {
         use canvas_core::yaml::Value;
@@ -255,27 +273,149 @@ pub(crate) async fn kaltura_config(pool: &canvas_db::PgPool) -> Result<Option<Ka
     let Value::Hash(pairs) = crate::api::raised::yaml(&raw)? else {
         return Ok(None);
     };
+    // `res["partner_id"] && res["subpartner_id"]` reads string keys; the
+    // result is then `with_indifferent_access`
+    let has = |k: &str| {
+        pairs.iter().any(|(pk, pv)| matches!(pk, Value::Str(s) if s == k) && !matches!(pv, Value::Nil | Value::Bool(false)))
+    };
+    if !(has("partner_id") && has("subpartner_id")) {
+        return Ok(None);
+    }
     let mut out = Vec::new();
     for (k, v) in pairs {
         if let Value::Str(k) | Value::Symbol(k) = k {
             out.push((k, v));
         }
     }
-    let has = |k: &str| out.iter().any(|(pk, pv)| pk == k && !matches!(pv, Value::Nil | Value::Bool(false)));
-    Ok((has("partner_id") && has("subpartner_id")).then_some(KalturaConfig(out)))
+    Ok(Some(KalturaConfig(out)))
 }
 
-/// A call through `CanvasKaltura::ClientV3` (`MediaObject#media_sources`,
-/// a caption asset): with Kaltura
-/// configured, a call to Kaltura; without, `CanvasKaltura::ClientV3.new`
-/// reads `config["domain"]` off a nil config. An action that already wrote
-/// maps this with [`Fallback::after_write`], which keeps the noted error.
-pub(super) async fn media_sources_error(pool: &canvas_db::PgPool) -> Fallback {
-    match kaltura_configured(pool).await {
-        Ok(true) => Fallback("Kaltura API call"),
-        Ok(false) => Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()),
-        Err(f) => f,
+/// Where `media_sources_json` points each source under
+/// `authenticated_iframe_content`.
+pub(super) enum SourcesFor<'a> {
+    Object,
+    Attachment { id: i64, verifier: Option<&'a str>, access_token: Option<&'a str>, instfs_id: Option<&'a str>, location: Option<&'a str> },
+}
+
+/// `media_sources_json`: `MediaObject#media_sources` (`ClientV3#media_sources`),
+/// each with `src` and a `label`. Without a Kaltura config `ClientV3.new`
+/// raises on the nil config.
+pub(super) async fn media_sources_json(call: &Call, media_id: Option<&str>, for_: SourcesFor<'_>) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(cfg) = kaltura_config(pool).await? else {
+        return Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()));
+    };
+    let mut client = super::kaltura::Client::new(&call.ctx, &cfg)?;
+    let sources = client.media_sources(media_id).await?;
+    let env = crate::routes::graphql::flag_env(call).await?;
+    let authenticated = match env.site_admin_id {
+        Some(sa) => {
+            let target = canvas_flags::Target::account(&env, sa).await.map_err(api::raised::db_err)?;
+            env.feature_enabled(&target, "authenticated_iframe_content").await.map_err(api::raised::db_err)?
+        }
+        None => false,
+    };
+    let mut out = Vec::new();
+    for src in sources {
+        let mut m = Map::new();
+        for (k, v) in &src {
+            m.insert(k.clone(), json!(v));
+        }
+        let bitrate = super::kaltura::get(&src, "bitrate").unwrap_or_default().to_string();
+        if authenticated {
+            // `url_for` drops nil params and sorts the query
+            let mut q: Vec<(&str, &str)> = vec![("bitrate", bitrate.as_str())];
+            let path = match &for_ {
+                SourcesFor::Object => format!("/media_objects/{}/redirect", media_id.unwrap_or_default()),
+                SourcesFor::Attachment { id, verifier, access_token, instfs_id, location } => {
+                    for (k, v) in [("verifier", verifier), ("access_token", access_token), ("instfs_id", instfs_id), ("location", location)] {
+                        if let Some(v) = v {
+                            q.push((k, *v));
+                        }
+                    }
+                    format!("/media_attachments/{id}/redirect")
+                }
+            };
+            q.sort_by(|a, b| a.0.cmp(b.0));
+            let query: Vec<String> = q
+                .iter()
+                .map(|(k, v)| format!("{k}={}", form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>()))
+                .collect();
+            m.insert("url".into(), json!(format!("{}{path}?{}", call.origin, query.join("&"))));
+        }
+        let url = m.get("url").cloned().unwrap_or(Value::Null);
+        m.insert("src".into(), url);
+        m.insert("label".into(), json!(format!("{} kbps", crate::api::paginate::ruby_to_i(&bitrate).div_euclid(1024))));
+        out.push(Value::Object(m));
     }
+    Ok(Value::Array(out))
+}
+
+/// `Api::V1::MediaObject#media_attachment_api_json` (`mo` `None`:
+/// `MediaObject.new`), with the media sources from Kaltura. `link_params`:
+/// the caller passes `verifier:`, `access_token:`, `instfs_id:` and
+/// `location:` from the request (the player and immersive view, not `show`).
+pub(super) async fn media_attachment_api_json(
+    call: &Call,
+    att: &fdb::AttachmentRow,
+    mo: Option<&MediaObjectRow>,
+    can_update: bool,
+    link_params: bool,
+) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let p = |k: &str| call.params.get(k).filter(|v| link_params && !v.is_empty());
+    let (verifier, access_token, instfs_id, location) = (p("verifier"), p("access_token"), p("instfs_id"), p("location"));
+    let sources = media_sources_json(
+        call,
+        mo.map(|m| m.media_id.as_str()),
+        SourcesFor::Attachment { id: att.id, verifier, access_token, instfs_id, location },
+    )
+    .await?;
+    let mut m = Map::new();
+    m.insert("media_id".into(), json!(mo.map(|m| &m.media_id)));
+    m.insert("created_at".into(), canvas_serializers::time(mo.map(|m| m.created_at)));
+    m.insert("media_type".into(), json!(mo.and_then(|m| m.media_type.as_deref())));
+    m.insert("title".into(), json!(mo.map_or_else(|| "Untitled".to_string(), guaranteed_title)));
+    m.insert("can_add_captions".into(), json!(can_update));
+    m.insert("media_sources".into(), sources);
+    m.insert("embedded_iframe_url".into(), json!(format!("{}/media_attachments_iframe/{}", call.origin, att.id)));
+    m.insert("auto_caption_status".into(), json!(mo.and_then(|m| m.auto_caption_status.as_deref())));
+    if let Some(st) = mo.and_then(|m| media_object_data_status(m.data.as_deref())) {
+        m.insert("status".into(), json!(st));
+    }
+    m.insert("viewer_restrictions".into(), mo.map_or_else(|| json!({}), |m| viewer_restrictions_value(&m.viewer_restrictions_json)));
+    let tracks = mdb::media_tracks_include_originals(pool, att.id, mo.map(|m| m.id), mo.and_then(|m| m.attachment_id)).await?;
+    // `show_media_attachment_tracks_url(..., access_token:, instfs_id:, location:)`
+    let mut q: Vec<(&str, &str)> = [("access_token", access_token), ("instfs_id", instfs_id), ("location", location)]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect();
+    q.sort_by(|a, b| a.0.cmp(b.0));
+    let query = if q.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>())).collect();
+        format!("?{}", parts.join("&"))
+    };
+    let arr: Vec<Value> = tracks
+        .iter()
+        .map(|t| {
+            let asr = t.kind.as_deref() == Some("subtitles") && t.external_id.as_deref().is_some_and(|s| !s.is_empty());
+            let mut j = Map::new();
+            j.insert("kind".into(), json!(t.kind));
+            j.insert("created_at".into(), canvas_serializers::time(Some(t.created_at)));
+            j.insert("updated_at".into(), canvas_serializers::time(Some(t.updated_at)));
+            j.insert("id".into(), json!(t.id));
+            j.insert("locale".into(), json!(t.locale));
+            j.insert("workflow_state".into(), json!(t.workflow_state));
+            j.insert("inherited".into(), json!(t.inherited));
+            j.insert("asr".into(), json!(asr));
+            j.insert("url".into(), json!(format!("{}/media_attachments/{}/media_tracks/{}{query}", call.origin, att.id, t.id)));
+            Value::Object(j)
+        })
+        .collect();
+    m.insert("media_tracks".into(), Value::Array(arr));
+    Ok(Value::Object(m))
 }
 
 /// `Api::V1::MediaObject#media_object_api_json`.
@@ -289,16 +429,17 @@ pub(super) async fn media_object_api_json(
     let pool = call.ctx.app.db.default_pool();
     let exclude_sources = exclude.iter().any(|s| s == "sources");
     let exclude_tracks = exclude.iter().any(|s| s == "tracks");
-    if !exclude_sources {
-        return Err(media_sources_error(pool).await);
-    }
     let can_add = media_object_grants_captions(call, mo, "add_captions").await?;
+    let sources = if exclude_sources { None } else { Some(media_sources_json(call, Some(&mo.media_id), SourcesFor::Object).await?) };
     let mut m = Map::new();
     m.insert("media_id".into(), json!(mo.media_id));
     m.insert("created_at".into(), canvas_serializers::time(Some(mo.created_at)));
     m.insert("media_type".into(), json!(mo.media_type));
     m.insert("title".into(), json!(guaranteed_title(mo)));
     m.insert("can_add_captions".into(), json!(can_add));
+    if let Some(sources) = sources {
+        m.insert("media_sources".into(), sources);
+    }
     m.insert("embedded_iframe_url".into(), json!(format!("{}/media_objects_iframe/{}", call.origin, mo.media_id)));
     m.insert("auto_caption_status".into(), json!(mo.auto_caption_status));
     if let Some(st) = media_object_data_status(mo.data.as_deref()) {
@@ -451,10 +592,6 @@ async fn index_action(
         }
         IndexScope::Course | IndexScope::Group => {
             let atts = mdb::list_context_media_attachments(pool, ctx_type, ctx_id).await?;
-            // Kaltura's answer can't follow the root folder's creation
-            if !atts.is_empty() && !exclude.iter().any(|s| s == "sources") && kaltura_configured(pool).await? {
-                return Err(media_sources_error(pool).await);
-            }
             let root_fid = match mdb::find_root_folder_id(pool, ctx_type, ctx_id).await? {
                 Some(id) => id,
                 None => {
@@ -915,7 +1052,16 @@ async fn media_view_json_action(
     // Found or not, Rails reaches `CanvasKaltura::ClientV3.new` (via `media_sources`
     // or `MediaObject.create_if_id_exists`), which raises without a Kaltura config.
     if kaltura_configured(pool).await? {
-        return Err(Fallback("media view with Kaltura configured"));
+        let Some(mo) = mo else {
+            return Err(Fallback("media view creating a media object from Kaltura"));
+        };
+        if kind != MediaViewKind::Info {
+            return Err(Fallback("media player page as JSON"));
+        }
+        let wrote = viewed(pool, &mo, None, call.ctx.clock.now_naive()).await?;
+        let body = media_object_api_json(&call, &mo, &[]).await;
+        let body = if wrote { body.map_err(|f| if f.0 == Fallback::RAISED.0 { f } else { Fallback::after_write(f.0) })? } else { body? };
+        return Ok(call.json(body));
     }
     // `load_media_object_from_service`'s `viewed!`, before the permission check
     let wrote = match &mo {
@@ -954,7 +1100,10 @@ async fn media_view_action(
     };
     let has_mid = mid.as_deref().is_some_and(|m| !m.is_empty());
     if (mo.is_some() || has_mid) && kaltura_configured(pool).await? {
-        return Err(Fallback("media view with Kaltura configured"));
+        let Some(mo) = mo else {
+            return Err(Fallback("media view creating a media object from Kaltura"));
+        };
+        return kaltura_media_view(req, &mo, kind).await;
     }
     if mo.is_none() && !has_mid {
         if req.ctx.login.is_none() {
@@ -999,6 +1148,33 @@ async fn media_view_action(
         res.headers_mut().remove("content-security-policy");
     }
     Ok(res)
+}
+
+/// `show` or `iframe_media_player` on a media object with Kaltura set up:
+/// `viewed!`, then the media JSON (from Kaltura), as JSON or in the player.
+async fn kaltura_media_view(req: Req, mo: &MediaObjectRow, kind: MediaViewKind) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let shell = if kind != MediaViewKind::Info {
+        Some(if req.ctx.login.is_none() { Shell::load_anonymous(&req).await? } else { Shell::load(&req).await? })
+    } else {
+        None
+    };
+    let wrote = viewed(pool, mo, None, req.ctx.clock.now_naive()).await?;
+    let after = |f: Fallback| if wrote && f.0 != Fallback::RAISED.0 { Fallback::after_write(f.0) } else { f };
+    let call = Call { origin: format!("{}://{}", req.scheme, req.host), ctx: req.ctx.clone(), params: req.params.clone(), enc: Encoding::default() };
+    let body = media_object_api_json(&call, mo, &[]).await.map_err(after)?;
+    let Some(shell) = shell else {
+        // a page (non-XHR) request: `cache_buster`
+        let mut res = call.json(body);
+        super::w16_b2::apply_cache_buster(&mut res, false);
+        return Ok(res);
+    };
+    let mut env = Map::new();
+    env.insert("media_object".into(), body);
+    env.insert("attachment".into(), json!(false));
+    super::media_player::iframe_page(&req, &shell, format!("Video Player - {}", mo.title.as_deref().unwrap_or_default()), env, Vec::new())
+        .await
+        .map_err(after)
 }
 
 // ===========================================================================
@@ -1168,7 +1344,7 @@ async fn redirect_action(
             let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
             if perm.ask(|p| p.feature_enabled(p.site_admin(), "authenticated_iframe_content")).await? {
                 // the media source's URL, fetched to follow its redirect
-                return Err(media_sources_error(pool).await);
+                return Err(Fallback("media redirect under authenticated_iframe_content"));
             }
             // `CanvasKaltura::ClientV3#assetSwfUrl(params[:id])`: the route has no `:id`
             Some(format!(
@@ -1322,7 +1498,7 @@ async fn immersive_view_action(
         params: req.params.clone(),
         enc: Encoding::default(),
     };
-    let (_att, mo) = match check_attachment_media_perm(&call, att_id, "download").await? {
+    let (att, mo) = match check_attachment_media_perm(&call, att_id, "download").await? {
         Ok(v) => v,
         Err(res) => {
             if json_req {
@@ -1388,8 +1564,28 @@ async fn immersive_view_action(
         h.remove("pragma");
         return Ok(res);
     }
-    // When enabled and rolling is true, `media_attachment_api_json` invokes Kaltura; fall back.
-    Err(Fallback("immersive_view Kaltura media_attachment_api_json"))
+    if json_req {
+        return Err(Fallback("immersive_view page as JSON"));
+    }
+    let Some(mo) = mo else { unreachable!("rolling transcripts need a media object") };
+    req.ctx.localized = true;
+    let shell = if req.ctx.login.is_none() { Shell::load_anonymous(&req).await? } else { Shell::load(&req).await? };
+    let pool = req.ctx.app.db.default_pool();
+    let viewer = viewer_id(&call);
+    let now = call.ctx.clock.now_naive();
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
+    let can_update = check_attachment_access(pool, &mut perm, &att, viewer, None, None, "update", domain_root, now).await?;
+    drop(perm);
+    let body = media_attachment_api_json(&call, &att, Some(&mo), can_update, true).await?;
+    let mut p = Page {
+        deferred_js_bundles: vec!["media_immersive_view"],
+        body_classes: vec!["immersive-media-view", "content-only"],
+        content: "<div id=\"immersive_view_container\"></div>".into(),
+        ..Page::default()
+    };
+    p.env.insert("media_object".into(), body);
+    page::render(&req, &shell, p).await
 }
 
 /// `render_unauthorized_action` as HTML from a media controller's

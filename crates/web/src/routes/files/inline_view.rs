@@ -38,12 +38,29 @@ pub(super) async fn dispatch(
     route: Option<(&'static str, String)>,
     fid: String,
 ) -> Response {
+    dispatch_in(app, req, route, fid, false).await
+}
+
+/// [`dispatch`] on a route whose `get_context` finds nothing
+/// (`/quizzes/quiz_submissions/:id/files/:id`): `@context` stays nil even
+/// for a logged-in viewer.
+pub(super) async fn dispatch_nil(app: AppState, req: Request, fid: String) -> Response {
+    dispatch_in(app, req, None, fid, true).await
+}
+
+async fn dispatch_in(
+    app: AppState,
+    req: Request,
+    route: Option<(&'static str, String)>,
+    fid: String,
+    nil_context: bool,
+) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     let (parts, body) = req.into_parts();
     let req = Request::from_parts(parts.clone(), body);
     let mut res = api::serve_json(app.clone(), req, |call| async {
-        let mut res = action(call, route, fid, &parts, xhr, wants_json).await?;
+        let mut res = action(call, route, fid, &parts, xhr, wants_json, nil_context).await?;
         res.headers_mut().insert(
             "x-robots-tag",
             HeaderValue::from_static("noindex, nofollow"),
@@ -67,8 +84,9 @@ async fn action(
     parts: &Parts,
     xhr: bool,
     wants_json: bool,
+    nil_context: bool,
 ) -> Result<Response, Fallback> {
-    if call.params.has("download") || call.params.has("preview") {
+    if !nil_context && (call.params.has("download") || call.params.has("preview")) {
         let path = parts
             .uri
             .path_and_query()
@@ -90,6 +108,7 @@ async fn action(
             };
             Some((kind, c.context_id))
         }
+        None if nil_context => None,
         None => viewer.map(|id| ("User", id)),
     };
     let at = ErrorAt {
@@ -153,6 +172,7 @@ async fn action(
         }
         return Err(Fallback::unauthorized_at(ErrorAt {
             ctx: context.filter(|c| Some(*c) != viewer.map(|id| ("User", id))),
+            no_context: nil_context,
             login_no_store: true,
             js_env_from_view: true,
             ..at
@@ -179,7 +199,8 @@ async fn action(
             .await
             .map_err(Fallback::after_write)?;
     }
-    if log_access && let Some(uid) = viewer {
+    // `log_asset_access` returns early with `@context` nil
+    if log_access && !nil_context && let Some(uid) = viewer {
         // Membership comes from get_context, but AssetUserAccess.get_correct_context
         // stores the attachment's own context, even for another user's submission.
         let membership = match context {

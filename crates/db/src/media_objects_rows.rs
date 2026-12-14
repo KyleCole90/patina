@@ -537,7 +537,8 @@ pub async fn upsert_media_track(
     kind: &str,
     locale: &str,
     content: &str,
-    webvtt_content: &str,
+    // `None`: `convert_srt_to_wvtt` leaves the column as it is
+    webvtt_content: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<MediaTrackRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -545,7 +546,7 @@ pub async fn upsert_media_track(
         sqlx::query_as(
             "UPDATE media_tracks \
              SET attachment_id = $2, kind = $3, locale = $4, content = $5, \
-                 webvtt_content = $6, updated_at = $7 \
+                 webvtt_content = COALESCE($6, webvtt_content), updated_at = $7 \
              WHERE id = $1 \
              RETURNING id, user_id, media_object_id, kind, locale, content, created_at, updated_at, \
                        webvtt_content, attachment_id, external_id, workflow_state, false AS inherited",

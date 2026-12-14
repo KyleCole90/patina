@@ -31,8 +31,8 @@ pub(super) async fn start_kaltura_session(State(app): State<AppState>, req: Requ
             return Ok(call.error(ApiError::Unauthenticated));
         }
         let pool = call.ctx.app.db.default_pool();
-        if super::media_objects::kaltura_configured(pool).await? {
-            return Err(Fallback("kaltura startSession"));
+        if let Some(cfg) = super::media_objects::kaltura_config(pool).await? {
+            return session_json(&call, &cfg).await;
         }
         let act = crate::rescue::Action {
             controller: "services_api",
@@ -60,13 +60,70 @@ pub(super) async fn comment_session(State(app): State<AppState>, req: Request) -
             return Err(Fallback::LOGIN_REQUIRED);
         }
         let pool = call.ctx.app.db.default_pool();
-        if super::media_objects::kaltura_configured(pool).await? {
-            return Err(Fallback("kaltura startSession"));
+        if let Some(cfg) = super::media_objects::kaltura_config(pool).await? {
+            return session_json(&call, &cfg).await;
         }
         // `CanvasKaltura::ClientV3.config` is nil without the plugin
         Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()))
     })
     .await
+}
+
+/// `start_kaltura_session` with Kaltura configured: a user session for
+/// `"#{user.id}_#{root_account.id}"`, and the upload settings on request.
+async fn session_json(call: &Call, cfg: &super::media_objects::KalturaConfig) -> Result<Response, Fallback> {
+    let login = call.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
+    let root = &call.ctx.domain_root_account;
+    let uid = format!("{}_{}", login.user.id, root.id);
+    let mut client = super::kaltura::Client::new(&call.ctx, cfg)?;
+    let ks = client.start_session(super::kaltura::SessionType::User, Some(&uid)).await?;
+    let Some(ks) = ks.filter(|k| !k.contains("START_SESSION_ERROR")) else {
+        return Err(Fallback::raised("RuntimeError", "Kaltura session failed to generate".into()));
+    };
+    let mut hash = Map::new();
+    hash.insert("ks".into(), json!(ks));
+    hash.insert("subp_id".into(), cfg.json("subpartner_id")?);
+    hash.insert("partner_id".into(), cfg.json("partner_id")?);
+    hash.insert("uid".into(), json!(uid));
+    hash.insert("serverTime".into(), json!(call.ctx.clock.now().timestamp()));
+    if crate::routes::submissions::value_to_boolean(call.params.get("include_upload_config")) {
+        let mut setting = Map::new();
+        for k in [
+            "domain", "resource_domain", "rtmp_domain", "protocol", "partner_id", "subpartner_id", "player_ui_conf",
+            "player_cache_st", "kcw_ui_conf", "upload_ui_conf", "max_file_size_bytes", "do_analytics", "hide_rte_button",
+            "js_uploader",
+        ] {
+            if k == "max_file_size_bytes" {
+                // `ClientV3.config` defaults it to 510 MB unless positive
+                let v = cfg.json(k)?;
+                let positive = match &v {
+                    Value::Number(n) => n.as_f64().is_some_and(|f| f.trunc() > 0.0),
+                    Value::String(s) => crate::api::paginate::ruby_to_i(s) > 0,
+                    _ => false,
+                };
+                setting.insert(k.into(), if positive { v } else { json!(510 * 1024 * 1024) });
+            } else if cfg.has_key(k) {
+                setting.insert(k.into(), cfg.json(k)?);
+            }
+        }
+        let protocol = match setting.get("protocol") {
+            Some(Value::Null | Value::Bool(false)) | None => call.origin.split("://").next().unwrap_or("http").to_string(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(Fallback("Kaltura protocol of another type")),
+        };
+        let domain = cfg.interp("domain")?;
+        let base = format!("{protocol}://{domain}/index.php/partnerservices2");
+        setting.insert("uploadUrl".into(), json!(format!("{base}/upload")));
+        setting.insert("entryUrl".into(), json!(format!("{base}/addEntry")));
+        setting.insert("uiconfUrl".into(), json!(format!("{base}/getuiconf")));
+        let pool = call.ctx.app.db.default_pool();
+        let user_uuid = canvas_db::users_rows::user_uuid(pool, login.user.id).await?.unwrap_or_default();
+        let root_uuid = canvas_db::accounts::uuid(pool, root.id).await?.unwrap_or_default();
+        let enc = |v: &str| form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+        setting.insert("partner_data".into(), json!(format!("root_account_uuid={}&user_uuid={}", enc(&root_uuid), enc(&user_uuid))));
+        hash.insert("kaltura_setting".into(), Value::Object(setting));
+    }
+    Ok(call.json(Value::Object(hash)))
 }
 
 pub(super) async fn rce_config(State(app): State<AppState>, req: Request) -> Response {
@@ -112,9 +169,6 @@ async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
         }
     }
     let pool = req.ctx.app.db.default_pool();
-    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "kaltura").await? {
-        return Err(Fallback("rce_config kaltura settings"));
-    }
     let shell = Shell::load(req).await?;
     let course = match req.params.get("course_id") {
         None => None,
@@ -126,8 +180,18 @@ async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
             if canvas_db::page_env_store::course_env(pool, id).await?.is_none() {
                 return Ok(Err(ApiError::NotFound));
             }
+            // `get_context` from the `course_id` query param: `@context_enrollment`
+            req.ctx.note_course_activity(id).await?;
             Some(CourseShell::load(req, &shell, id, COURSE_RIGHTS).await?)
         }
+    };
+    // `inst_env`'s `kalturaSettings`: only a context that `allow_media_comments?`
+    let hide_rte_button = match (&course, super::media_objects::kaltura_config(pool).await?) {
+        (Some(_), Some(cfg)) => match cfg.json("hide_rte_button")? {
+            Value::Null | Value::Bool(false) => json!(false),
+            v => v,
+        },
+        _ => json!(false),
     };
     let rce_context = match &course {
         Some(c) => RceContext::Course {
@@ -189,7 +253,7 @@ async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
         "disable_keyboard_shortcuts": get("disable_keyboard_shortcuts"),
         "rce_auto_save_max_age_ms": get("rce_auto_save_max_age_ms"),
         "editorButtons": page.editor_buttons,
-        "kalturaSettings": { "hide_rte_button": false },
+        "kalturaSettings": { "hide_rte_button": hide_rte_button },
         "LOCALES": locales,
         "LOCALE": locales[0],
         "active_brand_config_json_url": with_base(&get("active_brand_config_json_url")),

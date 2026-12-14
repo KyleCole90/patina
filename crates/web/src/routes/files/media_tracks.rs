@@ -57,9 +57,10 @@ fn looks_like_ttml(content: &str) -> bool {
 }
 
 /// `MediaTrack#convert_srt_to_wvtt`.
-fn convert_srt_to_wvtt(content: &str) -> String {
-    if content.contains("WEBVTT") {
-        return content.to_string();
+/// `None` for content Rails leaves alone (blank, or already WebVTT).
+fn convert_srt_to_wvtt(content: &str) -> Option<String> {
+    if content.trim().is_empty() || content.contains("WEBVTT") {
+        return None;
     }
     let mut s = content.replace("\r\n", "\n");
     // `gsub!(/(:|^)(\d)(,|:)/, '\10\2\3')` (repeat for overlapping matches like `0:0:0,000`)
@@ -70,7 +71,7 @@ fn convert_srt_to_wvtt(content: &str) -> String {
     }
     // `gsub!(/([0-9]{2}:[0-9]{2}:[0-9]{2})(,)([0-9]{3})/, '\1.\3')`
     s = replace_srt_comma(&s);
-    format!("WEBVTT\n\n{s}").trim().to_string()
+    Some(format!("WEBVTT\n\n{s}").trim().to_string())
 }
 
 fn pad_single_digit_time(s: &str) -> String {
@@ -165,7 +166,8 @@ fn media_track_api_json(t: &MediaTrackRow, include: &[String]) -> Value {
                 m.insert("content".into(), json!(t.content));
             }
             "webvtt_content" => {
-                m.insert("webvtt_content".into(), json!(t.webvtt_content));
+                // `super || content`
+                m.insert("webvtt_content".into(), json!(t.webvtt_content.as_deref().unwrap_or(&t.content)));
             }
             "updated_at" => {
                 m.insert("updated_at".into(), canvas_serializers::time(Some(t.updated_at)));
@@ -391,10 +393,6 @@ async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) ->
         return Err(Fallback::nil_method("media_tracks"));
     };
     let exclude = params_str_list(&call.params, "exclude");
-    if att.is_none() && !exclude.iter().any(|s| s == "sources") {
-        // Without exclude[]=sources, media_object_api_json calls Kaltura
-        return Err(Fallback("media_tracks create media_object_api_json Kaltura"));
-    }
     let locale = call.params.get("locale").unwrap_or("");
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -425,7 +423,7 @@ async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) ->
         kind,
         locale,
         content,
-        &webvtt,
+        webvtt.as_deref(),
         now,
     )
     .await?;
@@ -514,10 +512,6 @@ async fn destroy_action(
             json!({ "errors": [{ "message": "The specified resource does not exist." }] }),
         )));
     };
-    // Note: destroy by media_object calls `media_object_api_json(@media_object, ...)` WITHOUT exclude!
-    if att.is_none() {
-        return Err(Fallback("media_tracks destroy media_object_api_json Kaltura"));
-    }
     let track_att_mid = if let Some(tid) = track.attachment_id {
         let mid = canvas_db::master_courses::attachment_migration_id(pool, tid).await?;
         if crate::master_courses::is_editing_restricted(
@@ -548,6 +542,11 @@ async fn destroy_action(
             now,
         )
         .await?;
+    }
+    // by media object: `media_object_api_json(@media_object, ...)`, sources included
+    if let (None, Some(mo)) = (&att, &mo) {
+        let body = media_object_api_json(&call, mo, &[]).await.map_err(Fallback::after_write)?;
+        return Ok(call.json(body));
     }
     Ok(call.json(media_track_api_json(&track, &[])))
 }
@@ -715,7 +714,7 @@ async fn update_action(
             kind,
             locale,
             content,
-            &webvtt,
+            webvtt.as_deref(),
             now,
         )
         .await?;

@@ -238,6 +238,8 @@ async fn show_page_in_opts(
         }
         Loaded::NotFound(context) => not_found(&req, context).await,
         Loaded::Redirect { .. } => unreachable!(),
+        Loaded::DeletedNoContext { att, owner } => deleted_file(&mut req, headers, DeletedIn::NothingUnderUser(owner), &att).await,
+        Loaded::NoContext { att, redirect } => no_context_response(&req.ctx, &att, redirect, module_item).await,
         Loaded::Deleted { att, cid } => {
             let ctx = match owner {
                 Owner::Course => DeletedIn::Course(cid),
@@ -246,6 +248,70 @@ async fn show_page_in_opts(
             deleted_file(&mut req, headers, ctx, &att).await
         }
     }
+}
+
+/// `files#show` as HTML with `@context` nil for any viewer (a route whose
+/// `get_context` finds nothing): `Attachment.find`, the deleted-file
+/// answers, `access_allowed`, then [`no_context_view`].
+pub(super) async fn no_context_show(call: Call, parts: &axum::http::request::Parts, raw_id: &str, fullpath: &str) -> Result<Response, Fallback> {
+    let at = crate::page::error_pages::ErrorAt { no_context: true, tab: Some("files"), robots_noindex: true, ..Default::default() };
+    let id = crate::api::find::find_id(raw_id)?.ok_or_else(|| Fallback::not_found_at(at.clone()))?;
+    let pool = call.ctx.app.db.default_pool();
+    let att = fdb::attachment_by_id(pool, id).await?.ok_or_else(|| Fallback::not_found_at(at.clone()))?;
+    if att.file_state.as_deref() == Some("deleted") {
+        let image_preview = call.params.get("preview").is_some_and(|v| !v.is_empty())
+            && canvas_serializers::attachment::mime_class(att.content_type.as_deref()) == "image";
+        let mut req = Req::from_parts(call.ctx, parts);
+        return deleted_file_as(&mut req, &parts.headers, DeletedIn::Nothing, &att, false, image_preview).await;
+    }
+    let viewer = viewer_id(&call);
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let now = call.ctx.clock.now_naive();
+    let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
+    if !check_attachment_access(pool, &mut perm, &att, viewer, call.params.get("verifier"), call.params.get("location"), "read", domain_root, now).await? {
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { js_env_from_view: true, login_no_store: true, ..at }));
+    }
+    let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;
+    let inline = is_inline_content(&att);
+    let module_item = call.params.has("module_item_id");
+    let Loaded::NoContext { att, redirect } = no_context_view(&call, &mut perm, att, fullpath, inline, canvadocs_on).await? else {
+        unreachable!()
+    };
+    no_context_response(&call.ctx, &att, redirect, module_item).await
+}
+
+/// [`Loaded::NoContext`]'s answer.
+async fn no_context_response(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow, redirect: Option<String>, module_item: bool) -> Result<Response, Fallback> {
+    let res = match redirect {
+        Some(url) => {
+            let mut res = crate::redirect::found(&url);
+            let h = res.headers_mut();
+            h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+            h.insert("cache-control", HeaderValue::from_static("no-store"));
+            h.insert("pragma", HeaderValue::from_static("no-cache"));
+            res
+        }
+        None => {
+            // the view raises after `ensure_media_object`, with `@context` nil
+            ensure_media_object(ctx, att).await?;
+            crate::after_write::note_no_context();
+            let at = crate::page::error_pages::ErrorAt {
+                no_context: true,
+                tab: Some("files"),
+                robots_noindex: true,
+                js_env_from_view: true,
+                ..Default::default()
+            };
+            return Err(crate::after_write::page_exception(
+                crate::after_write::RubyError {
+                    class: "ActionView::Template::Error",
+                    message: "undefined method 'id' for nil caused by undefined method 'id' for nil".into(),
+                },
+                at,
+            ));
+        }
+    };
+    finish_page(ctx, att, false, module_item, res).await
 }
 
 /// The layout: a user's files page also renders for nobody logged in (a
@@ -369,6 +435,72 @@ enum Loaded {
     Redirect { url: String, att: Box<fdb::AttachmentRow>, module_read: bool },
     /// A deleted file, the viewer logged in (`cid`: the context's id).
     Deleted { att: Box<fdb::AttachmentRow>, cid: i64 },
+    /// A deleted file with `@context` nil.
+    /// `owner`: the route's user, whose crumb `get_context` already added.
+    DeletedNoContext { att: Box<fdb::AttachmentRow>, owner: i64 },
+    /// `render_attachment` with `@context` nil: `files/show` raises on
+    /// `context_url(nil, ...)` unless inline content goes to the files domain.
+    NoContext { att: Box<fdb::AttachmentRow>, redirect: Option<String> },
+}
+
+/// `Attachment#inline_content?`.
+fn is_inline_content(att: &fdb::AttachmentRow) -> bool {
+    let ct = att.content_type.as_deref().unwrap_or("");
+    let fname = att.filename.as_deref().unwrap_or("");
+    ct.starts_with("text") || fname.ends_with(".html") || fname.ends_with(".htm") || fname.ends_with(".swf")
+}
+
+/// `render_attachment` for a readable file with `@context` nil (nobody logged
+/// in): a locked file or any file the view renders raises in `files/show`'s
+/// first `context_url(@context, ...)`; inline content (not Canvadocs) first
+/// goes to the safer files domain, with no relative context.
+async fn no_context_view(
+    call: &Call,
+    perm: &mut FilePerm<'_>,
+    att: fdb::AttachmentRow,
+    fullpath: &str,
+    inline_content: bool,
+    canvadocs_on: bool,
+) -> Result<Loaded, Fallback> {
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let canvadocable = canvadocs_on && {
+        let pool = call.ctx.app.db.default_pool();
+        let for_sub = match att.folder_id {
+            Some(fid) => !fdb::canvadoc_submission_folder_ids(pool, &[fid]).await?.is_empty(),
+            None => false,
+        };
+        let iwork = perm.ask(|p| p.feature_enabled(domain_root, "docviewer_enable_iwork_files")).await?;
+        canvas_serializers::attachment::is_canvadocable(att.content_type.as_deref(), for_sub, iwork)
+    };
+    let lock: Option<AttachmentLock> =
+        perm.ask(|p| p.facts.files.attachments.get(&att.id).and_then(|pa| p.attachment_locked_for(pa, None, true))).await?;
+    let locked = lock.is_some();
+    let mut redirect = None;
+    if !locked && inline_content && !canvadocable && !call.params.has("fd_cookie_set") {
+        let files_domain = perm.facts.accounts.get(&domain_root).and_then(|a| a.settings.str("files_domain"));
+        if let Some(h) = super::safe_domain::safer_domain(call, files_domain)? {
+            let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let return_url = format!("{}{fullpath}{}fd_cookie_set=1", call.origin, if query.is_empty() { "?" } else { "&" });
+            redirect = Some(
+                super::safe_domain::safe_domain_file_url(
+                    call,
+                    super::safe_domain::SafeUrl {
+                        att: &att,
+                        permission: Some(&["read"]),
+                        fallback: None,
+                        download: false,
+                        return_url: Some(return_url),
+                        relative: None,
+                        fullpath,
+                        host: &h,
+                        include_verifier: false,
+                    },
+                )
+                .await?,
+            );
+        }
+    }
+    Ok(Loaded::NoContext { att: Box::new(att), redirect })
 }
 
 async fn load(
@@ -422,19 +554,17 @@ async fn load(
         return Ok(Loaded::NotFound(Some((owner, cid))));
     };
     // nobody logged in: `@context = nil` unless the file is the user's
-    if owner == Owner::User
+    let no_context = owner == Owner::User
         && viewer.is_none()
-        && (att.context_type.as_deref() != Some("User") || att.context_id != Some(cid))
-    {
-        return Err(Fallback("files#show HTML with no context"));
-    }
+        && (att.context_type.as_deref() != Some("User") || att.context_id != Some(cid));
     if att.file_state.as_deref() == Some("deleted") {
+        if no_context {
+            return Ok(Loaded::DeletedNoContext { att: Box::new(att), owner: cid });
+        }
         return Ok(Loaded::Deleted { att: Box::new(att), cid });
     }
     let ct = att.content_type.as_deref().unwrap_or("");
-    let fname = att.filename.as_deref().unwrap_or("");
-    let inline_content =
-        ct.starts_with("text") || fname.ends_with(".html") || fname.ends_with(".htm") || fname.ends_with(".swf");
+    let inline_content = is_inline_content(&att);
     // the view embeds a Flash file from the files domain, inline or not
     let flash = ct == "application/x-shockwave-flash";
     // `%r{\Avideo/|audio/}`
@@ -447,13 +577,17 @@ async fn load(
     if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), call.params.get("location"), "read", domain_root, now).await? {
         // `authorized_action`'s `render_unauthorized_action`
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
-            ctx: Some((kind, cid)),
+            ctx: (!no_context).then_some((kind, cid)),
+            no_context,
             tab: Some("files"),
             robots_noindex: true,
             js_env_from_view: true,
             login_no_store: true,
             ..Default::default()
         }));
+    }
+    if no_context {
+        return no_context_view(call, &mut perm, att, fullpath, inline_content, canvadocs_on).await;
     }
     let canvadoc_url = if canvadocs_on {
         let for_sub = match att.folder_id {
@@ -1041,13 +1175,22 @@ pub(super) async fn bare_file_show_html(
     let now = call.ctx.clock.now_naive();
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     let can_read = check_attachment_access(pool, &mut perm, &att, me, call.params.get("verifier"), call.params.get("location"), "read", domain_root, now).await?;
+    // nobody logged in: `@context` stays nil
+    let no_context = if can_read && me.is_none() {
+        let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;
+        let inline = is_inline_content(&att);
+        Some(no_context_view(&call, &mut perm, att.clone(), &fullpath, inline, canvadocs_on).await?)
+    } else {
+        None
+    };
+    let module_item = call.params.has("module_item_id");
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
-    if can_read {
-        if let Some(me) = me {
-            return show_page_in_opts(req, Owner::User, me.to_string(), raw_id, true, &headers).await;
-        }
-        return Err(Fallback("files#show bare HTML outside the viewer's files"));
+    if let Some(Loaded::NoContext { att, redirect }) = no_context {
+        return no_context_response(&req.ctx, &att, redirect, module_item).await;
+    }
+    if can_read && let Some(me) = me {
+        return show_page_in_opts(req, Owner::User, me.to_string(), raw_id, true, &headers).await;
     }
     if me.is_none() {
         let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
@@ -1073,6 +1216,9 @@ pub(super) enum DeletedIn {
     User(i64),
     /// `/files/:id`, logged out.
     Nothing,
+    /// `@context` set to nil after `get_context` loaded this user (another
+    /// user's files, nobody logged in): no context, but the user's crumb.
+    NothingUnderUser(i64),
 }
 
 /// `files#show` on a deleted file (no `jwt_resource_match`): someone other
@@ -1100,13 +1246,17 @@ pub(super) async fn deleted_file_as(
 ) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    let (ctx, crumb_user) = match ctx {
+        DeletedIn::NothingUnderUser(uid) => (DeletedIn::Nothing, Some(uid)),
+        c => (c, None),
+    };
     // `named_context_url(@context, :context_files_url)`
     let files_path = match ctx {
         DeletedIn::Course(cid) => Some(format!("/courses/{cid}/files")),
         DeletedIn::Group(gid) => Some(format!("/groups/{gid}/files")),
         DeletedIn::Account(aid) => Some(format!("/accounts/{aid}/files")),
         DeletedIn::User(uid) => Some(format!("/users/{uid}/files")),
-        DeletedIn::Nothing => None,
+        DeletedIn::Nothing | DeletedIn::NothingUnderUser(_) => None,
     };
     req.ctx.localized = true;
     let req = &*req;
@@ -1115,6 +1265,34 @@ pub(super) async fn deleted_file_as(
         None => Shell::load_anonymous(req).await?,
     };
     let l = shell.locale.as_str();
+    // `@context` nil with the uploader logged in: `named_context_url(nil, ...)`
+    // raises unless the answer is the blank image or JSON
+    if let (Some(me), DeletedIn::Nothing) = (me, ctx)
+        && att.user_id == Some(me)
+        && !image_preview
+        && !json
+    {
+        crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
+            no_context: true,
+            tab: Some("files"),
+            robots_noindex: true,
+            ..Default::default()
+        });
+        crate::after_write::note_no_context();
+        // `flash[:notice]`, set before the raise, shows on the 500 page
+        let msg = crate::i18n::t(
+            l,
+            "files.notices.deleted",
+            "The file %{display_name} has been deleted",
+            &[("display_name", att.display_name.as_deref().unwrap_or(""))],
+        );
+        crate::after_write::note_page(Page { flash_now: vec![("notice", msg)], ..Page::default() });
+        return Err(Fallback::raised("NoMethodError", "undefined method 'url_context_class' for class NilClass".into()));
+    }
+    let files_path = match (ctx, me) {
+        (DeletedIn::Nothing, Some(_)) if att.user_id == me => Some(String::new()),
+        _ => files_path,
+    };
     if let (Some(me), Some(path)) = (me, &files_path)
         && att.user_id == Some(me)
     {
@@ -1197,7 +1375,20 @@ pub(super) async fn deleted_file_as(
         }
         DeletedIn::User(_) => return Err(Fallback("files#show deleted file in another user's files")),
         // no `@context`: `@skip_crumb`
-        DeletedIn::Nothing => Page { active_tab: Some("files".into()), js_env_from_view: true, ..Page::default() },
+        DeletedIn::Nothing => {
+            // `get_context`'s `add_crumb(@context.short_name, nil) if request.format.html?`
+            let html = crate::api::format::request_formats(headers, crate::api::format::Format::None).first() == Some(&"html");
+            let crumbs = match crumb_user.filter(|_| html) {
+                Some(uid) => {
+                    let pool = req.ctx.app.db.default_pool();
+                    let name = canvas_db::users_rows::context_user_name(pool, uid).await?.map(|(n, _)| n).unwrap_or_default();
+                    vec![Crumb::text(name)]
+                }
+                None => Vec::new(),
+            };
+            Page { crumbs, active_tab: Some("files".into()), js_env_from_view: true, ..Page::default() }
+        }
+        DeletedIn::NothingUnderUser(_) => unreachable!("mapped to Nothing above"),
     };
     let msg = crate::i18n::t(l, "files.could_not_find_file", "This file has been deleted", &[]);
     let mut res = crate::page::error_pages::render_404_message_with(req, &shell, headers, p, Some(&msg)).await?;

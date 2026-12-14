@@ -66,10 +66,6 @@ pub(super) async fn reorder(
         return super::web_refuse(&call, wants_json, crate::page::error_pages::ErrorAt::new(ctx_type, cid, None));
     }
     let sub_folders = rdb::has_active_sub_folders(pool, folder.id).await?;
-    // the error page's layout covers the viewer's own user context only
-    if sub_folders && !xhr && ctx_type == "User" && cid != me {
-        return Err(Fallback("files#reorder error page in another user's files"));
-    }
     if sub_folders {
         let order: Vec<String> = call.params.get("folder_order").unwrap_or("").split(',').map(str::to_string).collect();
         canvas_db::fuc_tail3_rows::folders_update_order(pool, folder.id, &order).await?;
@@ -160,6 +156,26 @@ async fn reorder_raise(
         let mut p = match ctx_type {
             "Course" => CourseShell::load(&req, &shell, cid, &[]).await?.page(Page::default()),
             "Group" => GroupShell::load(&req, &shell, cid, &[]).await?.page(Page::default()),
+            "User" if cid != shell.user.id => {
+                // another user's `@context`: `current_context` when the viewer
+                // may read them, and their time zone
+                let pool = req.ctx.app.db.default_pool();
+                let user = canvas_db::users::profile(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+                let mut p = Page { context_asset: Some(format!("user_{cid}")), context_in_env: true, ..Page::default() };
+                if super::show_html::viewer_reads_user(&req.ctx, shell.user.id, cid).await? {
+                    p.user_current_context = Some(serde_json::json!({
+                        "id": cid.to_string(),
+                        "name": user.name,
+                        "type": "User",
+                        "url": format!("{}/users/{cid}", shell.base_url),
+                    }));
+                }
+                if let Some(z) = user.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
+                    crate::page::layout::preflight_zone(&z.iana)?;
+                    p.env.insert("CONTEXT_TIMEZONE".into(), serde_json::json!(z.iana));
+                }
+                p
+            }
             _ => {
                 let at = crate::page::error_pages::ErrorAt { ctx: Some((ctx_type, cid)), ..Default::default() };
                 let layout = crate::page::error_pages::context_layout(&req, &shell, &parts.headers, at).await?;

@@ -31,6 +31,7 @@ mod inline_view;
 mod verifier;
 mod quiz_access;
 mod media_objects;
+mod kaltura;
 pub(crate) use media_objects::kaltura_config;
 mod media_player;
 mod media_tracks;
@@ -5644,6 +5645,9 @@ async fn file_download_action(
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
 
+    // `params[:preview]`, or the `preview` route's `:preview => "1"` default
+    let preview_param = call.params.get("preview").is_some_and(|s| !s.is_empty())
+        || (file_path.is_none() && fullpath.split('?').next().is_some_and(|p| p.ends_with("/preview")));
     let mut ctx_kind = ctx_spec.as_ref().map(|(k, _)| *k);
     let mut ctx_spec_parsed: Option<(&'static str, i64)> = None;
     let att = match ctx_spec {
@@ -5663,6 +5667,18 @@ async fn file_download_action(
                     }));
                 }
             }
+        }
+        // `@context` nil (no `get_context` branch matched): `Attachment.find`
+        Some(("Nil", _)) => {
+            let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback::NOT_FOUND)?)?;
+            fdb::attachment_by_id(pool, id).await?.ok_or_else(|| {
+                Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                    no_context: true,
+                    tab: Some("files"),
+                    robots_noindex: true,
+                    ..Default::default()
+                })
+            })?
         }
         Some((kind, cid)) => {
             let rctx = match resolve_context(&call, kind, &cid).await? {
@@ -5822,10 +5838,11 @@ async fn file_download_action(
             Some(("Account", id)) => DeletedIn::Account(id),
             Some(("User", id)) => DeletedIn::User(id),
             Some(_) => return Err(Fallback("files#show deleted file in an assessment question")),
+            None if ctx_kind == Some("Nil") => DeletedIn::Nothing,
             // bare `/files/:id`: `get_context` makes the viewer the context
             None => me.map_or(DeletedIn::Nothing, DeletedIn::User),
         };
-        let image_preview = call.params.get("preview").is_some_and(|v| !v.is_empty())
+        let image_preview = preview_param
             && canvas_serializers::attachment::mime_class(att.content_type.as_deref()) == "image";
         let mut res = Response::new(Body::empty());
         res.extensions_mut().insert(DeletedDownload { ctx, att_id: att.id, image_preview });
@@ -5922,7 +5939,7 @@ async fn file_download_action(
         false
     };
 
-    let is_preview = call.params.get("preview").is_some_and(|s| !s.is_empty());
+    let is_preview = preview_param;
     let log_course_access = !is_preview
         && viewer.is_some()
         && matches!(ctx_spec_parsed, Some(("Course", _)))

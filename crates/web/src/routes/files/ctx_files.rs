@@ -315,10 +315,16 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
         let k = kv.split('=').next().unwrap_or("");
         k == "download" || k == "preview"
     });
+    // `@context` nil: the inline ping and JSON preview, as on `/files/:id`
+    // but with no implicit viewer context
+    if question_id.is_none() && !download && (mode == Show::Inline || super::inline_view::handles(&req)) {
+        return super::inline_view::dispatch_nil(app, req, raw_file).await;
+    }
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
     let (parts, body) = req.into_parts();
     let again = parts.clone();
+    let again_parts = parts.clone();
     let mut res = api::serve(app.clone(), Request::from_parts(parts, body), move |call| async move {
         let mut ctx_spec: Option<(&'static str, String)> = None;
         if let Some(raw) = question_id {
@@ -332,21 +338,10 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
                 ctx_spec = Some(("AssessmentQuestion", raw));
             }
         } else if mode == Show::Inline || !download {
-            return Err(Fallback("files#show page with no context"));
+            return super::show_html::no_context_show(call, &again_parts, &raw_file, &fullpath).await;
         }
-        if ctx_spec.is_none()
-            && let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id)
-        {
-            let id = parse_numeric_id(&raw_file)?;
-            let pool = call.ctx.app.db.default_pool();
-            if let Some(att) = fdb::attachment_by_id(pool, id).await? {
-                if att.context_type.as_deref() == Some("User") && att.context_id == Some(me) {
-                    return Err(Fallback("files#show viewer's own file with no context"));
-                }
-                if att.file_state.as_deref() == Some("deleted") {
-                    return Err(Fallback("files#show deleted file with no context"));
-                }
-            }
+        if ctx_spec.is_none() && call.ctx.login.is_some() {
+            ctx_spec = Some(("Nil", String::new()));
         }
         file_download_action(call, ctx_spec, Some(raw_file), fullpath, None).await
     })
