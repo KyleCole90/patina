@@ -143,7 +143,7 @@ fn rule_blocks(block: &str) -> Vec<(String, String)> {
 }
 
 static IMPORTANT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[\t\n\x0B\x0C\r ]*!important(?-u:\b)[\t\n\x0B\x0C\r ]*").unwrap()
+    Regex::new(r"(?i)[\t\n\x0B\x0C\r ]*!important\b[\t\n\x0B\x0C\r ]*").unwrap()
 });
 
 impl RuleSet {
@@ -260,7 +260,7 @@ static GRADIENT_FN: LazyLock<Regex> =
 static REPEATING_FN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"repeating-(?:linear|radial)-gradient\([^)]+\)").unwrap());
 static HEX_IN_BACKGROUND: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"#([0-9a-fA-F]{3,6})(?-u:\b)").unwrap());
+    LazyLock::new(|| Regex::new(r"#([0-9a-fA-F]{3,6})\b").unwrap());
 
 pub(crate) fn color(style: &str, property: &str) -> Result<Option<String>, Unsupported> {
     let Some(set) = RuleSet::parse(style).map_err(|_| crate::RAISED)? else {
@@ -390,6 +390,35 @@ fn ruby_to_f(s: &str) -> Result<f64, Unsupported> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn css_corpus_matches_ruby() {
+        // recorded from Ruby by rust/scripts/w25-discussions/css_corpus.rb
+        let corpus = include_str!("../tests/fixtures/css_corpus.jsonl");
+        let mut bad = Vec::new();
+        for line in corpus.lines() {
+            let d: serde_json::Value = serde_json::from_str(line).unwrap();
+            let style = d["style"].as_str().unwrap();
+            let checks = [
+                ("font_size", font_size(style).map(|v| serde_json::json!(v))),
+                ("font_weight", font_weight(style).map(|v| serde_json::json!(v))),
+                ("color", color(style, "color").map(|v| serde_json::json!(v))),
+                ("background", color(style, "background").map(|v| serde_json::json!(v))),
+                ("bg_color", background_color(style).map(|v| serde_json::json!(v))),
+            ];
+            for (k, got) in checks {
+                let want = &d[k];
+                let same = match &got {
+                    Ok(v) => v == want,
+                    Err(_) => want.get("raise").is_some(),
+                };
+                if !same {
+                    bad.push(format!("{style:?} {k}: ruby {want} rust {:?}", got.map_err(|u| u.0)));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad[..bad.len().min(30)].join("\n"));
+    }
 
     #[test]
     fn to_f_matches_ruby() {
