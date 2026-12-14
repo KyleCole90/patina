@@ -10,6 +10,7 @@ members = [
     "crates/server",
     "crates/web",
     "crates/a11y",
+    "crates/xmlsec",
 ]
 
 [workspace.package]
