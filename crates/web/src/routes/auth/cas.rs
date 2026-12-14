@@ -280,11 +280,20 @@ async fn new_action_inner(
     let attempt =
         tokio::time::timeout(Duration::from_secs_f64(timeout), tokio::net::TcpStream::connect((host_name.as_str(), port))).await;
     match attempt {
-        Ok(Ok(_open)) => return Err(Fallback("cas ticket validation (server reachable)")),
+        Ok(Ok(_open)) => {
+            // what the port can't answer goes to Rails before the ticket is spent
+            let settings: serde_json::Value = serde_json::from_str(&aac.settings).unwrap_or_default();
+            if aac.jit_provisioning || settings.get("federated_attributes").is_some_and(|f| f.as_object().is_none_or(|o| !o.is_empty())) {
+                return Err(Fallback("cas jit provisioning or federated attributes"));
+            }
+            let url = format!("{base}/proxyValidate?service={service}&ticket={}", cgi_escape(ticket));
+            if let Some(user) = validate(&url, timeout).await? {
+                return log_in(ctx, parts, origin, root, &aac, ticket, user).await;
+            }
+        }
         Err(_) => return Err(Fallback("cas ticket validation timeout")),
         Ok(Err(e)) => tracing::warn!(ticket, "Failed to validate CAS ticket: {e}"),
     }
-    let _ = ticket;
     let name = root.and_then(|r| r.name).unwrap_or_default();
     let key = &ctx.app.cookie_key;
     let now = ctx.clock.now().timestamp();
@@ -305,7 +314,102 @@ async fn new_action_inner(
     );
     let mut res = redirect::found(&format!("{origin}/login"));
     res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
-    Ok(res)
+    Ok(super::login_redirect::cache_buster(false, res))
+}
+
+/// `client.validate_service_ticket(st)` and `st.is_valid?`: the user a
+/// valid ticket names (`None` inside for no `cas:user`), or `None` for
+/// every answer Rails turns into the "problem logging in" flash (an error
+/// status, a rejected ticket, a timeout). A response rubycas can't read
+/// raises `CASClient::BadResponseException`, an `Exception` the
+/// controller's `rescue => e` doesn't catch: Rails' 500.
+async fn validate(url: &str, timeout: f64) -> Result<Option<Option<String>>, Fallback> {
+    const BAD: &str = "CASClient::BadResponseException";
+    let headers = [("Accept-Encoding", "gzip;q=1.0,deflate;q=0.6,identity;q=0.3"), ("Accept", "*/*"), ("User-Agent", "Ruby")];
+    let Ok(res) = crate::canvas_http::send_with_headers("GET", url, &headers, b"", Duration::from_secs_f64(timeout)).await else {
+        return Ok(None);
+    };
+    if !(200..300).contains(&res.status) && res.status != 422 {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&res.body).into_owned();
+    if text.trim().is_empty() {
+        return Err(Fallback::raised(BAD, "CAS response is empty/blank.".into()));
+    }
+    // CAS 1.0: `/^(yes|no)\n(.*?)\n$/m`
+    static V1: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?ms)^(yes|no)\n(.*?)\n$").expect("CAS 1.0 pattern"));
+    if let Some(c) = V1.captures(&text) {
+        return Ok((&c[1] == "yes").then(|| Some(c[2].to_string())));
+    }
+    let inspect = crate::api::raised::ruby_inspect_str(&text);
+    let doc = match roxmltree::Document::parse(&text) {
+        Ok(d) => d,
+        Err(e) => return Err(Fallback::raised(BAD, format!("MALFORMED CAS RESPONSE:\n{inspect}\n\nEXCEPTION:\n{e}"))),
+    };
+    let root = doc.root_element();
+    let cas = root.lookup_namespace_uri(Some("cas"));
+    let is_cas = |n: &roxmltree::Node, name: &str| n.tag_name().name() == name && n.tag_name().namespace() == cas;
+    if !is_cas(&root, "serviceResponse") {
+        let msg = format!("This does not appear to be a valid CAS response (missing cas:serviceResponse root element)!\nXML DOC:\n{}", text.trim_end());
+        return Err(Fallback::raised(BAD, msg));
+    }
+    // a `NoMethodError` on a missing text, or the `NameError` of the
+    // `else` branch's undefined `doc`, is rescued: the flash
+    let Some(first) = root.children().find(|n| n.is_element()) else {
+        return Ok(None);
+    };
+    if first.tag_name().name() != "authenticationSuccess" {
+        return Ok(None);
+    }
+    match first.children().find(|n| n.is_element() && is_cas(n, "user")) {
+        None => Ok(Some(None)),
+        Some(u) => Ok(u.text().map(|t| Some(t.trim().to_string()))),
+    }
+}
+
+/// `find_pseudonym(st)`: the ticket's user among the root's pseudonyms
+/// (this provider's or none's), then `successful_login`.
+async fn log_in(
+    ctx: Ctx,
+    parts: Parts,
+    origin: String,
+    root: Option<db::AuthAccountRow>,
+    aac: &db::AuthProviderRow,
+    ticket: &str,
+    user: Option<String>,
+) -> Outcome {
+    let pool = ctx.app.db.default_pool();
+    let key = &ctx.app.cookie_key;
+    let now = ctx.clock.now();
+    let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now.timestamp(), ctx.session_expire_after);
+    sess.reset_saving_keys(super::oidc::LOGIN_SAVED_SESSION_KEYS);
+    let unique_id = user.unwrap_or_default();
+    let Some((ps, user)) = super::oidc_login::find_login(pool, ctx.domain_root_account.id, aac.id, true, &unique_id).await? else {
+        let msg = format!("Canvas doesn't have an account for user: {unique_id}");
+        return super::oidc_login::unknown_user_url(&ctx, sess, &origin, root.as_ref(), &msg);
+    };
+    super::oidc_login::start_session(&ctx, &parts, &mut sess, ps.clone(), &user).await?;
+    sess.set_str("cas_session", ticket);
+    sess.set_i64("login_aac", aac.id);
+    // `pseudonym.infer_auth_provider(aac)` saves only an unchanged
+    // pseudonym, and the login just changed it: nothing is written
+    super::login_success::successful_login(super::login_success::Success {
+        ctx: &ctx,
+        parts: &parts,
+        origin: &origin,
+        is_json: false,
+        sess,
+        user: &user,
+        pseudonym_id: ps.id,
+        pseudonym_account_id: ps.account_id,
+        login_aac_id: aac.id,
+        root_row: root.as_ref(),
+        otp_passed: false,
+        cookies: Vec::new(),
+        json_pseudonym: serde_json::Value::Null,
+    })
+    .await
 }
 
 #[cfg(test)]

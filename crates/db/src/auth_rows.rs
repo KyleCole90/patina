@@ -735,7 +735,7 @@ pub struct AuthPseudonymRow {
     pub authentication_provider_type: Option<String>,
 }
 
-const PSEUDONYM_SELECT: &str =
+pub(crate) const PSEUDONYM_SELECT: &str =
     "SELECT p.id, p.user_id, p.account_id, p.workflow_state, p.unique_id, p.unique_id_normalized,
             p.crypted_password, p.password_salt, p.persistence_token, p.single_access_token,
             p.perishable_token, p.login_count, p.failed_login_count, p.last_request_at,

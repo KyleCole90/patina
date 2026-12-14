@@ -130,7 +130,7 @@ pub async fn load_user(
                 None => Some(token_login(app, pool, clock, root, &tok, req).await?),
             },
         },
-        None => session_login(pool, clock, root, session, req.test_pseudonym, req.allow_voided).await?,
+        None => session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym, req.allow_voided).await?,
     };
     finish_session_login(app, clock, root, session, req, login).await
 }
@@ -408,6 +408,7 @@ async fn authorized_for_account(
 
 async fn session_login(
     pool: &PgPool,
+    test_mode: bool,
     clock: &Clock,
     root: &Account,
     session: Option<&Session>,
@@ -442,8 +443,17 @@ async fn session_login(
         return Ok(None);
     };
     if let Some(session) = session {
-        if session.external_login {
-            return Err(CtxError::Unsupported("CAS and OIDC session expiry"));
+        // a CAS or OIDC single logout voids the session (`invalidate_session`,
+        // not ported); the reads are `failsafe: nil`
+        match &session.slo_keys {
+            None => return Err(CtxError::Unsupported("CAS and OIDC session expiry")),
+            Some(keys) if !keys.is_empty() => {
+                let mut redis = crate::routes::auth::redis_client::RedisClient::connect(test_mode).ok();
+                if keys.iter().any(|k| redis.as_mut().is_some_and(|r| r.get(k).ok().flatten().is_some())) {
+                    return Err(CtxError::Unsupported("CAS and OIDC single logout"));
+                }
+            }
+            Some(_) => {}
         }
         // a session refreshed before the user's last explicit logout is void
         // (`invalidate_session`): the cookie's whole seconds against the

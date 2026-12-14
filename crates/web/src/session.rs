@@ -163,8 +163,10 @@ pub struct Session {
     /// `user_id`, the logged-in user's global id `load_user` stores for
     /// the request throttle.
     pub user_id: Option<String>,
-    /// CAS or OIDC logins, whose expiry checks are not ported.
-    pub external_login: bool,
+    /// The Redis keys a CAS or OIDC single logout sets to void this session
+    /// (`cas_ticket_expired?`, `Pseudonym.oidc_session_expired?`); `None`
+    /// for a session value this doesn't read as Rails does.
+    pub slo_keys: Option<Vec<String>>,
     /// `pending_otp`: mid multi-factor login (`check_pending_otp`).
     pub pending_otp: bool,
     /// Keys a page can't be rendered without: `brand_config` (theme editor
@@ -459,8 +461,7 @@ pub fn read_with_expiry(
         persistence_token,
         become_user_id: get("become_user_id").and_then(id_text),
         user_id: get("user_id").and_then(id_text),
-        external_login: get("cas_session").is_some_and(|v| *v != Value::Nil)
-            || get("oidc_id_token_iss").is_some_and(|v| *v != Value::Nil),
+        slo_keys: slo_keys(&get),
         pending_otp: get("pending_otp").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         unported_page_state: ["brand_config", "flash", "microfrontend_overrides", "require_terms", "used_remember_me_token"]
             .iter()
@@ -1023,4 +1024,36 @@ mod tests {
             expire_after()
         );
     }
+}
+
+/// `session[:cas_session]`'s `cas_session_slo:<ticket>` and the OIDC
+/// `oidc_session_slo/<sha512>` keys for `iss` with `sub` and `sid`.
+fn slo_keys<'a>(get: &dyn Fn(&str) -> Option<&'a Value>) -> Option<Vec<String>> {
+    use sha2::Digest;
+    // `to_param` of a String or Integer; anything else isn't read here
+    let param = |name: &str| -> Option<Option<String>> {
+        match get(name) {
+            None | Some(Value::Nil) | Some(Value::Bool(false)) => Some(None),
+            Some(Value::Str(s)) => String::from_utf8(s.bytes.clone()).ok().map(Some),
+            Some(v) => v.as_i64().map(|n| Some(n.to_string())),
+        }
+    };
+    let mut keys = Vec::new();
+    if let Some(ticket) = param("cas_session")? {
+        keys.push(format!("cas_session_slo:{ticket}"));
+    }
+    if let Some(iss) = param("oidc_id_token_iss")? {
+        let key = |kind: &str, v: &str| {
+            let digest = sha2::Sha512::digest(format!("{iss}/{kind}/{v}").as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            format!("oidc_session_slo/{hex}")
+        };
+        if let Some(sub) = param("oidc_id_token_sub")? {
+            keys.push(key("sub", &sub));
+        }
+        if let Some(sid) = param("oidc_id_token_sid")? {
+            keys.push(key("sid", &sid));
+        }
+    }
+    Some(keys)
 }

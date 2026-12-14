@@ -11,6 +11,19 @@ pub struct Config {
     pub port: u16,
     pub outgoing_address: Option<String>,
     pub delivery_method: String,
+    /// `default_name` (`HostUrl.outgoing_email_default_name`).
+    pub default_name: Option<String>,
+    /// `reply_to_addresses` (`IncomingMail::ReplyToAddress.address_pool`).
+    pub reply_to_addresses: Vec<String>,
+    /// SMTP `user_name`, `password` and `authentication`.
+    pub user_name: Option<String>,
+    pub password: Option<String>,
+    pub authentication: Option<String>,
+    /// `enable_starttls_auto` (Rails' smtp default true), `openssl_verify_mode`,
+    /// and `tls`/`ssl` (implicit TLS).
+    pub enable_starttls_auto: bool,
+    pub openssl_verify_mode: Option<String>,
+    pub tls: bool,
 }
 
 fn section_value<'a>(section: &'a yaml_rust2::Yaml, key: &str) -> Option<&'a yaml_rust2::Yaml> {
@@ -39,6 +52,18 @@ pub fn config() -> &'static Config {
             port: str_of("port").and_then(|p| p.parse().ok()).unwrap_or(25),
             outgoing_address: str_of("outgoing_address"),
             delivery_method: str_of("delivery_method").unwrap_or_else(|| "smtp".into()),
+            default_name: str_of("default_name"),
+            reply_to_addresses: match get("reply_to_addresses") {
+                Some(yaml_rust2::Yaml::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                Some(yaml_rust2::Yaml::String(s)) => vec![s],
+                _ => Vec::new(),
+            },
+            user_name: str_of("user_name"),
+            password: str_of("password"),
+            authentication: str_of("authentication"),
+            enable_starttls_auto: get("enable_starttls_auto").is_none_or(|v| !matches!(v, yaml_rust2::Yaml::Boolean(false) | yaml_rust2::Yaml::Null)),
+            openssl_verify_mode: str_of("openssl_verify_mode"),
+            tls: ["tls", "ssl"].iter().any(|k| get(k).is_some_and(|v| !matches!(v, yaml_rust2::Yaml::Boolean(false) | yaml_rust2::Yaml::Null))),
         }
     })
 }

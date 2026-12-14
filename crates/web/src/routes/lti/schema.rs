@@ -423,7 +423,7 @@ pub(super) fn ruby_s(v: &Value) -> String {
     }
 }
 
-fn ruby_inspect(v: &Value) -> String {
+pub(crate) fn ruby_inspect(v: &Value) -> String {
     match v {
         Value::Null => "nil".into(),
         Value::Bool(b) => b.to_string(),

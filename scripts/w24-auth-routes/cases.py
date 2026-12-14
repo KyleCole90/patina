@@ -577,3 +577,123 @@ def w24_batch(s):
 
 
 SETS["w24_batch"] = w24_batch
+
+
+def totp(secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", at=1796904000):
+    """ROTP's code at the frozen test clock (2026-12-10T12:00:00Z)."""
+    import base64, hashlib, hmac, struct
+    key = base64.b32decode(secret)
+    h = hmac.new(key, struct.pack(">Q", at // 30), hashlib.sha1).digest()
+    o = h[-1] & 15
+    return "%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7fffffff) % 1000000)
+
+
+def page_secret(body):
+    import re
+    m = re.search(r'otp-login__secret-key">([A-Z2-7]{32})<', body)
+    return totp(m.group(1)) if m else "nope"
+
+
+def w24_otp(s):
+    csrf = {"X-CSRF-Token": "@jar"}
+    li = lambda u, root="otpo": login(f"{u}@example.com", root=root)
+    verify = lambda code, **kw: {"otp_login[verification_code]": code, **kw}
+    post = lambda name, form, pre, **kw: Case(name, "/login/otp", method="POST", root=kw.pop("root", "otpo"), pre=pre, headers={**csrf, **kw.pop("headers", {})}, write=True, form=form, **kw)
+    app, cfg = li("otp.app"), li("otp.cfg", "otpr")
+    cfg_page = Case("cfg page", "/login/otp", root="otpr")
+    return [
+        Case("logged out /login/otp", "/login/otp", root="otpo"),
+        Case("logged out /login/otp.json", "/login/otp.json", root="otpo", accept=JSON),
+        Case("app page", "/login/otp", root="otpo", pre=[app], write=True),
+        Case("app json", "/login/otp.json", root="otpo", pre=[app], write=True, accept=JSON),
+        Case("app accept json", "/login/otp", root="otpo", pre=[app], write=True, accept=JSON),
+        post("app wrong code", verify("000000"), [app]),
+        post("app wrong code json", verify("000000"), [app], accept=JSON, headers=XHR),
+        post("app code", verify(totp()), [app]),
+        post("app code spaced json", verify(totp()[:3] + " " + totp()[3:]), [app], accept=JSON, headers=XHR),
+        post("app code remember", verify(totp(), **{"otp_login[remember_me]": "1"}), [app]),
+        post("app backup code", lambda s, _: verify(s["otp_backup"]), [app]),
+        post("app code reused", verify(totp()), [app, post("first", verify(totp()), [])]),
+        post("app no otp_login", {"x": "1"}, [app]),
+        post("app otp_login string", {"otp_login": "x"}, [app]),
+        Case("app remembered login", "/login/canvas", method="POST", root="otpo", write=True,
+             pre=[app, post("remember", verify(totp(), **{"otp_login[remember_me]": "1"}), []), Case("out", "/logout", method="DELETE", root="otpo", headers=csrf)],
+             form={"pseudonym_session[unique_id]": "otp.app@example.com", "pseudonym_session[password]": "password123"}),
+        Case("app pending xhr", "/courses", root="otpo", pre=[app], write=True, headers=XHR),
+        Case("app pending xhr with flash", "/courses", root="otpo", write=True, headers=XHR,
+             pre=[app, post("bad", verify("000000"), [])]),
+        Case("app pending xhr with flash, then page", "/login/otp", root="otpo", write=True,
+             pre=[app, post("bad", verify("000000"), []), Case("xhr", "/courses", root="otpo", headers=XHR)]),
+        Case("sms page", "/login/otp", root="otpo", pre=[li("otp.sms")], write=True),
+        Case("intl page", "/login/otp", root="otpo", pre=[li("otp.intl")], write=True),
+        Case("mail page", "/login/otp", root="otpo", pre=[li("otp.mail")], write=True),
+        Case("sms json", "/login/otp.json", root="otpo", pre=[li("otp.sms")], write=True, accept=JSON),
+        Case("cfg page", "/login/otp", root="otpr", pre=[cfg], write=True),
+        Case("cfg json", "/login/otp.json", root="otpr", pre=[cfg], write=True, accept=JSON),
+        Case("cfg page twice", "/login/otp", root="otpr", pre=[cfg, cfg_page], write=True),
+        post("cfg code", lambda s, body: verify(page_secret(body)), [cfg, cfg_page], root="otpr"),
+        post("cfg code json", lambda s, body: verify(page_secret(body)), [cfg, cfg_page], root="otpr", accept=JSON, headers=XHR),
+        post("cfg wrong code", verify("000000"), [cfg, cfg_page], root="otpr"),
+        Case("sms not configuring", "/login/otp/sms", method="POST", root="otpo", pre=[app], headers=csrf, write=True, form={"x": "1"}),
+        Case("sms configuring phone", "/login/otp/sms", method="POST", root="otpr", pre=[cfg, cfg_page], headers=csrf, write=True,
+             form={"otp_login[phone_number]": "(555) 222-3333"}),
+        Case("sms configuring blank phone", "/login/otp/sms", method="POST", root="otpr", pre=[cfg, cfg_page], headers=csrf, write=True,
+             form={"otp_login[phone_number]": "abc"}),
+        Case("sms configuring bad cc", "/login/otp/sms", method="POST", root="otpr", pre=[cfg, cfg_page], headers=csrf, write=True,
+             form={"otp_login[otp_communication_channel_id]": "999999"}),
+        Case("sms configuring nothing", "/login/otp/sms", method="POST", root="otpr", pre=[cfg, cfg_page], headers=csrf, write=True,
+             form={"x": "1"}),
+        Case("otp logged out post", "/login/otp", method="POST", root="otpo", write=True, form=verify("1")),
+    ]
+
+
+SETS["w24_otp"] = w24_otp
+
+
+def w24_oidc(s):
+    import re, urllib.parse
+
+    def callback(scenario, **extra):
+        def path(s, body):
+            m = re.search(r'^Location: (\S+)', body, re.M)
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(m.group(1)).query)) if m else {}
+            args = {"code": f"{scenario}~{q.get('nonce', '')}", "state": q.get("state", ""), **extra}
+            return "/login/oauth2/callback?" + urllib.parse.urlencode(args)
+        return path
+
+    def cb(name, scenario, root="oroot", **kw):
+        return Case(name, callback(scenario), root=root, write=True, pre=[Case("new", "/login/openid_connect", root=root)], **kw)
+
+    out = [cb(f"oidc {sc}", sc) for sc in [
+        "ok", "sid", "rd_login", "rd_ext", "unknown", "nosub", "upper", "mfa", "gone", "susp",
+        "badaud", "audarr", "audarr_bad", "badiss", "badnonce", "missing", "missing1", "none", "rs",
+        "badsig", "expired", "err400", "err500text", "empty", "text200", "notoken", "garbage", "noid"]]
+    out += [cb(f"oidc post {sc}", sc, root="proot") for sc in ["ok", "unknown", "nosub", "err400"]]
+    out += [cb(f"oidc userinfo {sc}", sc, root="uroot") for sc in ["ok", "uinfo_other", "uinfo_500"]]
+    out += [
+        Case("oidc ok then /courses", "/courses", root="oroot", pre=[Case("new", "/login/openid_connect", root="oroot"), Case("cb", callback("ok"), root="oroot")], write=True),
+        Case("oidc sid then /courses", "/courses", root="oroot", pre=[Case("new", "/login/openid_connect", root="oroot"), Case("cb", callback("sid"), root="oroot")], write=True),
+        Case("oidc unknown then /login", "/login", root="oroot", pre=[Case("new", "/login/openid_connect", root="oroot"), Case("cb", callback("unknown"), root="oroot")], write=True),
+        Case("oidc mfa then otp", "/login/otp", root="oroot", pre=[Case("new", "/login/openid_connect", root="oroot"), Case("cb", callback("mfa"), root="oroot")], write=True),
+    ]
+    return out
+
+
+SETS["w24_oidc"] = w24_oidc
+
+
+def w24_cas(s):
+    scenarios = ["ok", "spaced", "unattached", "other", "unknown", "gone", "nouser", "fail", "blank", "garbage",
+                 "noroot", "v1yes", "v1no", "err500", "s422", "s404"]
+    out = [Case(f"cas {sc}", f"/login/cas?ticket={sc}~1", root="croot", write=True) for sc in scenarios]
+    out += [
+        Case("cas by id ok", lambda s: f"/login/cas/{s['caac']}?ticket=ok~2", root="croot", write=True),
+        Case("cas ok then /courses", "/courses", root="croot", write=True, pre=[Case("cb", "/login/cas?ticket=ok~3", root="croot")]),
+        Case("cas unknown then /login", "/login", root="croot", write=True, pre=[Case("cb", "/login/cas?ticket=unknown~4", root="croot")]),
+        Case("cas fail then /login", "/login", root="croot", write=True, pre=[Case("cb", "/login/cas?ticket=fail~5", root="croot")]),
+        Case("cas refused", "/login/cas?ticket=ok~6", root="droot", write=True),
+    ]
+    return out
+
+
+SETS["w24_cas"] = w24_cas

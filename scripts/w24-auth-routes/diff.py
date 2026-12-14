@@ -56,7 +56,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 opener = urllib.request.build_opener(NoRedirect)
 
-def one(base, s, c, jar):
+def one(base, s, c, jar, prev=None):
     for k in getattr(c, "drop", []):
         jar.pop(k, None)
     h = {
@@ -82,9 +82,15 @@ def one(base, s, c, jar):
         data = json.dumps(c.json_body).encode()
         h["Content-Type"] = "application/json"
     elif c.form is not None:
-        data = urllib.parse.urlencode(c.form, doseq=True).encode()
+        # a callable form reads the previous step's body (a secret on a page)
+        form = c.form(s, prev or "") if callable(c.form) else c.form
+        data = urllib.parse.urlencode(form, doseq=True).encode()
         h["Content-Type"] = "application/x-www-form-urlencoded"
-    path = c.path(s) if callable(c.path) else c.path
+    # a two-argument path reads the previous step's body (a redirect's URL)
+    if callable(c.path):
+        path = c.path(s, prev or "") if c.path.__code__.co_argcount == 2 else c.path(s)
+    else:
+        path = c.path
     try:
         r = opener.open(urllib.request.Request(base + path, data=data, headers=h, method=c.method), timeout=120)
     except urllib.error.HTTPError as e:
@@ -102,9 +108,12 @@ def one(base, s, c, jar):
 
 def send(base, s, c):
     jar = {}
+    prev = None
     for step in c.pre:
-        one(base, s, step, jar)
-    return one(base, s, c, jar)
+        _, hd, body = one(base, s, step, jar, prev)
+        # the next step may read the body or a redirect's Location
+        prev = body + ("\nLocation: " + hd["location"] if "location" in hd else "")
+    return one(base, s, c, jar, prev)
 
 def norm_jwt_match(m):
     tok = m.group(1)
@@ -189,6 +198,9 @@ def norm(b):
         lines = b.splitlines()
         b = "\n".join([lines[0]] + sorted(lines[1:])) + "\n"
     b = re.sub(r'while\(1\);', '', b)
+    # a new OTP secret is random: its key and QR code
+    b = re.sub(r'(otp-login__secret-key">)[A-Z2-7]{32}<', r'\1SECRET<', b)
+    b = re.sub(r'data:image/png;base64,[A-Za-z0-9+/=\n]+', 'data:image/png;base64,QR', b)
     return re.sub(r'\s+', ' ', b).strip()
 
 def rows(sql):
@@ -240,9 +252,10 @@ def dump_tables(raw=None):
 
 # columns whose values are random per run (masked in the full DB diff)
 # rule 3: values random per run (tokens, salts, codes); rule 5: Ruby process facts
-MASK = {"request_context_id", "backtrace", "uuid", "pid", "hostname", "request_id", "lti_context_id",
+MASK = {"request_context_id", "lti_guid", "backtrace", "uuid", "pid", "hostname", "request_id", "lti_context_id",
         "crypted_password", "password_salt", "persistence_token", "single_access_token", "perishable_token",
-        "confirmation_code", "code", "lti_id", "anonymous_id"}
+        "confirmation_code", "code", "lti_id", "anonymous_id",
+        "otp_secret_key_enc", "otp_secret_key_salt"}
 
 # (table, column) Rails writes from the wall clock, not the frozen test clock
 # (`UserAccountAssociation` upserts use the database's now()), so two Rails

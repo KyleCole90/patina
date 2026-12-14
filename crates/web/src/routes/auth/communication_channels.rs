@@ -23,7 +23,7 @@ use crate::routes::auth::{
     resolve_user_id, strip_json_ext,
 };
 
-const MAX_CCS_PER_USER: i64 = 100;
+pub(super) const MAX_CCS_PER_USER: i64 = 100;
 
 pub async fn index(
     State(app): State<AppState>,

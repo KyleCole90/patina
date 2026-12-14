@@ -698,7 +698,7 @@ pub fn decode_canvas_jwt(token: &str, now: DateTime<Utc>, ignore_expiration: boo
     Err(last_err)
 }
 
-fn verify_canvas_jwt_timestamps(
+pub(crate) fn verify_canvas_jwt_timestamps(
     body: &Map<String, Value>,
     now_secs: i64,
     ignore_expiration: bool,

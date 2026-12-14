@@ -25,7 +25,9 @@ ring = "0.17"
 indexmap = "2"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2"
+qrcode = { version = "0.14", default-features = false }
 onig = { version = "6.5.3", default-features = false }
+crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "multi_template", "serde"] }
 regex = "1"
@@ -33,6 +35,7 @@ roxmltree = "0.20"
 rsa = { version = "0.9", features = ["sha2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.10"
 sha2 = "0.10"
 stringprep = "0.1"
 tokio = { version = "1", features = ["net", "time", "io-util", "rt"] }

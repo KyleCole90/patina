@@ -100,7 +100,7 @@ impl ServerCertVerifier for AcceptAny {
     }
 }
 
-fn tls() -> TlsConnector {
+pub(crate) fn tls() -> TlsConnector {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -364,7 +364,7 @@ async fn send(
 
 /// Net::HTTP requests to configured service endpoints use VERIFY_PEER.
 /// Keep this separate from CanvasHttp's certificate policy.
-fn verified_tls() -> TlsConnector {
+pub(crate) fn verified_tls() -> TlsConnector {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {

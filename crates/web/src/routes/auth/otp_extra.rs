@@ -1,6 +1,5 @@
 //! Medium-tier unregistered auth routes:
 //! - `DELETE /login/otp/cancel` (`Login::OtpController#cancel_otp`)
-//! - `POST   /login/otp/sms` (`Login::OtpController#send_via_sms`)
 //! - `DELETE /users/:user_id/mfa` (`Login::OtpController#destroy`)
 //! - `GET    /users/self/otps` (`OneTimePasswordsController#index`)
 //! - `DELETE /users/self/otps` (`OneTimePasswordsController#destroy_all`)
@@ -28,12 +27,12 @@ fn header_str<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
     h.get(n).and_then(|v| v.to_str().ok())
 }
 
-fn is_xhr(headers: &HeaderMap) -> bool {
+pub(super) fn is_xhr(headers: &HeaderMap) -> bool {
     header_str(headers, "x-requested-with")
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
 }
 
-fn wants_json(parts: &axum::http::request::Parts) -> bool {
+pub(super) fn wants_json(parts: &axum::http::request::Parts) -> bool {
     parts.uri.path().ends_with(".json")
         || is_xhr(&parts.headers)
         || header_str(&parts.headers, "accept")
@@ -41,7 +40,7 @@ fn wants_json(parts: &axum::http::request::Parts) -> bool {
 }
 
 /// `before_action :require_user` + `before_action :require_password_session`
-fn check_password_session(
+pub(super) fn check_password_session(
     ctx: &Ctx,
     parts: &axum::http::request::Parts,
     origin: &str,
@@ -97,7 +96,7 @@ fn check_password_session(
     None
 }
 
-fn attach_session_and_csrf(
+pub(super) fn attach_session_and_csrf(
     ctx: &Ctx,
     parts: &axum::http::request::Parts,
     res: &mut Response,
@@ -118,7 +117,7 @@ fn attach_session_and_csrf(
         .append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
 }
 
-fn check_csrf_for_write(
+pub(super) fn check_csrf_for_write(
     ctx: &Ctx,
     parts: &axum::http::request::Parts,
     params: &Params,
@@ -136,7 +135,7 @@ fn check_csrf_for_write(
 }
 
 /// Runs a `Login::OtpController` action (which skips `check_pending_otp`!).
-async fn run_otp_action<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+pub(super) async fn run_otp_action<F, Fut>(app: AppState, req: Request, handler: F) -> Response
 where
     F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
     Fut: std::future::Future<Output = Outcome>,
@@ -203,31 +202,6 @@ pub async fn cancel_otp(State(app): State<AppState>, req: Request) -> Response {
         );
         attach_session_and_csrf(&ctx, &parts, &mut res, Some(sess));
         Ok(super::login_redirect::cache_buster(is_xhr(&parts.headers), res))
-    })
-    .await
-}
-
-/// `POST /login/otp/sms` (`Login::OtpController#send_via_sms`).
-pub async fn send_via_sms(State(app): State<AppState>, req: Request) -> Response {
-    run_otp_action(app, req, |ctx, parts, params, origin| async move {
-        check_csrf_for_write(&ctx, &parts, &params)?;
-        if let Some(res) = check_password_session(&ctx, &parts, &origin) {
-            return Ok(res);
-        }
-        let key = &ctx.app.cookie_key;
-        let now_ts = ctx.clock.now().timestamp();
-        let sess = SessionHash::from_headers_with_expiry(
-            key,
-            &parts.headers,
-            now_ts,
-            ctx.session_expire_after,
-        );
-        let configuring = sess.get("pending_otp_secret_key").is_some();
-        if !configuring {
-            // Rails 8 removed `render text:`, raising ActionController::MissingExactTemplate / ArgumentError
-            return Err(Fallback("login/otp#send_via_sms not configuring"));
-        }
-        Err(Fallback("login/otp#send_via_sms configuring SMS send"))
     })
     .await
 }

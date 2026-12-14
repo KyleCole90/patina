@@ -19,7 +19,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use canvas_core::yaml::Value as Y;
 use canvas_db::auth_rows::{self as db, AuthProviderRow};
 use serde_json::{Map, Value};
 
@@ -32,7 +31,7 @@ use crate::routes::auth::redis_client::RedisClient;
 use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_str_array};
 use crate::routes::lti::crypto::{decode_canvas_jwt, sign_jwt_hs256};
 
-const LOGIN_SAVED_SESSION_KEYS: &[&str] = &[
+pub(super) const LOGIN_SAVED_SESSION_KEYS: &[&str] = &[
     "return_to",
     "oauth",
     "oauth2",
@@ -49,7 +48,7 @@ fn header<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
 
 
 /// `request.host_with_port`: the Host header without the scheme's default port.
-fn host_with_port(parts: &Parts) -> (String, String) {
+pub(super) fn host_with_port(parts: &Parts) -> (String, String) {
     let scheme = header(&parts.headers, "x-forwarded-proto").unwrap_or("http").to_string();
     let host = header(&parts.headers, "host").unwrap_or("localhost");
     let default = if scheme == "https" { ":443" } else { ":80" };
@@ -236,7 +235,7 @@ fn scope_for_options(aac: &AuthProviderRow) -> Result<String, Fallback> {
 /// URL or an absolute path outside `/login` becomes `session[:return_to]`.
 /// `Some(true)` when it set it; `None` for a URL this doesn't read as
 /// `URI.parse` does, or one only a pseudonym's account could match.
-fn set_return_to_from_provider(
+pub(super) fn set_return_to_from_provider(
     sess: &mut SessionHash,
     scheme: &str,
     host_with_port: &str,
@@ -404,13 +403,13 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String, 
 }
 
 /// A redirect from these controllers, with the session cookie.
-fn rails_redirect(ctx: &Ctx, url: &str, session_cookie: HeaderValue) -> Outcome {
+pub(super) fn rails_redirect(ctx: &Ctx, url: &str, session_cookie: HeaderValue) -> Outcome {
     super::login::cache_busted_redirect(ctx, url, Some(session_cookie))
 }
 
 /// The flash redirect every `validate_request` failure and the rescue answer
 /// with: `flash[:delegated_message]` and a redirect to `/login`.
-fn flash_redirect(ctx: &Ctx, mut sess: SessionHash, origin: &str, msg: &str) -> Outcome {
+pub(super) fn flash_redirect(ctx: &Ctx, mut sess: SessionHash, origin: &str, msg: &str) -> Outcome {
     let key = &ctx.app.cookie_key;
     sess.flash_keep_set("delegated_message", msg);
     rails_redirect(ctx, &format!("{origin}/login"), sess.to_set_cookie(key, ctx.clock.now().timestamp()))
@@ -418,7 +417,7 @@ fn flash_redirect(ctx: &Ctx, mut sess: SessionHash, origin: &str, msg: &str) -> 
 
 /// How `Net::HTTP` names the token endpoint it fails to reach: `host`,
 /// `port`, and the host as `connect(2)` reports it.
-struct TokenEndpoint {
+pub(super) struct TokenEndpoint {
     host: String,
     port: u16,
 }
@@ -426,7 +425,7 @@ struct TokenEndpoint {
 /// `OAuth2::Client#token_url` for the provider's `auth_base`: no URL means
 /// Faraday's default `oauth/token` with no site, a connection to no host.
 /// `None` for a URL whose host or port this doesn't read as Ruby does.
-fn token_endpoint(token_url: Option<&str>) -> Option<TokenEndpoint> {
+pub(super) fn token_endpoint(token_url: Option<&str>) -> Option<TokenEndpoint> {
     let Some(url) = token_url.filter(|u| !u.is_empty()) else {
         return Some(TokenEndpoint { host: String::new(), port: 80 });
     };
@@ -462,7 +461,7 @@ fn token_endpoint(token_url: Option<&str>) -> Option<TokenEndpoint> {
 
 /// `Net::HTTP#connect`'s failure, as Ruby words it, or `None` when the
 /// endpoint answered (or took too long) and the request belongs to Rails.
-async fn connect_failure(ep: &TokenEndpoint) -> Option<String> {
+pub(super) async fn connect_failure(ep: &TokenEndpoint) -> Option<String> {
     let target = if ep.host.is_empty() { "localhost" } else { ep.host.as_str() };
     let attempt = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((target, ep.port))).await;
     let err = match attempt {
@@ -608,17 +607,26 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
         return Err(Fallback("oidc timeout retries"));
     }
 
-    // `get_token`
-    let ep = token_endpoint(aac.auth_base.as_deref()).ok_or(Fallback("oidc token_url shape"))?;
-    let Some(message) = connect_failure(&ep).await else {
-        return Err(Fallback("oidc token exchange"));
-    };
-    let s = |v: &str| Y::Str(v.into());
-    let extra = vec![(s("type"), Y::Symbol("oauth_consumer".into())), (s("aac_id"), Y::Int(gid.into()))];
-    let account_id = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)? + aac.account_id;
-    crate::api::error_report::capture(&ctx, &parts, "OAuth2::ConnectionError", &message, extra, Some(account_id)).await?;
-    let name = root.and_then(|r| r.name).unwrap_or_default();
-    flash_redirect(&ctx, sess, &origin, &format!("There was a problem logging in at {name}")).map_err(Fallback::after_write)
+    let settings: Value = serde_json::from_str(&aac.settings).map_err(|_| Fallback("oidc settings json"))?;
+    if let Some(f) = super::oidc_login::unported(&aac, &settings) {
+        return Err(f);
+    }
+    let code = text("code")?.unwrap_or_default().to_string();
+    super::oidc_login::finish(
+        super::oidc_login::Callback {
+            ctx: &ctx,
+            parts: &parts,
+            origin: &origin,
+            sess,
+            aac: &aac,
+            gid,
+            nonce: nonce.unwrap_or_default().to_string(),
+            root,
+            code,
+        },
+        &settings,
+    )
+    .await
 }
 
 /// `GET /login/google/{id}` (`Login::GoogleController#new`).

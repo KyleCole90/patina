@@ -40,7 +40,7 @@ mod hashdiff;
 mod reg_services;
 mod registration_writes;
 mod registrations;
-mod schema;
+pub(crate) mod schema;
 mod update_requests;
 mod resource_links;
 mod return_pages;

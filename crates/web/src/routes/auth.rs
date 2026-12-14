@@ -26,8 +26,13 @@ mod login_pages;
 mod mobile_login;
 pub(crate) mod oauth2;
 mod oidc;
+mod oidc_login;
 pub(crate) mod otp;
 mod otp_extra;
+mod login_success;
+mod otp_mail;
+mod qr_png;
+pub(crate) mod totp;
 mod provider_debugging;
 mod providers;
 pub(crate) mod pseudonyms;
@@ -362,7 +367,7 @@ pub fn routes() -> Router<AppState> {
         )
         // ---- Medium-tier unregistered auth routes (OTP, CAS, OIDC/OAuth2, SAML IdP discovery, external observers) ----
         .route("/login/otp/cancel", ported(delete(otp_extra::cancel_otp)))
-        .route("/login/otp/sms", ported(post(otp_extra::send_via_sms)))
+        .route("/login/otp/sms", ported(post(otp::send_via_sms)))
         .route("/users/{user_id}/mfa", ported(delete(otp_extra::destroy_mfa)))
         .route(
             "/users/self/otps",
