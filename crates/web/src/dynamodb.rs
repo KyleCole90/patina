@@ -42,21 +42,26 @@ impl Client {
 }
 
 impl Client {
-    /// `Net::HTTP`'s message for a failed request, as the SDK re-raises it.
     fn networking_message(&self, e: &crate::canvas_http::HttpError) -> String {
-        use crate::canvas_http::HttpError;
-        let authority = self.endpoint.split_once("://").map_or(self.endpoint.as_str(), |(_, r)| r).split('/').next().unwrap_or_default();
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.to_string()),
-            None => (authority.to_string(), if self.endpoint.starts_with("https") { "443".into() } else { "80".into() }),
-        };
-        match e {
-            HttpError::Unresolvable => format!("Failed to open TCP connection to {host}:{port} (getaddrinfo(3): Name or service not known)"),
-            HttpError::Io(m) if m.contains("refused") => {
-                format!("Failed to open TCP connection to {host}:{port} (Connection refused - connect(2) for \"{host}\" port {port})")
-            }
-            other => format!("{other:?}"),
+        networking_message(&self.endpoint, e)
+    }
+}
+
+/// `Net::HTTP`'s message for a failed request to `endpoint`, as the AWS
+/// SDK re-raises it.
+pub(crate) fn networking_message(endpoint: &str, e: &crate::canvas_http::HttpError) -> String {
+    use crate::canvas_http::HttpError;
+    let authority = endpoint.split_once("://").map_or(endpoint, |(_, r)| r).split('/').next().unwrap_or_default();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.to_string()),
+        None => (authority.to_string(), if endpoint.starts_with("https") { "443".into() } else { "80".into() }),
+    };
+    match e {
+        HttpError::Unresolvable => format!("Failed to open TCP connection to {host}:{port} (getaddrinfo(3): Name or service not known)"),
+        HttpError::Io(m) if m.contains("refused") => {
+            format!("Failed to open TCP connection to {host}:{port} (Connection refused - connect(2) for \"{host}\" port {port})")
         }
+        other => format!("{other:?}"),
     }
 }
 

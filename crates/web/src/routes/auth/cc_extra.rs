@@ -742,53 +742,20 @@ pub(crate) async fn delete_platform_endpoint(
             message: "missing required parameter params[:endpoint_arn]".into(),
         }));
     };
-    let attrs = match super::sns::get_endpoint_attributes(creds, region, arn).await {
+    let after_write = |e: super::sns::SnsCallError| {
+        Fallback::after_write(crate::after_write::DynamicRubyError { class: e.class(), message: e.message() })
+    };
+    let client = super::sns::Client::new(creds, region).map_err(after_write)?;
+    let attrs = match client.get_endpoint_attributes(arn).await {
         Ok(a) => a,
         Err(super::sns::SnsCallError::Sns { code, .. }) if code == "NotFound" => return Ok(()),
-        Err(super::sns::SnsCallError::Sns { code, message }) => {
-            return Err(Fallback::after_write(crate::after_write::DynamicRubyError {
-                class: format!("Aws::SNS::Errors::{code}"),
-                message,
-            }));
-        }
-        Err(super::sns::SnsCallError::Network(message)) => {
-            return Err(Fallback::after_write(crate::after_write::RubyError {
-                class: "Seahorse::Client::NetworkingError",
-                message,
-            }));
-        }
-        Err(super::sns::SnsCallError::Unexpected(message)) => {
-            return Err(Fallback::after_write(crate::after_write::RubyError {
-                class: "Aws::SNS::Errors::ServiceError",
-                message,
-            }));
-        }
+        Err(e) => return Err(after_write(e)),
     };
     let global_at = crate::routes::speedgrader::common::global_id(pool, ep.access_token_id)
         .await
         .map_err(Fallback::after_write)?;
     if attrs.get("CustomUserData").is_some_and(|v| v == &global_at.to_string()) {
-        match super::sns::delete_endpoint(creds, region, arn).await {
-            Ok(()) => {}
-            Err(super::sns::SnsCallError::Sns { code, message }) => {
-                return Err(Fallback::after_write(crate::after_write::DynamicRubyError {
-                    class: format!("Aws::SNS::Errors::{code}"),
-                    message,
-                }));
-            }
-            Err(super::sns::SnsCallError::Network(message)) => {
-                return Err(Fallback::after_write(crate::after_write::RubyError {
-                    class: "Seahorse::Client::NetworkingError",
-                    message,
-                }));
-            }
-            Err(super::sns::SnsCallError::Unexpected(message)) => {
-                return Err(Fallback::after_write(crate::after_write::RubyError {
-                    class: "Aws::SNS::Errors::ServiceError",
-                    message,
-                }));
-            }
-        }
+        client.delete_endpoint(arn).await.map_err(after_write)?;
     }
     Ok(())
 }

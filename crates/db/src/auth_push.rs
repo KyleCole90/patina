@@ -20,7 +20,7 @@ pub async fn insert_endpoint(
     pool: &PgPool,
     access_token_id: i64,
     token: &str,
-    arn: &str,
+    arn: Option<&str>,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(

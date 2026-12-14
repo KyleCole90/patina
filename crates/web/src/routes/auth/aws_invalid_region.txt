@@ -1,0 +1,62 @@
+Invalid `:region` option was provided.
+
+* Not every service is available in every region.
+
+* Never suffix region names with availability zones.
+  Use "us-east-1", not "us-east-1a"
+
+Known AWS regions include (not specific to this service):
+
+af-south-1
+ap-east-1
+ap-east-2
+ap-northeast-1
+ap-northeast-2
+ap-northeast-3
+ap-south-1
+ap-south-2
+ap-southeast-1
+ap-southeast-2
+ap-southeast-3
+ap-southeast-4
+ap-southeast-5
+ap-southeast-6
+ap-southeast-7
+aws-global
+ca-central-1
+ca-west-1
+eu-central-1
+eu-central-2
+eu-north-1
+eu-south-1
+eu-south-2
+eu-west-1
+eu-west-2
+eu-west-3
+il-central-1
+me-central-1
+me-south-1
+mx-central-1
+sa-east-1
+us-east-1
+us-east-2
+us-west-1
+us-west-2
+aws-cn-global
+cn-north-1
+cn-northwest-1
+aws-us-gov-global
+us-gov-east-1
+us-gov-west-1
+aws-iso-global
+us-iso-east-1
+us-iso-west-1
+aws-iso-b-global
+us-isob-east-1
+us-isob-west-1
+aws-iso-e-global
+eu-isoe-west-1
+aws-iso-f-global
+us-isof-east-1
+us-isof-south-1
+eusc-de-east-1

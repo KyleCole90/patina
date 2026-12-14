@@ -38,17 +38,11 @@ pub async fn create_api(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
-    };
-    let raw = (parts.clone(), bytes.clone());
-    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    api::serve_json(app, req, move |call| create_action(call, Some(user_id), Some(raw))).await
+    api::serve_json(app, req, move |call| create_action(call, Some(user_id))).await
 }
 
 pub async fn create_web(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, move |call| create_action(call, None, None)).await
+    api::serve_json(app, req, move |call| create_action(call, None)).await
 }
 
 pub async fn destroy_by_id(
@@ -221,12 +215,7 @@ async fn index_action(call: Call, raw_user_id: String) -> Outcome {
     Ok(api::with_link(call.json(Value::Array(items)), &link))
 }
 
-/// `raw`: the request as sent, for the `ErrorReport` of a push channel.
-async fn create_action(
-    call: Call,
-    raw_user_id: Option<String>,
-    raw: Option<(axum::http::request::Parts, axum::body::Bytes)>,
-) -> Outcome {
+async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
     let actor_id = match reject_fake_student(&call).await {
         Ok(id) => id,
         Err(res) => return res,
@@ -424,7 +413,7 @@ async fn create_action(
     // `push_endpoint` may have saved an endpoint before the channel saves
     let pushed = push.is_some();
     if let Some((tok, sns_arn)) = push
-        && let Some(res) = push_endpoint(&call, tok, &sns_arn, cc_param.get("token").and_then(Param::text), raw).await?
+        && let Some(res) = push_endpoint(&call, tok, &sns_arn, cc_param.get("token").and_then(Param::text)).await?
     {
         return Ok(res);
     }
@@ -471,6 +460,7 @@ async fn create_action(
     let saved = match existing {
         // an active push channel saves with nothing changed: no write
         Some(cc) if cc.workflow_state == "active" && path_type == "push"
+            && cc.build_pseudonym_on_confirm == Some(build_pseudonym)
             && cc.root_account_ids.as_deref().unwrap_or_default() == root_account_ids.as_slice() => cc,
         Some(cc) => db::update_comm_channel_reactivate(
             pool,
@@ -798,79 +788,29 @@ fn account_setting_i64(settings_yaml: Option<&str>, key: &str) -> Option<i64> {
 }
 
 /// The push branch past the `sns_arn` check: `NotificationEndpoint.create!`
-/// unless the token already has one. Its `before_create` calls SNS through
-/// `DeveloperKey.sns(region:)`; that client is nil without `sns_creds`, so
-/// `create_platform_endpoint` raises `NoMethodError` before any row is
-/// written: a 500 with its `ErrorReport`. `None` means the endpoint exists
-/// and the channel is created next.
+/// unless the token already has one. A blank token fails validation (422);
+/// otherwise `before_create` registers the endpoint with SNS, and any SNS
+/// failure raises before the row is written. `None` means the endpoint
+/// exists and the channel is created next.
 async fn push_endpoint(
     call: &Call,
     tok: &canvas_db::access_tokens::AccessToken,
     sns_arn: &str,
     token: Option<&str>,
-    raw: Option<(axum::http::request::Parts, axum::body::Bytes)>,
 ) -> Result<Option<Response>, Fallback> {
-    let Some((parts, body)) = raw else {
-        return Err(Fallback("SNS push notification endpoint creation"));
-    };
-    let ct = parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !ct.starts_with("application/x-www-form-urlencoded") {
-        return Err(Fallback("SNS push notification endpoint creation"));
-    }
     let token = token.unwrap_or("");
     let pool = call.ctx.app.db.default_pool();
     if canvas_db::auth_push::endpoint_exists(pool, tok.id, token).await? {
         return Ok(None);
     }
-    if token.is_empty() {
-        return Err(Fallback("push channel without a token"));
+    if token.trim().is_empty() {
+        return Ok(Some(crate::api::error::record_invalid(call, &[("token", "can't be blank", "blank")])));
     }
-    let path_params = crate::api::error_report::route_path_parameters(&parts);
-    let path_params: Vec<(&str, &str)> = path_params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let meta = format!("at={};dk={};o=communication_channels;n=create;", tok.id, tok.developer_key_id);
-    let request_parameters = crate::api::error_report::inspect_form(&body);
-    let (class, message) = match super::sns::creds(call.ctx.app.test_mode)? {
-        None => ("NoMethodError".to_string(), "undefined method 'create_platform_endpoint' for nil".to_string()),
-        Some(creds) => {
-            let region = super::sns::arn_region(sns_arn).ok_or(Fallback("SNS ARN without a region"))?;
-            let global = crate::routes::speedgrader::common::global_id(pool, tok.id).await?;
-            // write-safety: SNS CreatePlatformEndpoint is idempotent for one token
-            match super::sns::create_platform_endpoint(&creds, region, sns_arn, token, &global.to_string()).await? {
-                super::sns::SnsResult::Arn(arn) => {
-                    canvas_db::auth_push::insert_endpoint(pool, tok.id, token, &arn, call.ctx.clock.now_naive())
-                        .await
-                        .map_err(Fallback::after_write)?;
-                    return Ok(None);
-                }
-                // write-safety-reset: the write above is in the other arm
-                // `Canvas::Errors.capture_exception`, then taking over the
-                // endpoint with `set_endpoint_attributes`: Rails does that
-                super::sns::SnsResult::Error { code, .. } if code == "InvalidParameter" => {
-                    return Err(Fallback("SNS endpoint exists with other attributes"));
-                }
-                super::sns::SnsResult::Error { code, message } => (format!("Aws::SNS::Errors::{code}"), message),
-            }
-        }
-    };
-    let path_params = crate::api::error_report::route_path_parameters(&parts);
-    let path_params: Vec<(&str, &str)> = path_params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let meta = format!("at={};dk={};o=communication_channels;n=create;", tok.id, tok.developer_key_id);
-    let raised = crate::api::error_report::Raised {
-        class: &class,
-        message: &message,
-        response_code: 500,
-        meta_headers: &meta,
-        path_parameters: &path_params,
-        request_parameters: &request_parameters,
-        json: true,
-    };
-    let rcid = crate::api::error_report::request_context_id();
-    let id = crate::api::error_report::log(&call.ctx, &parts, &raised, &rcid).await?;
-    Ok(Some(call.enc.render(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        json!({
-            "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }],
-            "error_report_id": id,
-        }),
-    )))
+    // the controller has no `get_context`: a raise reports no `@context`
+    crate::after_write::note_no_context();
+    let arn = super::sns::register_endpoint(&call.ctx, tok.id, sns_arn, token).await?;
+    canvas_db::auth_push::insert_endpoint(pool, tok.id, token, arn.as_deref(), call.ctx.clock.now_naive())
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(None)
 }
