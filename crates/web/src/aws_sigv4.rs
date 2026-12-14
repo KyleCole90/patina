@@ -41,18 +41,23 @@ pub(crate) fn sign_post(
     let canonical = format!("POST\n/\n\n{canonical_headers}\n{names}\n{payload_hash}");
     let scope = format!("{date}/{region}/{service}/aws4_request");
     let to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex(&Sha256::digest(canonical.as_bytes())));
-    let mut key = hmac(format!("AWS4{}", creds.secret_access_key).as_bytes(), date.as_bytes());
-    for part in [region, service, "aws4_request"] {
-        key = hmac(&key, part.as_bytes());
-    }
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={}",
         creds.access_key_id,
-        hex(&hmac(&key, to_sign.as_bytes()))
+        signature(&creds.secret_access_key, &date, region, service, &to_sign)
     );
     signed.retain(|(k, _)| k != "host");
     signed.push(("authorization".into(), auth));
     signed
+}
+
+/// Shared by request headers, presigned URLs and S3 form policies.
+pub(crate) fn signature(secret: &str, date: &str, region: &str, service: &str, data: &str) -> String {
+    let mut key = hmac(format!("AWS4{}", secret).as_bytes(), date.as_bytes());
+    for part in [region, service, "aws4_request"] {
+        key = hmac(&key, part.as_bytes());
+    }
+    hex(&hmac(&key, data.as_bytes()))
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {

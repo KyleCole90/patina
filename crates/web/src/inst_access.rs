@@ -67,6 +67,8 @@ pub enum MintError {
 /// Verified InstAccess token claims (`InstAccess::Token`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstAccessToken {
+    pub file_resource: Option<String>,
+    pub tenant_auth: Option<Value>,
     pub user_uuid: Option<String>,
     pub account_uuid: Option<String>,
     pub masquerading_user_uuid: Option<String>,
@@ -503,6 +505,8 @@ fn parse_with_config(cfg: Option<&InstAccessConfig>, raw: &str, now_unix: i64) -
     });
 
     ParseOutcome::Valid(InstAccessToken {
+        file_resource: str_claim("resource"),
+        tenant_auth: payload.get("tenant_auth").filter(|v| !v.is_null() && **v != Value::Bool(false)).cloned(),
         user_uuid: str_claim("sub"),
         account_uuid: str_claim("acct"),
         masquerading_user_uuid: str_claim("masq_sub"),
@@ -779,6 +783,8 @@ mod tests {
         assert_eq!(
             res,
             ParseOutcome::Valid(InstAccessToken {
+                file_resource: None,
+                tenant_auth: None,
                 user_uuid: Some("u-1".into()),
                 account_uuid: Some("a-1".into()),
                 masquerading_user_uuid: None,

@@ -55,12 +55,15 @@ class Service(BaseHTTPRequestHandler):
     def instfs(self, url, body, auth):
         if not url.path.startswith(("/files/", "/thumbnails/")):
             return self.reply(404)
-        token = parse_qs(url.query)["token"][0]
+        metadata = url.path.endswith("/metadata")
+        token = auth.removeprefix("Bearer ") if metadata else parse_qs(url.query)["token"][0]
         head, claims, sig = token.split(".")
         key = base64.b64decode(os.environ["INSTFS_SECRET"])
         mac = hmac.digest(key, f"{head}.{claims}".encode(), "sha512")
         if not hmac.compare_digest(mac, decode(sig)) or json.loads(decode(claims))["resource"] != url.path:
             return self.reply(403)
+        if metadata:
+            return self.reply(200, {"size": 12} if json.loads(decode(claims)).get("tenant_auth") else {})
         self.reply(200, b"file fixture", "application/octet-stream")
 
     def canvadocs(self, url, body, auth):
