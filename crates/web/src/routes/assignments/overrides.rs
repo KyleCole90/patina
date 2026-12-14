@@ -2000,21 +2000,7 @@ async fn destroy_action(
     };
 
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let before = override_attrs(pool, ov_id).await?;
-    let child_ids = canvas_db::checkpoint_writes::child_override_ids(pool, ov_id).await?;
-    let mut child_befores = Vec::with_capacity(child_ids.len());
-    for cid in child_ids {
-        child_befores.push((cid, override_attrs(pool, cid).await?));
-    }
-    store::destroy_child_overrides(pool, ov_id, now).await?;
-    const CHILD_DESTROY_LEAD: [&str; 5] = ["parent_override_id", "workflow_state", "assignment_version", "quiz_id", "title"];
-    for (cid, cbefore) in &child_befores {
-        version_override(pool, *cid, Some((cbefore, destroy_lead(&CHILD_DESTROY_LEAD, cbefore))), &zone, &[], now).await?;
-        canvas_db::checkpoint_writes::delete_override_smart_alert(pool, *cid).await?;
-    }
-    store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
-    version_override(pool, ov_id, Some((&before, destroy_lead(&DESTROY_LEAD, &before))), &zone, &[], now).await?;
-    canvas_db::checkpoint_writes::delete_override_smart_alert(pool, ov_id).await?;
+    destroy_override_rows(pool, ov_id, asg_id, &DESTROY_LEAD, &zone, now).await?;
     if !relock_mods.is_empty() {
         super::relock::apply(&call, course.id, &relock_mods, None, now)
             .await
@@ -2051,6 +2037,36 @@ async fn destroy_action(
     }
     // `find_assignment_override` preloaded the student ids before the destroy
     Ok(call.json(body))
+}
+
+/// `AssignmentOverride#destroy`'s rows: its child overrides, then the
+/// override and its students, each override versioned, and their smart
+/// alerts. `lead` is what the caller assigned before the save
+/// ([`DESTROY_LEAD`] here, [`RELOADED_DESTROY_LEAD`] from a model callback).
+pub(crate) async fn destroy_override_rows(
+    pool: &canvas_db::PgPool,
+    ov_id: i64,
+    asg_id: i64,
+    lead: &[&'static str],
+    zone: &CalTz,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let before = override_attrs(pool, ov_id).await?;
+    let child_ids = canvas_db::checkpoint_writes::child_override_ids(pool, ov_id).await?;
+    let mut child_befores = Vec::with_capacity(child_ids.len());
+    for cid in child_ids {
+        child_befores.push((cid, override_attrs(pool, cid).await?));
+    }
+    store::destroy_child_overrides(pool, ov_id, now).await?;
+    const CHILD_DESTROY_LEAD: [&str; 5] = ["parent_override_id", "workflow_state", "assignment_version", "quiz_id", "title"];
+    for (cid, cbefore) in &child_befores {
+        version_override(pool, *cid, Some((cbefore, destroy_lead(&CHILD_DESTROY_LEAD, cbefore))), zone, &[], now).await?;
+        canvas_db::checkpoint_writes::delete_override_smart_alert(pool, *cid).await?;
+    }
+    store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
+    version_override(pool, ov_id, Some((&before, destroy_lead(lead, &before))), zone, &[], now).await?;
+    canvas_db::checkpoint_writes::delete_override_smart_alert(pool, ov_id).await?;
+    Ok(())
 }
 
 async fn batch_edit_action(
@@ -3442,6 +3458,11 @@ pub(super) async fn write_override_versions(
 
 /// What `destroy` assigns before its save, in order.
 const DESTROY_LEAD: [&str; 6] = ["assignment_id", "set_type", "workflow_state", "assignment_version", "quiz_id", "title"];
+
+/// [`DESTROY_LEAD`] for an override a model callback loads and destroys
+/// (`destroy_if_empty_set`, `CoursePacing::RemoveOverridesService`), which
+/// reads neither `assignment_id` nor `set_type` first.
+pub(crate) const RELOADED_DESTROY_LEAD: [&str; 4] = ["workflow_state", "assignment_version", "quiz_id", "title"];
 
 /// `default_values`' `set_title_if_needed` on a destroy assigns `title` unless
 /// an ADHOC override (its students already gone) keeps the title it has.

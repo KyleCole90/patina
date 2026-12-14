@@ -2343,10 +2343,12 @@ pub async fn create_default_section(
     now: NaiveDateTime,
 ) -> Result<SectionRow, sqlx::Error> {
     let name = course.name.as_deref().unwrap_or("");
+    let mut tx = pool.begin().await?;
+    // a save outside SIS sticks `course_id` and `name`
     let inserted: Option<SectionRow> = sqlx::query_as(&format!(
         "INSERT INTO public.course_sections
-            (course_id, root_account_id, name, default_section, workflow_state, created_at, updated_at)
-         VALUES ($1, $2, $3, TRUE, 'active', $4, $4)
+            (course_id, root_account_id, name, default_section, workflow_state, stuck_sis_fields, created_at, updated_at)
+         VALUES ($1, $2, $3, TRUE, 'active', 'course_id,name', $4, $4)
          ON CONFLICT DO NOTHING
          RETURNING {SECTION_COLS}"
     ))
@@ -2354,11 +2356,17 @@ pub async fn create_default_section(
     .bind(course.root_account_id)
     .bind(name)
     .bind(now)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if let Some(sec) = inserted {
+        // `update_account_associations_if_changed`: the section joins the course's account chain
+        let chain = account_chain_ids(pool, course.account_id).await?;
+        let depths: Vec<(i64, i32)> = chain.iter().enumerate().map(|(i, &a)| (a, i as i32)).collect();
+        sync_section_account_associations(&mut tx, sec.id, course.id, course.root_account_id, &depths, now).await?;
+        tx.commit().await?;
         return Ok(sec);
     }
+    tx.commit().await?;
     default_section(pool, course.id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)
@@ -3270,19 +3278,57 @@ pub async fn group_section_commonality(
 }
 
 /// `AssignmentOverride#destroy_if_empty_set` after the user's override
-/// student goes: an ADHOC override with no other active student.
-pub async fn adhoc_override_left_empty(pool: &PgPool, override_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+/// student goes: an ADHOC override with no other active student, as its
+/// assignment id.
+pub async fn adhoc_override_left_empty(pool: &PgPool, override_id: i64, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT o.set_type = 'ADHOC' AND NOT EXISTS (
-           SELECT 1 FROM public.assignment_override_students s
-           WHERE s.assignment_override_id = o.id AND s.workflow_state <> 'deleted' AND s.user_id <> $2)
-         FROM public.assignment_overrides o WHERE o.id = $1",
+        "SELECT o.assignment_id FROM public.assignment_overrides o
+         WHERE o.id = $1 AND o.set_type = 'ADHOC' AND o.workflow_state = 'active' AND o.assignment_id IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM public.assignment_override_students s
+             WHERE s.assignment_override_id = o.id AND s.workflow_state <> 'deleted' AND s.user_id <> $2)",
     )
     .bind(override_id)
     .bind(user_id)
     .fetch_optional(pool)
     .await
-    .map(|v: Option<Option<bool>>| v.flatten().unwrap_or(false))
+    .map(Option::flatten)
+}
+
+/// `SubmissionLifecycleManager.recompute(assignment)`'s inputs: whether the
+/// assignment is active, its `only_visible_to_overrides`, and whether it has
+/// any submission.
+pub async fn override_destroy_recompute_inputs(pool: &PgPool, assignment_id: i64) -> Result<(bool, bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.workflow_state <> 'deleted', COALESCE(a.only_visible_to_overrides, FALSE),
+                EXISTS (SELECT 1 FROM public.submissions s WHERE s.assignment_id = a.id AND s.workflow_state <> 'deleted')
+         FROM public.assignments a WHERE a.id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+    .map(|r| r.unwrap_or((false, false, false)))
+}
+
+/// `remove_user_as_final_grader_immediately`'s `update!(final_grader_id: nil)`
+/// on one assignment, with the after_save touches of its group and course.
+pub async fn clear_final_grader(pool: &PgPool, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Option<i64>, i64)> = sqlx::query_as(
+        "UPDATE public.assignments SET final_grader_id = NULL, updated_at = $2 WHERE id = $1
+         RETURNING assignment_group_id, context_id",
+    )
+    .bind(assignment_id)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((group, course)) = row {
+        if let Some(g) = group {
+            sqlx::query("UPDATE public.assignment_groups SET updated_at = $2 WHERE id = $1").bind(g).bind(now).execute(&mut *tx).await?;
+        }
+        sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1").bind(course).bind(now).execute(&mut *tx).await?;
+    }
+    tx.commit().await
 }
 
 /// `copy_scores_from_existing_enrollment` when `need_to_copy_scores?`: the
@@ -3418,4 +3464,61 @@ pub async fn save_user_default_preferences(pool: &PgPool, user_id: i64) -> Resul
         .execute(pool)
         .await
         .map(drop)
+}
+
+/// `StudentEnrollment#restore_submissions_and_scores_now`: a deleted
+/// student enrollment restored as completed gets back its deleted
+/// submissions (state inferred as `SubmissionLifecycleManager` does) and its
+/// deleted course, assignment group and grading period scores. Both are
+/// `update_all`s: no `updated_at`.
+pub async fn restore_submissions_and_scores(
+    conn: &mut PgConnection,
+    course_id: i64,
+    user_id: i64,
+    enrollment_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.submissions s SET workflow_state = CASE
+           WHEN s.submission_type = 'online_quiz' AND s.quiz_submission_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM public.quiz_submissions qs WHERE qs.id = s.quiz_submission_id AND qs.workflow_state = 'pending_review'
+           ) THEN 'pending_review'
+           WHEN s.grade IS NOT NULL OR s.excused IS TRUE THEN 'graded'
+           WHEN s.submission_type = 'online_quiz' AND s.quiz_submission_id IS NOT NULL THEN 'pending_review'
+           WHEN s.submission_type IS NOT NULL AND s.submitted_at IS NOT NULL THEN 'submitted'
+           ELSE 'unsubmitted' END
+         FROM public.assignments a
+         WHERE a.id = s.assignment_id AND a.context_id = $1 AND a.workflow_state <> 'deleted'
+           AND s.user_id = $2 AND s.workflow_state = 'deleted'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    // `GradingPeriod.for(course)`: the course's own active periods, else its term's
+    sqlx::query(
+        "WITH own AS (
+           SELECT gp.id FROM public.grading_periods gp
+           JOIN public.grading_period_groups g ON g.id = gp.grading_period_group_id
+           WHERE g.course_id = $1 AND gp.workflow_state = 'active'
+         ), periods AS (
+           SELECT id FROM own
+           UNION ALL
+           SELECT gp.id FROM public.grading_periods gp
+           JOIN public.enrollment_terms t ON t.grading_period_group_id = gp.grading_period_group_id
+           JOIN public.courses c ON c.enrollment_term_id = t.id
+           WHERE c.id = $1 AND gp.workflow_state = 'active' AND NOT EXISTS (SELECT 1 FROM own)
+         )
+         UPDATE public.scores SET workflow_state = 'active'
+         WHERE enrollment_id = $2 AND workflow_state = 'deleted'
+           AND (course_score
+             OR assignment_group_id IN (
+               SELECT id FROM public.assignment_groups
+               WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted')
+             OR grading_period_id IN (SELECT id FROM periods))",
+    )
+    .bind(course_id)
+    .bind(enrollment_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }

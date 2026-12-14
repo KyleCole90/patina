@@ -549,10 +549,6 @@ async fn run_course_update(
     if cm.contains_key("syllabus_body") {
         let sb = get_str("syllabus_body").unwrap_or_default();
         if !sb.is_empty() && course.syllabus_body.as_deref() != Some(sb.as_str()) {
-            if sb.contains('\0') || sb.to_ascii_lowercase().contains("media_attachments_iframe") {
-                return Err(Fallback("course update syllabus_body rewrite"));
-            }
-
             let ucreq = crate::user_content::Req::from(&call);
             let processed = crate::user_content::process_incoming(&ucreq, &sb).await?;
             let html = crate::user_content::sanitize(&processed)?;
@@ -561,13 +557,38 @@ async fn run_course_update(
             new_syllabus = Some(html);
         }
     }
-    if let Some(aid_s) = get_str("account_id").filter(|s| !s.is_empty()) {
-        if aid_s.parse::<i64>().ok() != Some(course.account_id) {
-            return Err(Fallback("course update complex field account_id"));
+    // `account_id` applies only for a `manage_courses_admin` user on both
+    // accounts, unless sticky; otherwise Rails drops it
+    if let Some(aid_s) = get_str("account_id").filter(|s| !s.is_empty())
+        && !(keep_stuck && stuck("account_id"))
+        && can_manage_courses_admin
+    {
+        let target = crate::api::find::account_id(&call.ctx, &aid_s).await?.ok_or(Fallback::NOT_FOUND)?;
+        if target != course.account_id && cdb::account_chain(call.ctx.app.db.default_pool(), target).await?.is_empty() {
+            return Err(Fallback::NOT_FOUND);
+        }
+        if target != course.account_id {
+            let scope = GroupScope { users: vec![UserId(me)], accounts: vec![AccountId(target)], ..Default::default() };
+            let can_move = Perm::load(&call, &scope)
+                .await?
+                .ask(|p| p.grants(&p.facts.accounts[&AccountId(target)], Some(UserId(me)), "manage_courses_admin"))
+                .await?;
+            if can_move {
+                return Err(Fallback("course update complex field account_id"));
+            }
         }
     }
-    if let Some(raid_s) = get_str("root_account_id").filter(|s| !s.is_empty()) {
-        if raid_s.parse::<i64>().ok() != Some(course.root_account_id) {
+    // `root_account_id` applies only for a site admin `manage_courses_admin` user
+    if let Some(raid_s) = get_str("root_account_id").filter(|s| !s.is_empty())
+        && raid_s.parse::<i64>().ok() != Some(course.root_account_id)
+    {
+        let site_admin = AccountId(crate::site_admin::id(&call.ctx).await?);
+        let scope = GroupScope { users: vec![UserId(me)], accounts: vec![site_admin], ..Default::default() };
+        let is_admin = Perm::load(&call, &scope)
+            .await?
+            .ask(|p| p.grants(&p.facts.accounts[&site_admin], Some(UserId(me)), "manage_courses_admin"))
+            .await?;
+        if is_admin {
             return Err(Fallback("course update complex field root_account_id"));
         }
     }
@@ -590,24 +611,18 @@ async fn run_course_update(
 
     let mut set_yaml = |key: &str, val| set_course_setting(&mut yaml_entries, key, val);
 
-    if cm.contains_key("conditional_release") {
-        let want_cr = param_to_bool(cm.get("conditional_release"))?;
-        let cur_cr = get_yaml_val(&old_entries, "conditional_release")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if want_cr != cur_cr {
-            return Err(Fallback("course update complex field conditional_release"));
-        }
-    }
-    // the boolean setting's setter writes `false` over a missing key, and
-    // `changes[:conditional_release] == [nil, false]` runs
+    // the boolean setting's setter writes over a different stored value;
+    // `changes[:conditional_release]&.last == false` then runs
     // `disable_conditional_release` (inline outside production)
-    let cr_false_over_nil = cm.contains_key("conditional_release")
-        && !param_to_bool(cm.get("conditional_release"))?
-        && get_yaml_val(&old_entries, "conditional_release").is_none();
-    if cr_false_over_nil
-        && (!call.ctx.app.test_mode || cdb::course_has_mastery_paths_only_visible_items(pool, course.id).await?)
-    {
+    let cr_change: Option<bool> = if cm.contains_key("conditional_release") {
+        let want = param_to_bool(cm.get("conditional_release"))?;
+        let stored = get_yaml_val(&old_entries, "conditional_release").and_then(|v| v.as_bool());
+        (stored != Some(want)).then_some(want)
+    } else {
+        None
+    };
+    let disable_cr = cr_change == Some(false);
+    if disable_cr && call.ctx.app.test_mode && cdb::course_has_mastery_paths_only_visible_items(pool, course.id).await? {
         return Err(Fallback("course update complex field conditional_release"));
     }
 
@@ -1032,8 +1047,8 @@ async fn run_course_update(
             set_yaml("lock_all_announcements", Some(YamlVal::Bool(false)));
         }
     }
-    if cr_false_over_nil {
-        set_yaml("conditional_release", Some(YamlVal::Bool(false)));
+    if let Some(cr) = cr_change {
+        set_yaml("conditional_release", Some(YamlVal::Bool(cr)));
     }
 
     // `course_color`
@@ -1193,9 +1208,6 @@ async fn run_course_update(
     if (restrict_changed || term_changed || (effective_restrict && (start_changed || end_changed)))
         && cdb::course_has_any_enrollments(pool, course.id).await?
     {
-        if cdb::course_enrollment_state_precheck(pool, course.id).await? {
-            return Err(Fallback("course update recalc temporary enrollment states"));
-        }
         invalidate_enrollment_states = true;
     }
 
@@ -1388,6 +1400,7 @@ async fn run_course_update(
     // the transitions only write the column and the setting (the rest of
     // their callbacks are statsd); turning paces off may remove pacing overrides
     let mut remove_pacing_overrides = false;
+    let mut inline_pacing_removal: Vec<(i64, i64, String)> = Vec::new();
     if errors.is_empty() {
         if let Some(wh) = want_homeroom {
             if wh != fields.homeroom_course {
@@ -1405,10 +1418,9 @@ async fn run_course_update(
             if cur_paces && !wp
                 && flag_enabled(&call, ContextRef::Account(course.root_account_id), "course_pace_remove_overrides_on_disable").await?
             {
-                if call.ctx.app.test_mode && cdb::course_has_pacing_overrides(pool, course.id).await? {
-                    // `delay_if_production` runs the removal inline here: it
-                    // destroys overrides and recomputes due dates
-                    return Err(Fallback("course update remove course pacing overrides"));
+                if call.ctx.app.test_mode {
+                    // `delay_if_production` runs the removal inline here
+                    inline_pacing_removal = cdb::course_pacing_overrides(pool, course.id).await?;
                 }
                 remove_pacing_overrides = !call.ctx.app.test_mode;
             }
@@ -2081,7 +2093,16 @@ async fn run_course_update(
     if remove_pacing_overrides {
         enqueue_remove_pacing_overrides(&mut *tx, pool, course.id, course.root_account_id, now).await?;
     }
+    if disable_cr && !call.ctx.app.test_mode {
+        enqueue_release_mastery_paths(&mut *tx, pool, course.id, course.root_account_id, now).await?;
+    }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    if !inline_pacing_removal.is_empty() {
+        let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
+        remove_pacing_overrides_inline(pool, course.id, course.root_account_id, &inline_pacing_removal, &zone, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     if let Some(bp) = &blueprint {
         if let Some(ref tpl) = bp.existing {
             if bp.destroy_subscriptions {
@@ -2623,6 +2644,7 @@ async fn recalc_course_states(
     }
     let mut sections: std::collections::HashMap<i64, es::SectionRow> = std::collections::HashMap::new();
     let mut touch: Vec<i64> = Vec::new();
+    let mut expired = Vec::new();
     for e in &rows {
         if !sections.contains_key(&e.course_section_id) {
             let sec = es::section_by_id(pool, e.course_section_id)
@@ -2637,8 +2659,9 @@ async fn recalc_course_states(
         let mut access_current = e.access_is_current;
         let mut restricted = e.restricted_access;
         let mut changed = false;
+        let mut expiring = None;
         if !e.state_is_current {
-            let (st, s0, s1) = crate::routes::enrollments::compute_enrollment_state(
+            let (mut st, s0, s1) = crate::routes::enrollments::compute_enrollment_state(
                 &e.workflow_state,
                 &e.kind,
                 e.start_at,
@@ -2649,6 +2672,17 @@ async fn recalc_course_states(
                 &overrides,
                 now,
             );
+            // a temporary enrollment past its end: its pairing's
+            // `ending_enrollment_state` concludes, deactivates or destroys it
+            if e.temporary_enrollment_source_user_id.is_some()
+                && st == "completed"
+                && course.workflow_state != "completed"
+                && matches!(e.workflow_state.as_str(), "invited" | "active")
+            {
+                let (event, to) = crate::routes::enrollments::current_state::temporary_ending(pool, &course, e.id).await?;
+                st = to.to_string();
+                expiring = Some(event);
+            }
             changed = st != state;
             (state, started, until) = (st, s0, s1);
         }
@@ -2671,6 +2705,11 @@ async fn recalc_course_states(
             };
             access_current = true;
         }
+        if let Some(event) = expiring {
+            // the ending saves the enrollment first; the state saves after it
+            expired.push((e.id, event, state, started, until, restricted, access_current));
+            continue;
+        }
         cdb::save_recalculated_enrollment_state(&mut tx, e.id, &state, started, until, restricted, access_current, now)
             .await?;
     }
@@ -2680,6 +2719,21 @@ async fn recalc_course_states(
         cdb::touch_users(&mut tx, &touch, now).await?;
     }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    for (id, event, state, started, until, restricted, access_current) in expired {
+        let er = es::enrollment_in_course(pool, course.id, id)
+            .await?
+            .ok_or_else(|| Fallback::after_write("course update recalc enrollment missing"))?;
+        // no request zone here: a final grader's version is written in UTC
+        crate::routes::enrollments::callbacks::transition(
+            pool, &course, &er, event, &crate::routes::calendar::tz::CalTz::utc(), now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        cdb::save_recalculated_enrollment_state(&mut conn, id, &state, started, until, restricted, access_current, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     Ok(())
 }
 
@@ -3131,9 +3185,6 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
 
     // `process_incoming_html_content` in the controller; `sanitize_field` in before_save
     let raw_syllabus = get_str("syllabus_body").filter(|s| !s.is_empty());
-    if raw_syllabus.as_deref().is_some_and(|sb| sb.contains('\0') || sb.to_ascii_lowercase().contains("media_attachments_iframe")) {
-        return Err(Fallback("courses#create syllabus_body rewrite"));
-    }
     // the permitted `belongs_to` writers take only a record (or nil)
     association_params(cm)?;
 
@@ -3847,10 +3898,10 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         if !raw_name.is_empty() {
             audit_changes.insert("name".into(), json!([Value::Null, raw_name]));
         }
+        audit_changes.insert("account_id".into(), json!([Value::Null, target_account_id]));
         if let Some((processed, _)) = &new_syllabus {
             audit_changes.insert("syllabus_body".into(), json!([Value::Null, processed]));
         }
-        audit_changes.insert("account_id".into(), json!([Value::Null, target_account_id]));
         if course_code_given {
             audit_changes.insert("course_code".into(), json!([Value::Null, course_code]));
         }
@@ -4363,6 +4414,75 @@ fn order_by_assignment(changes: &mut Map<String, Value>, cm: &indexmap::IndexMap
     }
 }
 
+/// `CoursePacing::RemoveOverridesService.call(id)` run inline: each
+/// "Course Pacing" ADHOC override is destroyed (an already deleted one saves
+/// nothing but still touches its assignment), then the assignments'
+/// due dates are recomputed with grades.
+pub(crate) async fn remove_pacing_overrides_inline(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    overrides: &[(i64, i64, String)],
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut assignments: Vec<i64> = Vec::new();
+    for (ov, aid, state) in overrides {
+        if !assignments.contains(aid) {
+            assignments.push(*aid);
+        }
+        if state == "deleted" {
+            // a deleted override's `destroy` saves nothing new, but its
+            // `after_save :touch_assignment` and smart alert cleanup run
+            canvas_db::checkpoint_writes::touch_assignment(pool, *aid, now).await?;
+            canvas_db::checkpoint_writes::delete_override_smart_alert(pool, *ov).await?;
+        } else {
+            crate::routes::assignments::overrides::destroy_override_rows(pool, *ov, *aid, &crate::routes::assignments::overrides::RELOADED_DESTROY_LEAD, zone, now).await?;
+        }
+    }
+    let run = canvas_db::assignment_slm::SlmRun {
+        course_id,
+        root_account_id,
+        assignment_ids: &assignments,
+        update_grades: true,
+        deprioritize_nonactive: false,
+        checkpoints: false,
+        executing_user: None,
+        late_policy: true,
+    };
+    crate::routes::assignments::slm::recompute(pool, &run, now).await
+}
+
+/// `disable_conditional_release`: `ConditionalRelease::Service
+/// .delay_if_production(priority: LOW, n_strand: ["conditional_release_unassignment",
+/// root]).release_mastery_paths_content_in_course(course)`.
+async fn enqueue_release_mastery_paths(
+    conn: &mut canvas_db::PgConnection,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+    let root_gid = if default_shard == 0 {
+        root_account_id
+    } else {
+        default_shard * canvas_core::id::IDS_PER_SHARD + root_account_id
+    };
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_class("ConditionalRelease::Service", "release_mastery_paths_content_in_course")
+            .arg(RubyValue::ActiveRecord { class: "Course".into(), id: course_id }),
+    );
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        strand: Strand::N("conditional_release_unassignment".into(), Some(root_gid.to_string())),
+        shard_id: shard_id_from_default(default_shard),
+        ..RubyOptions::default()
+    };
+    ruby_jobs::enqueue(conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(())
+}
+
 /// `CoursePacing::RemoveOverridesService.delay_if_production(priority:
 /// LOW, n_strand: ["course_pacing_remove_overrides", root]).call(id)`.
 pub(crate) async fn enqueue_remove_pacing_overrides(
@@ -4550,12 +4670,17 @@ async fn delete_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &
     let now = call.ctx.clock.now_naive();
     let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut gained_roots: Vec<(i64, usize)> = Vec::new();
     if has_enrollments {
-        // `update_enrolled_users` in the course's before_save
+        // `update_enrolled_users` in the course's before_save, and its
+        // `User.update_account_associations(user_ids)` (inline outside production)
         let user_ids = cdb::delete_course_enrollments(&mut tx, course.id).await?;
-        if !cdb::update_account_associations(&mut tx, &user_ids).await? {
-            let _ = tx.rollback().await;
-            return Err(Fallback("courses#destroy delete with new account associations"));
+        for &uid in &user_ids {
+            let fake = crate::auth::is_fake_student(pool, uid).await.map_err(Fallback::after_write)?;
+            let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, uid, fake, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            gained_roots.push((uid, gained));
         }
     }
     cdb::delete_course_in_tx(&mut tx, course.id, destroy, now)
@@ -4590,6 +4715,9 @@ async fn delete_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &
             .map_err(Fallback::after_write)?;
     }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    for (uid, gained) in gained_roots {
+        crate::routes::users::sync_new_roots_at(pool, now, uid, gained).await?;
+    }
     if has_enrollments {
         // the after_commit enrollment and user touches
         cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
@@ -4603,15 +4731,9 @@ async fn delete_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &
 async fn conclude_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &str, touch_me: bool) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    // a temporary enrollment past its end isn't expired here: the states are
+    // recalculated against the completed course
     let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
-    if has_enrollments {
-        // the `update_enrolled_users` / enrollment-state paths this port covers
-        if cdb::course_enrollment_state_precheck(pool, course.id).await?
-            || cdb::course_has_appointment_participants(pool, course.id).await?
-        {
-            return Err(Fallback("courses#destroy conclude with enrollments"));
-        }
-    }
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let root_gs = chain.last().and_then(|a| a.grading_standard_id);
     let site_admin = crate::site_admin::id(&call.ctx).await?;
@@ -4629,6 +4751,10 @@ async fn conclude_course(call: &Call, course: &cdb::CourseFull, me: i64, source:
     }
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     cdb::conclude_course_in_tx(&mut tx, course.id, set_gs, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
+    // `update_enrolled_users`; `clear_cached_available_slots!` only clears a cache key
+    cdb::delete_current_appointment_participants(&mut tx, course.id, now)
         .await
         .map_err(crate::api::Fallback::after_write)?;
     if snapshot_assignments {

@@ -4667,6 +4667,7 @@ pub struct EnrollmentNeedingStateCalc {
     pub start_at: Option<NaiveDateTime>,
     pub end_at: Option<NaiveDateTime>,
     pub temporary_enrollment_pairing_id: Option<i64>,
+    pub temporary_enrollment_source_user_id: Option<i64>,
     pub state: Option<String>,
     pub state_started_at: Option<NaiveDateTime>,
     pub state_valid_until: Option<NaiveDateTime>,
@@ -4691,7 +4692,8 @@ pub async fn course_enrollments_needing_state_calc_of(
 ) -> Result<Vec<EnrollmentNeedingStateCalc>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id, e.user_id, e.course_section_id, e.workflow_state, e.type, e.start_at, e.end_at,
-                e.temporary_enrollment_pairing_id, es.state, es.state_started_at, es.state_valid_until,
+                e.temporary_enrollment_pairing_id, e.temporary_enrollment_source_user_id,
+                es.state, es.state_started_at, es.state_valid_until,
                 COALESCE(es.state_is_current, FALSE) AS state_is_current,
                 COALESCE(es.access_is_current, FALSE) AS access_is_current,
                 COALESCE(es.restricted_access, FALSE) AS restricted_access
@@ -5352,16 +5354,23 @@ pub async fn complete_course_enrollments(pool: &PgPool, course_id: i64, now: Nai
     .map(drop)
 }
 
-/// `course.appointment_participants.active.current` exists (left to Rails).
-pub async fn course_has_appointment_participants(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.calendar_events
-                        WHERE effective_context_code = 'course_' || $1::text AND workflow_state = 'locked'
-                          AND parent_calendar_event_id IS NOT NULL)",
+/// `update_enrolled_users` on `complete`:
+/// `appointment_participants.active.current.update_all(workflow_state: "deleted")`.
+pub async fn delete_current_appointment_participants(
+    conn: &mut PgConnection,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.calendar_events SET workflow_state = 'deleted'
+         WHERE effective_context_code = 'course_' || $1::text AND workflow_state = 'locked'
+           AND parent_calendar_event_id IS NOT NULL AND end_at >= $2",
     )
     .bind(course_id)
-    .fetch_one(pool)
+    .bind(now)
+    .execute(conn)
     .await
+    .map(drop)
 }
 
 pub async fn update_course_syllabus_and_settings(
@@ -5444,6 +5453,52 @@ pub async fn enroll_users_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enroll
     .bind(ids)
     .fetch_all(pool)
     .await
+}
+
+/// `e.sis_pseudonym_id = nil` on a reused enrollment.
+pub async fn clear_enrollment_sis_pseudonym(conn: &mut PgConnection, enrollment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.enrollments SET sis_pseudonym_id = NULL WHERE id = $1")
+        .bind(enrollment_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// `User.where(id: UserObservationLink.where(user_id:).select(:observer_id)).touch_all`.
+pub async fn touch_observers_of(conn: &mut PgConnection, user_ids: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.users SET updated_at = $2
+         WHERE id IN (SELECT observer_id FROM public.user_observers WHERE user_id = ANY($1))",
+    )
+    .bind(user_ids)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+/// Whether the user has an active login in the account.
+pub async fn user_has_active_pseudonym_in(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `user.initial_enrollment_type = ...` on a user `UserList#users` created.
+pub async fn set_initial_enrollment_type(pool: &PgPool, user_id: i64, kind: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET initial_enrollment_type = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(kind)
+        .execute(pool)
+        .await
+        .map(drop)
 }
 
 /// The enrollment `Course#enroll_user` reuses with
@@ -6961,6 +7016,21 @@ pub async fn course_has_pacing_overrides(pool: &PgPool, course_id: i64) -> Resul
     )
     .bind(course_id)
     .fetch_one(pool)
+    .await
+}
+
+/// `CoursePacing::RemoveOverridesService`'s overrides, in `find_each` order:
+/// (override, assignment, workflow_state).
+pub async fn course_pacing_overrides(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT o.id, o.assignment_id, o.workflow_state FROM public.assignment_overrides o
+         JOIN public.assignments a ON a.id = o.assignment_id
+         WHERE a.context_type = 'Course' AND a.context_id = $1
+           AND o.title = 'Course Pacing' AND o.set_type = 'ADHOC'
+         ORDER BY o.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
     .await
 }
 

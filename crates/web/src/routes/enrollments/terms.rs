@@ -651,10 +651,6 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
     } else {
         vec![]
     };
-    // the course recalculation below doesn't end temporary enrollments
-    if !courses.is_empty() && store::term_has_temporary_enrollments(pool, term.id).await? {
-        return Err(Fallback("term dates with temporary enrollments"));
-    }
     let mut new_sis = term.sis_source_id.clone();
     if let Some(val) = sis_param {
         if manage_sis {

@@ -2105,12 +2105,13 @@ pub async fn create(
     if let Some(aid) = associated_user_id {
         store::touch_user(&mut *tx, aid, now).await?;
     }
-    // `restore_submissions_and_scores` (the transaction rolls back)
+    // `StudentEnrollment#restore_submissions_and_scores` (after_save; its
+    // `delay_if_production` runs inline, as on the test server)
     if was.as_deref() == Some("deleted")
         && final_wf_state == "completed"
         && matches!(resolved_type.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
     {
-        return Err(Fallback("enroll_user restores a deleted enrollment as completed"));
+        store::restore_submissions_and_scores(&mut *tx, course.id, target_user.id, enrollment_id).await?;
     }
     tx.commit().await?;
     // write-safety: after_enrollment_saved returns only AFTER_WRITE errors
@@ -2420,7 +2421,8 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
         "deactivate" | "inactivate" => Event::Deactivate,
         _ => Event::Conclude,
     };
-    super::callbacks::transition(pool, &course, &e, event, call.ctx.clock.now_naive()).await?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    super::callbacks::transition(pool, &course, &e, event, &zone, call.ctx.clock.now_naive()).await?;
 
     let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
@@ -2599,7 +2601,7 @@ pub(crate) async fn reject_invited_enrollment(
     }
     // an invitation isn't restorable, so no observer link is created and
     // no root association is gained
-    super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reject, now).await?;
+    super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reject, &crate::routes::calendar::tz::CalTz::utc(), now).await?;
     Ok(true)
 }
 
@@ -2665,7 +2667,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
     if e.workflow_state != "inactive" {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "enrollment not inactive"}))));
     }
-    super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reactivate, call.ctx.clock.now_naive()).await?;
+    super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reactivate, &crate::routes::calendar::tz::CalTz::utc(), call.ctx.clock.now_naive()).await?;
 
     let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))

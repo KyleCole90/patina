@@ -564,8 +564,27 @@ pub async fn create_test_student_for_course(
         .await?;
         secs.push(sec_id);
     }
-    for (idx, sec_id) in secs.into_iter().enumerate() {
-        let e_uuid = enr_uuids.get(idx).map(String::as_str).unwrap_or(u_uuid);
+    let uuids: Vec<&str> = (0..secs.len()).map(|i| enr_uuids.get(i).map(String::as_str).unwrap_or(u_uuid)).collect();
+    insert_test_student_enrollments(&mut tx, new_fake_id, course_id, root_account_id, sv_role_id, &secs, &uuids, now).await?;
+    tx.commit().await?;
+    Ok(new_fake_id)
+}
+
+/// `Course#enroll_user(fake, "StudentViewEnrollment", section:)` creating
+/// one active enrollment per section (`sync_enrollments`).
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_test_student_enrollments(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    fake_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    sv_role_id: i64,
+    section_ids: &[i64],
+    uuids: &[&str],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut ids = Vec::with_capacity(section_ids.len());
+    for (sec_id, e_uuid) in section_ids.iter().zip(uuids) {
         let enr_id: i64 = sqlx::query_scalar(
             "INSERT INTO public.enrollments (
                 user_id, course_id, course_section_id, type, workflow_state,
@@ -574,32 +593,58 @@ pub async fn create_test_student_for_course(
              ) VALUES ($1, $2, $3, 'StudentViewEnrollment', 'active', $4, $5, $6, false, $7, $7)
              RETURNING id",
         )
-        .bind(new_fake_id)
+        .bind(fake_id)
         .bind(course_id)
         .bind(sec_id)
         .bind(sv_role_id)
         .bind(root_account_id)
         .bind(e_uuid)
         .bind(now)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
-        crate::enrollments_store::upsert_enrollment_state(
-            &mut *tx,
-            enr_id,
-            root_account_id,
-            "active",
-            None,
-            None,
-            false,
-            now,
-        )
-        .await?;
+        crate::enrollments_store::upsert_enrollment_state(&mut **tx, enr_id, root_account_id, "active", None, None, false, now)
+            .await?;
         // the enrollment's `after_save :recalculate_enrollment_state` saves it once more
         sqlx::query("UPDATE public.enrollment_states SET lock_version = 1 WHERE enrollment_id = $1 AND lock_version = 0")
             .bind(enr_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
+        ids.push(enr_id);
     }
-    tx.commit().await?;
-    Ok(new_fake_id)
+    Ok(ids)
+}
+
+/// The sections `Course#sync_enrollments` would add a test student
+/// enrollment to: active sections where the fake student has no
+/// StudentViewEnrollment with the built-in role. `None` when one it finds
+/// needs `enroll_user`'s reuse path (inactive, privileges limited, an
+/// associated user, or a cross-listed match from another course).
+pub async fn test_student_missing_sections(
+    pool: &PgPool,
+    course_id: i64,
+    fake_id: i64,
+    sv_role_id: i64,
+    section_ids: &[i64],
+) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    let mut missing = Vec::new();
+    for &sec in section_ids {
+        let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT course_id, workflow_state, COALESCE(limit_privileges_to_course_section, false), associated_user_id
+             FROM public.enrollments
+             WHERE user_id = $1 AND type = 'StudentViewEnrollment' AND role_id = $2 AND course_section_id = $3
+             ORDER BY id",
+        )
+        .bind(fake_id)
+        .bind(sv_role_id)
+        .bind(sec)
+        .fetch_all(pool)
+        .await?;
+        let own: Vec<_> = rows.iter().filter(|r| r.0 == course_id).collect();
+        match own.first() {
+            None if rows.is_empty() => missing.push(sec),
+            Some((_, ws, false, None)) if own.len() == 1 && ws.as_str() == "active" => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(missing))
 }

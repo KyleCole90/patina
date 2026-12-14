@@ -205,21 +205,37 @@ async fn expire_temporary(
     expire: bool,
     now: NaiveDateTime,
 ) -> Result<&'static str, Fallback> {
-    use super::callbacks::Event;
     let e = store::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let (event, state) = ending_of(pool, &e).await?;
+    if expire {
+        // no request zone here: a final grader's version is written in UTC
+        super::callbacks::transition(pool, course, &e, event, &crate::routes::calendar::tz::CalTz::utc(), now).await?;
+    }
+    Ok(state)
+}
+
+/// The event and state a temporary enrollment's pairing ends it with.
+async fn ending_of(pool: &PgPool, e: &store::EnrollmentRow) -> Result<(super::callbacks::Event, &'static str), Fallback> {
+    use super::callbacks::Event;
     let ending = match e.temporary_enrollment_pairing_id {
         Some(id) => store::find_pairing(pool, e.root_account_id, id).await?.and_then(|p| p.ending_enrollment_state),
         None => None,
     };
-    let (event, state) = match ending.as_deref() {
+    Ok(match ending.as_deref() {
         Some("completed") => (Event::Conclude, "completed"),
         Some("inactive") => (Event::Deactivate, "inactive"),
         _ => (Event::Destroy, "deleted"),
-    };
-    if expire {
-        super::callbacks::transition(pool, course, &e, event, now).await?;
-    }
-    Ok(state)
+    })
+}
+
+/// [`ending_of`] for an enrollment of `course`, read before any write.
+pub(crate) async fn temporary_ending(
+    pool: &PgPool,
+    course: &store::CourseRow,
+    enrollment_id: i64,
+) -> Result<(super::callbacks::Event, &'static str), Fallback> {
+    let e = store::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    ending_of(pool, &e).await
 }
 
 /// `EnrollmentState#ensure_current_state`: recalculate the state and the

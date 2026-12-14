@@ -19,7 +19,7 @@ mod group_web;
 mod groups_api;
 mod index_page;
 mod moderation;
-mod overrides;
+pub(crate) mod overrides;
 mod page_assignment;
 pub(crate) mod pages;
 pub(crate) use pages::syllabus_view;

@@ -54,6 +54,10 @@ struct Plan {
     /// `audit_groups_for_deleted_enrollments`' memberships, as (group, membership).
     memberships: Vec<(canvas_db::groups_collab_store::GroupRow, canvas_db::groups_collab_store::GroupMembershipRow)>,
     override_students: Vec<i64>,
+    /// ADHOC overrides the deletion leaves empty, as (override, assignment).
+    emptied_overrides: Vec<(i64, i64)>,
+    /// `remove_user_as_final_grader_immediately`'s assignments.
+    final_grader_of: Vec<i64>,
     conferences: Vec<i64>,
 }
 
@@ -76,6 +80,7 @@ pub(crate) async fn transition(
     course: &CourseRow,
     e: &EnrollmentRow,
     event: Event,
+    zone: &crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let to = event.to_state();
@@ -88,7 +93,14 @@ pub(crate) async fn transition(
     let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let (es, es_start, es_until) = own_state(e, to, course, &sec, term.as_ref(), &overrides, now);
 
-    let mut plan = Plan { linked: Vec::new(), memberships: Vec::new(), override_students: Vec::new(), conferences: Vec::new() };
+    let mut plan = Plan {
+        linked: Vec::new(),
+        memberships: Vec::new(),
+        override_students: Vec::new(),
+        emptied_overrides: Vec::new(),
+        final_grader_of: Vec::new(),
+        conferences: Vec::new(),
+    };
 
     // `audit_groups_for_deleted_enrollments` (before_save)
     if changed && deleted && !matches!(from, "deleted" | "rejected") {
@@ -127,20 +139,21 @@ pub(crate) async fn transition(
             if ws == "deleted" {
                 continue;
             }
-            if store::adhoc_override_left_empty(pool, override_id, e.user_id).await? {
-                return Err(Fallback("enrollment delete empties an ADHOC override"));
+            if let Some(asg) = store::adhoc_override_left_empty(pool, override_id, e.user_id).await?
+                && !plan.emptied_overrides.iter().any(|(o, _)| *o == override_id)
+            {
+                plan.emptied_overrides.push((override_id, asg));
             }
             plan.override_students.push(id);
         }
     }
     // `Assignment.remove_user_as_final_grader` (Enrollment#destroy)
-    if changed
-        && to == "deleted"
+    if event == Event::Destroy
+        && changed
         && matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment")
-        && !store::final_grader_assignment_ids(pool, course.id, e.user_id).await?.is_empty()
         && !store::other_enrollment_of_types_exists(pool, course.id, e.user_id, e.id, &["TaEnrollment", "TeacherEnrollment"]).await?
     {
-        return Err(Fallback("enrollment delete removes a final grader"));
+        plan.final_grader_of = store::final_grader_assignment_ids(pool, course.id, e.user_id).await?;
     }
     let to_active = changed && to == "active";
     if to_active && e.kind != "StudentViewEnrollment" {
@@ -193,6 +206,25 @@ pub(crate) async fn transition(
 
     // after commit
     let after = async {
+        // `destroy_override_if_needed` on each emptied ADHOC override, and its
+        // after_commit `SubmissionLifecycleManager.recompute(assignment)`
+        for &(ov, aid) in &plan.emptied_overrides {
+            crate::routes::assignments::overrides::destroy_override_rows(pool, ov, aid, &crate::routes::assignments::overrides::RELOADED_DESTROY_LEAD, zone, now).await?;
+            let (active, only_visible, has_subs) = store::override_destroy_recompute_inputs(pool, aid).await?;
+            if active && has_subs {
+                let run = canvas_db::assignment_slm::SlmRun {
+                    course_id: course.id,
+                    root_account_id: course.root_account_id,
+                    assignment_ids: &[aid],
+                    update_grades: only_visible,
+                    deprioritize_nonactive: false,
+                    checkpoints: false,
+                    executing_user: None,
+                    late_policy: true,
+                };
+                crate::routes::assignments::slm::recompute(pool, &run, now).await?;
+            }
+        }
         for (uid, g) in std::iter::once((e.user_id, gained)).chain(observer_gains) {
             crate::routes::users::sync_new_roots_at(pool, now, uid, g).await?;
         }
@@ -223,6 +255,16 @@ pub(crate) async fn transition(
         if event == Event::Destroy && changed {
             // `Enrollment.recompute_final_score_in_singleton`
             canvas_db::grade_calculator::recompute_final_score(pool, &[e.user_id], course.id, now, Default::default()).await?;
+        }
+        // `Assignment.remove_user_as_final_grader` (inline outside production)
+        for &aid in &plan.final_grader_of {
+            let before = canvas_db::assignment_versions::load_attrs(pool, aid).await.map_err(Fallback::after_write)?;
+            store::clear_final_grader(pool, aid, now).await?;
+            let mut attrs = canvas_db::assignment_versions::load_attrs(pool, aid).await.map_err(Fallback::after_write)?;
+            if !before.same_except_updated_at(&attrs) {
+                attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+                canvas_db::assignment_versions::insert_version_now(pool, aid, &attrs.version_yaml(&FINAL_GRADER_REMOVAL_LEAD), now).await?;
+            }
         }
         Ok::<_, Fallback>(())
     };
@@ -432,6 +474,19 @@ pub(crate) async fn after_enrollment_saved(
     was: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    after_enrollment_saved_opts(pool, course, enrollment_id, was, true, now).await
+}
+
+/// [`after_enrollment_saved`]; `due_dates` false is
+/// `Enrollment.suspend_callbacks(:set_update_cached_due_dates)`.
+pub(crate) async fn after_enrollment_saved_opts(
+    pool: &canvas_db::PgPool,
+    course: &CourseRow,
+    enrollment_id: i64,
+    was: Option<&str>,
+    due_dates: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     let w = async {
         let e = store::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let to = e.workflow_state.as_str();
@@ -473,7 +528,7 @@ pub(crate) async fn after_enrollment_saved(
         if student {
             student_after_save(pool, course, &e, was.is_none(), to, now).await?;
         }
-        if student {
+        if student && due_dates {
             let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, course.id).await?;
             let update_grades = was.is_none_or(|w| w == "deleted" && matches!(to, "active" | "inactive"));
             if update_grades {
@@ -512,3 +567,22 @@ async fn student_after_save(
     };
     super::create_publish_progresses_at(pool, now, pace.as_slice()).await
 }
+
+/// `remove_user_as_final_grader`'s `update!(final_grader_id: nil)`: the
+/// assignment's save callbacks read these before simply_versioned dumps it.
+const FINAL_GRADER_REMOVAL_LEAD: [&str; 14] = [
+    "final_grader_id",
+    "workflow_state",
+    "group_category_id",
+    "turnitin_enabled",
+    "vericite_enabled",
+    "anonymous_grading",
+    "moderated_grading",
+    "lti_context_id",
+    "grader_count",
+    "title",
+    "peer_review_count",
+    "peer_reviews",
+    "context_type",
+    "points_possible",
+];
