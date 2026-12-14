@@ -9,7 +9,19 @@ published = f"UPDATE assignments SET grades_published_at = '2026-05-01' WHERE id
 posted = f"UPDATE submissions SET posted_at = '2026-05-01' WHERE id = {sub};"
 visible = f"UPDATE assignments SET grader_names_visible_to_final_grader = true WHERE id = {asg};"
 no_slot = f"UPDATE moderation_graders SET slot_taken = false WHERE user_id = {S['mod_ta']};"
-states = (("open", ""), ("published", published), ("posted", posted), ("published-posted", published + posted),
+# the assessment's association deleted; or replaced by one on another rubric
+assoc = f"rubric_associations WHERE association_type = 'Assignment' AND association_id = {asg}"
+deleted = f"UPDATE {assoc};".replace("rubric_associations WHERE", "rubric_associations SET workflow_state = 'deleted' WHERE")
+replaced = (
+    f"CREATE TEMP TABLE w25r AS SELECT * FROM rubrics WHERE id = (SELECT rubric_id FROM {assoc});"
+    "UPDATE w25r SET id = nextval('rubrics_id_seq'), data = replace(data, 'c1', 'c2');"
+    "INSERT INTO rubrics SELECT * FROM w25r;"
+    f"CREATE TEMP TABLE w25a AS SELECT * FROM {assoc};"
+    + deleted +
+    "UPDATE w25a SET id = nextval('rubric_associations_id_seq'), rubric_id = (SELECT id FROM w25r), hide_points = true, created_at = now();"
+    "INSERT INTO rubric_associations SELECT * FROM w25a; DROP TABLE w25r; DROP TABLE w25a;"
+)
+states = (("open", ""), ("assoc-deleted", deleted), ("assoc-replaced", replaced), ("published", published), ("posted", posted), ("published-posted", published + posted),
           ("visible", visible), ("no-slot", no_slot))
 base = f"UPDATE rubric_assessments SET artifact_attempt = NULL WHERE artifact_type = 'Submission' AND artifact_id = {sub};"
 for label, sql in states:

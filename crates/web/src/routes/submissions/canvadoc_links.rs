@@ -69,7 +69,7 @@ pub(super) struct Canvadocs {
 
 /// `URI::DEFAULT_PARSER.escape`: everything outside RFC 2396's unreserved and
 /// reserved characters.
-fn uri_escape(s: &str) -> String {
+pub(crate) fn uri_escape(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.!~*'();/?:@&=+$,[]".contains(&b) {
@@ -96,19 +96,24 @@ pub(super) fn annotations_supported(settings: Option<&str>) -> bool {
     }
 }
 
+/// `attachment.canvadocable?` once `Canvadocs.enabled?`; `iwork` is
+/// `docviewer_enable_iwork_files`.
+pub(crate) fn canvadocable(a: &CanvadocAttachment, iwork: bool) -> bool {
+    let ct = a.content_type.as_deref().unwrap_or("");
+    // `content_type_with_text_match`
+    let ct = if ct.starts_with("text/") && ct != "text/html" { "text/plain" } else { ct };
+    let list = if a.submission_folder { SUBMISSION_MIME_TYPES } else { MIME_TYPES };
+    list.contains(&ct) || (iwork && IWORK_MIME_TYPES.contains(&ct))
+}
+
 /// `ERB::Util.html_escape`.
 fn h(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 impl Canvadocs {
-    /// `attachment.canvadocable?`
     fn canvadocable(&self, a: &CanvadocAttachment) -> bool {
-        let ct = a.content_type.as_deref().unwrap_or("");
-        // `content_type_with_text_match`
-        let ct = if ct.starts_with("text/") && ct != "text/html" { "text/plain" } else { ct };
-        let list = if a.submission_folder { SUBMISSION_MIME_TYPES } else { MIME_TYPES };
-        list.contains(&ct) || (self.iwork && IWORK_MIME_TYPES.contains(&ct))
+        canvadocable(a, self.iwork)
     }
 
     /// The template's `att.canvadoc`, or none when the file isn't canvadocable.

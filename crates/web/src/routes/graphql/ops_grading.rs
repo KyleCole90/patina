@@ -19,6 +19,7 @@ use canvas_db::feature_flags::ContextRef;
 use canvas_db::gradebook_rows;
 use canvas_db::grading_config_rows;
 use canvas_db::graphql_grading as ggdb;
+use canvas_db::graphql_modules_rows as gmdb;
 use canvas_db::graphql_rows as gdb;
 use canvas_db::serializer_assignment_rows::SimpleVal;
 use canvas_db::submissions_rows;
@@ -5781,6 +5782,28 @@ async fn anonymized_assessor_error(
     })))
 }
 
+/// `Submission#visible_rubric_assessments_for` without provisional ones: none
+/// unless the assignment's `rubric_association` is active, then only its
+/// assessments; published moderated grades keep the selected grading one.
+async fn visible_rubric_assessments(
+    pool: &canvas_db::PgPool,
+    assignment_id: i64,
+    moderated_published: bool,
+    mut ras: Vec<ggdb::RubricAssessmentRow>,
+) -> Result<Vec<ggdb::RubricAssessmentRow>, Fallback> {
+    let target = ggdb::assignment_grading_association(pool, assignment_id)
+        .await
+        .map_err(super::raised::db_err)?
+        .filter(|(_, active)| *active)
+        .map(|(id, _)| id);
+    ras.retain(|a| target.is_some() && a.rubric_association_id == target);
+    if moderated_published {
+        let selected = ras.iter().position(|a| a.assessment_type.as_deref() == Some("grading"));
+        ras = selected.map(|i| ras.swap_remove(i)).into_iter().collect();
+    }
+    Ok(ras)
+}
+
 async fn rubric_assessments_for_attempt(
     pool: &canvas_db::PgPool,
     ras: &[ggdb::RubricAssessmentRow],
@@ -6107,6 +6130,148 @@ async fn rubric_effective_hide_points(
 // 10. GetPeerReviewAssignment
 // ============================================================================
 
+/// What `FileType#submission_preview_url`'s `get_canvadoc_url` shares across
+/// a peer review assignment's files, once `Canvadocs.enabled?`.
+struct PeerReviewPreviews {
+    iwork: bool,
+    anonymous_instructor_annotations: Value,
+    enrollment_type: Value,
+    user_global_id: i64,
+    hmac_key: String,
+}
+
+async fn peer_review_previews(
+    req: &GqlRequest,
+    asgn: &ggdb::PeerReviewAssignmentDetailRow,
+    read_as_admin: bool,
+    can_manage_grades: bool,
+) -> Result<Option<PeerReviewPreviews>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    if canvas_db::canvadoc_rows::canvadocs_settings(pool).await.map_err(super::raised::db_err)?.is_none() {
+        return Ok(None);
+    }
+    // `assignment.anonymous_instructor_annotations && course.grants_right?(:manage_grades)`
+    let anonymous_instructor_annotations =
+        match canvas_db::canvadoc_rows::anonymous_instructor_annotations(pool, asgn.id).await.map_err(super::raised::db_err)? {
+            Some(true) => Value::Bool(can_manage_grades),
+            Some(false) => Value::Bool(false),
+            None => Value::Null,
+        };
+    // `CoursesHelper.user_type`
+    let enrollment_type =
+        match canvas_db::canvadoc_rows::first_enrollment_type(pool, asgn.context_id, req.user_id).await.map_err(super::raised::db_err)? {
+            Some(t) => {
+                let t = t.replace("Enrollment", "").to_ascii_lowercase();
+                Value::String(if matches!(t.as_str(), "studentview" | "observer") { "student".into() } else { t })
+            }
+            None if read_as_admin => Value::String("admin".into()),
+            None => Value::Null,
+        };
+    Ok(Some(PeerReviewPreviews {
+        iwork: super::ops_reads::flag_on(req, asgn.root_account_id, "docviewer_enable_iwork_files").await?,
+        anonymous_instructor_annotations,
+        enrollment_type,
+        user_global_id: crate::routes::speedgrader::common::global_id(pool, req.user_id).await?,
+        hmac_key: req.call.ctx.app.encryption_keys.current().clone(),
+    }))
+}
+
+/// `SubmissionInterface#attachments` on a peer review: `FileType` with
+/// `url`'s reviewer download routes and `submission_preview_url`.
+#[allow(clippy::too_many_arguments)]
+async fn peer_review_files(
+    req: &GqlRequest,
+    asgn: &ggdb::PeerReviewAssignmentDetailRow,
+    ar: &ggdb::AssessmentRequestDetailRow,
+    ids: &[i64],
+    reviewer: bool,
+    can_read_sub: bool,
+    previews: Option<&PeerReviewPreviews>,
+    with_typename: bool,
+) -> Result<Vec<Value>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let rows: HashMap<i64, gmdb::ModuleItemFileRow> = gmdb::module_item_files(pool, ids)
+        .await
+        .map_err(super::raised::db_err)?
+        .into_iter()
+        .map(|f| (f.id, f))
+        .collect();
+    if rows.len() != ids.len() {
+        // guard: submissions keep their attachments (they are only soft-deleted)
+        return Err(Fallback("graphql: peer review submission missing attachment"));
+    }
+    // `attachment_access_blocked?`: a submission `:read` grant overrides a lock
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await.map_err(super::raised::db_err)?.map(|a| a.id);
+    let lock_exempt = match site_admin {
+        Some(sa) if can_read_sub => super::ops_reads::flag_on(req, sa, "peer_reviewer_locked_file_access").await?,
+        _ => false,
+    };
+    let mut built = super::ops_modules::file_content(req, &rows, lock_exempt).await?;
+    // `thumbnail_url` checks `locked_for?` alone
+    let mut thumbs = if lock_exempt { Some(super::ops_modules::module_file_content(req, &rows).await?) } else { None };
+    let canvadoc = match previews {
+        Some(_) if can_read_sub => canvas_db::canvadoc_rows::canvadoc_attachments(pool, ids)
+            .await
+            .map_err(super::raised::db_err)?
+            .into_iter()
+            .map(|a| (a.id, a))
+            .collect(),
+        _ => HashMap::new(),
+    };
+    let origin = req.call.origin.as_str();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (f, m) = (&rows[id], built.remove(id).unwrap_or_default());
+        let blocked = m.get("url").is_some_and(Value::is_null);
+        let url = if blocked {
+            Value::Null
+        } else if reviewer {
+            let base = format!("{origin}/courses/{}/assignments/{}", asgn.context_id, asgn.id);
+            if asgn.anonymous_peer_reviews == Some(true) {
+                let Some(anon) = ar.sub_anonymous_id.as_deref() else {
+                    // guard: `Submission#set_anonymous_id` fills it before every save
+                    return Err(Fallback("graphql: peer review submission without anonymous id"));
+                };
+                Value::String(format!("{base}/anonymous_submissions/{anon}?download={id}"))
+            } else {
+                Value::String(format!("{base}/submissions/{}?download={id}", ar.sub_user_id))
+            }
+        } else {
+            m.get("url").cloned().unwrap_or(Value::Null)
+        };
+        let preview = match (previews, canvadoc.get(id)) {
+            (Some(p), Some(a)) if !blocked && crate::routes::submissions::canvadoc_links::canvadocable(a, p.iwork) => {
+                use crate::routes::submissions::canvadoc_links::uri_escape;
+                // `preview_params`: `opts.merge(user_id:, attachment_id:, type:).to_json`
+                let blob = format!(
+                    "{{\"anonymous_instructor_annotations\":{},\"submission_id\":{},\"enable_annotations\":true,\"enrollment_type\":{},\"user_id\":{},\"attachment_id\":{id},\"type\":\"canvadoc\"}}",
+                    p.anonymous_instructor_annotations, ar.asset_id, p.enrollment_type, p.user_global_id,
+                );
+                let hmac = crate::routes::lti::crypto::hmac_sha1_hex(&blob, &p.hmac_key);
+                Value::String(format!("/api/v1/canvadoc_session?blob={}&hmac={}", uri_escape(&blob), uri_escape(&hmac)))
+            }
+            _ => Value::Null,
+        };
+        let mut v = Map::new();
+        v.insert("_id".into(), Value::String(id.to_string()));
+        v.insert("displayName".into(), f.display_name.clone().map(Value::String).unwrap_or(Value::Null));
+        v.insert("mimeClass".into(), Value::String(canvas_serializers::attachment::mime_class(f.content_type.as_deref()).into()));
+        v.insert("size".into(), m.get("size").cloned().unwrap_or(Value::Null));
+        let thumb = match thumbs.as_mut() {
+            Some(t) => t.remove(id).and_then(|mut t| t.remove("thumbnailUrl")),
+            None => m.get("thumbnailUrl").cloned(),
+        };
+        v.insert("thumbnailUrl".into(), thumb.unwrap_or(Value::Null));
+        v.insert("submissionPreviewUrl".into(), preview);
+        v.insert("url".into(), url);
+        if with_typename {
+            v.insert("__typename".into(), Value::String("File".into()));
+        }
+        out.push(Value::Object(v));
+    }
+    Ok(out)
+}
+
 async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
@@ -6262,7 +6427,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
 
     // `AssignmentType#description`: `low_level_locked_for?(check_policies: true)`
     let me = Some(UserId(req.user_id));
-    let (read_as_admin, paces, unlock_at, lock_at, could_be_locked) = flags
+    let (read_as_admin, paces, unlock_at, lock_at, could_be_locked, can_manage_grades) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let c = facts.courses.get(&CourseId(asgn.context_id));
@@ -6279,6 +6444,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                 u,
                 l,
                 cbl,
+                c.is_some_and(|c| p.grants(c, me, "manage_grades")),
             )
         })
         .await
@@ -6565,18 +6731,59 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let non_dig = non_digital_submission(asgn.submission_types.as_deref());
     let is_anon_pr = asgn.anonymous_peer_reviews == Some(true);
     let mut ar_vals = Vec::with_capacity(ars.len());
+    let mut previews = None;
     for ar in &ars {
-        if ar
-            .sub_media_comment_id
+        let media_val = match ar.sub_media_comment_id.as_deref().filter(|m| !m.is_empty()) {
+            Some(mid) => match ggdb::media_object_by_media_id(pool, mid).await.map_err(super::raised::db_err)? {
+                Some((id, media_type, title)) => {
+                    let mut m = Map::new();
+                    m.insert("_id".into(), Value::String(id.to_string()));
+                    m.insert(
+                        "mediaType".into(),
+                        media_type.filter(|t| matches!(t.as_str(), "audio" | "video")).map(Value::String).unwrap_or(Value::Null),
+                    );
+                    m.insert("title".into(), title.map(Value::String).unwrap_or(Value::Null));
+                    if with_typename {
+                        m.insert("__typename".into(), Value::String("MediaObject".into()));
+                    }
+                    Value::Object(m)
+                }
+                None => Value::Null,
+            },
+            None => Value::Null,
+        };
+        // `attachment_ids_for_version`
+        let mut att_ids: Vec<i64> = ar
+            .sub_attachment_ids
             .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            || ar
-                .sub_attachment_ids
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-        {
-            return Err(Fallback("graphql: peer review submission media or attachments"));
-        }
+            .unwrap_or("")
+            .split(',')
+            .map(|id| super::ops_wave7::ruby_integer_cast(id).unwrap_or(0))
+            .collect();
+        att_ids.retain(|id| *id != 0);
+        att_ids.extend(ar.sub_attachment_id);
+        let mut seen = HashSet::new();
+        att_ids.retain(|id| seen.insert(*id));
+        let attachments_val = if att_ids.is_empty() {
+            vec![]
+        } else {
+            // the submission's `:read`: its owner, a grader, or a peer reviewer
+            // past the reviewer's own submission
+            let reviewer = asgn.workflow_state == "published" && asgn.peer_reviews == Some(true);
+            let assessor_submitted = non_dig || ar.assessor_sub_submission_type.is_some();
+            let reviewer_reads = reviewer
+                && if pr_alloc_enabled {
+                    asgn.peer_review_submission_required != Some(true) || assessor_submitted
+                } else {
+                    assessor_submitted
+                };
+            let can_read_sub = ar.sub_user_id == req.user_id || can_manage_or_view || reviewer_reads;
+            if previews.is_none() {
+                previews = Some(peer_review_previews(req, &asgn, read_as_admin, can_manage_grades).await?);
+            }
+            peer_review_files(req, &asgn, ar, &att_ids, reviewer, can_read_sub, previews.as_ref().and_then(Option::as_ref), with_typename)
+                .await?
+        };
         let rewritten_body = match ar.sub_body.as_deref() {
             Some(b) if html_needs_user_content_rewrite(b) => {
                 let loc = format!("assignment_{}", asgn.id);
@@ -6681,8 +6888,8 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
             ar.sub_url.clone().map(Value::String).unwrap_or(Value::Null),
         );
         sm.insert("submittedAt".into(), opt_iso8601(ar.sub_submitted_at));
-        sm.insert("mediaObject".into(), Value::Null);
-        sm.insert("attachments".into(), Value::Array(vec![]));
+        sm.insert("mediaObject".into(), media_val);
+        sm.insert("attachments".into(), Value::Array(attachments_val));
         sm.insert("user".into(), sub_user_val);
         sm.insert(
             "anonymousId".into(),
@@ -6850,20 +7057,17 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read_sub, can_view_all_grades) = flags
+    let (can_read_sub, can_view_all_grades, can_read_grade) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
-            let sr = facts
-                .coursework
-                .submissions
-                .get(&sub.id)
-                .is_some_and(|s| p.grants(s, u, "read"));
+            let sf = facts.coursework.submissions.get(&sub.id);
+            let sr = sf.is_some_and(|s| p.grants(s, u, "read"));
             let vag = facts
                 .courses
                 .get(&CourseId(sub.course_id))
                 .is_some_and(|c| p.grants(c, u, "view_all_grades"));
-            (sr, vag)
+            (sr, vag, sf.is_some_and(|s| p.grants(s, u, "read_grade")))
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -6944,7 +7148,15 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
 
     // filter: {forAttempt: 0} -> effective_attempt = None
-    let matched_owned = rubric_assessments_for_attempt(pool, &ras, None).await?;
+    let moderated_published =
+        sub.moderated_grading && sub.grades_published_at.is_some() && (sub.posted_at.is_some() || can_read_grade);
+    let matched_owned = visible_rubric_assessments(
+        pool,
+        sub.assignment_id,
+        moderated_published,
+        rubric_assessments_for_attempt(pool, &ras, None).await?,
+    )
+    .await?;
     let matched_ras: Vec<&ggdb::RubricAssessmentRow> = matched_owned.iter().collect();
 
     let page = paginate_connection(&matched_ras, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -8577,25 +8789,17 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         } else {
             Some(sub_attempt as i32)
         };
-        let mut matched_owned = rubric_assessments_for_attempt(pool, &ras, effective_attempt).await?;
-        // `visible_rubric_assessments_for`: published moderated grades show only
-        // the selected assessment, unless the grade is hidden from the viewer
-        if s.moderated_grading
+        // a moderated grade hidden from the viewer keeps every assessment
+        let moderated_published = s.moderated_grading
             && s.grades_published_at.is_some()
-            && (s.submission_posted_at.is_some() || can_read_grade)
-        {
-            let target = match &active_rubric_assoc {
-                Some(rr) => Some(rr.association_id),
-                None => ggdb::find_active_rubric_for_assignment(pool, s.assignment_id)
-                    .await
-                    .map_err(super::raised::db_err)?
-                    .map(|rr| rr.association_id),
-            };
-            let selected = matched_owned.iter().position(|a| {
-                a.assessment_type.as_deref() == Some("grading") && target.is_some() && a.rubric_association_id == target
-            });
-            matched_owned = selected.map(|i| matched_owned.swap_remove(i)).into_iter().collect();
-        }
+            && (s.submission_posted_at.is_some() || can_read_grade);
+        let matched_owned = visible_rubric_assessments(
+            pool,
+            s.assignment_id,
+            moderated_published,
+            rubric_assessments_for_attempt(pool, &ras, effective_attempt).await?,
+        )
+        .await?;
         let matched: Vec<&ggdb::RubricAssessmentRow> = matched_owned.iter().collect();
 
         let page = paginate_connection(&matched, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -8700,6 +8904,9 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                 Value::Null
             };
 
+            // another association than the active one (deleted, or replaced):
+            // its own flags, and its own rubric's criteria for the ratings
+            let mut own_criteria = None;
             let assoc_val = match (&active_rubric_assoc, ra.rubric_association_id) {
                 (Some(rr), Some(raid)) if rr.association_id == raid => {
                     let mut m = Map::new();
@@ -8716,11 +8923,34 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                     Value::Object(m)
                 }
                 (_, None) => Value::Null,
-                _ => return Err(Fallback("graphql: non-active rubric association on assessment")),
+                (_, Some(raid)) => match ggdb::rubric_association_by_id(pool, raid).await.map_err(super::raised::db_err)? {
+                    None => Value::Null,
+                    Some(own) => {
+                        own_criteria = Some(
+                            parse_rubric_criteria(own.rubric_data.as_deref())?
+                                .into_iter()
+                                .map(|c| c.id)
+                                .collect::<HashSet<_>>(),
+                        );
+                        let mut m = Map::new();
+                        m.insert("_id".into(), Value::String(own.association_id.to_string()));
+                        m.insert("hide_points".into(), Value::Bool(own.hide_points));
+                        m.insert("hide_score_total".into(), Value::Bool(own.hide_score_total));
+                        m.insert("use_for_grading".into(), Value::Bool(own.use_for_grading));
+                        if with_typename {
+                            m.insert("__typename".into(), Value::String("RubricAssociation".into()));
+                        }
+                        Value::Object(m)
+                    }
+                },
             };
 
-            let ratings_val =
-                build_assessment_ratings_json(ra, &criterion_ids, true, with_typename)?;
+            let ratings_val = build_assessment_ratings_json(
+                ra,
+                own_criteria.as_ref().unwrap_or(&criterion_ids),
+                true,
+                with_typename,
+            )?;
             let mut rm = Map::new();
             rm.insert("_id".into(), Value::String(ra.id.to_string()));
             rm.insert(

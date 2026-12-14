@@ -1946,6 +1946,16 @@ pub(super) async fn module_file_content(
     req: &GqlRequest,
     files: &HashMap<i64, gmdb::ModuleItemFileRow>,
 ) -> Result<HashMap<i64, Map<String, Value>>, Fallback> {
+    file_content(req, files, false).await
+}
+
+/// `FileType`'s fields; `lock_exempt` skips `locked_for?` (a submission's
+/// `:read` grant under `peer_reviewer_locked_file_access`).
+pub(super) async fn file_content(
+    req: &GqlRequest,
+    files: &HashMap<i64, gmdb::ModuleItemFileRow>,
+    lock_exempt: bool,
+) -> Result<HashMap<i64, Map<String, Value>>, Fallback> {
     let mut out = HashMap::new();
     if files.is_empty() {
         return Ok(out);
@@ -1968,7 +1978,8 @@ pub(super) async fn module_file_content(
         false
     };
     for f in files.values() {
-        let blocked = super::ops_discussions::attachment_locked_for_user(req, f.id, req.call.ctx.clock.now_naive()).await?;
+        let blocked = !lock_exempt
+            && super::ops_discussions::attachment_locked_for_user(req, f.id, req.call.ctx.clock.now_naive()).await?;
         let mut dl_url = format!("{origin}/files/{}/download?download_frd=1", f.id);
         if in_app && !disable_uuid_verifier {
             if let Some(ref uuid) = f.uuid {

@@ -14,7 +14,7 @@
 //! - `submissions#create`: named-reason fallback for `submit_homework`.
 
 mod audit_and_aliases;
-mod canvadoc_links;
+pub(crate) mod canvadoc_links;
 mod checkpoints;
 mod comments_pdf;
 mod docviewer_audit;

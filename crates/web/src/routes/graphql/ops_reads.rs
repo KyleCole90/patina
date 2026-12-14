@@ -181,7 +181,7 @@ async fn course_rights(req: &GqlRequest, course_id: i64) -> Result<(bool, bool),
         .map_err(super::raised::db_err)
 }
 
-async fn flag_on(req: &GqlRequest, account_id: i64, flag: &str) -> Result<bool, Fallback> {
+pub(super) async fn flag_on(req: &GqlRequest, account_id: i64, flag: &str) -> Result<bool, Fallback> {
     let env = flag_env(&req.call).await?;
     let t = Target::account(&env, account_id)
         .await

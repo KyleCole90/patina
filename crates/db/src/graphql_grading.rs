@@ -1241,6 +1241,7 @@ pub struct AssessmentRequestDetailRow {
     pub sub_submitted_at: Option<NaiveDateTime>,
     pub sub_media_comment_id: Option<String>,
     pub sub_attachment_ids: Option<String>,
+    pub sub_attachment_id: Option<i64>,
     pub sub_user_id: i64,
     pub sub_anonymous_id: Option<String>,
     pub assessor_sub_submission_type: Option<String>,
@@ -1267,6 +1268,7 @@ pub async fn assessment_requests_for_assessor_and_assignment(
                 s.submitted_at AS sub_submitted_at,
                 s.media_comment_id AS sub_media_comment_id,
                 s.attachment_ids AS sub_attachment_ids,
+                s.attachment_id AS sub_attachment_id,
                 s.user_id AS sub_user_id,
                 s.anonymous_id AS sub_anonymous_id,
                 asub.submission_type AS assessor_sub_submission_type
@@ -1312,6 +1314,7 @@ pub struct RubricAssociationWithRubricRow {
     pub button_display: Option<String>,
 }
 
+/// `assignment.rubric_association` (its oldest grading one) when active.
 pub async fn find_active_rubric_for_assignment(
     pool: &PgPool,
     assignment_id: i64,
@@ -1329,13 +1332,12 @@ pub async fn find_active_rubric_for_assignment(
                 r.points_possible,
                 r.rating_order,
                 r.button_display
-         FROM rubric_associations ra
+         FROM (SELECT * FROM rubric_associations
+               WHERE association_type = 'Assignment' AND association_id = $1 AND purpose = 'grading'
+               ORDER BY created_at, id LIMIT 1) ra
          INNER JOIN rubrics r ON r.id = ra.rubric_id
-         WHERE ra.association_type = 'Assignment'
-           AND ra.association_id = $1
-           AND ra.workflow_state = 'active'
-           AND r.workflow_state <> 'deleted'
-         ORDER BY ra.id ASC LIMIT 1",
+         WHERE ra.workflow_state = 'active'
+           AND r.workflow_state <> 'deleted'",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -2483,4 +2485,58 @@ pub async fn grader_names_visible_to_final_grader(pool: &PgPool, assignment_id: 
         .fetch_optional(pool)
         .await?;
     Ok(v.unwrap_or(true))
+}
+
+/// A rubric assessment's own association, whatever its state
+/// (`load_association(:rubric_association)`), with its rubric's data.
+#[derive(Clone, Debug, FromRow)]
+pub struct AssessmentAssociationRow {
+    pub association_id: i64,
+    pub hide_points: bool,
+    pub hide_score_total: bool,
+    pub use_for_grading: bool,
+    pub rubric_data: Option<String>,
+}
+
+pub async fn rubric_association_by_id(
+    pool: &PgPool,
+    association_id: i64,
+) -> Result<Option<AssessmentAssociationRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ra.id AS association_id,
+                COALESCE(ra.hide_points, false) AS hide_points,
+                COALESCE(ra.hide_score_total, false) AS hide_score_total,
+                COALESCE(ra.use_for_grading, false) AS use_for_grading,
+                r.data AS rubric_data
+         FROM rubric_associations ra
+         LEFT JOIN rubrics r ON r.id = ra.rubric_id
+         WHERE ra.id = $1",
+    )
+    .bind(association_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Assignment#rubric_association` (its first grading association by
+/// `created_at`, whatever its state): the id, and whether it is active.
+pub async fn assignment_grading_association(pool: &PgPool, assignment_id: i64) -> Result<Option<(i64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state = 'active' FROM rubric_associations \
+         WHERE association_type = 'Assignment' AND association_id = $1 AND purpose = 'grading' \
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Loaders::MediaObjectLoader`: the media object for a `media_id`, any state.
+pub async fn media_object_by_media_id(
+    pool: &PgPool,
+    media_id: &str,
+) -> Result<Option<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, media_type, title FROM media_objects WHERE media_id = $1 ORDER BY id DESC LIMIT 1")
+        .bind(media_id)
+        .fetch_optional(pool)
+        .await
 }
