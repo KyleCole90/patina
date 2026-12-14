@@ -20,6 +20,7 @@ t_id = S["teacher"]
 J = {"accept": "application/json"}
 JPOST = {**J, "content_type": "application/json"}
 q = urllib.parse.urlencode
+normalize_json = None
 CASES_FILE = os.environ.get("CASES", "cases_b1.py")
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), CASES_FILE)).read())
 
@@ -99,10 +100,12 @@ def compare(ra, rb):
     if "application/json" in ct:
         try:
             ja, jb = mask_uuid(json.loads(ra[2])), mask_uuid(json.loads(rb[2]))
+            if normalize_json:
+                ja, jb = normalize_json(ja), normalize_json(jb)
             if ja != jb:
                 probs.append(f"json diff\n      R: {json.dumps(ja, sort_keys=True)[:500]}\n      S: {json.dumps(jb, sort_keys=True)[:500]}")
             return probs
-        except Exception:
+        except (ValueError, TypeError):
             pass
     ba, bb = norm_html(ra[2]), norm_html(rb[2])
     if ba != bb:
