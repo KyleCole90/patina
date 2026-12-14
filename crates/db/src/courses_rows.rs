@@ -1690,8 +1690,8 @@ pub async fn insert_syllabus_a11y_issue(
     sqlx::query(
         "INSERT INTO public.accessibility_issues
             (accessibility_resource_scan_id, course_id, root_account_id,
-             rule_type, node_path, metadata, workflow_state, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active', $7, $7)",
+             rule_type, node_path, metadata, workflow_state, created_at, updated_at, is_syllabus)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active', $7, $7, TRUE)",
     )
     .bind(scan_id)
     .bind(course_id)
