@@ -2463,3 +2463,24 @@ pub async fn submission_comment_ids_where(
     .fetch_all(pool)
     .await
 }
+
+/// `Assignment#ordered_moderation_graders_with_slot_taken`: the graders' user
+/// ids, in `anonymous_id` order (their 1-based position names them).
+pub async fn slot_taking_moderation_grader_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.moderation_graders WHERE assignment_id = $1 AND slot_taken \
+         ORDER BY anonymous_id",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Assignment#grader_names_visible_to_final_grader?`.
+pub async fn grader_names_visible_to_final_grader(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    let v: Option<bool> = sqlx::query_scalar("SELECT grader_names_visible_to_final_grader FROM public.assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(v.unwrap_or(true))
+}

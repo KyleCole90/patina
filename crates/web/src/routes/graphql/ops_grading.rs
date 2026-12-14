@@ -5749,6 +5749,38 @@ fn simple_val_opt_str(pairs: &[(String, SimpleVal)], key: &str) -> Option<String
 /// `Submission#rubric_assessments_for_attempt`: self assessments and those for
 /// `effective_attempt` as they are, else the latest version whose model is for
 /// it (`assessment.versions.find { |v| v.model.artifact_attempt == attempt }`).
+/// `RubricAssessmentType#assessor` without `read_assessor` on a moderated
+/// assignment: `User.new(name: "Grader N")`. Its null `_id` nulls `assessor`
+/// with an error at `path`; an assessor without a slot-taking grader raises
+/// (`anonymize_grader_identity(nil)`).
+async fn anonymized_assessor_error(
+    req: &GqlRequest,
+    assignment_id: i64,
+    assessor_id: i64,
+    fields: &[&str],
+    path: Vec<Value>,
+) -> Result<Option<Value>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let graders = ggdb::slot_taking_moderation_grader_ids(pool, assignment_id)
+        .await
+        .map_err(super::raised::db_err)?;
+    if !graders.contains(&assessor_id) {
+        return Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()));
+    }
+    let mut at = fields.to_vec();
+    at.push("_id");
+    let Some((line, column)) = super::helpers::field_path_pos(&req.raw_query, &at) else {
+        return Ok(None);
+    };
+    let mut path = path;
+    path.push(json!("_id"));
+    Ok(Some(json!({
+        "message": "Cannot return null for non-nullable field User._id",
+        "locations": [{"line": line, "column": column}],
+        "path": path,
+    })))
+}
+
 async fn rubric_assessments_for_attempt(
     pool: &canvas_db::PgPool,
     ras: &[ggdb::RubricAssessmentRow],
@@ -6917,11 +6949,12 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let page = paginate_connection(&matched_ras, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
     let mut ra_nodes = Vec::with_capacity(page.edges.len());
-    for (_, ra) in page.edges {
+    let mut errors = Vec::new();
+    for (idx, (_, ra)) in page.edges.into_iter().enumerate() {
+        // `provisional_grader_names_hidden?`
         let can_read_assessor = if ra.assessor_id == Some(req.user_id) {
             true
-        } else if has_active_ra && !sub.grader_names_visible_to_final_grader && sub.moderated_grading
-        {
+        } else if has_active_ra && !sub.grader_names_visible_to_final_grader {
             false
         } else if ra.assessment_type.as_deref() == Some("grading") {
             true
@@ -6943,8 +6976,15 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
                 }
                 None => Value::Null,
             }
-        } else if sub.moderated_grading && ra.assessor_id.is_some() {
-            return Err(Fallback("graphql: moderated anonymized assessor"));
+        } else if let (true, Some(aid)) = (sub.moderated_grading, ra.assessor_id) {
+            let path = vec![json!("submission"), json!("rubricAssessmentsConnection"), json!("nodes"), json!(idx), json!("assessor")];
+            errors.extend(
+                anonymized_assessor_error(
+                    req, sub.assignment_id, aid, &["submission", "rubricAssessmentsConnection", "nodes", "assessor"], path,
+                )
+                .await?,
+            );
+            Value::Null
         } else {
             Value::Null
         };
@@ -6994,7 +7034,13 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let mut data = Map::new();
     data.insert("submission".into(), Value::Object(s_obj));
-    Ok(req.call.json(data_response(data)))
+    if errors.is_empty() {
+        return Ok(req.call.json(data_response(data)));
+    }
+    let mut body = Map::new();
+    body.insert("errors".into(), Value::Array(errors));
+    body.insert("data".into(), Value::Object(data));
+    Ok(req.call.json(Value::Object(body)))
 }
 
 // ============================================================================
@@ -8296,7 +8342,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read_asgn, can_read_sub, can_view_all_grades) = flags
+    let (can_read_asgn, can_read_sub, can_view_all_grades, can_read_grade) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
@@ -8321,7 +8367,14 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                     .get(&CourseId(s.course_id))
                     .is_some_and(|c| p.grants(c, u, "view_all_grades"))
             });
-            (ar, sr, vag)
+            let rg = sub.as_ref().is_some_and(|s| {
+                facts
+                    .coursework
+                    .submissions
+                    .get(&s.submission_id)
+                    .is_some_and(|sf| p.grants(sf, u, "read_grade"))
+            });
+            (ar, sr, vag, rg)
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -8491,9 +8544,10 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
 
     let (sub_val, sub_errors) = if let (true, Some(s)) = (can_read_sub, sub.as_ref()) {
-        if s.moderated_grading {
-            return Err(Fallback("graphql: moderated submission get_rubric"));
-        }
+        // `provisional_grader_names_hidden?` (an anonymized assessor below)
+        let names_hidden = !ggdb::grader_names_visible_to_final_grader(pool, s.assignment_id)
+                .await
+                .map_err(super::raised::db_err)?;
         let auto_grade = ggdb::submission_has_auto_grade_result(
             pool,
             s.submission_id,
@@ -8523,7 +8577,25 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         } else {
             Some(sub_attempt as i32)
         };
-        let matched_owned = rubric_assessments_for_attempt(pool, &ras, effective_attempt).await?;
+        let mut matched_owned = rubric_assessments_for_attempt(pool, &ras, effective_attempt).await?;
+        // `visible_rubric_assessments_for`: published moderated grades show only
+        // the selected assessment, unless the grade is hidden from the viewer
+        if s.moderated_grading
+            && s.grades_published_at.is_some()
+            && (s.submission_posted_at.is_some() || can_read_grade)
+        {
+            let target = match &active_rubric_assoc {
+                Some(rr) => Some(rr.association_id),
+                None => ggdb::find_active_rubric_for_assignment(pool, s.assignment_id)
+                    .await
+                    .map_err(super::raised::db_err)?
+                    .map(|rr| rr.association_id),
+            };
+            let selected = matched_owned.iter().position(|a| {
+                a.assessment_type.as_deref() == Some("grading") && target.is_some() && a.rubric_association_id == target
+            });
+            matched_owned = selected.map(|i| matched_owned.swap_remove(i)).into_iter().collect();
+        }
         let matched: Vec<&ggdb::RubricAssessmentRow> = matched_owned.iter().collect();
 
         let page = paginate_connection(&matched, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -8549,9 +8621,10 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         let mut ra_errors: Vec<Value> = Vec::new();
         for (ra_idx, (_, ra)) in page.edges.into_iter().enumerate() {
             let can_read_assessor = ra.assessor_id == Some(req.user_id)
-                || ra.assessment_type.as_deref() == Some("grading")
-                || !(active_rubric_assoc.is_some() && s.anonymous_peer_reviews)
-                || can_view_all_grades;
+                || (!(active_rubric_assoc.is_some() && names_hidden)
+                    && (ra.assessment_type.as_deref() == Some("grading")
+                        || !(active_rubric_assoc.is_some() && s.anonymous_peer_reviews)
+                        || can_view_all_grades));
 
             let assessor_val = if can_read_assessor {
                 match ra.assessor_id {
@@ -8614,6 +8687,15 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                     }
                     None => Value::Null,
                 }
+            } else if let (true, Some(aid)) = (s.moderated_grading, ra.assessor_id) {
+                let path = vec![json!("submission"), json!("rubricAssessmentsConnection"), json!("nodes"), json!(ra_idx), json!("assessor")];
+                ra_errors.extend(
+                    anonymized_assessor_error(
+                        req, s.assignment_id, aid, &["submission", "rubricAssessmentsConnection", "nodes", "assessor"], path,
+                    )
+                    .await?,
+                );
+                Value::Null
             } else {
                 Value::Null
             };
