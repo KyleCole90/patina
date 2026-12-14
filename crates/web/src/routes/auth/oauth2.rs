@@ -348,19 +348,23 @@ pub async fn confirmation_redirect_after_login(
 // ============================================================================
 
 /// `oauth2_provider#auth` with `code` or `error`: the out-of-band failsafe
-/// page (`auth.html.erb`) in the application layout.
+/// page (`auth.html.erb`) in the application layout, for anyone (the action
+/// skips `require_user` but not `require_reacceptance_of_terms`).
 async fn oob_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
-    if ctx.login.is_none() {
-        return Err(Fallback("oauth2 oob page without a login"));
-    }
-    // `require_reacceptance_of_terms` isn't skipped here, and the layout
-    // renders and sweeps a flash
-    if ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("oauth2 oob page with session state"));
-    }
     let mut req = crate::page::Req::from_parts(ctx, parts);
     req.ctx.localized = true;
-    let shell = crate::page::Shell::load(&req).await?;
+    if crate::session::requires_terms(&req, &parts.method) {
+        return crate::session::terms_required(req).await;
+    }
+    if let Some(res) = crate::routes::career_redirect(&req, &parts.headers).await? {
+        return Ok(res);
+    }
+    let loaded_flash = req.ctx.session.as_ref().is_some_and(|s| s.flash.is_some());
+    let shell = if req.ctx.login.is_some() {
+        crate::page::Shell::load(&req).await?
+    } else {
+        crate::page::Shell::load_anonymous(&req).await?
+    };
     let msg = crate::redirect::html_escape(&crate::i18n::t(
         &shell.locale,
         "oauth2_provider.auth.oauth2_complete",
@@ -372,7 +376,12 @@ async fn oob_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
         js_env_from_view: true,
         ..Default::default()
     };
-    crate::page::render(&req, &shell, page).await
+    let mut res = crate::page::render(&req, &shell, page).await?;
+    // the layout shows the flash; the session commits its discard
+    if loaded_flash && res.extensions().get::<crate::page::FlashSwept>().is_none() {
+        res.extensions_mut().insert(crate::session_sync::SweepFlash);
+    }
+    Ok(res)
 }
 
 async fn auth_action(

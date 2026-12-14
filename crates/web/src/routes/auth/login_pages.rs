@@ -451,13 +451,7 @@ async fn login_form(
             .and_then(|v| v.get("enable_captcha").and_then(Value::as_bool))
             .unwrap_or(default_recaptcha)
     });
-    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
-    if self_reg_captcha && (root.join("config/credentials.yml.enc").exists()
-        || crate::inst_access::vault_over_http(&root, ctx.app.test_mode))
-    {
-        return Err(Fallback("reCAPTCHA via encrypted credentials or HTTP Vault"));
-    }
-    let keys = crate::inst_access::credentials_section("recaptcha_keys", ctx.app.test_mode);
+    let keys = crate::vault::credential("recaptcha_keys", ctx.app.test_mode)?;
     let site_key = keys.as_ref().and_then(|k| k["client_key"].as_str());
     let include_recaptcha = error.is_none() && self_reg_captcha && keys.as_ref().is_some_and(|k| k.as_hash().is_some_and(|m| !m.is_empty()));
     let recaptcha_key = site_key.filter(|_| self_reg_captcha);

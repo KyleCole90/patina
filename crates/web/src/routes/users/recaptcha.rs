@@ -19,7 +19,7 @@ fn keys(ctx: &Ctx) -> Result<Option<Yaml>, Fallback> {
 /// `Account#self_registration_captcha?`: the canvas login's
 /// `enable_captcha`, which defaults on with Site Admin's
 /// `default_recaptcha_registration_enable`.
-async fn self_registration_captcha(ctx: &Ctx, root_id: i64) -> Result<bool, Fallback> {
+pub(crate) async fn self_registration_captcha(ctx: &Ctx, root_id: i64) -> Result<bool, Fallback> {
     let pool = ctx.app.db.default_pool();
     let aps = canvas_db::auth_rows::list_active_auth_providers(pool, root_id).await.map_err(db_err)?;
     let Some(ap) = aps.iter().find(|ap| ap.auth_type.as_deref() == Some("canvas")) else {
@@ -84,9 +84,9 @@ impl Captcha {
             }
         };
         if res.status != 200 {
-            // `raise "Error connecting to recaptcha #{response}"` names the
-            // response object's address
-            return Err(Fallback("users#create recaptcha answered non-200"));
+            // `raise "Error connecting to recaptcha #{response}"`
+            let message = format!("Error connecting to recaptcha {}", ruby_response_to_s(res.status));
+            return Ok(Err(RubyError { class: "RuntimeError", message }));
         }
         let parsed = match crate::api::json::ruby_parse(&res.body) {
             Ok(v) => v,
@@ -115,3 +115,29 @@ impl Captcha {
     }
 }
 
+/// `Net::HTTPResponse#to_s`: Ruby's default `#<Class:0x…>`. The object
+/// address can't be Rails', so it is a fixed one.
+fn ruby_response_to_s(status: u16) -> String {
+    let class = match status {
+        100 => "HTTPContinue", 101 => "HTTPSwitchProtocol", 102 => "HTTPProcessing", 103 => "HTTPEarlyHints",
+        200 => "HTTPOK", 201 => "HTTPCreated", 202 => "HTTPAccepted", 203 => "HTTPNonAuthoritativeInformation",
+        204 => "HTTPNoContent", 205 => "HTTPResetContent", 206 => "HTTPPartialContent", 207 => "HTTPMultiStatus",
+        208 => "HTTPAlreadyReported", 226 => "HTTPIMUsed", 300 => "HTTPMultipleChoices", 301 => "HTTPMovedPermanently",
+        302 => "HTTPFound", 303 => "HTTPSeeOther", 304 => "HTTPNotModified", 305 => "HTTPUseProxy",
+        307 => "HTTPTemporaryRedirect", 308 => "HTTPPermanentRedirect", 400 => "HTTPBadRequest", 401 => "HTTPUnauthorized",
+        402 => "HTTPPaymentRequired", 403 => "HTTPForbidden", 404 => "HTTPNotFound", 405 => "HTTPMethodNotAllowed",
+        406 => "HTTPNotAcceptable", 407 => "HTTPProxyAuthenticationRequired", 408 => "HTTPRequestTimeout",
+        409 => "HTTPConflict", 410 => "HTTPGone", 411 => "HTTPLengthRequired", 412 => "HTTPPreconditionFailed",
+        413 => "HTTPPayloadTooLarge", 414 => "HTTPURITooLong", 415 => "HTTPUnsupportedMediaType",
+        416 => "HTTPRangeNotSatisfiable", 417 => "HTTPExpectationFailed", 421 => "HTTPMisdirectedRequest",
+        422 => "HTTPUnprocessableEntity", 423 => "HTTPLocked", 424 => "HTTPFailedDependency", 426 => "HTTPUpgradeRequired",
+        428 => "HTTPPreconditionRequired", 429 => "HTTPTooManyRequests", 431 => "HTTPRequestHeaderFieldsTooLarge",
+        451 => "HTTPUnavailableForLegalReasons", 500 => "HTTPInternalServerError", 501 => "HTTPNotImplemented",
+        502 => "HTTPBadGateway", 503 => "HTTPServiceUnavailable", 504 => "HTTPGatewayTimeout",
+        505 => "HTTPVersionNotSupported", 506 => "HTTPVariantAlsoNegotiates", 507 => "HTTPInsufficientStorage",
+        508 => "HTTPLoopDetected", 510 => "HTTPNotExtended", 511 => "HTTPNetworkAuthenticationRequired",
+        100..=199 => "HTTPInformation", 200..=299 => "HTTPSuccess", 300..=399 => "HTTPRedirection",
+        400..=499 => "HTTPClientError", 500..=599 => "HTTPServerError", _ => "HTTPUnknownResponse",
+    };
+    format!("#<Net::{class}:0x00007f0000000000>")
+}

@@ -88,10 +88,13 @@ async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<
     let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
     let provider = db::first_provider(pool, root_id).await?;
-    let (provider_type, jit, provider_settings) = provider.unwrap_or_else(|| ("canvas".into(), Some(false), None));
-    if provider_settings.as_deref().is_some_and(|s| s.contains("enable_captcha")) {
-        return Err(Fallback("self_enrollments#new captcha"));
-    }
+    let (provider_type, jit, _) = provider.unwrap_or_else(|| ("canvas".into(), Some(false), None));
+    // `recaptcha_enabled?`
+    // the widget shows with `self_registration_captcha?` alone;
+    // `recaptcha_enabled?` also needs the keys
+    let captcha = crate::routes::users::recaptcha::self_registration_captcha(&req.ctx, root_id).await?;
+    let recaptcha = crate::routes::users::recaptcha::load(&req.ctx, root_id).await?;
+    let include_recaptcha = recaptcha.enabled;
     let logged_in = req.ctx.login.is_some();
     // the anonymous redirects to discovery or a delegated login
     let selected = req.params.get("authentication_provider");
@@ -268,6 +271,12 @@ async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<
         } else {
             "\n".into()
         };
+        // `self_registration_captcha?` alone gates the widget
+        let terms = if captcha {
+            format!("{terms}        <div class=\"control-group\">\n          <div class=\"controls\">\n            <div class=\"g-recaptcha\"></div>\n          </div>\n        </div>\n")
+        } else {
+            terms
+        };
         let starting = mt_course(
             l,
             "self_enrollments.authenticate_or_register.getting_started",
@@ -387,12 +396,12 @@ async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<
             "terms_required": terms_required,
             "terms_of_use_url": tou,
             "privacy_policy_url": privacy,
-            "recaptcha_key": null,
+            "recaptcha_key": recaptcha.site_key.clone(),
         }),
     );
     env.insert("SELF_ENROLLMENT_OPTIONS".into(), json!({ "confirmEnrollmentUrl": Value::Null }));
     let page = if logged_in {
-        Page { title: Some(title), js_bundles, css_bundles: vec!["self_enrollment"], env, content, ..Page::default() }
+        Page { title: Some(title), js_bundles, css_bundles: vec!["self_enrollment"], env, content, include_recaptcha, ..Page::default() }
     } else {
         Page {
             title: Some(title),
@@ -402,6 +411,7 @@ async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<
             body_classes: vec!["full-width", "body--login-confirmation"],
             env,
             content,
+            include_recaptcha,
             ..Page::default()
         }
     };

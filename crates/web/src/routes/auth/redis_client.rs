@@ -13,7 +13,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_millis(500);
+/// redis-rb's default `read_timeout` and `write_timeout`.
+const TIMEOUT: Duration = Duration::from_secs(1);
+
+/// `connect_timeout` from the shipped `config/redis.yml`: unset (redis-rb's
+/// 1.0) in test, 0.5 elsewhere.
+fn connect_timeout(test_mode: bool) -> f64 {
+    if test_mode { 1.0 } else { 0.5 }
+}
 
 #[derive(Debug, Clone)]
 pub enum Resp {
@@ -58,30 +65,48 @@ fn target(test_mode: bool) -> (String, u16, u32) {
     (host, port, db)
 }
 
+/// redis-rb's `CannotConnectError` for a failed connect or prelude.
 #[derive(Debug)]
-pub(crate) enum ConnectError {
-    Refused { addr: std::net::SocketAddr, url: String },
-    Other(String),
+pub(crate) struct ConnectError {
+    message: String,
+    /// The `ErrorReport` message: the error and the causes `Canvas::Errors`
+    /// appends.
+    report: String,
 }
 
 impl std::fmt::Display for ConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConnectError::Refused { addr, .. } => write!(f, "redis connect: connection refused ({addr})"),
-            ConnectError::Other(e) => f.write_str(e),
-        }
+        f.write_str(&self.message)
     }
 }
 
 impl ConnectError {
-    /// redis-rb's `CannotConnectError`, with the causes `Canvas::Errors`
-    /// appends: `RedisClient::CannotConnectError`, then `Errno::ECONNREFUSED`.
-    /// The `ErrorReport` message of Rails' `CannotConnectError`, where the
-    /// failure is one Rails shares (a refused connection).
+    fn new(parts: &[String]) -> Self {
+        ConnectError { message: parts[0].clone(), report: parts.join(" caused by ") }
+    }
+
+    /// The `ErrorReport` message of Rails' `Redis::CannotConnectError`.
     pub(crate) fn rails_message(&self) -> Option<String> {
-        let ConnectError::Refused { addr, url } = self else { return None };
-        let errno = format!("Connection refused - connect(2) for {addr}");
-        Some(format!("{errno} ({url}) caused by {errno} caused by {errno}"))
+        Some(self.report.clone())
+    }
+}
+
+/// How a command's connection failed, from the I/O error text.
+enum Lost {
+    Timeout,
+    Errno(&'static str),
+    Eof,
+}
+
+fn lost(io: &str) -> Lost {
+    if io.contains("timed out") || io.contains("temporarily unavailable") || io.contains("WouldBlock") {
+        Lost::Timeout
+    } else if io.contains("reset") {
+        Lost::Errno("Connection reset by peer")
+    } else if io.contains("Broken pipe") {
+        Lost::Errno("Broken pipe")
+    } else {
+        Lost::Eof
     }
 }
 
@@ -90,7 +115,12 @@ impl ConnectError {
 pub(crate) fn unreachable(test_mode: bool) -> crate::api::Fallback {
     match RedisClient::connect_or_raise(test_mode) {
         Err(raised) => raised,
-        Ok(_) => crate::api::Fallback("redis connection"),
+        // the caller's connection failed where this one didn't: a flap
+        Ok(_) => {
+            let (host, port, db) = target(test_mode);
+            let m = format!("EOFError (redis://{host}:{port}/{db})");
+            crate::api::Fallback::raised("Redis::ConnectionError", format!("{m} caused by {m} caused by EOFError"))
+        }
     }
 }
 
@@ -104,11 +134,22 @@ pub(crate) enum CmdError {
 
 impl CmdError {
     /// What the Rails call without `failsafe:` raises: see [`reply_error`].
-    /// A connection lost mid-command isn't modeled.
+    /// A lost connection raises `Redis::ConnectionError`, a silent one
+    /// `Redis::TimeoutError` (redis-rb retries once; this doesn't).
     pub(crate) fn raised(self, test_mode: bool) -> crate::api::Fallback {
-        match self {
-            CmdError::Reply(reply) => reply_error(&reply, test_mode),
-            CmdError::Io(_) => crate::api::Fallback("redis connection lost mid-command"),
+        let io = match self {
+            CmdError::Reply(reply) => return reply_error(&reply, test_mode),
+            CmdError::Io(io) => io,
+        };
+        let (host, port, db) = target(test_mode);
+        let url = format!("redis://{host}:{port}/{db}");
+        match lost(&io) {
+            Lost::Timeout => crate::api::Fallback::raised(
+                "Redis::TimeoutError",
+                format!("Waited {:?} seconds caused by Waited {:?} seconds", TIMEOUT.as_secs_f64(), TIMEOUT.as_secs_f64()),
+            ),
+            Lost::Errno(m) => crate::api::Fallback::raised("Redis::ConnectionError", format!("{m} ({url}) caused by {m} ({url}) caused by {m}")),
+            Lost::Eof => crate::api::Fallback::raised("Redis::ConnectionError", format!("EOFError ({url}) caused by EOFError ({url}) caused by EOFError")),
         }
     }
 }
@@ -143,21 +184,39 @@ impl RedisClient {
     /// [`RedisClient::connect`] where Rails' command has no `failsafe:`: a
     /// refused connection raises `Redis::CannotConnectError` as Rails does.
     pub fn connect_or_raise(test_mode: bool) -> Result<Self, crate::api::Fallback> {
-        Self::open(test_mode).map_err(|e| match e.rails_message() {
-            Some(message) => crate::api::Fallback::raised("Redis::CannotConnectError", message),
-            None => crate::api::Fallback("redis connection"),
-        })
+        Self::open(test_mode).map_err(|e| crate::api::Fallback::raised("Redis::CannotConnectError", e.report))
     }
 
     pub(crate) fn open(test_mode: bool) -> Result<Self, ConnectError> {
         let (host, port, db) = target(test_mode);
-        let resolved = format!("{host}:{port}").to_socket_addrs().ok().and_then(|mut a| a.next());
-        let addr = resolved.ok_or_else(|| ConnectError::Other("redis resolve: no addresses".into()))?;
-        let stream = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|e| {
+        let url = format!("redis://{host}:{port}/{db}");
+        let addr = match format!("{host}:{port}").to_socket_addrs() {
+            Ok(mut a) => a.next(),
+            Err(e) => {
+                // `getaddrinfo: <gai_strerror>`
+                let e = e.to_string();
+                let reason = e.split_once("information: ").map_or(e.as_str(), |(_, r)| r);
+                let m = format!("getaddrinfo: {reason}");
+                return Err(ConnectError::new(&[format!("{m} ({url})"), format!("{m} ({url})"), m.clone(), m]));
+            }
+        };
+        let Some(addr) = addr else {
+            let m = "getaddrinfo: Name or service not known".to_string();
+            return Err(ConnectError::new(&[format!("{m} ({url})"), format!("{m} ({url})"), m.clone(), m]));
+        };
+        let limit = connect_timeout(test_mode);
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs_f64(limit)).map_err(|e| {
+            let errno = match e.kind() {
+                std::io::ErrorKind::ConnectionRefused => format!("Connection refused - connect(2) for {addr}"),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    format!("Connection timed out - user specified timeout for {addr}: {limit:?}s")
+                }
+                _ => format!("{e} - connect(2) for {addr}"),
+            };
             if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                ConnectError::Refused { addr, url: format!("redis://{host}:{port}/{db}") }
+                ConnectError::new(&[format!("{errno} ({url})"), errno.clone(), errno])
             } else {
-                ConnectError::Other(format!("redis connect: {e}"))
+                ConnectError::new(&[format!("{errno} ({url})"), format!("{errno} ({url})"), errno])
             }
         })?;
         let _ = stream.set_read_timeout(Some(TIMEOUT));
@@ -165,9 +224,30 @@ impl RedisClient {
         let mut client = RedisClient {
             reader: BufReader::new(stream),
         };
+        // the prelude: a failure here is a `CannotConnectError`
         if db != 0 {
             let db_str = db.to_string();
-            let _ = client.cmd(&["SELECT", &db_str]).map_err(ConnectError::Other)?;
+            match client.cmd(&["SELECT", &db_str]) {
+                Ok(Resp::Error(reply)) => {
+                    let m = format!("{} ({url})", reply.trim());
+                    return Err(ConnectError::new(&[format!("{m} ({url})"), format!("{m} ({url})"), m, reply.trim().to_string()]));
+                }
+                Ok(_) => {}
+                Err(io) => {
+                    let parts = match lost(&io) {
+                        Lost::Timeout => {
+                            let m = format!("Waited {:?} seconds", TIMEOUT.as_secs_f64());
+                            vec![format!("{m} ({url})"), format!("{m} ({url})"), m]
+                        }
+                        Lost::Errno(m) => vec![format!("{m} ({url}) ({url})"), format!("{m} ({url}) ({url})"), format!("{m} ({url})"), m.to_string()],
+                        Lost::Eof => {
+                            let m = format!("EOFError ({url})");
+                            vec![format!("{m} ({url})"), format!("{m} ({url})"), m, "EOFError".to_string()]
+                        }
+                    };
+                    return Err(ConnectError::new(&parts));
+                }
+            }
         }
         Ok(client)
     }
