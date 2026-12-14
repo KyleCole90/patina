@@ -12,6 +12,10 @@ saac = sroot.authentication_providers.create!(auth_type: "saml", idp_entity_id: 
                                               certificate_fingerprint: idp_fp, sig_alg: nil)
 suser = User.create!(name: "Saml User", workflow_state: "registered")
 suser.pseudonyms.create!(account: sroot, unique_id: "user@example.com", authentication_provider: saac)
+# the forged NameID in the tampered and XSW fixtures: a signature check that
+# lets them through logs this user in instead of failing (gate 4)
+auser = User.create!(name: "Saml Admin", workflow_state: "registered")
+auser.pseudonyms.create!(account: sroot, unique_id: "admin@example.com", authentication_provider: saac)
 sroot2 = Account.create!(name: "Saml Meta Root")
 sroot2.settings[:saml_entity_id] = "http://canvas.example.com/saml2"
 sroot2.save!
