@@ -1,0 +1,142 @@
+{"in":"IA==","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in ' ","class":"JSON::ParserError"}
+{"in":"Cgkg","err":"Empty input (after ) at line 1, column 3 [parse.c:1239] in '\n\t ","class":"JSON::ParserError"}
+{"in":"e30geA==","err":"unexpected character (after ) at line 1, column 4 [parse.c:931] in '{} x","class":"JSON::ParserError"}
+{"in":"e317fQ==","err":"unexpected characters after the JSON document (after ) at line 1, column 2 [parse.c:870] in '{}{}","class":"JSON::ParserError"}
+{"in":"W10gMQ==","err":"unexpected characters after the JSON document (after ) at line 1, column 3 [parse.c:870] in '[] 1","class":"JSON::ParserError"}
+{"in":"MSAy","err":"unexpected characters after the JSON document (after ) at line 1, column 2 [parse.c:870] in '1 2","class":"JSON::ParserError"}
+{"in":"IngiICJ5Ig==","err":"unexpected characters after the JSON document (after ) at line 1, column 4 [parse.c:870] in '\"x\" \"y\"","class":"JSON::ParserError"}
+{"in":"e30gLyogYyAqLw==","err":"unexpected characters after the JSON document (after ) at line 1, column 3 [parse.c:870] in '{} /* c */","class":"JSON::ParserError"}
+{"in":"e30gLy8gYw==","err":"unexpected characters after the JSON document (after ) at line 1, column 3 [parse.c:870] in '{} // c","class":"JSON::ParserError"}
+{"in":"eyJhIjoxfSBudWxs","err":"unexpected characters after the JSON document (after ) at line 1, column 8 [parse.c:870] in '{\"a\":1} null","class":"JSON::ParserError"}
+{"in":"eyJhIjoxfSAgLCA=","err":"unexpected comma (after ) at line 1, column 10 [parse.c:824] in '{\"a\":1}  , ","class":"JSON::ParserError"}
+{"in":"e30KfQ==","err":"unexpected hash close (after ) at line 2, column 2 [parse.c:805] in '{}\n}","class":"JSON::ParserError"}
+{"in":"e30A","ok":"{}"}
+{"in":"eA==","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in 'x","class":"JSON::ParserError"}
+{"in":"ICB4","err":"Empty input (after ) at line 1, column 3 [parse.c:1239] in '  x","class":"JSON::ParserError"}
+{"in":"XQ==","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in ']","class":"JSON::ParserError"}
+{"in":"fQ==","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in '}","class":"JSON::ParserError"}
+{"in":"Og==","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in ':","class":"JSON::ParserError"}
+{"in":"LA==","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in ',","class":"JSON::ParserError"}
+{"in":"Ww==","err":"unexpected character (after [0]) at line 1, column 1 [parse.c:863] in '[","class":"JSON::ParserError"}
+{"in":"ew==","err":"unexpected character (after ) at line 1, column 1 [parse.c:863] in '{","class":"JSON::ParserError"}
+{"in":"eyJhIjo=","err":"unexpected character (after a) at line 1, column 5 [parse.c:863] in '{\"a\":","class":"JSON::ParserError"}
+{"in":"eyJhIg==","err":"unexpected character (after a) at line 1, column 4 [parse.c:863] in '{\"a\"","class":"JSON::ParserError"}
+{"in":"eyJhIjoxLA==","err":"unexpected character (after a) at line 1, column 7 [parse.c:863] in '{\"a\":1,","class":"JSON::ParserError"}
+{"in":"WzEs","err":"unexpected character (after [1]) at line 1, column 3 [parse.c:863] in '[1,","class":"JSON::ParserError"}
+{"in":"WzE=","err":"unexpected character (after [1]) at line 1, column 2 [parse.c:863] in '[1","class":"JSON::ParserError"}
+{"in":"WzEgMl0=","err":"expected comma (after [1]) at line 1, column 4 [parse.c:762] in '[1 2]","class":"JSON::ParserError"}
+{"in":"WzEsXQ==","err":"expected array element, not an array close (after ) at line 1, column 4 [parse.c:785] in '[1,]","class":"JSON::ParserError"}
+{"in":"WywxXQ==","err":"unexpected comma (after [0]) at line 1, column 2 [parse.c:830] in '[,1]","class":"JSON::ParserError"}
+{"in":"eyJhIjoxLH0=","err":"expected hash key, not a hash close (after a) at line 1, column 8 [parse.c:810] in '{\"a\":1,}","class":"JSON::ParserError"}
+{"in":"eyx9","err":"unexpected comma (after ) at line 1, column 2 [parse.c:830] in '{,}","class":"JSON::ParserError"}
+{"in":"eyJhIiAxfQ==","err":"expected colon (after a) at line 1, column 6 [parse.c:762] in '{\"a\" 1}","class":"JSON::ParserError"}
+{"in":"eyJhIjo6MX0=","err":"unexpected colon (after a) at line 1, column 6 [parse.c:840] in '{\"a\"::1}","class":"JSON::ParserError"}
+{"in":"ezE6Mn0=","err":"expected hash pair or close (after ) at line 1, column 2 [parse.c:762] in '{1:2}","class":"JSON::ParserError"}
+{"in":"eyJhIjoxICJiIjoyfQ==","err":"expected comma, not a string (after a) at line 1, column 9 [parse.c:583] in '{\"a\":1 \"b\":2}","class":"JSON::ParserError"}
+{"in":"eyJhIjp7ImIiOlsxLDIseyJjIjp9XX19","err":"expected hash value, not a hash close (after a.b[2].c) at line 1, column 21 [parse.c:810] in '{\"a\":{\"b\":[1,2,{\"c\":}]}}","class":"JSON::ParserError"}
+{"in":"eyJhIjp7ImIiOlsxLDIseyJjIiB9XX19","err":"expected colon, not a hash close (after a.b[2].c) at line 1, column 21 [parse.c:810] in '{\"a\":{\"b\":[1,2,{\"c\" }]}}","class":"JSON::ParserError"}
+{"in":"W1tbW11dXQ==","err":"unexpected character (after [1]) at line 1, column 7 [parse.c:863] in '[[[[]]]","class":"JSON::ParserError"}
+{"in":"W3sieCI6WzEsWzIseyJ5Ijp0cnV9XV19XQ==","err":"expected true (after [0].x[1][1].y) at line 1, column 21 [parse.c:118] in '[{\"x\":[1,[2,{\"y\":tru}]]}]","class":"JSON::ParserError"}
+{"in":"dHJ1","err":"Empty input (after ) at line 1, column 4 [parse.c:1239] in 'tru","class":"JSON::ParserError"}
+{"in":"bnVs","err":"Empty input (after ) at line 1, column 4 [parse.c:1239] in 'nul","class":"JSON::ParserError"}
+{"in":"ZmFscw==","err":"Empty input (after ) at line 1, column 5 [parse.c:1239] in 'fals","class":"JSON::ParserError"}
+{"in":"dHJ1ZQ==","ok":"true"}
+{"in":"ZmFsc2U=","ok":"false"}
+{"in":"bnVsbA==","ok":"null"}
+{"in":"ImFiYw==","err":"Empty input (after ) at line 1, column 4 [parse.c:1239] in '\"abc","class":"JSON::ParserError"}
+{"in":"ImFiAGMi","err":"Empty input (after ) at line 1, column 3 [parse.c:1239] in '\"ab","class":"JSON::ParserError"}
+{"in":"ImFcdTEyIg==","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '\"a\\u12\"","class":"JSON::ParserError"}
+{"in":"ImFcdVpaWloi","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '\"a\\uZZZZ\"","class":"JSON::ParserError"}
+{"in":"Ilx1ZDgwMCI=","ok":"\"Ì†Ä\""}
+{"in":"Ilx1ZDgwMFx1ZGMwMCI=","ok":"\"êÄÄ\""}
+{"in":"Ilx1ZGMwMHgi","ok":"\"Ì∞Äx\""}
+{"in":"Ilx1ZDgzZFx1ZGUwMCI=","ok":"\"üòÄ\""}
+{"in":"IlxxIg==","ok":"\"q\""}
+{"in":"Ilx1MDAwMCI=","ok":"\"\\u0000\""}
+{"in":"ImFc","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '\"a\\","class":"JSON::ParserError"}
+{"in":"WyJhXCJd","err":"quoted string not terminated (after [0]) at line 1, column 3 [parse.c:408] in '[\"a\\\"]","class":"JSON::ParserError"}
+{"in":"Iv8i","unjson":"JSON::GeneratorError"}
+{"in":"eyJcdTAwZTkiOjF9","ok":"{\"√©\":1}"}
+{"in":"eyJrXG4iOjEsImoiOn0=","err":"expected hash value, not a hash close (after j) at line 1, column 14 [parse.c:810] in '{\"k\\n\":1,\"j\":}","class":"JSON::ParserError"}
+{"in":"eyJrXG4iOjEsImoiOjIsfQ==","err":"expected hash key, not a hash close (after j) at line 1, column 16 [parse.c:810] in '{\"k\\n\":1,\"j\":2,}","class":"JSON::ParserError"}
+{"in":"MDE=","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '01","class":"JSON::ParserError"}
+{"in":"MDA=","ok":"0"}
+{"in":"LQ==","ok":"0"}
+{"in":"LXg=","err":"unexpected character (after ) at line 1, column 2 [parse.c:931] in '-x","class":"JSON::ParserError"}
+{"in":"MS4=","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '1.","class":"JSON::ParserError"}
+{"in":"LS41","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '-.5","class":"JSON::ParserError"}
+{"in":"LjU=","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in '.5","class":"JSON::ParserError"}
+{"in":"MS41ZQ==","err":"Empty input (after ) at line 1, column 4 [parse.c:1239] in '1.5e","class":"JSON::ParserError"}
+{"in":"MWU=","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '1e","class":"JSON::ParserError"}
+{"in":"MWUr","err":"Empty input (after ) at line 1, column 3 [parse.c:1239] in '1e+","class":"JSON::ParserError"}
+{"in":"MUU1","ok":"100000.0"}
+{"in":"MWU0MDA=","ok":"null"}
+{"in":"LTFlNDAw","ok":"null"}
+{"in":"MWUtNDAw","ok":"0.0"}
+{"in":"bmFu","ok":"null"}
+{"in":"LW5hbg==","ok":"null"}
+{"in":"TmFO","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in 'NaN","class":"JSON::ParserError"}
+{"in":"bkFu","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in 'nAn","class":"JSON::ParserError"}
+{"in":"SW5maW5pdHk=","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in 'Infinity","class":"JSON::ParserError"}
+{"in":"LUluZmluaXR5","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in '-Infinity","class":"JSON::ParserError"}
+{"in":"KzE=","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in '+1","class":"JSON::ParserError"}
+{"in":"MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=","ok":"12345678901234567890"}
+{"in":"LTkyMjMzNzIwMzY4NTQ3NzU4MDg=","ok":"-9223372036854775808"}
+{"in":"OTIyMzM3MjAzNjg1NDc3NTgwNw==","ok":"9223372036854775807"}
+{"in":"OTIyMzM3MjAzNjg1NDc3NTgwOA==","ok":"9223372036854775808"}
+{"in":"MTg0NDY3NDQwNzM3MDk1NTE2MTY=","ok":"18446744073709551616"}
+{"in":"MTIzNDU2Nzg5MDEyMzQ1Ni41","ok":"1234567890123456"}
+{"in":"MTIzNDU2Nzg5MDEyMzQ1NjcuNWU=","err":"Empty input (after ) at line 1, column 20 [parse.c:1239] in '12345678901234567.5e","class":"JSON::ParserError"}
+{"in":"MC4x","ok":"0.1"}
+{"in":"LTA=","ok":"0"}
+{"in":"LTAuMA==","ok":"0.0"}
+{"in":"MS41RSsz","ok":"1500.0"}
+{"in":"eyJhIjoxLCJhIjoyLCJiIjozfQ==","ok":"{\"a\":2,\"b\":3}"}
+{"in":"eyJhIjoxLCJiIjoyLCJhIjozfQ==","ok":"{\"a\":3,\"b\":2}"}
+{"in":"WzEsIjIiLHRydWUsbnVsbCx7IngiOltdfV0=","ok":"[1,\"2\",true,null,{\"x\":[]}]"}
+{"in":"WwoxLAoyCiwKXQ==","err":"expected array element, not an array close (after ) at line 5, column 2 [parse.c:785] in '[\n1,\n2\n,\n]","class":"JSON::ParserError"}
+{"in":"ewogICJhIjogMSwKICAiYiI6IHgKfQ==","err":"unexpected character (after b) at line 3, column 9 [parse.c:931] in '{\n  \"a\": 1,\n  \"b\": x\n}","class":"JSON::ParserError"}
+{"in":"Lyogb25seSAqLw==","err":"Empty input (after ) at line 1, column 10 [parse.c:1239] in '/* only */","class":"JSON::ParserError"}
+{"in":"Ly8gb25seQ==","err":"Empty input (after ) at line 1, column 7 [parse.c:1239] in '// only","class":"JSON::ParserError"}
+{"in":"L3g=","err":"Empty input (after ) at line 1, column 2 [parse.c:1239] in '/x","class":"JSON::ParserError"}
+{"in":"WzEveF0=","err":"unexpected character (after [1]) at line 1, column 4 [parse.c:931] in '[1/x]","class":"JSON::ParserError"}
+{"in":"WzEgLyogYyAqLyAsMl0=","ok":"[1,2]"}
+{"in":"eyJhIjoxfS8v","err":"unexpected characters after the JSON document (after ) at line 1, column 7 [parse.c:870] in '{\"a\":1}//","class":"JSON::ParserError"}
+{"in":"IlwvXGJcZlxuXHJcdCI=","ok":"\"/\\b\\f\\n\\r\\t\""}
+{"in":"eyJhIjoiCSJ9","ok":"{\"a\":\"\\t\"}"}
+{"in":"WyJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4IiwieCIsIngiLCJ4Iix5XQ==","err":"unexpected character (after [40]) at line 1, column 162 [parse.c:931] in '[\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",y]","class":"JSON::ParserError"}
+{"in":"eyJra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2siOn0=","err":"expected hash value, not a hash close (after ) at line 1, column 305 [parse.c:810] in '{\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\":}","class":"JSON::ParserError"}
+{"in":"eyJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiOnsiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIjpbMSwyLH19fQ==","err":"expected array element, not a hash close (after aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa in '{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":{\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\":[1,2,}}}","class":"JSON::ParserError"}
+{"in":"W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbWzEsXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXXg=","err":"expected array element, not an array close (after [0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][ in '[[[[[[[[[[[[[[[[[[[[[[[[[[[[1,]]]]]]]]]]]]]]]]]]]]]]]]]]]]x","class":"JSON::ParserError"}
+{"in":"eyLDqSI6fQ==","err":"expected hash value, not a hash close (after √©) at line 1, column 7 [parse.c:810] in '{\"√©\":}","class":"JSON::ParserError"}
+{"in":"WyLDqSIgMV0=","err":"expected comma (after [1]) at line 1, column 7 [parse.c:762] in '[\"√©\" 1]","class":"JSON::ParserError"}
+{"in":"eyJhIjoiYiIgfXg=","err":"unexpected character (after ) at line 1, column 11 [parse.c:931] in '{\"a\":\"b\" }x","class":"JSON::ParserError"}
+{"in":"77u/e30=","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in 'Ôªø{}","class":"JSON::ParserError"}
+{"in":"eyJhIjpudWx9","err":"expected null (after a) at line 1, column 9 [parse.c:110] in '{\"a\":nul}","class":"JSON::ParserError"}
+{"in":"Wy1d","ok":"[0]"}
+{"in":"Wy0sMV0=","ok":"[0,1]"}
+{"in":"WzFlNSwyRS0zLDAuMDAwXQ==","ok":"[100000.0,0.002,0.0]"}
+{"in":"WzEuNWVd","err":"Invalid float","class":"JSON::ParserError"}
+{"in":"WzEyMzQ1Njc4OTAxMjM0NTY3LjVlXQ==","err":"Invalid value for BigDecimal()","class":"Oj::ParseError"}
+{"in":"eyJhIjoxZX0=","err":"Invalid float","class":"JSON::ParserError"}
+{"in":"WzFlOTk5OTld","ok":"[null]"}
+{"in":"WzFlMTAwMDAwXQ==","ok":"[null]"}
+{"in":"WzFlMTAwMDAweF0=","err":"unexpected character (after [1]) at line 1, column 10 [parse.c:931] in '[1e100000x]","class":"JSON::ParserError"}
+{"in":"WzEyMzQ1Njc4OTAxMjM0NTY3XQ==","ok":"[12345678901234567]"}
+{"in":"WzAuMWUxXQ==","ok":"[1.0]"}
+{"in":"Ilx1ZDgwMFx1MDA0MSI=","ok":"\"êÅÅ\""}
+{"in":"Ilx1ZDgwMFx1WlpaWiI=","err":"Empty input (after ) at line 1, column 1 [parse.c:1239] in '\"\\ud800\\uZZZZ\"","class":"JSON::ParserError"}
+{"in":"WzEsMl0AanVuaw==","ok":"[1,2]"}
+{"in":"eyJhXHUwMDAwYiI6MX0=","ok":"{\"a\\u0000b\":1}"}
+{"in":"WwFd","err":"unexpected character (after [0]) at line 1, column 2 [parse.c:931] in '[\u0001]","class":"JSON::ParserError"}
+{"in":"WyIBIl0=","ok":"[\"\\u0001\"]"}
+{"in":"WzBlNV0=","ok":"[0.0]"}
+{"in":"WzAwLjVd","ok":"[0.5]"}
+{"in":"Wy0wZS0wXQ==","ok":"[0.0]"}
+{"in":"eyJhIjotfQ==","ok":"{\"a\":0}"}
+{"in":"eyJhIjpbMV0KLCJiIjpbMixdfQ==","err":"expected array element, not an array close (after b) at line 2, column 10 [parse.c:785] in '{\"a\":[1]\n,\"b\":[2,]}","class":"JSON::ParserError"}
+{"in":"WzEsMix7ImEiOlszLHsiYiI6fV19XQ==","err":"expected hash value, not a hash close (after [2].a[1].b) at line 1, column 19 [parse.c:810] in '[1,2,{\"a\":[3,{\"b\":}]}]","class":"JSON::ParserError"}
+{"in":"eyJhIjpbMSwyLDNdLCJiIjo=","err":"unexpected character (after b) at line 1, column 17 [parse.c:863] in '{\"a\":[1,2,3],\"b\":","class":"JSON::ParserError"}
+{"in":"eyIiOjF9","ok":"{\"\":1}"}
+{"in":"eyIiOn0=","err":"expected hash value, not a hash close (after ) at line 1, column 5 [parse.c:810] in '{\"\":}","class":"JSON::ParserError"}
+{"in":"W3t9LCB7IiI6W119LCBd","err":"expected array element, not an array close (after ) at line 1, column 15 [parse.c:785] in '[{}, {\"\":[]}, ]","class":"JSON::ParserError"}

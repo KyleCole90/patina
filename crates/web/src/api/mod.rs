@@ -9,6 +9,7 @@ pub mod find;
 pub mod format;
 pub mod locale;
 pub mod json;
+pub(crate) mod oj;
 pub mod paginate;
 pub mod params;
 pub mod raised;
@@ -697,25 +698,26 @@ fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Bo
         return Err(BodyFault::Failsafe);
     }
     if data.is_some() {
-        // Rails parses deeper JSON (to about 740 nested objects, then a
-        // `SystemStackError`), but serde_json stops at 128
-        if crate::api::json::nesting(body) > 120 {
-            return Err(BodyFault::Unported(Fallback("JSON nested past serde_json's limit")));
-        }
         // `ActiveSupport::JSON.decode`; anything but a hash is `{ _json: data }`.
-        // Oj words a blank body or trailing data in ways `ruby_parse` doesn't.
-        let trailing = serde_json::from_slice::<serde_json::Value>(body)
-            .is_err_and(|e| e.to_string().starts_with("trailing characters"));
-        if trailing || body.iter().all(u8::is_ascii_whitespace) {
-            return Err(BodyFault::Unported(Fallback("JSON body Oj words its own way")));
-        }
-        let data = crate::api::json::ruby_parse(body).map_err(|e| {
+        let parsed = crate::api::oj::parse(body).map_err(|e| {
             let detail = format!("Error occurred while parsing request parameters caused by {}", e.message);
             BodyFault::ParseError(format!("{detail} caused by {detail}"))
         })?;
-        // a form-only handler reads params as text, not JSON's types
-        if json == BodyKind::Form {
-            return Err(BodyFault::Unported(Fallback("non-form request body")));
+        if parsed.too_deep {
+            return Err(BodyFault::Unported(Fallback("JSON nested to Ruby's stack limit")));
+        }
+        // `check_param_encoding` raises in middleware
+        if parsed.invalid_utf8 {
+            return Err(BodyFault::Failsafe);
+        }
+        if parsed.unrepresentable {
+            return Err(BodyFault::Unported(Fallback("JSON number past 64 bits, Infinity or NaN")));
+        }
+        let data = parsed.value;
+        // a form-only handler reads params as a form gives them; a JSON
+        // number or boolean is a type no form makes
+        if json == BodyKind::Form && !form_shaped(&data) {
+            return Err(BodyFault::Unported(Fallback("JSON number or boolean to a form handler")));
         }
         params = match data {
             serde_json::Value::Object(map) => params.with_json(map),
@@ -723,6 +725,18 @@ fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Bo
         };
     }
     Ok(params)
+}
+
+/// Whether `params` from this JSON could have come from a form: strings and
+/// nils under named keys, in hashes and lists of non-lists.
+fn form_shaped(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(_) | Value::Null => true,
+        Value::Object(m) => m.iter().all(|(k, v)| !k.is_empty() && form_shaped(v)),
+        Value::Array(a) => a.iter().all(|v| !v.is_array() && form_shaped(v)),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// `ActionDispatch::Http::Parameters::ParseError` through `ExceptionsApp`:
