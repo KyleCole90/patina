@@ -2058,6 +2058,11 @@ async fn syllabus_a11y_scan_action(
     let body_html = course.syllabus_body.as_deref().unwrap_or("");
     let now = call.ctx.clock.now_naive();
     let published = matches!(course.workflow_state.as_str(), "available" | "completed");
+    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE {
+        Ok(Vec::new())
+    } else {
+        crate::routes::accessibility::check_scan_content(body_html)?
+    };
 
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = cdb::upsert_syllabus_a11y_scan(
@@ -2075,7 +2080,7 @@ async fn syllabus_a11y_scan_action(
         let s = cdb::finish_syllabus_a11y_scan(&mut tx, scan.id, "failed", 0, Some(msg), now).await?;
         (s, vec![])
     } else {
-        let checked = match canvas_a11y::check_content(body_html) {
+        let checked = match checked {
             Ok(c) => c,
             Err(u) => {
                 tx.commit().await.map_err(crate::api::Fallback::after_write)?;

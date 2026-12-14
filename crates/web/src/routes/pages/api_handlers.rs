@@ -2372,7 +2372,7 @@ pub(crate) async fn accessibility_scan(
     let checked = if body_html.len() > MAX_A11Y_HTML_SIZE {
         Vec::new()
     } else {
-        match canvas_a11y::check_content(body_html) {
+        match crate::routes::accessibility::check_scan_content(body_html)? {
             Ok(c) => c,
             Err(u) => {
                 let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;

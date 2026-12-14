@@ -10,6 +10,20 @@ pub(crate) fn check_raised(u: canvas_a11y::Unsupported) -> Fallback {
     Fallback::raised("SystemStackError", u.0.to_string())
 }
 
+/// `Accessibility::Issue#check_content` for a resource scan, before the
+/// scan is written. An issue whose node path overflows
+/// `accessibility_issues.node_path` (1024 chars) is refused: Rails rescues
+/// that insert into a failed scan with an error report and its backtrace.
+pub(crate) fn check_scan_content(
+    html: &str,
+) -> Result<Result<Vec<canvas_a11y::Issue>, canvas_a11y::Unsupported>, Fallback> {
+    let checked = canvas_a11y::check_content(html);
+    if checked.as_ref().is_ok_and(|c| c.iter().any(|i| i.path.chars().count() > 1024)) {
+        return Err(Fallback("a11y issue node_path over 1024 chars"));
+    }
+    Ok(checked)
+}
+
 /// What `ContentLoader` or `HtmlFixer` raises out of the action.
 fn fix_failure(f: canvas_a11y::fix::Failure) -> Fallback {
     match f {

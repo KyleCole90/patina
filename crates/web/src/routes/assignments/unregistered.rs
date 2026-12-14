@@ -1097,7 +1097,7 @@ async fn accessibility_scan_action(
 
     let body_html = asg.description.as_deref().unwrap_or("");
     let checked = if body_html.len() <= MAX_A11Y_HTML_SIZE {
-        Some(canvas_a11y::check_content(body_html))
+        Some(crate::routes::accessibility::check_scan_content(body_html)?)
     } else {
         None
     };

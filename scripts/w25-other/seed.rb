@@ -131,7 +131,20 @@ if variant.start_with?("a11y")
             "txt1010" => deep[1010, "x"], "txt1011" => deep[1011, "x"],
             "img1011" => deep[1011, "<img src=a.png>"], "img1012" => deep[1012, "<img src=a.png>"] }
   pages = (990..1003).to_h { |n| ["img#{n}", deep[n, "<img src=a.png>"]] } if variant == "a11yimg"
+  pages = { "img200" => deep[200, "<img src=a.png>"], "img300" => deep[300, "<img src=a.png>"] } if variant == "a11ylong"
   a11y = { course: course.id, pages: pages.to_h { |k, body| [k, course.wiki_pages.create!(title: k, body:).id] } }
+  # cp25: node paths over accessibility_issues.node_path's 1024 chars (Rails
+  # rescues the insert into a failed scan), in each scanned resource type
+  if variant == "a11ylong"
+    course.update!(syllabus_body: deep[300, "<img src=a.png>"])
+    c2 = Course.create!(account: root, name: "A11y 2", workflow_state: "available", syllabus_body: deep[200, "<img src=a.png>"])
+    c2.enroll_teacher(teacher, enrollment_state: "active")
+    a11y[:course2] = c2.id
+    a11y[:assignments] = { "img200" => deep[200, "<img src=a.png>"], "img300" => deep[300, "<img src=a.png>"] }
+                         .to_h { |k, d| [k, course.assignments.create!(title: k, description: d).id] }
+    a11y[:announcements] = { "img300" => course.announcements.create!(title: "a300", message: deep[300, "<img src=a.png>"]).id }
+    a11y[:topics] = { "img300" => course.discussion_topics.create!(title: "t300", message: deep[300, "<img src=a.png>"]).id }
+  end
 end
 
 puts({ root: root.id, site_admin: site_admin.id, sa: sa.id, sa_p: sa_p.id, admin_p: admin_p.id,

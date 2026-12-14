@@ -106,6 +106,19 @@ def a11y(s):
                         form={k: v for k, v in form.items() if k != "path"}))
     out.append(Case("scan logged out", f"/api/v1/courses/{c}/pages/{next(iter(pages.values()))}/accessibility/scan", None,
                     method="POST", write=True))
+    for name, aid in s["a11y"].get("assignments", {}).items():
+        out.append(Case(f"scan asg {name}", f"/api/v1/courses/{c}/assignments/{aid}/accessibility/scan", "teacher",
+                        method="POST", write=True))
+    for name, aid in s["a11y"].get("announcements", {}).items():
+        out.append(Case(f"scan ann {name}", f"/api/v1/courses/{c}/announcements/{aid}/accessibility/scan", "teacher",
+                        method="POST", write=True))
+    for name, tid in s["a11y"].get("topics", {}).items():
+        out.append(Case(f"scan topic {name}", f"/api/v1/courses/{c}/discussion_topics/{tid}/accessibility/scan",
+                        "teacher", method="POST", write=True))
+    if "course2" in s["a11y"]:
+        for name, cid in [("syl300", c), ("syl200", s["a11y"]["course2"])]:
+            out.append(Case(f"scan {name}", f"/api/v1/courses/{cid}/syllabus/accessibility/scan", "teacher",
+                            method="POST", write=True))
     return out
 
 
