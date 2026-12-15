@@ -461,7 +461,7 @@ pub async fn load(
     facts: &mut Facts,
     scope: &CourseworkScope,
 ) -> Result<(), sqlx::Error> {
-    load_with_item(pool, facts, scope, None).await
+    load_with_item(pool, facts, scope, None, None).await
 }
 
 /// Quizzes and ungraded pages have their own override foreign keys.
@@ -474,7 +474,17 @@ pub enum AvailabilityItem {
 
 /// Load the same overrides, memberships and section visibility used for assignments.
 pub async fn load_availability(pool: &PgPool, facts: &mut Facts, item: AvailabilityItem) -> Result<(), sqlx::Error> {
-    load_with_item(pool, facts, &CourseworkScope::default(), Some(item)).await
+    load_with_item(pool, facts, &CourseworkScope::default(), Some(item), None).await
+}
+
+/// A draft discussion has no id for the topic loader. Account groups
+/// also have no parent course from which to discover the group.
+pub async fn load_topic_draft(
+    pool: &PgPool,
+    facts: &mut Facts,
+    group: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    load_with_item(pool, facts, &CourseworkScope::default(), None, group).await
 }
 
 async fn load_with_item(
@@ -482,6 +492,7 @@ async fn load_with_item(
     facts: &mut Facts,
     scope: &CourseworkScope,
     item: Option<AvailabilityItem>,
+    draft_group: Option<i64>,
 ) -> Result<(), sqlx::Error> {
     let cw = &mut facts.coursework;
 
@@ -903,7 +914,7 @@ async fn load_with_item(
     }
 
     // 11. Groups & GroupCategories & GroupMemberships
-    let mut group_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut group_ids: BTreeSet<i64> = draft_group.into_iter().collect();
     for dt in cw.discussion_topics.values() {
         if let TopicContext::Group(g) = dt.context {
             group_ids.insert(g);

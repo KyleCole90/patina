@@ -92,19 +92,19 @@ pub async fn update_discussion(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_discussion_action(call, course, topic, lang, false)).await
+    api::serve_json(app, req, move |call| update_discussion_action(call, course, topic, lang, DiscussionAction::Rest)).await
 }
 
 /// `update_ungraded_discussion`: the date details update for a topic with only
 /// `assignment_overrides` in its params.
 pub(crate) async fn update_discussion_overrides(call: Call, course_id: i64, topic_id: i64) -> Outcome {
-    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None, false).await
+    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None, DiscussionAction::SaveTopic).await
 }
 
 /// GraphQL saves the topic and overrides in a single transaction. Check
 /// the override batch before any writes to preserve rollback on failure.
 pub(crate) async fn validate_discussion_overrides(call: Call, course_id: i64, topic_id: i64) -> Outcome {
-    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None, true).await
+    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None, DiscussionAction::ValidateTopic).await
 }
 
 /// The checks `update_discussion_overrides` makes on its `assignment_overrides`,
@@ -2167,12 +2167,19 @@ async fn update_page_action(
     Ok(no_content_response())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum DiscussionAction {
+    Rest,
+    SaveTopic,
+    ValidateTopic,
+}
+
 async fn update_discussion_action(
     call: Call,
     raw_course: String,
     raw_topic: String,
     lang: Option<String>,
-    validate_only: bool,
+    action: DiscussionAction,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
@@ -2205,7 +2212,10 @@ async fn update_discussion_action(
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &cw).await?;
-    let allowed = perm
+    // DiscussionBase#update_ungraded_discussion runs under the topic
+    // mutation's existing create/update permission. The standalone date
+    // endpoint additionally checks manage_assign_to.
+    let allowed = action != DiscussionAction::Rest || perm
         .ask(|p| {
             p.facts
                 .coursework
@@ -2313,7 +2323,7 @@ async fn update_discussion_action(
         None
     };
 
-    if validate_only {
+    if action == DiscussionAction::ValidateTopic {
         return Ok(call.json(serde_json::Value::Null));
     }
     store::update_discussion_topic_dates(pool, topic.id, new_unlock, new_lock, new_ov, now).await?;

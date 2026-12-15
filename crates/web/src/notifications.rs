@@ -1948,6 +1948,68 @@ pub(crate) async fn plan_new_topic_for_participants(
     Ok(Some(TopicBroadcast { users, item, context_path: format!("courses/{course_id}"), context_name, root_account_id }))
 }
 
+/// Groups outside a course use the group's availability, members and
+/// permissions directly. No instructors are added to this audience.
+pub(crate) async fn plan_account_group_notice(
+    pool: &canvas_db::PgPool,
+    group_id: i64,
+    author: i64,
+    message: Option<&str>,
+    announcement: bool,
+    locked: bool,
+) -> Result<(Option<AnnouncementBroadcast>, Option<TopicBroadcast>), crate::api::Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+    use canvas_policy::ids::UserId;
+
+    let Some(group) = ns::group_facts(pool, group_id).await?.filter(|g| g.available) else {
+        return Ok((None, None));
+    };
+    let mut users = ns::group_participants_with_observers(pool, group_id, None).await?;
+    if !users.contains(&author) {
+        users.push(author);
+    }
+    let facts = load_groups(pool, &GroupScope {
+        groups: vec![group_id],
+        users: users.iter().copied().map(UserId).collect(),
+        ..GroupScope::default()
+    }).await?;
+    let can_reply_users = {
+        let policy = Policy::new(&facts, &NoFlags, chrono::Utc::now().naive_utc());
+        let grants = |uid, right| facts.group_facts.groups.get(&group_id)
+            .is_some_and(|g| policy.grants(g, Some(UserId(uid)), right));
+        users.retain(|&uid| if announcement {
+            uid != author && grants(uid, "read_announcements")
+        } else {
+            grants(uid, "read_forum")
+        });
+        users.iter().copied().filter(|&uid| {
+            grants(uid, "post_to_forum") && (!locked || grants(uid, "moderate_forum"))
+        }).collect()
+    };
+    let context_path = format!("groups/{group_id}");
+    let root_account_id = group.root_account_id;
+    if announcement {
+        let mut items = Vec::new();
+        for (name, recipients) in [("New Announcement", users.as_slice()), ("Announcement Created By You", &[author][..])] {
+            if let Some(item) = plan(pool, name, recipients, root_account_id).await? {
+                items.push(item);
+            }
+        }
+        if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+            validate_simple_html(message.unwrap_or(""), true)?;
+        }
+        Ok((Some(AnnouncementBroadcast { items, context_path, course_name: group.name, root_account_id, can_reply_users }), None))
+    } else if let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? {
+        if !item.1.deliveries.is_empty() {
+            validate_simple_html(message.unwrap_or(""), false)?;
+        }
+        Ok((None, Some(TopicBroadcast { users, item, context_path, context_name: group.name, root_account_id })))
+    } else {
+        Ok((None, None))
+    }
+}
+
 /// [`plan_new_topic`] for a topic in a course's group: the group's members
 /// and the author, plus the course's instructors by date
 /// (`active_participants_include_tas_and_teachers`), who can read the
