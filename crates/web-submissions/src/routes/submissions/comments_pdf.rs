@@ -5,6 +5,9 @@
 //! `anonymize_students?` guard and `manage_grades | view_all_grades` permission
 //! check as Rails.
 
+#[path = "comment_fonts.rs"]
+mod fonts;
+use fonts::Fonts;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -29,10 +32,18 @@ pub(super) async fn index_pdf(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    serve_web(app, req, false, move |call| {
+    let pdf = req.headers().get(header::ACCEPT).is_some_and(|v| v == "application/pdf");
+    let mut res = serve_web(app, req, false, move |call| {
+        crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
+            no_context: true,
+            ..Default::default()
+        });
         index_pdf_action(call, submission_id, lang)
-    })
-    .await
+    }).await;
+    if pdf && res.status().is_redirection() {
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf; charset=utf-8"));
+    }
+    res
 }
 
 fn page_dimensions(page_size: &str) -> Option<(f64, f64)> {
@@ -190,7 +201,7 @@ fn afm_kern(table: &[((u8, u8), i16)], a: u8, b: u8) -> i16 {
 
 fn format_tj(s: &str, bold: bool) -> String {
     let kerns = if bold { HELV_BOLD_KERNS } else { HELV_KERNS };
-    let bytes = s.as_bytes();
+    let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(s);
     let mut out = String::from("[<");
     for i in 0..bytes.len() {
         let _ = write!(out, "{:02x}", bytes[i]);
@@ -208,12 +219,25 @@ fn format_tj(s: &str, bold: bool) -> String {
 fn measure_afm_width(s: &str, size: f64, bold: bool) -> f64 {
     let widths = if bold { &HELV_BOLD_WIDTHS } else { &HELV_WIDTHS };
     let kerns = if bold { HELV_BOLD_KERNS } else { HELV_KERNS };
-    let bytes = s.as_bytes();
+    let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(s);
     let mut total: i64 = 0;
     for i in 0..bytes.len() {
         let b = bytes[i];
         if (32..=126).contains(&b) {
             total += widths[(b - 32) as usize] as i64;
+        } else if b >= 128 {
+            total += match b {
+                0x85 | 0x89 | 0x97 => 1000,
+                0x91 | 0x92 => if bold { 278 } else { 222 },
+                0x93 | 0x94 => if bold { 500 } else { 333 },
+                0xa0 => 278,
+                0xc0..=0xc5 | 0xc8..=0xcb | 0xd1 => if bold { 722 } else { 667 },
+                0xcc..=0xcf => 278,
+                0xd2..=0xd6 => 778,
+                0xec..=0xef => if bold { 278 } else { 222 },
+                0xf1..=0xf6 | 0xf9..=0xfc if bold => 611,
+                _ => 556,
+            };
         }
         if i + 1 < bytes.len() {
             total += afm_kern(kerns, b, bytes[i + 1]) as i64;
@@ -303,6 +327,7 @@ const HELV_LINE_HEIGHT_PER_PT: f64 = 1.156;
 const HELV_ASCENDER_PER_PT: f64 = 0.718;
 
 fn layout_wrapped_spans(
+    fonts: &Fonts,
     spans: &[PdfSpan],
     x: f64,
     max_width: f64,
@@ -358,9 +383,12 @@ fn layout_wrapped_spans(
                 break;
             }
         }
+        let ascent = cur_spans.iter().map(|sp| fonts.ascender(&sp.text)).fold(HELV_ASCENDER_PER_PT, f64::max);
+        let extra = size * (ascent - HELV_ASCENDER_PER_PT);
+        *y -= extra;
         if *y < margin_bottom {
             pages.push(Vec::new());
-            *y = top_baseline;
+            *y = top_baseline - extra;
         }
         if !cur_spans.is_empty() {
             pages.last_mut().unwrap().push(PdfLine {
@@ -386,12 +414,12 @@ fn layout_wrapped_spans(
             if last.bold == bold && last.red == red {
                 let mut combined = last.text.clone();
                 combined.push_str(&tok);
-                measure_afm_width(&combined, size, bold) - measure_afm_width(&last.text, size, bold)
+                fonts.measure(&combined, size, bold) - fonts.measure(&last.text, size, bold)
             } else {
-                measure_afm_width(&tok, size, bold)
+                fonts.measure(&tok, size, bold)
             }
         } else {
-            measure_afm_width(&tok, size, bold)
+            fonts.measure(&tok, size, bold)
         };
 
         if cur_w + add_w > max_width + 1e-6 && !cur_spans.is_empty() && tok != " " {
@@ -402,14 +430,14 @@ fn layout_wrapped_spans(
         }
         if let Some(last) = cur_spans.last_mut() {
             if last.bold == bold && last.red == red {
-                let prev_w = measure_afm_width(&last.text, size, bold);
+                let prev_w = fonts.measure(&last.text, size, bold);
                 last.text.push_str(&tok);
-                let new_w = measure_afm_width(&last.text, size, bold);
+                let new_w = fonts.measure(&last.text, size, bold);
                 cur_w += new_w - prev_w;
                 continue;
             }
         }
-        cur_w += measure_afm_width(&tok, size, bold);
+        cur_w += fonts.measure(&tok, size, bold);
         cur_spans.push(PdfSpan { text: tok, bold, red });
     }
     if !cur_spans.is_empty() {
@@ -417,7 +445,7 @@ fn layout_wrapped_spans(
     }
 }
 
-fn build_prawn_pdf_pages(page_w: f64, page_h: f64, pages: &[Vec<PdfLine>]) -> Vec<u8> {
+fn build_prawn_pdf_pages(fonts: &Fonts, page_w: f64, page_h: f64, pages: &[Vec<PdfLine>]) -> Result<Vec<u8>, Fallback> {
     let mut uses_bold = false;
     let mut streams: Vec<String> = Vec::with_capacity(pages.len());
     for page_lines in pages {
@@ -431,22 +459,25 @@ fn build_prawn_pdf_pages(page_w: f64, page_h: f64, pages: &[Vec<PdfLine>]) -> Ve
                 }
                 let is_very_last = idx + 1 == page_lines.len() && sidx + 1 == l.spans.len();
                 let tail = if is_very_last { "\n\n" } else { "\n\n\n" };
-                let font = if sp.bold { "/F2.0" } else { "/F1.0" };
                 if sp.red {
                     stream.push_str("1 0 0 rg\n");
                 }
-                let _ = write!(
-                    stream,
-                    "BT\n{} {ys} Td\n{font} {} Tf\n{} TJ\nET",
-                    fmt_pdf_f(x_cur),
-                    l.size,
-                    format_tj(&sp.text, sp.bold)
-                );
+                let mut runs = fonts.runs(&sp.text).peekable();
+                while let Some((index, text)) = runs.next() {
+                    let (font, tj) = match index {
+                        Some(i) => (format!("/U{i}"), fonts.tj(text)),
+                        None => (if sp.bold { "/F2.0" } else { "/F1.0" }.to_owned(), format_tj(text, sp.bold)),
+                    };
+                    let _ = write!(stream, "BT\n{} {ys} Td\n{font} {} Tf\n{tj} TJ\nET", fmt_pdf_f(x_cur), l.size);
+                    x_cur += fonts.measure(text, l.size, sp.bold);
+                    if runs.peek().is_some() {
+                        stream.push_str("\n\n\n");
+                    }
+                }
                 if sp.red {
                     stream.push_str("\n0 0 0 rg");
                 }
                 stream.push_str(tail);
-                x_cur += measure_afm_width(&sp.text, l.size, sp.bold);
             }
         }
         stream.push_str("Q\n");
@@ -481,11 +512,12 @@ fn build_prawn_pdf_pages(page_w: f64, page_h: f64, pages: &[Vec<PdfLine>]) -> Ve
         &format!("<< /Count {n_pages}\n/Kids [{}]\n/Type /Pages\n>>", kids.join(" ")),
     );
 
-    let font_res = if uses_bold {
+    let mut font_res = if uses_bold {
         format!("/F1.0 {f1_num} 0 R\n/F2.0 {f2_num} 0 R\n")
     } else {
         format!("/F1.0 {f1_num} 0 R\n")
     };
+    font_res.push_str(&fonts.resources(f2_num + usize::from(uses_bold)));
     let box_str = format!("[0 0 {} {}]", page_w as i64, page_h as i64);
 
     for (i, stream) in streams.iter().enumerate() {
@@ -516,6 +548,7 @@ fn build_prawn_pdf_pages(page_w: f64, page_h: f64, pages: &[Vec<PdfLine>]) -> Ve
         );
     }
 
+    fonts.embed(&mut pdf, &mut offsets)?;
     let xref_pos = pdf.len();
     let size = offsets.len() + 1;
     let _ = writeln!(pdf, "xref\n0 {size}\n0000000000 65535 f ");
@@ -526,13 +559,7 @@ fn build_prawn_pdf_pages(page_w: f64, page_h: f64, pages: &[Vec<PdfLine>]) -> Ve
         pdf,
         "trailer\n<< /Info 1 0 R\n/Root 2 0 R\n/Size {size}\n>>\nstartxref\n{xref_pos}\n%%EOF\n"
     );
-    pdf
-}
-
-fn is_winansi(s: &str) -> bool {
-    s.chars().all(|c| {
-        c == '\n' || c == '\r' || c == '\t' || (c as u32 >= 0x20 && c as u32 <= 0x7e)
-    })
+    Ok(pdf)
 }
 
 async fn index_pdf_action(call: Call, raw_sub_id: String, lang: Option<String>) -> Outcome {
@@ -587,25 +614,23 @@ async fn index_pdf_action(call: Call, raw_sub_id: String, lang: Option<String>) 
     let account_line = format!("Account: {}", info.account_name.as_deref().unwrap_or(""));
 
     let mut prepared: Vec<(Option<i64>, String, String, bool, NaiveDateTime)> = Vec::with_capacity(comments.len());
-    let mut non_winansi = [&assignment_line, &course_line, &student_line, &score_line, &account_line]
-        .iter()
-        .any(|s| !is_winansi(s));
+    let mut fonts = Fonts::default();
+    for line in [&assignment_line, &course_line, &student_line, &score_line, &account_line] {
+        fonts.register(line)?;
+    }
     for cm in &comments {
         let body_txt = html_to_text_simple(cm.comment.as_deref().unwrap_or(""));
         let author_name = cm.author_name.as_deref().unwrap_or("").to_string();
-        if !is_winansi(&body_txt) || !is_winansi(&author_name) {
-            non_winansi = true;
-        }
+        fonts.register(&body_txt)?;
+        fonts.register(&author_name)?;
         prepared.push((cm.author_id, author_name, body_txt, cm.draft, cm.created_at));
-    }
-    if non_winansi {
-        return Err(Fallback("submission_comments#index non-winansi ttf font subsetting"));
     }
 
     let max_w = page_w - 72.0;
     let mut pages: Vec<Vec<PdfLine>> = vec![Vec::new()];
     let mut y = page_h - 36.0 - 19.0 * HELV_ASCENDER_PER_PT;
     layout_wrapped_spans(
+        &fonts,
         &[PdfSpan { text: assignment_line, bold: false, red: false }],
         36.0,
         max_w,
@@ -619,6 +644,7 @@ async fn index_pdf_action(call: Call, raw_sub_id: String, lang: Option<String>) 
     y = y + (19.0 * HELV_ASCENDER_PER_PT) - (8.0 * HELV_ASCENDER_PER_PT);
     for hdr in [course_line, student_line, score_line, account_line] {
         layout_wrapped_spans(
+            &fonts,
             &[PdfSpan { text: hdr, bold: false, red: false }],
             36.0,
             max_w,
@@ -648,10 +674,10 @@ async fn index_pdf_action(call: Call, raw_sub_id: String, lang: Option<String>) 
             spans.push(PdfSpan { text: " (draft)".into(), bold: false, red: true });
         }
         spans.push(PdfSpan { text: format!(" {ts}"), bold: false, red: false });
-        layout_wrapped_spans(&spans, x, page_w - 36.0 - x, 8.0, page_h, &mut y, &mut pages);
+        layout_wrapped_spans(&fonts, &spans, x, page_w - 36.0 - x, 8.0, page_h, &mut y, &mut pages);
     }
 
-    let bytes = build_prawn_pdf_pages(page_w, page_h, &pages);
+    let bytes = build_prawn_pdf_pages(&fonts, page_w, page_h, &pages)?;
     let mut res = Response::new(axum::body::Body::from(bytes));
     *res.status_mut() = StatusCode::OK;
     let h = res.headers_mut();

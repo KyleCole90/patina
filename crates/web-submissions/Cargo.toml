@@ -37,6 +37,8 @@ minijinja = { version = "2", default-features = false, features = ["builtins", "
 regex = "1"
 roxmltree = "0.20"
 encoding_rs = "0.8"
+ttf-parser = "0.25"
+subsetter = { version = "0.2", default-features = false }
 rsa = { version = "0.9", features = ["sha2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
