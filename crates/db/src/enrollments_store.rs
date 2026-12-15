@@ -692,19 +692,20 @@ pub async fn section_is_deletable(pool: &PgPool, section_id: i64) -> Result<bool
     Ok(!has_blocking)
 }
 
-pub async fn section_has_delete_side_effects(pool: &PgPool, section_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT
-           EXISTS (SELECT 1 FROM public.enrollments WHERE course_section_id = $1 AND workflow_state <> 'deleted' AND type <> 'StudentViewEnrollment')
-           OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE set_type = 'CourseSection' AND set_id = $1 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.discussion_topic_section_visibilities WHERE course_section_id = $1 AND workflow_state <> 'deleted')
-           -- `remove_from_gradebook_filters` clears a gradebook setting filtering by the section
-           OR EXISTS (SELECT 1 FROM public.user_preference_values
-                      WHERE key = 'gradebook_settings' AND value LIKE '%' || $1::text || '%')",
-    )
-    .bind(section_id)
-    .fetch_one(pool)
-    .await
+pub async fn section_overrides(pool: &PgPool, section_id: i64) -> Result<Vec<(i64, Option<i64>, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, assignment_id, workflow_state FROM public.assignment_overrides
+                 WHERE set_type = 'CourseSection' AND set_id = $1")
+        .bind(section_id)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn section_gradebook_settings(pool: &PgPool, course_gid: &str) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT user_id, value FROM public.user_preference_values
+                    WHERE key = 'gradebook_settings' AND sub_key = $1 AND value IS NOT NULL ORDER BY id")
+        .bind(course_gid)
+        .fetch_all(pool)
+        .await
 }
 
 pub async fn soft_delete_section(
@@ -712,6 +713,12 @@ pub async fn soft_delete_section(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<SectionRow, sqlx::Error> {
+    sqlx::query("UPDATE public.discussion_topic_section_visibilities SET workflow_state = 'deleted', updated_at = $2
+                 WHERE course_section_id = $1 AND workflow_state <> 'deleted'")
+        .bind(id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query_as(&format!(
         "UPDATE public.course_sections SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1 RETURNING {SECTION_COLS}"
     ))

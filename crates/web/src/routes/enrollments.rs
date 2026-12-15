@@ -417,7 +417,11 @@ async fn terms_web_destroy(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    web_api::serve_json(app, req, move |call| terms::destroy(call, account, id, false, lang)).await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        let res = terms::destroy(call, account, id, false, lang).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+    }).await
 }
 
 // jQuery forms send PUT/DELETE as POST with `_method`; Rack rewrites it.
@@ -427,10 +431,15 @@ async fn terms_web_method_override(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     web_api::serve_json(app, req, move |call| async move {
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put") | Some("patch") => terms::update(call, account, id, false, lang).await,
-            Some("delete") => terms::destroy(call, account, id, false, lang).await,
+            Some("delete") => {
+                let res = terms::destroy(call, account, id, false, lang).await?;
+                Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+            }
+            // write-safety-reset: only the PUT, PATCH and DELETE arms can write.
             _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
@@ -647,14 +656,6 @@ pub(self) async fn create_publish_progresses_at(pool: &canvas_db::PgPool, now: c
             .map_err(Fallback::after_write)?;
     }
     Ok(())
-}
-
-pub(self) fn strip_json_suffix(raw: &str) -> Result<&str, Fallback> {
-    let s = raw.strip_suffix(".json").unwrap_or(raw);
-    if s.contains('.') && !s.contains(':') {
-        return Err(Fallback("path format suffix"));
-    }
-    Ok(s)
 }
 
 pub(self) async fn local_id(call: &Call, raw: &str) -> Result<i64, Fallback> {

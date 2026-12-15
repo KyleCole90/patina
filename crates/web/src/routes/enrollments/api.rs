@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use super::{
     api_find_account, api_find_course, api_find_course_section, api_find_section, api_find_term,
     api_find_user, check_english, check_english_course, local_id, random_uuid,
-    strip_json_suffix, unauthorized_with_no_cache,
+    unauthorized_with_no_cache,
 };
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::routes::courses::{Outcome, Perm, require_user, ruby_array, unauthorized, view};
@@ -1507,7 +1507,7 @@ pub async fn show(call: Call, raw_account: String, raw_id: String, lang: Option<
     } else {
         account.root_account_id.unwrap_or(account.id)
     };
-    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let id = local_id(&call, crate::api::format::api_id(&raw_id)?).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(enrollment) = store::enrollment_in_root_account(pool, root_id, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -2253,14 +2253,12 @@ async fn create_self_enrollment(
         )));
     }
 
-    // `find_or_initialize_pseudonym_for_account` copies a login into the root account
-    if !store::user_has_pseudonym_in_account(pool, me, course.root_account_id).await? {
-        return Err(Fallback("create_self_enrollment new pseudonym"));
-    }
-
     let broadcast = plan_self_enrollment(&call.ctx, course, section.as_ref(), me).await?;
+    let new_root = !canvas_db::auth_rows::has_user_account_association(pool, course.root_account_id, me).await?;
     let enrollment_id = self_enroll_student(pool, course, section, me, now).await?;
+    crate::routes::users::merge::refresh_root_ids(call, me, new_root).await.map_err(Fallback::after_write)?;
     broadcast.send(&call.ctx, enrollment_id).await?;
+    copy_self_enrollment_login(call, me, course.root_account_id).await.map_err(Fallback::after_write)?;
     store::save_user_default_preferences(pool, me).await.map_err(Fallback::after_write)?;
 
     let mut list =
@@ -2268,6 +2266,55 @@ async fn create_self_enrollment(
             .await
             .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
+}
+
+/// User#find_or_initialize_pseudonym_for_account, called after the
+/// enrollment is accepted. A trusted login or no eligible template is a no-op.
+async fn copy_self_enrollment_login(call: &Call, user: i64, root: i64) -> Result<(), Fallback> {
+    use canvas_db::auth_rows as auth;
+    use crate::routes::auth::crypto::{authlogic_hex_token, friendly_token};
+    let pool = call.ctx.app.db.default_pool();
+    if store::user_has_pseudonym_in_account(pool, user, root).await? {
+        return Ok(());
+    }
+    // Account#trusted_account_ids in OSS contains only the site admin.
+    let site = crate::site_admin::id(&call.ctx).await?;
+    if crate::routes::users::user_list::trusted_pseudonym(pool, user, root, &[site]).await?.is_some() {
+        return Ok(());
+    }
+    let default = crate::site_admin::default_id(&call.ctx).await?;
+    let mut templates = auth::list_pseudonyms_for_user(pool, user).await?;
+    templates.sort_by_key(|p| (p.account_id != site, p.account_id != default, p.position));
+    for p in templates {
+        if p.workflow_state != "active" || p.password_auto_generated == Some(true)
+            || canvas_db::accounts_ext_rows::first_active_auth_provider_type(pool, p.account_id)
+                .await?.is_some_and(|kind| kind != "canvas" && kind != "ldap")
+            || auth::exists_active_pseudonym_by_unique_id(pool, root, &p.unique_id_normalized).await?
+        {
+            continue;
+        }
+        let now = call.ctx.clock.now_naive();
+        auth::insert_pseudonym(pool, &auth::NewPseudonym {
+            user_id: user,
+            account_id: root,
+            workflow_state: "active",
+            unique_id: &p.unique_id,
+            unique_id_normalized: &p.unique_id_normalized,
+            crypted_password: &p.crypted_password,
+            password_salt: &p.password_salt,
+            persistence_token: &authlogic_hex_token(),
+            single_access_token: &friendly_token(20),
+            perishable_token: &friendly_token(20),
+            password_auto_generated: None,
+            sis_user_id: None,
+            integration_id: None,
+            authentication_provider_id: None,
+            declared_user_type: None,
+            now,
+        }).await?;
+        break;
+    }
+    Ok(())
 }
 
 fn is_course_concluded(c: &CourseRow, now: NaiveDateTime) -> bool {
@@ -2422,7 +2469,7 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
-    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let id = local_id(&call, crate::api::format::api_id(&raw_id)?).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(e) = store::enrollment_in_course(pool, course.id, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -2561,7 +2608,7 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
-    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let id = local_id(&call, crate::api::format::api_id(&raw_id)?).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(e) = store::enrollment_in_course(pool, course.id, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -2638,7 +2685,7 @@ pub async fn reject(call: Call, raw_course: String, raw_id: String, lang: Option
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
-    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let id = local_id(&call, crate::api::format::api_id(&raw_id)?).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(e) = store::enrollment_in_course(pool, course.id, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -2678,7 +2725,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
-    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let id = local_id(&call, crate::api::format::api_id(&raw_id)?).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(e) = store::enrollment_in_course(pool, course.id, id).await? else {
         return Ok(call.error(ApiError::NotFound));

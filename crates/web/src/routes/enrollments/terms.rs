@@ -289,16 +289,13 @@ pub async fn api_index(call: Call, raw_account: String, lang: Option<String>) ->
 }
 
 /// The term id in the route's last segment: an `/api/v1` route keeps every
-/// dot but a final `.json`; the web route splits off `(.:format)`, and only
-/// `.json` (or none) is ported there.
+/// dot but a final `.json`; the web route splits off `(.:format)`, and the
+/// controller explicitly renders JSON regardless of the requested format.
 fn term_id(raw: &str, is_api: bool) -> Result<&str, Fallback> {
     if is_api {
-        return api::format::api_id(raw);
-    }
-    match api::format::split(raw)? {
-        (id, api::format::Format::None) => Ok(id),
-        (id, api::format::Format::Other("json")) => Ok(id),
-        _ => Err(Fallback("terms web format suffix")),
+        api::format::api_id(raw)
+    } else {
+        Ok(api::format::split(raw)?.0)
     }
 }
 

@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use super::{
     api_find_course, api_find_course_in_root, api_find_course_section, api_find_section,
     check_english, check_english_course, format_iso8601_opt, local_id,
-    strip_json_suffix, unauthorized_with_no_cache,
+    unauthorized_with_no_cache,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::page::env_helpers::insert_student_context_cards_js_env;
@@ -264,7 +264,7 @@ pub async fn api_show(call: Call, raw_course: Option<String>, raw_id: String, la
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let clean_id = strip_json_suffix(&raw_id)?;
+    let clean_id = crate::api::format::api_id(&raw_id)?;
     let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
@@ -783,6 +783,14 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
 }
 
 /// `PUT /api/v1/sections/:id(.json)` and `PUT|PATCH /courses/:course_id/sections/:id`.
+fn section_id(raw: &str, is_api: bool) -> Result<&str, Fallback> {
+    if is_api {
+        api::format::api_id(raw)
+    } else {
+        Ok(api::format::split(raw)?.0)
+    }
+}
+
 pub async fn update(
     call: Call,
     raw_course: Option<String>,
@@ -794,13 +802,13 @@ pub async fn update(
 ) -> Outcome {
     // a locale settled before the browser source (`api::locale`): the
     // section JSON and redirect have no translated text, its errors do
-    let peek = match strip_json_suffix(&raw_id) {
-        Ok(id) => load_course_and_section(&call, raw_course.as_deref(), id).await?.ok().map(|(c, _)| c),
-        Err(_) => None,
+    // SectionsController only establishes a course context for nested routes.
+    let peek = match (&raw_course, section_id(&raw_id, is_api)) {
+        (Some(_), Ok(id)) => load_course_and_section(&call, raw_course.as_deref(), id).await?.ok().map(|(c, _)| c),
+        _ => None,
     };
     let locale =
         crate::api::locale::settled_locale(&call, peek.as_ref().map(|c| (c.locale.as_deref(), c.account_id))).await?;
-    let settled = locale.is_some();
     let ctx = call.ctx.clone();
     let error_locale = locale.clone().unwrap_or_else(|| "en".into());
     let mut res = update_in(call, raw_course, raw_id, is_api, lang, accept_json, locale, headers).await?;
@@ -810,11 +818,6 @@ pub async fn update(
         res = crate::routes::auth::session_cookie::with_flash(&ctx, res, "error", &msg);
         // the action rendered: `discard_flash_if_xhr` runs
         res.extensions_mut().insert(crate::session_sync::Filters::Ran);
-    }
-    // a redirect (the HTML form's answer) is a success too
-    if settled && !(res.status().is_success() || res.status().is_redirection()) {
-        // write-safety: update_in answers its errors before it writes
-        return Err(Fallback("root account locale"));
     }
     Ok(res)
 }
@@ -837,13 +840,13 @@ async fn update_in(
     if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
-    let clean_id = strip_json_suffix(&raw_id)?;
+    let clean_id = section_id(&raw_id, is_api)?;
     let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
         Ok(pair) => pair,
         Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
         Err(res) => return Ok(res),
     };
-    if !settled {
+    if !settled && raw_course.is_some() {
         check_english_course(&call, &course).await?;
     }
 
@@ -902,6 +905,7 @@ async fn update_in(
     let override_sis_stickiness_false =
         params.has("override_sis_stickiness") && !params.boolean("override_sis_stickiness");
 
+    let language = locale.as_deref().unwrap_or("en");
     let new_name = if !override_sis_stickiness_false && params.has("course_section[name]") {
         let n = params.get("course_section[name]").unwrap_or("").to_string();
         if n.is_empty() {
@@ -910,7 +914,7 @@ async fn update_in(
             }
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "too_short"}]}}),
+                json!({"errors": {"name": [{"attribute": "name", "message": crate::i18n::t_count(language, "errors.messages.too_short", "is too short (minimum is 1 character)", "is too short (minimum is %{count} characters)", 1, &[]), "type": "too_short"}]}}),
             )));
         }
         // `validates :name, length: { maximum: maximum_string_length }`
@@ -918,7 +922,7 @@ async fn update_in(
             if !is_api && !accept_json {
                 return failed_save_redirect(&call, &course, &section, locale.as_deref());
             }
-            return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"errors": {"name": [{"attribute": "name", "message": "is too long (maximum is 255 characters)", "type": "too_long"}]}}))));
+            return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"errors": {"name": [{"attribute": "name", "message": crate::i18n::t_count(language, "errors.messages.too_long", "is too long (maximum is 1 character)", "is too long (maximum is %{count} characters)", 255, &[]), "type": "too_long"}]}}))));
         }
         n
     } else {
@@ -945,7 +949,7 @@ async fn update_in(
             if !is_api && !accept_json {
                 return failed_save_redirect(&call, &course, &section, locale.as_deref());
             }
-            let msg = "End date cannot be before start date";
+            let msg = crate::i18n::t_inferred(language, "End date cannot be before start date", &[]);
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({"errors": {"end_at": [{"attribute": "end_at", "message": msg, "type": msg}]}}),
@@ -960,7 +964,7 @@ async fn update_in(
                 if !is_api && !accept_json {
                     return failed_save_redirect(&call, &course, &section, locale.as_deref());
                 }
-                let msg = format!("SIS ID \"{s}\" is already in use");
+                let msg = crate::i18n::t(language, "course_section.sis_id_taken", "SIS ID \"%{sis_id}\" is already in use", &[("sis_id", s)]);
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({"errors": {"sis_source_id": [{"attribute": "sis_source_id", "message": msg, "type": msg}]}}),
@@ -974,7 +978,7 @@ async fn update_in(
                 if !is_api && !accept_json {
                     return failed_save_redirect(&call, &course, &section, locale.as_deref());
                 }
-                let msg = format!("INTEGRATION ID \"{i}\" is already in use");
+                let msg = crate::i18n::t(language, "course_section.integration_id_taken", "INTEGRATION ID \"%{integration_id}\" is already in use", &[("integration_id", i)]);
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}),
@@ -1102,6 +1106,76 @@ fn failed_save_redirect(call: &Call, course: &CourseRow, section: &SectionRow, l
 }
 
 /// `DELETE /api/v1/sections/:id(.json)` and `DELETE /courses/:course_id/sections/:id`.
+/// CourseSection#destroy also runs destroy callbacks on rejected enrollments
+/// and on overrides which have already been soft-deleted.
+async fn destroy_section_children(call: &Call, course: &CourseRow, id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+    use crate::routes::assignments::overrides::destroy_override_rows;
+    const SECTION_LEAD: [&str; 5] = ["set_id", "workflow_state", "assignment_version", "quiz_id", "title"];
+    let pool = call.ctx.app.db.default_pool();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let enrollments = store::section_enrollments_for_recalc(&mut *pool.acquire().await?, id).await?;
+    for row in enrollments {
+        if row.workflow_state == "rejected" && row.kind != "StudentViewEnrollment" {
+            if let Some(e) = store::enrollment_in_course(pool, course.id, row.id).await? {
+                super::callbacks::transition(pool, course, &e, super::callbacks::Event::Destroy, &zone, now).await?;
+            }
+        }
+    }
+    for (ov, assignment, state) in store::section_overrides(pool, id).await? {
+        if state == "deleted" {
+            if let Some(aid) = assignment {
+                canvas_db::checkpoint_writes::touch_assignment(pool, aid, now).await?;
+            }
+            canvas_db::checkpoint_writes::delete_override_smart_alert(pool, ov).await?;
+        } else if let Some(aid) = assignment {
+            destroy_override_rows(pool, ov, aid, &SECTION_LEAD, &zone, now).await?;
+        } else {
+            canvas_db::assignments_store::destroy_object_override(pool, ov, now).await?;
+            canvas_db::checkpoint_writes::delete_override_smart_alert(pool, ov).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn remove_section_from_filters(call: &Call, section: &SectionRow, now: NaiveDateTime) -> Result<(), Fallback> {
+    use canvas_core::yaml::{self, Value as Yaml};
+    use canvas_jobs::queue::{Strand, priority};
+    use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
+    let pool = call.ctx.app.db.default_pool();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let gid = crate::routes::gradebook::global_id(shard, section.course_id).to_string();
+    if !call.ctx.app.test_mode {
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_record("CourseSection", section.id, "remove_from_gradebook_filters")
+                .sender(ruby::Sender::SelfObject),
+        );
+        let opts = RubyOptions {
+            priority: priority::LOW,
+            strand: Strand::One(format!("RemoveSectionFromGradebookFilters:{gid}")),
+            shard_id: ruby::shard_id_from_default(shard),
+            ..RubyOptions::default()
+        };
+        ruby::enqueue(&mut *pool.acquire().await?, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        return Ok(());
+    }
+
+    fn field<'a>(value: &'a mut Yaml, name: &str) -> Option<&'a mut Yaml> {
+        let (Yaml::Hash(rows) | Yaml::HashWithIndifferentAccess(rows)) = value else { return None };
+        rows.iter_mut().find(|(k, _)| matches!(k, Yaml::Str(s) if s == name)).map(|(_, v)| v)
+    }
+    let id = section.id.to_string();
+    for (user, raw) in store::section_gradebook_settings(pool, &gid).await? {
+        let mut value = api::raised::yaml(&raw)?;
+        if let Some(filter) = field(&mut value, "filter_rows_by").and_then(|r| field(r, "section_id"))
+            && filter.as_str() == Some(&id)
+        {
+            *filter = Yaml::Nil;
+            canvas_db::gradebook_rows::upsert_user_pref_value(pool, user, "gradebook_settings", Some(&gid), &yaml::encode(&value)).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn destroy(
     call: Call,
     raw_course: Option<String>,
@@ -1115,7 +1189,7 @@ pub async fn destroy(
     if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
-    let clean_id = strip_json_suffix(&raw_id)?;
+    let clean_id = section_id(&raw_id, is_api)?;
     let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
         Ok(pair) => pair,
         Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
@@ -1162,11 +1236,8 @@ pub async fn destroy(
         }
         return Ok(res);
     }
-    if store::section_has_delete_side_effects(pool, section.id).await? {
-        return Err(Fallback("section destroy with enrollments/overrides/filters"));
-    }
-
     let now = call.ctx.clock.now_naive();
+    destroy_section_children(&call, &course, section.id, now).await.map_err(Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     let deleted = store::soft_delete_section(&mut *tx, section.id, now).await?;
     // `@context.touch`: the course under `/courses/:course_id`; on
@@ -1175,6 +1246,7 @@ pub async fn destroy(
         store::touch_course(&mut *tx, course.id, now).await?;
     }
     tx.commit().await?;
+    remove_section_from_filters(&call, &section, now).await.map_err(Fallback::after_write)?;
 
     let mut res = if html {
         // an action's redirect: `cache_buster` runs
@@ -1201,14 +1273,14 @@ pub async fn crosslist_check(
 ) -> Outcome {
     check_english(&call, lang.as_deref()).await?;
     require_login(&call, false)?;
-    let (course, section) = match load_course_and_section(&call, Some(&raw_course), strip_json_suffix(&raw_section)?).await? {
+    let (course, section) = match load_course_and_section(&call, Some(&raw_course), api::format::segment(&raw_section)?).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
     let pool = call.ctx.app.db.default_pool();
 
-    let new_course_str = strip_json_suffix(&raw_new_course)?;
+    let new_course_str = api::format::split(&raw_new_course)?.0;
     let mut new_course = None;
     if new_course_str.chars().all(|c| c.is_ascii_digit()) && !new_course_str.is_empty() {
         if let Ok(id) = new_course_str.parse::<i64>() {
@@ -1378,7 +1450,7 @@ pub async fn crosslist(
     if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
-    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), strip_json_suffix(&raw_section)?).await? {
+    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), if is_api { api::format::api_segment(&raw_section)? } else { api::format::segment(&raw_section)? }).await? {
         Ok(pair) => pair,
         Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
         Err(res) => return Ok(res),
@@ -1386,7 +1458,7 @@ pub async fn crosslist(
     check_english_course(&call, &course).await?;
 
     let nc_raw = match raw_new_course.as_deref() {
-        Some(s) => strip_json_suffix(s)?.to_string(),
+        Some(s) => crate::api::format::api_id(s)?.to_string(),
         None => call
             .params
             .get("new_course_id")
@@ -1482,7 +1554,7 @@ pub async fn uncrosslist(
     if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
-    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), strip_json_suffix(&raw_section)?).await? {
+    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), if is_api { api::format::api_segment(&raw_section)? } else { api::format::segment(&raw_section)? }).await? {
         Ok(pair) => pair,
         Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
         Err(res) => return Ok(res),

@@ -7,7 +7,7 @@ use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
 use super::{
-    api_find_account, check_english, format_iso8601_opt, is_root_account, local_id, strip_json_suffix,
+    api_find_account, check_english, format_iso8601_opt, is_root_account, local_id,
     unauthorized_with_no_cache,
 };
 use crate::api::{ApiError, Call, Fallback};
@@ -90,7 +90,7 @@ pub async fn show(call: Call, raw_account: String, raw_id: String, lang: Option<
         Ok(a) => a,
         Err(res) => return Ok(res),
     };
-    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let id = local_id(&call, crate::api::format::api_id(&raw_id)?).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(p) = store::find_pairing(pool, call.ctx.domain_root_account.id, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -159,7 +159,7 @@ pub async fn destroy(call: Call, raw_account: String, raw_id: String, lang: Opti
     if let Err(res) = check_flag_and_auth(&call, &raw_account, &["temporary_enrollments_delete"], lang.as_deref()).await? {
         return Ok(res);
     }
-    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let id = local_id(&call, crate::api::format::api_id(&raw_id)?).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(p) = store::find_pairing(pool, call.ctx.domain_root_account.id, id).await? else {
         return Ok(call.error(ApiError::NotFound));
