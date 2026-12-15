@@ -219,6 +219,19 @@ pub(crate) async fn server_error(
     raised: &Raised<'_>,
     page: Page,
 ) -> Result<Response, Fallback> {
+    server_error_for_team(req, shell, f, act, raised, page, "unknown").await
+}
+
+/// A template's owning team is recorded in the error report metadata.
+pub(crate) async fn server_error_for_team(
+    req: &Req,
+    shell: &Shell,
+    f: &RequestFacts,
+    act: &Action<'_>,
+    raised: &Raised<'_>,
+    page: Page,
+    team: &str,
+) -> Result<Response, Fallback> {
     let format = request_format(f, act)?;
     let request_context_id = crate::api::error_report::request_context_id();
     let html_xhr = req.params.get("html_xhr").is_some_and(|v| !v.is_empty());
@@ -276,7 +289,7 @@ pub(crate) async fn server_error(
     let id = if EXPECTED.contains(&raised.class) {
         None
     } else {
-        Some(log_exception(&req.ctx, f, act, raised, &request_context_id, "unknown", html_xhr).await?)
+        Some(log_exception(&req.ctx, f, act, raised, &request_context_id, team, html_xhr).await?)
     };
     if xhr {
         let id = id.map_or_else(|| "unknown".to_string(), |i| i.to_string());
