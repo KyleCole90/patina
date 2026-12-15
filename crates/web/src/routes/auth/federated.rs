@@ -597,7 +597,17 @@ pub(super) async fn provision(
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
     let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer).map(|ip| ip.to_string());
     let salt = super::crypto::friendly_token(20);
+    // OAuthBaseController takes the first element before provision_user
+    // assigns the entire login hash to the new pseudonym.
+    let unique_ids = provider.get(aac.login_attribute.as_deref().filter(|a| !a.is_empty()).unwrap_or("sub"))
+        .and_then(|v| match v {
+            Value::Array(items) => items.first(),
+            _ => Some(v),
+        })
+        .filter(|v| v.is_object() && aac.auth_type.as_deref() == Some("openid_connect"))
+        .map(Value::to_string);
     let login = fdb::NewLogin {
+        unique_ids: unique_ids.as_deref(),
         account_id: aac.account_id,
         provider_id: aac.id,
         unique_id,

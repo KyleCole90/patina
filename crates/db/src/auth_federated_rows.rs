@@ -51,6 +51,7 @@ pub struct NewLogin<'a> {
     pub account_id: i64,
     pub provider_id: i64,
     pub unique_id: &'a str,
+    pub unique_ids: Option<&'a str>,
     pub unique_id_normalized: &'a str,
     pub sis_user_id: Option<&'a str>,
     pub integration_id: Option<&'a str>,
@@ -97,7 +98,7 @@ pub async fn insert_user_and_login(
                                         stuck_sis_fields, unique_ids, login_count, failed_login_count, last_request_at,
                                         current_login_at, current_login_ip, authentication_provider_id,
                                         created_at, updated_at)
-         VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, true, $9, $10, $11, 1, 'unique_id,workflow_state', '{}',
+         VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, true, $9, $10, $11, 1, 'unique_id,workflow_state', COALESCE($15::text::jsonb, '{}'),
                  1, 0, $12, $12, $13, $14, $12, $12) RETURNING id",
     )
     .bind(user_id)
@@ -114,6 +115,7 @@ pub async fn insert_user_and_login(
     .bind(now)
     .bind(login.remote_ip)
     .bind(login.provider_id)
+    .bind(login.unique_ids)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

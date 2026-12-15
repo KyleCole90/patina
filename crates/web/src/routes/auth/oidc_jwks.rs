@@ -1,7 +1,7 @@
 //! `AuthenticationProvider::OpenIDConnect#validate_signature` for a token
 //! signed with a key from the provider's JWKS (`JSON::JWS#verify!` with a
 //! `JSON::JWK::Set`): the key whose `kid` the token names, RSA (PKCS#1 v1.5
-//! and PSS) or ECDSA P-256/P-384.
+//! and PSS) or ECDSA P-256/P-384/P-521.
 
 use base64::Engine as _;
 use serde_json::{Map, Value};
@@ -14,6 +14,7 @@ pub(super) enum Verified {
     Ok,
     /// `JSON::JWK::Set::KidNotFound`
     KidNotFound,
+    UnknownKey(&'static str),
     /// `JSON::JWS::VerificationFailed` (and its `UnexpectedAlgorithm`), with
     /// the exception's message.
     Failed(String),
@@ -47,16 +48,6 @@ fn flatten(a: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-/// A key type this port can't check (`json-jwt` reads P-521 and Ed25519
-/// keys too).
-pub(super) fn unsupported_key(keys: &[Map<String, Value>]) -> bool {
-    keys.iter().any(|k| match k.get("kty").and_then(Value::as_str) {
-        Some("RSA" | "oct") => false,
-        Some("EC") => !matches!(k.get("crv").and_then(Value::as_str), Some("P-256" | "P-384")),
-        _ => true,
-    })
-}
-
 /// `token.verify!(jwks)`.
 pub(super) fn verify(token: &str, header: &Value, keys: &[Map<String, Value>]) -> Verified {
     let kid = header.get("kid").filter(|k| !k.is_null() && *k != &Value::Bool(false));
@@ -69,6 +60,15 @@ pub(super) fn verify(token: &str, header: &Value, keys: &[Map<String, Value>]) -
     let (Some(sig), Some(input)) = (parts.next(), parts.next()) else { return failed() };
     let Ok(sig) = B64.decode(sig.trim_end_matches('=')) else { return failed() };
     let field = |name: &str| key.get(name).and_then(Value::as_str).and_then(|s| B64.decode(s.trim_end_matches('=')).ok());
+    // json-jwt 1.17 resolves the selected JWK before dispatching on alg.
+    match key.get("kty").and_then(Value::as_str) {
+        Some("EC") => match key.get("crv").and_then(Value::as_str) {
+            Some("P-256" | "P-384" | "P-521" | "secp256k1") => {}
+            _ => return Verified::UnknownKey("Unknown EC Curve"),
+        },
+        Some("RSA" | "oct") => {}
+        _ => return Verified::UnknownKey("Unknown Key Type"),
+    }
     match alg {
         "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => {
             let (Some(n), Some(e)) = (field("n"), field("e")) else { return failed() };
@@ -76,6 +76,22 @@ pub(super) fn verify(token: &str, header: &Value, keys: &[Map<String, Value>]) -
                 return failed();
             }
             if rsa_verify(alg, &n, &e, input.as_bytes(), &sig) { Verified::Ok } else { failed() }
+        }
+        "ES512" => {
+            use p521::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+            if key.get("kty").and_then(Value::as_str) != Some("EC")
+                || key.get("crv").and_then(Value::as_str) != Some("P-521")
+            {
+                return failed();
+            }
+            let (Some(x), Some(y)) = (field("x"), field("y")) else { return failed() };
+            if x.len() != 66 || y.len() != 66 {
+                return failed();
+            }
+            let point = [&[4u8][..], &x, &y].concat();
+            let Ok(pk) = VerifyingKey::from_sec1_bytes(&point) else { return failed() };
+            let Ok(sig) = Signature::from_slice(&sig) else { return failed() };
+            if pk.verify(input.as_bytes(), &sig).is_ok() { Verified::Ok } else { failed() }
         }
         "ES256" | "ES384" => {
             let (Some(x), Some(y)) = (field("x"), field("y")) else { return failed() };

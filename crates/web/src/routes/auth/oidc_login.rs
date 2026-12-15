@@ -79,19 +79,6 @@ enum Attempt {
     Failed(Failed),
 }
 
-/// What a successful exchange would need that this port lacks (a key
-/// type `json-jwt` reads that this doesn't, such as P-521 or Ed25519).
-/// Checked before the code is spent, but it doesn't matter when the
-/// exchange fails to connect.
-pub(super) fn unported_after_exchange(settings: &Value) -> Option<Fallback> {
-    if let Some(jwks) = settings.get("jwks").and_then(Value::as_str)
-        && super::oidc_jwks::parse_set(jwks).is_some_and(|k| super::oidc_jwks::unsupported_key(&k))
-    {
-        return Some(Fallback("oidc jwks key type"));
-    }
-    None
-}
-
 /// `x.to_i` on a settings value.
 fn setting_to_i(v: Option<&Value>) -> Result<i64, Fallback> {
     match v {
@@ -199,10 +186,6 @@ async fn exchange(cb: &mut Callback<'_>, settings: &Value) -> Result<Result<Foun
     }
     if let Value::Object(o) = &v {
         v = o.get(attr).cloned().unwrap_or(Value::Null);
-        if !v.is_null() {
-            // `for_auth_configuration` saves the hash as the login's `unique_ids`
-            return Err(Fallback::after_write(Fallback("oidc unique_id hash claim")));
-        }
     }
     let unique_id = match v {
         Value::Null => None,
@@ -546,6 +529,7 @@ pub(super) async fn validate_signature(
                 }
                 return Ok(Ok(None));
             }
+            Verified::UnknownKey(m) => return Ok(Err(Failed::Raised("JSON::JWK::UnknownAlgorithm", m.into()))),
             Verified::Failed(m) => return Ok(Ok(Some(m))),
             Verified::KidNotFound if tries == 1 => {
                 tries = 2;
@@ -672,13 +656,13 @@ async fn log_in(cb: &mut Callback<'_>, found: Found) -> Result<Attempt, Fallback
     // `persist_to_session`
     cb.sess.set_str("oidc_id_token", &found.jwt_string);
     for k in ["iss", "sub"] {
-        let v = json_session_val(found.claims.get(k).unwrap_or(&Value::Null))?;
+        let v = json_session_val(found.claims.get(k).unwrap_or(&Value::Null));
         cb.sess.set(&format!("oidc_id_token_{k}"), v);
     }
     match found.claims.get("sid") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => {}
         Some(v) => {
-            let v = json_session_val(v)?;
+            let v = json_session_val(v);
             cb.sess.set("oidc_id_token_sid", v);
         }
     }
@@ -710,21 +694,21 @@ async fn log_in(cb: &mut Callback<'_>, found: Found) -> Result<Attempt, Fallback
 }
 
 /// A claim as the session's Marshal stores it.
-fn json_session_val(v: &Value) -> Result<SessionVal, Fallback> {
-    Ok(match v {
+fn json_session_val(v: &Value) -> SessionVal {
+    match v {
         Value::Null => SessionVal::Nil,
         Value::Bool(b) => SessionVal::Bool(*b),
         Value::String(s) => SessionVal::str_utf8(s),
         Value::Number(n) => match n.as_i64() {
             Some(i) => SessionVal::Int(i),
-            None => return Err(Fallback::after_write(Fallback("oidc float claim in the session"))),
+            None => SessionVal::Float(n.as_f64().expect("JSON number")),
         },
-        Value::Array(a) => SessionVal::Array(a.iter().map(json_session_val).collect::<Result<_, _>>()?),
+        Value::Array(a) => SessionVal::Array(a.iter().map(json_session_val).collect()),
         Value::Object(o) => SessionVal::Hash(
-            o.iter().map(|(k, v)| Ok((SessionVal::str_utf8(k), json_session_val(v)?))).collect::<Result<_, Fallback>>()?,
+            o.iter().map(|(k, v)| (SessionVal::str_utf8(k), json_session_val(v))).collect(),
             None,
         ),
-    })
+    }
 }
 
 /// `scope.pseudonyms.for_auth_configuration(unique_id, aac)` and

@@ -9,9 +9,7 @@
 //! and `reset_session_for_login`, then `get_token` opens a connection to the
 //! token endpoint. When that connection fails (refused, no such host), Rails'
 //! `rescue => e` answers: the `OAuth2::ConnectionError` ErrorReport, the
-//! `delegated_message` flash and a redirect to `/login`. When the endpoint
-//! answers, the request goes to Rails before anything is sent, so the
-//! single-use code is still unused.
+//! `delegated_message` flash and a redirect to `/login`. The OIDC exchange spends the code once in `oidc_login`.
 
 use std::time::Duration;
 
@@ -504,37 +502,49 @@ fn faraday_build_url(url: Option<&str>, params: Vec<(String, Option<String>)>) -
             uri.path = Some(remove_dot_segments(&merged));
         }
     }
-    let mut pairs: Vec<(String, Option<String>)> = Vec::new();
-    for seg in uri.query.as_deref().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = match seg.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (seg, None),
-        };
-        let key = String::from_utf8_lossy(&www_form_unescape(k)).into_owned();
-        if key.contains(['[', ']']) {
-            return Err(Fallback("oidc authorize_url query with nested keys"));
-        }
-        let val = v.map(|v| String::from_utf8_lossy(&www_form_unescape(v)).into_owned());
-        match pairs.iter_mut().find(|(x, _)| *x == key) {
-            Some(e) => e.1 = val,
-            None => pairs.push((key, val)),
-        }
+    let parsed = Params::from_query(uri.query.as_deref().unwrap_or_default());
+    if parsed.malformed() {
+        return Err(Fallback::raised("TypeError", "Invalid nested query parameters".to_owned()));
     }
+    let mut pairs = parsed.tree_json();
     for (k, v) in params {
-        match pairs.iter_mut().find(|(x, _)| *x == k) {
-            Some(e) => e.1 = v,
-            None => pairs.push((k, v)),
-        }
+        pairs.insert(k, v.map_or(Value::Null, Value::String));
     }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let qs: Vec<String> = pairs
-        .iter()
-        .map(|(k, v)| match v {
-            Some(v) => format!("{}={}", faraday_escape(k), faraday_escape(v)),
-            None => faraday_escape(k),
-        })
-        .collect();
+    let mut qs = Vec::new();
+    let mut keys: Vec<_> = pairs.keys().collect();
+    keys.sort();
+    for k in keys {
+        faraday_pair(&mut qs, &faraday_escape(k), &pairs[k]);
+    }
     Ok(uri_to_s(&uri, Some(&qs.join("&"))))
+}
+
+/// Faraday::NestedParamsEncoder sorts escaped hash keys, preserving array
+/// order. Numeric subkeys become an array even when the indices have gaps.
+fn faraday_pair(out: &mut Vec<String>, key: &str, value: &Value) {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().map(|(k, v)| (faraday_escape(k), v)).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let indexed = entries.iter().all(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+            for (k, v) in entries {
+                let sub = if indexed { "" } else { &k };
+                faraday_pair(out, &format!("{key}%5B{sub}%5D"), v);
+            }
+        }
+        Value::Array(items) => {
+            let sub = format!("{key}%5B%5D");
+            if items.is_empty() {
+                out.push(sub);
+            } else {
+                for item in items {
+                    faraday_pair(out, &sub, item);
+                }
+            }
+        }
+        Value::String(s) => out.push(format!("{key}={}", faraday_escape(s))),
+        _ => out.push(key.to_owned()),
+    }
 }
 
 /// RFC 3986 `remove_dot_segments`, as `URI::Generic#merge` runs it.
@@ -722,17 +732,6 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
         debug.set("debugging", &tr("Received callback from identity provider"), true);
     }
     let settings = provider_settings(&aac)?;
-    if let Some(f) = super::oidc_login::unported_after_exchange(&settings) {
-        // an IdP that can't be reached fails `get_token` with the
-        // ConnectionError `finish` answers, and spends no code
-        let unreachable = match token_endpoint(aac.auth_base.as_deref()) {
-            Some(ep) => connect_failure(&ep).await.is_some(),
-            None => false,
-        };
-        if !unreachable {
-            return Err(f);
-        }
-    }
     let code = params.value("code").map(|p| p.ruby_to_s()).unwrap_or_default();
     super::oidc_login::finish(
         super::oidc_login::Callback {
@@ -1226,15 +1225,11 @@ pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Re
         }
         // `Pseudonym.expire_oidc_session`
         let sid = truthy("sid").then(|| cache_param(&claims["sid"]));
-        let subkeys = match &sid {
-            Some(sid) => format!("{}/sid/{sid}", cache_param(&claims["iss"])),
-            None => format!("{}/sub/{}", cache_param(&claims["iss"]), cache_param(claims.get("sub").unwrap_or(&Value::Null))),
+        let iss = cache_param(&claims["iss"]);
+        let key = match &sid {
+            Some(sid) => crate::session::oidc_session_key(&iss, "sid", sid),
+            None => crate::session::oidc_session_key(&iss, "sub", &cache_param(claims.get("sub").unwrap_or(&Value::Null))),
         };
-        let hex: String = {
-            use sha2::Digest;
-            sha2::Sha512::digest(subkeys.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
-        };
-        let key = format!("oidc_session_slo/{hex}");
         if !matches!(redis.cmd(&["SET", &key, "true", "EX", "86400"]), Ok(super::redis_client::Resp::Simple(_))) {
             return plain(StatusCode::NOT_FOUND, "No session found");
         }
@@ -1243,18 +1238,7 @@ pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Re
     .await
 }
 
-/// `ActiveSupport::Cache.expand_cache_key(v)` (and `to_s`) for a JSON claim:
-/// nil is empty, a hash or an array its `to_param`.
-fn cache_param(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => crate::api::params::ruby_num_to_s(&n.to_string()),
-        Value::Array(a) => a.iter().map(cache_param).collect::<Vec<_>>().join("/"),
-        Value::Object(o) => o.iter().map(|(k, v)| format!("{k}={}", cache_param(v))).collect::<Vec<_>>().join("&"),
-    }
-}
+use crate::session::cache_param;
 
 #[cfg(test)]
 mod tests {
