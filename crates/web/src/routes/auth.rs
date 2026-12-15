@@ -337,6 +337,10 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         .route(
+            "/accounts/{account_id}/authentication_providers/{id}/refresh_metadata.json",
+            ported(get(providers::refresh_metadata)),
+        )
+        .route(
             "/accounts/{account_id}/authentication_providers/{id}/refresh_metadata",
             ported(get(providers::refresh_metadata)),
         )

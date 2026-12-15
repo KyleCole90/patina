@@ -54,6 +54,17 @@ fn cgi_escape(s: &str) -> String {
     out
 }
 
+pub(super) fn key_info_xml(pem: &str) -> String {
+    let x509 = xml_text(&canvas_xmlsec::saml::strip_pem_armor(pem));
+    format!(
+        "      <dsig:KeyInfo>\n        <dsig:X509Data>\n          <dsig:X509Certificate>{x509}</dsig:X509Certificate>\n        </dsig:X509Data>\n      </dsig:KeyInfo>\n"
+    )
+}
+
+pub(super) fn signing_descriptor(key_info: &str) -> String {
+    format!("    <md:KeyDescriptor use=\"signing\">\n{key_info}    </md:KeyDescriptor>\n")
+}
+
 pub(super) fn random_saml_id() -> String {
     let mut b = [0u8; 16];
     let _ = getrandom::fill(&mut b);
@@ -212,16 +223,13 @@ pub async fn metadata(State(app): State<AppState>, req: Request) -> Response {
 
         let mut keys_xml = String::new();
         for (i, pem) in saml_binding::signing_certificate_files().iter().enumerate() {
-            let x509 = xml_text(&canvas_xmlsec::saml::strip_pem_armor(pem));
-            let key_info = format!(
-                "      <dsig:KeyInfo>\n        <dsig:X509Data>\n          <dsig:X509Certificate>{x509}</dsig:X509Certificate>\n        </dsig:X509Data>\n      </dsig:KeyInfo>\n"
-            );
+            let key_info = key_info_xml(pem);
             if i == 0 {
                 keys_xml.push_str(&format!(
                     "    <md:KeyDescriptor use=\"encryption\">\n{key_info}      <md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\">\n        <xenc:KeySize>128</xenc:KeySize>\n      </md:EncryptionMethod>\n    </md:KeyDescriptor>\n"
                 ));
             }
-            keys_xml.push_str(&format!("    <md:KeyDescriptor use=\"signing\">\n{key_info}    </md:KeyDescriptor>\n"));
+            keys_xml.push_str(&signing_descriptor(&key_info));
         }
 
         let first_host = hosts.first().map(String::as_str).unwrap_or("localhost");

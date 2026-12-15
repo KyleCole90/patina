@@ -192,8 +192,20 @@ pub async fn provider_pseudonym(
     unattached: bool,
     unique_id_normalized: &str,
 ) -> Result<Option<crate::auth_rows::AuthPseudonymRow>, sqlx::Error> {
+    find_provider_login(pool, account_id, provider_id, unattached, unique_id_normalized, false).await
+}
+
+/// SAML includes suspended logins to prevent JIT provisioning a new one.
+pub async fn find_provider_login(
+    pool: &PgPool,
+    account_id: i64,
+    provider_id: i64,
+    unattached: bool,
+    unique_id_normalized: &str,
+    include_suspended: bool,
+) -> Result<Option<crate::auth_rows::AuthPseudonymRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "{} WHERE p.account_id = $1 AND p.workflow_state = 'active' AND p.unique_id_normalized = $3
+        "{} WHERE p.account_id = $1 AND (p.workflow_state = 'active' OR ($5 AND p.workflow_state = 'suspended')) AND p.unique_id_normalized = $3
            AND (p.authentication_provider_id = $2 OR ($4 AND p.authentication_provider_id IS NULL))
          ORDER BY p.authentication_provider_id NULLS LAST
          LIMIT 1",
@@ -203,6 +215,7 @@ pub async fn provider_pseudonym(
     .bind(provider_id)
     .bind(unique_id_normalized)
     .bind(unattached)
+    .bind(include_suspended)
     .fetch_optional(pool)
     .await
 }

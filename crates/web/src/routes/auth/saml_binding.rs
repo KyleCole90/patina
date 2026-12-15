@@ -74,7 +74,7 @@ fn yaml_strs(v: &Yaml) -> Vec<String> {
 }
 
 /// `resolve_saml_key_path`: relative to `config/`, and only if it exists.
-fn resolve(path: &str) -> Option<PathBuf> {
+pub(super) fn resolve(path: &str) -> Option<PathBuf> {
     let p = PathBuf::from(path);
     let p = if p.is_relative() {
         let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());

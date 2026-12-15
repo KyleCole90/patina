@@ -15,11 +15,11 @@ use canvas_xmlsec::slo;
 use serde_json::Value;
 
 use super::saml_binding::{self as binding, Failure, invalid};
-use super::session_cookie::{SessionHash, SessionVal};
+use super::session_cookie::SessionHash;
 use crate::api::{Fallback, Params};
 use crate::ctx::Ctx;
 use crate::routes::auth::Outcome;
-use crate::routes::auth::redis_client::RedisClient;
+use super::aac_debug::AacDebug;
 
 const DEFLATE: &str = "urn:oasis:names:tc:SAML:2.0:bindings:URL-Encoding:DEFLATE";
 const NAMEID_UNSPECIFIED: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified";
@@ -111,11 +111,6 @@ fn check_query_signature(message_param: &str, query: &str, pairs: &[(String, Str
     }
 }
 
-fn debugging(ctx: &Ctx, gid: i64) -> Option<RedisClient> {
-    let mut r = RedisClient::connect(ctx.app.test_mode).ok()?;
-    r.get(&format!("auth_provider_debugging/{gid}/debugging")).ok().flatten().map(|_| r)
-}
-
 async fn run(ctx: &Ctx, parts: &Parts, params: &Params, origin: &str, is_post: bool) -> Result<Outcome, Failure> {
     let received = receive(parts, params, is_post)?;
     let msg = slo::parse(&received.xml)?;
@@ -158,21 +153,25 @@ async fn run(ctx: &Ctx, parts: &Parts, params: &Params, origin: &str, is_post: b
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now.timestamp(), ctx.session_expire_after);
     match kind {
         Kind::LogoutResponse => {
-            if let Some(mut r) = debugging(ctx, gid)
-                && r.get(&format!("auth_provider_debugging/{gid}/logout_request_id")).ok().flatten() == msg.in_response_to
-            {
-                // the debug data holds Nokogiri's re-serialized message
-                return Err(Fallback("saml LogoutResponse while debugging").into());
+            let mut debug = AacDebug::new(ctx.app.test_mode, gid);
+            if debug.debugging() && debug.get("logout_request_id") == msg.in_response_to {
+                let locale = crate::api::locale::infer(ctx, crate::api::locale::Context::None).await?;
+                let text = crate::i18n::t_inferred(&locale, "Received LogoutResponse from IdP", &[]);
+                debug.set("idp_logout_response_encoded", params.get("SAMLResponse").unwrap_or_default(), true);
+                debug.set("idp_logout_response_xml_encrypted", &canvas_xmlsec::saml::debug_xml(&received.xml), true);
+                debug.set("idp_logout_response_in_response_to", msg.in_response_to.as_deref().unwrap_or_default(), true);
+                debug.set("idp_logout_response_destination", msg.destination.as_deref().unwrap_or_default(), true);
+                debug.set("debugging", &text, true);
             }
             if !msg.success() {
                 let locale = crate::api::locale::infer(ctx, crate::api::locale::Context::None).await?;
                 let m = crate::i18n::t_inferred(&locale, "There was a failure logging out at your IdP", &[]);
                 return Ok(super::oidc::flash_redirect(ctx, sess, origin, &m));
             }
-            // `handle_slo_response`
-            if sess.delete("parent_registration").is_some_and(|v| !matches!(v, SessionVal::Nil)) {
-                return Err(Fallback("saml parent registration logout").into());
-            }
+            // Both Rails entry points store ActionController::Parameters
+            // in parent_registration. The cookie commit raises "can't dump
+            // IO" before either can redirect to the SAML flow.
+            sess.delete("parent_registration");
             let url = format!("{origin}/login/saml/{}", aac.id);
             Ok(super::oidc::rails_redirect(ctx, &url, sess.to_set_cookie(key, now.timestamp())))
         }
@@ -194,7 +193,7 @@ async fn handle_slo_request(
 ) -> Result<Outcome, Failure> {
     // `aac.debug_get(:logged_in_user_id) == @current_user.id`: a String
     // never equals an Integer, and no user raises
-    if ctx.login.is_none() && debugging(ctx, gid).is_some() {
+    if ctx.login.is_none() && AacDebug::new(ctx.app.test_mode, gid).debugging() {
         return Err(nil_id());
     }
     let idp = binding::idp_metadata(aac)?.ok_or_else(|| binding::no_idp("single_logout_services"))?;

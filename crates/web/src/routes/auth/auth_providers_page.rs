@@ -27,7 +27,7 @@ use crate::api::Fallback;
 use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
 use crate::redirect;
 
-const SAML_NAME_ID_FORMATS: &[&str] = &[
+pub(super) const SAML_NAME_ID_FORMATS: &[&str] = &[
     "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
     "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
     "urn:oasis:names:tc:SAML:1.1:nameid-format:WindowsDomainQualifiedName",

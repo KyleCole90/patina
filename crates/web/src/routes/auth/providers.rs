@@ -557,7 +557,7 @@ fn aac_json(
                 settings
                     .get("token_endpoint_auth_method")
                     .cloned()
-                    .unwrap_or_else(|| Value::String("client_secret_basic".to_string())),
+                    .unwrap_or_else(|| Value::String("client_secret_post".to_string())),
             );
             obj.insert(
                 "jwks_uri".into(),
@@ -818,37 +818,31 @@ fn is_valid_uri_loose(raw: &str) -> bool {
     })
 }
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
+/// AuthenticationProvider::SAML#synthetic_idp_metadata
+pub(super) fn build_synthetic_saml_metadata(ap: &AuthProviderRow, certs: &[String]) -> String {
+    use canvas_xmlsec::{metadata::HTTP_REDIRECT, xml_attr};
 
-fn build_synthetic_saml_metadata(ap: &AuthProviderRow) -> String {
-    let entity_id = xml_escape(ap.idp_entity_id.as_deref().unwrap_or(""));
-    let login = xml_escape(ap.log_in_url.as_deref().unwrap_or(""));
-    let slo = ap
-        .log_out_url
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|u| {
-            format!(
-                "<SingleLogoutService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"{}\"/>",
-                xml_escape(u)
-            )
-        })
-        .unwrap_or_default();
+    let entity_id = xml_attr(ap.idp_entity_id.as_deref().unwrap_or_default());
+    let id = super::saml::random_saml_id();
+    let login = xml_attr(ap.log_in_url.as_deref().unwrap_or_default());
+    let mut services = String::new();
+    for cert in certs {
+        services.push_str(&super::saml::signing_descriptor(&super::saml::key_info_xml(cert)));
+    }
+    if let Some(url) = ap.log_out_url.as_deref().filter(|v| !v.is_empty()) {
+        services.push_str(&format!(
+            "    <md:SingleLogoutService Location=\"{}\" Binding=\"{HTTP_REDIRECT}\"/>\n",
+            xml_attr(url),
+        ));
+    }
     format!(
-        "<?xml version=\"1.0\"?>\n<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"{entity_id}\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\">{slo}<SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"{login}\"/></IDPSSODescriptor></EntityDescriptor>\n"
+        r#"<?xml version="1.0"?>
+<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:dsig="http://www.w3.org/2000/09/xmldsig#" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" entityID="{entity_id}" ID="{id}">
+  <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+{services}    <md:SingleSignOnService Location="{login}" Binding="{HTTP_REDIRECT}"/>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>
+"#
     )
 }
 
@@ -879,6 +873,9 @@ fn apply_provider_params(
 ) -> Result<(), (StatusCode, Value)> {
     let auth_type = ap.auth_type.clone().unwrap_or_default();
     let mut settings = parse_settings_obj(&ap.settings);
+    if supports_federated_attributes(&auth_type) {
+        settings.entry("federated_attributes").or_insert_with(|| json!({}));
+    }
 
     if let Some(opt) = src.nonempty_str("mfa_option") {
         let mfa_req = if account_mfa_settings(account) == "disabled" {
@@ -1011,7 +1008,7 @@ fn apply_provider_params(
         }
         "saml" => {
             if is_create {
-                if !settings.contains_key("sig_alg") {
+                if !settings.contains_key("sig_alg") && src.nonempty_str("metadata").is_none() {
                     settings.insert("sig_alg".into(), Value::String(SAML_RSA_SHA256.to_string()));
                 }
                 if ap.identifier_format.is_none() {
@@ -1129,7 +1126,7 @@ fn apply_provider_params(
             {
                 settings.insert(
                     "metadata".into(),
-                    Value::String(build_synthetic_saml_metadata(ap)),
+                    Value::String(build_synthetic_saml_metadata(ap, &super::saml_binding::signing_certificates(ap))),
                 );
                 settings.insert("metadata_source".into(), Value::String("generated".into()));
             }
@@ -1251,6 +1248,9 @@ fn apply_provider_params(
             }
         }
         "openid_connect" => {
+            if src.has("discovery_url") {
+                ap.metadata_uri = src.nonempty_str("discovery_url");
+            }
             if src.has("client_id") {
                 ap.entity_id = src.str_val("client_id");
             }
@@ -1324,23 +1324,195 @@ fn apply_provider_params(
     Ok(())
 }
 
-fn needs_rails_metadata_fetch(auth_type: &str, src: &ParamSrc<'_>) -> bool {
-    if auth_type == "saml" {
-        if src.nonempty_str("metadata").is_some() {
-            return true;
+/// Only accept metadata after the complete document and all signing keys
+/// have been validated. A failed refresh must leave the current IdP intact.
+fn assign_saml(ap: &mut AuthProviderRow, xml: &str, source: &str) -> Result<(), String> {
+    use canvas_xmlsec::metadata::{self, HTTP_REDIRECT, choose_endpoint};
+    use rsa::pkcs8::{EncodePublicKey, LineEnding};
+
+    let idp = metadata::assigned(xml, ap.idp_entity_id.as_deref())?;
+    let mut settings = parse_settings_obj(&ap.settings);
+    let mut fingerprints = Vec::new();
+    let mut certs = Vec::new();
+    let mut keys = Vec::new();
+    let mut first = None;
+    for (index, key) in idp.keys.iter().enumerate() {
+        let signing = key.use_.as_deref().is_none_or(|v| v == "signing");
+        if let Some(cert) = &key.x509 {
+            let fp = canvas_xmlsec::keys::Certificate::from_base64(cert)
+                .map_err(|_| "PEM_read_bio_X509: no start line")?.fingerprint();
+            if index == 0 {
+                first = Some(fp.clone());
+            }
+            if signing {
+                fingerprints.push(fp);
+                certs.push(cert);
+            }
         }
-        if let Some(u) = src.nonempty_str("metadata_uri")
-            && (u.starts_with("http://") || u.starts_with("https://") || u.starts_with("urn:"))
-        {
-            return true;
+        if signing && let Some(canvas_xmlsec::keys::PublicKey::Rsa(key)) = &key.key {
+            keys.push(key.to_public_key_pem(LineEnding::LF).map_err(|e| e.to_string())?);
         }
     }
-    if auth_type == "openid_connect"
-        && (src.nonempty_str("discovery_url").is_some() || src.nonempty_str("jwks_uri").is_some())
-    {
-        return true;
+    let mut formats = Vec::new();
+    for value in idp.formats {
+        if super::auth_providers_page::SAML_NAME_ID_FORMATS.contains(&value.as_str()) && !formats.contains(&value) {
+            formats.push(value);
+        }
     }
-    false
+    if formats.len() == 1 {
+        ap.identifier_format = formats.pop();
+    } else if !ap.identifier_format.as_ref().is_some_and(|f| formats.contains(f)) {
+        ap.identifier_format = Some(SAML_NAMEID_UNSPECIFIED.into());
+    }
+    ap.idp_entity_id = idp.entity_id;
+    ap.log_in_url = choose_endpoint(&idp.sso, HTTP_REDIRECT).and_then(|e| e.location.clone());
+    ap.log_out_url = choose_endpoint(&idp.slo, HTTP_REDIRECT).and_then(|e| e.location.clone());
+    ap.certificate_fingerprint = if fingerprints.is_empty() { first } else { Some(fingerprints.join(" ")) };
+    settings.insert("signing_certificates".into(), json!(certs));
+    settings.insert("signing_keys".into(), json!(keys));
+    match idp.want_signed {
+        Some(true) if settings.get("sig_alg").is_none_or(Value::is_null) => {
+            settings.insert("sig_alg".into(), json!(SAML_RSA_SHA1));
+        }
+        Some(false) => { settings.insert("sig_alg".into(), Value::Null); }
+        _ => {}
+    }
+    settings.insert("metadata".into(), json!(xml));
+    settings.insert("metadata_source".into(), json!(source));
+    ap.settings = Value::Object(settings).to_string();
+    Ok(())
+}
+
+async fn download(ctx: &crate::ctx::Ctx, service: &str, url: &str) -> Result<String, String> {
+    use crate::canvas_http;
+    let fetch = canvas_http::request_checked("GET", url, &[], &[], ctx.app.test_mode);
+    let result = canvas_http::timeout_protection(ctx.app.db.default_pool(), service, ctx.app.test_mode, ctx.clock, fetch)
+        .await.map_err(|_| "Error reading timeout settings")?.ok_or("execution expired")?;
+    let response = result.map_err(|e| canvas_http::ruby_error(&e, url).1)?;
+    if !(200..300).contains(&response.status) {
+        let reason = StatusCode::from_u16(response.status).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
+        return Err(format!("{} \"{reason}\"", response.status));
+    }
+    String::from_utf8(response.body).map_err(|_| "Invalid encoding".into())
+}
+
+const UK_FEDERATION: &str = "http://ukfederation.org.uk";
+
+/// Bulk federation data is trusted only after verifying the whole
+/// EntitiesDescriptor against the configured pin and its expiration.
+fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String> {
+    let doc = canvas_xmlsec::parse(xml).map_err(|_| "Invalid XML")?;
+    let group = doc.root_element();
+    if !group.has_tag_name((canvas_xmlsec::ns::MD, "EntitiesDescriptor")) {
+        return Err("Expected a group of entities".into());
+    }
+    let until = group.attribute("validUntil").unwrap_or_default();
+    if !chrono::DateTime::parse_from_rfc3339(until).is_ok_and(|date| date.timestamp() > ctx.clock.now().timestamp()) {
+        return Err(format!("Problem with validUntil: {until}"));
+    }
+    if !canvas_xmlsec::slo::signed(xml) {
+        return Err("Not signed!".into());
+    }
+    let pem = super::saml_binding::resolve("saml/ukfederation.pem")
+        .and_then(|p| std::fs::read(p).ok()).ok_or("Missing UK federation certificate")?;
+    let cert = canvas_xmlsec::keys::Certificate::from_pem_or_der(&pem).map_err(|_| "Invalid UK federation certificate")?;
+    if !canvas_xmlsec::slo::validate_signature(xml, &[cert]).is_ok_and(|errors| errors.is_empty()) {
+        return Err("Invalid signature!".into());
+    }
+    Ok(())
+}
+
+async fn effective_uri(ctx: &crate::ctx::Ctx, ap: &AuthProviderRow) -> Result<String, String> {
+    let uri = ap.metadata_uri.as_deref().unwrap_or_default();
+    if uri == UK_FEDERATION {
+        if ap.idp_entity_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err("can't be blank".into());
+        }
+        return Ok(canvas_db::settings::get(ctx.app.db.default_pool(), "ukfederation_metadata_url").await
+            .map_err(|_| "Missing federation endpoint")?.unwrap_or_else(|| "http://metadata.ukfederation.org.uk/ukfederation-metadata.xml".into()));
+    }
+    if uri != "urn:mace:incommon" {
+        return Ok(uri.to_string());
+    }
+    let endpoint = canvas_db::settings::get(ctx.app.db.default_pool(), "incommon_metadata_query_url").await
+        .map_err(|_| "Missing federation endpoint")?.unwrap_or_else(|| "https://mdq.incommon.org/".into());
+    let entity = ap.idp_entity_id.as_deref().filter(|s| !s.is_empty()).ok_or("can't be blank")?;
+    Ok(format!("{}/entities/{}", endpoint.trim_end_matches('/'), super::saml_binding::www_form_escape(entity)))
+}
+
+async fn apply_metadata(
+    ctx: &crate::ctx::Ctx,
+    ap: &mut AuthProviderRow,
+    old: Option<&AuthProviderRow>,
+    src: &ParamSrc<'_>,
+) -> Result<(), (StatusCode, Value)> {
+    let invalid = |field: &str, msg: &str| (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"errors": [{"field": field, "message": msg, "error_code": msg}]}),
+    );
+    let changed_uri = old.and_then(|p| p.metadata_uri.as_ref()) != ap.metadata_uri.as_ref();
+    let changed_id = old.and_then(|p| p.idp_entity_id.as_ref()) != ap.idp_entity_id.as_ref();
+    match ap.auth_type.as_deref() {
+        Some("saml") => {
+            if let Some(xml) = src.nonempty_str("metadata") {
+                assign_saml(ap, &xml, "manual").map_err(|msg| invalid("metadata", &msg))?;
+            }
+            if ap.metadata_uri.is_some() && (changed_uri || changed_id) {
+                let uri = effective_uri(ctx, ap).await.map_err(|msg| invalid("idp_entity_id", &msg))?;
+                let xml = download(ctx, "saml_metadata_fetch", &uri).await.map_err(|msg| invalid("metadata_uri", &msg))?;
+                if ap.metadata_uri.as_deref() == Some(UK_FEDERATION) {
+                    verify_federation(ctx, &xml).map_err(|msg| invalid("metadata_uri", &msg))?;
+                }
+                assign_saml(ap, &xml, "url").map_err(|msg| invalid("metadata_uri", &msg))?;
+            }
+        }
+        Some("openid_connect") => {
+            let mut settings = parse_settings_obj(&ap.settings);
+            let old_keys = settings.get("jwks_uri").cloned();
+            if src.has("jwks_uri") {
+                settings.insert("jwks_uri".into(), json!(src.nonempty_str("jwks_uri")));
+            }
+            let explicit = ap.metadata_uri.is_some();
+            let url = if explicit && changed_uri {
+                ap.metadata_uri.clone()
+            } else if !explicit && changed_id {
+                ap.idp_entity_id.as_deref().filter(|v| !v.is_empty()).map(|issuer|
+                    format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/')))
+            } else { None };
+            if let Some(url) = url {
+                let discovery = download(ctx, "oidc_discovery_fetch", &url).await.and_then(|s|
+                    serde_json::from_str::<Map<String, Value>>(&s).map_err(|_| "Invalid JSON".to_string()));
+                match discovery {
+                    Ok(doc) => {
+                        let value = |k: &str| doc.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+                        ap.metadata_uri = Some(url);
+                        ap.idp_entity_id = value("issuer");
+                        ap.log_in_url = value("authorization_endpoint");
+                        ap.auth_base = value("token_endpoint");
+                        ap.log_out_url = value("end_session_endpoint");
+                        settings.insert("userinfo_endpoint".into(), json!(value("userinfo_endpoint")));
+                        settings.insert("jwks_uri".into(), json!(value("jwks_uri")));
+                    }
+                    Err(msg) if explicit => return Err(invalid("discovery_url", &msg)),
+                    Err(_) => {}
+                }
+            }
+            if let Some(uri) = settings.get("jwks_uri").and_then(Value::as_str) {
+                if old_keys.as_ref() != settings.get("jwks_uri") || settings.get("jwks").is_none_or(Value::is_null) {
+                    let keys = download(ctx, "oidc_jwks_fetch", uri).await
+                        .map_err(|_| invalid("jwks_uri", &format!("Failed to download JWKS from {uri}")))?;
+                    serde_json::from_str::<Value>(&keys)
+                        .map_err(|_| invalid("jwks_uri", &format!("{uri} does not refer to a JWKS")))?;
+                    settings.insert("jwks".into(), json!(keys));
+                }
+            } else {
+                settings.insert("jwks".into(), Value::Null);
+            }
+            ap.settings = Value::Object(settings).to_string();
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn used_on_discovery_page(ap: &AuthProviderRow, account: &AuthAccountRow) -> bool {
@@ -1680,9 +1852,6 @@ async fn create_action(call: Call, account_id_raw: String, api_req: bool) -> Out
         ));
     }
 
-    if needs_rails_metadata_fetch(&auth_type, &src) {
-        return Err(Fallback("auth_provider_remote_metadata"));
-    }
 
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -1728,7 +1897,7 @@ async fn create_action(call: Call, account_id_raw: String, api_req: bool) -> Out
         auth_username: None,
         auth_crypted_password: None,
         auth_password_salt: None,
-        auth_over_tls: None,
+        auth_over_tls: Some("start_tls".into()),
         log_in_url: None,
         log_out_url: None,
         identifier_format: None,
@@ -1748,9 +1917,11 @@ async fn create_action(call: Call, account_id_raw: String, api_req: bool) -> Out
         updated_at: now,
     };
 
-    if let Err((status, body)) =
-        apply_provider_params(&mut ap, &account, &src, true, false, encryption_key)
-    {
+    let applied = match apply_provider_params(&mut ap, &account, &src, true, false, encryption_key) {
+        Ok(()) => apply_metadata(&call.ctx, &mut ap, None, &src).await,
+        Err(e) => Err(e),
+    };
+    if let Err((status, body)) = applied {
         if api_req {
             return Ok(call.enc.render(status, body));
         }
@@ -1832,9 +2003,6 @@ async fn update_action(
         ));
     }
 
-    if needs_rails_metadata_fetch(&existing_type, &src) {
-        return Err(Fallback("auth_provider_remote_metadata"));
-    }
 
     let now = call.ctx.clock.now_naive();
     apply_deprecated_account_settings(pool, &mut account, &existing_type, &src, now).await?;
@@ -1850,9 +2018,12 @@ async fn update_action(
         .map(String::as_str)
         .unwrap_or("");
 
-    if let Err((status, body)) =
-        apply_provider_params(&mut ap, &account, &src, false, false, encryption_key)
-    {
+    let previous = ap.clone();
+    let applied = match apply_provider_params(&mut ap, &account, &src, false, false, encryption_key) {
+        Ok(()) => apply_metadata(&call.ctx, &mut ap, Some(&previous), &src).await,
+        Err(e) => Err(e),
+    };
+    if let Err((status, body)) = applied {
         if api_req {
             return Ok(call.enc.render(status, body));
         }
@@ -2141,7 +2312,7 @@ pub(super) async fn check_provider_management(
 /// a non-admin's page is `render_unauthorized_action`'s, and a logged-out
 /// JSON request gets `render_json_unauthorized` off the API (no Bearer
 /// challenge, no session write).
-async fn check_ldap_management(
+async fn check_web_management(
     call: &Call,
     account: &AuthAccountRow,
     json: bool,
@@ -2181,7 +2352,7 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
             return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
-        if let Some(resp) = check_ldap_management(&call, &account, wants_json, &req_headers).await? {
+        if let Some(resp) = check_web_management(&call, &account, wants_json, &req_headers).await? {
             return Ok(resp);
         }
         let pool = call.ctx.app.db.default_pool();
@@ -2337,33 +2508,36 @@ pub async fn refresh_metadata(
     Path((account_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let wants_json = req.uri().path().ends_with(".json")
-        || req
-            .headers()
-            .get(axum::http::header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"));
+    let wants_json = crate::routes::inbox::wants_json(&req);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| {
-        refresh_metadata_action(call, account_id, id, wants_json, lang)
-    })
-    .await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    let res = api::serve(app.clone(), Request::from_parts(parts.clone(), body), move |call| async move {
+        crate::routes::courses::english(&call, lang.as_deref()).await?;
+        if call.ctx.login.is_none() && !wants_json {
+            let req = crate::page::Req::from_parts(call.ctx, &parts);
+            let cookie = parts.headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+            return super::login_redirect::redirect_to_login(&req, cookie);
+        }
+        let Some(account) = resolve_account(&call.ctx, &account_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if let Some(resp) = check_web_management(&call, &account, wants_json, &parts.headers).await? {
+            return Ok(resp);
+        }
+        let res = refresh_metadata_action(call, account, id, wants_json).await?;
+        Ok(super::login_redirect::cache_buster(xhr, res))
+    }).await;
+    crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 
 async fn refresh_metadata_action(
     call: Call,
-    account_id_raw: String,
+    account: AuthAccountRow,
     id_raw: String,
     wants_json: bool,
-    lang: Option<String>,
 ) -> Outcome {
-    crate::routes::courses::english(&call, lang.as_deref()).await?;
-    let Some(account) = resolve_account(&call.ctx, &account_id_raw).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-    if let Some(resp) = check_root_account_management(&call, &account, wants_json).await? {
-        return Ok(resp);
-    }
     let clean_id = strip_json_ext(&id_raw);
     let Ok(ap_id) = clean_id.parse::<i64>() else {
         return Ok(call.enc.render(
@@ -2405,8 +2579,48 @@ async fn refresh_metadata_action(
             call.origin, account.id
         )));
     }
-    // Live metadata URI HTTP fetch stays on Rails before any write
-    Err(Fallback("refresh_metadata live http fetch"))
+    // The refresher logs failures without changing the controller's answer.
+    if let Err(message) = refresh_provider(&call.ctx, ap).await {
+        tracing::warn!(ap_id, %message, "SAML metadata refresh failed");
+    }
+    if wants_json {
+        return Ok(call.json(json!({"status": "ok"})));
+    }
+    let redirect = redirect::found(&format!("{}/accounts/{}/authentication_providers", call.origin, account.id));
+    Ok(super::session_cookie::with_flash(
+        &call.ctx, redirect, "notice", "Metadata refresh has been initiated. Please check back",
+    ))
+}
+
+async fn refresh_provider(ctx: &crate::ctx::Ctx, mut ap: AuthProviderRow) -> Result<(), String> {
+    let uri = effective_uri(ctx, &ap).await?;
+    let key = format!("auth_provider_refresh_{}_etag", crate::routes::migrations::md5_hex(uri.as_bytes()));
+    let mut redis = super::redis_client::RedisClient::connect(ctx.app.test_mode).ok();
+    let etag = redis.as_mut().and_then(|r| r.get(&key).ok().flatten());
+    let headers: Vec<_> = etag.as_deref().filter(|v| !v.chars().any(char::is_control))
+        .map(|v| ("If-None-Match", v)).into_iter().collect();
+    let response = crate::canvas_http::request_checked("GET", &uri, &headers, &[], ctx.app.test_mode)
+        .await.map_err(|e| crate::canvas_http::ruby_error(&e, &uri).1)?;
+    if response.status == 304 {
+        return Ok(());
+    }
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    if let (Some(r), Some(tag)) = (redis.as_mut(), response.header("ETag")) {
+        let _ = r.cmd(&["SET", &key, tag]);
+    }
+    let xml = std::str::from_utf8(&response.body).map_err(|_| "Invalid encoding")?;
+    if ap.metadata_uri.as_deref() == Some(UK_FEDERATION) {
+        verify_federation(ctx, xml)?;
+    }
+    let original = parse_settings_obj(&ap.settings);
+    assign_saml(&mut ap, xml, "url")?;
+    if parse_settings_obj(&ap.settings) != original {
+        db::update_auth_provider(ctx.app.db.default_pool(), &ap, ctx.clock.now_naive())
+            .await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The JSON the `test_ldap_*` actions render, with the response
@@ -2428,7 +2642,7 @@ where
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
             return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
-        if let Some(resp) = check_ldap_management(&call, &account, wants_json, &req_headers).await? {
+        if let Some(resp) = check_web_management(&call, &account, wants_json, &req_headers).await? {
             return Ok(resp);
         }
         let enc = call.enc;

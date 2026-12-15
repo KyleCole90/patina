@@ -13,6 +13,47 @@ use crate::keys::{Certificate, PublicKey, format_fingerprint};
 use crate::schema::{self, parse_xs_datetime, text_of};
 use crate::{ns, xenc};
 
+/// Nokogiri's element serialization for the provider debugging console.
+/// Preserve whitespace in mixed content, especially signed XML. Never use
+/// this representation for signature verification.
+pub fn debug_xml(xml: &str) -> String {
+    fn render(node: Node, xml: &str, depth: usize, out: &mut String) {
+        let raw = &xml[node.range()];
+        if !node.is_element() || depth >= 128 {
+            out.push_str(raw);
+            return;
+        }
+        let Some(first) = node.first_child() else {
+            if let Some((tag, _)) = raw.split_once("></") {
+                out.push_str(tag);
+                out.push_str("/>");
+            } else {
+                out.push_str(raw);
+            }
+            return;
+        };
+        let indent = !node.children().any(|n| n.is_text());
+        out.push_str(&xml[node.range().start..first.range().start]);
+        for child in node.children() {
+            if indent {
+                out.push('\n');
+                out.push_str(&"  ".repeat(depth + 1));
+            }
+            render(child, xml, depth + 1, out);
+        }
+        if indent {
+            out.push('\n');
+            out.push_str(&"  ".repeat(depth));
+        }
+        out.push_str(&xml[node.last_child().unwrap().range().end..node.range().end]);
+    }
+
+    let Ok(doc) = crate::parse(xml) else { return xml.to_string() };
+    let mut out = String::new();
+    render(doc.root_element(), xml, 0, &mut out);
+    out
+}
+
 pub const STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 
 /// Seconds since the epoch and nanoseconds (a Ruby `Time`).
@@ -696,6 +737,7 @@ pub struct ResponseData {
     pub not_on_or_after: Option<Time>,
     /// `[response, *assertions].filter_map(&:signing_key)` certificates (base64)
     pub signing_certs: Vec<String>,
+    pub missing_signature: bool,
 }
 
 pub fn response_data(xml: &str) -> Option<ResponseData> {
@@ -716,6 +758,8 @@ pub fn response_data(xml: &str) -> Option<ResponseData> {
             if let Some(x) = SigningKey::from_signature(sig).and_then(|k| k.x509) {
                 d.signing_certs.push(x);
             }
+        } else {
+            d.missing_signature = true;
         }
     }
     if let Some(a) = assertions.first() {

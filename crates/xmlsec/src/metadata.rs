@@ -44,6 +44,8 @@ pub struct IdpMetadata {
     pub sso: Vec<Endpoint>,
     pub slo: Vec<Endpoint>,
     pub keys: Vec<KeyDescriptor>,
+    pub formats: Vec<String>,
+    pub want_signed: Option<bool>,
     pub fingerprints: Vec<String>,
     /// the synthetic metadata pushes `signing_keys` PEM strings into `keys`
     /// (a bug): reading the signing keys then raises
@@ -155,19 +157,53 @@ fn parsed(xml: &str, c: &Columns) -> Result<Option<Option<IdpMetadata>>, Raised>
     let Some(role) = children(entity, ns::MD, "IDPSSODescriptor").next() else {
         return Ok(Some(None));
     };
-    let mut idp = IdpMetadata {
-        entity_id: entity.attribute("entityID").map(str::to_string),
-        sso: endpoints(role, "SingleSignOnService"),
-        slo: endpoints(role, "SingleLogoutService"),
-        keys: children(role, ns::MD, "KeyDescriptor").map(key_descriptor).collect(),
-        ..Default::default()
-    };
+    let mut idp = read_role(entity, role);
     if c.synthetic {
         if let Some(fp) = fps {
             idp.fingerprints = fp.split_whitespace().map(str::to_string).collect();
         }
     }
     Ok(Some(Some(idp)))
+}
+
+/// Unlike reading legacy provider columns, assigning metadata must
+/// reject invalid schema, an ambiguous group, or multiple IdP roles.
+pub fn assigned(xml: &str, entity_id: Option<&str>) -> Result<IdpMetadata, String> {
+    let doc = crate::parse(xml).map_err(|_| "Invalid schema")?;
+    if !schema::validate(schema::metadata(), &doc).errors.is_empty() {
+        return Err("Invalid schema".into());
+    }
+    let root = doc.root_element();
+    let entity = if root.tag_name().name() == "EntitiesDescriptor" {
+        children(root, ns::MD, "EntityDescriptor")
+            .find(|n| n.attribute("entityID") == present(entity_id))
+            .ok_or("Must be a single Entity")?
+    } else {
+        root
+    };
+    let mut roles = children(entity, ns::MD, "IDPSSODescriptor");
+    let role = roles.next();
+    let count = usize::from(role.is_some()) + roles.count();
+    match role {
+        Some(r) if count == 1 => Ok(read_role(entity, r)),
+        _ => Err(format!("Must provide exactly one IDPSSODescriptor; found {count}")),
+    }
+}
+
+fn read_role(entity: Node, role: Node) -> IdpMetadata {
+    IdpMetadata {
+        entity_id: entity.attribute("entityID").map(str::to_string),
+        sso: endpoints(role, "SingleSignOnService"),
+        slo: endpoints(role, "SingleLogoutService"),
+        keys: children(role, ns::MD, "KeyDescriptor").map(key_descriptor).collect(),
+        formats: children(role, ns::MD, "NameIDFormat").map(content).collect(),
+        want_signed: match role.attribute("WantAuthnRequestsSigned") {
+            Some("true" | "1") => Some(true),
+            Some("false" | "0") => Some(false),
+            _ => None,
+        },
+        ..Default::default()
+    }
 }
 
 fn endpoints(role: Node, name: &'static str) -> Vec<Endpoint> {
@@ -215,6 +251,7 @@ fn synthetic(c: &Columns) -> IdpMetadata {
             .collect(),
         fingerprints: c.certificate_fingerprint.unwrap_or_default().split_whitespace().map(str::to_string).collect(),
         string_keys: !c.signing_keys.is_empty(),
+        ..Default::default()
     }
 }
 
