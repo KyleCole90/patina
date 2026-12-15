@@ -5113,16 +5113,3 @@ pub async fn migrate_collaboration(pool: &PgPool, id: i64, lookup: &str, now: Na
         .bind(id).bind(lookup).bind(now).execute(pool).await?;
     Ok(())
 }
-
-/// Whether a group still has active assignment overrides. Kept for the
-/// group and category destroy paths (groups_collab/categories.rs,
-/// groups.rs) until they move to `tag_overrides`.
-pub async fn active_group_overrides_exist(pool: &PgPool, group_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.assignment_overrides \
-         WHERE set_type = 'Group' AND set_id = $1 AND workflow_state = 'active')",
-    )
-    .bind(group_id)
-    .fetch_one(pool)
-    .await
-}
