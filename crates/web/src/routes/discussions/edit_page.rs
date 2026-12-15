@@ -558,15 +558,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
                     assignment_unlocked = facts.coursework.assignments.get(&aid).is_some_and(|a| {
                         !p.assignment_locked_for(a, viewer, true)
                     });
-                    let av = AssignmentView {
-                        view: &v,
-                        rows: &drows.assignments,
-                        encryption_key: enc_key,
-                        jwt_key,
-                    };
-                    let overrides = av.overrides_for_viewer(aid, me)
-                        .ok_or(Fallback("discussion_topics#edit assignment_overrides observer"))?;
-                    Some(av.assignment_overrides_json(&overrides).map_err(Fallback::from)?)
+                    Some(edit_overrides(&dv, aid, me)?)
                 } else {
                     None
                 };
@@ -1097,4 +1089,15 @@ pub(crate) fn default_restrictions_for_type(
     } else {
         parse_mc_restrictions(tpl.default_restrictions.as_deref())
     }
+}
+
+pub(super) fn edit_overrides(dv: &DiscussionView<'_>, aid: i64, me: i64) -> Result<Vec<Value>, Fallback> {
+    let av = AssignmentView {
+        view: dv.view,
+        rows: &dv.rows.assignments,
+        encryption_key: dv.encryption_key,
+        jwt_key: dv.jwt_key,
+    };
+    let overrides = av.overrides_for_viewer(aid, me).ok_or(Fallback::NOT_FOUND)?;
+    av.assignment_overrides_json(&overrides).map_err(Fallback::from)
 }

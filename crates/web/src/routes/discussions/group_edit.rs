@@ -111,9 +111,6 @@ pub(crate) async fn group_topic_edit_or_new_inner(
                     true,
                 );
             }
-            if t.assignment_id.is_some() {
-                return Err(Fallback("discussion_topics#edit group graded topic"));
-            }
             Some(t)
         }
         None => None,
@@ -188,7 +185,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         load_coursework(
             pool,
             &mut facts,
-            &CourseworkScope { discussion_topics: vec![topic.id], ..Default::default() },
+            &CourseworkScope { discussion_topics: vec![topic.id], assignments: topic.assignment_id.into_iter().collect(), ..Default::default() },
         )
         .await?;
         let (cu, ca, vis) = PolicyFlags::new(&req.ctx.app.flags)
@@ -313,10 +310,23 @@ pub(crate) async fn group_topic_edit_or_new_inner(
                         origin: &shell.base_url,
                     };
                     let dv = DiscussionView { view: &v, rows: &drows, encryption_key: enc_key, jwt_key };
-                    dv.discussion_topic_api_json(topic.id, &targs).map_err(Fallback::from)
+                    let mut obj = dv.discussion_topic_api_json(topic.id, &targs)?;
+                    if let Some(aid) = topic.assignment_id
+                        && let Some(asg) = obj.get_mut("assignment").and_then(Value::as_object_mut)
+                    {
+                        let overrides = super::edit_page::edit_overrides(&dv, aid, me)?;
+                        asg.insert("assignment_overrides".into(), Value::Array(overrides));
+                    }
+                    Ok(obj)
                 })
             })
             .await??;
+        if let Some(aid) = topic.assignment_id
+            && let Some(asg) = obj.get_mut("assignment").and_then(Value::as_object_mut)
+        {
+            let submitted = ddb::assignment_has_student_submissions(pool, aid).await?;
+            asg.insert("has_student_submissions".into(), json!(submitted));
+        }
         obj.insert(
             "has_threaded_replies".into(),
             json!(ddb::topic_has_threaded_replies(pool, topic.id).await?),
@@ -364,7 +374,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         Some(t) => ddb::has_context_module_tag(pool, t.id, t.assignment_id).await?,
         None => false,
     };
-    env.insert("ASSIGNMENT_ID".into(), Value::Null);
+    env.insert("ASSIGNMENT_ID".into(), json!(existing_topic.as_ref().and_then(|t| t.assignment_id)));
     env.insert("CONTEXT_ACTION_SOURCE".into(), json!("discussion_topic"));
     env.insert("CONTEXT_ID".into(), json!(group_id));
     env.insert("GROUP_CONTEXT_TYPE".into(), json!(ctx.group.context_type));

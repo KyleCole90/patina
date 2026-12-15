@@ -1947,12 +1947,9 @@ async fn anonymous_topic_show(
         let list = format!("{origin}/courses/{course_id}/discussion_topics");
         return redirect_with_notice(req, headers, &list, "That topic has been deleted");
     }
-    // groups_and_group_topics filters memberships on the current user,
-    // so an anonymous visitor cannot take the one-group redirect.
-    let right = if topic.is_announcement() { "read_announcements" } else { "read_forum" };
-    if anon::anon_course_grants(req, course_id, right).await? {
-        return Err(Fallback("page without a login"));
-    }
+    // Course#set_policy only makes read, syllabus, outcomes and files
+    // public. DiscussionTopic#visible_for? also requires read_forum or
+    // read_announcements, both enrollment or account membership rights.
     anon::unauthorized_to_login(req, cookie).map(anon::no_cache)
 }
 

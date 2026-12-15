@@ -2813,7 +2813,7 @@ impl AssignmentView<'_> {
     }
 
     /// `DatesOverridable#overrides_for(user, ensure_set_not_empty: true)`, or `None` for an
-    /// observer (`observer_overrides` per observed student).
+    /// assignment missing from the loaded rows.
     pub fn overrides_for_viewer(
         &self,
         assignment_id: i64,
@@ -2843,13 +2843,10 @@ impl AssignmentView<'_> {
         if ovs.len() <= 1 {
             return Some(ovs);
         }
-        let observer = cw.cw_enrollments.iter().any(|e| {
-            e.course_id == CourseId(a.context_id)
-                && e.user_id == UserId(uid)
-                && e.kind == canvas_policy::facts::EnrollmentType::Observer
-        });
-        if observer {
-            return None;
+        // Observer overrides were collected in student order. Sorting the
+        // flattened result would move one student's section ahead of another's group.
+        if !is_admin && !self.observed_students(a.context_id, uid).is_empty() {
+            return Some(ovs);
         }
         // admin: one query for non-ADHOC, then ADHOC; otherwise ADHOC, Group, CourseSection,
         // Course. Rails reads each with no ORDER BY; ids order them here.
@@ -2863,6 +2860,26 @@ impl AssignmentView<'_> {
         };
         ovs.sort_by_key(|o| (rank(o), o.id));
         Some(ovs)
+    }
+
+    /// `ObserverEnrollment.observed_students` groups the course's student
+    /// enrollments by user, after filtering by observer association.
+    fn observed_students(&self, course: i64, uid: i64) -> Vec<i64> {
+        use canvas_policy::facts::EnrollmentType::{Observer, Student, StudentView};
+        let enrollments = &self.view.p.facts.coursework.cw_enrollments;
+        let associated: HashSet<_> = enrollments.iter()
+            .filter(|e| e.course_id == CourseId(course) && e.user_id == UserId(uid)
+                && e.kind == Observer && !matches!(e.workflow_state.as_str(), "deleted" | "rejected"))
+            .filter_map(|e| e.associated_user_id)
+            .collect();
+        let mut seen = HashSet::new();
+        enrollments.iter()
+            .filter(|e| e.course_id == CourseId(course) && associated.contains(&e.user_id)
+                && matches!(e.kind, Student | StudentView)
+                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "completed" | "inactive")
+                && seen.insert(e.user_id))
+            .map(|e| e.user_id.0)
+            .collect()
     }
 
     fn overrides_for_user<'r>(
@@ -2920,30 +2937,7 @@ impl AssignmentView<'_> {
                 })
                 .collect();
         }
-        // Check if user is an observer with active observed students in this course.
-        let observed_students: Vec<i64> = cw
-            .cw_enrollments
-            .iter()
-            .filter(|e| {
-                e.course_id == CourseId(a.context_id)
-                    && e.user_id == UserId(uid)
-                    && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                    && e.workflow_state == "active"
-            })
-            .filter_map(|e| e.associated_user_id.map(|u| u.0))
-            .filter(|&stu| {
-                cw.cw_enrollments.iter().any(|se| {
-                    se.course_id == CourseId(a.context_id)
-                        && se.user_id == UserId(stu)
-                        && matches!(
-                            se.kind,
-                            canvas_policy::facts::EnrollmentType::Student
-                                | canvas_policy::facts::EnrollmentType::StudentView
-                        )
-                        && !matches!(se.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
-                })
-            })
-            .collect();
+        let observed_students = self.observed_students(a.context_id, uid);
         if !observed_students.is_empty() {
             let mut out = Vec::new();
             let mut seen = HashSet::new();
@@ -2961,7 +2955,14 @@ impl AssignmentView<'_> {
                 }
             }
             for stu in observed_students {
-                for o in self.overrides_for_user(a, stu, all_ovs) {
+                let mut student = self.student_overrides(a, stu, all_ovs);
+                student.sort_by_key(|o| match o.set_type.as_deref() {
+                    Some("ADHOC") => 0,
+                    Some("Group") => 1,
+                    Some("CourseSection") => 2,
+                    _ => 3,
+                });
+                for o in student {
                     if seen.insert(o.id) {
                         out.push(o);
                     }
@@ -2969,7 +2970,16 @@ impl AssignmentView<'_> {
             }
             return out;
         }
-        // Student / non-admin: collect ADHOC, Group, CourseSection, Course overrides matching `uid`.
+        self.student_overrides(a, uid, all_ovs)
+    }
+
+    fn student_overrides<'r>(
+        &'r self,
+        a: &adb::Assignment,
+        uid: i64,
+        all_ovs: &[&'r adb::AssignmentOverride],
+    ) -> Vec<&'r adb::AssignmentOverride> {
+        let cw = &self.view.p.facts.coursework;
         let is_student = self.user_has_been_student(a.context_id, uid);
         let first_cat_group: Option<i64> = if !is_student {
             a.group_category_id.and_then(|cat_id| {

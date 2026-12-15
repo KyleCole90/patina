@@ -1021,7 +1021,7 @@ async fn load_latest_announcement(
         return Ok(Value::Null);
     };
 
-    let drows = DiscussionRows::load(
+    let mut drows = DiscussionRows::load(
         pool,
         &DiscussionNeed {
             topics: vec![cand.id],
@@ -1035,6 +1035,28 @@ async fn load_latest_announcement(
         now,
     )
     .await?;
+    // The latest announcement uses the same api_user_content rewrite as
+    // the discussions API, including file verifiers and inline media.
+    if let Some(topic) = drows.topics.get(&cand.id)
+        && let Some(raw) = &topic.message
+    {
+        let location = topic.asset_string();
+        let request = crate::user_content::Req {
+            ctx: &req.ctx,
+            origin: &shell.base_url,
+            no_verifiers: req.params.get("no_verifiers").is_some(),
+        };
+        let content = crate::user_content::Content {
+            ctx_type: "Course",
+            ctx_id: cid,
+            media_ctx: Some(("courses", cid)),
+            location: Some(&location),
+            viewer: Some(me),
+            is_public: false,
+        };
+        let html = crate::user_content::rewrite_in(&request, raw, &content).await?;
+        drows.base.user_content.insert(location, (raw.clone(), Ok(html)));
+    }
     let (gs, cw, mut fs) = drows.policy_scopes(Some(me), shell.root.id);
     let mut facts = if !fs.attachments.is_empty() || !fs.folders.is_empty() {
         fs.users.extend(gs.users.iter().copied());
@@ -1091,8 +1113,7 @@ async fn load_latest_announcement(
                 encryption_key: enc_key,
                 jwt_key,
             };
-            dv.discussion_topic_api_json(cand.id, &targs)
-                .map_err(|e| Fallback(e.0))
+            Ok(dv.discussion_topic_api_json(cand.id, &targs)?)
         })
         .await??;
     Ok(Value::Object(obj))
