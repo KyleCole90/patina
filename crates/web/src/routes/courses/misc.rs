@@ -1177,63 +1177,39 @@ async fn effective_due_dates_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if cdb::course_has_grading_periods(pool, course.id, course.enrollment_term_id).await? {
-        return Err(Fallback("effective_due_dates with grading periods"));
-    }
-    let has_overrides = cdb::course_has_assignment_overrides(pool, course.id).await?;
-    let assignments =
-        cdb::course_published_assignments_due(pool, course.id, assignment_ids.as_deref()).await?;
-    if assignments.iter().any(|a| a.submission_types.as_deref() == Some("not_graded")) {
-        return Err(Fallback("effective_due_dates special assignment"));
-    }
-    if has_overrides || assignments.iter().any(|a| a.only_visible_to_overrides) {
-        // `EffectiveDueDates.for_course(@context, ...).to_hash`, through the
-        // SubmissionLifecycleManager port's query; no grading periods here
-        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-        let deprioritize = match site_admin {
-            Some(id) => crate::routes::courses::settings::flag_enabled(
-                &call,
-                canvas_db::feature_flags::ContextRef::Account(id),
-                "deprioritize_section_overrides_for_nonactive_enrollments",
-            )
-            .await?,
-            None => false,
-        };
-        let aids: Vec<i64> = assignments.iter().map(|a| a.id).collect();
-        let students = cdb::course_any_student_ids(pool, course.id).await?;
-        let rows = if aids.is_empty() || students.is_empty() {
-            vec![]
-        } else {
-            canvas_db::modules_rows::effective_due_date_rows(pool, course.id, &aids, &students, deprioritize).await?
-        };
-        let mut out = Map::new();
-        for r in rows {
-            let entry = out.entry(r.assignment_id.to_string()).or_insert_with(|| Value::Object(Map::new()));
-            if let Value::Object(m) = entry {
-                m.insert(
-                    r.student_id.to_string(),
-                    json!({"due_at": r.due_at.map(iso8601), "grading_period_id": null, "in_closed_grading_period": false}),
-                );
-            }
-        }
-        return Ok(call.json(Value::Object(out)));
-    }
-    let students = cdb::course_active_student_ids(pool, course.id).await?;
-    if students.is_empty() || assignments.is_empty() {
+    // EffectiveDueDates accepts all non-deleted assignments, including
+    // unpublished and ungraded items. Its query also applies module overrides.
+    let aids = match assignment_ids {
+        Some(ids) => ids,
+        None => cdb::course_active_assignment_ids(pool, course.id).await?,
+    };
+    let students = cdb::course_any_student_ids(pool, course.id).await?;
+    if aids.is_empty() || students.is_empty() {
         return Ok(call.json(json!({})));
     }
+    let deprioritize = match canvas_db::accounts::special(pool, "site_admin").await? {
+        Some(site) => super::settings::flag_enabled(
+            &call,
+            ContextRef::Account(site.id),
+            "deprioritize_section_overrides_for_nonactive_enrollments",
+        ).await?,
+        None => false,
+    };
+    let rows = canvas_db::modules_rows::effective_due_date_rows(pool, course.id, &aids, &students, deprioritize).await?;
+    let now = call.ctx.clock.now_naive().and_utc().timestamp().div_euclid(60);
+    let closed: std::collections::HashSet<_> = canvas_db::quizzes_store::course_grading_periods(pool, course.id)
+        .await?.into_iter()
+        .filter(|p| p.close_date.is_some_and(|d| d.and_utc().timestamp().div_euclid(60) <= now))
+        .map(|p| p.id)
+        .collect();
     let mut out = Map::new();
-    for a in &assignments {
-        let mut stu_map = Map::new();
-        let due = a.due_at.map(iso8601);
-        for &sid in &students {
-            let mut attrs = Map::new();
-            attrs.insert("due_at".into(), json!(due));
-            attrs.insert("grading_period_id".into(), Value::Null);
-            attrs.insert("in_closed_grading_period".into(), json!(false));
-            stu_map.insert(sid.to_string(), Value::Object(attrs));
-        }
-        out.insert(a.id.to_string(), Value::Object(stu_map));
+    for r in rows {
+        let entry = out.entry(r.assignment_id.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        entry[r.student_id.to_string()] = json!({
+            "due_at": r.due_at.map(iso8601),
+            "grading_period_id": r.grading_period_id,
+            "in_closed_grading_period": r.grading_period_id.is_some_and(|id| closed.contains(&id)),
+        });
     }
     Ok(call.json(Value::Object(out)))
 }
@@ -1307,25 +1283,7 @@ async fn user_progress_action(
             }),
         )));
     }
-    if cdb::course_has_module_overrides(pool, course.id).await? {
-        return Err(Fallback("CourseProgress with module overrides"));
-    }
-    let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
-    // `CourseProgress.new(@context, target_user, read_only: true)`: a missing
-    // progression counts as incomplete and nothing is evaluated
-    let progs = cdb::course_module_progressions_for_users(pool, &mod_ids, &[target_uid]).await?;
-    let tags = cdb::course_active_module_tags_positions(pool, course.id, &mod_ids).await?;
-    let req_counts = cdb::course_module_requirement_counts(pool, &mod_ids).await?;
-    // `course_context_modules_item_redirect_url(host: HostUrl.context_host(course))`
-    let context_origin = format!("http://{}", crate::routes::modules::default_host(&call.ctx).unwrap_or_default());
-    let prog_json = compute_course_progress_json(
-        course.id,
-        &context_origin,
-        &modules,
-        &tags,
-        &req_counts,
-        &progs,
-    )?;
+    let prog_json = student_progress(&call, course.id, target_uid, false).await?;
     Ok(call.json(prog_json))
 }
 
@@ -1431,10 +1389,6 @@ async fn bulk_user_progress_action(
             }),
         )));
     }
-    if cdb::course_has_module_overrides(pool, course.id).await? {
-        return Err(Fallback("bulk_user_progress with module overrides"));
-    }
-
     // `UserSearch.scope_for(@context, @current_user, enrollment_type: %w[Student])`
     let mut vis = sdb::visibilities(pool, course.id, me).await?;
     vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
@@ -1483,8 +1437,6 @@ async fn bulk_user_progress_action(
     };
     let total = cdb::roster_search_count(pool, &q).await?;
     let uids = cdb::roster_search_page(pool, &q).await?;
-    // `CourseProgress#to_json`'s URL host: `HostUrl.context_host(course)`
-    let context_origin = format!("http://{}", crate::routes::modules::default_host(&call.ctx).unwrap_or_default());
     let page = Page { total: total as i64, ..probe };
     let link = page.link_header(
         &format!("{}/api/v1/courses/{}/bulk_user_progress", call.origin, course.id),
@@ -1495,10 +1447,10 @@ async fn bulk_user_progress_action(
         return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
     }
 
-    let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
-    let all_progs = cdb::course_module_progressions_for_users(pool, &mod_ids, &uids).await?;
-    let tags = cdb::course_active_module_tags_positions(pool, course.id, &mod_ids).await?;
-    let req_counts = cdb::course_module_requirement_counts(pool, &mod_ids).await?;
+    let mut progress = std::collections::HashMap::new();
+    for &uid in &uids {
+        progress.insert(uid, student_progress(&call, course.id, uid, false).await?);
+    }
 
     let need = Need {
         course: Some(course.id),
@@ -1520,20 +1472,7 @@ async fn bulk_user_progress_action(
                     let mut obj = v
                         .user_display_json(uid, Some(course.id), &[])
                         .map_err(Fallback::from)?;
-                    let user_progs: Vec<cdb::ModuleProgressRow> = all_progs
-                        .iter()
-                        .filter(|pr| pr.user_id == uid)
-                        .cloned()
-                        .collect();
-                    let prog = compute_course_progress_json(
-                        course.id,
-                        &context_origin,
-                        &modules,
-                        &tags,
-                        &req_counts,
-                        &user_progs,
-                    )?;
-                    obj.insert("progress".into(), prog);
+                    obj.insert("progress".into(), progress[&uid].clone());
                     Ok(Value::Object(obj))
                 })
                 .collect::<Result<Vec<Value>, Fallback>>()
@@ -1546,7 +1485,7 @@ async fn bulk_user_progress_action(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ReqItem {
     id: i64,
-    rtype: String,
+    rtype: Option<String>,
     min_score: Option<String>,
 }
 
@@ -1560,22 +1499,14 @@ fn parse_req_items(raw: Option<&str>) -> Result<Vec<ReqItem>, Fallback> {
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let Some(id) = item.get("id").and_then(|v| match v {
-            YamlVal::Int(n) => Some(*n),
-            YamlVal::Str(st) => st.parse::<i64>().ok(),
+        // ContextModule#completion_requirements_visible_to matches integer
+        // content tag ids. A missing type still participates in hash equality.
+        let Some(YamlVal::Int(id)) = item.get("id") else { continue };
+        let id = *id;
+        let rtype = item.get("type").and_then(|v| match v {
+            YamlVal::Str(st) | YamlVal::Symbol(st) => Some(st.clone()),
             _ => None,
-        }) else {
-            return Err(Fallback("completion_requirements item without id"));
-        };
-        let Some(rtype) = item
-            .get("type")
-            .and_then(|v| match v {
-                YamlVal::Str(st) | YamlVal::Symbol(st) => Some(st.clone()),
-                _ => None,
-            })
-        else {
-            return Err(Fallback("completion_requirements item without type"));
-        };
+        });
         let min_score = item.get("min_score").and_then(|v| match v {
             YamlVal::Nil => None,
             YamlVal::Int(n) => Some(n.to_string()),
@@ -1591,9 +1522,8 @@ fn parse_req_items(raw: Option<&str>) -> Result<Vec<ReqItem>, Fallback> {
 fn compute_course_progress_json(
     course_id: i64,
     origin: &str,
-    modules: &[cdb::CourseModuleRow],
+    modules: &[canvas_db::modules_rows::ContextModuleRow],
     tags: &[(i64, i64, Option<i32>)],
-    req_counts: &[(i64, Option<i32>)],
     progs: &[cdb::ModuleProgressRow],
 ) -> Result<Value, Fallback> {
     use std::collections::{HashMap, HashSet};
@@ -1604,7 +1534,7 @@ fn compute_course_progress_json(
         active_tag_ids_by_mod.entry(mid).or_default().insert(tid);
         tags_by_mod.entry(mid).or_default().push((tid, pos));
     }
-    let req_count_map: HashMap<i64, Option<i32>> = req_counts.iter().copied().collect();
+    let req_count_map: HashMap<_, _> = modules.iter().map(|m| (m.id, m.requirement_count)).collect();
     let prog_by_mod: HashMap<i64, &cdb::ModuleProgressRow> =
         progs.iter().map(|p| (p.context_module_id, p)).collect();
 
@@ -2263,15 +2193,14 @@ pub(crate) async fn course_progress_evaluated(call: &Call, course_id: i64, user_
             }
         }));
     }
-    if cdb::course_has_module_overrides(pool, course_id).await? {
-        return Err(Fallback("CourseProgress with module overrides"));
-    }
-    let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
-    let preloaded = cdb::course_module_progressions_for_users(pool, &mod_ids, &[user_id]).await?;
-    let tags = cdb::course_active_module_tags_positions(pool, course_id, &mod_ids).await?;
-    let req_counts = cdb::course_module_requirement_counts(pool, &mod_ids).await?;
+    student_progress(call, course_id, user_id, true).await
+}
 
-    // `incomplete_modules` evaluates every visible module for the user
+/// CourseProgress uses the student's visible modules and items even when
+/// requested by an instructor. Read-only endpoints never evaluate progress.
+async fn student_progress(call: &Call, course_id: i64, user_id: i64, evaluate: bool) -> Result<Value, Fallback> {
+    use crate::routes::modules;
+    let pool = call.ctx.app.db.default_pool();
     let course = match crate::routes::modules::find_course(call, &course_id.to_string()).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback::NOT_FOUND),
@@ -2284,14 +2213,21 @@ pub(crate) async fn course_progress_evaluated(call: &Call, course_id: i64, user_
     };
     let mut perm = crate::routes::modules::ModPerm::load(call, scope, None, &[], &[]).await?;
     let visible = crate::routes::modules::modules_visible_to(pool, &mut perm, &course, Some(user_id)).await?;
+    let mod_ids: Vec<_> = visible.iter().map(|m| m.id).collect();
+    let mut tags = canvas_db::modules_rows::course_context_module_tags(pool, course_id, false).await?;
+    tags.retain(|tag| tag.context_module_id.is_some_and(|id| mod_ids.contains(&id)));
+    modules::progression::filter_tags_for_da(pool, course_id, &[user_id], &mut tags, false).await?;
+    let tags: Vec<_> = tags.into_iter().filter_map(|tag| Some((tag.id, tag.context_module_id?, tag.position))).collect();
+    let preloaded = cdb::course_module_progressions_for_users(pool, &mod_ids, &[user_id]).await?;
+    let origin = format!("http://{}", modules::default_host(&call.ctx).unwrap_or_default());
+    let mut out = compute_course_progress_json(course_id, &origin, &visible, &tags, &preloaded)?;
+    if !evaluate {
+        return Ok(out);
+    }
     let now = call.ctx.clock.now_naive();
-    crate::routes::modules::progression::evaluate_for_modules(pool, &mut perm, &course, &visible, user_id, now).await?;
+    modules::progression::evaluate_for_modules(pool, &mut perm, &course, &visible, user_id, now).await?;
     let evaluated = cdb::course_module_progressions_for_users(pool, &mod_ids, &[user_id]).await?;
-
-    // `course_context_modules_item_redirect_url(host: HostUrl.context_host(course))`
-    let origin = format!("http://{}", crate::routes::modules::default_host(&call.ctx).unwrap_or_default());
-    let mut out = compute_course_progress_json(course_id, &origin, &modules, &tags, &req_counts, &preloaded)?;
-    let current = compute_course_progress_json(course_id, &origin, &modules, &tags, &req_counts, &evaluated)?;
+    let current = compute_course_progress_json(course_id, &origin, &visible, &tags, &evaluated)?;
     if let (Some(o), Some(url)) = (out.as_object_mut(), current.get("next_requirement_url")) {
         o.insert("next_requirement_url".into(), url.clone());
     }

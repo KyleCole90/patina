@@ -217,6 +217,11 @@ async fn link_validator_page(mut req: Req, raw_course: String, headers: axum::ht
 
 async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
+    if req.ctx.login.is_none() {
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+            .map(crate::routes::auth::login_redirect::halted_before_cache_buster);
+    }
     let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
@@ -236,6 +241,23 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
         )
         .await;
     }
+    // The access after_action is skipped if role resolution raises.
+    let roles = cdb::course_roles_for_account(pool, course.root_account_id).await?;
+    let builtin_role_ids: HashMap<&str, i64> = roles
+        .iter()
+        .filter(|r| r.workflow_state == "built_in")
+        .map(|r| (r.base_role_type.as_str(), r.id))
+        .collect();
+    if ctx.tab_enabled(TAB_PEOPLE) && BUILTIN_ROLES
+        .iter()
+        .any(|(name, _, _, _, _, _, _)| !builtin_role_ids.contains_key(*name))
+    {
+        // Role.all_enrollment_roles_for_account calls .id on the missing role.
+        use crate::page::error_pages::ErrorAt;
+        crate::after_write::note_error_at(ErrorAt { student_view: true, ..ErrorAt::new("Course", cid, None) });
+        return Err(Fallback::nil_method("id"));
+    }
+
     // `log_asset_access(["roster", @context], "roster", "other")`
     let membership_type = cdb::first_course_enrollment_type(pool, cid, me).await?;
     let _ = cdb::log_course_asset_access(
@@ -279,19 +301,6 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
     };
     let concluded = completed || soft_concluded;
     let is_master_course = !cdb::master_course_ids(pool, &[cid]).await?.is_empty();
-
-    let roles = cdb::course_roles_for_account(pool, course.root_account_id).await?;
-    let builtin_role_ids: HashMap<&str, i64> = roles
-        .iter()
-        .filter(|r| r.workflow_state == "built_in")
-        .map(|r| (r.base_role_type.as_str(), r.id))
-        .collect();
-    if BUILTIN_ROLES
-        .iter()
-        .any(|(name, _, _, _, _, _, _)| !builtin_role_ids.contains_key(*name))
-    {
-        return Err(Fallback("missing built-in role row"));
-    }
 
     // Check if viewer can see full roster for accurate role counts and CONTEXTS
     let read_as_admin = ctx.can("read_as_admin");

@@ -190,6 +190,7 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
     }
     let mut out = serde_json::Map::new();
     let mut touches = Vec::new();
+    let mut missing = Vec::new();
     for (kind, ids) in types {
         if !matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic") {
             continue;
@@ -206,7 +207,7 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
                 }
             }
             "quiz" => {
-                for (key, value) in super::locks::quiz_locks(&call, course.id, me, &ids, &mut perm, &mut touches).await? {
+                for (key, value) in super::locks::quiz_locks(&call, course.id, me, &ids, &mut perm, &mut missing, &mut touches).await? {
                     out.insert(key, value);
                 }
             }
@@ -217,7 +218,19 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
             }
         }
     }
-    crate::routes::modules::redirect_lock::enqueue_touch_on_unlock(&call, &touches).await?;
+    // available_for? creates missing progressions. Defer these writes until
+    // all the requested asset types have been evaluated.
+    if let Some(uid) = me.filter(|_| !missing.is_empty()) {
+        let pool = call.ctx.app.db.default_pool();
+        let row = canvas_db::modules_rows::find_course(pool, course.id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let mods = canvas_db::modules_rows::course_modules(pool, course.id, true).await?;
+        let mut mp = crate::routes::modules::ModPerm::load(&call, scope, None, &[], &[]).await?;
+        for m in missing.iter().filter_map(|id| mods.iter().find(|m| m.id == *id)) {
+            crate::routes::modules::progression::find_or_create_progression(pool, &mut mp, &row, m, uid)
+                .await.map_err(Fallback::after_write)?;
+        }
+    }
+    crate::routes::modules::redirect_lock::enqueue_touch_on_unlock(&call, &touches).await.map_err(Fallback::after_write)?;
     Ok(call.json(serde_json::Value::Object(out)))
 }
 

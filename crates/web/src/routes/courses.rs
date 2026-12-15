@@ -1324,3 +1324,42 @@ fn links_with(call: &Call, path: &str, page: &Page, next: Option<i128>, last: Op
         .collect::<Vec<_>>()
         .join(",")
 }
+
+/// Optional fields outside the core serializer, shared by the account
+/// course list, user course list, and course show.
+pub(crate) async fn course_extras(
+    call: &Call,
+    rows: &mut Rows,
+    includes: &[String],
+    page_course_ids: &[i64],
+    subject: Option<i64>,
+) -> Result<std::collections::HashMap<i64, serde_json::Map<String, serde_json::Value>>, Fallback> {
+    use serde_json::json;
+    let pool = call.ctx.app.db.default_pool();
+    let has = |name: &str| includes.iter().any(|i| i == name);
+    if has("html_url") {
+        rows.context_origin = Some(format!("http://{}", call.ctx.test_host.as_deref().unwrap_or("localhost")));
+    }
+    let mut extras = std::collections::HashMap::new();
+    let favorites = if has("favorites") && let Some(me) = subject {
+        Some(canvas_db::courses_rows::user_favorite_course_ids(pool, me).await?)
+    } else { None };
+    for &cid in page_course_ids {
+        let mut extra = serde_json::Map::new();
+        if let Some(ids) = &favorites {
+            extra.insert("is_favorite".into(), json!(ids.contains(&cid)));
+        }
+        if has("post_manually") {
+            extra.insert("post_manually".into(), json!(canvas_db::gradebook_rows::course_post_manually(pool, cid).await?));
+        }
+        if has("passback_status") {
+            let status = canvas_db::accounts_rows::course_passback_status(pool, cid).await?.map(|st| json!({
+                "id": st.id, "course_id": st.course_id, "course_section_id": st.course_section_id,
+                "status": st.status, "message": st.message, "grades_posted_at": canvas_serializers::time(st.grades_posted_at),
+            }));
+            extra.insert("passback_status".into(), json!(status));
+        }
+        extras.insert(cid, extra);
+    }
+    Ok(extras)
+}

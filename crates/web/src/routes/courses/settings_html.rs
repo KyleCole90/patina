@@ -1090,11 +1090,9 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     if can_update && !elementary_homeroom {
         if elementary_subject {
             // tools saved in `tab_configuration` keep their saved position and flag
-            if ctx.tabs().iter().any(|t| t.external)
-                && course.tab_configuration.as_deref().is_some_and(|c| c.contains("context_external_tool"))
-            {
-                return Err(Fallback("courses#settings configured external tool nav tab"));
-            }
+            let saved = course.tab_configuration.as_deref()
+                .filter(|s| !s.trim().is_empty()).map(crate::api::raised::yaml).transpose()?;
+            let items = saved.as_ref().and_then(YamlVal::as_array).unwrap_or_default();
             let disabled_msg = "Tab disabled, won't appear in subject navigation";
             // `Course#tabs_available(user, for_reordering: true, course_subject_tabs: true)`
             let mut defaults: Vec<(i64, &'static str, &'static str, &'static str, Option<&'static str>)> = vec![
@@ -1118,36 +1116,14 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
             if ctx.tabs().iter().any(|t| t.id == TabId::Builtin(TAB_NOTEBOOK)) {
                 defaults.push((TAB_NOTEBOOK, "Notebook", "notebook", "course_notebook_path", Some("members")));
             }
-            // Parse saved `tab_configuration` order & hidden flags
-            let mut cfg_entries: Vec<(i64, Option<bool>)> = Vec::new();
-            if let Some(raw_cfg) = course.tab_configuration.as_deref().filter(|s| !s.trim().is_empty()) {
-                if let Ok(YamlVal::Array(items)) = yaml::decode(raw_cfg) {
-                    for item in items {
-                        if let YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) = item {
-                            let mut id_val: Option<i64> = None;
-                            let mut hidden_val: Option<bool> = None;
-                            for (k, v) in entries {
-                                match k {
-                                    YamlVal::Symbol(s) | YamlVal::Str(s) if s == "id" => {
-                                        if let YamlVal::Int(i) = v {
-                                            id_val = Some(i);
-                                        }
-                                    }
-                                    YamlVal::Symbol(s) | YamlVal::Str(s) if s == "hidden" => {
-                                        if let YamlVal::Bool(b) = v {
-                                            hidden_val = Some(b);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(id) = id_val {
-                                cfg_entries.push((id, hidden_val));
-                            }
-                        }
-                    }
-                }
-            }
+            let cfg_entries: Vec<_> = items.iter().filter_map(|item| {
+                let YamlVal::Int(id) = item.get("id")? else { return None };
+                let hidden = match item.get("hidden") {
+                    Some(YamlVal::Bool(value)) => Some(*value),
+                    _ => None,
+                };
+                Some((*id, hidden))
+            }).collect();
             let mut ordered: Vec<(i64, &'static str, &'static str, &'static str, Option<&'static str>, Option<bool>, bool)> = Vec::new();
             for (cid_tab, hid) in &cfg_entries {
                 if let Some(pos) = defaults.iter().position(|t| t.0 == *cid_tab) {
@@ -1190,11 +1166,35 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                 obj.insert("disabled_message".into(), json!(disabled_msg));
                 sortable_tabs_json.push(Value::Object(obj));
             }
-            // `course_subject_tabs`: tools go to the bottom (Groups stays put
-            // when reordering)
-            for t in ctx.tabs().iter().filter(|t| t.external) {
-                sortable_tabs_json.push(tool_tab_json(t, cid, disabled_msg));
+            // Course#tabs_available inserts Schedule before moving external
+            // tabs to the end. Saved links participate in both operations.
+            let links = canvas_db::courses_self_enroll::course_nav_menu_links(pool, cid, &account_ids).await?;
+            let mut unsaved = Vec::new();
+            for t in ctx.reorder_tabs().unwrap_or_default().iter().filter(|t| t.external) {
+                let tab = match t.id {
+                    TabId::NavMenuLink(id) => nav_link_json(t, links.iter().any(|l| l.0 == id && l.3), disabled_msg),
+                    TabId::Tool(_) | TabId::MessageHandler(_) => tool_tab_json(t, cid, disabled_msg),
+                    TabId::Builtin(_) => continue,
+                };
+                if let Some(saved) = merge_saved_entry(items, tab.as_object().expect("tab hash"))? {
+                    sortable_tabs_json.push(Value::Object(saved));
+                } else {
+                    unsaved.push(tab);
+                }
             }
+            let ids: Vec<_> = items.iter().filter_map(|item| match item.get("id")? {
+                YamlVal::Int(id) => Some(id.to_string()),
+                YamlVal::Str(id) => Some(id.clone()),
+                _ => None,
+            }).collect();
+            sortable_tabs_json.sort_by_key(|tab| ids.iter().position(|id| tab["id"] == *id).unwrap_or(usize::MAX));
+            let schedule = TAB_SCHEDULE.to_string();
+            if !ids.contains(&schedule) && let Some(pos) = sortable_tabs_json.iter().position(|t| t["id"] == schedule) {
+                let tab = sortable_tabs_json.remove(pos);
+                sortable_tabs_json.insert(1, tab);
+            }
+            sortable_tabs_json.sort_by_key(|tab| tab["external"] == true);
+            sortable_tabs_json.extend(unsaved);
         } else {
             // only a K-5 course (handled above) has no reordering tabs
             let raw_tabs = ctx.reorder_tabs().unwrap_or(&[]);
@@ -1230,20 +1230,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                 // Rails serializes the raw `tabs_available` hashes: the route
                 // helper name as `href`, plus `icon`, `visibility`, `hidden_unused`.
                 if let TabId::NavMenuLink(link) = t.id {
-                    let id = format!("nav_menu_link_{link}");
-                    let kind = if course_links.contains(&link) { "course" } else { "account" };
-                    // `NavMenuLinkTabs.make_tab`
-                    let mut obj = Map::new();
-                    obj.insert("href".into(), json!("nav_menu_link_url"));
-                    obj.insert("args".into(), json!([t.href]));
-                    obj.insert("id".into(), json!(id));
-                    obj.insert("label".into(), json!(t.label));
-                    obj.insert("external".into(), json!(true));
-                    obj.insert("css_class".into(), json!(t.css_class));
-                    obj.insert("target".into(), json!("_blank"));
-                    obj.insert("link_context_type".into(), json!(kind));
-                    obj.insert("disabled_message".into(), json!(disabled_msg));
-                    sortable_tabs_json.push(Value::Object(obj));
+                    sortable_tabs_json.push(nav_link_json(t, course_links.contains(&link), disabled_msg));
                     continue;
                 }
                 let TabId::Builtin(n) = t.id else {
@@ -1268,32 +1255,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                     sortable_tabs_json.push(Value::Object(obj));
                     continue;
                 }
-                let (href_name, icon) = match n {
-                    0 => ("course_path", None),
-                    14 => ("course_announcements_path", Some("icon-announcement")),
-                    3 => ("course_assignments_path", Some("icon-assignment")),
-                    8 => ("course_discussion_topics_path", Some("icon-discussion")),
-                    5 => ("course_grades_path", None),
-                    6 => ("course_users_path", None),
-                    2 => ("course_wiki_path", None),
-                    11 => ("course_files_path", Some("icon-folder")),
-                    1 => ("syllabus_course_assignments_path", None),
-                    15 => ("course_outcomes_path", None),
-                    18 => ("course_rubrics_path", None),
-                    4 => ("course_quizzes_path", None),
-                    10 => ("course_context_modules_path", None),
-                    25 => ("course_ai_experiences_path", None),
-                    12 => ("course_conferences_path", None),
-                    16 => ("course_collaborations_path", None),
-                    17 => ("course_lti_collaborations_path", None),
-                    20 => ("course_course_pacing_path", None),
-                    21 => ("course_search_path", None),
-                    22 => ("course_accessibility_index_path", None),
-                    24 => ("course_youtube_migration_path", None),
-                    26 => ("course_notebook_path", None),
-                    // TAB_SETTINGS is skipped above; Schedule and Groups are K-5 only
-                    _ => unreachable!("course tab {n} outside K-5 reordering"),
-                };
+                let (href_name, icon) = builtin_tab_route(n);
                 let mut obj = Map::new();
                 obj.insert("id".into(), json!(n.to_string()));
                 obj.insert("label".into(), json!(t.label));
@@ -2679,6 +2641,16 @@ fn parse_grading_standard_data(raw: Option<&str>) -> Option<Vec<(String, f64)>> 
     (!out.is_empty()).then_some(out)
 }
 
+/// NavMenuLinkTabs.make_tab for settings reordering.
+fn nav_link_json(t: &crate::page::Tab, course_link: bool, disabled_msg: &str) -> Value {
+    json!({
+        "href": "nav_menu_link_url", "args": [t.href], "id": t.css_class,
+        "label": t.label, "external": true, "css_class": t.css_class, "target": "_blank",
+        "link_context_type": if course_link { "course" } else { "account" },
+        "disabled_message": disabled_msg,
+    })
+}
+
 /// `Lti::ExternalToolTab#tabs`' hash for a tool, as `tabs_available` returns it
 /// for reordering, plus the settings page's `disabled_message`.
 fn tool_tab_json(t: &crate::page::Tab, course_id: i64, disabled_msg: &str) -> Value {
@@ -2751,4 +2723,33 @@ fn merge_saved_entry(items: &[YamlVal], tab: &Map<String, Value>) -> Result<Opti
         return Ok(Some(saved));
     }
     Ok(None)
+}
+
+pub(super) fn builtin_tab_route(n: i64) -> (&'static str, Option<&'static str>) {
+    match n {
+        0 => ("course_path", None),
+        14 => ("course_announcements_path", Some("icon-announcement")),
+        3 => ("course_assignments_path", Some("icon-assignment")),
+        8 => ("course_discussion_topics_path", Some("icon-discussion")),
+        5 => ("course_grades_path", None),
+        6 => ("course_users_path", None),
+        2 => ("course_wiki_path", None),
+        11 => ("course_files_path", Some("icon-folder")),
+        1 => ("syllabus_course_assignments_path", None),
+        15 => ("course_outcomes_path", None),
+        18 => ("course_rubrics_path", None),
+        4 => ("course_quizzes_path", None),
+        10 => ("course_context_modules_path", None),
+        25 => ("course_ai_experiences_path", None),
+        12 => ("course_conferences_path", None),
+        16 => ("course_collaborations_path", None),
+        17 => ("course_lti_collaborations_path", None),
+        20 => ("course_course_pacing_path", None),
+        21 => ("course_search_path", None),
+        22 => ("course_accessibility_index_path", None),
+        24 => ("course_youtube_migration_path", None),
+        26 => ("course_notebook_path", None),
+        13 => ("course_settings_path", None),
+        _ => unreachable!("course tab {n} outside K-5 reordering"),
+    }
 }

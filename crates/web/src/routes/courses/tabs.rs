@@ -313,7 +313,7 @@ async fn update_course_tab_action(
     }
 
     // `context_tabs` reads `tab_configuration` first, so its raises come first
-    let stored: Vec<TabCfgEntry> = parse_tab_config_entries(course.tab_configuration.as_deref())?;
+    let mut stored: Vec<TabCfgEntry> = parse_tab_config_entries(course.tab_configuration.as_deref())?;
     let Some((_can_read, tabs)) = compute_course_tabs(&call, &course, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -328,7 +328,30 @@ async fn update_course_tab_action(
         && tabs.len() == crate::page::nav::canvas_k6_tab_configuration().len()
         && flag_enabled(&call, ContextRef::Course(course.id), "canvas_k6_theme").await?
     {
-        return Err(Fallback("tabs update on the canvas_k6_theme default configuration"));
+        let content = ndb::course_content(call.ctx.app.db.default_pool(), course.id).await?;
+        let defaults = crate::page::nav::course_defaults(course.id, content.conference_tab_name());
+        for (id, hidden) in crate::page::nav::canvas_k6_tab_configuration() {
+            let t = defaults.iter().find(|t| t.id == id).expect("K-6 default tab");
+            let TabId::Builtin(n) = id else { unreachable!("built-in K-6 tab") };
+            let (href, icon) = super::settings_html::builtin_tab_route(n);
+            let key = |s: &str| YamlVal::Str(s.to_string());
+            let mut pairs = vec![
+                (key("id"), YamlVal::Int(n)),
+                (key("label"), key(&t.label)),
+                (key("css_class"), key(&t.css_class)),
+                (key("href"), YamlVal::Symbol(href.into())),
+            ];
+            if let Some(icon) = icon {
+                pairs.push((key("icon"), key(icon)));
+            }
+            if let Some(v) = &t.visibility {
+                pairs.push((key("visibility"), key(v)));
+            }
+            if let Some(h) = hidden {
+                pairs.push((key("hidden"), YamlVal::Bool(h)));
+            }
+            stored.push(TabCfgEntry { id: Some(id), pairs, indifferent: true });
+        }
     }
     let mut tab = tabs[found_idx].clone();
     let mut tab_pos = found_idx + 1;
@@ -938,7 +961,8 @@ fn files_tab_hidden_changed(raw_was: Option<&str>, config: &[TabCfgEntry]) -> Re
         .iter()
         .find(|e| e.id == Some(TabId::Builtin(TAB_FILES)))
         .and_then(|e| e.pairs.iter().find(|(k, _)| matches!(k, YamlVal::Str(s) if s == "hidden")).map(|(_, v)| v.clone()));
-    Ok(now != Some(YamlVal::Bool(was)))
+    // tab_configuration_was&.any? is nil when the column was unset.
+    Ok(now != raw_was.map(|_| YamlVal::Bool(was)))
 }
 
 fn parse_tab_config_entries(raw: Option<&str>) -> Result<Vec<TabCfgEntry>, Fallback> {

@@ -79,13 +79,18 @@ pub(super) async fn quiz_locks(
     me: Option<i64>,
     ids: &[i64],
     perm: &mut super::Perm<'_>,
+    missing: &mut Vec<i64>,
     touches: &mut Vec<(i64, chrono::NaiveDateTime)>,
 ) -> Result<Vec<(String, Value)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let rows = canvas_db::locks_rows::course_active_quizzes_opt(pool, course_id, ids, me).await?;
-    if rows.iter().any(|q| q.has_overrides || q.has_module_tags) {
-        return Err(Fallback("courses#locks quiz with overrides or module items"));
-    }
+    use canvas_policy::coursework_facts::{AvailabilityItem, load_availability};
+    use canvas_policy::module_lock::{ModuleLockOutcome, load_module_locks};
+    use canvas_serializers::locked_for::ContextModuleLock;
+
+    let items: Vec<_> = rows.iter().filter(|q| q.has_module_tags).map(|q| ("Quizzes::Quiz", q.id)).collect();
+    let users: Vec<_> = me.map(UserId).into_iter().collect();
+    let locks = load_module_locks(pool, &items, &users).await?;
     let paced = canvas_db::quizzes_store::course_enable_paces(pool, course_id).await?;
     let now = call.ctx.clock.now_naive();
     // `!context.is_public && !context.grants_right?(user, :participate_as_student)`
@@ -96,7 +101,16 @@ pub(super) async fn quiz_locks(
         })
         .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for q in rows {
+    for mut q in rows {
+        if q.has_overrides && let Some(uid) = me
+            && let Some(quiz) = canvas_db::module_item_locks::quiz(pool, q.id, uid).await?
+        {
+            let item = AvailabilityItem::Quiz(q.id);
+            load_availability(pool, &mut perm.facts, item).await?;
+            (q.unlock_at, q.lock_at) = perm.ask(|p| {
+                p.item_availability(item, CourseId(course_id), UserId(uid), q.unlock_at, q.lock_at, quiz.only_visible_to_overrides)
+            }).await?;
+        }
         let asset_string = format!("quizzes:quiz_{}", q.id);
         let blank = LockInfo {
             asset_string: asset_string.clone(),
@@ -115,10 +129,28 @@ pub(super) async fn quiz_locks(
             Some(LockInfo { lock_at: q.lock_at, can_view: Some(true), ..blank })
         } else if let Some(asg) = quiz_assignment_lock(call, course_id, me, q.assignment_id, touches).await? {
             Some(asg)
-        } else if missing_participate {
-            Some(LockInfo { missing_permission: Some("participate_as_student".into()), ..blank })
         } else {
-            None
+            let user = me.map(UserId);
+            let (outcome, created) = perm.ask(|p| (
+                p.item_locked_by_module(&locks, "Quizzes::Quiz", q.id, user, false),
+                p.item_lock_missing_progressions(&locks, "Quizzes::Quiz", q.id, user),
+            )).await?;
+            for id in created {
+                if !missing.contains(&id) {
+                    missing.push(id);
+                }
+            }
+            match outcome {
+                ModuleLockOutcome::Locked(m) => Some(LockInfo {
+                    context_module: Some(ContextModuleLock {
+                        id: m.id, name: m.name, context_id: m.context_id, context_type: m.context_type,
+                        workflow_state: m.workflow_state, unlock_at: m.unlock_at,
+                    }),
+                    ..blank
+                }),
+                _ if missing_participate => Some(LockInfo { missing_permission: Some("participate_as_student".into()), ..blank }),
+                _ => None,
+            }
         };
         out.push((asset_string, lock_value(info)));
     }

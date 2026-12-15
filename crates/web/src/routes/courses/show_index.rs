@@ -181,7 +181,9 @@ async fn api_show_action(
     )
     .await?;
 
-    let body = perm
+    let mut extras = super::course_extras(&call, &mut rows, &includes, &[course.id], me).await?;
+    includes.retain(|s| !matches!(s.as_str(), "post_manually" | "favorites" | "passback_status"));
+    let mut body = perm
         .ask(|p| {
             let v = view(&call, p, &rows);
             v.course_json(&CourseArgs {
@@ -193,6 +195,7 @@ async fn api_show_action(
         })
         .await??;
 
+    body.extend(extras.remove(&course.id).unwrap_or_default());
     // `log_asset_access` on courses#show, once no Fallback can follow
     if let Some(uid) = me {
         let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
@@ -315,21 +318,6 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     let mut includes = ruby_array(params, "include").unwrap_or_default();
     includes.retain(|i| i != "permissions");
     let include_observed = includes.iter().any(|i| i == "observed_users");
-    for unported_inc in [
-        "passback_status",
-        "favorites",
-        "post_manually",
-        "html_url",
-    ] {
-        if includes.iter().any(|i| i == unported_inc) {
-            return Err(Fallback("courses_for_user unported include"));
-        }
-    }
-
-    if cdb::user_has_temporary_invitations(pool, subject_user_id).await? {
-        return Err(Fallback("courses_for_user temporary_invitations"));
-    }
-
     let all_enrollments = cdb::user_all_course_enrollments(pool, subject_user_id).await?;
     let state_param = ruby_array(params, "state");
     let enrollment_state_param = params.get("enrollment_state");
@@ -413,6 +401,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
             .into_iter()
             .filter(|e| is_current_or_invited_enrollment(e))
             .collect();
+        list.extend(cdb::user_course_enrollments(pool, subject_user_id, true).await?);
         if let Some(es) = enrollment_state_param {
             match es {
                 "invited_or_pending" => {
@@ -616,7 +605,10 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
     }
     // `course_progress` is computed (and evaluated) for each course up front
-    let json_includes: Vec<String> = includes.iter().filter(|i| *i != "course_progress").cloned().collect();
+    let extras = super::course_extras(call, &mut rows, &includes, &page_course_ids, Some(subject_user_id)).await?;
+    let json_includes: Vec<String> = includes.iter()
+        .filter(|i| !matches!(i.as_str(), "course_progress" | "post_manually" | "favorites" | "passback_status"))
+        .cloned().collect();
     let mut progress: HashMap<i64, Value> = HashMap::new();
     if includes.iter().any(|i| i == "course_progress") {
         for &cid in &page_course_ids {
@@ -684,7 +676,8 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
                         enrollments: Some(&eids),
                         prefer_friendly_name: true,
                     })?;
-                    let obj = apply_teacher_limit(obj, teacher_limit);
+                    let mut obj = apply_teacher_limit(obj, teacher_limit);
+                    obj.extend(extras[cid].clone());
                     let Some(prog) = progress.get(cid) else { return Ok(Value::Object(obj)) };
                     // `hash["course_progress"]` lands just before `apply_assignment_group_weights`
                     let mut out = serde_json::Map::new();

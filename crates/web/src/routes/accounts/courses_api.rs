@@ -518,33 +518,12 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     apply_test_mode_default_tz(&call, &mut rows);
     crate::routes::courses::load_course_json_flags(&call, &mut rows, &includes).await?;
-    if has("html_url") {
-        rows.context_origin = Some(format!("http://{}", call.ctx.test_host.as_deref().unwrap_or("localhost")));
-    }
-    let mut extras = std::collections::HashMap::new();
-    let favorites = if has("favorites") {
-        Some(canvas_db::courses_rows::user_favorite_course_ids(pool, me).await?)
-    } else { None };
+    let extras = crate::routes::courses::course_extras(&call, &mut rows, &includes, &page_course_ids, Some(me)).await?;
     for &cid in &page_course_ids {
-        let mut extra = serde_json::Map::new();
-        if let Some(ids) = &favorites {
-            extra.insert("is_favorite".into(), json!(ids.contains(&cid)));
-        }
         if has("tabs") && let Some(course) = canvas_db::courses_rows::course_by_id(pool, cid).await? {
             let tabs = crate::routes::courses::tabs::course_tabs_values(&call, &course).await?;
             rows.course_tabs.insert(cid, json!(tabs.unwrap_or_default()));
         }
-        if has("post_manually") {
-            extra.insert("post_manually".into(), json!(canvas_db::gradebook_rows::course_post_manually(pool, cid).await?));
-        }
-        if has("passback_status") {
-            let status = adb::course_passback_status(pool, cid).await?.map(|st| json!({
-                "id": st.id, "course_id": st.course_id, "course_section_id": st.course_section_id,
-                "status": st.status, "message": st.message, "grades_posted_at": canvas_serializers::time(st.grades_posted_at),
-            }));
-            extra.insert("passback_status".into(), json!(status));
-        }
-        extras.insert(cid, extra);
     }
     let mut perm = Perm::load(
         &call,
@@ -563,6 +542,24 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     let no_avatar_fallback = param_to_bool(params.value("no_avatar_fallback"))?;
     let fallback_avatar_url = format!("{}/images/messages/avatar-50.png", call.origin);
 
+    // PermissionsHelper#precalculate_permissions_for_courses uses the
+    // course's account ancestry for SIS fields, without the site-admin
+    // account. Keep the ordinary policy for the remaining course fields.
+    let site = perm.facts.site_admin;
+    let sis = if perm.facts.account_users.iter().any(|au| au.user == UserId(me) && au.account == site) {
+        let scope = rows.policy_scope(Some(me), call.ctx.domain_root_account.id);
+        let mut scoped = Perm::load(&call, &scope).await?;
+        scoped.facts.account_users.retain(|au| au.account != site);
+        scoped.ask(|p| {
+            let v = view(&call, p, &rows);
+            page_course_ids.iter().map(|&id| {
+                let manage = v.course_can(id, "manage_sis");
+                (id, (manage || v.course_can(id, "read_sis"), manage))
+            }).collect::<std::collections::HashMap<_, _>>()
+        }).await?
+    } else {
+        Default::default()
+    };
     let mut body = perm
         .ask(|p| {
             let v = view(&call, p, &rows);
@@ -575,6 +572,15 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                         enrollments: None,
                         prefer_friendly_name: false,
                     })?;
+                    if let Some(&(read, manage)) = sis.get(cid) {
+                        if !read {
+                            obj.remove("sis_course_id");
+                            obj.remove("integration_id");
+                        }
+                        if !manage {
+                            obj.remove("sis_import_id");
+                        }
+                    }
                     obj.extend(extras[cid].clone());
                     if no_avatar_fallback {
                         if let Some(Value::Array(list)) = obj.get_mut("teachers") {

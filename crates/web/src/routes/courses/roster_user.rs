@@ -146,7 +146,7 @@ async fn user_rights(
     let provider_types: std::collections::HashMap<i64, String> =
         sdb::show_auth_provider_types(pool, &provider_ids).await?.into_iter().collect();
     let Some(t) = facts.users.get(&UserId(target)) else {
-        return Err(Fallback("roster_user target user facts"));
+        return Err(Fallback::NOT_FOUND);
     };
     let env = FlagEnv {
         pool,
@@ -325,10 +325,6 @@ pub(super) async fn page(
     let profiles = root_settings.truthy("enable_profiles");
 
     let facts = cdb::roster_user_facts(pool, cid, me, target, shell.root.id).await?;
-    if facts.viewer_temporary {
-        return Err(Fallback("roster_user temporary enrollment viewer"));
-    }
-
     // `Course#enrollment_visibility_level_for`: `:full` / `:sections` for admins,
     // else `:limited` / `:sections_limited`.
     let is_admin = ctx.can("read_as_admin");
@@ -337,13 +333,10 @@ pub(super) async fn page(
         || ctx.can("manage_grades")
         || ctx.can("manage_students")
         || ctx.can("allow_course_admin_actions");
-    let section_limited = facts.viewer_enrollment_count > 0
-        && facts.viewer_section_limited_count == facts.viewer_enrollment_count;
-    let viewer_sections = if section_limited {
-        Some(cdb::roster_user_viewer_section_ids(pool, cid, me).await?)
-    } else {
-        None
-    };
+    let mut vis = canvas_db::serializer_rows::visibilities(pool, cid, me).await?;
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    let viewer_sections = (!vis.is_empty() && vis.iter().all(|v| v.1))
+        .then(|| vis.iter().map(|v| v.0).collect::<Vec<_>>());
     let enrollments: Vec<RosterUserEnrollment> = cdb::roster_user_enrollments_in_sections(
         pool,
         cid,
@@ -362,31 +355,28 @@ pub(super) async fn page(
             "That user does not exist or is not currently a member of this course",
         );
     };
-    if enrollments.iter().any(|e| e.temporary_enrollment_source_user_id.is_some()) {
-        return Err(Fallback("roster_user temporary enrollment"));
-    }
     let mut user = cdb::roster_user_row(pool, target)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     user.pronouns = translate_pronouns(&shell.locale, user.pronouns.as_deref(), pronouns_allowed);
-    if facts.any_user_services {
-        return Err(Fallback("roster_user user services"));
-    }
     let login_rows = cdb::login_pseudonyms(pool, target).await?;
     let rights = user_rights(&req, &shell, &ctx, target, &login_rows).await?;
     // `roster_user_custom_links`: only `TOOL_IDS` (admin-analytics) tools count
+    let mut custom_links = String::new();
     if facts.target_has_been_student {
         let chain: Vec<i64> = cdb::account_chain(pool, ctx.course.account_id).await?.iter().map(|a| a.id).collect();
-        let tools = canvas_db::page_env_store::active_tools_with_placement(
-            pool,
-            "Course",
-            cid,
-            &chain,
-            "student_context_card",
-        )
-        .await?;
-        if tools.iter().any(|t| t.tool_id.as_deref() == Some("admin-analytics")) {
-            return Err(Fallback("roster_user custom links"));
+        let tools = crate::page::rce::external_tools_display_hashes(
+            pool, &base, "student_context_card", crate::page::rce::ToolContext::Course(cid), &chain, &[],
+            |right| ctx.try_can(right),
+        ).await?;
+        let class = if profiles { " class=\"btn button-sidebar-wide\"" } else { "" };
+        for tool in tools.iter().filter(|t| t["tool_id"] == "admin-analytics") {
+            let url = esc(tool["base_url"].as_str().unwrap_or_default());
+            let icon = esc(tool["canvas_icon_class"].as_str().unwrap_or("icon-lti"));
+            let title = esc(tool["title"].as_str().unwrap_or_default());
+            custom_links.push_str(&format!(
+                "<a href=\"{url}&amp;student_id={target}\"{class}>\n<i class=\"{icon}\" aria-hidden=\"true\"></i>\n{title}\n</a>\n"
+            ));
         }
     }
 
@@ -485,6 +475,7 @@ pub(super) async fn page(
             target,
             logins.as_deref(),
             pairing,
+            &custom_links,
             pool,
             pronouns_allowed,
             &zone,
@@ -506,6 +497,7 @@ pub(super) async fn page(
             target,
             logins.as_deref(),
             pairing,
+            &custom_links,
             pool,
             pronouns_allowed,
             &zone,
@@ -883,6 +875,7 @@ async fn classic_view(
     target: i64,
     logins: Option<&str>,
     pairing: bool,
+    custom_links: &str,
     pool: &canvas_db::PgPool,
     pronouns_allowed: bool,
     zone: &CalTz,
@@ -948,20 +941,57 @@ async fn classic_view(
             "<a href=\"/users/{target}\">\n<i class=\"icon-user\" aria-hidden=\"true\"></i>\nUser Account Details\n</a>\n"
         ));
     }
+    right.push_str(custom_links);
     if pairing {
         right.push_str("<div id=\"pairing-code\"></div>\n");
     }
     right.push_str(&format!(
         "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>Registered Web Services</h2>\n<div>\n"
     ));
-    right.push_str(&format!(
-        "<p>\n{} hasn&#39;t linked any external services to their account yet.\n</p>\n",
-        esc(&short_name)
-    ));
-    if me == target {
+    use crate::routes::users::profile_settings::{profile_services, service_icon, service_link, service_title};
+    let services = profile_services(&req.ctx, target, false, shell.root.allowed_services.as_deref()).await?;
+    if services.is_empty() {
         right.push_str(&format!(
-            "<p>\nYou haven&#39;t linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a>\n</p>\n"
+            "<p>\n{} hasn&#39;t linked any external services to their account yet.\n</p>\n",
+            esc(&short_name)
         ));
+        if me == target {
+            right.push_str(&format!(
+                "<p>\nYou haven&#39;t linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a>\n</p>\n"
+            ));
+        }
+    } else {
+        let scope = canvas_policy::enrollment_facts::GroupScope {
+            users: vec![UserId(me), UserId(target)],
+            courses: vec![CourseId(cid)],
+            enrollments: vec![membership.id],
+            ..Default::default()
+        };
+        let call = crate::api::Call {
+            ctx: req.ctx.clone(), params: crate::api::Params::from_query(""),
+            enc: crate::api::Encoding::default(), origin: req.base_url(),
+        };
+        let mut perm = super::Perm::load(&call, &scope).await?;
+        let (read, shown) = perm.ask(|p| {
+            let facts = &p.facts.group_facts;
+            (facts.enrollments.get(&membership.id).is_some_and(|e| p.grants(e, Some(UserId(me)), "read_services")),
+             facts.user_show_services.get(&UserId(target)) == Some(&true))
+        }).await?;
+        right.push_str("<p>\n");
+        if read {
+            for service in &services {
+                let name = esc(&service_title(&service.service));
+                let link = esc(&service_link(service));
+                let src = esc(&service_icon(&service.service));
+                right.push_str(&format!("<a href=\"{link}\" title=\"{name}\" class=\"no-hover\"><img alt=\"{name}\" src=\"{src}\" /></a>\n"));
+            }
+        } else {
+            right.push_str(&format!("{}&#39;s registered services are not visible to you at this time.\n", esc(&short_name)));
+        }
+        right.push_str("</p>\n");
+        if target == me && !shown {
+            right.push_str("<p>\nYou haven&#39;t enabled your list of registered services. Enabling this list will let fellow course and group members more easily link up with you outside of class.\n</p>\n<p>\n<input type=\"checkbox\" id=\"show_user_services\" class=\"show_user_services_checkbox\"/><label for=\"show_user_services\">Let fellow course/group members see which services I&#39;ve linked to my profile</label>\n</p>\n");
+        }
     }
     right.push_str("</div>\n");
 
@@ -1055,6 +1085,7 @@ async fn profiles_view(
     target: i64,
     logins: Option<&str>,
     pairing: bool,
+    custom_links: &str,
     pool: &canvas_db::PgPool,
     pronouns_allowed: bool,
     zone: &CalTz,
@@ -1110,6 +1141,7 @@ async fn profiles_view(
             "<a href=\"/users/{target}\" class=\"btn button-sidebar-wide\">\n<i class=\"icon-user\" aria-hidden=\"true\"></i>\nUser Account Details\n</a>\n"
         ));
     }
+    right.push_str(custom_links);
     if pairing {
         right.push_str("<div id=\"pairing-code\"></div>\n");
     }
