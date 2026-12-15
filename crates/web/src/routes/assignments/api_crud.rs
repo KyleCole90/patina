@@ -4681,6 +4681,8 @@ pub(crate) enum RestLead {
     Calendar,
     /// `learning_object_dates#update` with a `due_at`
     DatesDueAssigned,
+    /// apply_assignment_parameters reloads the page assignment first.
+    ReloadedPage,
 }
 
 /// The versions an update's saves create. `UpdateAssignment` from a topic
@@ -4818,6 +4820,7 @@ pub(super) async fn write_update_versions_in(
                     RestLead::Api { due_at: true } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides", "due_at"],
                     RestLead::Api { due_at: false } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides"],
                     RestLead::ApiDueAssigned => &["context_id", "hide_in_gradebook", "due_at", "only_visible_to_overrides"],
+                    RestLead::ReloadedPage => &[],
                     RestLead::DatesDueAssigned => &["context_id", "due_at", "only_visible_to_overrides"],
                 };
                 let mut out = post.clone();

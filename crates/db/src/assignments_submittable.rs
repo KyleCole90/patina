@@ -179,20 +179,46 @@ pub async fn insert_wiki_page_assignment(
     root_account_id: i64,
     title: &str,
     lti_context_id: &str,
+    state: &str,
+    group: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let position = match group {
+        Some(id) => Some(crate::assignments_store::next_assignment_position(pool, id).await?),
+        None => None,
+    };
     sqlx::query_scalar(
-        "INSERT INTO public.assignments (title, grading_type, submission_types, context_id, context_type, created_at, updated_at, \
-           muted, lti_context_id, root_account_id) \
-         VALUES ($1, 'not_graded', 'wiki_page', $2, 'Course', $3, $3, TRUE, $4, $5) RETURNING id",
+        "INSERT INTO public.assignments (title, grading_type, submission_types, context_id, context_type, created_at, updated_at,
+           muted, lti_context_id, root_account_id, workflow_state, assignment_group_id, position)
+         VALUES ($1, 'not_graded', 'wiki_page', $2, 'Course', $3, $3, TRUE, $4, $5, $6, $7, $8) RETURNING id",
     )
     .bind(title)
     .bind(course_id)
     .bind(now)
     .bind(lti_context_id)
     .bind(root_account_id)
+    .bind(state)
+    .bind(group)
+    .bind(position)
     .fetch_one(pool)
     .await
+}
+
+/// Submittable#restore_old_assignment only reuses a deleted assignment.
+pub async fn restore_page_assignment(pool: &PgPool, id: i64, course: i64, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE assignments SET workflow_state = 'published', updated_at = $3
+         WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND workflow_state = 'deleted'",
+    ).bind(id).bind(course).bind(now).execute(pool).await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn sync_page_assignment(pool: &PgPool, id: i64, title: &str, state: &str, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE assignments SET title = $2, workflow_state = $3, submission_types = 'wiki_page', updated_at = $4
+         WHERE id = $1 AND (title IS DISTINCT FROM $2 OR workflow_state <> $3 OR submission_types <> 'wiki_page')",
+    ).bind(id).bind(title).bind(state).bind(now).execute(pool).await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// The quiz `update_submittable` builds for a new `online_quiz` assignment.

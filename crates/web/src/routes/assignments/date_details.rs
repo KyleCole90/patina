@@ -1397,11 +1397,14 @@ pub(super) async fn lod_blueprint_date_lock_blocks(
     Ok(false)
 }
 
+#[derive(PartialEq)]
+enum DateTarget { Assignment, Linked, ReloadedPage }
+
 async fn update_assignment_inner(
     call: &Call,
     course: &canvas_db::serializer_rows::Course,
     asg_id: i64,
-    check_manage_assign_to: bool,
+    target: DateTarget,
 ) -> Result<(Response, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
@@ -1419,7 +1422,7 @@ async fn update_assignment_inner(
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
-    if check_manage_assign_to {
+    if target == DateTarget::Assignment {
         let allowed = perm
             .ask(|p| p.grants(&p.facts.coursework.assignments[&asg_id], me.map(UserId), "manage_assign_to"))
             .await?;
@@ -1849,7 +1852,9 @@ async fn update_assignment_inner(
         &pre_override_stamps,
         (!zone.is_utc()).then_some(&zone),
         &precise,
-        if call.params.has("due_at") {
+        if target == DateTarget::ReloadedPage {
+            super::api_crud::RestLead::ReloadedPage
+        } else if call.params.has("due_at") {
             super::api_crud::RestLead::DatesDueAssigned
         } else {
             super::api_crud::RestLead::Plain { due_at: !call.params.has("assignment_overrides") }
@@ -1978,7 +1983,7 @@ async fn update_assignment_action(
     english_context(&call, &course).await?;
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
-    let (res, _, _) = update_assignment_inner(&call, &course, asg_id, true).await?;
+    let (res, _, _) = update_assignment_inner(&call, &course, asg_id, DateTarget::Assignment).await?;
     Ok(res)
 }
 
@@ -2012,7 +2017,7 @@ async fn update_page_action(
     }
 
     if let Some(asg_id) = page.assignment_id {
-        let (res, _, _) = update_assignment_inner(&call, &course, asg_id, false).await?;
+        let (res, _, _) = update_assignment_inner(&call, &course, asg_id, DateTarget::Linked).await?;
         return Ok(res);
     }
 
@@ -2021,21 +2026,15 @@ async fn update_page_action(
         let has_noop = list.iter().any(|item| {
             matches!(item, Param::Hash(h) if h.get("noop_id").and_then(Param::text).is_some_and(|s| !s.is_empty()))
         });
-        if has_noop {
+        if has_noop && let Some(prep) = super::page_assignment::prepare(&call, &course, page.wiki_id, page.id).await? {
             if lod_blueprint_date_lock_blocks(
-                &call,
-                pool,
-                canvas_db::master_courses::RestrictedModel::WikiPage,
-                "WikiPage",
-                page.id,
-            )
-            .await?
-            {
+                &call, pool, canvas_db::master_courses::RestrictedModel::WikiPage, "WikiPage", page.id,
+            ).await? {
                 return Ok(unauthorized(&call));
             }
-            let prep = super::page_assignment::prepare(&call, &course, page.wiki_id, page.id).await?;
             let asg_id = super::page_assignment::create(&call, &course, &prep).await?;
-            let (res, _, _) = update_assignment_inner(&call, &course, asg_id, false).await.map_err(Fallback::after_write)?;
+            let (res, _, _) = update_assignment_inner(&call, &course, asg_id, DateTarget::ReloadedPage)
+                .await.map_err(Fallback::after_write)?;
             return Ok(res);
         }
     }
@@ -2233,7 +2232,7 @@ async fn update_discussion_action(
             // write-safety: returns: no later code runs
             return super::checkpoint_dates::update_checkpointed_topic(&call, &course, topic.id, asg_id).await;
         }
-        let (res, new_unlock, new_lock) = update_assignment_inner(&call, &course, asg_id, false).await?;
+        let (res, new_unlock, new_lock) = update_assignment_inner(&call, &course, asg_id, DateTarget::Linked).await?;
         if res.status() == StatusCode::NO_CONTENT {
             store::prefer_assignment_availability_dates_on_discussion(
                 pool,
