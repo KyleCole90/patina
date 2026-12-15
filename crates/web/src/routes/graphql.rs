@@ -1,13 +1,9 @@
 //! Route group `graphql` (`POST /api/graphql`).
 //!
-//! Per-operation porting design:
-//! - Every request parses `operationName`, `query`, and `variables`.
-//! - Rust serves a request ONLY when BOTH the operation is ported AND the
-//!   SHA-256 of the normalized GraphQL document matches a known document hash
-//!   registered by that operation's resolver.
-//! - Any unported operation, unrecognized document text, persisted-query-only
-//!   body, or unsupported edge case returns `Err(Fallback(...))` so the exact
-//!   original request is proxied to Rails unchanged.
+//! Resolve registered operations by name and normalized document hash.
+//! For other requests the projection planner can select a registered
+//! resolver and reshape its result. Anonymous requests may use only
+//! the selected public persisted document.
 
 mod assets;
 mod doc;
@@ -76,7 +72,7 @@ async fn execute(State(app): State<AppState>, req: Request) -> Response {
             .get(header::REFERER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        LoginRedirectHeaders { cookie, referer }
+        RequestInfo { cookie, referer, fullpath: req.uri().path_and_query().map_or_else(String::new, ToString::to_string) }
     };
     let activity = req.extensions().get::<ActivitySlot>().cloned();
     api::serve_json(app, req, move |call| execute_action(call, accept_json, raw, activity)).await
@@ -176,19 +172,19 @@ async fn subject_context(
 }
 
 /// Request headers `redirect_to_login` and observer cookies read.
-struct LoginRedirectHeaders {
+struct RequestInfo {
     cookie: Option<axum::http::HeaderValue>,
     referer: Option<String>,
+    fullpath: String,
 }
 
 /// `require_user` -> `redirect_to_login` for a non-JSON POST: `store_location`
 /// (the referer when present), the warning flash, then a 302 to the absolute login URL.
-fn login_redirect(call: &Call, raw: &LoginRedirectHeaders) -> Outcome {
+fn login_redirect(call: &Call, raw: &RequestInfo) -> Outcome {
     use super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
     let key = &call.ctx.app.cookie_key;
-    if call.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("graphql: login redirect with session state"));
-    }
+    // Preserve the whole session (including page state and terms) when
+    // replacing the flash and return location.
     let return_to = raw
         .referer
         .as_deref()
@@ -225,6 +221,7 @@ pub(crate) struct GqlRequest {
     pub user_id: i64,
     pub authenticated: bool,
     pub cookie_header: Option<String>,
+    fullpath: String,
     /// The request's own document when the executor runs it as a
     /// projection of `raw_query` (a known document); `None` when the
     /// request is the known document.
@@ -288,7 +285,7 @@ pub(crate) async fn flag_env(call: &Call) -> Result<Env<'_>, Fallback> {
 async fn execute_action(
     call: Call,
     accept_json: bool,
-    raw: LoginRedirectHeaders,
+    raw: RequestInfo,
     activity: Option<ActivitySlot>,
 ) -> Outcome {
     // `RequestContext::Generator.store_request_meta`: the operation name
@@ -320,6 +317,7 @@ async fn execute_action(
                     call,
                     None,
                     cookie_header,
+                    raw.fullpath,
                     in_app.then_some(pq_text),
                     activity,
                 )
@@ -353,7 +351,7 @@ async fn execute_action(
     }
     let user_id = login.user.id;
     let rc = call.ctx.request_context.clone();
-    let out = execute_request(call, Some(user_id), cookie_header, None, activity).await?;
+    let out = execute_request(call, Some(user_id), cookie_header, raw.fullpath, None, activity).await?;
     Ok(stamp_ge_meta(rc.as_ref(), out).await)
 }
 
@@ -423,6 +421,7 @@ async fn execute_request(
     call: Call,
     viewer_id: Option<i64>,
     cookie_header: Option<String>,
+    fullpath: String,
     persisted_override: Option<&'static str>,
     activity: Option<ActivitySlot>,
 ) -> Outcome {
@@ -534,6 +533,7 @@ async fn execute_request(
         user_id: viewer_id.unwrap_or(0),
         authenticated: viewer_id.is_some(),
         cookie_header,
+        fullpath,
         incoming_query: None,
         projected_fields: None,
     };
@@ -543,29 +543,29 @@ async fn execute_request(
     // documents resolve.
     helpers::with_time_zone(zone, async {
         match dispatch(&gql).await {
-            // write-safety: a dispatcher gives this only before its resolver runs
-            Err(Fallback(UNPORTED)) => run_projection(gql).await,
-            res => res,
+            Some(outcome) => outcome,
+            None => run_projection(gql).await,
         }
     })
     .await
 }
 
-const UNPORTED: &str = "graphql: unported operation";
-
-/// A document no resolver knows: run it through the known document it is a
-/// projection of (`exec`), and reshape the answer. A document that isn't
-/// one goes to Rails before any resolver runs.
+/// Only a dispatcher miss can select another resolver. In particular a
+/// resolver error, even one raised after writes, cannot trigger a retry.
 async fn run_projection(gql: GqlRequest) -> Outcome {
-    if !gql.authenticated {
-        return Err(Fallback("graphql: document outside the ported fields"));
-    }
-    warm();
+    let candidates = if gql.authenticated {
+        doc::known_docs()
+    } else {
+        persisted_query(&gql.op_name)
+            .map(|text| (doc::request_hash(text), text.to_owned()))
+            .into_iter()
+            .collect()
+    };
     let overridden = canvas_db::graphql_tuning::graphql_tuning_overridden(gql.call.ctx.app.db.default_pool())
         .await
         .map_err(raised::db_err)?;
     let limits = (!overridden).then_some(exec::Limits::DEFAULT);
-    let Some(mut plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &doc::known_docs(), limits) else {
+    let Some(mut plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &candidates, limits) else {
         tracing::info!(op = %gql.op_name, why = %exec::why(), "graphql document outside the ported fields");
         return Err(Fallback("graphql: document outside the ported fields"));
     };
@@ -582,10 +582,12 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         user_id: gql.user_id,
         authenticated: gql.authenticated,
         cookie_header: gql.cookie_header,
+        fullpath: gql.fullpath,
         incoming_query: Some(gql.raw_query),
         projected_fields: Some(std::mem::take(&mut plan.selected)),
     };
-    let res = dispatch(&known).await?;
+    // write-safety: None means no resolver ran.
+    let res = dispatch(&known).await.ok_or(Fallback("graphql: projection resolver not registered"))??;
     if res.status() != axum::http::StatusCode::OK {
         return Ok(res);
     }
@@ -661,72 +663,72 @@ fn warm() {
     });
 }
 
-async fn dispatch(gql: &GqlRequest) -> Outcome {
+async fn dispatch(gql: &GqlRequest) -> Option<Outcome> {
     if !gql.authenticated {
         if persisted_query(&gql.op_name).is_some() {
             if let Some(res) = ops_modules::dispatch(gql).await {
-                return res;
+                return Some(res);
             }
             if let Some(res) = ops_extra::dispatch(gql).await {
-                return res;
+                return Some(res);
             }
             if let Some(res) = ops_batch2::dispatch(gql).await {
-                return res;
+                return Some(res);
             }
             if let Some(res) = ops_batch3::dispatch(gql).await {
-                return res;
+                return Some(res);
             }
         }
-        return Err(Fallback("graphql: unported operation"));
+        return None;
     }
-    if let Some(res) = introspection::dispatch(gql) { return res; }
-    if let Some(res) = ops_w12_outcomes::dispatch(gql).await { return res; }
-    if let Some(res) = ops_w12_writes::dispatch(gql).await { return res; }
-    if let Some(res) = ops_w12_inbox::dispatch(gql).await { return res; }
-    if let Some(res) = ops_w13::dispatch(gql).await { return res; }
-    if let Some(res) = ops_w16_notif::dispatch(gql).await { return res; }
-    if let Some(res) = ops_w16_mentions::dispatch(gql).await { return res; }
-    if let Some(res) = ops_reads::dispatch(gql).await { return res; }
+    if let Some(res) = introspection::dispatch(gql) { return Some(res); }
+    if let Some(res) = ops_w12_outcomes::dispatch(gql).await { return Some(res); }
+    if let Some(res) = ops_w12_writes::dispatch(gql).await { return Some(res); }
+    if let Some(res) = ops_w12_inbox::dispatch(gql).await { return Some(res); }
+    if let Some(res) = ops_w13::dispatch(gql).await { return Some(res); }
+    if let Some(res) = ops_w16_notif::dispatch(gql).await { return Some(res); }
+    if let Some(res) = ops_w16_mentions::dispatch(gql).await { return Some(res); }
+    if let Some(res) = ops_reads::dispatch(gql).await { return Some(res); }
     if let Some(res) = ops_modules::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_discussions::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_extra::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_batch2::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_batch3::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_dashboard::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_grading::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_inbox_outcomes::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
 
     if let Some(res) = ops_wave6::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_wave7::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_wave10::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
     if let Some(res) = ops_people::dispatch(gql).await {
-        return res;
+        return Some(res);
     }
 
     tracing::info!(op = %gql.op_name, hash = %gql.doc_hash, "graphql unported operation");
-    Err(Fallback("graphql: unported operation"))
+    None
 }
 
 fn extract_variables(call: &Call) -> Map<String, Value> {

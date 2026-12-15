@@ -37,6 +37,7 @@ def send(base, pid, d, v, op=None):
         with urllib.request.urlopen(req, timeout=120) as r: return r.status, r.read().decode(), r.headers
     except urllib.error.HTTPError as e: return e.code, e.read().decode(), e.headers
 def norm(b):
+    if "normalize" in ns: b = ns["normalize"](b)
     try: v = json.loads(b)
     except Exception: return b
     if isinstance(v, dict) and "error_report_id" in v: v["error_report_id"] = "<id>"
@@ -67,6 +68,9 @@ TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
 seed_rows = gate_db.tables(snap or "")
 seed_submission_ids = {r.split("\t", 1)[0] for r in seed_rows.get("submissions", ("", []))[1]}
 def mask(table, cols, row):
+    # The materialized view job records the primary's current WAL position.
+    if table == "delayed_jobs":
+        row = re.sub(r"(:xlog_location: )[0-9A-F]+/[0-9A-F]+(?=\\n)", r"\1<lsn>", row)
     # Assignment creation chooses a fresh 5-character submission anonymous_id.
     # Preserve existing ids and check the shape of each generated one.
     if table == "submissions":

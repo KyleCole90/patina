@@ -2015,9 +2015,16 @@ pub(super) async fn file_content(
         );
         let thumbnail = if blocked {
             Value::Null
-        } else if f.instfs_uuid.is_some() && canvas_serializers::attachment::is_thumbnailable(f.content_type.as_deref()) {
-            // `FileAuthenticator#thumbnail_url`: `InstFS.authenticated_thumbnail_url`
-            return Err(Fallback("graphql: module file InstFS thumbnail"));
+        } else if let Some(uuid) = f.instfs_uuid.as_deref()
+            && canvas_serializers::attachment::is_thumbnailable(f.content_type.as_deref())
+        {
+            let pool = req.call.ctx.app.db.default_pool();
+            match canvas_db::files_store::attachment_by_id(pool, f.id).await.map_err(db_err)? {
+                Some(att) => Value::String(
+                    crate::routes::files::instfs_thumbnail_url(&req.call, &att, uuid, &req.fullpath).await?,
+                ),
+                None => Value::Null,
+            }
         } else if let Some(id) = f.thumb_id {
             let host = crate::routes::modules::default_host(&req.call.ctx).unwrap_or_default();
             let mut url = format!("http://{host}/images/thumbnails/show/{id}");
