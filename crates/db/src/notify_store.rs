@@ -818,6 +818,40 @@ pub async fn course_participants_with_observers_by_date_excluding(
         let admins = course_participating_admin_ids(pool, course_id).await?;
         out.retain(|u| admins.contains(u) || !excluded.contains(u));
     }
+    let students = participating_students_excluding(pool, course_id, excluded).await?;
+    with_course_observers(pool, course_id, out, &students).await
+}
+
+/// AbstractAssignment#participants(include_observers: true, by_date: true).
+/// Call after the overrides have been saved. Differentiated assignments use
+/// active admins regardless of dates and only observers of visible students
+/// plus observers who follow the entire course.
+pub async fn assignment_participants(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    excluded: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if crate::assignments_store::assignment_visible_to_everyone(pool, assignment_id).await? {
+        return course_participants_with_observers_by_date_excluding(pool, course_id, excluded).await;
+    }
+    let mut out = course_participating_admin_ids(pool, course_id).await?;
+    let mut students = participating_students_excluding(pool, course_id, excluded).await?;
+    let visible = crate::modules_rows::visible_students_for_assignment(pool, course_id, &students, assignment_id).await?;
+    students.retain(|id| visible.contains(id));
+    for id in &students {
+        if !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    with_course_observers(pool, course_id, out, &students).await
+}
+
+async fn participating_students_excluding(
+    pool: &PgPool,
+    course_id: i64,
+    excluded: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
     let mut students: Vec<i64> = sqlx::query_scalar(
         "SELECT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND e.workflow_state = 'active' AND es.state = 'active' \
@@ -827,14 +861,16 @@ pub async fn course_participants_with_observers_by_date_excluding(
     .fetch_all(pool)
     .await?;
     students.retain(|u| !excluded.contains(u));
-    let observers: Vec<i64> = sqlx::query_scalar(
-        "SELECT e.user_id FROM public.enrollments e WHERE e.type = 'ObserverEnrollment' AND e.course_id = $1 \
-           AND e.workflow_state = 'active' AND e.associated_user_id = ANY($2) ORDER BY e.id",
-    )
-    .bind(course_id)
-    .bind(&students)
-    .fetch_all(pool)
-    .await?;
+    Ok(students)
+}
+
+async fn with_course_observers(
+    pool: &PgPool,
+    course_id: i64,
+    mut out: Vec<i64>,
+    students: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    let observers = observing_students_in_course(pool, students, &[course_id]).await?;
     let full: Vec<i64> = sqlx::query_scalar(
         "SELECT e.user_id FROM public.enrollments e WHERE e.type = 'ObserverEnrollment' AND e.course_id = $1 \
            AND e.workflow_state IN ('active', 'invited') AND NOT EXISTS (SELECT 1 FROM public.enrollments o \
