@@ -1068,12 +1068,11 @@ async fn progression_item_action(
                                 )
                                 .await.map_err(Fallback::after_write)?;
                             }
-                            sync_planner_override(pool, &mut perm, &course, uid, &tag, true, now)
-                                .await?;
                         }
                     }
                 }
             }
+            sync_planner_override(&call, uid, &tag, true, now).await.map_err(Fallback::after_write)?;
             Ok(call.json(serde_json::json!({ "message": "OK" })))
         }
         ProgAction::MarkNotDone => {
@@ -1095,12 +1094,7 @@ async fn progression_item_action(
                     pool, &mut perm, &course, &cm, updated, now,
                 )
                 .await.map_err(Fallback::after_write)?;
-                if reqs
-                    .iter()
-                    .any(|r| r.id == tag.id && r.kind == "must_mark_done")
-                {
-                    sync_planner_override(pool, &mut perm, &course, uid, &tag, false, now).await?;
-                }
+                sync_planner_override(&call, uid, &tag, false, now).await.map_err(Fallback::after_write)?;
             }
             Ok(call.json(serde_json::json!({ "message": "OK" })))
         }
@@ -1108,9 +1102,7 @@ async fn progression_item_action(
 }
 
 async fn sync_planner_override(
-    pool: &canvas_db::PgPool,
-    perm: &mut ModPerm<'_>,
-    course: &mdb::CourseRow,
+    call: &Call,
     uid: i64,
     tag: &mdb::ContentTagRow,
     complete: bool,
@@ -1123,10 +1115,17 @@ async fn sync_planner_override(
     let Some(cid) = tag.content_id else {
         return Ok(());
     };
-    let planner_on = perm
-        .account_feature_enabled(course.root_account_id, "student_planner")
-        .await?;
-    if planner_on {
+    let pool = call.ctx.app.db.default_pool();
+    if !canvas_db::courses_rows::user_has_student_enrollment(pool, uid).await? {
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let roles = crate::routes::chrome::user_roles(pool, uid, call.ctx.domain_root_account.id, site_admin).await?;
+        if !roles.contains(&"observer") {
+            return Ok(());
+        }
+    }
+    if !crate::routes::calendar::user_in_limited_access_account(&call.ctx, uid).await?
+        && super::progression::mark_doneable_tag(pool, ct, cid).await?.is_some()
+    {
         mdb::upsert_planner_override_completion(pool, uid, cid, ct, complete, now).await?;
     }
     Ok(())

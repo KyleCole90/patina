@@ -195,18 +195,6 @@ pub fn evaluate_progression<'a>(
         let completion_changed = old_state != prog.workflow_state
             && (old_state == "completed" || prog.workflow_state == "completed");
 
-        // Check completion_event_callbacks before saving if newly completed
-        if completion_changed
-            && prog.workflow_state == "completed"
-            && cm
-                .completion_events
-                .as_deref()
-                .is_some_and(|s| s.split(',').any(|e| e == "publish_final_grade"))
-            && mdb::plugin_setting_enabled(pool, "grade_export").await?
-        {
-            return Err(Fallback("progression completion publish_final_grade"));
-        }
-
         // 3. evaluate_current_position
         if cm.require_sequential_progress == Some(true) {
             let tags = match cached_tags {
@@ -272,6 +260,22 @@ pub fn evaluate_progression<'a>(
                 now,
             )
             .await.map_err(crate::api::Fallback::after_write)?;
+        }
+
+        // ContextModuleProgression#trigger_completion_events runs after
+        // dependent reevaluation and publishes only this student's grades.
+        if completion_changed && saved.workflow_state == "completed"
+            && cm.completion_events.as_deref().is_some_and(|s| s.split(',').any(|e| e == "publish_final_grade"))
+            && mdb::plugin_setting_enabled(pool, "grade_export").await.map_err(Fallback::after_write)?
+        {
+            let full = canvas_db::courses_rows::course_by_id(pool, course.id).await
+                .map_err(Fallback::after_write)?.ok_or_else(|| Fallback::after_write("missing module course"))?;
+            let clock = crate::ctx::Clock::Frozen(now.and_utc());
+            if let Some((class, message)) = crate::routes::courses::publish_final_grades(
+                &perm.env, clock, &full, uid, Some(uid),
+            ).await.map_err(Fallback::after_write)? {
+                return Err(Fallback::after_write(crate::after_write::RubyError { class, message }));
+            }
         }
 
         Ok(saved)
@@ -1275,4 +1279,29 @@ pub async fn sync_module_requirement_done(
     .map_err(Fallback::after_write)?;
     evaluate_existing(pool, &mut perm, &course, &cm, updated, now).await.map_err(Fallback::after_write)?;
     Ok(())
+}
+
+
+/// PlannerApiHelper#mark_doneable_tag: only one module can control a
+/// plannable's checkbox. Shared by both directions of the sync.
+pub async fn mark_doneable_tag(
+    pool: &canvas_db::PgPool,
+    content_type: &str,
+    id: i64,
+) -> Result<Option<(i64, i64)>, Fallback> {
+    let mut doneable = Vec::new();
+    for (tag_id, cm_id, reqs) in canvas_db::dashboard_rows::module_tags_with_requirements(pool, content_type, id).await? {
+        let Some(cm_id) = cm_id else {
+            return Err(Fallback::nil_method("completion_requirements"));
+        };
+        let reqs = canvas_db::modules_rows::parse_completion_requirements(reqs.as_deref())
+            .map_err(crate::api::raised::stored_yaml)?;
+        if reqs.iter().any(|r| r.id == tag_id && r.kind == "must_mark_done") {
+            doneable.push((cm_id, tag_id));
+        }
+    }
+    Ok(match doneable.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    })
 }

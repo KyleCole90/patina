@@ -5,6 +5,7 @@
 //! - `GET /courses/{course_id}/users/prior` (`context#prior_users` — 1 req)
 //! - `GET /courses/{course_id}/user_services` (`context#roster_user_services` — 1 req)
 
+pub use canvas_web_core::routes::courses::home_html::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -3050,11 +3051,6 @@ async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http:
         ..Page::default()
     });
     page::render(&req, &shell, page).await
-}
-
-/// Ruby `Float#to_s` for scores: a whole number keeps one decimal.
-pub(super) fn ruby_float(f: f64) -> String {
-    if f.fract() == 0.0 && f.abs() < 1e16 { format!("{f:.1}") } else { format!("{f}") }
 }
 
 // ============================================================================

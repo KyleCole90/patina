@@ -2,6 +2,7 @@
 //! `link_enrollment`, `move_enrollment`, `start_youtube_migration_scan`,
 //! `update_youtube_migration_scan`).
 
+pub use canvas_web_core::routes::courses::w16_b2_more::*;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -41,14 +42,6 @@ fn fix_pg_timestamps(v: &mut serde_json::Value) {
                 }
             }
         }
-    }
-}
-
-pub(super) fn csv_field(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
     }
 }
 

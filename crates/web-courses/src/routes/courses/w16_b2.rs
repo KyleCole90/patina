@@ -16,8 +16,6 @@
 //! - `GET /api/v1/courses/:course_id/youtube_migration/conversion_status`
 
 pub use canvas_web_core::routes::courses::w16_b2::*;
-#[path = "grade_export.rs"]
-mod grade_export;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -137,7 +135,7 @@ async fn sis_publish_action(
         return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
     if let Some((parts, facts)) = publish {
-        let Some((class, message)) = grade_export::publish(&call, &course, me).await? else {
+        let Some((class, message)) = grade_export::publish(&perm.env, call.ctx.clock, &course, me, None).await? else {
             return grade_statuses(&call, course.id, xhr).await.map_err(Fallback::after_write);
         };
         return grade_publication_error(call, parts, facts, raw_course, course.id, xhr, class, &message)

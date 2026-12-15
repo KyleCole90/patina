@@ -1,6 +1,8 @@
 //! The part of `routes::courses::w16_b2` other areas use; the rest is in
 //! rust/crates/web-courses/src/routes/courses/w16_b2.rs.
 
+#[path = "grade_export.rs"]
+pub mod grade_export;
 use canvas_db::courses_rows as cdb;
 use crate::api::Fallback;
 

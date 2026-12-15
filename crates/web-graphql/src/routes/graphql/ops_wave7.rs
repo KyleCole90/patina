@@ -2468,28 +2468,7 @@ async fn create_discussion_entry_as(
     let tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents)
         .await
         .map_err(db_err)?;
-    let module_action_course = if !tags.is_empty() {
-        if let Some(course) = ctx.course.as_ref() {
-            let module_ids: Vec<i64> = tags.iter().filter_map(|t| t.1).collect();
-            let modules = canvas_db::modules_rows::context_modules_by_ids(pool, &module_ids)
-                .await
-                .map_err(db_err)?;
-            // `completion_event_callbacks`: `publish_final_grades` (an SIS
-            // grade export request) only with the `grade_export` plugin on
-            if modules
-                .iter()
-                .any(|m| m.completion_events.as_deref().is_some_and(|e| e.split(',').any(|e| e == "publish_final_grade")))
-                && canvas_db::gradebook_rows::plugin_setting_enabled(pool, "grade_export").await.map_err(db_err)?
-            {
-                return Err(Fallback("graphql: CreateDiscussionEntry module tag"));
-            }
-            Some(course.id)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let module_action_course = ctx.course.as_ref().filter(|_| !tags.is_empty()).map(|course| course.id);
     let entry_facts = crate::notifications::EntryFacts {
         topic_id: topic.id,
         topic_user_id: topic.user_id,

@@ -1,6 +1,7 @@
 //! The part of `routes::courses` other areas use; the rest is in
 //! rust/crates/web-courses/src/routes/courses.rs.
 
+pub mod home_html;
 pub mod misc;
 pub use misc::{course_progress_evaluated, save_fixed_syllabus};
 pub mod settings;
@@ -9,7 +10,9 @@ pub use settings::new_quizzes_selection_update;
 pub use settings::normalize_due_time;
 pub mod tabs;
 pub mod w16_b2;
+pub mod w16_b2_more;
 pub use w16_b2::offline_web_export_enabled;
+pub use w16_b2::grade_export::publish as publish_final_grades;
 pub mod horizon;
 pub use horizon::validation_errors;
 pub mod writes;

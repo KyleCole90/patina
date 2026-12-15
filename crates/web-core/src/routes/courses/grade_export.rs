@@ -1,5 +1,7 @@
 //! Course#publish_final_grades and the built-in Instructure CSV callback.
-use crate::api::{Call, Fallback};
+use crate::api::Fallback;
+use crate::ctx::Clock;
+use canvas_flags::Env;
 use crate::canvas_http::{self, Protected};
 use base64::Engine;
 use canvas_core::yaml::RubyValue;
@@ -7,9 +9,9 @@ use canvas_db::{courses_rows as db, feature_flags::ContextRef, submissions_gradi
 use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
 use canvas_policy::facts::Settings;
 
-type Failure = (&'static str, String);
+pub type Failure = (&'static str, String);
 
-fn enabled(settings: &Settings, name: &str) -> bool {
+pub fn enabled(settings: &Settings, name: &str) -> bool {
     settings
         .get(name)
         .and_then(|v| v.as_bool())
@@ -18,12 +20,14 @@ fn enabled(settings: &Settings, name: &str) -> bool {
 
 /// A publishing failure is recorded on each affected enrollment before
 /// CoursesController renders its normal exception response.
-pub(super) async fn publish(
-    call: &Call,
+pub async fn publish(
+    env: &Env<'_>,
+    clock: Clock,
     course: &db::CourseFull,
     publisher: i64,
+    student: Option<i64>,
 ) -> Result<Option<Failure>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    let pool = env.pool;
     let Some((true, yaml)) =
         canvas_db::gradebook_rows::plugin_setting_with_yaml(pool, "grade_export").await?
     else {
@@ -33,7 +37,7 @@ pub(super) async fn publish(
         )));
     };
     let config = Settings::parse(yaml.as_deref());
-    let now = call.ctx.clock.now_naive();
+    let now = clock.now_naive();
     let timeout = config
         .get("success_timeout")
         .and_then(|v| v.as_i64())
@@ -44,9 +48,9 @@ pub(super) async fn publish(
     let default = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(default);
     let root = default * 10_000_000_000_000 + course.root_account_id;
-    let ids = db::begin_grade_publication(pool, course.id, now).await?;
-    if call.ctx.app.test_mode {
-        let failure = send_grades(call, course, publisher, root, &config, &ids, wait)
+    let ids = db::begin_grade_publication(pool, course.id, now, student).await?;
+    if env.local {
+        let failure = send_grades(env, clock, course, publisher, student, root, &config, &ids, wait)
             .await
             .map_err(Fallback::after_write)?;
         if failure.is_some() {
@@ -59,7 +63,7 @@ pub(super) async fn publish(
                     class: "User".into(),
                     id: publisher,
                 })
-                .arg(RubyValue::Nil);
+                .arg(student.map_or(RubyValue::Nil, RubyValue::Int));
         let opts = RubyOptions {
             shard_id,
             strand: canvas_jobs::queue::Strand::N(
@@ -80,7 +84,7 @@ pub(super) async fn publish(
             "expire_pending_grade_publishing_statuses",
         )
         .arg(RubyValue::Time(ruby::naive_utc_to_yaml_time(now)))
-        .sender(if call.ctx.app.test_mode { ruby::Sender::SelfObject } else { ruby::Sender::Bypass });
+        .sender(if env.local { ruby::Sender::SelfObject } else { ruby::Sender::Bypass });
         let run_at = chrono::Duration::try_seconds(timeout)
             .and_then(|duration| now.checked_add_signed(duration))
             .ok_or_else(|| {
@@ -99,25 +103,24 @@ pub(super) async fn publish(
     Ok(None)
 }
 
-async fn send_grades(
-    call: &Call,
+pub async fn send_grades(
+    env: &Env<'_>,
+    clock: Clock,
     course: &db::CourseFull,
     publisher: i64,
+    student: Option<i64>,
     root: i64,
     config: &Settings,
     ids: &[i64],
     wait: bool,
 ) -> Result<Option<Failure>, Fallback> {
     use crate::routes::assignments::{RecomputeFrom, recompute_student_scores};
-    let pool = call.ctx.app.db.default_pool();
-    recompute_student_scores(
-        true,
-        pool,
-        course.id,
-        RecomputeFrom::Controller,
-        call.ctx.clock.now_naive(),
-    )
-    .await?;
+    let pool = env.pool;
+    if let Some(uid) = student {
+        canvas_db::grade_calculator::recompute_final_score(pool, &[uid], course.id, clock.now_naive(), Default::default()).await?;
+    } else {
+        recompute_student_scores(true, pool, course.id, RecomputeFrom::Controller, clock.now_naive()).await?;
+    }
     let endpoint = config.str("publish_endpoint").unwrap_or_default();
     let format = config.str("format_type").unwrap_or("instructure_csv");
     if endpoint.trim().is_empty() || format != "instructure_csv" {
@@ -129,7 +132,7 @@ async fn send_grades(
         db::set_grade_publication_status(pool, ids, "error", Some(&message)).await?;
         return Ok(Some(("RuntimeError", message)));
     }
-    let (posted, csv) = csv_output(call, course, publisher, config, ids).await.map_err(Fallback::after_write)?;
+    let (posted, csv) = csv_output(env, clock, course, publisher, config, ids).await.map_err(Fallback::after_write)?;
     let failure = if posted.is_empty() {
         None
     } else {
@@ -147,8 +150,8 @@ async fn send_grades(
         match canvas_http::protect(
             pool,
             &service,
-            call.ctx.app.test_mode,
-            call.ctx.clock,
+            env.local,
+            clock,
             timeout,
             request,
         )
@@ -184,7 +187,7 @@ async fn send_grades(
     Ok(failure)
 }
 
-fn endpoint_auth(url: &str) -> (String, Option<String>) {
+pub fn endpoint_auth(url: &str) -> (String, Option<String>) {
     let Some((scheme, rest)) = url.split_once("://") else {
         return (url.into(), None);
     };
@@ -205,23 +208,24 @@ fn endpoint_auth(url: &str) -> (String, Option<String>) {
     )
 }
 
-async fn csv_output(
-    call: &Call,
+pub async fn csv_output(
+    env: &Env<'_>,
+    clock: Clock,
     course: &db::CourseFull,
     publisher: i64,
     config: &Settings,
     ids: &[i64],
 ) -> Result<(Vec<i64>, String), Fallback> {
-    use super::super::settings::flag_enabled;
+    use super::super::settings::flag_enabled_in;
     use super::super::w16_b2_more::csv_field;
-    let pool = call.ctx.app.db.default_pool();
+    let pool = env.pool;
     let overrides = enabled(config, "include_final_grade_overrides")
         && Settings::parse(course.settings.as_deref()).truthy("allow_final_grade_override")
-        && flag_enabled(call, ContextRef::Course(course.id), "final_grades_override").await?;
+        && flag_enabled_in(env, ContextRef::Course(course.id), "final_grades_override").await?;
     let custom = overrides
-        && flag_enabled(
-            call,
-            ContextRef::Account(crate::site_admin::id(&call.ctx).await?),
+        && flag_enabled_in(
+            env,
+            ContextRef::Account(env.site_admin_id.ok_or(Fallback::NOT_FOUND)?),
             "custom_gradebook_statuses",
         )
         .await?;
@@ -236,7 +240,7 @@ async fn csv_output(
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
         Some(
-            submissions_grading::course_standard_or_default(pool, &row, call.ctx.clock.now_naive())
+            submissions_grading::course_standard_or_default(pool, &row, clock.now_naive())
                 .await?,
         )
     } else {

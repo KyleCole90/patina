@@ -6513,14 +6513,15 @@ pub async fn begin_grade_publication(
     pool: &PgPool,
     course_id: i64,
     now: NaiveDateTime,
+    student: Option<i64>,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "UPDATE public.enrollments SET grade_publishing_status = 'pending',
                 grade_publishing_message = NULL, last_publish_attempt_at = $2
-         WHERE course_id = $1 AND type = 'StudentEnrollment'
+         WHERE course_id = $1 AND type = 'StudentEnrollment' AND ($3::bigint IS NULL OR user_id = $3)
            AND workflow_state NOT IN ('rejected','completed','deleted','inactive')
          RETURNING id"
-    ).bind(course_id).bind(now).fetch_all(pool).await
+    ).bind(course_id).bind(now).bind(student).fetch_all(pool).await
 }
 
 pub async fn set_grade_publication_status(

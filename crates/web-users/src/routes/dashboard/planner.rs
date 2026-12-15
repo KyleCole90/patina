@@ -3369,18 +3369,7 @@ async fn sync_module_requirement_done(
         _ => return Ok(()),
     };
     let pool = call.ctx.app.db.default_pool();
-    let mut doneable = Vec::new();
-    for (tag_id, cm_id, reqs) in db::module_tags_with_requirements(pool, content_type, id).await? {
-        let Some(cm_id) = cm_id else {
-            return Err(Fallback::nil_method("completion_requirements"));
-        };
-        let reqs = canvas_db::modules_rows::parse_completion_requirements(reqs.as_deref())
-            .map_err(api::raised::stored_yaml)?;
-        if reqs.iter().any(|r| r.id == tag_id && r.kind == "must_mark_done") {
-            doneable.push((cm_id, tag_id));
-        }
-    }
-    let [(cm_id, tag_id)] = doneable[..] else {
+    let Some((cm_id, tag_id)) = crate::routes::modules::progression::mark_doneable_tag(pool, content_type, id).await? else {
         return Ok(());
     };
     crate::routes::modules::progression::sync_module_requirement_done(call, cm_id, tag_id, me, complete).await

@@ -129,7 +129,11 @@ pub async fn flag_enabled(call: &Call, ctx: ContextRef, name: &str) -> Result<bo
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: app.test_mode,
     };
-    let target = Target::load(&env, ctx)
+    flag_enabled_in(&env, ctx, name).await
+}
+
+pub async fn flag_enabled_in(env: &Env<'_>, ctx: ContextRef, name: &str) -> Result<bool, Fallback> {
+    let target = Target::load(env, ctx)
         .await
         .map_err(crate::routes::courses::flag_error)?
         .ok_or_else(|| Fallback::after_write("feature flag target missing"))?;
