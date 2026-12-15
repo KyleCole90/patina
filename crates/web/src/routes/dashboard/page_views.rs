@@ -1621,21 +1621,12 @@ pub(crate) fn render_dashboard_invitation_in(l: &str, inv: &db::DashboardInvitat
     let cid = inv.course_id;
     let uuid_attr = erb_escape(uuid);
     let link = format!("/courses/{cid}?invitation={uuid}");
-    // `mt` markdown-escapes each value; `mt_value` can't read a backslash
-    let message = crate::i18n::mt_literal(
+    let message = crate::i18n::mt_title(
         l,
         "shared.dashboard_invitation.invitation_text",
         "You have been invited to join [%{course}](%{link_to_course}) with the following user role: %{role_name}",
         &[("course", &long_name), ("link_to_course", &link), ("role_name", &role)],
-    )
-    .unwrap_or_else(|| {
-        crate::i18n::mt(
-            l,
-            "shared.dashboard_invitation.invitation_text",
-            "You have been invited to join [%{course}](%{link_to_course}) with the following user role: %{role_name}",
-            &[("course", &erb_escape(&long_name)), ("link_to_course", &link), ("role_name", &erb_escape(&role))],
-        )
-    });
+    );
     // `form_tag` adds the token while forgery protection is on
     let token = if csrf.protect {
         let t = crate::session::masked_csrf_token(&csrf.token);
@@ -2091,12 +2082,6 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
             }
             for (idx, r) in rows.iter().enumerate() {
                 let hidden_attr = if idx >= display_count { "display: none;" } else { "" };
-                let is_sub = r.assignment_type.as_deref() == Some("SubAssignment");
-                let link_aid = if is_sub {
-                    r.parent_assignment_id.unwrap_or(r.assignment_id)
-                } else {
-                    r.assignment_id
-                };
                 let (a2_flag, rqd) = match course_flags.get(&r.course_id) {
                     Some(&f) => f,
                     None => {
@@ -2119,24 +2104,6 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                         (a2, rqd)
                     }
                 };
-                // `context_assignment_url` for `a2_enabled?`, else the submission
-                let url = if a2_flag && !r.a2_excluded {
-                    format!("/courses/{}/assignments/{}", r.course_id, link_aid)
-                } else {
-                    format!("/courses/{}/assignments/{}/submissions/{}", r.course_id, link_aid, target_user)
-                };
-                let base_title = r.assignment_title.as_deref().unwrap_or("");
-                let title = if is_sub {
-                    match r.sub_assignment_tag.as_deref() {
-                        Some("reply_to_topic") => format!("{base_title} Reply to Topic"),
-                        Some("reply_to_entry") => {
-                            format!("{base_title} Required Replies ({})", r.required_replies.unwrap_or(1))
-                        }
-                        _ => String::new(),
-                    }
-                } else {
-                    base_title.to_string()
-                };
                 let short_ctx = nicks
                     .get(&r.course_id)
                     .map(String::as_str)
@@ -2144,72 +2111,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                     .or(r.course_name.as_deref())
                     .unwrap_or("");
                 let viewer_is_student = viewer_student_cids.as_ref().is_none_or(|s| s.contains(&r.course_id));
-                let icon_class = if viewer_is_student && r.workflow_state != "unsubmitted" {
-                    "icon-check"
-                } else {
-                    match r.submission_types.as_deref() {
-                        Some("online_quiz") => "icon-quiz",
-                        Some("discussion_topic") => "icon-discussion",
-                        Some("peer_review") => "icon-peer-review",
-                        _ => "icon-assignment",
-                    }
-                };
-                let grade_str = format_readable_grade(
-                    r.grade.as_deref(),
-                    &r.workflow_state,
-                    r.grading_type.as_deref(),
-                    r.points_possible,
-                );
-                out.push_str(&format!(
-                    "    <li style=\"{hidden_attr}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"{url}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n"
-                ));
-                // `comment.media_comment?`: a Kaltura thumbnail, through a
-                // `CanvasKaltura::ClientV3.new` that raises on a nil config
-                if let (Some(_), Some(media_id), Some(_)) =
-                    (&r.last_comment_text, &r.last_comment_media_id, &r.last_comment_media_type)
-                {
-                    let config = crate::routes::files::kaltura_config(pool).await?.ok_or_else(|| {
-                        Fallback::raised(
-                            "ActionView::Template::Error",
-                            "undefined method '[]' for nil caused by undefined method '[]' for nil".into(),
-                        )
-                    })?;
-                    let src = config.thumbnail_url(media_id, 50, 35, "F3F4F5", 2)?;
-                    out.push_str(&format!(
-                        "        <img src=\"{}\" style=\"max-width: 50px; max-height: 35px; float: right; padding-left: 3px;\" alt=\"\"/>\n",
-                        erb_escape(&src)
-                    ));
-                }
-                out.push_str(&format!(
-                    "      <b class=\"event-details__title recent_feedback_title\">\n        {}\n      </b>\n        <p class=\"event-details__context\">\n          {}\n        </p>\n",
-                    erb_escape(&title),
-                    erb_escape(short_ctx),
-                ));
-                if let Some(g) = grade_str {
-                    let preserve_grade = matches!(r.grading_type.as_deref(), Some("letter_grade" | "pass_fail"));
-                    let shown = if rqd && !preserve_grade {
-                        let (Some(g_asg), Some(g_course)) = (
-                            canvas_db::submissions_grading::load_grading_assignment(pool, r.assignment_id).await?,
-                            canvas_db::submissions_grading::load_grading_course(pool, r.course_id).await?,
-                        ) else {
-                            return Err(Fallback::NOT_FOUND);
-                        };
-                        let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &g_asg, &g_course, now).await?;
-                        crate::routes::assignments::pages::forced_letter_grade(r.score, Some(&g), r.points_possible, &gs)?
-                    } else {
-                        g
-                    };
-                    out.push_str(&format!("          <p><strong>{}</strong></p>\n", erb_escape(&shown)));
-                }
-                // `HtmlTextHelper.strip_and_truncate(comment.comment, max_length: 120)`
-                if let Some(ref cmt) = r.last_comment_text {
-                    let text = crate::routes::inbox::serialize::truncate_text(
-                        &crate::routes::discussions::llm_summary::strip_tags(cmt),
-                        120,
-                    );
-                    out.push_str(&format!("        <p>\"{}\"</p>\n", erb_escape(&text)));
-                }
-                out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </a>\n  <div class=\"clear\"></div>\n</li>\n");
+                out.push_str(&feedback_item(pool, r, target_user, now, a2_flag, rqd, viewer_is_student, Some(short_ctx), hidden_attr, "en").await?);
             }
             if rows.len() > display_count {
                 let more = rows.len() - display_count;
@@ -2551,6 +2453,19 @@ pub(crate) async fn recent_activity_list_in(
     context: Option<(&str, i64)>,
     heading: Option<&str>,
 ) -> Result<(String, usize), Fallback> {
+    recent_activity_with_groups(locale, call, me, target_user, obs_course_ids, context, &[], heading).await
+}
+
+pub(crate) async fn recent_activity_with_groups(
+    locale: &str,
+    call: &Call,
+    me: i64,
+    target_user: i64,
+    obs_course_ids: Option<&[i64]>,
+    context: Option<(&str, i64)>,
+    groups: &[i64],
+    heading: Option<&str>,
+) -> Result<(String, usize), Fallback> {
     use crate::i18n::{t, t_count_wrapped, t_inferred};
     let pool = call.ctx.app.db.default_pool();
     let is_observing = target_user != me;
@@ -2571,10 +2486,11 @@ pub(crate) async fn recent_activity_list_in(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(100);
 
-    let (_, raw_rows) = db::visible_stream_items_page(
+    let (_, raw_rows) = db::visible_stream_items_with_groups(
         pool,
         target_user,
         context,
+        groups,
         obs_course_ids,
         None,
         None,
@@ -2898,9 +2814,11 @@ pub(crate) async fn recent_activity_list_in(
             }
         }
         if uniq_ctxs.len() > 4 {
-            link_parts.push(format!("{} more...", uniq_ctxs.len() - 4));
+            link_parts.push(erb_escape(&t(locale, "helpers.dashboard_helper.x_more", "%{x} more...",
+                &[("x", &(uniq_ctxs.len() - 4).to_string())])));
         }
-        let links_sentence = to_sentence(&link_parts);
+        let parts: Vec<_> = link_parts.iter().map(String::as_str).collect();
+        let links_sentence = crate::routes::assignments::pages::to_sentence(locale, &parts, false).unwrap_or_default();
 
         html.push_str(&format!(
             "    <li class=\"stream-category stream-{cat_class}\" data-category=\"{cat}\">\n      <div class=\"stream_header\">\n        <div class=\"image-block\">\n          <div class=image-block-image>\n            <i class=\"{icon_class}\"></i>\n          </div>\n          <div class=image-block-content>\n            <div class=title>\n              {cat_title}\n            </div>{unread_html}\n            <div class=\"links\">\n              {links_sentence}\n            </div>\n          </div>\n        </div>\n        <div class=header-right-side>\n          <a href=\"#\" role=\"button\" class=\"toggle-details\" aria-controls=\"details_container\"></a>\n        </div>\n      </div>\n\n      <div class='details_container'>\n        <table id=\"{cat_class}-details\" class=\"stream-details\">\n          <caption class=\"screenreader-only\">{details_label}</caption>\n          <thead class=\"screenreader-only\">\n            <tr>\n              <th scope=\"col\">{unread_column}</th>\n              <th scope=\"col\">{message_column}</th>\n              <th scope=\"col\">{date_column}</th>\n              <th scope=\"col\"></th>\n            </tr>\n          </thead>\n          <tbody>\n"
@@ -3002,15 +2920,6 @@ async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::h
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     Ok(res)
-}
-
-fn to_sentence(parts: &[String]) -> String {
-    match parts.len() {
-        0 => String::new(),
-        1 => parts[0].clone(),
-        2 => format!("{} and {}", parts[0], parts[1]),
-        n => format!("{}, and {}", parts[..n - 1].join(", "), parts[n - 1]),
-    }
 }
 
 fn yaml_time_to_naive(v: &Yaml) -> Option<chrono::NaiveDateTime> {
@@ -3280,7 +3189,19 @@ pub(crate) async fn find_or_create_mcc_account(
     from_settings: Option<i64>,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Fallback> {
-    if let Some(id) = db::find_mcc_account_id(pool, root_id, from_settings).await? {
+    find_or_create_mcc_account_in(pool, root_id, root_settings_raw, from_settings, now, "en").await
+}
+
+pub(crate) async fn find_or_create_mcc_account_in(
+    pool: &canvas_db::PgPool,
+    root_id: i64,
+    root_settings_raw: Option<&str>,
+    from_settings: Option<i64>,
+    now: chrono::NaiveDateTime,
+    locale: &str,
+) -> Result<i64, Fallback> {
+    let name = crate::i18n::t(locale, "account.manually_created_courses", "Manually-Created Courses", &[]);
+    if let Some(id) = db::find_mcc_account_id_named(pool, root_id, from_settings, &name).await? {
         return Ok(id);
     }
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -3292,7 +3213,7 @@ pub(crate) async fn find_or_create_mcc_account(
         .collect();
     let lti_guid = format!("{uuid}:canvas-lms");
     // write-safety: find-or-create MCC account; Rails' rerun finds it
-    let mcc_id = db::create_mcc_account(pool, root_id, &uuid, &lti_guid, now).await?;
+    let mcc_id = db::create_mcc_account_named(pool, root_id, &uuid, &lti_guid, now, &name).await?;
     // write-safety: find-or-create MCC account; Rails' rerun finds it
     crate::routes::accounts::invalidate_inherited_caches_on_create(pool, mcc_id, now).await.map_err(Fallback::after_write)?;
     let mut settings = decode_prefs_hash(root_settings_raw)?;
@@ -3446,6 +3367,21 @@ pub(crate) async fn teacher_todo_and_coming_up(
     end_at: chrono::NaiveDateTime,
     scope: TodoScope,
 ) -> Result<TodoComingUp, Fallback> {
+    teacher_todo_and_coming_up_in("en", None, call, me, root_id, cids, now, end_at, scope).await
+}
+
+pub(crate) async fn teacher_todo_and_coming_up_in(
+    locale: &str,
+    assignments: Option<&[(i64, chrono::NaiveDateTime)]>,
+    call: &Call,
+    me: i64,
+    root_id: i64,
+    cids: &[i64],
+    now: chrono::NaiveDateTime,
+    end_at: chrono::NaiveDateTime,
+    scope: TodoScope,
+) -> Result<TodoComingUp, Fallback> {
+    use crate::i18n::{t, t_inferred, t_count_inferred};
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let flag_env = Env {
@@ -3465,9 +3401,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
         root_layout_tz.default_time_zone.as_deref(),
     )?;
     let event_string = |dt: chrono::NaiveDateTime| {
-        canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
-            canvas_serializers::locked_for::datetime_string_event(dt, now)
-        })
+        crate::i18n::datetime_string_event(locale, zone.utc_to_local(dt), zone.utc_to_local(now))
     };
     let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
@@ -3666,6 +3600,12 @@ pub(crate) async fn teacher_todo_and_coming_up(
         }
     }
 
+    let assignment_dates: HashMap<_, _> = assignments.unwrap_or_default().iter().copied().collect();
+    if let Some(items) = assignments {
+        cal_events.clear();
+        upcoming_asg_ids = items.iter().map(|(id, _)| *id).collect();
+    }
+
     // Load AssignmentRows for all referenced assignments (grading, submitting, upcoming)
     let moderation_rows = db::todo_assignments_needing_moderation(pool, me, &moderate_cids, &cp_cids).await?;
     let mut all_asg_ids: Vec<i64> = Vec::new();
@@ -3831,7 +3771,11 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     if !observer && !av.assignment_visible_to_user(a, Some(me)) {
                         continue;
                     }
-                    let Some(due) = super::activity::upcoming_due(&av, a, me, now, end_at)? else {
+                    let due = match assignment_dates.get(&aid) {
+                        Some(date) => Some(*date),
+                        None => super::activity::upcoming_due(&av, a, me, now, end_at)?,
+                    };
+                    let Some(due) = due else {
                         continue;
                     };
                     ulist.push((
@@ -3878,9 +3822,9 @@ pub(crate) async fn teacher_todo_and_coming_up(
     let visible_limit = 5usize;
     if !grading_rows.is_empty() || !moderation_rows.is_empty() || !submitting.is_empty() || !reviews.is_empty() {
         let heading = if matches!(scope, TodoScope::Dashboard { render_both: true, has_student_enrollment: true }) {
-            "Teacher To Do"
+            t_inferred(locale, "Teacher To Do", &[])
         } else {
-            "To Do"
+            t(locale, "courses.to_do_list.headings.to_do", "To Do", &[])
         };
         out.push_str(&format!(
             "\n      <h2 class=\"todo-list-header\" tabindex=\"-1\">\n          {heading}\n      </h2>\n      <ul class=\"right-side-list to-do-list\">\n"
@@ -3904,11 +3848,9 @@ pub(crate) async fn teacher_todo_and_coming_up(
             let total = full_counts.get(&r.id).copied().unwrap_or(cnt);
             let badge = if cnt > 999 { "999+".to_string() } else { cnt.to_string() };
             let sr_label = if cnt > 999 {
-                "More than 999 submissions need grading".to_string()
-            } else if total == 1 {
-                "1 submission needs grading".to_string()
+                t_inferred(locale, "More than 999 submissions need grading", &[])
             } else {
-                format!("{total} submissions need grading")
+                t_count_inferred(locale, "1 submission needs grading", "%{count} submissions need grading", total, &[])
             };
             let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
             let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
@@ -3941,10 +3883,13 @@ pub(crate) async fn teacher_todo_and_coming_up(
             };
             let href = format!("/courses/{}/gradebook/speed_grader?assignment_id={grade_aid}", r.context_id);
             let ignore_href = format!("{}/api/v1/users/self/todo/{asset}/grading", call.origin);
-            let sr_ignore = format!("Ignore {title} until new submission");
+            let sr_ignore = t_inferred(locale, "Ignore %{item} until new submission", &[("item", title)]);
+            let ignore = erb_escape(&t_inferred(locale, "Ignore until new submission", &[]));
+            let flash = erb_escape(&t_inferred(locale, "This item will reappear when a new submission is made.", &[]));
+            let grade_title = t_inferred(locale, "Grade %{assignment}", &[("assignment", title)]);
             out.push_str(&format!(
-                "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              {target_attr}\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs grading\"\n            >\n              <div class=\"todo-badge-wrapper\">\n                <div class=\"todo-badge\">\n                  <span aria-hidden=\"true\">{badge}</span>\n                  <span class=\"screenreader-only\">{sr_label}</span>\n                </div>\n              </div>\n              <div class=\"todo-details\">\n                  <b class=\"todo-details__title\">Grade {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new submission\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when a new submission is made.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
-                erb_escape(&format!("{title}{}", suffix.as_deref().unwrap_or(""))),
+                "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              {target_attr}\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs grading\"\n            >\n              <div class=\"todo-badge-wrapper\">\n                <div class=\"todo-badge\">\n                  <span aria-hidden=\"true\">{badge}</span>\n                  <span class=\"screenreader-only\">{sr_label}</span>\n                </div>\n              </div>\n              <div class=\"todo-details\">\n                  <b class=\"todo-details__title\">{}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"{ignore}\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"{flash}\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
+                erb_escape(&format!("{grade_title}{}", suffix.as_deref().unwrap_or(""))),
                 ctx_arg(show_context, ctx_sn),
                 erb_escape(due_lbl),
                 erb_escape(&sr_ignore),
@@ -4201,17 +4146,28 @@ pub(crate) async fn teacher_todo_and_coming_up(
         };
         ka.cmp(&kb)
     });
-    up_items.truncate(20);
+    if assignments.is_none() { up_items.truncate(20); }
 
     let cal_url = match scope {
         TodoScope::Course(cid) => format!("{}/calendar?include_contexts=course_{cid}", call.origin),
         TodoScope::Dashboard { .. } => format!("{}/calendar", call.origin),
     };
+    let heading = if assignments.is_some() {
+        t(locale, "assignments.assignments_list_right_side.titles.upcoming_assignments", "Upcoming Assignments", &[])
+    } else {
+        t_inferred(locale, "Coming Up", &[])
+    };
+    let calendar = erb_escape(&t(locale, "shared.event_list.links.view_calendar", "View Calendar", &[]));
     out.push_str(&format!(
-        "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n"
+        "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{heading}</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        {calendar}\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n"
     ));
     if up_items.is_empty() {
-        out.push_str("    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n");
+        let empty = if assignments.is_some() {
+            t(locale, "shared.event_list.nothing_for_now", "Nothing for now", &[])
+        } else {
+            t(locale, "shared.event_list.nothing_one_week", "Nothing for the next week", &[])
+        };
+        out.push_str(&format!("    <li>\n      <small>\n          {empty}\n      </small>\n    </li>\n"));
     } else {
         let mut display_count = 3usize;
         if up_items.len() == display_count + 1 {
@@ -4231,7 +4187,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     out.push_str(&format!(
                         "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
                         erb_escape(title),
-                        ctx_arg(show_context, ctx_name),
+                        ctx_arg(show_context || assignments.is_some(), ctx_name),
                         erb_escape(&dt_str),
                     ));
                 }
@@ -4258,7 +4214,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     out.push_str(&format!(
                         "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {pts_html}{}\n      </p>\n    </div>\n  </a>\n</li>\n",
                         erb_escape(title),
-                        ctx_arg(show_context, ctx_name),
+                        ctx_arg(show_context || assignments.is_some(), ctx_name),
                         erb_escape(due_label),
                     ));
                 }
@@ -4278,4 +4234,120 @@ pub(crate) async fn teacher_todo_and_coming_up(
     }
     out.push_str("  </ul>\n</div>\n");
     Ok(TodoComingUp { todo: drop_context_lines(todo), coming_up: drop_context_lines(out) })
+}
+/// courses/_recent_feedback, shared by dashboard and course home.
+pub(crate) async fn feedback_item(
+    pool: &canvas_db::PgPool,
+    r: &db::RecentFeedbackRow,
+    target_user: i64,
+    now: chrono::NaiveDateTime,
+    a2_flag: bool,
+    rqd: bool,
+    viewer_is_student: bool,
+    short_ctx: Option<&str>,
+    hidden_attr: &str,
+    locale: &str,
+) -> Result<String, Fallback> {
+    let mut out = String::new();
+    let is_sub = r.assignment_type.as_deref() == Some("SubAssignment");
+    let link_aid = if is_sub {
+        r.parent_assignment_id.unwrap_or(r.assignment_id)
+    } else {
+        r.assignment_id
+    };
+    // `context_assignment_url` for `a2_enabled?`, else the submission
+    let url = if a2_flag && !r.a2_excluded {
+        format!("/courses/{}/assignments/{}", r.course_id, link_aid)
+    } else {
+        format!("/courses/{}/assignments/{}/submissions/{}", r.course_id, link_aid, target_user)
+    };
+    let base_title = r.assignment_title.as_deref().unwrap_or("");
+    let title = if is_sub {
+        match r.sub_assignment_tag.as_deref() {
+            Some("reply_to_topic") => format!("{base_title} Reply to Topic"),
+            Some("reply_to_entry") => {
+                format!("{base_title} Required Replies ({})", r.required_replies.unwrap_or(1))
+            }
+            _ => String::new(),
+        }
+    } else {
+        base_title.to_string()
+    };
+    let icon_class = if viewer_is_student && r.workflow_state != "unsubmitted" {
+        "icon-check"
+    } else {
+        match r.submission_types.as_deref() {
+            Some("online_quiz") => "icon-quiz",
+            Some("discussion_topic") => "icon-discussion",
+            Some("peer_review") => "icon-peer-review",
+            _ => "icon-assignment",
+        }
+    };
+    let grade_str = if locale == "en" {
+        format_readable_grade(r.grade.as_deref(), &r.workflow_state, r.grading_type.as_deref(), r.points_possible)
+    } else {
+        r.grade.as_deref().filter(|_| r.workflow_state == "graded").map(|g| {
+            use crate::routes::assignments::pages::format_i18n_grade_in;
+            let grade = format_i18n_grade_in(locale, g, r.grading_type.as_deref());
+            if r.grading_type.as_deref() == Some("points") && let Some(pp) = r.points_possible {
+                let points = format_i18n_grade_in(locale, &fmt_score_num(pp), Some("points"));
+                crate::i18n::t_inferred(locale, "%{score} out of %{points_possible}", &[("score", &grade), ("points_possible", &points)])
+            } else {
+                grade
+            }
+        })
+    };
+    out.push_str(&format!(
+        "    <li style=\"{hidden_attr}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"{url}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n"
+    ));
+    // `comment.media_comment?`: a Kaltura thumbnail, through a
+    // `CanvasKaltura::ClientV3.new` that raises on a nil config
+    if let (Some(_), Some(media_id), Some(_)) =
+        (&r.last_comment_text, &r.last_comment_media_id, &r.last_comment_media_type)
+    {
+        let config = crate::routes::files::kaltura_config(pool).await?.ok_or_else(|| {
+            Fallback::raised(
+                "ActionView::Template::Error",
+                "undefined method '[]' for nil caused by undefined method '[]' for nil".into(),
+            )
+        })?;
+        let src = config.thumbnail_url(media_id, 50, 35, "F3F4F5", 2)?;
+        out.push_str(&format!(
+            "        <img src=\"{}\" style=\"max-width: 50px; max-height: 35px; float: {}; padding-{}: 3px;\" alt=\"\"/>\n",
+            erb_escape(&src), crate::i18n::direction(locale, "right"), crate::i18n::direction(locale, "left")
+        ));
+    }
+    out.push_str(&format!(
+        "      <b class=\"event-details__title recent_feedback_title\">\n        {}\n      </b>\n",
+        erb_escape(&title),
+    ));
+    if let Some(short_ctx) = short_ctx {
+        out.push_str(&format!("        <p class=\"event-details__context\">\n          {}\n        </p>\n", erb_escape(short_ctx)));
+    }
+    if let Some(g) = grade_str {
+        let preserve_grade = matches!(r.grading_type.as_deref(), Some("letter_grade" | "pass_fail"));
+        let shown = if rqd && !preserve_grade {
+            let (Some(g_asg), Some(g_course)) = (
+                canvas_db::submissions_grading::load_grading_assignment(pool, r.assignment_id).await?,
+                canvas_db::submissions_grading::load_grading_course(pool, r.course_id).await?,
+            ) else {
+                return Err(Fallback::NOT_FOUND);
+            };
+            let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &g_asg, &g_course, now).await?;
+            crate::routes::assignments::pages::forced_letter_grade(r.score, Some(&g), r.points_possible, &gs)?
+        } else {
+            g
+        };
+        out.push_str(&format!("          <p><strong>{}</strong></p>\n", erb_escape(&shown)));
+    }
+    // `HtmlTextHelper.strip_and_truncate(comment.comment, max_length: 120)`
+    if let Some(ref cmt) = r.last_comment_text {
+        let text = crate::routes::inbox::serialize::truncate_text(
+            &crate::routes::discussions::llm_summary::strip_tags(cmt),
+            120,
+        );
+        out.push_str(&format!("        <p>\"{}\"</p>\n", erb_escape(&text)));
+    }
+    out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </a>\n  <div class=\"clear\"></div>\n</li>\n");
+    Ok(out)
 }

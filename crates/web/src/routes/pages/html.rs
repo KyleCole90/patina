@@ -2614,6 +2614,22 @@ pub(super) async fn eval_page_lock_deep_for(
     Ok(flags.settle(fenv, |fl| Policy::new(facts, fl, now).wiki_page_lock_after_modules(wp, me)).await?)
 }
 
+/// CoursesController#show sets the same wiki ENV as a page view, without
+/// marking the page as read for module completion.
+pub(crate) async fn course_home_wiki_json(
+    req: &Req,
+    shell: &Shell,
+    fenv: &Env<'_>,
+    facts: &canvas_policy::facts::Facts,
+    wiki: &WikiRow,
+    pg: &WikiPageRow,
+    perm_links: bool,
+) -> Result<(Value, String), Fallback> {
+    let course = db::find_course(req.ctx.app.db.default_pool(), pg.context_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let editor = determine_editor_feature(fenv, &course).await?;
+    wiki_env_json(req, shell, fenv, facts, &course, wiki, pg, perm_links, editor, false).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_html_wiki_page_json(
     req: &Req,
@@ -2625,7 +2641,23 @@ async fn build_html_wiki_page_json(
     pg: &WikiPageRow,
     perm_links: bool,
     editor_feature: EditorFeature,
-    is_student: bool,
+    _is_student: bool,
+) -> Result<(Value, String), Fallback> {
+    wiki_env_json(req, shell, fenv, facts, course, wiki, pg, perm_links, editor_feature, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wiki_env_json(
+    req: &Req,
+    shell: &Shell,
+    fenv: &Env<'_>,
+    facts: &canvas_policy::facts::Facts,
+    course: &CourseRow,
+    wiki: &WikiRow,
+    pg: &WikiPageRow,
+    perm_links: bool,
+    editor_feature: EditorFeature,
+    record_read: bool,
 ) -> Result<(Value, String), Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
@@ -2633,8 +2665,7 @@ async fn build_html_wiki_page_json(
     let deep_lock = eval_page_lock_deep_for(req, fenv, facts, pg.id, me, now).await?;
     let page_is_locked = deep_lock != WikiPageLockInfo::Unlocked;
     // `context_module_action(nil, ...)` does nothing
-    if pg.id != 0 && !page_is_locked && me.is_some() {
-        let _ = is_student;
+    if record_read && pg.id != 0 && !page_is_locked && me.is_some() {
         crate::routes::discussions::module_action::context_module_action(
             &req.ctx,
             course.id,
@@ -2678,7 +2709,7 @@ async fn build_html_wiki_page_json(
                 "Course",
                 course.id,
                 pg.id,
-                Some(shell.user.id),
+                me.map(|u| u.0),
                 has_brand_overrides,
                 pg.body.as_deref(),
             )
@@ -2688,7 +2719,6 @@ async fn build_html_wiki_page_json(
         None
     };
     let can_edit_page = if pg.id != 0 {
-        let me = Some(UserId(shell.user.id));
         PolicyFlags::new(&req.ctx.app.flags)
             .settle(fenv, |fl| {
                 let p = Policy::new(facts, fl, now);
@@ -2724,7 +2754,7 @@ async fn build_html_wiki_page_json(
         .settle(fenv, |fl| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
             let p = Policy::new(facts, fl, now);
             build_wiki_page_json_raw(
-                Some(shell.user.id),
+                me.map(|u| u.0),
                 shell.root.id,
                 &shell.base_url,
                 cdn_origin.as_deref(),

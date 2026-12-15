@@ -2109,7 +2109,7 @@ fn readable_submission_types(l: &str, raw: Option<&str>) -> Option<String> {
 }
 
 /// `Array#to_sentence` (`:or` for Canvas' `ToSentenceWithSimpleOr`)
-fn to_sentence(l: &str, parts: &[&str], or: bool) -> Option<String> {
+pub(crate) fn to_sentence(l: &str, parts: &[&str], or: bool) -> Option<String> {
     let conn = |name: &str, default: &str| {
         let key = if or && name != "words_connector" { format!("support.array.or.{name}") } else { format!("support.array.{name}") };
         crate::i18n::t(l, &key, default, &[])
@@ -4257,7 +4257,7 @@ fn format_locked_points(locale: &str, pts: Option<f64>) -> String {
 }
 
 /// `AssignmentsHelper#i18n_grade`: `I18n.n(round_if_whole(number), percentage:)`.
-fn format_i18n_grade_in(l: &str, grade: &str, grading_type: Option<&str>) -> String {
+pub(crate) fn format_i18n_grade_in(l: &str, grade: &str, grading_type: Option<&str>) -> String {
     let gt = grading_type.unwrap_or("");
     if gt == "pass_fail" {
         if grade == "complete" {
@@ -7423,8 +7423,15 @@ pub(crate) async fn syllabus_view(
     env.insert("SYLLABUS_BODY".into(), json!(rendered_body.as_deref().unwrap_or("")));
 
     let today = zone.today(req.ctx.clock.now_naive());
-    let weeks = mini_calendar_weeks(today);
-    let (month_name, year) = (MONTH_NAMES[today.month0() as usize], today.year());
+    let locale = shell.locale.as_str();
+    let offset = crate::i18n::lookup(locale, "dow_offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let weeks = mini_calendar_weeks(today, offset);
+    let month_name = crate::i18n::lookup_seq(locale, "date.month_names")
+        .and_then(|months| months.get(today.month() as usize).cloned().flatten())
+        .unwrap_or_else(|| MONTH_NAMES[today.month0() as usize].into());
+    let day_names = crate::i18n::lookup_seq(locale, "date.day_names")
+        .unwrap_or_else(|| DAY_NAMES.iter().map(|s| Some(s.to_string())).collect());
+    let year = today.year();
     let mut tally = 0.0;
     let groups_ctx: Vec<Value> = groups
         .iter()
@@ -7440,17 +7447,22 @@ pub(crate) async fn syllabus_view(
     let horizon = ctx.horizon_course();
     let show_summary = summary && !k5 && !horizon;
     let help_text_html = if horizon {
-        ""
+        String::new()
     } else if k5 {
-        "You can add important information here that you want to display under the Resources tab."
+        crate::redirect::html_escape(&crate::i18n::t_inferred(
+            locale, "You can add important information here that you want to display under the Resources tab.", &[],
+        ))
     } else {
-        "<p>The syllabus page shows a table-oriented view of the course schedule, and the basics of\ncourse grading.  You can add any other comments, notes, or thoughts you have about the course\nstructure, course policies or anything else.</p>\n\n<p>To add some comments, click the &quot;Edit&quot; link at the top.</p>"
+        let help = crate::i18n::t(locale, "assignments.syllabus_content.instructions.syllabus",
+            "The syllabus page shows a table-oriented view of the course schedule, and the basics of\ncourse grading.  You can add any other comments, notes, or thoughts you have about the course\nstructure, course policies or anything else.\n\nTo add some comments, click the \"Edit\" link at the top.", &[]);
+        redcarpet::render_html(&crate::redirect::html_escape(&help), "")
     };
     let tpl = templates();
     let content = tpl
         .get_template("syllabus.html")
         .and_then(|t| {
             t.render(context! {
+                locale,
                 header_content => home_header.unwrap_or(if k5 { "Important Info" } else if horizon { "Overview" } else { "Course Syllabus" }),
                 show_summary,
                 can_edit,
@@ -7460,16 +7472,9 @@ pub(crate) async fn syllabus_view(
                 show_help_text => can_manage_content && body.is_none_or(|b| b.trim().is_empty()),
                 help_text_html,
                 csrf_input => syllabus_csrf_input(req),
-                description_label => if k5 { "Important Info Description" } else { "Syllabus Description" },
+                k5, horizon,
                 show_summary_checkbox => !k5 && !horizon,
                 syllabus_course_summary => summary,
-                submit_btn_text => if k5 {
-                    "Update Important Info"
-                } else if horizon {
-                    "Update Overview"
-                } else {
-                    "Update Syllabus"
-                },
             })
         })
         .map_err(|e| Fallback::template_error("syllabus", &e))?;
@@ -7481,11 +7486,12 @@ pub(crate) async fn syllabus_view(
                 .and_then(|t| {
                     t.render(context! {
                         syllabus_course_summary => summary,
+                        locale,
                         mini_calendar => !horizon,
                         month_name,
                         year_number => year,
                         month_number => today.month(),
-                        day_names => DAY_NAMES,
+                        day_names,
                         weeks,
                         weighted,
                         weighted_periods => weighted_periods.as_ref().map(|ps| ps
@@ -7549,12 +7555,12 @@ fn syllabus_csrf_input(req: &Req) -> String {
     )
 }
 
-/// `calendars/_mini_calendar.html.erb`'s six weeks, starting the Sunday on or before the
+/// `calendars/_mini_calendar.html.erb`'s six weeks, offset from the Sunday on or before the
 /// last day of the previous month.
-fn mini_calendar_weeks(today: chrono::NaiveDate) -> Vec<Vec<Value>> {
+fn mini_calendar_weeks(today: chrono::NaiveDate, offset: i64) -> Vec<Vec<Value>> {
     let first = today.with_day(1).expect("day 1");
     let last_prev = first.pred_opt().expect("prev day");
-    let mut day = last_prev - chrono::Duration::days(i64::from(last_prev.weekday().num_days_from_sunday()));
+    let mut day = last_prev - chrono::Duration::days(i64::from(last_prev.weekday().num_days_from_sunday()) - offset);
     let cur = first.month();
     let mut weeks = vec![];
     for _ in 0..6 {

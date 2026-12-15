@@ -3,16 +3,16 @@
     <h1 class="ic-Action-header__Heading">{{ header_content }}</h1>
   </div>
   <div class="ic-Action-header__Secondary">
-  {% if show_summary %}<a href="#" class="jump_to_today_link">Jump to Today</a>
+  {% if show_summary %}<a href="#" class="jump_to_today_link">{{ t("Jump to Today", key="assignments.syllabus_content.links.jump_to_today") }}</a>
   {% endif %}{% if can_edit %}{% if syllabus_versioning %}<button
         id="syllabus_revisions_btn"
         class="btn btn-primary"
-        data-show-text="View revision history"
-        data-hide-text="Hide revision history"
+        data-show-text="{{ t("View revision history") }}"
+        data-hide-text="{{ t("Hide revision history") }}"
       >
-        View revision history
+        {{ t("View revision history") }}
       </button>
-    {% endif %}<button class="edit_syllabus_link btn button-sidebar-wide" aria-expanded="false"><i class="icon-edit"></i> Edit</button>
+    {% endif %}<button class="edit_syllabus_link btn button-sidebar-wide" aria-expanded="false"><i class="icon-edit"></i> {{ t("Edit", key="assignments.syllabus_content.links.edit_syllabus_description") }}</button>
   {% endif %}</div>
 </div>
 
@@ -23,36 +23,36 @@
   {{ help_text_html|safe }}
 </div>
 <form id="edit_course_syllabus_form" style="display: none; margin-bottom: 10px;" action="/courses/{{ course_id }}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{{ csrf_input|safe }}
-  <label for="course_syllabus_body">{{ description_label }}:</label>
+  <label for="course_syllabus_body">{% if k5 %}{{ label("Important Info Description", key="assignments.syllabus_content.labels.important_info_description") }}{% else %}{{ label("Syllabus Description", key="assignments.syllabus_content.labels.syllabus_description") }}{% endif %}</label>
   <div class="clear"></div>
   <textarea style="width: 100%; height: 300px;" id="course_syllabus_body" name="course[syllabus_body]">
 </textarea>
 
   {% if show_summary_checkbox %}<div class="ic-Form-control ic-Form-control--checkbox">
       <input name="course[syllabus_course_summary]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if syllabus_course_summary %}checked="checked" {% endif %}name="course[syllabus_course_summary]" id="course_syllabus_course_summary" />
-      <label class="ic-Label" for="course_syllabus_course_summary">Show Course Summary</label>
+      <label class="ic-Label" for="course_syllabus_course_summary">{{ t("Show Course Summary", key="assignments.syllabus_content.labels.syllabus_course_summary") }}</label>
     </div>
   {% endif %}
   <div class='form-actions'>
-    <button type="button" class="btn cancel_button">Cancel</button>
-    <button type="submit" class='btn btn-primary'>{{ submit_btn_text }}</button>
+    <button type="button" class="btn cancel_button">{{ t("Cancel", key="buttons.cancel") }}</button>
+    <button type="submit" class='btn btn-primary'>{% if k5 %}{{ t("Update Important Info") }}{% elif horizon %}{{ t("Update Overview") }}{% else %}{{ t("Update Syllabus", key="assignments.syllabus_content.buttons.update_syllabus") }}{% endif %}</button>
   </div>
 </form>
 
-{% if show_summary %}<h2>Course Summary:</h2>
+{% if show_summary %}<h2>{{ label("Course Summary", key="assignments.syllabus_content.labels.assignments_summary") }}</h2>
 
 <div id="syllabusContainer">
   <div id="syllabus_links">
   </div>
   <table id="syllabus" class="ic-Table ic-Table--condensed">
     <caption class="screenreader-only">
-      Course Summary
+      {{ t("Course Summary") }}
     </caption>
     <thead>
       <tr>
-        <th scope="col">Date</th>
-        <th scope="col">Details</th>
-        <th scope="col" class='due'>Due</th>
+        <th scope="col">{{ t("Date", key="assignments.syllabus_content.headers.date") }}</th>
+        <th scope="col">{{ t("Details", key="assignments.syllabus_content.headers.details") }}</th>
+        <th scope="col" class='due'>{{ t("Due", key="assignments.syllabus_content.headers.due") }}</th>
       </tr>
     </thead>
     <tbody id="syllabusTableBody">

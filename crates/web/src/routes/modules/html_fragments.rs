@@ -923,7 +923,7 @@ pub(super) fn render_context_module_next(
         mod_name_esc.clone()
     };
     let mod_name_or_word = if cm.is_some() {
-        mod_name_esc.as_str()
+        mod_name_raw
     } else {
         "module"
     };
@@ -1062,45 +1062,65 @@ pub(super) fn render_context_module_next(
     }
 
     if fc.can_add {
+        let add_content = html_escape(&crate::i18n::t_inferred(locale, "Add Content to %{module_name}", &[("module_name", mod_name_or_word)]));
         let _ = write!(
             out,
-            "<button aria-label=\"Add Content to {mod_name_or_word}\" rel=\"{abs_ctx_url}/modules/{mod_id_str}/items\" class=\"add_module_item_link Button--icon-action\">\
-             <i class=\"icon-plus\"></i><span class=\"screenreader-only\">Add Content to {mod_name_or_word}</span></button>\n"
+            "<button aria-label=\"{add_content}\" rel=\"{abs_ctx_url}/modules/{mod_id_str}/items\" class=\"add_module_item_link Button--icon-action\">\
+             <i class=\"icon-plus\"></i><span class=\"screenreader-only\">{add_content}</span></button>\n"
         );
     }
 
     if fc.can_view || fc.can_direct_share {
+        let manage = html_escape(&crate::i18n::t_inferred(locale, "Manage %{module_name}", &[("module_name", mod_name_or_word)]));
         let _ = write!(
             out,
-            "<button class=\"Button--icon-action al-trigger\" aria-label=\"Manage {mod_name_or_word}\" aria-haspopup=\"false\">\
+            "<button class=\"Button--icon-action al-trigger\" aria-label=\"{manage}\" aria-haspopup=\"false\">\
              <i class=\"icon-more\" aria-hidden=\"true\"></i></button>\n<ul class=\"al-options\">\n"
         );
         if fc.can_edit {
             let move_style = if had_data { "" } else { "display:none;" };
+            let move_contents_title = label(locale, "Move module contents");
+            let move_contents = label(locale, "Move Contents...");
+            let move_module_title = label(locale, "Move this module");
+            let move_module = label(locale, "Move Module...");
+            let assign_title = label(locale, "Assign this module");
+            let assign = label(locale, "Assign To...");
+            let title = keyed(locale, "context_modules.context_module_next.links.title.edit_module", "Edit");
+            let text = keyed(locale, "context_modules.context_module_next.links.text.edit_module", "Edit");
             let _ = write!(
                 out,
-                "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/{mod_id_str}\" class=\"icon-edit edit_module_link\" title=\"Edit\">Edit</a></li>\n\
-                 <li role=\"presentation\" class=\"move-contents-container\" style=\"{move_style}\"><a href=\"#{mod_id_str}\" class=\"move_module_contents_link icon-move-down\" title=\"Move module contents\">Move Contents...</a></li>\n\
-                 <li role=\"presentation\"><a href=\"#{mod_id_str}\" class=\"move_module_link icon-updown\" title=\"Move this module\">Move Module...</a></li>\n\
-                 <li role=\"presentation\"><a href=\"#{mod_id_str}\" class=\"assign_module_link icon-permissions\" title=\"Assign this module\">Assign To...</a></li>\n"
+                "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/{mod_id_str}\" class=\"icon-edit edit_module_link\" title=\"{title}\">{text}</a></li>\n\
+                 <li role=\"presentation\" class=\"move-contents-container\" style=\"{move_style}\"><a href=\"#{mod_id_str}\" class=\"move_module_contents_link icon-move-down\" title=\"{move_contents_title}\">{move_contents}</a></li>\n\
+                 <li role=\"presentation\"><a href=\"#{mod_id_str}\" class=\"move_module_link icon-updown\" title=\"{move_module_title}\">{move_module}</a></li>\n\
+                 <li role=\"presentation\"><a href=\"#{mod_id_str}\" class=\"assign_module_link icon-permissions\" title=\"{assign_title}\">{assign}</a></li>\n"
             );
         }
         if fc.can_delete {
+            let title = keyed(locale, "context_modules.context_module_next.links.title.delete_module", "Delete this module");
+            let text = keyed(locale, "context_modules.context_module_next.links.text.delete_module", "Delete");
             let _ = write!(
                 out,
-                "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/{mod_id_str}\" class=\"delete_module_link icon-trash\" title=\"Delete this module\">Delete</a></li>\n"
+                "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/{mod_id_str}\" class=\"delete_module_link icon-trash\" title=\"{title}\">{text}</a></li>\n"
             );
         }
         if fc.can_add {
+            let duplicate_title = label(locale, "Duplicate this module");
+            let duplicate_text = label(locale, "Duplicate");
+            let duplicate_label = html_escape(&crate::i18n::t_inferred(locale, "Duplicate %{module_name}", &[("module_name", mod_name_or_word)]));
             let _ = write!(
                 out,
-                "<li role=\"presentation\" class=\"duplicate_module_menu_item\"><a href=\"/api/v1{abs_ctx_url}/modules/{mod_id_str}/duplicate\" class=\"duplicate_module_link icon-copy-course\" aria-label=\"Duplicate {mod_name_or_word}\" title=\"Duplicate this module\">Duplicate</a></li>\n"
+                "<li role=\"presentation\" class=\"duplicate_module_menu_item\"><a href=\"/api/v1{abs_ctx_url}/modules/{mod_id_str}/duplicate\" class=\"duplicate_module_link icon-copy-course\" aria-label=\"{duplicate_label}\" title=\"{duplicate_title}\">{duplicate_text}</a></li>\n"
             );
         }
         if fc.can_direct_share {
-            out.push_str(
-                "<li role=\"presentation\"><a href=\"#\" class=\"module_send_to icon-user\" aria-label=\"Send this module to another user...\" title=\"Send this module to another user...\">Send To...</a></li>\n\
-                 <li role=\"presentation\"><a href=\"#\" class=\"module_copy_to icon-duplicate\" aria-label=\"Copy this module to a course...\" title=\"Copy this module to a course...\">Copy To...</a></li>\n",
+            let send_title = label(locale, "Send this module to another user...");
+            let copy_title = label(locale, "Copy this module to a course...");
+            let send = label(locale, "Send To...");
+            let copy = label(locale, "Copy To...");
+            let _ = write!(
+            out,
+            "<li role=\"presentation\"><a href=\"#\" class=\"module_send_to icon-user\" aria-label=\"{send_title}\" title=\"{send_title}\">{send}</a></li>\n\
+                 <li role=\"presentation\"><a href=\"#\" class=\"module_copy_to icon-duplicate\" aria-label=\"{copy_title}\" title=\"{copy_title}\">{copy}</a></li>\n",
             );
         }
         if fc.can_view {
@@ -1849,10 +1869,14 @@ pub(super) fn render_module_item_next(
             if fc.can_direct_share && (item.is_none() || direct_shareable) {
                 let ds_t = ds_type.unwrap_or("");
                 let ds_sc = item.map(item_direct_share_select_class).unwrap_or("");
+                let send_title = label(locale, "Send this module item to another user...");
+                let copy_title = label(locale, "Copy this module item to a course...");
+                let send = label(locale, "Send To...");
+                let copy = label(locale, "Copy To...");
                 let _ = write!(
                     out,
-                    "<li role=\"presentation\"><a href=\"#\" class=\"module_item_send_to\" data-content-id=\"{item_cid_opt}\" data-content-type=\"{ds_t}\" title=\"Send this module item to another user...\" aria-label=\"Send this module item to another user...\"><i class='icon-user'></i> Send To...</a></li>\n\
-                     <li role=\"presentation\"><a href=\"#\" class=\"module_item_copy_to\" data-select-id=\"{item_cid_opt}\" data-select-class=\"{ds_sc}\" title=\"Copy this module item to a course...\" aria-label=\"Copy this module item to a course...\"><i class='icon-duplicate'></i> Copy To...</a></li>\n"
+                    "<li role=\"presentation\"><a href=\"#\" class=\"module_item_send_to\" data-content-id=\"{item_cid_opt}\" data-content-type=\"{ds_t}\" title=\"{send_title}\" aria-label=\"{send_title}\"><i class='icon-user'></i> {send}</a></li>\n\
+                     <li role=\"presentation\"><a href=\"#\" class=\"module_item_copy_to\" data-select-id=\"{item_cid_opt}\" data-select-class=\"{ds_sc}\" title=\"{copy_title}\" aria-label=\"{copy_title}\"><i class='icon-duplicate'></i> {copy}</a></li>\n"
                 );
             }
             if fc.can_view || item.is_none() {
@@ -1895,10 +1919,14 @@ pub(super) fn render_module_item_next(
             if fc.can_direct_share && (item.is_none() || direct_shareable) {
                 let ds_t = ds_type.unwrap_or("");
                 let ds_sc = item.map(item_direct_share_select_class).unwrap_or("");
+                let send_title = label(locale, "Send this module item to another user...");
+                let copy_title = label(locale, "Copy this module item to a course...");
+                let send = label(locale, "Send To...");
+                let copy = label(locale, "Copy To...");
                 let _ = write!(
                     out,
-                    "<li role=\"presentation\"><a href=\"#\" class=\"module_item_send_to\" data-content-id=\"{item_cid_opt}\" data-content-type=\"{ds_t}\" title=\"Send this module item to another user...\" aria-label=\"Send this module item to another user...\"><i class='icon-user'></i> Send To...</a></li>\n\
-                     <li role=\"presentation\"><a href=\"#\" class=\"module_item_copy_to\" data-select-id=\"{item_cid_opt}\" data-select-class=\"{ds_sc}\" title=\"Copy this module item to a course...\" aria-label=\"Copy this module item to a course...\"><i class='icon-duplicate'></i> Copy To...</a></li>\n"
+                    "<li role=\"presentation\"><a href=\"#\" class=\"module_item_send_to\" data-content-id=\"{item_cid_opt}\" data-content-type=\"{ds_t}\" title=\"{send_title}\" aria-label=\"{send_title}\"><i class='icon-user'></i> {send}</a></li>\n\
+                     <li role=\"presentation\"><a href=\"#\" class=\"module_item_copy_to\" data-select-id=\"{item_cid_opt}\" data-select-class=\"{ds_sc}\" title=\"{copy_title}\" aria-label=\"{copy_title}\"><i class='icon-duplicate'></i> {copy}</a></li>\n"
                 );
             }
             if fc.can_view || item.is_none() {
@@ -2194,8 +2222,10 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
     let mut html = String::with_capacity(24_576);
 
     if fc.can_edit {
-        html.push_str(
-            r##"<div tabindex="0" class="drag_and_drop_warning screenreader-only">Warning: For improved accessibility in reordering Modules (or Module items), please use the Move To Dialog option found in the menu.</div>"##,
+        let warning = keyed(locale, "context_modules.content_next.modules_keyboard_hint_updated", "Warning: For improved accessibility in reordering Modules (or Module items), please use the Move To Dialog option found in the menu.");
+        let _ = write!(
+            html,
+            r##"<div tabindex="0" class="drag_and_drop_warning screenreader-only">{warning}</div>"##,
         );
     }
 
@@ -2256,9 +2286,10 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
             r##"<button class="btn" id="expand_collapse_all" aria-expanded="false" data-expand="false" data-url="{abs_ctx_url}/collapse_all_modules" aria-label="{collapse_modules}">{collapse}</button>"##
         );
         if a.can_view_grades {
+            let progress = keyed(locale, "context_modules.content_next.links.student_progress", "View Progress");
             let _ = write!(
                 html,
-                r##"<a class="btn module_progressions_link" href="/courses/{cid}/modules/progressions">View Progress</a>"##
+                r##"<a class="btn module_progressions_link" href="/courses/{cid}/modules/progressions">{progress}</a>"##
             );
         }
         if a.allow_web_export {
@@ -2270,9 +2301,10 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
             } else {
                 String::new()
             };
+            let export_course = label(locale, "Export Course Content");
             let _ = write!(
                 html,
-                r##"<form action="{abs_ctx_url}/start_offline_web_export" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}<button type="submit" class="btn offline_web_export"><i class="icon-export" role="presentation"></i> Export Course Content</button></form>"##,
+                r##"<form action="{abs_ctx_url}/start_offline_web_export" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}<button type="submit" class="btn offline_web_export"><i class="icon-export" role="presentation"></i> {export_course}</button></form>"##,
             );
         }
         if fc.can_edit {
@@ -2284,13 +2316,18 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
             );
         }
         if fc.can_add {
-            html.push_str(
-                r##"<button class="btn btn-primary add_module_link"><i class="icon-plus" role="presentation"></i><span class="screenreader-only">Add</span> Module</button>"##,
+            let add = label(locale, "Add");
+            let module = label(locale, "Module");
+            let _ = write!(
+            html,
+            r##"<button class="btn btn-primary add_module_link"><i class="icon-plus" role="presentation"></i><span class="screenreader-only">{add}</span> {module}</button>"##,
             );
         }
         if a.allow_menu_tools {
-            html.push_str(
-                r##"<div class="inline-block module_index_tools"><a class="al-trigger btn" role="button" aria-haspopup="true" aria-owns="toolbar-1" href="#" data-popup-collision="flip"><i class="icon-more" aria-hidden="true"></i><span class="screenreader-only">Modules Settings</span></a><ul id="toolbar-1" class="al-options" role="menu" aria-hidden="true" aria-expanded="false">"##,
+            let settings = label(locale, "Modules Settings");
+            let _ = write!(
+            html,
+            r##"<div class="inline-block module_index_tools"><a class="al-trigger btn" role="button" aria-haspopup="true" aria-owns="toolbar-1" href="#" data-popup-collision="flip"><i class="icon-more" aria-hidden="true"></i><span class="screenreader-only">{settings}</span></a><ul id="toolbar-1" class="al-options" role="menu" aria-hidden="true" aria-expanded="false">"##,
             );
             let idx_tools = fc
                 .menu_tools
@@ -2475,12 +2512,17 @@ fn render_select_content_dialog(html: &mut String, a: &ClassicContentArgs<'_>) {
 /// `_select_content_dialog`'s `unless @context.horizon_course?` branches: no
 /// Discussion option, "Load in a new tab" boxes, Folder row or Indentation.
 fn horizon_select_content_dialog(dialog: &str) -> String {
-    let mut out = dialog.replacen(r#"<option value="discussion_topic">Discussion</option>"#, "", 1);
+    let mut out = dialog.to_owned();
+    if let Some(start) = out.find(r#"<option value="discussion_topic">"#)
+        && let Some(end) = out[start..].find("</option>")
+    {
+        out.replace_range(start..start + end + "</option>".len(), "");
+    }
     for id in ["external_url_create_new_tab", "external_tool_create_new_tab"] {
-        let label = format!(r#"<label for="{id}">Load in a new tab</label></td></tr>"#);
+        let label = "</label></td></tr>";
         let head = format!(r#"<tr><td colspan="2"><input type="checkbox" name="new_tab" id="{id}""#);
-        if let (Some(a), Some(b)) = (out.find(&head), out.find(&label)) {
-            out.replace_range(a..b + label.len(), "");
+        if let Some(a) = out.find(&head) && let Some(b) = out[a..].find(label) {
+            out.replace_range(a..a + b + label.len(), "");
         }
     }
     if let Some(f) = out.find(r#"/files.text" style="display: none;" class="add_item_url">"#)
@@ -2489,7 +2531,7 @@ fn horizon_select_content_dialog(dialog: &str) -> String {
     {
         out.replace_range(a..a + b + "</select></td></tr>".len(), "");
     }
-    if let Some(a) = out.find(r#"<div class="context_module_content">Indentation:"#) {
+    if let Some(a) = out.find(r#"<div class="context_module_content">"#) {
         if let Some(b) = out[a..].find("</select></div>") {
             out.replace_range(a..a + b + "</select></div>".len(), "");
         }
@@ -2497,38 +2539,106 @@ fn horizon_select_content_dialog(dialog: &str) -> String {
     out
 }
 
+fn indent_options(locale: &str, edit: bool) -> String {
+    let (prefix, other) = if edit {
+        ("context_modules.content_next.indent.n", "Indent %{count} Levels")
+    } else {
+        ("shared.select_content_dialog.indent_level", "*Indent %{count} levels*")
+    };
+    let mut html = String::new();
+    for (count, (suffix, default)) in [
+        ("zero", "Don't Indent"), ("one", "Indent 1 Level"), ("other", other), ("other", other)
+    ].into_iter().enumerate() {
+        let text = crate::i18n::t(locale, &format!("{prefix}.{suffix}"), default, &[("count", &count.to_string())]);
+        let text = if edit { &text } else { text.trim_matches('*') };
+        let _ = write!(html, r#"<option value="{count}">{}</option>"#, html_escape(text));
+    }
+    html
+}
+
 fn render_select_content_dialog_body(html: &mut String, a: &ClassicContentArgs<'_>) {
+    let locale = a.fc.locale;
+    let assignment_item = keyed(locale, "shared.select_content_dialog.assignment_item", "Assignment");
+    let quiz_item = keyed(locale, "shared.select_content_dialog.quiz_item", "Quiz");
+    let file_item = keyed(locale, "shared.select_content_dialog.file_item", "File");
+    let content_page_item = keyed(locale, "shared.select_content_dialog.content_page_item", "Page");
+    let discussion_item = keyed(locale, "shared.select_content_dialog.discussion_item", "Discussion");
+    let text_header_item = keyed(locale, "shared.select_content_dialog.text_header_item", "Text Header");
+    let external_url_item = keyed(locale, "shared.select_content_dialog.external_url_item", "External URL");
+    let external_tool_item = keyed(locale, "shared.select_content_dialog.external_tool_item", "External Tool");
+    let select_type = keyed(locale, "shared.select_content_dialog.select_item_type_label", "Select the type of content to add.");
+    let item = format!(r##"<select style="margin-bottom: 0px" id="add_module_item_select" aria-label="{select_type}"><option value="assignment">{assignment_item}</option><option value="quiz">{quiz_item}</option><option value="attachment">{file_item}</option><option value="wiki_page">{content_page_item}</option><option value="discussion_topic">{discussion_item}</option><option value="context_module_sub_header" class="context_module_content">{text_header_item}</option><option value="external_url" class="context_module_content">{external_url_item}</option><option value="context_external_tool" class="context_module_content">{external_tool_item}</option></select>"##);
+    let add_to_module = crate::i18n::t_wrapped(locale, "shared.select_content_dialog.add_to_module", "Add %{item} to *module*", &[], &[r#"<span class="holder_name">\1</span>"#]).replace("%{item}", &item);
+    let sub_header_notice = crate::i18n::t_wrapped(locale, "shared.select_content_dialog.sub_header_notice", "Type the text you'd like to add as a *module* sub-header", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let external_url_notice = crate::i18n::t_wrapped(locale, "shared.select_content_dialog.external_url_notice", "Enter a URL and page name to add a link to any website URL to this *module*.", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let external_tool_notice = crate::i18n::t_wrapped(locale, "shared.select_content_dialog.external_tool_notice", "Select a tool from the list below, or enter a URL for an external tool you already know is configured with Basic LTI to add a link to it to this *module*.", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let page_notice = crate::i18n::t_wrapped(locale, "", "Select the page you want to associate with this *module*, or add a new page by selecting \"Create Page\".", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let files_notice = crate::i18n::t_wrapped(locale, "", "Select the files you want to associate with this *module*, or add files by selecting \"Create File(s)\".", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let create_quiz_notice = crate::i18n::t_wrapped(locale, "shared.select_content_dialog.create_quiz_notice", "Select the quiz you want to associate with this *module*, or add a new one by selecting \"Create Quiz\".", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let create_assignment_notice = crate::i18n::t_wrapped(locale, "shared.select_content_dialog.create_assignment_notice", "Select the assignment you want to associate with this *module*, or add an assignment by selecting \"Create Assignment\".", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let create_topic_notice = crate::i18n::t_wrapped(locale, "shared.select_content_dialog.create_topic_notice", "Select the topic you want to associate with this *module*, or add a topic by selecting \"Create Topic\".", &[], &[r#"<span class="holder_type">\1</span>"#]);
+    let page_label = label(locale, "Select the page you want to associate, or add a new page by selecting \"Create Page\".");
+    let quiz_select_label_create = keyed(locale, "shared.select_content_dialog.quiz_select_label_create", "Select the quiz you want to associate, or add a new one by selecting \"Create Quiz\".");
+    let assignment_item_select_label_create = keyed(locale, "shared.select_content_dialog.assignment_item_select_label_create", "Select the assignment you want to associate, or add an assignment by selecting \"Create Assignment\".");
+    let discussion_topic_select_label_create = keyed(locale, "shared.select_content_dialog.discussion_topic_select_label_create", "Select the topic you want to associate, or add a topic by selecting \"Create Topic\".");
+    let create_page_option = keyed(locale, "shared.select_content_dialog.create_page_option", "[ Create Page ]");
+    let create_quiz_option = keyed(locale, "shared.select_content_dialog.create_quiz_option", "[ Create Quiz ]");
+    let create_assignment_option = keyed(locale, "shared.select_content_dialog.create_assignment_option", "[ Create Assignment ]");
+    let create_topic_option = keyed(locale, "shared.select_content_dialog.create_topic_option", "[ Create Topic ]");
+    let domain_notice = keyed(locale, "shared.select_content_dialog.domain_match_notice", "to use this tool the domain must match %{domain}").replace("%{domain}", r#"<span class="domain">&nbsp;</span>"#);
+    let new_tab = keyed(locale, "shared.select_content_dialog.new_tab", "Load in a new tab");
+    let loading = keyed(locale, "shared.select_content_dialog.loading", "Loading...");
+    let assignments = keyed(locale, "shared.select_content_dialog.options.assignments", "Assignments");
+    let classic_quiz_identifier = keyed(locale, "shared.select_content_dialog.classic_quiz_identifier", "(classic)");
+    let nq = label(locale, "New Quizzes");
+    let nq_description = label(locale, "Improved interface with ongoing updates");
+    let classic = label(locale, "Classic Quizzes");
+    let classic_description = label(locale, "The original quizzes interface");
+    let header = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.header", "Header", &[])));
+    let url = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.url", "URL", &[])));
+    let wiki_page_name = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.wiki_page_name", "Page Name", &[])));
+    let page_name = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.page_name", "Page Name", &[])));
+    let files = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.files", "Files", &[])));
+    let folder = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.folder", "Folder", &[])));
+    let quiz_engine = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.quiz_engine", "Quiz Engine", &[])));
+    let quiz_name = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.quiz_name", "Quiz Name", &[])));
+    let quiz_type = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.quiz_type", "Quiz Type", &[])));
+    let anonymous_submission = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.anonymous_submission", "Anonymous Submission", &[])));
+    let quiz_group = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.quiz_group", "Group", &[])));
+    let wiki_page_namem = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.wiki_page_namem", "Assignment Name", &[])));
+    let assignment_name = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.assignment_name", "Assignment Name", &[])));
+    let topic_name = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.topic_name", "Topic Name", &[])));
+    let indentation = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "shared.select_content_dialog.labels.indentation", "Indentation", &[])));
+    let indent_options = indent_options(locale, false);
+    let cancel = keyed(locale, "buttons.cancel", "Cancel");
+    let add_item = keyed(locale, "buttons.add_item", "Add Item");
     let abs_ctx_url = a.fc.abs_ctx_url;
     let origin = a.origin;
     let checked_nt = if a.default_new_tab { "checked" } else { "" };
     let _ = write!(
         html,
-        r##"<div id="select_context_content_dialog" style="display: none;"><div style="margin-bottom: 5px; "><a href="{abs_ctx_url}/external_tools/%7B%7B%20id%20%7D%7D/resource_selection" id="select_content_resource_selection_url" style="display: none;">&nbsp;</a>Add <select style="margin-bottom: 0px" id="add_module_item_select" aria-label="Select the type of content to add."><option value="assignment">Assignment</option><option value="quiz">Quiz</option><option value="attachment">File</option><option value="wiki_page">Page</option><option value="discussion_topic">Discussion</option><option value="context_module_sub_header" class="context_module_content">Text Header</option><option value="external_url" class="context_module_content">External URL</option><option value="context_external_tool" class="context_module_content">External Tool</option></select> to <span class="holder_name">module</span></div>"##
+        r##"<div id="select_context_content_dialog" style="display: none;"><div style="margin-bottom: 5px; "><a href="{abs_ctx_url}/external_tools/%7B%7B%20id%20%7D%7D/resource_selection" id="select_content_resource_selection_url" style="display: none;">&nbsp;</a>{add_to_module}</div>"##
     );
-    html.push_str(
-        r##"<div id="context_module_sub_headers_select" class="module_item_option"><div style="font-size: 0.8em;">Type the text you&#39;d like to add as a <span class="holder_type">module</span> sub-header</div><table><tr><td><label for="sub_header_title">Header:</label></td><td><input type="text" name="title" id="sub_header_title" style="width: 200px;"/></td></tr></table></div>"##,
+    let _ = write!(html, r##"<div id="context_module_sub_headers_select" class="module_item_option"><div style="font-size: 0.8em;">{sub_header_notice}</div><table><tr><td><label for="sub_header_title">{header}</label></td><td><input type="text" name="title" id="sub_header_title" style="width: 200px;"/></td></tr></table></div>"##);
+    let _ = write!(
+        html,
+        r##"<div id="external_urls_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-link"></i>{external_url_notice}</div><table><tr><td><label for="content_tag_create_url">{url}</label></td><td><input type="text" name="url" id="content_tag_create_url" style="width: 200px;"/><div id="content_tag_services"></div></td></tr><tr class='select_item_name'><td><label for="content_tag_create_title">{page_name}</label></td><td><input type="text" name="title" id="content_tag_create_title" style="width: 120px;"/></td></tr><tr><td colspan="2"><input type="checkbox" name="new_tab" id="external_url_create_new_tab" {checked_nt} /><label for="external_url_create_new_tab">{new_tab}</label></td></tr></table></div>"##
     );
     let _ = write!(
         html,
-        r##"<div id="external_urls_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-link"></i>Enter a URL and page name to add a link to any website URL to this <span class="holder_type">module</span>.</div><table><tr><td><label for="content_tag_create_url">URL:</label></td><td><input type="text" name="url" id="content_tag_create_url" style="width: 200px;"/><div id="content_tag_services"></div></td></tr><tr class='select_item_name'><td><label for="content_tag_create_title">Page Name:</label></td><td><input type="text" name="title" id="content_tag_create_title" style="width: 120px;"/></td></tr><tr><td colspan="2"><input type="checkbox" name="new_tab" id="external_url_create_new_tab" {checked_nt} /><label for="external_url_create_new_tab">Load in a new tab</label></td></tr></table></div>"##
+        r##"<div id="context_external_tools_select" class="module_item_option"><div style="font-size: 0.8em;" role="alert"><i class="icon-link"></i>{external_tool_notice}</div><a href="/api/v1{abs_ctx_url}/lti_apps/launch_definitions?per_page=100&amp;placements%5B%5D=link_selection&amp;placements%5B%5D=resource_selection" class="external_tools_url" style="display: none;">&nbsp;</a><input type="hidden" name="custom_params" id="external_tool_create_custom_params" /><input type="hidden" name="assignment_id" id="external_tool_create_assignment_id" /><input type="hidden" name="iframe_width" id="external_tool_create_iframe_width"/><input type="hidden" name="iframe_height" id="external_tool_create_iframe_height"/><input type="hidden" name="line_item" id="external_tool_create_line_item"/><input type="hidden" name="description" id="external_tool_create_description"/><input type="hidden" name="available" id="external_tool_create_available"/><input type="hidden" name="submission" id="external_tool_create_submission"/><input type="hidden" id="external_tool_create_preserve_existing_assignment_name" /><table><tr><td colspan="2"><ul class="tools" style="max-height: 250px; overflow: auto;"><li class="message" style="margin: 10px 0;">{loading}</li><li class="tool" style="display: none;"><a href="#" class="name"></a><div class="description"></div></li></ul></td></tr><tr><td><label for="external_tool_create_url">{url}</label></td><td><input type="text" name="url" id="external_tool_create_url" style="width: 200px;"/><div class="domain_message" style="font-size: 0.8em; display: none;">{domain_notice}</div></td></tr><tr class='select_item_name'><td><label for="external_tool_create_title">{page_name}</label></td><td><input type="text" name="title" id="external_tool_create_title" style="width: 120px;"/></td></tr><tr><td colspan="2"><input type="checkbox" name="new_tab" id="external_tool_create_new_tab" {checked_nt} /><label for="external_tool_create_new_tab">{new_tab}</label></td></tr></table></div>"##
     );
-    let _ = write!(
-        html,
-        r##"<div id="context_external_tools_select" class="module_item_option"><div style="font-size: 0.8em;" role="alert"><i class="icon-link"></i>Select a tool from the list below, or enter a URL for an external tool you already know is configured with Basic LTI to add a link to it to this <span class="holder_type">module</span>.</div><a href="/api/v1{abs_ctx_url}/lti_apps/launch_definitions?per_page=100&amp;placements%5B%5D=link_selection&amp;placements%5B%5D=resource_selection" class="external_tools_url" style="display: none;">&nbsp;</a><input type="hidden" name="custom_params" id="external_tool_create_custom_params" /><input type="hidden" name="assignment_id" id="external_tool_create_assignment_id" /><input type="hidden" name="iframe_width" id="external_tool_create_iframe_width"/><input type="hidden" name="iframe_height" id="external_tool_create_iframe_height"/><input type="hidden" name="line_item" id="external_tool_create_line_item"/><input type="hidden" name="description" id="external_tool_create_description"/><input type="hidden" name="available" id="external_tool_create_available"/><input type="hidden" name="submission" id="external_tool_create_submission"/><input type="hidden" id="external_tool_create_preserve_existing_assignment_name" /><table><tr><td colspan="2"><ul class="tools" style="max-height: 250px; overflow: auto;"><li class="message" style="margin: 10px 0;">Loading...</li><li class="tool" style="display: none;"><a href="#" class="name"></a><div class="description"></div></li></ul></td></tr><tr><td><label for="external_tool_create_url">URL:</label></td><td><input type="text" name="url" id="external_tool_create_url" style="width: 200px;"/><div class="domain_message" style="font-size: 0.8em; display: none;">to use this tool the domain must match <span class="domain">&nbsp;</span></div></td></tr><tr class='select_item_name'><td><label for="external_tool_create_title">Page Name:</label></td><td><input type="text" name="title" id="external_tool_create_title" style="width: 120px;"/></td></tr><tr><td colspan="2"><input type="checkbox" name="new_tab" id="external_tool_create_new_tab" {checked_nt} /><label for="external_tool_create_new_tab">Load in a new tab</label></td></tr></table></div>"##
-    );
-    html.push_str(
-        r##"<div id="wiki_pages_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-document"></i>Select the page you want to associate with this <span class="holder_type">module</span>, or add a new page by selecting &quot;Create Page&quot;.</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the page you want to associate, or add a new page by selecting &quot;Create Page&quot;." multiple><option value="new">[ Create Page ]</option>"##,
-    );
+    let _ = write!(html, r##"<div id="wiki_pages_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-document"></i>{page_notice}</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="{page_label}" multiple><option value="new">{create_page_option}</option>"##);
     for (id, title) in a.wiki_pages {
         let _ = write!(html, "<option value=\"{id}\">{}</option>", html_escape(title));
     }
     let _ = write!(
         html,
-        r##"</select></div><div class="new" style="margin-top: 5px;">Page Name:<input type="text" name="wiki_page[title]" class="item_title" aria-label="Page Name:"/><a href="{origin}/api/v1{abs_ctx_url}/pages" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
+        r##"</select></div><div class="new" style="margin-top: 5px;">{wiki_page_name}<input type="text" name="wiki_page[title]" class="item_title" aria-label="{page_name}"/><a href="{origin}/api/v1{abs_ctx_url}/pages" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
     );
     let _ = write!(
         html,
-        r##"<div id="attachments_select" class="module_item_option"><div style="font-size: 0.8em;" id="file_select_label"><i class="icon-paperclip" aria-hidden="true"></i>Select the files you want to associate with this <span class="holder_type">module</span>, or add files by selecting &quot;Create File(s)&quot;.</div><div style="margin-top: 5px;"><div id="module_item_select_file"></div></div><div class="new" style="margin-top: 5px;"><table><tr><td>Files:</td><td style="width:100%;"><div id="module_attachment_upload_form"></div><div id="module_attachment_upload_progress" style="display: none"></div></td></tr><tr><td><a href="{abs_ctx_url}/files.text" style="display: none;" class="add_item_url">&nbsp;</a>Folder:</td><td><select name="attachment[folder_id]" id="attachment_folder_id">"##
+        r##"<div id="attachments_select" class="module_item_option"><div style="font-size: 0.8em;" id="file_select_label"><i class="icon-paperclip" aria-hidden="true"></i>{files_notice}</div><div style="margin-top: 5px;"><div id="module_item_select_file"></div></div><div class="new" style="margin-top: 5px;"><table><tr><td>{files}</td><td style="width:100%;"><div id="module_attachment_upload_form"></div><div id="module_attachment_upload_progress" style="display: none"></div></td></tr><tr><td><a href="{abs_ctx_url}/files.text" style="display: none;" class="add_item_url">&nbsp;</a>{folder}</td><td><select name="attachment[folder_id]" id="attachment_folder_id">"##
     );
     let mut sub_by_parent: HashMap<i64, Vec<&(i64, String, Option<i64>)>> = HashMap::new();
     for f in a.folders {
@@ -2551,15 +2661,13 @@ fn render_select_content_dialog_body(html: &mut String, a: &ClassicContentArgs<'
     }
     html.push_str("</select></td></tr></table></div></div>");
 
-    html.push_str(
-        r##"<div id="quizs_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-quiz"></i>Select the quiz you want to associate with this <span class="holder_type">module</span>, or add a new one by selecting &quot;Create Quiz&quot;.</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the quiz you want to associate, or add a new one by selecting &quot;Create Quiz&quot;." multiple>"##,
-    );
+    let _ = write!(html, r##"<div id="quizs_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-quiz"></i>{create_quiz_notice}</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="{quiz_select_label_create}" multiple>"##);
     if a.can_add_assignments {
-        html.push_str(r##"<option value="new">[ Create Quiz ]</option>"##);
+        let _ = write!(html, r##"<option value="new">{create_quiz_option}</option>"##);
     }
     for (id, title, qtype) in a.quizzes {
         let lbl = if a.quizzes_has_both && *qtype == "quiz" {
-            format!("{title} (classic)")
+            format!("{title} {classic_quiz_identifier}")
         } else {
             title.clone()
         };
@@ -2569,9 +2677,7 @@ fn render_select_content_dialog_body(html: &mut String, a: &ClassicContentArgs<'
             html_escape(&lbl)
         );
     }
-    html.push_str(
-        r##"</select></div><div class="new" style="margin-top: 5px;"><input type="hidden" name="quiz[quiz_type]" value="assignment" /><table>"##,
-    );
+    let _ = write!(html, r##"</select></div><div class="new" style="margin-top: 5px;"><input type="hidden" name="quiz[quiz_type]" value="assignment" /><table>"##);
     if a.new_quizzes_enabled && !a.new_quizzes_by_default {
         let row_style = if a.newquizzes_engine_selected.is_some() {
             "display: none;"
@@ -2585,28 +2691,22 @@ fn render_select_content_dialog_body(html: &mut String, a: &ClassicContentArgs<'
         };
         let _ = write!(
             html,
-            "<tr style=\"{row_style}\"><td>Quiz Engine:</td><td>\
+            "<tr style=\"{row_style}\"><td>{quiz_engine}</td><td>\
              <div class=\"ic-Radio\"><input type=\"radio\" name=\"quiz_engine_selection\" id=\"new_quizzes_radio\" value=\"assignment\"{checked_nq} />\
-             <label for=\"new_quizzes_radio\" class=\"ic-Label\">New Quizzes</label>\
-             <div class=\"radio-description\">Improved interface with ongoing updates</div></div>\
+             <label for=\"new_quizzes_radio\" class=\"ic-Label\">{nq}</label>\
+             <div class=\"radio-description\">{nq_description}</div></div>\
              <div class=\"ic-Radio\"><input type=\"radio\" name=\"quiz_engine_selection\" id=\"classic_quizzes_radio\" value=\"quiz\" />\
-             <label for=\"classic_quizzes_radio\" class=\"ic-Label\">Classic Quizzes</label>\
-             <div class=\"radio-description\">The original quizzes interface</div></div></td></tr>"
+             <label for=\"classic_quizzes_radio\" class=\"ic-Label\">{classic}</label>\
+             <div class=\"radio-description\">{classic_description}</div></div></td></tr>"
         );
     }
-    html.push_str(
-        r##"<tr><td>Quiz Name:</td><td><input type="text" name="quiz[title]" class="item_title" aria-label="Quiz Name:"/></td></tr>"##,
-    );
+    let _ = write!(html, r##"<tr><td>{quiz_name}</td><td><input type="text" name="quiz[title]" class="item_title" aria-label="{quiz_name}"/></td></tr>"##);
     if a.new_quizzes_enabled {
-        html.push_str(
-            r##"<tr id="quiz_type_selector_row" style="display: none;"><td style="vertical-align: top; text-align: left;">Quiz Type:</td><td><div id="quiz_type_selector_mount_point"></div></td></tr><tr id="anonymous_submission_selector_row" style="display: none;"><td style="vertical-align: top; text-align: left; width: 80px;">Anonymous Submission:</td><td><div id="anonymous_submission_selector_mount_point"></div></td></tr>"##,
-        );
+        let _ = write!(html, r##"<tr id="quiz_type_selector_row" style="display: none;"><td style="vertical-align: top; text-align: left;">{quiz_type}</td><td><div id="quiz_type_selector_mount_point"></div></td></tr><tr id="anonymous_submission_selector_row" style="display: none;"><td style="vertical-align: top; text-align: left; width: 80px;">{anonymous_submission}</td><td><div id="anonymous_submission_selector_mount_point"></div></td></tr>"##);
     }
-    html.push_str(
-        r##"<tr><td>Group:</td><td><select name="quiz[assignment_group_id]" aria-label="Group:">"##,
-    );
+    let _ = write!(html, r##"<tr><td>{quiz_group}</td><td><select name="quiz[assignment_group_id]" aria-label="{quiz_group}">"##);
     if a.asg_groups.is_empty() {
-        html.push_str(r##"<option value="">Assignments</option>"##);
+        let _ = write!(html, r##"<option value="">{assignments}</option>"##);
     } else {
         for (gid, gname) in a.asg_groups {
             let _ = write!(html, "<option value=\"{gid}\">{}</option>", html_escape(gname));
@@ -2621,11 +2721,9 @@ fn render_select_content_dialog_body(html: &mut String, a: &ClassicContentArgs<'
     for asg in a.asgs {
         asgs_by_group.entry(asg.2).or_default().push(asg);
     }
-    html.push_str(
-        r##"<div id="assignments_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-assignment"></i>Select the assignment you want to associate with this <span class="holder_type">module</span>, or add an assignment by selecting &quot;Create Assignment&quot;.</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the assignment you want to associate, or add an assignment by selecting &quot;Create Assignment&quot;." multiple>"##,
-    );
+    let _ = write!(html, r##"<div id="assignments_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-assignment"></i>{create_assignment_notice}</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="{assignment_item_select_label_create}" multiple>"##);
     if a.can_add_assignments {
-        html.push_str(r##"<option value="new">[ Create Assignment ]</option>"##);
+        let _ = write!(html, r##"<option value="new">{create_assignment_option}</option>"##);
     }
     for (gid, gname) in a.asg_groups {
         let _ = write!(html, "<optgroup label=\"{}\">", html_escape(gname));
@@ -2638,22 +2736,18 @@ fn render_select_content_dialog_body(html: &mut String, a: &ClassicContentArgs<'
     }
     let _ = write!(
         html,
-        r##"</select></div><div class="new" style="margin-top: 5px;">Assignment Name:<input type="text" name="assignment[title]" class="item_title" style="margin-bottom: 5px;" aria-label="Assignment Name:"/><a href="{abs_ctx_url}/assignments" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
+        r##"</select></div><div class="new" style="margin-top: 5px;">{wiki_page_namem}<input type="text" name="assignment[title]" class="item_title" style="margin-bottom: 5px;" aria-label="{assignment_name}"/><a href="{abs_ctx_url}/assignments" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
     );
 
-    html.push_str(
-        r##"<div id="discussion_topics_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-discussion"></i>Select the topic you want to associate with this <span class="holder_type">module</span>, or add a topic by selecting &quot;Create Topic&quot;.</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the topic you want to associate, or add a topic by selecting &quot;Create Topic&quot;." multiple><option value="new">[ Create Topic ]</option>"##,
-    );
+    let _ = write!(html, r##"<div id="discussion_topics_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-discussion"></i>{create_topic_notice}</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="{discussion_topic_select_label_create}" multiple><option value="new">{create_topic_option}</option>"##);
     for (did, dtitle) in a.discussions {
         let _ = write!(html, "<option value=\"{did}\">{}</option>", html_escape(dtitle));
     }
     let _ = write!(
         html,
-        r##"</select></div><div class="new" style="margin-top: 5px;">Topic Name:<input type="text" name="title" class="item_title" aria-label="Topic Name:" /><input type="hidden" name="published" value="false"/><a href="/api/v1{abs_ctx_url}/discussion_topics" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
+        r##"</select></div><div class="new" style="margin-top: 5px;">{topic_name}<input type="text" name="title" class="item_title" aria-label="{topic_name}" /><input type="hidden" name="published" value="false"/><a href="/api/v1{abs_ctx_url}/discussion_topics" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
     );
-    html.push_str(
-        r##"<div class="context_module_content">Indentation:<select name="content_tag[indent]" id="content_tag_indent" aria-label="Indentation:"><option value="0">Don&#39;t Indent</option><option value="1">Indent 1 Level</option><option value="2">Indent 2 levels</option><option value="3">Indent 3 levels</option></select></div><div class="button-container"><button type="button" class="cancel_button btn">Cancel</button><button type="button" class="add_item_button btn btn-primary">Add Item</button></div></div>"##,
-    );
+    let _ = write!(html, r##"<div class="context_module_content">{indentation}<select name="content_tag[indent]" id="content_tag_indent" aria-label="{indentation}">{indent_options}</select></div><div class="button-container"><button type="button" class="cancel_button btn">{cancel}</button><button type="button" class="add_item_button btn btn-primary">{add_item}</button></div></div>"##);
 }
 
 /// `_content_next`'s `#estimated_duration_edit` row for horizon courses.
@@ -2667,6 +2761,20 @@ const HORIZON_DURATION_ROW: &str = r##"<tr id="estimated_duration_edit"><td cols
             </script></td></tr>"##;
 
 fn render_edit_item_and_prereq_dialogs(html: &mut String, a: &ClassicContentArgs<'_>) {
+    let locale = a.fc.locale;
+    let indent_options = indent_options(locale, true);
+    let title = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "context_modules.content_next.labels.title", "Title", &[])));
+    let url = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "context_modules.content_next.labels.url", "URL", &[])));
+    let indent = html_escape(&crate::i18n::before_label(locale, &crate::i18n::t(locale, "context_modules.content_next.labels.indent", "Indent", &[])));
+    let new_tab = keyed(locale, "context_modules.content_next.labels.new_tab", "Load in a new tab");
+    let another_module = keyed(locale, "context_modules.content_next.prerequisites.another_module", "Another Module");
+    let select_prerequisite = keyed(locale, "context_modules.content_next.select_prerequisite", "Select the type of prerequisite. Students cannot see a module until all prerequisites are satisfied.");
+    let type_label = label(locale, "Select type of prerequisite");
+    let module_label = label(locale, "Select prerequite module");
+    let cancel = keyed(locale, "buttons.cancel", "Cancel");
+    let update = keyed(locale, "buttons.update", "Update");
+    let add_prerequisite = keyed(locale, "context_modules.content_next.headings.add_prerequisite", "Add Prerequisite to %{name}").replace("%{name}", r#"<span class="name">&nbsp;</span>"#);
+    let module_details = keyed(locale, "context_modules.content_next.module_details", "Modules are shown in sequential order, so only modules that are above %{name} can be set as prerequisites.").replace("%{name}", r#"<span class="name">&nbsp;</span>"#);
     let csrf_input = if a.include_csrf {
         format!(
             r##"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"##,
@@ -2678,10 +2786,10 @@ fn render_edit_item_and_prereq_dialogs(html: &mut String, a: &ClassicContentArgs
     let indent_or_duration = if a.fc.horizon_course {
         HORIZON_DURATION_ROW
     } else {
-        r##"<tr><td><label for="content_tag_indent_select">Indent:</label></td><td><select name="content_tag[indent]" id="content_tag_indent_select"><option value="0">Don&#39;t Indent</option><option value="1">Indent 1 Level</option><option value="2">Indent 2 Levels</option><option value="3">Indent 3 Levels</option></select></td></tr>"##
+        &format!(r##"<tr><td><label for="content_tag_indent_select">{indent}</label></td><td><select name="content_tag[indent]" id="content_tag_indent_select">{indent_options}</select></td></tr>"##)
     };
     let _ = write!(
         html,
-        r##"<div id="edit_item_dialog" style="display: none;"><form id="edit_item_form" style="margin: 20px 10px;" action="" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}<p tabindex="0"> </p><table class="formtable"><tr><td><label for="content_tag_title">Title:</label></td><td><input style="width: 200px;" type="text" name="content_tag[title]" id="content_tag_title" /></td></tr><tr class="external external_url"><td><label for="content_tag_url">URL:</label></td><td><input style="width: 200px;" type="text" name="content_tag[url]" id="content_tag_url" /></td></tr>{indent_or_duration}<tr class="external"><td colspan="2"><input name="content_tag[new_tab]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="content_tag[new_tab]" id="content_tag_new_tab" /><label for="content_tag_new_tab">Load in a new tab</label></td></tr><tr><td colspan="2"><div class="button-container"><button type="button" class="btn cancel_button">Cancel</button><button type="submit" class="btn btn-primary">Update</button></div></td></tr></table></form><form><table></table></form></div><div id="add_prerequisite_dialog" style="display: none;"><h3>Add Prerequisite to <span class="name">&nbsp;</span></h3><p style="display: none;">Select the type of prerequisite. Students cannot see a module until all prerequisites are satisfied.<div><label class="screenreader-only" for="prerequisite_type_select">Select type of prerequisite</label><select id="prerequisite_type_select" class="type" style="display: none;"><option value="module">Another Module</option></select></div></p><p class="module_details">Modules are shown in sequential order, so only modules that are above <span class="name">&nbsp;</span> can be set as prerequisites.<div><label class="screenreader-only" for="prerequisite_module_select">Select prerequite module</label><select id="prerequisite_module_select" class="module_id"></select></div></p></div>"##
+        r##"<div id="edit_item_dialog" style="display: none;"><form id="edit_item_form" style="margin: 20px 10px;" action="" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}<p tabindex="0"> </p><table class="formtable"><tr><td><label for="content_tag_title">{title}</label></td><td><input style="width: 200px;" type="text" name="content_tag[title]" id="content_tag_title" /></td></tr><tr class="external external_url"><td><label for="content_tag_url">{url}</label></td><td><input style="width: 200px;" type="text" name="content_tag[url]" id="content_tag_url" /></td></tr>{indent_or_duration}<tr class="external"><td colspan="2"><input name="content_tag[new_tab]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="content_tag[new_tab]" id="content_tag_new_tab" /><label for="content_tag_new_tab">{new_tab}</label></td></tr><tr><td colspan="2"><div class="button-container"><button type="button" class="btn cancel_button">{cancel}</button><button type="submit" class="btn btn-primary">{update}</button></div></td></tr></table></form><form><table></table></form></div><div id="add_prerequisite_dialog" style="display: none;"><h3>{add_prerequisite}</h3><p style="display: none;">{select_prerequisite}<div><label class="screenreader-only" for="prerequisite_type_select">{type_label}</label><select id="prerequisite_type_select" class="type" style="display: none;"><option value="module">{another_module}</option></select></div></p><p class="module_details">{module_details}<div><label class="screenreader-only" for="prerequisite_module_select">{module_label}</label><select id="prerequisite_module_select" class="module_id"></select></div></p></div>"##
     );
 }

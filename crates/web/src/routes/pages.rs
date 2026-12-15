@@ -8,7 +8,7 @@ pub(crate) use api_handlers::{duplicate_page_rows, unique_page_title};
 mod assignment_json;
 mod group_html;
 mod html;
-pub(crate) use html::{add_temporary_page_facts, temporary_course_page};
+pub(crate) use html::{add_temporary_page_facts, course_home_wiki_json, temporary_course_page};
 pub(crate) mod json;
 
 use axum::Router;

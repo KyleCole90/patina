@@ -1863,6 +1863,24 @@ pub async fn visible_stream_items_page(
     limit: i64,
     offset: i64,
 ) -> Result<(i64, Vec<StreamItemPageRow>), sqlx::Error> {
+    visible_stream_items_with_groups(pool, user_id, context, &[], only_active_courses, asset_types,
+        submission_filter, notif_categories, limit, offset).await
+}
+
+/// The course feed includes the viewer's groups in the same ordered,
+/// limited list as the course items.
+pub async fn visible_stream_items_with_groups(
+    pool: &PgPool,
+    user_id: i64,
+    context: Option<(&str, i64)>,
+    groups: &[i64],
+    only_active_courses: Option<&[i64]>,
+    asset_types: Option<&[String]>,
+    submission_filter: Option<SubmissionUser>,
+    notif_categories: Option<(&[String], bool)>,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<StreamItemPageRow>), sqlx::Error> {
     if let Some(cids) = only_active_courses
         && context.is_none()
         && cids.is_empty()
@@ -1873,7 +1891,7 @@ pub async fn visible_stream_items_page(
     let source = if notif_categories.is_some() {
         "public.stream_items".into()
     } else {
-        stream_source(pool, user_id, context, only_active_courses).await?
+        stream_source(pool, user_id, context.filter(|_| groups.is_empty()), only_active_courses).await?
     };
     // filtered_stream_item_ids only appends for a scalar Submission.
     if source != "public.stream_items" && asset_types.is_some()
@@ -1904,10 +1922,14 @@ pub async fn visible_stream_items_page(
     qb_rows.push(" AND sii.hidden = false");
 
     if let Some((ct, cid)) = context {
-        qb_count.push(" AND sii.context_type = ").push_bind(ct);
-        qb_count.push(" AND sii.context_id = ").push_bind(cid);
-        qb_rows.push(" AND sii.context_type = ").push_bind(ct);
-        qb_rows.push(" AND sii.context_id = ").push_bind(cid);
+        for query in [&mut qb_count, &mut qb_rows] {
+            query.push(" AND ((sii.context_type = ").push_bind(ct);
+            query.push(" AND sii.context_id = ").push_bind(cid).push(")");
+            if !groups.is_empty() {
+                query.push(" OR (sii.context_type = 'Group' AND sii.context_id = ANY(").push_bind(groups).push("))");
+            }
+            query.push(")");
+        }
     } else if let Some(cids) = only_active_courses {
         qb_count.push(" AND sii.context_type = 'Course' AND sii.context_id = ANY(").push_bind(cids).push(")");
         qb_rows.push(" AND sii.context_type = 'Course' AND sii.context_id = ANY(").push_bind(cids).push(")");
