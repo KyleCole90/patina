@@ -347,7 +347,20 @@ async fn set_custom_color_action(call: Call, id_raw: String, asset_string: Strin
     }
     let canonical_asset = format!("{prefix}_{ctx_id}");
 
-    let hex_raw = call.params.get("hexcode");
+    // Regexp#=~ accepts nil, but raises on a non-string JSON value.
+    let hex_raw = match call.params.value("hexcode") {
+        None | Some(api::Param::Null) => None,
+        Some(api::Param::Str(value)) => Some(value.as_str()),
+        Some(other) => {
+            let class = match other {
+                api::Param::Bool(true) => "true",
+                api::Param::Bool(false) => "false",
+                api::Param::Hash(_) => "ActionController::Parameters",
+                _ => other.ruby_class(),
+            };
+            return Err(Fallback::raised("TypeError", format!("no implicit conversion of {class} into String")));
+        }
+    };
     let Some(hex_str) = hex_raw.filter(|s| valid_hexcode(s)) else {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,

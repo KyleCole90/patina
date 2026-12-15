@@ -93,7 +93,7 @@ pub(crate) fn receiver(p: &crate::api::Param) -> &'static str {
         Param::Bool(true) => "true",
         Param::Bool(false) => "false",
         Param::Str(_) => "an instance of String",
-        Param::Num(n) if n.contains(['.', 'e', 'E']) => "an instance of Float",
+        Param::Num(n) if super::params::is_float(n) => "an instance of Float",
         Param::Num(_) => "an instance of Integer",
         Param::List(_) => "an instance of Array",
         Param::Hash(_) => "an instance of ActionController::Parameters",

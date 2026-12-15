@@ -105,7 +105,7 @@ pub(crate) fn ruby_parse(body: &[u8]) -> Result<serde_json::Value, crate::after_
         Ok(parsed) if parsed.too_deep => {
             Err(RubyError { class: "SystemStackError", message: "stack level too deep".into() })
         }
-        Ok(parsed) => Ok(parsed.value),
+        Ok(parsed) => Ok(parsed.value.to_json()),
         Err(e) => Err(RubyError { class: e.class, message: e.message }),
     }
 }

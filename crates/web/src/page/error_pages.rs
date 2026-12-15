@@ -189,6 +189,37 @@ pub async fn exception_page(
     raised_page(app, parts, body, raise, path_parameters, false, None).await
 }
 
+/// ShowExceptions dispatches the first overflowing parameter walk to
+/// GET /500, retaining the original action and params in the report.
+pub(crate) async fn stack_overflow(app: AppState, mut parts: Parts, body: Bytes) -> Response {
+    use crate::api::error_report::{OriginalRequestPath, OriginalRoute, route_path_parameters};
+    let route = route_path_parameters(&parts);
+    let rc = parts.extensions.get::<crate::request_context::RequestContext>().cloned();
+    let writes = parts.extensions.get::<crate::session_sync::UserIdSlot>().cloned();
+    if let Some(rc) = &rc {
+        rc.store_request_meta(parts.method.as_str(), parts.uri.path());
+    }
+    let meta_headers = rc.as_ref().map(|rc| rc.meta()).unwrap_or_default();
+    parts.extensions.insert(OriginalRoute(route));
+    parts.extensions.insert(OriginalRequestPath(parts.uri.path().into()));
+    parts.method = axum::http::Method::GET;
+    parts.uri = axum::http::Uri::from_static("/500");
+    let raise = crate::after_write::PageRaise {
+        class: "SystemStackError".into(),
+        message: "stack level too deep".into(),
+        meta_headers,
+        team: "unknown".into(),
+        in_context: false,
+    };
+    let at = ErrorAt { before_format: true, ..Default::default() };
+    let mut response = raised_page(app, parts, body, raise, &[], false, Some(at)).await;
+    // ShowExceptions runs outside the cookie/session middleware.
+    if let Some(rc) = rc { rc.forget_session_id(); }
+    if let Some(writes) = writes { writes.forget(); }
+    response.headers_mut().remove(header::SET_COOKIE);
+    response
+}
+
 /// [`crate::api::Fallback::RAISED`]: the 500 Rails answers for the exception
 /// the handler noted, `rescue_action_in_api`'s on /api/, else the page's.
 /// `context_to_rails`: when true and the route has a context, load that
@@ -304,7 +335,8 @@ async fn render_raised_page(
         crate::api::error_report::inspect_body(h("content-type").as_deref(), body).unwrap_or_else(|| "{}".into());
     let before_format = error_at.is_some_and(|a| a.before_format);
     // a registered path extension (`.atom`) decides the format before Accept
-    let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
+    let json_request = parts2.extensions.get::<crate::api::error_report::OriginalRoute>().is_some()
+        || !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
     if xhr || is_text {
         // `render_xhr_exception`: the report's id in a JSON body
         let routed = crate::api::error_report::route_path_parameters(&parts2);

@@ -17,6 +17,9 @@ use crate::ctx::Ctx;
 #[derive(Clone)]
 pub(crate) struct OriginalRequestPath(pub String);
 
+#[derive(Clone)]
+pub(crate) struct OriginalRoute(pub Vec<(String, String)>);
+
 /// What the handler knows about the exception and the route.
 pub struct Raised<'a> {
     /// `exception.class.name` (the `category` column).
@@ -213,43 +216,26 @@ pub fn inspect_body(content_type: Option<&str>, body: &[u8]) -> Option<String> {
 /// `LoggingFilter.filter_params(params).inspect` for a JSON body: Rails'
 /// JSON params parser, which puts a non-object body under `_json`.
 pub fn inspect_json(body: &[u8]) -> String {
-    use serde_json::Value;
-    fn float(f: f64) -> String {
-        let sci = format!("{f:e}");
-        let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-        let exp: i32 = exp.parse().unwrap_or(0);
-        if (-4..16).contains(&exp) {
-            let plain = format!("{f}");
-            if plain.contains('.') { plain } else { format!("{plain}.0") }
-        } else {
-            let mant = if mant.contains('.') { mant.to_string() } else { format!("{mant}.0") };
-            format!("{mant}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
-        }
-    }
-    fn render(v: &Value) -> String {
+    use super::Param;
+    fn render(v: &Param) -> String {
         match v {
-            Value::Null => "nil".into(),
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) if n.is_f64() => float(n.as_f64().unwrap_or_default()),
-            Value::Number(n) => n.to_string(),
-            Value::String(s) => ruby_str(s),
-            // `NoNilParamEncoder` (`perform_deep_munge`) compacts every array
-            Value::Array(a) => format!("[{}]", a.iter().filter(|v| !v.is_null()).map(render).collect::<Vec<_>>().join(", ")),
-            Value::Object(o) => {
-                let items: Vec<String> = o
-                    .iter()
-                    .map(|(k, v)| {
-                        let v = if FILTERED.contains(&k.to_ascii_lowercase().as_str()) { ruby_str("[FILTERED]") } else { render(v) };
-                        format!("{} => {v}", ruby_str(k))
-                    })
-                    .collect();
+            Param::Null => "nil".into(),
+            Param::Bool(b) => b.to_string(),
+            Param::Num(n) => super::params::ruby_num_to_s(n),
+            Param::Str(s) => ruby_str(s),
+            Param::List(a) => format!("[{}]", a.iter().filter(|v| !matches!(v, Param::Null)).map(render).collect::<Vec<_>>().join(", ")),
+            Param::Hash(o) => {
+                let items: Vec<String> = o.iter().map(|(k, v)| {
+                    let v = if FILTERED.contains(&k.to_ascii_lowercase().as_str()) { ruby_str("[FILTERED]") } else { render(v) };
+                    format!("{} => {v}", ruby_str(k))
+                }).collect();
                 format!("{{{}}}", items.join(", "))
             }
         }
     }
-    match serde_json::from_slice::<Value>(body) {
-        Ok(v @ Value::Object(_)) => render(&v),
-        Ok(v) => render(&serde_json::json!({ "_json": v })),
+    match super::oj::parse(body) {
+        Ok(p) if matches!(p.value, Param::Hash(_)) => render(&p.value),
+        Ok(p) => format!("{{\"_json\" => {}}}", render(&p.value)),
         Err(_) => "{}".into(),
     }
 }
@@ -751,6 +737,9 @@ mod tests {
 /// default first; a `.json` suffix elsewhere comes last. Empty when no
 /// route matches.
 pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
+    if let Some(original) = parts.extensions.get::<OriginalRoute>() {
+        return original.0.clone();
+    }
     // the suite's routes, then the full list (a tie keeps the first)
     static TABLES: [&str; 2] = [
         include_str!("../../../../docs/route-actions.tsv"),

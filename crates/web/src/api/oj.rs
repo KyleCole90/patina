@@ -3,20 +3,19 @@
 //! `ext/oj/parse.c`, compat callbacks, `allow_invalid`, no depth limit.
 //! Errors carry Oj's words, key path, line and column, and the source.
 
-use serde_json::{Map, Number, Value};
+use super::Param;
+use indexmap::IndexMap;
+use serde_json::Number;
 
 /// A parse that succeeded, with what serde_json can't hold.
 pub(crate) struct Parsed {
-    pub value: Value,
+    pub value: Param,
     /// A string (or key) whose bytes aren't UTF-8; Rails'
     /// `check_param_encoding` raises on it.
     pub invalid_utf8: bool,
-    /// A number Ruby holds as a Bignum, `Infinity` or `NaN`.
-    pub unrepresentable: bool,
-    /// Nested to within [`STACK_MARGIN`] of where Rails' parameter
-    /// recursions overflow Ruby's stack. Past that Rails answers from
-    /// whichever handler the overflow lands in (a failsafe 500, with an
-    /// `ErrorReport` in a narrow band), so the request is Rails' to answer.
+    /// Whether the parameter walk overflowed inside ShowExceptions'
+    /// rescue window, before even its failsafe would overflow.
+    pub report_overflow: bool,
     pub too_deep: bool,
 }
 
@@ -63,8 +62,8 @@ impl Next {
 const MAX_DEPTH: usize = 1100;
 
 enum Container {
-    Array(Vec<Value>),
-    Hash(Map<String, Value>),
+    Array(Vec<Param>),
+    Hash(IndexMap<String, Param>),
 }
 
 struct Frame {
@@ -94,7 +93,7 @@ impl Frame {
 
 /// A finished value and its stack cost.
 struct Item {
-    value: Value,
+    value: Param,
     cost: u32,
 }
 
@@ -107,8 +106,7 @@ const ARRAY_COST: u32 = 36;
 const HASH_COST: u32 = 50;
 const SCALAR_COST: u32 = 36;
 const STACK_BUDGET: u32 = 37_040;
-/// Two hash levels of slack for the fit.
-const STACK_MARGIN: u32 = 100;
+
 
 struct Parser<'a> {
     json: &'a [u8],
@@ -117,7 +115,6 @@ struct Parser<'a> {
     result: Option<Item>,
     err: Option<String>,
     invalid_utf8: bool,
-    unrepresentable: bool,
 }
 
 /// Why [`Parser::parse2`] stopped early.
@@ -133,10 +130,10 @@ pub(crate) fn parse(json: &[u8]) -> Result<Parsed, ParseError> {
     if json.is_empty() {
         return Err(ParseError::json("An empty string is not a valid JSON string.".into()));
     }
-    let mut p = Parser { json, cur: 0, stack: Vec::new(), result: None, err: None, invalid_utf8: false, unrepresentable: false };
+    let mut p = Parser { json, cur: 0, stack: Vec::new(), result: None, err: None, invalid_utf8: false };
     let raised = match p.parse2() {
         Err(Stop::TooDeep) => {
-            return Ok(Parsed { value: Value::Null, invalid_utf8: false, unrepresentable: false, too_deep: true });
+            return Ok(Parsed { value: Param::Null, invalid_utf8: false, report_overflow: false, too_deep: true });
         }
         Err(Stop::Raised(class, message)) => Some((class, message)),
         Ok(()) => None,
@@ -161,15 +158,15 @@ pub(crate) fn parse(json: &[u8]) -> Result<Parsed, ParseError> {
     }
     let item = p.result.expect("a value without an error");
     let root_cost = match &item.value {
-        Value::Object(_) => item.cost - HASH_COST,
+        Param::Hash(_) => item.cost - HASH_COST,
         // `{ _json: data }`
         _ => item.cost,
     };
     Ok(Parsed {
         value: item.value,
         invalid_utf8: p.invalid_utf8,
-        unrepresentable: p.unrepresentable,
-        too_deep: root_cost > STACK_BUDGET - STACK_MARGIN,
+        report_overflow: root_cost > STACK_BUDGET && root_cost <= STACK_BUDGET + ARRAY_COST,
+        too_deep: root_cost > STACK_BUDGET,
     })
 }
 
@@ -244,7 +241,7 @@ impl Parser<'_> {
             let c = self.at(self.cur);
             self.cur += 1;
             match c {
-                b'{' => self.push(Container::Hash(Map::new()), Next::HashNew)?,
+                b'{' => self.push(Container::Hash(IndexMap::new()), Next::HashNew)?,
                 b'}' => self.hash_end(),
                 b':' => self.colon(),
                 b'[' => self.push(Container::Array(Vec::new()), Next::ArrayNew)?,
@@ -260,11 +257,11 @@ impl Parser<'_> {
                     self.read_num()?;
                 }
                 b'I' | b'N' => self.err_at(911, "unexpected character"),
-                b't' => self.read_word(b"rue", Value::Bool(true), 118, "expected true"),
-                b'f' => self.read_word(b"alse", Value::Bool(false), 126, "expected false"),
+                b't' => self.read_word(b"rue", Param::Bool(true), 118, "expected true"),
+                b'f' => self.read_word(b"alse", Param::Bool(false), 126, "expected false"),
                 b'n' => {
                     if self.at(self.cur) == b'u' {
-                        self.read_word(b"ull", Value::Null, 110, "expected null");
+                        self.read_word(b"ull", Param::Null, 110, "expected null");
                     } else {
                         self.cur -= 1;
                         self.read_num()?;
@@ -322,7 +319,7 @@ impl Parser<'_> {
         }
     }
 
-    fn read_word(&mut self, rest: &[u8], v: Value, line: u32, what: &str) {
+    fn read_word(&mut self, rest: &[u8], v: Param, line: u32, what: &str) {
         // `'r' == *pi->cur++ && ...` stops advancing at the first mismatch
         for &want in rest {
             let got = self.at(self.cur);
@@ -341,7 +338,7 @@ impl Parser<'_> {
         }
         if self.result.is_none() {
             // `stack.head->val` now holds a value: no "Empty input"
-            self.result = Some(Item { value: Value::Null, cost: 0 });
+            self.result = Some(Item { value: Param::Null, cost: 0 });
         }
         self.stack.push(Frame::new(val, next));
         Ok(())
@@ -403,7 +400,7 @@ impl Parser<'_> {
             return;
         }
         let Container::Array(v) = frame.val else { unreachable!("array state on a hash") };
-        let value = Value::Array(v);
+        let value = Param::List(v);
         self.add_value(Item { value, cost: ARRAY_COST.saturating_add(frame.cost) });
     }
 
@@ -419,7 +416,7 @@ impl Parser<'_> {
         }
         let frame = self.stack.pop().expect("peeked");
         let Container::Hash(m) = frame.val else { unreachable!("hash state on an array") };
-        let value = Value::Object(m);
+        let value = Param::Hash(m);
         self.add_value(Item { value, cost: HASH_COST.saturating_add(frame.cost) });
     }
 
@@ -498,12 +495,12 @@ impl Parser<'_> {
         }
     }
 
-    fn text(&mut self, bytes: Vec<u8>) -> Value {
+    fn text(&mut self, bytes: Vec<u8>) -> Param {
         match String::from_utf8(bytes) {
-            Ok(s) => Value::String(s),
+            Ok(s) => Param::Str(s),
             Err(e) => {
                 self.invalid_utf8 = true;
-                Value::String(String::from_utf8_lossy(e.as_bytes()).into_owned())
+                Param::Str(String::from_utf8_lossy(e.as_bytes()).into_owned())
             }
         }
     }
@@ -659,39 +656,28 @@ impl Parser<'_> {
             }
         }
         let text = std::str::from_utf8(&self.json[str_start..self.cur]).expect("ASCII number");
-        let value = if nan {
-            self.unrepresentable = true;
-            Value::Null
+        // Keep the spelling of arbitrary-width integers. Rails treats
+        // nonfinite floats as numbers until JSON encoding turns them into nil.
+        let number = if nan {
+            "NaN".to_owned()
         } else if !decimal && !has_exp {
-            // a fixnum: leading zeros are gone, `-` alone is 0
             let digits = text.trim_start_matches('-').trim_start_matches('0');
-            let signed = if neg && !digits.is_empty() { format!("-{digits}") } else { digits.to_string() };
-            if digits.is_empty() {
-                Value::Number(0.into())
-            } else if let Ok(i) = signed.parse::<i64>() {
-                Value::Number(i.into())
-            } else if let Ok(u) = signed.parse::<u64>() {
-                Value::Number(u.into())
-            } else {
-                self.unrepresentable = true;
-                Value::Null
-            }
+            if digits.is_empty() { "0".into() } else if neg { format!("-{digits}") } else { digits.into() }
         } else {
-            // `strtod` (or BigDecimal#to_f) must take the whole text
-            let raised = if big {
-                Stop::Raised("Oj::ParseError", "Invalid value for BigDecimal()".into())
-            } else {
-                Stop::Raised("JSON::ParserError", "Invalid float".into())
+            let Some(d) = strtod_whole(text) else {
+                return Err(if big {
+                    Stop::Raised("Oj::ParseError", "Invalid value for BigDecimal()".into())
+                } else {
+                    Stop::Raised("JSON::ParserError", "Invalid float".into())
+                });
             };
-            let Some(d) = strtod_whole(text) else { return Err(raised) };
             match Number::from_f64(d) {
-                Some(n) => Value::Number(n),
-                None => {
-                    self.unrepresentable = true;
-                    Value::Null
-                }
+                Some(n) => n.to_string(),
+                None if neg => "-Infinity".into(),
+                None => "Infinity".into(),
             }
         };
+        let value = Param::Num(number);
         self.add_value_at(Item { value, cost: SCALAR_COST }, 762);
         Ok(())
     }
@@ -732,6 +718,7 @@ fn lossy(bytes: Vec<u8>) -> String {
 mod tests {
     use super::*;
     use base64::Engine;
+    use serde_json::Value;
 
     /// Rails' answers for scripts/w25-api-users/oj_corpus.rb's inputs.
     #[test]
@@ -758,13 +745,8 @@ mod tests {
                 (Ok(p), None) => {
                     let want: serde_json::Value = serde_json::from_str(row["ok"].as_str().unwrap()).unwrap();
                     assert!(!p.invalid_utf8, "{shown:?}");
-                    if p.unrepresentable {
-                        // Bignum past u64, Infinity or NaN (`to_json` gives null)
-                        let text = serde_json::to_string(&want).unwrap();
-                        assert!(text.contains("null") || text.len() > 19, "{shown:?}");
-                    } else {
-                        assert!(same(&p.value, &want), "{shown:?}: {} vs {want}", p.value);
-                    }
+                    let got = p.value.to_json();
+                    assert!(same(&got, &want), "{shown:?}: {got} vs {want}");
                 }
                 (got, want) => panic!("{shown:?}: got {:?}, want {want:?}", got.map(|p| p.value).map_err(|e| e.message)),
             }
@@ -793,7 +775,7 @@ mod tests {
     }
 
     /// The deepest shapes slot 13's Rails took before `SystemStackError`
-    /// (scripts/w25-api-users/oj_probe.py): Rust serves to three levels short.
+    /// (scripts/w25-api-users/oj_probe.py): the root is free.
     #[test]
     fn rails_stack_depths() {
         let deep = |b: Vec<u8>| parse(&b).ok().unwrap().too_deep;
@@ -812,12 +794,12 @@ mod tests {
             ("{\"a\":[", "1", "]}", 430),
             ("{\"a\":[", "{}", "]}", 430),
         ] {
-            assert!(!deep(nest(open, leaf, close, ok - 3)), "{open}{leaf} x{}", ok - 3);
+            assert!(!deep(nest(open, leaf, close, ok)), "{open}{leaf} x{}", ok);
             assert!(deep(nest(open, leaf, close, ok + 1)), "{open}{leaf} x{}", ok + 1);
         }
         for (leaf, ok) in [("1", 1027), ("{}", 1027)] {
             let body = |n: usize| format!("{{\"a\":{}{leaf}{}}}", "[".repeat(n), "]".repeat(n)).into_bytes();
-            assert!(!deep(body(ok - 3)) && deep(body(ok + 1)), "object root, arrays, {leaf}");
+            assert!(!deep(body(ok)) && deep(body(ok + 1)), "object root, arrays, {leaf}");
         }
         // far past the stack, the parse stops: the request is Rails'
         assert!(deep(nest("[", "x", "]", 50_000)));

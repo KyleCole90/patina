@@ -100,49 +100,64 @@ pub async fn english(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<(), 
         Context::None => crumb,
         _ => infer(ctx, context).await?,
     };
-    if locale != "en" {
+    // Anonymous refusals are translated after the action by anonymous_401.
+    if ctx.login.is_some() && locale != "en" {
         return Err(super::Fallback("locale other than English"));
     }
     Ok(())
 }
 
-/// `render_json_unauthorized`'s 401 to a logged-out request, in its
-/// locale. Whether `get_context` ran before the refusal decides if the
-/// path's context counts, so where that context would change the locale
-/// the request goes to Rails (nobody is logged in: no write came before).
+/// ApplicationController requires a user before context loading. Public
+/// actions skip that filter, then check permissions with a context. This
+/// includes the HorizonMode public read actions on private courses.
 pub async fn anonymous_401(
     ctx: &crate::ctx::Ctx,
-    path: &str,
+    parts: &axum::http::request::Parts,
     res: axum::response::Response,
 ) -> Result<axum::response::Response, super::Fallback> {
-    use crate::page::locale::{context_not_by_id, context_rows};
     if res.status() != axum::http::StatusCode::UNAUTHORIZED || ctx.login.is_some() {
         return Ok(res);
     }
-    let crumb = infer(ctx, Context::None).await?;
-    let with_context = if context_not_by_id(path) {
-        // a context Rust doesn't look up here; English answers as before
-        (crumb == "en").then(|| crumb.clone())
+    let path = parts.uri.path();
+    let method = if parts.method == axum::http::Method::HEAD { "GET" } else { parts.method.as_str() };
+    let public = matches!(crate::route_actions::find(method, path), Some(
+        ("assignments_api" | "context_modules_api" | "wiki_pages_api", "index" | "show")
+        | ("courses", "api_settings" | "permissions" | "locks")
+        | ("assignment_groups", "index")
+        | ("files", "api_index" | "api_show" | "public_url" | "images")
+        | ("folders", "api_index" | "show" | "resolve_path")
+        | ("content_exports_api", "index" | "show" | "create")
+    ));
+    let (course, account) = if public {
+        // Resolve non-numeric ids through the same api_find as get_context.
+        let raw = path.strip_prefix("/api/v1/").unwrap_or(path);
+        let resolved;
+        let path = if crate::page::locale::context_not_by_id(path)
+            && let Some((kind, rest)) = raw.split_once('/')
+            && let Some((id, _)) = rest.split_once('/')
+        {
+            let id = match kind {
+                "courses" => super::find::course_id_in(ctx, id).await?,
+                "accounts" => super::find::account_id(ctx, id).await?,
+                "groups" => super::find::group_id(ctx, id).await?,
+                _ => None,
+            };
+            resolved = id.map(|id| format!("/{kind}/{id}")).unwrap_or_default();
+            &resolved
+        } else {
+            path
+        };
+        crate::page::locale::context_rows(ctx, path).await?
     } else {
-        match context_rows(ctx, path).await? {
-            (Some((l, a)), _) => Some(infer(ctx, Context::Course(l.as_deref(), a)).await?),
-            (None, Some(a)) => Some(infer(ctx, Context::Account(a)).await?),
-            (None, None) => Some(crumb.clone()),
-        }
+        (None, None)
     };
-    if with_context.as_deref() != Some(crumb.as_str()) {
-        return Err(super::Fallback("401 under a context with its own locale"));
-    }
-    localized(res, Some(&crumb)).await
-}
-
-/// Only a successful answer is free of translated text: error messages
-/// (`render_unauthorized_action`, not found, validation) are translated.
-pub fn untranslated(res: axum::response::Response, wins: bool) -> Result<axum::response::Response, super::Fallback> {
-    if wins && !res.status().is_success() {
-        return Err(super::Fallback("course locale"));
-    }
-    Ok(res)
+    let context = match (&course, account) {
+        (Some((locale, id)), _) => Context::Course(locale.as_deref(), *id),
+        (None, Some(id)) => Context::Account(id),
+        _ => Context::None,
+    };
+    let locale = infer(ctx, context).await?;
+    localized(res, Some(&locale)).await
 }
 
 /// The course's locale when it wins `infer_locale` ([`course_locale_wins`])
@@ -163,7 +178,7 @@ pub async fn course_locale_for(call: &super::Call, raw_course: &str) -> Result<O
     Ok(locale)
 }
 
-/// [`untranslated`] that answers the errors whose text it can translate:
+/// Translate standard API refusals in the selected locale:
 /// `render_json_unauthorized`'s 401 and 403 (`lib.auth.*`), and the 404's
 /// untranslated `The specified resource does not exist.`. Any other error
 /// in a locale other than English goes to Rails.
@@ -238,6 +253,11 @@ pub async fn settled_locale(
     call: &super::Call,
     course: Option<(Option<&str>, i64)>,
 ) -> Result<Option<String>, super::Fallback> {
+    // Without a user the controller's refusal runs before get_context.
+    // Defer the translation to anonymous_401, which knows the action.
+    if call.ctx.login.is_none() {
+        return Ok(None);
+    }
     let available = |l: Option<&str>| l.filter(|l| AVAILABLE.contains(l)).map(str::to_string);
     if let Some((locale, _)) = course
         && let Some(l) = available(locale)

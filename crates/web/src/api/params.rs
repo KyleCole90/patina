@@ -26,6 +26,10 @@ pub enum Param {
     Hash(Hash),
 }
 
+pub(crate) fn is_float(number: &str) -> bool {
+    number.contains(['.', 'e', 'E']) || matches!(number, "NaN" | "Infinity" | "-Infinity")
+}
+
 impl Param {
     /// `value.to_s` for a scalar; `None` for nil, a list or a hash.
     pub fn text(&self) -> Option<&str> {
@@ -43,7 +47,7 @@ impl Param {
             Param::Str(_) => "String",
             Param::Bool(true) => "TrueClass",
             Param::Bool(false) => "FalseClass",
-            Param::Num(s) if s.contains(['.', 'e', 'E']) => "Float",
+            Param::Num(s) if is_float(s) => "Float",
             Param::Num(_) => "Integer",
             Param::List(_) => "Array",
             Param::Hash(_) => "Hash",
@@ -117,13 +121,13 @@ impl Param {
         }
     }
 
-    /// A JSON value as Rails' `params` holds it: `nil`s dropped from arrays.
     /// The param as JSON (a form string stays a string), to re-run as another
     /// endpoint's JSON body.
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::Value;
         match self {
             Param::Str(s) => Value::String(s.clone()),
+            Param::Num(n) if matches!(n.as_str(), "Infinity" | "-Infinity" | "NaN") => Value::Null,
             Param::Num(n) => serde_json::from_str(n).unwrap_or_else(|_| Value::String(n.clone())),
             Param::Bool(b) => Value::Bool(*b),
             Param::Null => Value::Null,
@@ -183,9 +187,8 @@ impl Params {
         self.under(tree, ok)
     }
 
-    /// Adds a `multipart/form-data` body of text fields, as Rack's
-    /// multipart parser does. `None` for a body Rust doesn't model: a file
-    /// or typed part, a name needing unescaping, or bytes that aren't UTF-8.
+    /// Adds text fields, leaving file contents to upload handlers.
+    /// Invalid framing or invalid UTF-8 in a text field raises before dispatch.
     pub fn with_multipart(self, content_type: &str, body: &[u8]) -> Option<Params> {
         Some(self.with_fields(&multipart_fields(content_type, body)?))
     }
@@ -195,6 +198,26 @@ impl Params {
         let mut tree = Hash::new();
         let ok = rack_parse(&mut tree, 0, pairs.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))));
         self.under(tree, ok)
+    }
+
+    /// ActionDispatch wraps non-object JSON and compacts nils in arrays.
+    pub(super) fn with_parsed_json(self, mut value: Param) -> Params {
+        fn compact(v: &mut Param) {
+            match v {
+                Param::List(items) => {
+                    items.retain(|v| !matches!(v, Param::Null));
+                    items.iter_mut().for_each(compact);
+                }
+                Param::Hash(map) => map.values_mut().for_each(compact),
+                _ => {}
+            }
+        }
+        compact(&mut value);
+        let tree = match value {
+            Param::Hash(map) => map,
+            v => Hash::from_iter([("_json".to_string(), v)]),
+        };
+        self.under(tree, true)
     }
 
     /// Adds a JSON object body.
@@ -340,67 +363,89 @@ fn segments(name: &str) -> Option<Vec<&str>> {
 /// `Rack::Multipart.multipart_part_limit`.
 const MULTIPART_PART_LIMIT: usize = 128;
 
-/// The text fields of a `multipart/form-data` body, in order.
+/// The text fields of a multipart body. Upload handlers read file bytes
+/// separately via `split_upload`; binary parts must never be decoded as text.
 pub(super) fn multipart_fields(content_type: &str, body: &[u8]) -> Option<Vec<(String, String)>> {
-    let boundary = content_type.split(';').skip(1).find_map(|p| {
-        let (k, v) = p.trim().split_once('=')?;
-        k.trim().eq_ignore_ascii_case("boundary").then(|| v.trim().trim_matches('"').to_string())
-    })?;
-    if boundary.is_empty() {
+    let Some(boundary) = crate::file_store::extract_boundary(content_type) else {
+        return Some(Vec::new());
+    };
+    if boundary.is_empty() || boundary.len() > 70 {
         return None;
     }
-    let body = std::str::from_utf8(body).ok()?;
     let delim = format!("--{boundary}");
-    let mut rest = body.strip_prefix(&delim)?;
-    let mut out = Vec::new();
-    loop {
-        if rest.starts_with("--") {
-            return Some(out);
-        }
-        rest = rest.strip_prefix("\r\n")?;
-        let end = rest.find(&format!("\r\n{delim}"))?;
-        let (part, next) = (&rest[..end], &rest[end + 2 + delim.len()..]);
-        rest = next;
-        let (head, value) = part.split_once("\r\n\r\n")?;
-        let mut name = None;
-        for line in head.split("\r\n") {
-            let (h, v) = line.split_once(':')?;
-            // Rack also exposes each multipart/related part as a field
-            // named by Content-ID to the exception reporter.
-            if content_type.starts_with("multipart/related") {
-                if h.trim().eq_ignore_ascii_case("content-id") {
-                    name = Some(v.trim().to_string());
-                }
-                continue;
-            }
-            if !h.trim().eq_ignore_ascii_case("content-disposition") {
-                return None;
-            }
-            let mut params = v.split(';').map(str::trim);
-            if !params.next()?.eq_ignore_ascii_case("form-data") {
-                return None;
-            }
-            for p in params {
-                let (k, v) = p.split_once('=')?;
-                if !k.eq_ignore_ascii_case("name") {
-                    return None;
-                }
-                let v = v.strip_prefix('"')?.strip_suffix('"')?;
-                if v.contains(['"', '%', '\\']) {
-                    return None;
-                }
-                name = Some(v.to_string());
-            }
-        }
-        let name = name?;
-        if name.is_empty() {
-            return None;
-        }
-        out.push((name, value.to_string()));
-        if out.len() > MULTIPART_PART_LIMIT {
-            return None;
-        }
+    let marker = format!("\r\n{delim}");
+    let first = body.windows(delim.len()).position(|w| w == delim.as_bytes())?;
+    if first > 16 * 1024 {
+        return None;
     }
+    let mut rest = &body[first + delim.len()..];
+    let mut out = Vec::new();
+    let mut files = 0;
+    let mut parts = 0;
+    while !rest.starts_with(b"--") {
+        parts += 1;
+        if parts >= 4096 {
+            return None;
+        }
+        rest = rest.strip_prefix(b"\r\n")?;
+        let end = rest.windows(marker.len() + 2).position(|w| {
+            w.starts_with(marker.as_bytes()) && matches!(&w[marker.len()..], b"\r\n" | b"--")
+        })?;
+        let part = &rest[..end];
+        rest = &rest[end + marker.len()..];
+        let header_end = part.windows(4).position(|w| w == b"\r\n\r\n")?;
+        if header_end > 64 * 1024 {
+            return None;
+        }
+        let head = std::str::from_utf8(&part[..header_end]).ok()?;
+        let header = |key: &str| head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(key).then(|| value.trim())
+        });
+        let mut name = None;
+        let mut filename = None;
+        if let Some(disposition) = header("content-disposition").filter(|s| s.len() <= 1536) {
+            let mut params = disposition.split_once(';')?.1;
+            for _ in 0..16 {
+                let Some((key, raw)) = params.split_once('=') else { break };
+                let mut value = String::new();
+                if let Some(quoted) = raw.strip_prefix('"') {
+                    let mut chars = quoted.chars();
+                    while let Some(c) = chars.next() {
+                        match c {
+                            '"' => break,
+                            '\\' => value.push(chars.next()?),
+                            _ => value.push(c),
+                        }
+                    }
+                    params = chars.as_str().strip_prefix(';').unwrap_or("");
+                } else {
+                    let (v, tail) = raw.split_once(';').unwrap_or((raw, ""));
+                    value.push_str(v.trim_end());
+                    params = tail;
+                }
+                match key.trim_start() {
+                    "name" => name = Some(value),
+                    "filename" | "filename*" => filename = Some(value),
+                    _ => {}
+                }
+            }
+        } else {
+            name = header("content-id").map(str::to_owned);
+        }
+        if filename.is_some() {
+            files += 1;
+            if files >= MULTIPART_PART_LIMIT {
+                return None;
+            }
+            continue;
+        }
+        let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
+            format!("{}[]", header("content-type").unwrap_or("text/plain"))
+        });
+        out.push((name, std::str::from_utf8(&part[header_end + 4..]).ok()?.to_owned()));
+    }
+    Some(out)
 }
 
 /// The pairs Rack counts: `split(/& */)` pieces, trailing empties dropped.
@@ -574,7 +619,13 @@ mod tests {
         assert_eq!(p.get("_method"), Some("PUT"));
         assert_eq!(p.tree.get("item"), Some(&Param::Hash([("title".to_string(), Param::Str("a\r\nb".into()))].into_iter().collect())));
         let file = "------X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n------X--\r\n";
-        assert!(Params::from_query("").with_multipart(ct, file.as_bytes()).is_none());
+        let mut mixed = file.replace("------X--", "------X\r\nContent-Disposition: form-data; name=title\r\nContent-Type: text/plain\r\n\r\nok\r\n------X--").into_bytes();
+        let pos = mixed.windows(4).position(|w| w == b"hi\r\n").unwrap();
+        mixed[pos] = 0xff;
+        let params = Params::from_query("").with_multipart(ct, &mixed).unwrap();
+        assert_eq!(params.get("title"), Some("ok"));
+        assert_eq!(params.get("f"), None);
+        assert!(Params::from_query("").with_multipart(ct, &mixed[..pos]).is_none());
     }
 
     use super::*;

@@ -49,61 +49,62 @@ impl Call {
     }
 }
 
-/// The handler met a case the port doesn't cover. Rails answers it instead.
-#[derive(Clone, Debug)]
+/// A controller exit. The named constants below are handled locally by
+/// the rescue dispatcher. Other reasons still require the Rails upstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fallback(pub &'static str);
 
 impl Fallback {
     /// An error after the handler already wrote rows. Proxying would make
     /// Rails redo those writes, so `proxy::forward_parts` answers 500
     /// instead, as Rails does when the same statement raises.
-    pub const AFTER_WRITE: Fallback = Fallback("error after a write");
+    pub const AFTER_WRITE: Self = Self("error after a write");
 
     /// `RecordNotFound` before any write: [`crate::proxy::forward_parts`]
     /// renders Rails' 404 itself (`page::error_pages::rescue`).
-    pub const NOT_FOUND: Fallback = Fallback("RecordNotFound");
+    pub const NOT_FOUND: Self = Self("RecordNotFound");
 
     /// `render_unauthorized_action` before any write, rendered like
     /// [`Fallback::NOT_FOUND`].
-    pub const UNAUTHORIZED: Fallback = Fallback("render_unauthorized_action");
+    pub const UNAUTHORIZED: Self = Self("render_unauthorized_action");
 
     /// `Folio::InvalidPage` (a `page` param that isn't a positive number):
     /// Rails' 404, rendered like [`Fallback::NOT_FOUND`] but with the API's
     /// generic `not_found` body.
-    pub const INVALID_PAGE: Fallback = Fallback("Folio::InvalidPage");
+    pub const INVALID_PAGE: Self = Self("Folio::InvalidPage");
 
     /// `require_user`'s `redirect_to_login` before any write: the login
     /// redirect (with its warning flash) for HTML, `render_json_unauthorized`
     /// for JSON, rendered like [`Fallback::NOT_FOUND`].
-    pub const LOGIN_REQUIRED: Fallback = Fallback("redirect_to_login");
+    pub const LOGIN_REQUIRED: Self = Self("redirect_to_login");
 
     /// A request no Rails route matches (`ActionController::RoutingError`
     /// through `ExceptionsApp`), such as a `POST` whose `_method` override
     /// is missing: the router's 404 page, before any controller runs.
-    pub const NO_ROUTE: Fallback = Fallback("ActionController::RoutingError");
+    pub const NO_ROUTE: Self = Self("ActionController::RoutingError");
 
     /// `respond_to` with no block for the request's format
     /// (`ActionController::UnknownFormat`, or `MissingExactTemplate` for an
     /// action with no HTML view) before any write: Rails' 406 page, rendered
     /// like [`Fallback::NOT_FOUND`].
-    pub const UNKNOWN_FORMAT: Fallback = Fallback("ActionController::UnknownFormat");
+    pub const UNKNOWN_FORMAT: Self = Self("ActionController::UnknownFormat");
 
     /// `params.require` on a missing or blank param
     /// (`ActionController::ParameterMissing`) before any write: no
     /// `ErrorReport`, and Rails' 400 page, rendered like
     /// [`Fallback::UNKNOWN_FORMAT`] (`render_xhr_exception` for an XHR).
-    pub const PARAMETER_MISSING: Fallback = Fallback("ActionController::ParameterMissing");
+    pub const PARAMETER_MISSING: Self = Self("ActionController::ParameterMissing");
 
     /// `ActiveRecord::RecordInvalid` raised before any write outside the
     /// API: no `ErrorReport`, and Rails' 422 page (the unreported
     /// `500_message`), rendered like [`Fallback::UNKNOWN_FORMAT`]
     /// (`render_xhr_exception` for an XHR).
-    pub const RECORD_INVALID: Fallback = Fallback("ActiveRecord::RecordInvalid");
+    pub const RECORD_INVALID: Self = Self("ActiveRecord::RecordInvalid");
 
     /// `require_registered_user` refusing a user who isn't registered, on an
     /// HTML request: `shared/registration_incomplete` with a 401, rendered
     /// like [`Fallback::NOT_FOUND`].
-    pub const REGISTRATION_INCOMPLETE: Fallback = Fallback("render registration_incomplete");
+    pub const REGISTRATION_INCOMPLETE: Self = Self("render registration_incomplete");
 
     /// [`Fallback::PARAMETER_MISSING`] in `at`'s context.
     pub fn parameter_missing_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
@@ -120,12 +121,12 @@ impl Fallback {
     /// `ActionController::InvalidAuthenticityToken` raised by the handler
     /// itself (a failed nonce check) before any write: the login wrappers
     /// answer Rails' AUT page (`page::error_pages::invalid_authenticity`).
-    pub const INVALID_AUTHENTICITY: Fallback = Fallback("CSRF token");
+    pub const INVALID_AUTHENTICITY: Self = Self("CSRF token");
 
     /// A `POST` that `Rack::MethodOverride` turns into another verb before
     /// routing, which this handler doesn't serve: [`method_override`]
     /// routes it again as that verb.
-    pub const METHOD_OVERRIDE: Fallback = Fallback("POST with an unhandled _method");
+    pub const METHOD_OVERRIDE: Self = Self("POST with an unhandled _method");
 
     /// A `POST` this route doesn't take: [`method_override`] reads
     /// `Rack::MethodOverride`'s verb from the request itself (`_method` or
@@ -136,7 +137,7 @@ impl Fallback {
 
     /// `render status: :not_found, template: "shared/errors/404_message"`
     /// before any write: the 404 page in the action's layout, crumbs kept.
-    pub const NOT_FOUND_MESSAGE: Fallback = Fallback("render 404_message");
+    pub const NOT_FOUND_MESSAGE: Self = Self("render 404_message");
 
     /// [`Fallback::NOT_FOUND_MESSAGE`] in `at`'s context, under its tab and crumb.
     pub fn not_found_message_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
@@ -167,10 +168,10 @@ impl Fallback {
     }
 
     /// Rails raises here before any write ([`Fallback::raised`]).
-    pub const RAISED: Fallback = Fallback("raised before a write");
+    pub const RAISED: Self = Self("raised before a write");
 
     /// A Rust page template failed to render ([`Fallback::template_error`]).
-    pub const TEMPLATE_ERROR: Fallback = Fallback("page template error");
+    pub const TEMPLATE_ERROR: Self = Self("page template error");
 
     /// An exception Rails raises on the same input, before any write:
     /// `rescue_action_in_public`'s `ErrorReport` and 500, answered by Rust
@@ -223,7 +224,7 @@ impl crate::after_write::RubyError {
         use crate::api::params::Param;
         let on = match receiver {
             Param::Str(_) => "an instance of String",
-            Param::Num(n) if n.contains(['.', 'e', 'E']) => "an instance of Float",
+            Param::Num(n) if params::is_float(n) => "an instance of Float",
             Param::Num(_) => "an instance of Integer",
             Param::Bool(true) => "true",
             Param::Bool(false) => "false",
@@ -238,8 +239,10 @@ impl crate::after_write::RubyError {
 impl From<CtxError> for Fallback {
     fn from(e: CtxError) -> Fallback {
         match e {
-            CtxError::Unsupported(what) => Fallback(what),
-            _ => Fallback("ctx error"),
+            CtxError::Db(error) => raised::db_err(error),
+            CtxError::Unauthorized { .. } | CtxError::ScopeRefused { .. } => Self::UNAUTHORIZED,
+            CtxError::VoidedSession => Self::LOGIN_REQUIRED,
+            CtxError::Unsupported(what) => Self(what),
         }
     }
 }
@@ -355,7 +358,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, BodyKind::Form, true, None, handler).await
+    run(app, req, true, None, handler).await
 }
 
 /// [`serve`] for a handler that also takes an `application/json` body. Rails
@@ -367,7 +370,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, BodyKind::Json, true, None, handler).await
+    run(app, req, true, None, handler).await
 }
 
 /// [`serve_json`] for an action that also takes a JSON body that isn't an
@@ -377,7 +380,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, BodyKind::JsonAny, true, None, handler).await
+    run(app, req, true, None, handler).await
 }
 
 /// [`serve_json`] for controllers whose Rails `protect_from_forgery except:`
@@ -387,7 +390,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, BodyKind::Json, false, None, handler).await
+    run(app, req, false, None, handler).await
 }
 
 /// [`serve_json`] for an action that reads one uploaded file as
@@ -422,9 +425,9 @@ where
     let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     match split_upload(ct, &bytes, &field) {
         Some((text, file)) => {
-            run(app, Request::from_parts(parts, Body::from(text)), BodyKind::Json, true, Some(bytes), move |c| handler(c, Some(file))).await
+            run(app, Request::from_parts(parts, Body::from(text)), true, Some(bytes), move |c| handler(c, Some(file))).await
         }
-        None => run(app, Request::from_parts(parts, Body::from(bytes)), BodyKind::Json, true, None, move |c| handler(c, None)).await,
+        None => run(app, Request::from_parts(parts, Body::from(bytes)), true, None, move |c| handler(c, None)).await,
     }
 }
 
@@ -457,7 +460,7 @@ where
             || ct.starts_with("application/json") => (Body::from(bytes.clone()), None),
         None => (Body::empty(), None),
     };
-    run(app, Request::from_parts(parts, form), BodyKind::JsonAny, true, Some(bytes.clone()), move |call| {
+    run(app, Request::from_parts(parts, form), true, Some(bytes.clone()), move |call| {
         handler(call, bytes, file)
     }).await
 }
@@ -487,21 +490,9 @@ fn split_upload(ct: &str, body: &[u8], field: &dyn Fn(&str) -> bool) -> Option<(
     Some((text, file))
 }
 
-/// Which request bodies [`run`] reads into `params`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BodyKind {
-    /// Forms only.
-    Form,
-    /// Forms and a JSON object.
-    Json,
-    /// Forms and any JSON value (a non-object under `_json`).
-    JsonAny,
-}
-
 async fn run<F, Fut>(
     app: AppState,
     req: Request,
-    json: BodyKind,
     check_csrf: bool,
     original: Option<axum::body::Bytes>,
     handler: F,
@@ -516,14 +507,16 @@ where
     let Ok(bytes) = to_bytes(body, limit).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
-    let params = match parse_params(&parts, &bytes, json) {
+    let params = match parse_params(&parts, &bytes) {
         Ok(mut p) => {
             p.rack_override = parts.extensions.get::<Rerouted>().is_none()
                 && rack_method_override(&parts, original.as_ref().unwrap_or(&bytes))
                     .is_some_and(|v| v != axum::http::Method::POST);
             Ok(p)
         }
-        Err(BodyFault::Unported(f)) => Err(f),
+        Err(BodyFault::StackOverflow) => {
+            return crate::page::error_pages::stack_overflow(app, parts, bytes).await;
+        }
         Err(BodyFault::ParseError(message)) => return parse_error(&app, parts, message).await,
         Err(BodyFault::Failsafe) => return failsafe(),
     };
@@ -564,8 +557,13 @@ where
                                 } else if let Some(res) = session_from_token(&c, &parts).await {
                                     res
                                 } else {
+                                    // write-safety-reset: a token session returned above. A login refusal precedes action writes.
                                     match (handler(c).await, anonymous) {
-                                        (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, parts.uri.path(), res).await,
+                                        (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, &parts, res).await,
+                                        (Err(Fallback::LOGIN_REQUIRED), Some(ctx)) if parts.uri.path().starts_with("/api/") => {
+                                            let res = ApiError::Unauthenticated.render(Encoding::from_headers(&parts.headers));
+                                            locale::anonymous_401(&ctx, &parts, res).await
+                                        }
                                         (other, _) => other,
                                     }
                                 }
@@ -574,23 +572,17 @@ where
                             Err(f) => Err(f),
                         }
                     }
-                    Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
+                    Err(e @ CtxError::Unsupported(_)) => Err(e.into()),
                     Err(e) => return e.into_response(),
                 }
             }
         }
         Err(f) => Err(f),
     };
-    // `InvalidAuthenticityToken` outside the API: the `AUT` answer
-    let outcome = match outcome {
-        Err(Fallback("CSRF token")) => {
-            return crate::page::error_pages::invalid_authenticity(app, parts, bytes).await;
-        }
-        other => other,
-    };
     match outcome {
         Ok(res) => finish_committed(&app, parts, original.unwrap_or(bytes), res).await,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), why).await,
+        Err(Fallback::INVALID_AUTHENTICITY) => crate::page::error_pages::invalid_authenticity(app, parts, bytes).await,
+        Err(exit) => proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), exit.0).await,
     }
 }
 
@@ -632,7 +624,7 @@ pub(crate) async fn finish_committed(
 
 /// Why [`parse_params`] stopped.
 enum BodyFault {
-    Unported(Fallback),
+    StackOverflow,
     /// `ActionDispatch::Http::Parameters::ParseError` with this message.
     ParseError(String),
     /// Rack raised in a middleware that reads `params`, before Rails'
@@ -667,7 +659,7 @@ const JSON_MEDIA: [&str; 5] = [
     "application/vnd.ims.lis.v1.score+json",
 ];
 
-fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, BodyFault> {
+fn parse_params(parts: &Parts, body: &[u8]) -> Result<Params, BodyFault> {
     let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
     let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     // `request.content_mime_type` and Rack's `media_type`
@@ -681,18 +673,7 @@ fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Bo
             Some("application/x-www-form-urlencoded") => params = params.with_form(body),
             Some("multipart/form-data" | "multipart/related" | "multipart/mixed") => {
                 let ct = content_type.unwrap_or("");
-                params = match params.with_multipart(ct, body) {
-                    Some(p) => p,
-                    // Rack's parser hits EOF looking for the first boundary
-                    None if crate::file_store::extract_boundary(ct).is_some_and(|b| {
-                        let delim = format!("--{b}");
-                        !body.windows(delim.len()).any(|w| w == delim.as_bytes())
-                    }) =>
-                    {
-                        return Err(BodyFault::Failsafe)
-                    }
-                    None => return Err(BodyFault::Unported(Fallback("multipart part Rust doesn't model"))),
-                };
+                params = params.with_multipart(ct, body).ok_or(BodyFault::Failsafe)?;
             }
             // no parameter parser reads any other body
             _ => {}
@@ -708,40 +689,15 @@ fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Bo
             let detail = format!("Error occurred while parsing request parameters caused by {}", e.message);
             BodyFault::ParseError(format!("{detail} caused by {detail}"))
         })?;
-        if parsed.too_deep {
-            return Err(BodyFault::Unported(Fallback("JSON nested to Ruby's stack limit")));
+        if parsed.report_overflow {
+            return Err(BodyFault::StackOverflow);
         }
-        // `check_param_encoding` raises in middleware
-        if parsed.invalid_utf8 {
+        if parsed.too_deep || parsed.invalid_utf8 {
             return Err(BodyFault::Failsafe);
         }
-        if parsed.unrepresentable {
-            return Err(BodyFault::Unported(Fallback("JSON number past 64 bits, Infinity or NaN")));
-        }
-        let data = parsed.value;
-        // a form-only handler reads params as a form gives them; a JSON
-        // number or boolean is a type no form makes
-        if json == BodyKind::Form && !form_shaped(&data) {
-            return Err(BodyFault::Unported(Fallback("JSON number or boolean to a form handler")));
-        }
-        params = match data {
-            serde_json::Value::Object(map) => params.with_json(map),
-            other => params.with_json(serde_json::Map::from_iter([("_json".to_string(), other)])),
-        };
+        params = params.with_parsed_json(parsed.value);
     }
     Ok(params)
-}
-
-/// Whether `params` from this JSON could have come from a form: strings and
-/// nils under named keys, in hashes and lists of non-lists.
-fn form_shaped(v: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match v {
-        Value::String(_) | Value::Null => true,
-        Value::Object(m) => m.iter().all(|(k, v)| !k.is_empty() && form_shaped(v)),
-        Value::Array(a) => a.iter().all(|v| !v.is_array() && form_shaped(v)),
-        Value::Bool(_) | Value::Number(_) => false,
-    }
 }
 
 /// `ActionDispatch::Http::Parameters::ParseError` through `ExceptionsApp`:
@@ -749,7 +705,7 @@ fn form_shaped(v: &serde_json::Value) -> bool {
 async fn parse_error(app: &AppState, parts: Parts, message: String) -> Response {
     let clock = crate::ctx::request_clock(app, &parts.headers);
     let pool = app.db.default_pool();
-    if let Err(Fallback(why)) = crate::api::error_report::capture_at(
+    if let Err(error) = crate::api::error_report::capture_at(
         pool,
         clock.now_naive(),
         &parts,
@@ -761,7 +717,7 @@ async fn parse_error(app: &AppState, parts: Parts, message: String) -> Response 
     )
     .await
     {
-        return proxy::forward_parts(app, parts, Body::empty(), why).await;
+        return proxy::forward_parts(app, parts, Body::empty(), error.0).await;
     }
     // `load_user` ran first and set the `_csrf_token` cookie
     crate::ctx::request_csrf_token(&parts);
@@ -776,7 +732,7 @@ pub(crate) fn verify_authenticity_token(ctx: &Ctx, params: &Params, header: Opti
     if [params.get("authenticity_token"), header].iter().any(|t| ctx.csrf.accepts(*t)) {
         Ok(())
     } else {
-        Err(Fallback("CSRF token"))
+        Err(Fallback::INVALID_AUTHENTICITY)
     }
 }
 
