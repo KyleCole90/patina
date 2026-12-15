@@ -2090,6 +2090,14 @@ pub(crate) struct AssignmentMsg {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AssignmentNote {
     Created,
+    /// The broadcast asset is the reply-to-topic checkpoint. Its email
+    /// links to the parent and displays both checkpoint dates.
+    CheckpointsCreated {
+        parent_id: i64,
+        topic_due: Option<chrono::NaiveDateTime>,
+        entry_due: Option<chrono::NaiveDateTime>,
+        replies: i32,
+    },
     Changed,
     DueDateChanged,
     /// `AssignmentOverride`'s `assignment_due_date_override_changed` to admins
@@ -2100,6 +2108,7 @@ impl AssignmentNote {
     fn name(self) -> &'static str {
         match self {
             Self::Created => "Assignment Created",
+            Self::CheckpointsCreated { .. } => "Checkpoints Created",
             Self::Changed => "Assignment Changed",
             Self::DueDateChanged => "Assignment Due Date Changed",
             Self::OverrideDueDateChanged => "Assignment Due Date Override Changed",
@@ -2353,17 +2362,22 @@ fn assignment_message(
     locale: &str,
     now: chrono::NaiveDateTime,
 ) -> (Rendered, String, String) {
-    let link = format!("{base}/courses/{}/assignments/{}", a.course_id, a.assignment_id);
-    let due = a.due_at.map(|d| {
+    let link_id = match note {
+        AssignmentNote::CheckpointsCreated { parent_id, .. } => parent_id,
+        _ => a.assignment_id,
+    };
+    let link = format!("{base}/courses/{}/assignments/{link_id}", a.course_id);
+    let format_date = |d| {
         if locale == "en" {
             canvas_serializers::locked_for::datetime_string_event(zone.utc_to_local(d), zone.utc_to_local(now))
         } else {
             crate::i18n::datetime_string_event(locale, zone.utc_to_local(d), zone.utc_to_local(now))
         }
-    });
+    };
+    let due = a.due_at.map(format_date);
     let title = &a.title;
     let (subject, sum_subject, body, inner, footer_text, summary) = match note {
-        AssignmentNote::Created => {
+        AssignmentNote::Created | AssignmentNote::CheckpointsCreated { .. } => {
             let due_text = match &due {
                 Some(d) => crate::i18n::t_inferred(
                     locale,
@@ -2382,28 +2396,54 @@ fn assignment_message(
                 "Assignment Created - %{assignment_name}, %{course_name}",
                 &[("assignment_name", title), ("course_name", course)],
             );
+            let checkpoints = matches!(note, AssignmentNote::CheckpointsCreated { .. });
             let click_label = crate::i18n::before_label(
                 locale,
                 &crate::i18n::t(
                     locale,
-                    "messages.assignment_created.email.labels.click_to_see_assignment",
+                    if checkpoints {
+                        "messages.checkpoints_created.email.labels.click_to_see_assignment"
+                    } else {
+                        "messages.assignment_created.email.labels.click_to_see_assignment"
+                    },
                     "Click here to view the assignment",
                     &[],
                 ),
             );
             let view_txt = crate::i18n::t_inferred(locale, "View the assignment", &[]);
+            let (plain, html) = if let AssignmentNote::CheckpointsCreated { topic_due, entry_due, replies, .. } = note {
+                let date = |at: Option<chrono::NaiveDateTime>| at.map(format_date)
+                    .unwrap_or_else(|| crate::i18n::t_inferred(locale, "No Due Date", &[]));
+                let topic = crate::i18n::t_inferred(
+                    locale, "due: reply to topic: %{assignment_due_date_time}",
+                    &[("assignment_due_date_time", &date(topic_due))],
+                );
+                let entry = crate::i18n::t_inferred(
+                    locale, "additional replies (%{reply_to_entry_required_count}): %{assignment_due_date_time}",
+                    &[("reply_to_entry_required_count", &replies.to_string()), ("assignment_due_date_time", &date(entry_due))],
+                );
+                (
+                    format!("{topic}\n    {entry}\n"),
+                    format!("{}<br />\n  &nbsp;&nbsp;&nbsp;&nbsp;{}", html_escape(&topic), html_escape(&entry)),
+                )
+            } else {
+                (format!("\n{due_text}"), html_escape(&due_text).to_string())
+            };
+            let body = format!("\n{sentence}\n\n{title}\n\n\n{plain}\n{click_label}\n{link}\n");
+            let summary = if checkpoints { body.clone() } else { format!("\n\n\n{due_text}\n") };
+            let hr = if checkpoints { ASSIGNMENT_HR.replace("\n    ", "\n  ") } else { ASSIGNMENT_HR.to_string() };
             (
                 subj.clone(),
                 subj,
-                format!("\n{sentence}\n\n{title}\n\n\n\n{due_text}\n{click_label}\n{link}\n"),
+                body,
                 format!(
-                    "\n<p>{}</p>\n\n{ASSIGNMENT_HR}\n\n<p style=\"font-weight: bold;\">{}</p>\n\n\n<p>\n  {}\n</p>\n",
+                    "\n<p>{}</p>\n\n{hr}\n\n<p style=\"font-weight: bold;\">{}</p>\n\n\n<p>\n  {}\n</p>\n",
                     html_escape(&sentence),
                     html_escape(title),
-                    html_escape(&due_text)
+                    html
                 ),
                 view_txt,
-                format!("\n\n\n{due_text}\n"),
+                summary,
             )
         }
         AssignmentNote::Changed => {
