@@ -132,7 +132,8 @@ async fn plan_link(pool: &PgPool, asg_id: i64, attrs: Option<&Param>) -> Result<
     }
     let Some(link) = rows::primary_link(pool, asg_id).await? else {
         // `primary_resource_link` is nil: Rails raises NoMethodError
-        return Err(PlanError::Fb(Fallback("assignment update 1.3 without a primary resource link")));
+        let method = if custom.is_some() { "custom" } else { "update!" };
+        return Err(PlanError::Fb(Fallback::nil_method(method)));
     };
     // `custom` is assigned only when it differs; AR saves only changed columns
     let stored: Option<Value> = link.custom.as_deref().and_then(|t| serde_json::from_str(t).ok());
