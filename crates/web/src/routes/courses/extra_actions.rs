@@ -1059,10 +1059,7 @@ async fn course_copy_post_action(
         }
     }
     let truthy = |k: &str| shift.iter().any(|(key, v)| key == k && matches!(v, RubyValue::Str(t) if param_truthy(t)));
-    if truthy("shift_dates") && truthy("remove_dates") {
-        // `valid_date_shift_options` fails the save
-        return Err(Fallback("copy_course shift and remove dates"));
-    }
+    let invalid_shift = truthy("shift_dates") && truthy("remove_dates");
     let date_shift = (truthy("shift_dates") || truthy("remove_dates")).then(|| {
         RubyValue::HashWithIndifferentAccess(shift.iter().map(|(k, v)| (RubyValue::Str(k.clone()), v.clone())).collect())
     });
@@ -1249,6 +1246,17 @@ async fn course_copy_post_action(
     }
 
     let selective = call.params.get("selective_import").is_some_and(param_truthy);
+    // `save` fails validation after creating the course and teacher.
+    // Only the non-selective branch queues the unsaved migration (save!).
+    if invalid_shift {
+        if !selective {
+            crate::after_write::note_committed_page(&call.ctx);
+            crate::after_write::note_error_at(ErrorAt::new("Course", course.id, None));
+            // write-safety: the page rescue renders the 422 locally.
+            return Err(Fallback::RECORD_INVALID);
+        }
+        return Ok(crate::redirect::found(&format!("{}/courses/{new_course_id}/content_migrations", call.origin)));
+    }
     // `initiated_source:` goes in with `build`, before the other settings
     let mut ms_entries = vec![
         (RubyValue::Str("initiated_source".into()), RubyValue::Symbol("manual".into())),
@@ -1693,11 +1701,6 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
     } else {
         resolve_user_list(call, &course).await?
     };
-    let new_addresses = list.as_ref().map_or(0, |l| l.addresses.iter().filter(|a| a.user_id.is_none()).count());
-    // a new user's enrollment can only be planned after the user is created
-    if new_addresses > 0 && estore::enrollment_notifications_exist(pool).await? {
-        return Err(Fallback("enroll_users invitation notifications for new users"));
-    }
     if let Some(list) = &list {
         ids.extend(create_user_list_users(call, course.root_account_id, list, kind).await?);
     }
@@ -1772,7 +1775,7 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
                 re_send: false,
             };
             let mut b = crate::notifications_enrollment::EnrollmentBroadcast::default();
-            b.plan(&call.ctx, &save).await?;
+            b.plan(&call.ctx, &save).await.map_err(Fallback::after_write)?;
             if !b.is_empty() {
                 broadcasts.insert(u.id, b);
             }
@@ -2083,6 +2086,14 @@ async fn ensure_default_section(call: &Call, course_id: i64) -> Result<estore::S
 // Student view / test student / enrollment_invitation
 // ============================================================================
 
+async fn student_view_role(pool: &canvas_db::PgPool, course: &cdb::CourseFull) -> Result<i64, Fallback> {
+    cdb::built_in_role_id(pool, "StudentEnrollment", course.root_account_id).await?.ok_or_else(|| {
+        crate::after_write::note_context("Course", course.id);
+        crate::after_write::note_error_at(ErrorAt::new("Course", course.id, None));
+        Fallback::nil_method("id")
+    })
+}
+
 pub(crate) async fn ensure_test_student(
     call: &Call,
     course: &cdb::CourseFull,
@@ -2096,14 +2107,8 @@ pub(crate) async fn ensure_test_student(
         }
         // write-safety-reset: the sync above runs only for an existing student
         None => {
-            let Some(enc_key) = call.ctx.app.encryption_keys.first() else {
-                return Err(Fallback("create test student"));
-            };
-            let Some(sv_role_id) =
-                cdb::built_in_role_id(pool, "StudentEnrollment", course.root_account_id).await?
-            else {
-                return Err(Fallback("create test student role missing"));
-            };
+            let enc_key = call.ctx.app.encryption_keys.current();
+            let sv_role_id = student_view_role(pool, course).await?;
             let active_secs = sdb::active_section_ids_scan_order(pool, course.id).await?;
             let u_uuid = random_uuid();
             let lti_id = random_uuid();
@@ -2145,33 +2150,57 @@ pub(crate) async fn ensure_test_student(
 async fn sync_test_student_enrollments(call: &Call, course: &cdb::CourseFull, fake: i64) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let Some(sv_role_id) = cdb::built_in_role_id(pool, "StudentEnrollment", course.root_account_id).await? else {
-        return Err(Fallback("create test student role missing"));
-    };
+    let sv_role_id = student_view_role(pool, course).await?;
     let secs = sdb::active_section_ids_scan_order(pool, course.id).await?;
-    let Some(mut missing) = sdb::test_student_missing_sections(pool, course.id, fake, sv_role_id, &secs).await? else {
-        return Err(Fallback("courses#student_view sync multi-section test student"));
-    };
+    let mut missing = Vec::new();
+    let mut reused = Vec::new();
+    for &sec in &secs {
+        match cdb::enroll_user_reusable(pool, course.id, sec, fake, "StudentViewEnrollment", sv_role_id).await? {
+            None => missing.push(sec),
+            Some(e) if e.course_id != course.id || e.workflow_state != "active"
+                || e.limit_privileges_to_course_section || e.has_reset_fields => reused.push(e),
+            _ => {}
+        }
+    }
     if secs.is_empty() {
         // no active section: `default_section` makes one
         let mut conn = pool.acquire().await?;
         let name = course.name.as_deref().unwrap_or("");
         missing.push(cdb::find_or_create_default_section(&mut conn, course.id, course.root_account_id, name, now).await?);
     }
-    if missing.is_empty() {
+    if missing.is_empty() && reused.is_empty() {
         return Ok(());
     }
     let uuids: Vec<String> = missing.iter().map(|_| random_uuid()).collect();
     let uuid_refs: Vec<&str> = uuids.iter().map(String::as_str).collect();
+    let crow = estore::course_by_id(pool, course.id).await?.ok_or(Fallback::NOT_FOUND)?;
     let mut tx = pool.begin().await?;
+    let states = estore::enrollment_states_for_display(pool, &reused.iter().map(|e| e.id).collect::<Vec<_>>()).await?;
     let new_ids =
         sdb::insert_test_student_enrollments(&mut tx, fake, course.id, course.root_account_id, sv_role_id, &missing, &uuid_refs, now)
             .await?;
-    // the fake student's user row is touched with its new enrollments
-    estore::touch_user(&mut tx, fake, now).await?;
+    for e in &reused {
+        estore::update_enrollment_reused(
+            &mut tx, e.id, course.id, e.course_section_id, "active", false,
+            None, None, None, None, None, e.workflow_state == "deleted", now,
+        ).await?;
+        if e.has_sis_pseudonym {
+            cdb::clear_enrollment_sis_pseudonym(&mut tx, e.id).await?;
+        }
+        if !states.iter().any(|(id, state, _)| *id == e.id && state == "active") {
+            estore::upsert_enrollment_state(&mut tx, e.id, course.root_account_id, "active", None, None, false, now).await?;
+        }
+    }
+    if !new_ids.is_empty() {
+        estore::touch_user(&mut tx, fake, now).await?;
+    }
     tx.commit().await?;
     // each new enrollment's save callbacks, its due date recompute suspended
-    let crow = estore::course_by_id(pool, course.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+    for e in reused {
+        crate::routes::enrollments::callbacks::after_enrollment_saved_opts(
+            pool, &crow, e.id, Some(&e.workflow_state), false, now,
+        ).await.map_err(Fallback::after_write)?;
+    }
     for id in new_ids {
         crate::routes::enrollments::callbacks::after_enrollment_saved_opts(pool, &crow, id, None, false, now)
             .await
@@ -2335,7 +2364,6 @@ async fn reset_test_student_action(
     };
     // `@context.student_view_student`: this course's test student, which
     // need not be the one masqueraded as
-    let fake = cdb::existing_test_student_id(pool, course.id).await?;
     // `authorized_action(@context, @real_current_user, :use_student_view)`
     let scope = GroupScope {
         users: vec![UserId(real)],
@@ -2350,41 +2378,28 @@ async fn reset_test_student_action(
     if !allowed {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
     }
-    let Some(fake) = fake else {
-        return Err(Fallback("courses#reset_test_student makes a test student"));
-    };
-    if estore::active_sections_for_course(pool, course.id).await?.len() != 1 {
-        return Err(Fallback("courses#student_view sync multi-section test student"));
-    }
-    if let Some(why) = cdb::reset_test_student_blocker(pool, fake).await? {
-        tracing::info!(why, "reset_test_student cascade");
-        return Err(Fallback("courses#reset_test_student cascade destroy"));
-    }
+    let fake = ensure_test_student(&call, &course).await?;
     let cookie_key = &call.ctx.app.cookie_key;
-    if call.ctx.app.encryption_keys.first().is_none()
-        || cdb::built_in_role_id(pool, "StudentEnrollment", course.root_account_id).await?.is_none()
-    {
-        return Err(Fallback("create test student"));
-    }
-
     let now = call.ctx.clock.now_naive();
-    let pseudonym_id = cdb::reset_test_student_destroy(pool, fake, now).await?;
+    let pseudonym_ids = cdb::reset_test_student_destroy(pool, fake, now).await?;
     // `Pseudonym#audit_log_update` (no performing user here)
     if canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await?.as_deref() != Some("true") {
         let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
-        canvas_db::auth_rows::insert_pseudonym_audit(
-            pool,
-            pseudonym_id,
-            course.root_account_id,
-            0,
-            "deleted",
-            &hostname,
-            &std::process::id().to_string(),
-            &random_uuid_v4(),
-            None,
-            now,
-        )
-        .await?;
+        for pseudonym_id in pseudonym_ids {
+            canvas_db::auth_rows::insert_pseudonym_audit(
+                pool,
+                pseudonym_id,
+                course.root_account_id,
+                0,
+                "deleted",
+                &hostname,
+                &std::process::id().to_string(),
+                &random_uuid_v4(),
+                None,
+                now,
+            )
+            .await?;
+        }
     }
     // `enter_student_view` with a new test student, after the notice
     let new_fake = ensure_test_student(&call, &course)

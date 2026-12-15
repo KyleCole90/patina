@@ -545,7 +545,7 @@ async fn run_course_update(
     let mut new_syllabus: Option<String> = None;
     let mut syllabus_audit_value: Option<String> = None;
     let mut syllabus_versioning = false;
-    let mut version_leading = UPDATE_VERSION_LEADING;
+    let mut version_leading = vec!["group_weighting_scheme"];
     if cm.contains_key("syllabus_body") {
         let sb = get_str("syllabus_body").unwrap_or_default();
         if !sb.is_empty() && course.syllabus_body.as_deref() != Some(sb.as_str()) {
@@ -557,6 +557,8 @@ async fn run_course_update(
             new_syllabus = Some(html);
         }
     }
+    let mut destination = course.account_id;
+    let mut destination_root = course.root_account_id;
     // `account_id` applies only for a `manage_courses_admin` user on both
     // accounts, unless sticky; otherwise Rails drops it
     if let Some(aid_s) = get_str("account_id").filter(|s| !s.is_empty())
@@ -574,7 +576,10 @@ async fn run_course_update(
                 .ask(|p| p.grants(&p.facts.accounts[&AccountId(target)], Some(UserId(me)), "manage_courses_admin"))
                 .await?;
             if can_move {
-                return Err(Fallback("course update complex field account_id"));
+                destination = target;
+                if cdb::account_chain(pool_early, target).await?.first().is_some_and(|a| a.parent_account_id.is_none()) {
+                    destination_root = target;
+                }
             }
         }
     }
@@ -589,7 +594,14 @@ async fn run_course_update(
             .ask(|p| p.grants(&p.facts.accounts[&site_admin], Some(UserId(me)), "manage_courses_admin"))
             .await?;
         if is_admin {
-            return Err(Fallback("course update complex field root_account_id"));
+            let id = crate::api::find::where_id(&raid_s).ok_or(Fallback::NOT_FOUND)?;
+            if !cdb::account_chain(pool_early, id).await?.first().is_some_and(|a| a.parent_account_id.is_none()) {
+                return Err(Fallback::NOT_FOUND);
+            }
+            destination_root = id;
+            if cdb::account_chain(pool_early, destination).await?.last().map(|a| a.id) != Some(id) {
+                destination = id;
+            }
         }
     }
 
@@ -598,7 +610,20 @@ async fn run_course_update(
         BlueprintPlanResult::Unauthorized => return Ok(unauthorized(&call)),
         BlueprintPlanResult::Ok { plan, errors } => (plan, errors),
     };
-    let chain = cdb::account_chain(pool, course.account_id).await?;
+    let moving = destination != course.account_id;
+    let chain = cdb::account_chain(pool, destination).await?;
+    let target_chain: Vec<_> = chain.iter().map(|a| a.id).collect();
+    let mut role_changes = Vec::new();
+    let mut missing_roles = Vec::new();
+    if moving {
+        for (id, name, replacement) in cdb::course_move_roles(pool, course.id, &target_chain).await? {
+            match replacement {
+                None => missing_roles.push(name),
+                Some(new) if new != id => role_changes.push((id, new)),
+                _ => {}
+            }
+        }
+    }
     let root_settings = Settings::parse(chain.last().and_then(|a| a.settings.as_deref()));
 
     // Check root account restrictions
@@ -622,10 +647,6 @@ async fn run_course_update(
         None
     };
     let disable_cr = cr_change == Some(false);
-    if disable_cr && call.ctx.app.test_mode && cdb::course_has_mastery_paths_only_visible_items(pool, course.id).await? {
-        return Err(Fallback("course update complex field conditional_release"));
-    }
-
     let mut audit_changes: Map<String, Value> = Map::new();
     let mut fields = CourseUpdateFields {
         name: course.name.clone(),
@@ -675,6 +696,16 @@ async fn run_course_update(
     // `save` writes nothing (not even `updated_at`) when no attribute changed
     let mut unchanged_fields = fields.clone();
     unchanged_fields.settings_yaml = course.settings.clone().unwrap_or_default();
+    if moving {
+        fields.account_id = destination;
+        audit_changes.insert("account_id".into(), json!([course.account_id, destination]));
+    }
+    if destination_root != course.root_account_id {
+        fields.root_account_id = destination_root;
+        audit_changes.insert("root_account_id".into(), json!([course.root_account_id, destination_root]));
+        fields.enrollment_term_id = cdb::default_enrollment_term_id(pool, destination_root).await?.ok_or(Fallback::NOT_FOUND)?;
+    }
+
 
     let mut syllabus_changed = false;
     if cm.contains_key("syllabus_body") && (new_syllabus.is_some() || get_str("syllabus_body").is_some_and(|s| s.is_empty())) {
@@ -702,17 +733,20 @@ async fn run_course_update(
             "syllabus_versioning",
         )
         .await?;
-        // the version's attribute order is only known for the syllabus form
-        if syllabus_versioning {
-            if cm.keys().any(|k| k != "syllabus_body" && k != "syllabus_course_summary") {
-                return Err(Fallback("course update syllabus version with other fields"));
+        // Rails reads explicitly assigned attributes before the save
+        // callbacks. A published course checks its end date first.
+        version_leading.extend(cm.keys().map(String::as_str).filter(|k| {
+            matches!(*k, "name" | "syllabus_body" | "course_code" | "start_at" | "conclude_at")
+        }));
+        let callbacks = match course.workflow_state.as_str() {
+            "available" | "completed" => UPDATE_VERSION_LEADING,
+            _ if course.start_at.is_some() => &["name", "start_at", "conclude_at"],
+            _ => CLAIMED_VERSION_LEADING,
+        };
+        for key in callbacks {
+            if !version_leading.contains(key) {
+                version_leading.push(key);
             }
-            // the attribute order Rails' save reads depends on the state
-            version_leading = match course.workflow_state.as_str() {
-                "available" => UPDATE_VERSION_LEADING,
-                "claimed" => CLAIMED_VERSION_LEADING,
-                _ => return Err(Fallback("course update syllabus version yaml")),
-            };
         }
     }
     if cm.contains_key("friendly_name") {
@@ -765,6 +799,14 @@ async fn run_course_update(
             }
         }
     };
+    if !missing_roles.is_empty() {
+        let name = chain.first().and_then(|a| a.name.as_deref()).unwrap_or_default();
+        add_err(&mut errors, "account_id", &format!("course roles unavailable in {name}: {}", missing_roles.join(", ")));
+    }
+    if destination_root != course.root_account_id && destination_root == crate::site_admin::id(&call.ctx).await? {
+        add_err(&mut errors, "root_account_id", "Courses cannot be created on the site_admin account.");
+    }
+
     for (attr, msg) in &blueprint_errors {
         add_err(&mut errors, attr, msg);
     }
@@ -890,7 +932,7 @@ async fn run_course_update(
             let Some(term_id) = crate::api::find::plain_id(&ts)? else {
                 return Ok(call.error(ApiError::NotFound));
             };
-            if !cdb::enrollment_term_exists_in_root(pool, course.root_account_id, term_id).await? {
+            if !cdb::enrollment_term_exists_in_root(pool, destination_root, term_id).await? {
                 return Ok(call.error(ApiError::NotFound));
             }
             if term_id != fields.enrollment_term_id {
@@ -971,6 +1013,7 @@ async fn run_course_update(
     // `@course.wiki.update_default_wiki_page_roles(new, was || "teachers")`
     // re-saves each page still on the old roles (after the course save)
     let wiki_roles_was = course.default_wiki_editing_roles.clone().unwrap_or_else(|| "teachers".into());
+    let mut wiki_callbacks = Vec::new();
     let mut wiki_role_pages: Vec<i64> = Vec::new();
     if update_default_pages
         && fields.default_wiki_editing_roles.as_deref() != Some(wiki_roles_was.as_str())
@@ -989,15 +1032,10 @@ async fn run_course_update(
                 if p.workflow_state != "active" && !deleted && front_url.is_some() && p.url == front_url {
                     continue;
                 }
-                // blueprint child content marks downstream changes; a nil
-                // `revised_at` gets a version; a taken title is renamed;
-                // conditional release (inherited) may sync a page's assignment
-                if p.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_"))
-                    || p.revised_at_nil
-                    || (!deleted && !permanent_links && p.title_taken)
-                    || p.assignment_id.is_some()
-                {
-                    return Err(Fallback("course update default wiki page roles"));
+                let blueprint = p.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_"));
+                let rename = !deleted && !permanent_links && p.title_taken;
+                if blueprint || rename || p.revised_at_nil {
+                    wiki_callbacks.push((wid, p.id, rename, p.revised_at_nil, blueprint));
                 }
                 wiki_role_pages.push(p.id);
             }
@@ -1205,7 +1243,7 @@ async fn run_course_update(
     } else {
         Vec::new()
     };
-    if (restrict_changed || term_changed || (effective_restrict && (start_changed || end_changed)))
+    if (moving || restrict_changed || term_changed || (effective_restrict && (start_changed || end_changed)))
         && cdb::course_has_any_enrollments(pool, course.id).await?
     {
         invalidate_enrollment_states = true;
@@ -1468,6 +1506,7 @@ async fn run_course_update(
     }
     // `can_sync_with_homeroom?` after the save starts the homeroom sync job
     // and re-saves the course from the homeroom's dates
+    let mut sync_home = None;
     if fields.sync_enrollments_from_homeroom && !fields.homeroom_course && course.sis_batch_id.is_none() {
         let linked = match fields.homeroom_course_id {
             Some(hid) => cdb::course_by_id(pool, hid).await?,
@@ -1479,7 +1518,7 @@ async fn run_course_update(
                 .ask(|p| p.inherited_setting(AccountId(account), "enable_as_k5_account", false).0)
                 .await?;
             if k5 {
-                return Err(Fallback("course update homeroom sync"));
+                sync_home = fields.homeroom_course_id;
             }
         }
     }
@@ -1772,7 +1811,28 @@ async fn run_course_update(
                 }
                 // `process_event`'s `update_attribute` saves mid-update
                 "complete" | "delete" | "unconclude" if transitions(norm_ev, &course.workflow_state) => {
-                    return Err(Fallback("course update mixed event and fields"));
+                    let source = if api_req { "api" } else { "manual" };
+                    let now = call.ctx.clock.now_naive();
+                    match norm_ev {
+                        "complete" => {
+                            conclude_course(&call, &course, me, source, false).await?;
+                            fields.workflow_state = "completed".into();
+                            if course.conclude_at.is_none() {
+                                audit_changes.insert("conclude_at".into(), json!([fmt_dt(Some(now)), fmt_dt(fields.conclude_at)]));
+                            }
+                        }
+                        "delete" => {
+                            delete_course(&call, &course, me, source, false).await?;
+                            fields.workflow_state = "deleted".into();
+                        }
+                        _ => {
+                            let mut tx = pool.begin().await?;
+                            cdb::unconclude_course_in_tx(&mut tx, course.id, now).await?;
+                            tx.commit().await?;
+                            fields.workflow_state = "available".into();
+                            invalidate_enrollment_states = true;
+                        }
+                    }
                 }
                 _ => {
                     return render_event_halt(&call, course.id, norm_ev, &course.workflow_state, api_req, headers_opt.as_ref(), accept_json);
@@ -1823,7 +1883,24 @@ async fn run_course_update(
     if csp_save.is_some() && !errors.is_empty() {
         // the `disable_csp!` `save!` already wrote what was assigned
         // before it; the failed save that follows keeps that write
-        return Err(Fallback("course update csp save then failed save"));
+        let mut saved = unchanged_fields.clone();
+        saved.account_id = fields.account_id;
+        saved.root_account_id = fields.root_account_id;
+        saved.template = fields.template;
+        saved.sis_source_id = fields.sis_source_id.clone();
+        saved.enrollment_term_id = fields.enrollment_term_id;
+        saved.group_weighting_scheme = fields.group_weighting_scheme.clone();
+        saved.grade_passback_setting = fields.grade_passback_setting.clone();
+        saved.grading_standard_id = grading_standard_pre_csp;
+        let early = yaml_entries.iter().filter(|(key, _)| {
+            matches!(key, YamlVal::Symbol(k) if k == "csp_disabled" || PRE_CSP_SETTINGS.contains(&k.as_str()))
+                || old_entries.iter().any(|(old, _)| old == key)
+        }).cloned().collect();
+        saved.settings_yaml = yaml::encode(&YamlVal::Hash(early));
+        saved.updated_at = call.ctx.clock.now_naive();
+        let mut tx = pool.begin().await?;
+        cdb::update_course_full(&mut tx, course.id, &saved).await?;
+        tx.commit().await?;
     }
     if !errors.is_empty() {
         // the announcement lock and the pace publish jobs come before the
@@ -1871,7 +1948,7 @@ async fn run_course_update(
     // `@changed_settings`: the raw stored value changed
     let access_changed: Vec<&str> = ["restrict_student_future_view", "restrict_student_past_view"]
         .into_iter()
-        .filter(|k| get_yaml_val(&old_entries, k) != get_yaml_val(&yaml_entries, k))
+        .filter(|k| moving || get_yaml_val(&old_entries, k) != get_yaml_val(&yaml_entries, k))
         .collect();
     if csp_save.is_some() {
         // `disable_csp!`'s `save!` ran before the attributes assigned after
@@ -1905,17 +1982,6 @@ async fn run_course_update(
     fields.updated_at = now;
     let event_source = if api_req { "api" } else { "manual" };
 
-    if syllabus_changed && syllabus_versioning {
-        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
-        let row = cdb::course_version_row(&mut conn, course.id).await?;
-        if row.has_attachment_associations
-            || row.tab_configuration.is_some()
-            || fields.start_at.is_some()
-            || fields.conclude_at.is_some()
-        {
-            return Err(Fallback("course update syllabus version yaml"));
-        }
-    }
     // `LinkedAttachmentHandler` on `syllabus_body`, planned before any write
     let syllabus_associations = if syllabus_changed {
         let owner = crate::user_content::Owner {
@@ -1993,8 +2059,21 @@ async fn run_course_update(
             .await
             .map_err(Fallback::after_write)?;
     }
+    let mut gained_roots = Vec::new();
+    if moving {
+        let old: Vec<_> = cdb::account_chain(pool, course.account_id).await?.iter().map(|a| a.id).collect();
+        let users = cdb::move_course_accounts(
+            &mut tx, course.id, destination_root, &old, &target_chain, &role_changes, now,
+        ).await?;
+        for user in users {
+            let gained = cdb::sync_user_account_associations(&mut tx, user, false, now).await?;
+            if gained > 0 {
+                gained_roots.push((user, gained));
+            }
+        }
+    }
     if syllabus_changed && syllabus_versioning {
-        save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, version_leading, now).await?;
+        save_syllabus_versions_in(&mut tx, course.id, course.syllabus_body.as_deref(), me, &version_leading, now, &audit_zone).await?;
     }
     // `touch_content_if_public_visibility_changed(changes)`: either key
     // present in `changed_settings`, even a nil-to-false change
@@ -2020,6 +2099,18 @@ async fn run_course_update(
             .map_err(Fallback::after_write)?;
     }
     remove_empty_changes(&mut audit_changes);
+    // ActiveRecord lists dates read by the enrollment checks first, then
+    // assigned attributes. The homeroom setter runs after the sync flag.
+    if new_syllabus.is_some() || sync_home.is_some() || mixed_event.is_some() {
+        let mut ordered = Map::new();
+        for key in ["conclude_at", "sync_enrollments_from_homeroom"].into_iter().chain(cm.keys().map(String::as_str)) {
+            if let Some(value) = audit_changes.shift_remove(key) {
+                ordered.insert(key.into(), value);
+            }
+        }
+        ordered.extend(audit_changes);
+        audit_changes = ordered;
+    }
     if !audit_changes.is_empty() {
         // ActiveSupport JSON escapes HTML entities
         let audit_data = Value::Object(audit_changes)
@@ -2054,7 +2145,7 @@ async fn run_course_update(
         .await
         .map_err(Fallback::after_write)?;
     // `Course#update_enrollments_later` -> `update_enrolled_users` (after commit)
-    let touch_enrolled = fields.name != course.name
+    let mut touch_enrolled = fields.name != course.name
         || fields.course_code != course.course_code
         || fields.start_at != course.start_at
         || fields.conclude_at != course.conclude_at
@@ -2097,6 +2188,37 @@ async fn run_course_update(
         enqueue_release_mastery_paths(&mut *tx, pool, course.id, course.root_account_id, now).await?;
     }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    for (user, gained) in gained_roots {
+        crate::routes::users::sync_new_roots(&call, user, gained).await.map_err(Fallback::after_write)?;
+    }
+    for (wid, id, rename, version, blueprint) in wiki_callbacks {
+        use canvas_db::pages_store as pages;
+        let Some(mut page) = pages::find_page_by_id(pool, wid, id, true).await? else { continue };
+        let mut conn = pool.acquire().await?;
+        if rename {
+            if let Some(title) = crate::routes::pages::unique_page_title(
+                &mut conn, "Course", course.id, page.title.clone().unwrap_or_default(), Some(id),
+            ).await? {
+                pages::update_wiki_page_title_only(&mut conn, id, &title, now).await?;
+                page.title = Some(title);
+                page.revised_at = Some(now);
+            }
+        }
+        if version || rename {
+            let lead = ["wiki_id", "context_id", "context_type", "url", "publish_at", "title", "revised_at", "body"];
+            let text = crate::routes::pages::json::page_version_yaml(&mut conn, &page, false, &lead, &audit_zone)
+                .await.map_err(Fallback::after_write)?;
+            pages::insert_version(&mut conn, id, &text, now).await?;
+        }
+        drop(conn);
+        if blueprint {
+            canvas_db::master_courses::mark_downstream_raw(pool, "WikiPage", id, &["editing_roles"], now).await?;
+        }
+    }
+    if disable_cr && call.ctx.app.test_mode {
+        release_mastery_paths_inline(pool, course.id, fields.root_account_id, &audit_zone, now)
+            .await.map_err(Fallback::after_write)?;
+    }
     if !inline_pacing_removal.is_empty() {
         let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
         remove_pacing_overrides_inline(pool, course.id, course.root_account_id, &inline_pacing_removal, &zone, now)
@@ -2169,6 +2291,12 @@ async fn run_course_update(
     if let Some(a) = &syllabus_associations {
         a.apply(&crate::user_content::Req::from(&call), course.id).await?;
     }
+    if let Some(home) = sync_home {
+        let changed = sync_homeroom(&call, course.id, home, false, me, now, Some(&fields))
+            .await.map_err(Fallback::after_write)?;
+        invalidate_enrollment_states |= changed;
+        touch_enrolled |= changed;
+    }
     if touch_enrolled {
         cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
     }
@@ -2192,16 +2320,26 @@ pub(super) async fn save_syllabus_versions(
     leading: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    save_syllabus_versions_in(conn, course_id, old_body, user_id, leading, now, &crate::routes::calendar::tz::CalTz::utc()).await
+}
+
+async fn save_syllabus_versions_in(
+    conn: &mut canvas_db::PgConnection,
+    course_id: i64,
+    old_body: Option<&str>,
+    user_id: i64,
+    leading: &[&str],
+    now: NaiveDateTime,
+    zone: &crate::routes::calendar::tz::CalTz,
+) -> Result<(), Fallback> {
     let row = cdb::course_version_row(conn, course_id).await?;
-    if row.has_attachment_associations || row.start_at.is_some() || row.conclude_at.is_some() || row.tab_configuration.is_some() {
-        return Err(Fallback("course update syllabus version yaml"));
-    }
+    let attachments = canvas_db::assignment_versions::attachment_association_rows(&mut *conn, "Course", course_id).await?;
     if !row.has_versions && old_body.is_some_and(|b| !b.is_empty()) {
         // `versions.create` directly: no `on_create` user_id, no versioned associations
-        let original = course_version_yaml(&row, old_body, None, leading)?;
+        let original = course_version_yaml(&row, old_body, None, leading, zone, None)?;
         cdb::insert_course_version(conn, course_id, &original, 5, now).await?;
     }
-    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id), leading)
+    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id), leading, zone, Some(attachments))
         .map_err(crate::api::Fallback::after_write)?;
     cdb::insert_course_version(conn, course_id, &current, 5, now).await?;
     Ok(())
@@ -2214,6 +2352,8 @@ fn course_version_yaml(
     body: Option<&str>,
     user_id: Option<i64>,
     leading: &[&str],
+    zone: &crate::routes::calendar::tz::CalTz,
+    associations: Option<Vec<Vec<(String, YamlVal)>>>,
 ) -> Result<String, Fallback> {
     let s = |v: &Option<String>| v.clone().map_or(YamlVal::Nil, YamlVal::Str);
     let b = |v: Option<bool>| v.map_or(YamlVal::Nil, YamlVal::Bool);
@@ -2223,11 +2363,11 @@ fn course_version_yaml(
         Some(raw) => crate::api::raised::yaml(raw)?,
     };
     // column order; `leading` names the attributes the action touched first
-    let mut pairs: Vec<(&str, YamlVal)> = vec![
+    let pairs: Vec<(&str, YamlVal)> = vec![
         ("name", s(&r.name)),
         ("group_weighting_scheme", s(&r.group_weighting_scheme)),
-        ("start_at", YamlVal::Nil),
-        ("conclude_at", YamlVal::Nil),
+        ("start_at", r.start_at.map_or(YamlVal::Nil, canvas_db::assignment_versions::yaml_time)),
+        ("conclude_at", r.conclude_at.map_or(YamlVal::Nil, canvas_db::assignment_versions::yaml_time)),
         ("is_public", b(r.is_public)),
         ("allow_student_wiki_edits", b(r.allow_student_wiki_edits)),
         ("show_public_context_messages", b(r.show_public_context_messages)),
@@ -2238,7 +2378,7 @@ fn course_version_yaml(
         ("course_code", s(&r.course_code)),
         ("default_view", s(&r.default_view)),
         ("open_enrollment", b(r.open_enrollment)),
-        ("tab_configuration", YamlVal::Nil),
+        ("tab_configuration", r.tab_configuration.as_deref().map(crate::api::raised::yaml).transpose()?.unwrap_or(YamlVal::Nil)),
         ("allow_wiki_comments", b(r.allow_wiki_comments)),
         ("turnitin_comments", s(&r.turnitin_comments)),
         ("self_enrollment", b(r.self_enrollment)),
@@ -2259,17 +2399,20 @@ fn course_version_yaml(
         ("horizon_course", b(r.horizon_course)),
         ("content_library", b(r.content_library)),
     ];
-    for (n, key) in leading.iter().enumerate() {
-        if let Some(pos) = pairs.iter().position(|(k, _)| k == key) {
-            let item = pairs.remove(pos);
-            pairs.insert(n, item);
-        }
+    let mut attrs = canvas_db::assignment_versions::RowAttrs::from_parts(
+        "courses", 0, pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), associations,
+    );
+    attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+    let mut text = attrs.version_yaml(leading);
+    // A course version can have only one timestamp. Psych only anchors
+    // Time.zone if another timestamp refers to the same zone.
+    if !text.contains("\n  zone: *1\n") {
+        text = text.replacen("\n  zone: &1 !ruby/object:", "\n  zone: !ruby/object:", 1);
     }
     if let Some(u) = user_id {
-        pairs.push(("attachment_associations", YamlVal::Array(vec![])));
-        pairs.push(("user_id", YamlVal::Int(u)));
+        text.push_str(&format!("user_id: {u}\n"));
     }
-    Ok(yaml::encode(&YamlVal::Hash(pairs.into_iter().map(|(k, v)| (YamlVal::Str(k.into()), v)).collect())))
+    Ok(text)
 }
 
 /// Attributes courses#update touches before a syllabus version is written.
@@ -4214,73 +4357,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         && effective_sis_batch_id.is_none()
     {
         if let Some(hcid) = effective_homeroom_id {
-            let default_shard = canvas_db::default_shard_id(pool).await?;
-            let shard_id = shard_id_from_default(default_shard);
-            let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
-            let prog = progress::create(
-                &mut conn,
-                "sync_homeroom_enrollments",
-                "Course",
-                course_id,
-                Some(me),
-                now,
-            )
-            .await
-            .map_err(crate::api::Fallback::after_write)?;
-            let job = RubyJob::PerformableMethod(
-                PerformableMethod::on_record("Course", course_id, "sync_homeroom_enrollments")
-                    .arg(RubyValue::ActiveRecord {
-                        class: "Progress".into(),
-                        id: prog.id,
-                    }),
-            );
-            let opts = RubyOptions {
-                priority: priority::LOW,
-                shard_id,
-                ..RubyOptions::default()
-            };
-            let enqueued = ruby_jobs::enqueue(&mut conn, &job, &opts, now)
-                .await
-                .map_err(Fallback::after_write)?;
-            let job_id_str = enqueued.id().map(|id| id.to_string());
-            cdb::set_progress_user_and_job(&mut conn, prog.id, me, job_id_str.as_deref(), now)
-                .await
-                .map_err(Fallback::after_write)?;
-
-            if !effective_homeroom_course {
-                if let Some(linked) = cdb::course_by_id(pool, hcid).await? {
-                    if linked.workflow_state != "deleted" && linked.homeroom_course {
-                        let linked_scope = GroupScope {
-                            accounts: vec![AccountId(linked.account_id), AccountId(linked.root_account_id)],
-                            ..Default::default()
-                        };
-                        let mut linked_perm = Perm::load(&call, &linked_scope).await?;
-                        let linked_el = linked_perm
-                            .ask(|p| {
-                                p.inherited_setting(
-                                    AccountId(linked.account_id),
-                                    "enable_as_k5_account",
-                                    false,
-                                )
-                                .0
-                            })
-                            .await?;
-                        if linked_el {
-                            let (r, s, e, tid) =
-                                if linked.restrict_enrollments_to_course_dates == Some(true) {
-                                    (true, linked.start_at, linked.conclude_at, linked.enrollment_term_id)
-                                } else {
-                                    (false, None, None, linked.enrollment_term_id)
-                                };
-                            cdb::update_course_homeroom_sync_dates(
-                                &mut conn, course_id, r, s, e, tid, now,
-                            )
-                            .await
-                            .map_err(crate::api::Fallback::after_write)?;
-                        }
-                    }
-                }
-            }
+            sync_homeroom(&call, course_id, hcid, effective_homeroom_course, me, now, None).await.map_err(Fallback::after_write)?;
         }
     }
 
@@ -4291,6 +4368,91 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         return Ok(w.finish(render_created_course_json(&call, course_id, me, course_end_include).await?));
     }
     render_created_course_json(&call, course_id, me, course_end_include).await
+}
+
+async fn sync_homeroom(
+    call: &Call, course_id: i64, hcid: i64, effective_homeroom_course: bool, me: i64, now: NaiveDateTime,
+    update: Option<&CourseUpdateFields>,
+) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+    let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
+    let prog = progress::create(
+        &mut conn,
+        "sync_homeroom_enrollments",
+        "Course",
+        course_id,
+        Some(me),
+        now,
+    )
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
+    cdb::reset_progress_queued(&mut conn, prog.id, now).await?;
+    let job = RubyJob::ProgressWork {
+        progress_id: prog.id,
+        method: PerformableMethod::on_record("Course", course_id, "sync_homeroom_enrollments")
+            .arg(RubyValue::ActiveRecord { class: "Progress".into(), id: prog.id }),
+    };
+    let opts = ruby_jobs::progress_job_options(shard_id);
+    let enqueued = ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    let job_id_str = enqueued.id().map(|id| id.to_string());
+    cdb::set_progress_user_and_job(&mut conn, prog.id, me, job_id_str.as_deref(), now)
+        .await
+        .map_err(Fallback::after_write)?;
+
+    if !effective_homeroom_course {
+        if let Some(linked) = cdb::course_by_id(pool, hcid).await? {
+            if linked.workflow_state != "deleted" && linked.homeroom_course {
+                let linked_scope = GroupScope {
+                    accounts: vec![AccountId(linked.account_id), AccountId(linked.root_account_id)],
+                    ..Default::default()
+                };
+                let mut linked_perm = Perm::load(&call, &linked_scope).await?;
+                let linked_el = linked_perm
+                    .ask(|p| {
+                        p.inherited_setting(
+                            AccountId(linked.account_id),
+                            "enable_as_k5_account",
+                            false,
+                        )
+                        .0
+                    })
+                    .await?;
+                if linked_el {
+                    let (r, s, e, tid) =
+                        if linked.restrict_enrollments_to_course_dates == Some(true) {
+                            (true, linked.start_at, linked.conclude_at, linked.enrollment_term_id)
+                        } else {
+                            (false, None, None, linked.enrollment_term_id)
+                        };
+                    if let Some(fields) = update {
+                        let mut synced = fields.clone();
+                        synced.restrict_enrollments_to_course_dates = Some(r);
+                        if r {
+                            synced.start_at = s;
+                            synced.conclude_at = e;
+                        } else {
+                            synced.enrollment_term_id = tid;
+                        }
+                        if &synced == fields {
+                            return Ok(false);
+                        }
+                        cdb::update_course_full(&mut conn, course_id, &synced).await?;
+                        return Ok(true);
+                    }
+                    cdb::update_course_homeroom_sync_dates(
+                        &mut conn, course_id, r, s, e, tid, now,
+                    )
+                    .await
+                    .map_err(crate::api::Fallback::after_write)?;
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `flash[:error] = "Course creation failed"`, then the root redirect for
@@ -4451,6 +4613,34 @@ pub(crate) async fn remove_pacing_overrides_inline(
         late_policy: true,
     };
     crate::routes::assignments::slm::recompute(pool, &run, now).await
+}
+
+async fn release_mastery_paths_inline(
+    pool: &canvas_db::PgPool, course: i64, root: i64, zone: &crate::routes::calendar::tz::CalTz, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::assignment_versions as av;
+    let (assignments, quizzes) = cdb::release_mastery_paths(pool, course, now).await?;
+    for &id in &assignments {
+        canvas_db::assignments_store::touch_assignment_group_of(pool, id, now).await?;
+        let mut attrs = av::load_attrs(pool, id).await.map_err(Fallback::after_write)?;
+        attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+        let text = attrs.version_yaml(&["context_id", "only_visible_to_overrides", "context_type", "title", "points_possible", "workflow_state"]);
+        av::insert_version_now(pool, id, &text, now).await?;
+    }
+    for id in quizzes {
+        let mut attrs = av::load_table_attrs(pool, "quizzes", id).await.map_err(Fallback::after_write)?;
+        attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+        let text = attrs.version_yaml(&["context_id", "only_visible_to_overrides", "context_type"]);
+        canvas_db::quizzes_store::insert_quiz_version(pool, id, &text, now).await?;
+    }
+    if !assignments.is_empty() {
+        let run = canvas_db::assignment_slm::SlmRun {
+            course_id: course, root_account_id: root, assignment_ids: &assignments, update_grades: true,
+            deprioritize_nonactive: false, checkpoints: false, executing_user: None, late_policy: true,
+        };
+        crate::routes::assignments::slm::recompute(pool, &run, now).await?;
+    }
+    Ok(())
 }
 
 /// `disable_conditional_release`: `ConditionalRelease::Service
@@ -5896,7 +6086,7 @@ fn json_to_yaml(v: &Value) -> YamlVal {
 /// `Course#invite_uninvited_students` (`do_offer`, run inline in test):
 /// `invite!` on each `creation_pending` enrollment. Each enrollment loads its
 /// course afresh, so its state is computed against the unpublished course.
-/// Invitation notifications and future-dated invitations go to Rails.
+/// Future-dated invitations receive a singleton reminder at availability.
 async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fallback> {
     use canvas_db::enrollments_store as estore;
     let pool = call.ctx.app.db.default_pool();
@@ -5909,6 +6099,9 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
     let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let now = call.ctx.clock.now_naive();
+    let chain = cdb::account_chain(pool, course.account_id).await?;
+    let settings = Settings::parse(course.settings.as_deref());
+    let restricted = super::course_inherited_bool(&settings, &chain, "restrict_student_future_view", false)?;
     let mut plans = Vec::new();
     for id in ids {
         let e = estore::enrollment_in_course(pool, course_id, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -5916,10 +6109,8 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
         let st = crate::routes::enrollments::compute_enrollment_state(
             "invited", &e.kind, e.start_at, e.end_at, &course, &sec, term.as_ref(), &overrides, now,
         );
-        // `dispatch_invitations_later` schedules a job for a future-dated invitation
-        if st.0 != "invited" {
-            return Err(Fallback("offer future-dated invitation"));
-        }
+        let remind = restricted && st.0 == "pending_invited" && e.self_enrolled != Some(true)
+            && !(e.kind == "ObserverEnrollment" && canvas_db::notify_enrollment_rows::user_registered(pool, e.user_id).await?);
         // `invite!` saves with broadcasts: Enrollment Invitation or Registration
         let mut broadcast = crate::notifications_enrollment::EnrollmentBroadcast::default();
         if notify {
@@ -5940,14 +6131,29 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
             };
             broadcast.plan(&call.ctx, &save).await?;
         }
-        plans.push((e, st, broadcast));
+        plans.push((e, st, broadcast, remind));
     }
     let mut tx = pool.begin().await?;
     let mut sends = Vec::new();
-    for (e, (state, start, until), broadcast) in plans {
+    for (e, (state, start, until), broadcast, remind) in plans {
         estore::update_enrollment_workflow_state(&mut *tx, e.id, "invited", None, now).await?;
-        estore::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &state, start, until, false, now).await?;
+        estore::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &state, start, until, restricted && state == "pending_invited", now).await?;
         estore::touch_user(&mut *tx, e.user_id, now).await?;
+        if remind && let Some(at) = until {
+            let shard = canvas_db::default_shard_id(pool).await?;
+            let gid = crate::routes::gradebook::global_id(shard, e.id);
+            let job = RubyJob::PerformableMethod(
+                PerformableMethod::on_record(&e.kind, e.id, "re_send_confirmation_if_invited!")
+                    .sender(ruby_jobs::Sender::SelfObject),
+            );
+            let opts = RubyOptions {
+                run_at: Some(at),
+                singleton: Some(format!("send_enrollment_invitations_{gid}")),
+                shard_id: shard_id_from_default(shard),
+                ..RubyOptions::default()
+            };
+            ruby_jobs::enqueue(&mut tx, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        }
         sends.push((e.id, broadcast));
     }
     tx.commit().await?;

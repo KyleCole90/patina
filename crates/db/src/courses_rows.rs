@@ -6237,48 +6237,54 @@ pub async fn set_concluded_assignments_grading_standard(
     .map(drop)
 }
 
-/// Why `courses#reset_test_student` can't be served for `user_id`, a course's
-/// test student: what its `User#destroy` and the controller's cascade would
-/// touch beyond the user, pseudonym, enrollment and blank submissions.
-pub async fn reset_test_student_blocker(pool: &PgPool, user_id: i64) -> Result<Option<&'static str>, sqlx::Error> {
-    let checks: [(&str, &str); 22] = [
-        ("enrollments", "(SELECT count(*) FROM public.enrollments WHERE user_id = $1) <> 1"),
-        ("pseudonyms", "(SELECT count(*) FROM public.pseudonyms WHERE user_id = $1) <> 1"),
-        ("scores", "EXISTS (SELECT 1 FROM public.scores sc JOIN public.enrollments e ON e.id = sc.enrollment_id WHERE e.user_id = $1)"),
-        ("submissions", "EXISTS (SELECT 1 FROM public.submissions WHERE user_id = $1 AND (workflow_state <> 'unsubmitted' OR submission_type IS NOT NULL OR score IS NOT NULL OR grade IS NOT NULL))"),
-        ("versions", "EXISTS (SELECT 1 FROM public.versions v JOIN public.submissions s ON s.id = v.versionable_id WHERE v.versionable_type = 'Submission' AND s.user_id = $1)"),
-        ("submission comments", "EXISTS (SELECT 1 FROM public.submission_comments c JOIN public.submissions s ON s.id = c.submission_id WHERE s.user_id = $1)"),
-        ("submission drafts", "EXISTS (SELECT 1 FROM public.submission_drafts d JOIN public.submissions s ON s.id = d.submission_id WHERE s.user_id = $1)"),
-        ("lti results", "EXISTS (SELECT 1 FROM public.lti_results WHERE user_id = $1)"),
-        ("auto grade results", "EXISTS (SELECT 1 FROM public.auto_grade_results g JOIN public.submissions s ON s.id = g.submission_id WHERE s.user_id = $1)"),
-        ("assessment requests", "EXISTS (SELECT 1 FROM public.assessment_requests WHERE user_id = $1 OR assessor_id = $1)"),
-        ("provisional grades", "EXISTS (SELECT 1 FROM public.moderated_grading_provisional_grades g JOIN public.submissions s ON s.id = g.submission_id WHERE s.user_id = $1)"),
-        ("moderation selections", "EXISTS (SELECT 1 FROM public.moderated_grading_selections WHERE student_id = $1)"),
-        ("originality reports", "EXISTS (SELECT 1 FROM public.originality_reports r JOIN public.submissions s ON s.id = r.submission_id WHERE s.user_id = $1)"),
-        ("moderation events", "EXISTS (SELECT 1 FROM public.anonymous_or_moderation_events e JOIN public.submissions s ON s.id = e.submission_id WHERE s.user_id = $1)"),
-        ("quiz submissions", "EXISTS (SELECT 1 FROM public.quiz_submissions WHERE user_id = $1)"),
-        ("outcome results", "EXISTS (SELECT 1 FROM public.learning_outcome_results WHERE user_id = $1)"),
-        ("group memberships", "EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1)"),
-        ("observers", "EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $1 OR observer_id = $1)"),
-        ("eportfolios", "EXISTS (SELECT 1 FROM public.eportfolios WHERE user_id = $1)"),
-        ("account users", "EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1)"),
-        ("channels", "EXISTS (SELECT 1 FROM public.communication_channels WHERE user_id = $1)"),
-        ("account associations or filters", "EXISTS (SELECT 1 FROM public.user_account_associations WHERE user_id = $1) OR EXISTS (SELECT 1 FROM public.gradebook_filters WHERE user_id = $1)"),
-    ];
-    for (why, cond) in checks {
-        let hit: bool = sqlx::query_scalar(&format!("SELECT {cond}")).bind(user_id).fetch_one(pool).await?;
-        if hit {
-            return Ok(Some(why));
+/// CoursesController#reset_test_student removes the fake student's
+/// submission history, including versions and grade audit records.
+pub async fn reset_test_student_destroy(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<Vec<i64>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let submissions: Vec<i64> = sqlx::query_scalar("SELECT id FROM public.submissions WHERE user_id = $1")
+        .bind(user_id).fetch_all(&mut *tx).await?;
+    sqlx::query("DELETE FROM public.assessment_requests WHERE user_id = $1")
+        .bind(user_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM public.moderated_grading_selections WHERE student_id = $1")
+        .bind(user_id).execute(&mut *tx).await?;
+    if !submissions.is_empty() {
+        sqlx::query("DELETE FROM public.submission_comments WHERE provisional_grade_id IN
+                     (SELECT id FROM public.moderated_grading_provisional_grades WHERE submission_id = ANY($1))")
+            .bind(&submissions).execute(&mut *tx).await?;
+        for table in [
+            "auto_grade_results", "moderated_grading_provisional_grades", "originality_reports",
+            "anonymous_or_moderation_events", "submission_comments", "submission_drafts",
+            "lti_results", "auditor_grade_change_records",
+        ] {
+            sqlx::query(&format!("DELETE FROM public.{table} WHERE submission_id = ANY($1)"))
+                .bind(&submissions).execute(&mut *tx).await?;
+        }
+        sqlx::query("WITH removed AS (
+                         DELETE FROM public.stream_items WHERE asset_type = 'Submission' AND asset_id = ANY($1) RETURNING id
+                     ) DELETE FROM public.stream_item_instances WHERE stream_item_id IN (SELECT id FROM removed)")
+            .bind(&submissions).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM public.versions WHERE versionable_type = 'Submission' AND versionable_id = ANY($1)")
+            .bind(&submissions).execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM public.quiz_submission_events WHERE quiz_submission_id IN
+                 (SELECT id FROM public.quiz_submissions WHERE user_id = $1)")
+        .bind(user_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM public.quiz_submissions WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM public.learning_outcome_results WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
+    // Enrollment#destroy recomputes scores for sections still enrolled.
+    let enrollments: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, course_id FROM public.enrollments WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    ).bind(user_id).fetch_all(&mut *tx).await?;
+    for (i, &(id, course)) in enrollments.iter().enumerate() {
+        crate::enrollments_store::soft_delete_enrollment_scores(&mut tx, id, now).await?;
+        let remaining: Vec<_> = enrollments[i+1..].iter()
+            .filter_map(|&(other, cid)| (cid == course).then_some(other)).collect();
+        if !remaining.is_empty() {
+            crate::grade_calculator::recompute_remaining(pool, &mut tx, user_id, course, &remaining, now).await?;
         }
     }
-    Ok(None)
-}
-
-/// `User#destroy` for a blank test student (see [`reset_test_student_blocker`]):
-/// its enrollment and enrollment state, pseudonym and user marked deleted, and the
-/// controller's `all_submissions.destroy_all`. Returns the pseudonym id.
-pub async fn reset_test_student_destroy(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    crate::users_destroy_rows::delete_all_user_associations(&mut tx, user_id).await?;
+    crate::users_destroy_rows::delete_gradebook_filters(&mut tx, user_id).await?;
     sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE user_id = $1")
         .bind(user_id)
         .bind(now)
@@ -6294,12 +6300,12 @@ pub async fn reset_test_student_destroy(pool: &PgPool, user_id: i64, now: NaiveD
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM public.submissions WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
-    let pseudonym_id: i64 = sqlx::query_scalar(
-        "UPDATE public.pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE user_id = $1 RETURNING id",
+    let pseudonym_ids: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE user_id = $1 AND workflow_state <> 'deleted' RETURNING id",
     )
     .bind(user_id)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     sqlx::query("UPDATE public.users SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1")
         .bind(user_id)
@@ -6307,7 +6313,7 @@ pub async fn reset_test_student_destroy(pool: &PgPool, user_id: i64, now: NaiveD
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(pseudonym_id)
+    Ok(pseudonym_ids)
 }
 
 /// `course.quiz_migration_alert_for_user(user_id)&.destroy` (`courses#dismiss_migration_limitation_msg`).
@@ -7221,7 +7227,7 @@ pub async fn resave_wiki_page_roles(
     if page_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.wiki_pages SET editing_roles = $2, updated_at = $3 WHERE id = ANY($1)")
+    sqlx::query("UPDATE public.wiki_pages SET editing_roles = $2, revised_at = COALESCE(revised_at, $3), updated_at = $3 WHERE id = ANY($1)")
         .bind(page_ids)
         .bind(roles)
         .bind(now)
@@ -7243,4 +7249,121 @@ pub async fn wiki_has_pages_with_roles(pool: &PgPool, wiki_id: i64, roles: &str)
         .bind(roles)
         .fetch_one(pool)
         .await
+}
+
+/// Course#build_role_map matches by name, base type and built-in status,
+/// including inactive custom roles inherited from the destination's parents.
+pub async fn course_move_roles(
+    pool: &PgPool, course: i64, chain: &[i64],
+) -> Result<Vec<(i64, String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.id, r.name, (
+           SELECT d.id FROM public.roles d WHERE (d.account_id = ANY($2) OR (d.workflow_state = 'built_in' AND d.root_account_id = $2[array_length($2, 1)]))
+             AND d.workflow_state IN ('active','inactive','built_in')
+             AND (d.workflow_state = 'built_in') = (r.workflow_state = 'built_in')
+             AND d.name = r.name AND d.base_role_type = r.base_role_type
+           ORDER BY (d.id = r.id) DESC, array_position($2, d.account_id), d.id LIMIT 1)
+         FROM public.roles r WHERE r.id IN
+           (SELECT role_id FROM public.enrollments WHERE course_id = $1 AND workflow_state <> 'deleted')",
+    ).bind(course).bind(chain).fetch_all(pool).await
+}
+
+/// Update existing depths in place. The nil section is the course's own
+/// association and comes last, after the active sections in scan order.
+pub async fn move_course_accounts(
+    conn: &mut PgConnection, course: i64, root: i64, old_chain: &[i64], chain: &[i64],
+    roles: &[(i64, i64)], now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let path = |ids: &[i64]| {
+        let mut prefix: String = ids.iter().rev().map(|id| format!("a{id}.")).collect();
+        prefix.push_str(&format!("c{course}."));
+        prefix
+    };
+    sqlx::query("UPDATE public.lti_context_controls SET path = replace(path, $1, $2) WHERE strpos(path, $1) > 0")
+        .bind(path(old_chain)).bind(path(chain)).execute(&mut *conn).await?;
+    sqlx::query("UPDATE public.course_sections SET root_account_id = $2 WHERE course_id = $1 AND root_account_id <> $2")
+        .bind(course).bind(root).execute(&mut *conn).await?;
+    sqlx::query("UPDATE public.enrollments SET root_account_id = $2 WHERE course_id = $1 AND root_account_id <> $2")
+        .bind(course).bind(root).execute(&mut *conn).await?;
+    for &(old, new) in roles {
+        sqlx::query("UPDATE public.enrollments SET role_id = $3, updated_at = $4
+                     WHERE course_id = $1 AND role_id = $2 AND workflow_state <> 'deleted'")
+            .bind(course).bind(old).bind(new).bind(now).execute(&mut *conn).await?;
+    }
+    let sections: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT s.id, c.account_id FROM public.course_sections s
+         LEFT JOIN public.courses c ON c.id = s.nonxlist_course_id
+         WHERE s.course_id = $1 AND s.workflow_state = 'active' UNION ALL SELECT NULL, NULL",
+    ).bind(course).fetch_all(&mut *conn).await?;
+    let mut keep = Vec::new();
+    for (section, original) in sections {
+        let mut depths: Vec<_> = chain.iter().copied().enumerate().map(|(i,id)| (id,i as i32)).collect();
+        if let Some(account) = original {
+            let ancestors: Vec<(i64,i32)> = sqlx::query_as(
+                "WITH RECURSIVE a AS (
+                    SELECT id, parent_account_id, 0 AS depth FROM public.accounts WHERE id = $1
+                    UNION ALL SELECT p.id, p.parent_account_id, a.depth + 1 FROM public.accounts p
+                    JOIN a ON a.parent_account_id = p.id WHERE a.depth < 32
+                 ) SELECT id, depth FROM a",
+            ).bind(account).fetch_all(&mut *conn).await?;
+            for (id, depth) in ancestors {
+                if let Some((_, d)) = depths.iter_mut().find(|(a,_)| *a == id) {
+                    *d = (*d).min(depth);
+                } else {
+                    depths.push((id, depth));
+                }
+            }
+        }
+        for (account, depth) in depths {
+            let id: i64 = sqlx::query_scalar(
+                "WITH changed AS (
+                    UPDATE public.course_account_associations SET depth = $4
+                    WHERE course_id = $1 AND course_section_id IS NOT DISTINCT FROM $2 AND account_id = $3 RETURNING id
+                 ), added AS (
+                    INSERT INTO public.course_account_associations
+                      (course_id, course_section_id, account_id, depth, root_account_id, created_at, updated_at)
+                    SELECT $1, $2, $3, $4, $5, $6, $6 WHERE NOT EXISTS (SELECT FROM changed) RETURNING id
+                 ) SELECT id FROM changed UNION ALL SELECT id FROM added",
+            ).bind(course).bind(section).bind(account).bind(depth).bind(root).bind(now).fetch_one(&mut *conn).await?;
+            keep.push(id);
+        }
+    }
+    sqlx::query("DELETE FROM public.course_account_associations WHERE course_id = $1 AND NOT (id = ANY($2))")
+        .bind(course).bind(&keep).execute(&mut *conn).await?;
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1
+         AND workflow_state <> 'deleted' AND type <> 'StudentViewEnrollment' ORDER BY user_id",
+    ).bind(course).fetch_all(conn).await
+}
+
+/// ConditionalRelease::Service.release_mastery_paths_content_in_course.
+/// Wiki pages use their page assignment even without a Noop override.
+pub async fn release_mastery_paths(
+    pool: &PgPool, course: i64, now: NaiveDateTime,
+) -> Result<(Vec<i64>, Vec<i64>), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let mut assignments: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.assignments a SET only_visible_to_overrides = false, updated_at = $2
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+           AND only_visible_to_overrides AND (
+             (submission_types <> 'wiki_page' AND EXISTS (
+               SELECT FROM public.assignment_overrides o WHERE o.assignment_id = a.id
+                 AND o.set_type = 'Noop' AND o.set_id = 1 AND o.workflow_state = 'active'))
+             OR (submission_types = 'wiki_page' AND EXISTS (
+               SELECT FROM public.wiki_pages p WHERE p.assignment_id = a.id AND p.context_id = $1
+                 AND p.context_type = 'Course' AND p.workflow_state <> 'deleted')))
+         RETURNING a.id",
+    ).bind(course).bind(now).fetch_all(&mut *tx).await?;
+    let mut quizzes: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.quizzes q SET only_visible_to_overrides = false, updated_at = $2
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+           AND only_visible_to_overrides AND EXISTS (
+             SELECT FROM public.assignment_overrides o WHERE o.quiz_id = q.id AND o.assignment_id IS NULL
+               AND o.set_type = 'Noop' AND o.set_id = 1 AND o.workflow_state = 'active')
+         RETURNING q.id",
+    ).bind(course).bind(now).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    assignments.sort_unstable();
+    quizzes.sort_unstable();
+    Ok((assignments, quizzes))
 }

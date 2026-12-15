@@ -489,10 +489,10 @@ pub async fn load_ar_enrollment(
     .await
 }
 
-/// `course_sections.active.each`: no ORDER BY, so the scan's physical order.
+/// `course_sections.active.each`: let Postgres use the same scan as the association.
 pub async fn active_section_ids_scan_order(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.course_sections WHERE course_id = $1 AND workflow_state = 'active' ORDER BY ctid",
+        "SELECT id FROM public.course_sections WHERE course_id = $1 AND workflow_state = 'active'",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -612,39 +612,4 @@ pub async fn insert_test_student_enrollments(
         ids.push(enr_id);
     }
     Ok(ids)
-}
-
-/// The sections `Course#sync_enrollments` would add a test student
-/// enrollment to: active sections where the fake student has no
-/// StudentViewEnrollment with the built-in role. `None` when one it finds
-/// needs `enroll_user`'s reuse path (inactive, privileges limited, an
-/// associated user, or a cross-listed match from another course).
-pub async fn test_student_missing_sections(
-    pool: &PgPool,
-    course_id: i64,
-    fake_id: i64,
-    sv_role_id: i64,
-    section_ids: &[i64],
-) -> Result<Option<Vec<i64>>, sqlx::Error> {
-    let mut missing = Vec::new();
-    for &sec in section_ids {
-        let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
-            "SELECT course_id, workflow_state, COALESCE(limit_privileges_to_course_section, false), associated_user_id
-             FROM public.enrollments
-             WHERE user_id = $1 AND type = 'StudentViewEnrollment' AND role_id = $2 AND course_section_id = $3
-             ORDER BY id",
-        )
-        .bind(fake_id)
-        .bind(sv_role_id)
-        .bind(sec)
-        .fetch_all(pool)
-        .await?;
-        let own: Vec<_> = rows.iter().filter(|r| r.0 == course_id).collect();
-        match own.first() {
-            None if rows.is_empty() => missing.push(sec),
-            Some((_, ws, false, None)) if own.len() == 1 && ws.as_str() == "active" => {}
-            _ => return Ok(None),
-        }
-    }
-    Ok(Some(missing))
 }
