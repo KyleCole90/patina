@@ -47,27 +47,21 @@ pub(super) async fn update_checkpointed_topic(
     {
         return Ok(unauthorized(call));
     }
-    if store::any_notifications_exist(pool).await? {
-        return Err(Fallback("learning_object_dates update assignment notifications"));
-    }
-    let Some(parent) = store::find_active_assignment_meta(pool, course.id, parent_id).await? else {
-        return Err(Fallback("learning_object_dates checkpoint parent"));
-    };
+    // DiscussionTopic#assignment is a belongs_to, including deleted rows.
+    // SubAssignment has its own Checkpoints Created broadcast policy.
+    let parent = store::assignment_meta(pool, course.id, parent_id, true).await?.ok_or(Fallback::NOT_FOUND)?;
     let (required, effective_gc) = cdb::topic_checkpoint_context(pool, topic_id, parent_id).await?;
     let required = required.unwrap_or(0);
-    if required <= 0 {
-        return Err(Fallback("learning_object_dates checkpoint required replies"));
-    }
-
     let (inputs, dates_present) = prepare_checkpoints_dates(call, pool, &zone, now, required).await?;
     let diff_tags = crate::routes::groups_collab::account_allows_diff_tags(call, course.account_id).await?;
     cp::check_lod_checkpoint_overrides(pool, course.id, parent_id, effective_gc, diff_tags, &inputs).await?;
     // the reply_to_entry save's `sync_with_parent` (the first is `saved_by: :transaction`)
-    let entry_was = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_ENTRY).await?.ok_or(Fallback("checkpoint update creates a checkpoint"))?;
-    let parent_submittable = if inputs.first().is_some_and(|i| parent.only_visible_to_overrides != i.only_visible) {
-        let Some(linked) = super::submittable::Linked::find(pool, parent_id, "discussion_topic").await? else {
-            return Err(Fallback("learning_object_dates checkpoint parent topic"));
-        };
+    let entry_was = cp::required_checkpoint(pool, parent_id, REPLY_TO_ENTRY).await?;
+    let parent_submittable = if !parent.has_sub_assignments || parent.due_at.is_some()
+        || inputs.first().is_some_and(|i| parent.only_visible_to_overrides != i.only_visible)
+    {
+        let topic = canvas_db::graphql_discussions::find_topic(pool, topic_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let linked = super::submittable::Linked::Topic(topic);
         let saved = super::submittable::Saved {
             course_id: course.id,
             title: parent.title.as_deref().unwrap_or(""),
@@ -84,15 +78,18 @@ pub(super) async fn update_checkpointed_topic(
     } else {
         None
     };
-    let (_, sub_was, due_was, _, _) = cdb::parent_checkpoint_fields(pool, parent_id).await?;
-    if !sub_was || due_was.is_some() {
-        return Err(Fallback("learning_object_dates checkpoint parent state"));
-    }
-
     let root_account_id = course.root_account_id;
     let mut changed_override_cps = Vec::new();
     let mut parent_vis_changed = false;
     for (input, dp) in inputs.iter().zip(dates_present.iter().copied()) {
+        // The topic checkpoint has already saved when the entry fails.
+        if input.tag == REPLY_TO_ENTRY && required <= 0 {
+            // update_required_replies? forces DiscussionTopic#update! and its
+            // positive count validation when the entry checkpoint exists.
+            return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({
+                "errors": [{"field": "reply_to_entry_required_count", "message": "must be greater than 0", "error_code": "greater_than"}]
+            })));
+        }
         let res = cp::update_discussion_checkpoint_with_parent(
             call,
             course.id,
