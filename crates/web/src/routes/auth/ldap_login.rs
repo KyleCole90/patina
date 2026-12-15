@@ -200,3 +200,13 @@ pub(super) async fn add_ldap_channel(ctx: &Ctx, ps: &AuthPseudonymRow, entry: &E
     }
     Ok(())
 }
+
+/// Pseudonym#valid_ldap_credentials? for callers that handle provider
+/// inference with their own pseudonym save and don't add a login channel.
+pub(crate) async fn ldap_provider_for_password(
+    ctx: &Ctx,
+    pseudonym: &AuthPseudonymRow,
+    password: &str,
+) -> Result<Option<i64>, Fallback> {
+    Ok(pseudonym_ldap_bind(ctx, pseudonym, password).await?.map(|login| login.provider.id))
+}

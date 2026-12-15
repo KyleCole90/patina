@@ -60,7 +60,11 @@ pub async fn observees_create(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| observees_create_action(call, user_id)).await
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    api::serve_body(app, req, 64 << 20, None, move |call, body, _| {
+        observees_create_action(call, user_id, parts, body)
+    }).await
 }
 
 pub async fn observees_show(
@@ -509,7 +513,9 @@ async fn observers_show_action(call: Call, user_id_raw: String, observer_id_raw:
     Ok(call.json(data.pop().unwrap()))
 }
 
-async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
+async fn observees_create_action(
+    call: Call, user_id_raw: String, parts: axum::http::request::Parts, body: axum::body::Bytes,
+) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
@@ -560,7 +566,7 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         };
         (code_row.user_id, Some(code_row.id))
     } else {
-        return observees_create_by_credentials(call, me, observer_id, admin_ras).await;
+        return observees_create_by_credentials(call, me, observer_id, admin_ras, parts, body).await;
     };
     link_verified_observee(&call, me, observer_id, student_id, admin_ras, pairing_code_id).await
 }
@@ -617,6 +623,8 @@ async fn observees_create_by_credentials(
     me: i64,
     observer_id: i64,
     admin_ras: Option<Vec<i64>>,
+    parts: axum::http::request::Parts,
+    body: axum::body::Bytes,
 ) -> Outcome {
     use canvas_db::auth_rows as adb;
     use crate::routes::auth::crypto::verify_pseudonym_password;
@@ -659,12 +667,12 @@ async fn observees_create_by_credentials(
     if common_ras.is_empty() {
         return Ok(unknown());
     }
-    let root_row = adb::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    if root_row.settings.as_deref().is_some_and(|s| s.contains("parent_registration")) {
-        return Err(Fallback("observees create parent_registration SAML"));
-    }
-    if adb::find_active_auth_provider_by_type(pool, root_id, "ldap").await?.is_some() {
-        return Err(Fallback("observees create LDAP credentials"));
+    if adb::parent_registration(pool, root_id).await? {
+        // The session includes ActionController::Parameters, which Marshal
+        // can't dump. ShowExceptions rescues the cookie middleware's TypeError.
+        return Ok(crate::page::error_pages::dispatch_exception(
+            call.ctx.app.clone(), parts, body, "TypeError", "can't dump IO", true,
+        ).await);
     }
     // `Pseudonym.authenticate(params[:observee], [root] + trusted_account_ids)`
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
@@ -677,7 +685,14 @@ async fn observees_create_by_credentials(
             return Ok(unknown());
         }
         for ps in adb::find_pseudonyms_in_accounts_by_unique_id(pool, &accounts, &norm).await? {
+            let acct = adb::find_account(pool, ps.account_id).await?;
+            if let Some(provider) = crate::routes::auth::ldap_provider_for_password(&call.ctx, &ps, password).await? {
+                let infer = ps.authentication_provider_id.is_none().then_some(provider);
+                attempts.push((ps, true, false, infer, acct));
+                continue;
+            }
             if ps.authentication_provider_type.as_deref().is_some_and(|t| t != "canvas") {
+                attempts.push((ps, false, false, None, acct));
                 continue;
             }
             let canvas_ids = canvas_db::users_profile_form::active_provider_ids(pool, ps.account_id, "canvas").await?;
@@ -696,7 +711,6 @@ async fn observees_create_by_credentials(
             } else {
                 None
             };
-            let acct = adb::find_account(pool, ps.account_id).await?;
             attempts.push((ps, valid, needs_rehash, provider, acct));
         }
     }
@@ -711,8 +725,10 @@ async fn observees_create_by_credentials(
             .await
             .is_some()
         {
-            // Authentication has already updated the registry.
-            return Err(Fallback::after_write(Fallback("observees create login registry error")));
+            // Stop at the first login limit. A registry refusal must
+            // not authorize an observer link or replay the login attempt.
+            return Ok(call.error(ApiError::Json(StatusCode::UNAUTHORIZED,
+                json!({ "errors": [{ "message": "Invalid credentials provided." }] }))));
         }
         if valid {
             matched.push((ps.user_id, ps.account_id));

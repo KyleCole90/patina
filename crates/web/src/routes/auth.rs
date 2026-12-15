@@ -21,6 +21,7 @@ mod sns;
 pub mod crypto;
 mod jwts;
 mod ldap_login;
+pub(crate) use ldap_login::ldap_provider_for_password;
 mod ldap_net;
 mod ldap_provider;
 pub(crate) use ldap_provider::account_feature;

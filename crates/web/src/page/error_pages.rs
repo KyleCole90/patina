@@ -191,7 +191,14 @@ pub async fn exception_page(
 
 /// ShowExceptions dispatches the first overflowing parameter walk to
 /// GET /500, retaining the original action and params in the report.
-pub(crate) async fn stack_overflow(app: AppState, mut parts: Parts, body: Bytes) -> Response {
+pub(crate) async fn stack_overflow(app: AppState, parts: Parts, body: Bytes) -> Response {
+    dispatch_exception(app, parts, body, "SystemStackError", "stack level too deep", false).await
+}
+
+/// ActionDispatch::ShowExceptions also handles a failure writing the session.
+pub(crate) async fn dispatch_exception(
+    app: AppState, mut parts: Parts, body: Bytes, class: &str, message: &str, after_action: bool,
+) -> Response {
     use crate::api::error_report::{OriginalRequestPath, OriginalRoute, route_path_parameters};
     let route = route_path_parameters(&parts);
     let rc = parts.extensions.get::<crate::request_context::RequestContext>().cloned();
@@ -199,14 +206,21 @@ pub(crate) async fn stack_overflow(app: AppState, mut parts: Parts, body: Bytes)
     if let Some(rc) = &rc {
         rc.store_request_meta(parts.method.as_str(), parts.uri.path());
     }
+    // Session commit failed after Rails had already dispatched the action.
+    if after_action && let Some(rc) = &rc
+        && let Some((controller, action)) = crate::route_actions::find(parts.method.as_str(), parts.uri.path())
+    {
+        rc.add_meta("o", controller);
+        rc.add_meta("n", action);
+    }
     let meta_headers = rc.as_ref().map(|rc| rc.meta()).unwrap_or_default();
     parts.extensions.insert(OriginalRoute(route));
     parts.extensions.insert(OriginalRequestPath(parts.uri.path().into()));
     parts.method = axum::http::Method::GET;
     parts.uri = axum::http::Uri::from_static("/500");
     let raise = crate::after_write::PageRaise {
-        class: "SystemStackError".into(),
-        message: "stack level too deep".into(),
+        class: class.into(),
+        message: message.into(),
         meta_headers,
         team: "unknown".into(),
         in_context: false,

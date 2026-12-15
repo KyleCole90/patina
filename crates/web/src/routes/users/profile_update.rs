@@ -456,8 +456,14 @@ async fn attach_session_cookie(
         write = true;
     }
     if let Some((ps_id, persistence)) = new_persistence
-        && sess.get_i64("pseudonym_credentials_id") == Some(ps_id)
+        && (sess.get_i64("pseudonym_credentials_id") == Some(ps_id)
+            || (sess.get_i64("pseudonym_credentials_id").is_none()
+                && call.ctx.login.as_ref().is_some_and(|l| {
+                    l.real.is_none() && matches!(l.source, crate::auth::Source::Session)
+                        && l.pseudonym.as_ref().is_some_and(|p| p.id == ps_id)
+                })))
     {
+        sess.set_i64("pseudonym_credentials_id", ps_id);
         sess.set_str("pseudonym_credentials", &persistence);
         write = true;
     }
@@ -621,18 +627,22 @@ async fn password_change(call: &Call, me: i64) -> Result<Option<PwChange>, Fallb
     let valid_old = if change_password != Some("1") || ps.workflow_state != "active" || old_password.trim().is_empty() {
         false
     } else {
-        if ps.auth_type.as_deref() == Some("ldap")
-            || (ps.authentication_provider_id.is_none() && !form_db::active_provider_ids(pool, ps.account_id, "ldap").await?.is_empty())
-        {
-            return Err(Fallback("profile#update LDAP credentials"));
-        }
+        let ldap = if ps.auth_type.as_deref() == Some("ldap") || ps.authentication_provider_id.is_none() {
+            let row = canvas_db::auth_rows::find_pseudonym_by_id(pool, ps.id).await?.ok_or(Fallback::NOT_FOUND)?;
+            crate::routes::auth::ldap_provider_for_password(&call.ctx, &row, old_password).await?
+        } else {
+            None
+        };
         let canvas_ids = form_db::active_provider_ids(pool, ps.account_id, "canvas").await?;
         let passwordable = match ps.auth_type.as_deref() {
             Some("canvas") => true,
             Some(_) => false,
             None => !canvas_ids.is_empty(),
         };
-        if !passwordable {
+        if let Some(id) = ldap {
+            inferred_provider = ps.authentication_provider_id.is_none().then_some(id);
+            true
+        } else if !passwordable {
             false
         } else {
             let (ok, _) = verify_pseudonym_password(

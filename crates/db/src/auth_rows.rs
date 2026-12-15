@@ -1625,6 +1625,18 @@ const AP_COLS: &str =
      jit_provisioning, metadata_uri, settings::text AS settings, internal_ca, verify_tls_cert_opt_in,
      created_at, updated_at";
 
+/// Account#parent_registration? checks the ordered association without
+/// applying the active provider scope.
+pub async fn parent_registration(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.authentication_providers
+                        WHERE account_id = $1 AND parent_registration)",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn list_active_auth_providers(
     pool: &PgPool,
     account_id: i64,
