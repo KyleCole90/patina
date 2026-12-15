@@ -35,7 +35,11 @@ impl Encoding {
     }
 
     pub fn render(self, status: StatusCode, value: Value) -> Response {
+        let refusal = super::locale::Refusal::from_json(status, &value, self);
         let mut res = (status, self.encode(value)).into_response();
+        if let Some(refusal) = refusal {
+            res.extensions_mut().insert(refusal);
+        }
         res.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE));
         res

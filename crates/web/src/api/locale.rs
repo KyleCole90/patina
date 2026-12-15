@@ -178,42 +178,49 @@ pub async fn course_locale_for(call: &super::Call, raw_course: &str) -> Result<O
     Ok(locale)
 }
 
-/// Translate standard API refusals in the selected locale:
-/// `render_json_unauthorized`'s 401 and 403 (`lib.auth.*`), and the 404's
-/// untranslated `The specified resource does not exist.`. Any other error
-/// in a locale other than English goes to Rails.
-pub async fn localized(res: axum::response::Response, locale: Option<&str>) -> Result<axum::response::Response, super::Fallback> {
-    let Some(locale) = locale.filter(|l| *l != "en") else {
-        return Ok(res);
-    };
-    if res.status().is_success() {
-        return Ok(res);
+/// Keep the structured error until the action has selected its locale.
+/// A controller may add headers, cookies or fields after authorization.
+/// Its own messages and non-JSON bodies must pass through unchanged.
+#[derive(Clone)]
+pub(super) struct Refusal {
+    body: serde_json::Value,
+    encoding: super::Encoding,
+    key: &'static str,
+}
+
+impl Refusal {
+    pub(super) fn from_json(
+        status: axum::http::StatusCode,
+        body: &serde_json::Value,
+        encoding: super::Encoding,
+    ) -> Option<Self> {
+        use axum::http::StatusCode;
+        if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return None;
+        }
+        let key = match body["errors"][0]["message"].as_str()? {
+            "user not authorized to perform that action" => "lib.auth.not_authorized",
+            "user authorization required" => "lib.auth.authentication_required",
+            _ => return None,
+        };
+        Some(Self { body: body.clone(), encoding, key })
     }
-    const MESSAGES: &[(&str, &str)] = &[
-        ("lib.auth.not_authorized", "user not authorized to perform that action"),
-        ("lib.auth.authentication_required", "user authorization required"),
-    ];
-    let (mut parts, body) = res.into_parts();
-    let bytes = axum::body::to_bytes(body, 1 << 16).await.map_err(|_| super::Fallback("course locale"))?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| super::Fallback("course locale"))?;
-    let message = |m: &str| format!(r#"[{{"message":"{m}"}}]"#);
-    let body = if text.ends_with(&format!(r#""errors":{}}}"#, message("The specified resource does not exist."))) {
-        text.to_string()
-    } else {
-        let (key, english) = MESSAGES
-            .iter()
-            .find(|(_, english)| text.ends_with(&format!(r#""errors":{}}}"#, message(english))))
-            .ok_or(super::Fallback("course locale"))?;
-        // `to_json`: ActiveSupport escapes `<`, `>` and `&`
-        let translated = serde_json::Value::from(crate::i18n::t(locale, key, english, &[]))
-            .to_string()
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e")
-            .replace('&', "\\u0026");
-        text.replace(&format!(r#""message":"{english}""#), &format!(r#""message":{translated}"#))
-    };
-    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-    Ok(axum::response::Response::from_parts(parts, axum::body::Body::from(body)))
+}
+
+/// Translate only Rails' standard `render_json_unauthorized` messages.
+/// This needs no fallible read of the response stream after action writes.
+pub async fn localized(
+    mut res: axum::response::Response, locale: Option<&str>,
+) -> Result<axum::response::Response, super::Fallback> {
+    if let Some(locale) = locale.filter(|l| *l != "en")
+        && let Some(mut refusal) = res.extensions_mut().remove::<Refusal>()
+    {
+        let message = &mut refusal.body["errors"][0]["message"];
+        *message = crate::i18n::t(locale, refusal.key, message.as_str().unwrap_or_default(), &[]).into();
+        res.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
+        *res.body_mut() = axum::body::Body::from(refusal.encoding.encode(refusal.body));
+    }
+    Ok(res)
 }
 
 /// `Canvas::ICU.choose_pg12_collation` for a locale from [`AVAILABLE`]:
