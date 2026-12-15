@@ -1807,32 +1807,51 @@ async fn publish_or_unpublish_quizzes_action(
         matched.retain(|a| a.workflow_state == "published");
     }
 
-    if !matched.is_empty() {
-        let cmeta = store::course_write_meta(pool, course.id).await?;
-        if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
-            || store::course_is_blueprint_child(pool, course.id).await?
-            || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
-            || store::any_notifications_exist(pool).await?
-        {
-            return Err(Fallback("assignments quiz publish course edge case"));
+    // Rails calls publish! separately on each record. A bad transition
+    // stops the loop without rolling back earlier assignments.
+    let (zone, _) = super::assignment_zone(&call).await?;
+    let mut plans = Vec::new();
+    let mut transition_error = None;
+    for a in &matched {
+        if publish && a.workflow_state != "unpublished" {
+            transition_error = Some(Fallback::raised(
+                "Workflow::NoTransitionAllowed",
+                format!("There is no event publish defined for the {} state", a.workflow_state),
+            ));
+            break;
         }
-        for a in &matched {
-            if publish && a.workflow_state != "unpublished" {
-                return Err(Fallback("assignments publish_quizzes non-unpublished state"));
+        // The workflow event persists the transition even when the
+        // validation in Assignment#unpublish rejects the ordinary save.
+        let linked = super::submittable::Linked::find(pool, a.id, a.submission_types.as_deref().unwrap_or("")).await?;
+        let plan = match &linked {
+            Some(item) => Some(super::submittable::plan(
+                &call, item, &super::submittable::Saved {
+                    course_id: course.id,
+                    title: a.title.as_deref().unwrap_or(""),
+                    description: a.description.as_deref(),
+                    due_at: a.due_at,
+                    unlock_at: a.unlock_at,
+                    lock_at: a.lock_at,
+                    points_possible: a.points_possible,
+                    assignment_group_id: a.assignment_group_id,
+                    published: publish,
+                    dates_changed: false,
+                }, now, &zone,
+            ).await?),
+            None => None,
+        };
+        let mut checkpoint_topic = None;
+        let note = if publish && a.has_sub_assignments {
+            if let Some(super::submittable::Linked::Topic(t)) = linked {
+                super::checkpoints::check_checkpoints_supported(pool, course.id).await?;
+                checkpoint_topic = Some(t.id);
             }
-            if a.has_sub_assignments
-                || store::assignment_has_quiz(pool, a.id).await?
-                || a.submission_types.as_deref() == Some("discussion_topic")
-                || a.submission_types.as_deref() == Some("wiki_page")
-                || store::find_peer_review_sub_full(pool, a.id).await?.is_some()
-                || store::assignment_in_any_context_module(pool, a.id).await?
-            {
-                return Err(Fallback("assignments quiz publish linked submittable"));
-            }
-            if !publish && store::assignment_has_submitted_submissions(pool, a.id).await? {
-                return Err(Fallback("assignments unpublish_quizzes cannot unpublish"));
-            }
-        }
+            false
+        } else {
+            publish && course.workflow_state == "available"
+                && super::api_crud::preflight_note(pool, &course, crate::notifications::AssignmentNote::Created, now).await?
+        };
+        plans.push((a, plan, note, checkpoint_topic));
     }
 
     let has_students = if matched.is_empty() {
@@ -1879,15 +1898,40 @@ async fn publish_or_unpublish_quizzes_action(
     };
 
     let target_state = if publish { "published" } else { "unpublished" };
-    for a in &matched {
+    for (a, plan, note, checkpoint_topic) in plans {
         store::set_assignment_workflow_state(pool, a.id, target_state, now).await?;
         let attrs = av::load_attrs(pool, a.id)
             .await
             .map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
-        av::insert_version(&mut tx, a.id, &attrs.version_yaml(&["workflow_state"]), now).await?;
+        av::insert_version(&mut tx, a.id, &attrs.version_yaml(&["context_id", "workflow_state", "context_type", "title", "points_possible"]), now).await?;
         tx.commit().await?;
         store::touch_assignment_group_of(pool, a.id, now).await?;
+        let title = a.title.as_deref().unwrap_or("");
+        store::sync_assignment_content_tags(pool, a.id, title, if publish { "active" } else { "unpublished" }, now).await?;
+        store::mark_course_progressions_outdated(pool, course.id).await?;
+        if a.has_sub_assignments {
+            super::checkpoints::sync_from_parent(
+                pool, a, target_state, a.grading_type.as_deref().unwrap_or("points"), a.unlock_at, a.lock_at, now,
+            ).await.map_err(Fallback::after_write)?;
+        }
+        if let Some(plan) = plan {
+            super::submittable::apply(&call, &plan, now).await.map_err(Fallback::after_write)?;
+        }
+        if publish && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await? {
+            canvas_db::quizzes_store::sync_due_date_smart_alert(pool, a.id, a.due_at, now).await?;
+        }
+        if let Some(topic_id) = checkpoint_topic {
+            super::checkpoints::broadcast_created(&call, course.id, course.root_account_id, a.id, topic_id, now)
+                .await.map_err(Fallback::after_write)?;
+        }
+        if note {
+            let msg = crate::notifications::AssignmentMsg {
+                course_id: course.id, assignment_id: a.id, title: title.into(), due_at: a.due_at,
+            };
+            super::api_crud::send_note(&call, course.root_account_id, crate::notifications::AssignmentNote::Created, &msg, deprioritize)
+                .await.map_err(Fallback::after_write)?;
+        }
         if has_students && call.ctx.app.test_mode {
             // `publish!`/`unpublish!`: `update_cached_due_dates`
             super::slm::recompute(
@@ -1920,8 +1964,14 @@ async fn publish_or_unpublish_quizzes_action(
         super::refresh_participation_counts(pool, course.id, 1, now).await?;
     }
 
+    if let Some(error) = transition_error {
+        let mut at = crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"));
+        at.before_format = true;
+        return Err(crate::after_write::rescue(error, at));
+    }
     if wants_json {
-        return Ok(call.enc.render(StatusCode::OK, json!({})));
+        let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+        return Ok(crate::routes::auth::login_redirect::cache_buster(xhr, call.enc.render(StatusCode::OK, json!({}))));
     }
 
     let loc = format!("{}/courses/{}/quizzes", call.origin, course.id);
