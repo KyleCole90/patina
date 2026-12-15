@@ -177,7 +177,16 @@ def signed(s):
 
 
 def linked(s):
+    from copy import deepcopy
     cases = []
+    entry = next(c for c in notify(s) if c.name == "gql create")
+    for kind in ["fresh", "checkpoint"]:
+        for who in ["s", "t", None]:
+            case = deepcopy(entry)
+            case.name = f"gql lookup {kind} {who}"
+            case.who = who
+            case.json_body["variables"]["discussionTopicId"] = str(s[kind])
+            cases.append(case)
     for kind, item in s["linked"].items():
         for name, body, token in [
             ("label", {"label": "Changed"}, s["li_tok"]),

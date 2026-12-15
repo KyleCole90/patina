@@ -111,6 +111,33 @@ if %w[notify_h signed].include?(ENV["CASESET"])
   end
 end
 
-puts JSON.generate(linked:, li_tok:, jwk:, token:, root: root.id, admin_p: admin_p.id, t_p: tp.id, s_p: sp.id, s2_p: s2p.id, c: c.id, tool: tool.id,
+if ENV["CASESET"] == "linked"
+  # Discussion submissions keep the tool's webhook metadata, but neither
+  # Turnitin nor VeriCite accepts discussion_topic as a submission type.
+  Account.site_admin.enable_feature!(:discussion_checkpoints)
+  ck = DiscussionTopic.create_graded_topic!(course: c, title: "Checkpoints")
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck, checkpoint_label: CheckpointLabels::REPLY_TO_TOPIC,
+                                                      dates: [{ type: "everyone", due_at: 2.days.from_now }], points_possible: 6)
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck, checkpoint_label: CheckpointLabels::REPLY_TO_ENTRY,
+                                                      dates: [{ type: "everyone", due_at: 2.days.from_now }], points_possible: 7, replies_required: 2)
+  family = Lti::ProductFamily.create!(vendor_code: "test", product_code: "lookup-#{tag}", vendor_name: "Lookup", root_account: root)
+  guid = SecureRandom.uuid
+  proxy = Lti::ToolProxy.create!(context: root, guid:, shared_secret: "test", product_family: family, product_version: "1",
+                                 workflow_state: "active", lti_version: "LTI-2p0",
+                                 raw_data: { "tool_proxy_guid" => guid, "security_contract" => { "tool_service" => [] } })
+  Lti::ToolProxyBinding.create!(tool_proxy: proxy, context: root, enabled: true)
+  handler = proxy.resources.create!(resource_type_code: "lookup", name: "Check")
+  handler.message_handlers.create!(tool_proxy_id: proxy.id, message_type: "basic-lti-launch-request", launch_path: "https://tool.example.org/check",
+                                   capabilities: ["Canvas.placements.similarityDetection"])
+  [fresh.assignment, *ck.reload.assignment.sub_assignments].each do |assignment|
+    assignment.update_columns(turnitin_enabled: true)
+    AssignmentConfigurationToolLookup.create!(assignment:, context_type: "Account", tool_type: "Lti::MessageHandler",
+                                              tool_vendor_code: family.vendor_code, tool_product_code: family.product_code,
+                                              tool_resource_type_code: handler.resource_type_code)
+  end
+  DiscussionTopic::MaterializedView.for(ck)
+end
+
+puts JSON.generate(checkpoint: ck&.id, linked:, li_tok:, jwk:, token:, root: root.id, admin_p: admin_p.id, t_p: tp.id, s_p: sp.id, s2_p: s2p.id, c: c.id, tool: tool.id,
                    text: text.id, prev: prev.id, plain: plain.id, att: att.id, topic: topic.id, fresh: fresh.id,
                    e1: e1.id, e2: e2.id, gone: gone.id, line_item: ags.reload.line_items.first.id, ags_tok:, s_lti: s.reload.lti_id)

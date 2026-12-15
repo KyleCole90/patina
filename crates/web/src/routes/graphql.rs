@@ -60,11 +60,14 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn execute(State(app): State<AppState>, req: Request) -> Response {
+    // Rails ignores a browser-like list containing */* on non-XHR
+    // requests, including an anonymous JSON POST from a browser.
+    let xhr = req.headers().get("x-requested-with").is_some_and(|v| v == "XMLHttpRequest");
     let accept_json = req
         .headers()
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("application/json"));
+        .is_some_and(|v| v.contains("application/json") && (xhr || !v.split(',').any(|t| t.trim().starts_with("*/*"))));
     let raw = {
         let cookie = req.headers().get(header::COOKIE).cloned();
         let referer = req
@@ -190,14 +193,7 @@ fn login_redirect(call: &Call, raw: &RequestInfo) -> Outcome {
         .as_deref()
         .and_then(|r| clean_return_to(r, &call.origin));
     let now = call.ctx.clock.now().timestamp();
-    let mut sess = match (call.ctx.session.as_ref(), raw.cookie.as_ref()) {
-        (Some(_), Some(c)) => {
-            let mut h = axum::http::HeaderMap::new();
-            h.insert(header::COOKIE, c.clone());
-            SessionHash::from_headers_with_expiry(key, &h, now, call.ctx.session_expire_after)
-        }
-        _ => SessionHash::default(),
-    };
+    let mut sess = SessionHash::from_ctx(&call.ctx);
     if let Some(rt) = return_to {
         sess.set_str("return_to", &rt);
     }
