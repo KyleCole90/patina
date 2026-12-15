@@ -50,25 +50,25 @@
 <base target="_top" />
 <ul id="assignment_student_details">
   <li>
-    <span class="title">Due</span>
+    <span class="title">{{ t("Due") }}</span>
     <span class="value">
       {% if locked_due_display %}
         <span data-tooltip data-html-tooltip-title="{{ locked_due_title|safe }}">
           {{ locked_due_display }}
         </span>
       {% else %}
-        No due date
+        {{ t("No due date") }}
       {% endif %}
     </span>
   </li>
 
   <li>
-    <span class="title">Points</span>
+    <span class="title">{{ t("Points") }}</span>
     <span class="value">{{ locked_points_display }}</span>
   </li>
 
   {% if available_display %}<li>
-    <span class="title">Available</span>
+    <span class="title">{{ t("Available", key="shared.available_dates.headers.available") }}</span>
     <span class="value"> {{ available_display }}{% if available_duration %} <span style="font-size: 0.8em;">{{ available_duration }}</span>{% endif %} </span>
   </li>{% endif %}
 </ul>
@@ -105,41 +105,7 @@
       </div>
     </div>
     {% if lti_asset_processor %}<div id="assignment_asset_processor_eula"></div>{% endif %}
-    <ul class='student-assignment-overview'>
-  <li>
-    <span class='title'>{{ t("Due", key="assignments.student_assignment_overview.due_at") }}</span>
-    <span class='value'>
-          <span class="date_text">
-            {% if multiple_due_dates_html %}{{ multiple_due_dates_html|safe }}{% elif due_date_display %}{{ t_html("%{date} by %{time}", key="assignments.student_assignment_overview.date_time_by", date='<span class="display_date">' ~ (due_date_display|escape) ~ '</span>', time='<span class="display_time">' ~ (due_time_display|escape) ~ '</span>') }}{% else %}{{ t("No Due Date", key="assignments.student_assignment_overview.no_due_date") }}{% endif %}
-          </span><!--
-        --></span>
-  </li>
-  {% if not restrict_quantitative_data %}<li>
-      <span class='title'>{{ t("Points", key="assignments.student_assignment_overview.points") }}</span>
-      <span class='value'>{{ points_display }}</span>
-    </li>
-  {% endif %}{% if expects_submission_or_external %}<li>
-      <span class='title'>{{ t("Submitting", key="assignments.student_assignment_overview.submitting") }}</span>
-      <span class='value'>{{ submitting_display }}</span>
-    </li>
-    {% if file_types_display %}<li>
-        <span class='title'>{{ t("File Types", key="assignments.student_assignment_overview.submission_types") }}</span>
-        <span class='value'>{{ file_types_display }}</span>
-      </li>
-    {% endif %}{% endif %}{% if allowed_attempts %}<li>
-      <span class='title'>{{ t("Attempts", key="assignments.student_assignment_overview.attempts") }}</span>
-      <span class='value'>{{ current_attempts }}</span>
-    </li>
-    <li>
-      <span class='title'>{{ t("Allowed Attempts", key="assignments.student_assignment_overview.allowed_attempts") }}</span>
-      <span class='value'>{{ allowed_attempts }}</span>
-    </li>
-  {% endif %}{% if available_display %}<li>
-    <span class="title">{{ t("Available", key="shared.available_dates.headers.available") }}</span>
-    <span class="value"> {{ available_display }}{% if available_duration %} <span style="font-size: 0.8em;">{{ available_duration }}</span>{% endif %} </span>
-  </li>{% endif %}
-  <div class="clear"></div>
-</ul>
+{% include "student_overview.html" %}
 
   <div class="clear"></div>
 

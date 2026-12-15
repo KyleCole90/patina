@@ -58,7 +58,7 @@ fn format_rubric_num_raw(f: f64) -> String {
 }
 
 /// `I18n.n` (`number_to_delimited`) on a number already printed the Ruby way.
-fn localize_num(locale: &str, printed: &str) -> String {
+pub(super) fn localize_num(locale: &str, printed: &str) -> String {
     let (int, frac) = printed.split_once('.').map_or((printed, None), |(i, f)| (i, Some(f)));
     let int = int.parse::<i64>().map_or_else(|_| int.to_string(), |i| crate::i18n::delimited(locale, i));
     match frac {

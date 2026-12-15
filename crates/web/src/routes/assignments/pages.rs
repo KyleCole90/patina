@@ -152,6 +152,11 @@ fn templates() -> &'static Environment<'static> {
         )
         .expect("submit_assignment.html template");
         e.add_template(
+            "student_overview.html",
+            include_str!("../../../templates/assignments/student_overview.html"),
+        )
+        .expect("student_overview.html template");
+        e.add_template(
             "show_student.html",
             include_str!("../../../templates/assignments/show_student.html"),
         )
@@ -2837,9 +2842,17 @@ async fn show_assignment_inner(
 
     // `context_module_action(:read)` unless locked without `can_view`.
     if let Some(uid) = me {
-        if !lock.as_ref().is_some_and(|l| l.can_view != Some(true)) {
-            let tags = crate::routes::modules::progression::assignment_all_tags(&rows, asg_id);
-            crate::routes::modules::progression::read_action(&req.ctx, course_id, uid, &tags).await?;
+        use crate::routes::modules::progression;
+        if lock.as_ref().and_then(|l| l.context_module.as_ref())
+            .is_some_and(|cm| cm.workflow_state != "unpublished" && cm.unlock_at.is_some_and(|t| t > now))
+        {
+            // available_for? checks the pending module's progression even
+            // when the date alone tells the serializer it is locked.
+            let tags = progression::assignment_all_tags(&rows, asg_id);
+            progression::gated_tag_locks_including_pending(&req.ctx, course_id, uid, &tags, true).await?;
+        } else if !lock.as_ref().is_some_and(|l| l.can_view != Some(true)) {
+            let tags = progression::assignment_all_tags(&rows, asg_id);
+            progression::read_action(&req.ctx, course_id, uid, &tags).await?;
         }
     }
 
@@ -2875,9 +2888,6 @@ async fn show_assignment_inner(
         let a2_obs = resolve_a2_observer(pool, &shell, course_id, uid, &headers).await?;
         a2_delete_cookie = a2_obs.delete_obs_cookie;
         if let Some(student_id) = a2_obs.student_to_view {
-            if is_external_tool {
-                return Err(Fallback("assignments#show a2 external_tool"));
-            }
             if can_read_own_sub && ctx.can("read_grades") {
                 let own = store::find_student_submission_for_page(pool, asg_id, uid).await?;
                 if let Some(sub) = own.filter(|s| submission_is_graded(s) || s.submission_type.is_some()) {
@@ -2987,11 +2997,30 @@ async fn show_assignment_inner(
             };
 
             let mut env = Map::new();
-            env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
-            env.insert(
-                "media_comment_asset_string".into(),
-                Value::String(format!("user_{uid}")),
-            );
+            env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), if is_external_tool {
+                json!(a_row.points_possible)
+            } else {
+                Value::Null
+            });
+            env.insert("media_comment_asset_string".into(), json!(format!("user_{uid}")));
+            if is_external_tool && (lock.is_none() || can_update) {
+                let tag = rows.external_tool_tags.get(&asg_id)
+                    .filter(|t| t.content_type.as_deref().is_none_or(|ty| ty == "ContextExternalTool"));
+                let tool = if let Some(tag) = tag {
+                    let course = canvas_db::modules_rows::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+                    let controls = fenv.feature_enabled(&root_target, "lti_registrations_next").await?;
+                    crate::routes::lti::tool_finder::course_tag_tool(
+                        pool, &course, tag.url.as_deref(), tag.content_id, controls,
+                    ).await?
+                } else {
+                    None
+                };
+                let settings = crate::routes::lti::settings::parse_settings(tool.as_ref().and_then(|t| t.settings.as_deref()))?;
+                env.insert("LTI_TOOL".into(), json!("true"));
+                env.insert("LTI_TOOL_ID".into(), json!(tool.as_ref().map(|t| t.id)));
+                env.insert("LTI_TOOL_SELECTION_WIDTH".into(), json!(settings.get("selection_width")));
+                env.insert("LTI_TOOL_SELECTION_HEIGHT".into(), json!(settings.get("selection_height")));
+            }
             if a2_obs.is_student_ctx {
                 env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), eula_launch_urls.clone());
             }
@@ -3153,18 +3182,7 @@ async fn show_assignment_inner(
     }
 
     // --- Branch A2: Classic Student / Observer / Public View (`!is_admin`) ---
-    // `lock_explanation` (canvas-serializers) has no catalogue
-    if shell.locale != "en" && !is_admin && lock.is_some() {
-        return Err(Fallback("assignments#show student locked view in a locale"));
-    }
     if !is_admin {
-        let lock_summary = lock.as_ref().map(|l| ClassicLockInfo {
-            unlock_at: l.unlock_at,
-            lock_at: l.lock_at,
-            can_view: l.can_view == Some(true),
-            has_context_module: l.context_module.is_some(),
-            info: l.clone(),
-        });
         return show_classic_student_view(
             &req,
             &shell,
@@ -3182,7 +3200,7 @@ async fn show_assignment_inner(
             &account_chain,
             &account_ids,
             &rows,
-            lock_summary,
+            lock,
             eff_dates,
             can_update,
             can_submit,
@@ -3204,10 +3222,8 @@ async fn show_assignment_inner(
 
     let me = me.expect("is_admin requires login");
 
-    if lock.is_some() {
-        return Err(Fallback("assignments#show locked"));
-    }
-
+    // AbstractAssignment#low_level_locked_for? with check_policies
+    // ignores locks for read_as_admin, as does assignment_lock_info.
     // --- Teacher / Admin Views (A2 Teacher OR Classic Teacher) ---
     let filter_sg_flag = fenv
         .feature_enabled(&root_target, "filter_speed_grader_by_student_group")
@@ -3250,12 +3266,15 @@ async fn show_assignment_inner(
     .await?;
     let sections = penv::active_course_sections(pool, course_id).await?;
     let user_sub = store::find_user_submission_page(pool, asg_id, me).await?;
-    if can_read_own_sub && ctx.can("read_grades") {
-        let own = store::find_student_submission_for_page(pool, asg_id, me).await?;
-        if let Some(sub) = own.filter(|s| submission_is_graded(s) || s.submission_type.is_some()) {
-            // write-safety: see enqueue_submission_module_action
-            enqueue_submission_module_action(pool, req.ctx.app.test_mode, sub.id, now).await?;
-        }
+    let own = if can_read_own_sub && ctx.can("read_grades") {
+        store::find_student_submission_for_page(pool, asg_id, me).await?
+            .filter(|s| submission_is_graded(s) || s.submission_type.is_some())
+    } else {
+        None
+    };
+    if let Some(sub) = &own {
+        // write-safety: see enqueue_submission_module_action
+        enqueue_submission_module_action(pool, req.ctx.app.test_mode, sub.id, now).await?;
     }
 
     let large_roster_default =
@@ -3345,9 +3364,6 @@ async fn show_assignment_inner(
         );
     }
     if is_external_tool {
-        if shell.locale != "en" {
-            return Err(Fallback("assignments#show view in a locale"));
-        }
         // `content_tag_redirect` runs before the RCE env and the A2 teacher views
         let desc = rewrite_assignment_description(
             &req,
@@ -3361,28 +3377,26 @@ async fn show_assignment_inner(
             false,
         )
         .await?;
-        tool_page::guard(
-            &req,
-            &shell,
-            &ctx,
-            &fenv,
-            &course_target,
-            course_id,
-            asg_id,
-            is_quiz_lti,
-            &desc,
-            user_sub.as_ref().is_some_and(|s| s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)),
-        )
-        .await?;
-        let overview = if ctx.can("participate_as_student") {
+        let active = super::rubric_views::load_active_rubric(&req, &shell, pool, &ctx, course_id, asg_id).await?;
+        let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id).await?;
+        let sidebar = if !is_quiz_lti && own.is_some() {
             let zones = ShowZones::load(pool, &shell, course_id, course_env.root_account_id, now).await?;
-            let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id).await?;
-            let paces = course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
-            Some(tool_overview(a_row, eff_dates, paces, &zones, rqd))
+            Some(submission_sidebar(&req, &ctx, &fenv, course_id, a_row, own.as_ref(), &zones, rqd).await?)
         } else {
             None
         };
-        let non_scoring_rubrics = fenv.feature_enabled(&root_target, "non_scoring_rubrics").await?;
+        let rubrics = tool_page::rubrics(
+            &req, &shell, &ctx, &fenv, &course_target, &root_target, &site_admin_target,
+            a_row, active.as_ref(), can_update, a2_student, is_quiz_lti, in_module, false,
+            own.as_ref(), &mut env,
+        ).await?;
+        let overview = if ctx.can("participate_as_student") {
+            let zones = ShowZones::load(pool, &shell, course_id, course_env.root_account_id, now).await?;
+            let paces = course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
+            Some(tool_overview(a_row, eff_dates, paces, &zones, rqd, own.as_ref()))
+        } else {
+            None
+        };
         let quiz_return_url = if is_quiz_lti {
             let referer = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok());
             tool_page::quiz_return_url(&shell, &fenv, &root_target, course_id, referer).await?
@@ -3403,13 +3417,13 @@ async fn show_assignment_inner(
             can_update,
             can_edit_assignments: ctx.can("manage_assignments_edit"),
             can_view_sg_link,
-            non_scoring_rubrics,
-            show_external_tools_div: true,
+            rubrics,
+            sidebar,
+            xhr: page::error_pages::is_xhr(&headers),
             quiz_lti: is_quiz_lti,
             quiz_return_url,
             module_tag_id: if in_module { canvas_db::lti13_launch::assignment_first_module_tag_id(pool, asg_id).await? } else { None },
             mark_done,
-            rubric_sequence_footer: in_module && !(a2_student && !is_admin),
             borderless,
             env,
         };
@@ -4105,12 +4119,47 @@ async fn show_assignment_inner(
     Ok(resp)
 }
 
-struct ClassicLockInfo {
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
-    can_view: bool,
-    has_context_module: bool,
-    info: canvas_serializers::locked_for::LockInfo,
+/// Canvas::LockExplanation for the classic show template. The controller
+/// removes lock_at when unlock_at is present before rendering this view.
+fn assignment_lock_explanation(
+    info: &canvas_serializers::locked_for::LockInfo,
+    zones: &ShowZones,
+    origin: &str,
+    course_id: i64,
+) -> String {
+    use crate::i18n::t_wrapped;
+    let l = &zones.locale;
+    if let Some(unlock) = info.unlock_at {
+        return t_wrapped(l, "messages.assignment_locked_until",
+            "This assignment is locked until %{date}.", &[("date", &zones.datetime(unlock))], &[]);
+    }
+    if let Some(lock) = info.lock_at {
+        return t_wrapped(l, "messages.assignment_locked_at",
+            "This assignment was locked %{at}.", &[("at", &zones.datetime(lock))], &[]);
+    }
+    let Some(cm) = &info.context_module else {
+        return t_wrapped(l, "messages.assignment_locked", "This assignment is currently locked.", &[], &[]);
+    };
+    if cm.workflow_state == "unpublished" {
+        return t_wrapped(l, "messages.assignment_unpublished_module",
+            "This assignment is part of an unpublished module and is not available yet.", &[], &[]);
+    }
+    let name = cm.name.as_deref().unwrap_or_default();
+    let mut html = if let Some(unlock) = cm.unlock_at.filter(|t| *t > zones.now) {
+        t_wrapped(l, "messages.assignment_module_time_locked",
+            "This assignment is part of the module *%{module}*, which is locked until %{time}.",
+            &[("module", name), ("time", &zones.datetime(unlock))], &["<b>\\1</b>"])
+    } else {
+        t_wrapped(l, "messages.assignment_locked_module",
+            "This assignment is part of the module *%{module}* and hasn't been unlocked yet.",
+            &[("module", name)], &["<b>\\1</b>"])
+    };
+    canvas_serializers::locked_for::append_prerequisites(
+        &mut html, origin, course_id, cm.id, &info.asset_string,
+        |wrapper| t_wrapped(l, "messages.visit_modules_page",
+            "*Visit the course modules page for information on how to unlock this content.*", &[], &[wrapper]),
+    );
+    html
 }
 
 fn parse_comma_ids(raw: Option<&str>) -> Vec<i64> {
@@ -4139,22 +4188,24 @@ fn readable_duration(l: &str, total_seconds: i64) -> String {
     }
 }
 
-/// `assignments/_student_assignment_overview` on the tool page. The page
-/// falls back on a current submission (its sidebar), so the attempt count
-/// is 0 and no extra attempts apply.
+/// `assignments/_student_assignment_overview` on the tool page.
 fn tool_overview(
     a_row: &adb::Assignment,
     (unlock_at, lock_at, due_at): (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>),
     enable_course_paces: bool,
     zones: &ShowZones,
     rqd: bool,
+    sub: Option<&store::StudentSubmissionPageRow>,
 ) -> tool_page::Overview {
     let (available, duration) = format_available_dates(unlock_at, lock_at, enable_course_paces, zones);
     tool_page::Overview {
         due: due_at.map(|d| (zones.date(d, false), zones.time(d))),
-        points: (!rqd).then(|| format_points_display("en", a_row.points_possible)),
-        submitting: readable_submission_types("en", a_row.submission_types.as_deref()).unwrap_or_default(),
-        attempts: a_row.allowed_attempts.filter(|n| *n > 0).map(|n| (0, i64::from(n))),
+        points: (!rqd).then(|| format_points_display_in(&zones.locale, "assignments.student_assignment_overview.no_points", a_row.points_possible)),
+        submitting: readable_submission_types(&zones.locale, a_row.submission_types.as_deref()).unwrap_or_default(),
+        attempts: a_row.allowed_attempts.filter(|n| *n > 0).map(|n| (
+            i64::from(sub.and_then(|s| s.attempt).unwrap_or(0)),
+            i64::from(n) + i64::from(sub.and_then(|s| s.extra_attempts).unwrap_or(0)),
+        )),
         available: available.map(|a| (a, duration)),
     }
 }
@@ -4198,18 +4249,11 @@ fn format_available_dates(
     }
 }
 
-fn format_locked_points(pts: Option<f64>) -> String {
-    match pts {
-        None => "_".into(),
-        Some(v) => {
-            let rounded = (v * 100.0).round() / 100.0;
-            if (rounded - rounded.round()).abs() < 1e-9 {
-                format!("{}", rounded.round() as i64)
-            } else {
-                format!("{rounded}")
-            }
-        }
-    }
+fn format_locked_points(locale: &str, pts: Option<f64>) -> String {
+    pts.map_or_else(|| "_".into(), |v| {
+        let rounded = (v * 100.0).round() / 100.0;
+        super::rubric_views::localize_num(locale, &rounded.to_string())
+    })
 }
 
 /// `AssignmentsHelper#i18n_grade`: `I18n.n(round_if_whole(number), percentage:)`.
@@ -4430,6 +4474,346 @@ fn allowed_extensions(a_row: &adb::Assignment) -> Result<Vec<String>, Fallback> 
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn legacy_rubrics(
+    pool: &canvas_db::PgPool,
+    shell: &Shell,
+    fenv: &FlagEnv<'_>,
+    root_target: &Target,
+    course_id: i64,
+    a_row: &adb::Assignment,
+    active_rubric: Option<&super::rubric_views::ActiveRubricCtx>,
+    can_update: bool,
+    rqd: bool,
+    is_student_enrolled: bool,
+    in_module: bool,
+    a2_view: bool,
+    show_external_tools_before_results: bool,
+) -> Result<String, Fallback> {
+    // Rubrics component (rendered for student view even when enhanced_rubrics is enabled)
+    let asset_manifest = assets::get().map_err(Fallback)?;
+    let find_png = asset_manifest
+        .url_for("images/find.png")
+        .unwrap_or_else(|| "/images/find.png".into());
+    let rubric_comment_png = asset_manifest
+        .url_for("images/rubric_comment.png")
+        .unwrap_or_else(|| "/images/rubric_comment.png".into());
+    let non_scoring_rubrics = fenv
+        .feature_enabled(root_target, "non_scoring_rubrics")
+        .await?;
+    let range_rating_enabled = fenv
+        .feature_enabled(root_target, "rubric_criterion_range")
+        .await?;
+    let show_grading = !matches!(a_row.submission_types.as_deref().unwrap_or(""), "online_quiz" | "not_graded");
+
+    let active_rubric_html = if let Some(ar) = active_rubric.filter(|_| !a2_view) {
+        super::rubric_views::render_active_rubric_html(
+            pool,
+            templates(),
+            ar,
+            &super::rubric_views::RenderRubricOpts {
+                course_id,
+                base_url: &shell.base_url,
+                locale: &shell.locale,
+                find_png: &find_png,
+                rubric_comment_png: &rubric_comment_png,
+                editable: can_update,
+                edit_view: ar.can_update_assoc,
+                restrict_quantitative_data: rqd,
+                non_scoring_rubrics,
+                range_rating_enabled,
+                show_grading_checkbox: show_grading,
+                viewer_is_student: is_student_enrolled,
+            },
+        )
+        .await?
+    } else {
+        String::new()
+    };
+
+    template("rubrics_component.html")
+        .render(context! {
+            course_id => course_id,
+            assignment_id => a_row.id,
+            base_url => &shell.base_url,
+            find_png => &find_png,
+            rubric_comment_png => &rubric_comment_png,
+            has_module_tags => in_module && !a2_view,
+            can_update => can_update,
+            non_scoring_rubrics => non_scoring_rubrics,
+            show_grading => show_grading,
+            show_external_tools_div => !show_external_tools_before_results,
+            active_rubric_html => &active_rubric_html,
+            has_active_rubric => active_rubric.is_some(),
+            locale => &shell.locale,
+        })
+        .map_err(|e| Fallback::template_error("rubrics_component", &e))
+}
+
+/// Both the classic assignment and the LTI launch render _submission_sidebar.
+#[allow(clippy::too_many_arguments)]
+async fn submission_sidebar(
+    req: &Req,
+    ctx: &CourseShell,
+    fenv: &FlagEnv<'_>,
+    course_id: i64,
+    a_row: &adb::Assignment,
+    current_user_sub: Option<&store::StudentSubmissionPageRow>,
+    zones: &ShowZones,
+    rqd: bool,
+) -> Result<(String, bool), Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let l = zones.locale.as_str();
+    let now = zones.now;
+    let asg_id = a_row.id;
+    let me = current_user_sub.map(|s| s.user_id);
+    let st_raw = a_row.submission_types.as_deref().unwrap_or("");
+    let expects_external = matches!(st_raw, "on_paper" | "external_tool");
+    let expects_submission = !st_raw.is_empty()
+        && !expects_external
+        && !matches!(st_raw, "none" | "not_graded" | "wiki_page");
+    let sub_has_submission = current_user_sub.is_some_and(|s| s.submission_type.is_some());
+    let sub_late = current_user_sub.is_some_and(|s| submission_is_late(s, now));
+    let sidebar_peer_reviews: Vec<Value> = if let (Some(uid), Some(sub)) = (me, current_user_sub) {
+        if a_row.peer_reviews && sub.user_id == uid {
+            store::student_sidebar_peer_reviews(pool, course_id, sub.id)
+                .await?
+                .into_iter()
+                .map(|pr| {
+                    let completed = pr.workflow_state == "completed";
+                    let title = if completed {
+                        crate::i18n::t(l, "tooltips.finished", "finished", &[])
+                    } else {
+                        crate::i18n::t(l, "tooltips.incomplete", "incomplete", &[])
+                    };
+                    let icon_class = if completed { "icon-check" } else { "icon-warning" };
+                    let (url, label) = if a_row.anonymous_peer_reviews {
+                        let anon = pr.asset_anonymous_id.as_deref().unwrap_or("");
+                        (
+                            format!("/courses/{course_id}/assignments/{asg_id}/anonymous_submissions/{anon}"),
+                            crate::i18n::t(l, "anonymous_user", "Anonymous User", &[]),
+                        )
+                    } else {
+                        (
+                            format!("/courses/{course_id}/assignments/{asg_id}/submissions/{}", pr.asset_user_id),
+                            pr.asset_user_name.unwrap_or_default(),
+                        )
+                    };
+                    json!({
+                        "title": title,
+                        "icon_class": icon_class,
+                        "url": url,
+                        "label": label,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let comments_raw = if let Some(sub) = current_user_sub {
+        store::submission_visible_comments_page(pool, sub.id).await?
+    } else {
+        vec![]
+    };
+
+    let post_manually = if current_user_sub.is_some() {
+        store::assignment_post_manually(pool, course_id, asg_id).await?
+    } else {
+        false
+    };
+    let hide_grade = current_user_sub.is_some_and(|sub| {
+        if post_manually {
+            sub.posted_at.is_none()
+        } else {
+            let resubmitted = submission_needs_grading(sub) && sub.grade_matches_current_submission == Some(false);
+            (submission_is_graded(sub) || resubmitted) && sub.posted_at.is_none()
+        }
+    });
+    // `_submission_sidebar` under restrict_quantitative_data: "Grade: %{grade}" from
+    // `score_to_grade(score, grade, force_letter_grade: true)`
+    let rqd_grade = match current_user_sub {
+        Some(sub) if rqd && sub.grade.is_some() && !hide_grade && sub.excused != Some(true) => {
+            let (Some(g_asg), Some(g_course)) = (
+                canvas_db::submissions_grading::load_grading_assignment(pool, asg_id).await?,
+                canvas_db::submissions_grading::load_grading_course(pool, course_id).await?,
+            ) else {
+                return Err(Fallback::NOT_FOUND);
+            };
+            let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &g_asg, &g_course, now).await?;
+            Some(forced_letter_grade(sub.score, sub.grade.as_deref(), a_row.points_possible, &gs)?.replace('-', "\u{2212}"))
+        }
+        _ => None,
+    };
+
+    // Sidebar (`_assignment_sidebar` + `_submission_sidebar`)
+    let mut emit_progress_pill_bundle = false;
+    let right_side = if let (Some(me), Some(sub)) = (me, current_user_sub) {
+        let proxy_submitter_name = if let Some(pid) = sub.proxy_submitter_id {
+            store::user_short_name(pool, pid).await?
+        } else {
+            None
+        };
+        let sub_submitted_at = sub
+            .submitted_at
+            .map(|dt| zones.datetime(dt))
+            .unwrap_or_default();
+        let sub_url = if sub.submission_type.as_deref() == Some("online_url") {
+            sub.url.clone()
+        } else {
+            None
+        };
+        let mut sub_attachments_json: Vec<Value> = Vec::new();
+        if sub.submission_type.as_deref() == Some("online_upload") {
+            let mut att_ids = parse_comma_ids(sub.attachment_ids.as_deref());
+            if att_ids.is_empty() {
+                if let Some(aid) = sub.attachment_id {
+                    att_ids.push(aid);
+                }
+            }
+            if !att_ids.is_empty() {
+                let atts = store::submission_attachments_page(pool, &att_ids).await?;
+                let by_id: HashMap<i64, &store::SubmissionAttachmentPageRow> =
+                    atts.iter().map(|a| (a.id, a)).collect();
+                for aid in &att_ids {
+                    if let Some(a) = by_id.get(aid) {
+                        emit_progress_pill_bundle = true;
+                        sub_attachments_json.push(json!({
+                            "id": a.id,
+                            "display_name": a.display_name.as_deref().unwrap_or(""),
+                            "upload_status": if a.has_failed_status { "failed" } else { "success" },
+                        }));
+                    }
+                }
+            }
+        }
+        let show_grade = sub.grade.is_some() && !hide_grade;
+        let grade_display = match &rqd_grade {
+            Some(g) => g.clone(),
+            None => sub
+                .grade
+                .as_deref()
+                .map(|g| format_i18n_grade_in(l, g, a_row.grading_type.as_deref()))
+                .unwrap_or_default(),
+        };
+        let has_rubric_assessment =
+            store::submission_has_active_rubric_assessment(pool, sub.id).await?;
+
+        let mut comments_json: Vec<Value> = Vec::new();
+        if !hide_grade && !comments_raw.is_empty() {
+            let mut all_catt_ids: Vec<i64> = Vec::new();
+            for c in &comments_raw {
+                all_catt_ids.extend(parse_comma_ids(c.attachment_ids.as_deref()));
+            }
+            let catt_rows = store::submission_attachments_page(pool, &all_catt_ids).await?;
+            let catt_by_id: HashMap<i64, &store::SubmissionAttachmentPageRow> =
+                catt_rows.iter().map(|a| (a.id, a)).collect();
+            for c in &comments_raw {
+                // `SubmissionComment#can_read_author?`
+                let is_anon = c.anonymous == Some(true);
+                let anonymize_students = a_row.anonymous_grading == Some(true) && a_row.grades_published_at.is_none();
+                let mut can_read_author = if c.author_id == Some(me) {
+                    true
+                } else if c.author_id == Some(sub.user_id) {
+                    !anonymize_students
+                } else {
+                    (!is_anon && !a_row.anonymous_peer_reviews) || ctx.can("view_all_grades")
+                };
+                if !can_read_author {
+                    if let Some(aid) = c.author_id {
+                        let kinds = store::user_course_enrollment_types(pool, course_id, aid).await?;
+                        if kinds.iter().any(|k| matches!(k.as_str(), "TeacherEnrollment" | "TaEnrollment")) {
+                            can_read_author = true;
+                        } else if !kinds.is_empty()
+                            && kinds.iter().all(|k| matches!(k.as_str(), "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"))
+                        {
+                            can_read_author = false;
+                        } else {
+                            let scope = GroupScope {
+                                users: vec![UserId(aid)],
+                                courses: vec![CourseId(course_id)],
+                                ..Default::default()
+                            };
+                            let pfacts = load_groups(pool, &scope).await?;
+                            let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+                            can_read_author = pflags
+                                .settle(fenv, |features| {
+                                    let p = Policy::new(&pfacts, features, now);
+                                    pfacts
+                                        .courses
+                                        .get(&CourseId(course_id))
+                                        .is_some_and(|cf| p.grants(cf, Some(UserId(aid)), "view_all_grades"))
+                                })
+                                .await?;
+                        }
+                    }
+                }
+                let author = if can_read_author {
+                    c.author_name.clone().unwrap_or_default()
+                } else {
+                    crate::i18n::t_inferred(l, "Anonymous User", &[])
+                };
+                let c_atts: Vec<Value> = parse_comma_ids(c.attachment_ids.as_deref())
+                    .into_iter()
+                    .filter_map(|aid| {
+                        catt_by_id.get(&aid).map(|a| {
+                            json!({
+                                "id": a.id,
+                                "display_name": a.display_name.as_deref().unwrap_or(""),
+                                "mime_class": canvas_serializers::attachment::mime_class(a.content_type.as_deref()),
+                            })
+                        })
+                    })
+                    .collect();
+                comments_json.push(json!({
+                    "id": c.id,
+                    "comment": c.comment.as_deref().unwrap_or(""),
+                    "author": author,
+                    "created_at": zones.datetime(c.created_at),
+                    "attachments": c_atts,
+                }));
+            }
+        }
+
+        template("submission_sidebar.html")
+            .render(context! {
+                has_submission => true,
+                course_id => course_id,
+                assignment_id => asg_id,
+                user_id => me,
+                sub_excused => sub.excused == Some(true),
+                expects_submission => expects_submission,
+                sub_has_submission => sub_has_submission,
+                proxy_submitter_name => proxy_submitter_name,
+                sub_late => sub_late,
+                sub_submitted_at => sub_submitted_at,
+                sub_url => sub_url,
+                sub_attachments => sub_attachments_json,
+                show_grade => show_grade,
+                grade_display => grade_display,
+                rqd_grade => rqd_grade.is_some(),
+                points_possible_display => format_points_display(l, a_row.points_possible),
+                locale => l,
+                graded_anonymously => sub.graded_anonymously == Some(true),
+                has_rubric_assessment => has_rubric_assessment,
+                has_peer_reviews => a_row.peer_reviews && sub.user_id == me,
+                peer_reviews => sidebar_peer_reviews,
+                hide_grade => hide_grade,
+                comments => comments_json,
+            })
+            .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
+    } else {
+        template("submission_sidebar.html")
+            .render(context! { has_submission => false, locale => l })
+            .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
+    };
+
+    Ok((right_side, emit_progress_pill_bundle))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn show_classic_student_view(
     req: &Req,
     shell: &Shell,
@@ -4447,7 +4831,7 @@ async fn show_classic_student_view(
     account_chain: &[penv::AccountSettingRow],
     account_ids: &[i64],
     rows: &AssignmentRows,
-    lock: Option<ClassicLockInfo>,
+    lock: Option<canvas_serializers::locked_for::LockInfo>,
     eff_dates: (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>),
     can_update: bool,
     can_submit: bool,
@@ -4472,17 +4856,16 @@ async fn show_classic_student_view(
     let enable_course_paces =
         course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
     let lock = if enable_course_paces {
-        lock.filter(|l| l.has_context_module)
+        lock.filter(|l| l.context_module.is_some())
     } else {
         lock
     };
 
-    let show_locked_page = lock.as_ref().is_some_and(|l| !l.can_view);
+    let show_locked_page = lock.as_ref().is_some_and(|l| l.can_view != Some(true));
     let _ = in_module;
 
     let active_rubric =
         super::rubric_views::load_active_rubric(req, shell, pool, &ctx, course_id, asg_id).await?;
-    let has_active_rubric = active_rubric.is_some();
 
     let desc_raw = a_row.description.as_deref().unwrap_or("");
     let is_ext_tool = a_row.submission_types.as_deref() == Some("external_tool");
@@ -4610,87 +4993,21 @@ async fn show_classic_student_view(
         enqueue_submission_module_action(pool, req.ctx.app.test_mode, sub.id, now).await?;
     }
 
-    let sidebar_peer_reviews: Vec<Value> = if let (Some(uid), Some(sub)) = (me, current_user_sub) {
-        if a_row.peer_reviews && sub.user_id == uid {
-            store::student_sidebar_peer_reviews(pool, course_id, sub.id)
-                .await?
-                .into_iter()
-                .map(|pr| {
-                    let completed = pr.workflow_state == "completed";
-                    let title = if completed {
-                        crate::i18n::t(l, "tooltips.finished", "finished", &[])
-                    } else {
-                        crate::i18n::t(l, "tooltips.incomplete", "incomplete", &[])
-                    };
-                    let icon_class = if completed { "icon-check" } else { "icon-warning" };
-                    let (url, label) = if a_row.anonymous_peer_reviews {
-                        let anon = pr.asset_anonymous_id.as_deref().unwrap_or("");
-                        (
-                            format!("/courses/{course_id}/assignments/{asg_id}/anonymous_submissions/{anon}"),
-                            crate::i18n::t(l, "anonymous_user", "Anonymous User", &[]),
-                        )
-                    } else {
-                        (
-                            format!("/courses/{course_id}/assignments/{asg_id}/submissions/{}", pr.asset_user_id),
-                            pr.asset_user_name.unwrap_or_default(),
-                        )
-                    };
-                    json!({
-                        "title": title,
-                        "icon_class": icon_class,
-                        "url": url,
-                        "label": label,
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-
     let (eff_unlock_at, eff_lock_at, eff_due_at) = eff_dates;
-    let comments_raw = if let Some(sub) = current_user_sub {
-        store::submission_visible_comments_page(pool, sub.id).await?
-    } else {
-        vec![]
-    };
-
     let zones = ShowZones::load(pool, shell, course_id, course_env.root_account_id, now).await?;
 
     let st_raw = a_row.submission_types.as_deref().unwrap_or("");
     let has_media_recording = st_raw.contains("media_recording");
 
     let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id).await?;
-    let post_manually = if current_user_sub.is_some() {
-        store::assignment_post_manually(pool, course_id, asg_id).await?
-    } else {
-        false
-    };
-    let hide_grade = current_user_sub.is_some_and(|sub| {
-        if post_manually {
-            sub.posted_at.is_none()
-        } else {
-            let resubmitted = submission_needs_grading(sub) && sub.grade_matches_current_submission == Some(false);
-            (submission_is_graded(sub) || resubmitted) && sub.posted_at.is_none()
-        }
-    });
-    // `_submission_sidebar` under restrict_quantitative_data: "Grade: %{grade}" from
-    // `score_to_grade(score, grade, force_letter_grade: true)`
-    let rqd_grade = match current_user_sub {
-        Some(sub) if rqd && sub.grade.is_some() && !hide_grade && sub.excused != Some(true) => {
-            let (Some(g_asg), Some(g_course)) = (
-                canvas_db::submissions_grading::load_grading_assignment(pool, asg_id).await?,
-                canvas_db::submissions_grading::load_grading_course(pool, course_id).await?,
-            ) else {
-                return Err(Fallback::NOT_FOUND);
-            };
-            let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &g_asg, &g_course, now).await?;
-            Some(forced_letter_grade(sub.score, sub.grade.as_deref(), a_row.points_possible, &gs)?.replace('-', "\u{2212}"))
-        }
-        _ => None,
-    };
+    let expects_external = matches!(st_raw, "on_paper" | "external_tool");
+    let expects_submission = !st_raw.is_empty()
+        && !expects_external
+        && !matches!(st_raw, "none" | "not_graded" | "wiki_page");
+    let sub_has_submission = current_user_sub.is_some_and(|s| s.submission_type.is_some());
+    let sub_late = current_user_sub.is_some_and(|s| submission_is_late(s, now));
+    let (right_side, emit_progress_pill_bundle) =
+        submission_sidebar(req, &ctx, fenv, course_id, a_row, current_user_sub, &zones, rqd).await?;
 
     // Build ENV (matching AssignmentsController#show lines 318-577)
     let assign_to_tags =
@@ -4807,26 +5124,21 @@ async fn show_classic_student_view(
     // `content_tag_redirect` needs `@unlocked`: a locked one renders this page
     if a_row.submission_types.as_deref() == Some("external_tool") && lock.is_none() {
         let is_quiz_lti = tool_page::quiz_lti(req, rows.external_tool_tags.get(&asg_id)).await?;
-        if is_quiz_lti {
-            return Err(Fallback("assignments#show external_tool quiz_lti"));
-        }
-        tool_page::guard(
-            req,
-            shell,
-            &ctx,
-            fenv,
-            course_target,
-            course_id,
-            asg_id,
-            is_quiz_lti,
-            desc_raw,
-            current_user_sub.is_some(),
-        )
-        .await?;
+        let rubrics = tool_page::rubrics(
+            req, shell, &ctx, fenv, course_target, root_target, site_admin_target,
+            a_row, active_rubric.as_ref(), can_update, a2_student, is_quiz_lti, in_module, rqd,
+            current_user_sub, &mut env,
+        ).await?;
+        let sidebar = (!is_quiz_lti && current_user_sub.is_some()).then_some((right_side, emit_progress_pill_bundle));
+        let quiz_return_url = if is_quiz_lti {
+            let referer = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok());
+            tool_page::quiz_return_url(shell, fenv, root_target, course_id, referer).await?
+        } else {
+            None
+        };
         let overview = ctx
             .can("participate_as_student")
-            .then(|| tool_overview(a_row, eff_dates, enable_course_paces, &zones, rqd));
-        let non_scoring_rubrics = fenv.feature_enabled(root_target, "non_scoring_rubrics").await?;
+            .then(|| tool_overview(a_row, eff_dates, enable_course_paces, &zones, rqd, current_user_sub));
         let title = a_row.title.clone().unwrap_or_default();
         let page = tool_page::ToolPage {
             course_id,
@@ -4842,13 +5154,13 @@ async fn show_classic_student_view(
             can_update,
             can_edit_assignments: ctx.can("manage_assignments_edit"),
             can_view_sg_link: false,
-            non_scoring_rubrics,
-            show_external_tools_div: true,
-            quiz_lti: false,
-            quiz_return_url: None,
+            rubrics,
+            sidebar,
+            xhr: page::error_pages::is_xhr(&headers),
+            quiz_lti: is_quiz_lti,
+            quiz_return_url,
             module_tag_id: if in_module { canvas_db::lti13_launch::assignment_first_module_tag_id(pool, asg_id).await? } else { None },
             mark_done,
-            rubric_sequence_footer: in_module && !(a2_student && !ctx.can("read_as_admin")),
             borderless,
             env,
         };
@@ -5022,30 +5334,11 @@ async fn show_classic_student_view(
         .await;
     }
 
-    // Lock explanation
-    // `lock_explanation(@locked, "assignment", @context)`: an html_safe string
-    let lock_explanation = match lock.as_ref() {
-        None => None,
-        Some(l) if l.has_context_module => Some(
-            canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zones.user), || {
-                canvas_serializers::locked_for::lock_explanation(&l.info, "assignment", Some(course_id), &shell.base_url, now)
-            })
-            .map_err(|e| Fallback(e.0))?,
-        ),
-        Some(l) => Some(if let Some(u) = l.unlock_at {
-            format!("This assignment is locked until {}.", zones.datetime(u))
-        } else if let Some(la) = l.lock_at {
-            format!("This assignment was locked {}.", zones.datetime(la))
-        } else {
-            "This assignment is currently locked.".to_string()
-        }),
-    };
+    let lock_explanation = lock.as_ref().map(|info| {
+        assignment_lock_explanation(info, &zones, &shell.base_url, course_id)
+    });
 
     // Submission types & allowed extensions
-    let expects_external = matches!(st_raw, "on_paper" | "external_tool");
-    let expects_submission = !st_raw.is_empty()
-        && !expects_external
-        && !matches!(st_raw, "none" | "not_graded" | "wiki_page");
     let expects_submission_or_external = expects_submission || expects_external;
 
     let has_online_upload = st_raw.contains("online_upload");
@@ -5063,8 +5356,6 @@ async fn show_classic_student_view(
     let extra_attempts = current_user_sub.and_then(|s| s.extra_attempts).unwrap_or(0);
     let allowed_attempts = base_allowed_attempts.map(|n| n + extra_attempts);
     let attempts_left = base_allowed_attempts.map(|n| (n + extra_attempts - current_attempts).max(0));
-    let sub_has_submission = current_user_sub.is_some_and(|s| s.submission_type.is_some());
-    let sub_late = current_user_sub.is_some_and(|s| submission_is_late(s, now));
     let show_submit_button = !show_locked_page && expects_submission && can_submit && lock.is_none();
     let submit_button_text = if sub_has_submission {
         "New Attempt"
@@ -5116,64 +5407,10 @@ async fn show_classic_student_view(
         .await?;
     let show_external_tools_before_results = sub_has_submission && lti_before_results;
 
-    // Rubrics component (rendered for student view even when enhanced_rubrics is enabled)
-    let asset_manifest = assets::get().map_err(Fallback)?;
-    let find_png = asset_manifest
-        .url_for("images/find.png")
-        .unwrap_or_else(|| "/images/find.png".into());
-    let rubric_comment_png = asset_manifest
-        .url_for("images/rubric_comment.png")
-        .unwrap_or_else(|| "/images/rubric_comment.png".into());
-    let non_scoring_rubrics = fenv
-        .feature_enabled(root_target, "non_scoring_rubrics")
-        .await?;
-    let range_rating_enabled = fenv
-        .feature_enabled(root_target, "rubric_criterion_range")
-        .await?;
-    let show_grading = !matches!(st_raw, "online_quiz" | "not_graded");
-
-    let active_rubric_html = if let Some(ref ar) = active_rubric {
-        super::rubric_views::render_active_rubric_html(
-            pool,
-            templates(),
-            ar,
-            &super::rubric_views::RenderRubricOpts {
-                course_id,
-                base_url: &shell.base_url,
-                locale: &shell.locale,
-                find_png: &find_png,
-                rubric_comment_png: &rubric_comment_png,
-                editable: can_update,
-                edit_view: ar.can_update_assoc,
-                restrict_quantitative_data: rqd,
-                non_scoring_rubrics,
-                range_rating_enabled,
-                show_grading_checkbox: show_grading,
-                viewer_is_student: is_student_enrolled,
-            },
-        )
-        .await?
-    } else {
-        String::new()
-    };
-
-    let legacy_rubrics_html = template("rubrics_component.html")
-        .render(context! {
-            course_id => course_id,
-            assignment_id => asg_id,
-            base_url => &shell.base_url,
-            find_png => &find_png,
-            rubric_comment_png => &rubric_comment_png,
-            has_module_tags => in_module,
-            can_update => can_update,
-            non_scoring_rubrics => non_scoring_rubrics,
-            show_grading => show_grading,
-            show_external_tools_div => !show_external_tools_before_results,
-            active_rubric_html => &active_rubric_html,
-            has_active_rubric => has_active_rubric,
-            locale => l,
-        })
-        .map_err(|e| Fallback::template_error("rubrics_component", &e))?;
+    let legacy_rubrics_html = legacy_rubrics(
+        pool, shell, fenv, root_target, course_id, a_row, active_rubric.as_ref(),
+        can_update, rqd, is_student_enrolled, in_module, false, show_external_tools_before_results,
+    ).await?;
 
     let multiple_due_dates_html: Option<String> = if observer_multiple_due_dates {
         let cr_on = course_inherited_bool(
@@ -5255,7 +5492,7 @@ async fn show_classic_student_view(
             due_time_display => due_time_display,
             locked_due_display => locked_due_display,
             locked_due_title => locked_due_title,
-            locked_points_display => format_locked_points(a_row.points_possible),
+            locked_points_display => format_locked_points(l, a_row.points_possible),
             restrict_quantitative_data => rqd,
             points_display => format_points_display_in(l, "assignments.student_assignment_overview.no_points", a_row.points_possible),
             expects_submission_or_external => expects_submission_or_external,
@@ -5276,168 +5513,6 @@ async fn show_classic_student_view(
         })
         .map_err(|e| Fallback::template_error("show_student", &e))?;
 
-    // Sidebar (`_assignment_sidebar` + `_submission_sidebar`)
-    let mut emit_progress_pill_bundle = false;
-    let right_side = if let (Some(me), Some(sub)) = (me, current_user_sub) {
-        let proxy_submitter_name = if let Some(pid) = sub.proxy_submitter_id {
-            store::user_short_name(pool, pid).await?
-        } else {
-            None
-        };
-        let sub_submitted_at = sub
-            .submitted_at
-            .map(|dt| zones.datetime(dt))
-            .unwrap_or_default();
-        let sub_url = if sub.submission_type.as_deref() == Some("online_url") {
-            sub.url.clone()
-        } else {
-            None
-        };
-        let mut sub_attachments_json: Vec<Value> = Vec::new();
-        if sub.submission_type.as_deref() == Some("online_upload") {
-            let mut att_ids = parse_comma_ids(sub.attachment_ids.as_deref());
-            if att_ids.is_empty() {
-                if let Some(aid) = sub.attachment_id {
-                    att_ids.push(aid);
-                }
-            }
-            if !att_ids.is_empty() {
-                let atts = store::submission_attachments_page(pool, &att_ids).await?;
-                let by_id: HashMap<i64, &store::SubmissionAttachmentPageRow> =
-                    atts.iter().map(|a| (a.id, a)).collect();
-                for aid in &att_ids {
-                    if let Some(a) = by_id.get(aid) {
-                        emit_progress_pill_bundle = true;
-                        sub_attachments_json.push(json!({
-                            "id": a.id,
-                            "display_name": a.display_name.as_deref().unwrap_or(""),
-                            "upload_status": if a.has_failed_status { "failed" } else { "success" },
-                        }));
-                    }
-                }
-            }
-        }
-        let show_grade = sub.grade.is_some() && !hide_grade;
-        let grade_display = match &rqd_grade {
-            Some(g) => g.clone(),
-            None => sub
-                .grade
-                .as_deref()
-                .map(|g| format_i18n_grade_in(l, g, a_row.grading_type.as_deref()))
-                .unwrap_or_default(),
-        };
-        let has_rubric_assessment =
-            store::submission_has_active_rubric_assessment(pool, sub.id).await?;
-
-        let mut comments_json: Vec<Value> = Vec::new();
-        if !hide_grade && !comments_raw.is_empty() {
-            let mut all_catt_ids: Vec<i64> = Vec::new();
-            for c in &comments_raw {
-                all_catt_ids.extend(parse_comma_ids(c.attachment_ids.as_deref()));
-            }
-            let catt_rows = store::submission_attachments_page(pool, &all_catt_ids).await?;
-            let catt_by_id: HashMap<i64, &store::SubmissionAttachmentPageRow> =
-                catt_rows.iter().map(|a| (a.id, a)).collect();
-            for c in &comments_raw {
-                // `SubmissionComment#can_read_author?`
-                let is_anon = c.anonymous == Some(true);
-                let anonymize_students = a_row.anonymous_grading == Some(true) && a_row.grades_published_at.is_none();
-                let mut can_read_author = if c.author_id == Some(me) {
-                    true
-                } else if c.author_id == Some(sub.user_id) {
-                    !anonymize_students
-                } else {
-                    (!is_anon && !a_row.anonymous_peer_reviews) || ctx.can("view_all_grades")
-                };
-                if !can_read_author {
-                    if let Some(aid) = c.author_id {
-                        let kinds = store::user_course_enrollment_types(pool, course_id, aid).await?;
-                        if kinds.iter().any(|k| matches!(k.as_str(), "TeacherEnrollment" | "TaEnrollment")) {
-                            can_read_author = true;
-                        } else if !kinds.is_empty()
-                            && kinds.iter().all(|k| matches!(k.as_str(), "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"))
-                        {
-                            can_read_author = false;
-                        } else {
-                            let scope = GroupScope {
-                                users: vec![UserId(aid)],
-                                courses: vec![CourseId(course_id)],
-                                ..Default::default()
-                            };
-                            let pfacts = load_groups(pool, &scope).await?;
-                            let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-                            can_read_author = pflags
-                                .settle(fenv, |features| {
-                                    let p = Policy::new(&pfacts, features, now);
-                                    pfacts
-                                        .courses
-                                        .get(&CourseId(course_id))
-                                        .is_some_and(|cf| p.grants(cf, Some(UserId(aid)), "view_all_grades"))
-                                })
-                                .await?;
-                        }
-                    }
-                }
-                let author = if can_read_author {
-                    c.author_name.clone().unwrap_or_default()
-                } else {
-                    crate::i18n::t_inferred(l, "Anonymous User", &[])
-                };
-                let c_atts: Vec<Value> = parse_comma_ids(c.attachment_ids.as_deref())
-                    .into_iter()
-                    .filter_map(|aid| {
-                        catt_by_id.get(&aid).map(|a| {
-                            json!({
-                                "id": a.id,
-                                "display_name": a.display_name.as_deref().unwrap_or(""),
-                                "mime_class": canvas_serializers::attachment::mime_class(a.content_type.as_deref()),
-                            })
-                        })
-                    })
-                    .collect();
-                comments_json.push(json!({
-                    "id": c.id,
-                    "comment": c.comment.as_deref().unwrap_or(""),
-                    "author": author,
-                    "created_at": zones.datetime(c.created_at),
-                    "attachments": c_atts,
-                }));
-            }
-        }
-
-        template("submission_sidebar.html")
-            .render(context! {
-                has_submission => true,
-                course_id => course_id,
-                assignment_id => asg_id,
-                user_id => me,
-                sub_excused => sub.excused == Some(true),
-                expects_submission => expects_submission,
-                sub_has_submission => sub_has_submission,
-                proxy_submitter_name => proxy_submitter_name,
-                sub_late => sub_late,
-                sub_submitted_at => sub_submitted_at,
-                sub_url => sub_url,
-                sub_attachments => sub_attachments_json,
-                show_grade => show_grade,
-                grade_display => grade_display,
-                rqd_grade => rqd_grade.is_some(),
-                points_possible_display => format_points_display(l, a_row.points_possible),
-                locale => l,
-                graded_anonymously => sub.graded_anonymously == Some(true),
-                has_rubric_assessment => has_rubric_assessment,
-                has_peer_reviews => a_row.peer_reviews && sub.user_id == me,
-                peer_reviews => sidebar_peer_reviews,
-                hide_grade => hide_grade,
-                comments => comments_json,
-            })
-            .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
-    } else {
-        template("submission_sidebar.html")
-            .render(context! { has_submission => false, locale => l })
-            .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
-    };
-
     let mut js_bundles: Vec<&'static str> = Vec::new();
     let mut css_bundles: Vec<&'static str> = Vec::new();
     if show_locked_page {
@@ -5450,7 +5525,7 @@ async fn show_classic_student_view(
     // unless the module is unpublished
     if lock
         .as_ref()
-        .and_then(|l| l.info.context_module.as_ref())
+        .and_then(|l| l.context_module.as_ref())
         .is_some_and(|cm| cm.workflow_state != "unpublished")
     {
         js_bundles.push("prerequisites_lookup");

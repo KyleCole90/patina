@@ -38,8 +38,9 @@ pub(super) struct ToolPage<'a> {
     pub can_update: bool,
     pub can_edit_assignments: bool,
     pub can_view_sg_link: bool,
-    pub non_scoring_rubrics: bool,
-    pub show_external_tools_div: bool,
+    pub rubrics: ToolRubrics,
+    pub sidebar: Option<(String, bool)>,
+    pub xhr: bool,
     /// `@assignment.quiz_lti?`: no rubric partials
     pub quiz_lti: bool,
     /// `set_return_url` for a `quiz_lti?` assignment
@@ -48,8 +49,6 @@ pub(super) struct ToolPage<'a> {
     pub module_tag_id: Option<i64>,
     /// `MarkDonePresenter`: (item id, module id, checked?) when it `has_requirement?`
     pub mark_done: Option<(i64, i64, bool)>,
-    /// `shared/_rubrics_component`'s sequence footer: module tags and not the A2 student view
-    pub rubric_sequence_footer: bool,
     /// `display=borderless` (`assignments#tool_launch`)
     pub borderless: bool,
     /// the show page's `js_env` so far
@@ -62,6 +61,16 @@ pub(super) async fn render(
     ctx: CourseShell,
     p: ToolPage<'_>,
 ) -> Result<Response, Fallback> {
+    let module_tag_id = if let Some(raw) = req.params.get("module_item_id") {
+        let id = crate::api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)?;
+        let tag = canvas_db::modules_rows::content_tags_by_ids(req.ctx.app.db.default_pool(), &[id]).await?
+            .into_iter().find(|t| t.context_id == p.course_id && t.context_type == "Course"
+                && t.tag_type.as_deref() == Some("context_module") && !t.deleted())
+            .ok_or(Fallback::NOT_FOUND)?;
+        Some(tag.id)
+    } else {
+        p.module_tag_id
+    };
     let args = AssignmentLaunchArgs {
         course_id: p.course_id,
         assignment_id: p.assignment_id,
@@ -103,10 +112,16 @@ pub(super) async fn render(
     // no tool matches the tag: Rails' flash and redirect
     let launch = match launched {
         Ok(launch) => launch,
-        Err(redirect) => return Ok(redirect),
+        Err(redirect) => return Ok(crate::routes::auth::login_redirect::cache_buster(p.xhr, redirect)),
     };
+    let display = launch.display_type.as_str();
+    let in_rce = display == "in_rce";
+    let append = !matches!(display, "full_width" | "borderless" | "full_width_with_nav" | "in_rce");
+    let prepend = append && display != "in_nav_context";
     let cid = p.course_id;
     let base = &shell.base_url;
+    let l = shell.locale.as_str();
+    let tr = |text| esc(&crate::i18n::t_inferred(l, text, &[]));
 
     // `js_env` keys in the order Rails first sets them
     let mut env = Map::new();
@@ -121,7 +136,6 @@ pub(super) async fn render(
             env.insert("LTI_TOOL_SELECTION_HEIGHT".into(), launch.selection_height.clone());
         }
     }
-    env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": p.can_update }));
     if !launch.new_tab {
         env.insert("redirect_return_success_url".into(), json!(launch.success_url));
         env.insert("redirect_return_cancel_url".into(), json!(launch.success_url));
@@ -130,7 +144,7 @@ pub(super) async fn render(
     if let Some(delay) = &launch.form_submit_delay {
         env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
     }
-    if p.can_update && !p.quiz_lti {
+    if !in_rce && p.can_update && p.rubrics.component.is_some() {
         // `shared/_rubric_dialog`
         env.insert(
             "context_rubric_associations_url".into(),
@@ -139,20 +153,35 @@ pub(super) async fn render(
     }
 
     let mut html = String::with_capacity(16384);
-    if !p.borderless {
+    if prepend {
         // `assignments/_lti_header`
         if p.omit_from_final_grade {
-            html.push_str(
-                "  <div class=\"alert alert-info omit-from-final-warning\">\n    This assignment does not count toward the final grade.\n  </div>\n",
-            );
+            html.push_str(&format!(
+                "  <div class=\"alert alert-info omit-from-final-warning\">\n    {}\n  </div>\n",
+                tr("This assignment does not count toward the final grade."),
+            ));
         }
         html.push_str(&format!(
             "<div id='assignment_show'>\n  <div class='assignment-title'>\n    <div class='title-content'>\n      <div style='margin-top: 2rem'>\n        <h1 class=\"title\">\n          {}\n        </h1>\n      </div>\n    </div>\n    <div class='assignment-buttons'>\n      <span style=\"display: inline-block\">\n        \n\n{}      </span>\n    </div>\n  </div>\n",
             esc(p.title),
-            p.mark_done.map(|m| mark_as_done_html(cid, m)).unwrap_or_default()
+            p.mark_done.map(|m| mark_as_done_html(l, cid, m)).unwrap_or_default()
         ));
         if let Some(o) = &p.overview {
-            html.push_str(&overview_html(o));
+            let overview = super::template("student_overview.html").render(minijinja::context! {
+                locale => l,
+                due_date_display => o.due.as_ref().map(|v| &v.0),
+                due_time_display => o.due.as_ref().map(|v| &v.1),
+                restrict_quantitative_data => o.points.is_none(),
+                points_display => &o.points,
+                expects_submission_or_external => true,
+                submitting_display => &o.submitting,
+                current_attempts => o.attempts.map(|v| v.0),
+                allowed_attempts => o.attempts.map(|v| v.1),
+                available_display => o.available.as_ref().map(|v| &v.0),
+                available_duration => o.available.as_ref().and_then(|v| v.1.as_ref()),
+            }).map_err(|e| Fallback::template_error("student_overview", &e))?;
+            html.push_str(&overview);
+            html.push('\n');
         }
         html.push_str("</div>\n");
         if !p.description.trim().is_empty() {
@@ -163,99 +192,115 @@ pub(super) async fn render(
         }
     }
     html.push_str(&launch.html);
-    if p.can_update && !p.quiz_lti {
-        html.push_str(&format!(
-            "    <div class=\"content-box\" id=\"assignment-rubric-section\">\n      <a\n        href=\"/courses/{cid}/rubrics\"\n        class=\"add_rubric_link Button icon-plus\"\n        style=\"\"\n      >\n        <span aria-hidden=\"true\">Rubric</span>\n        <span class=\"screenreader-only\">Add Rubric</span>\n      </a>\n    </div>\n"
-        ));
+    if !in_rce {
+        if p.can_update && !p.quiz_lti && p.rubrics.enhanced {
+            html.push_str("<div id=\"enhanced-rubric-assignment-edit-mount-point\"></div>\n");
+            if p.rubrics.show_external_tools {
+                html.push_str("<div id=\"assignment_external_tools\"></div>\n");
+            }
+        } else if p.can_update && !p.quiz_lti {
+            let hidden = if p.rubrics.active { "display: none;" } else { "" };
+            html.push_str(&format!(
+                "    <div class=\"content-box\" id=\"assignment-rubric-section\">\n      <a\n        href=\"/courses/{cid}/rubrics\"\n        class=\"add_rubric_link Button icon-plus\"\n        style=\"{hidden}\"\n      >\n        <span aria-hidden=\"true\">{}</span>\n        <span class=\"screenreader-only\">{}</span>\n      </a>\n    </div>\n",
+                esc(&crate::i18n::t(l, "lti.lti_message.links.add_rubric", "Rubric", &[])), tr("Add Rubric"),
+            ));
+        }
+        html.push_str("<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->\n");
+        if let Some(component) = &p.rubrics.component {
+            html.push_str(component);
+        }
+        if p.rubrics.self_assessment {
+            html.push_str("<div id=\"enhanced-rubric-self-assessment-edit\"></div>");
+        }
+        html.push('\n');
     }
-    html.push_str("<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->\n");
-    let assets = page::assets::get().map_err(Fallback)?;
-    let find_png = assets.url_for("images/find.png").unwrap_or_else(|| "/images/find.png".into());
-    let rubric_comment_png = assets
-        .url_for("images/rubric_comment.png")
-        .unwrap_or_else(|| "/images/rubric_comment.png".into());
-    let rubrics = super::template("rubrics_component.html")
-        .render(minijinja::context! {
-            course_id => cid,
-            assignment_id => p.assignment_id,
-            base_url => base,
-            find_png => &find_png,
-            rubric_comment_png => &rubric_comment_png,
-            has_module_tags => p.rubric_sequence_footer,
-            can_update => p.can_update,
-            non_scoring_rubrics => p.non_scoring_rubrics,
-            show_grading => true,
-            show_external_tools_div => p.show_external_tools_div,
-            active_rubric_html => "",
-            has_active_rubric => false,
-        })
-        .map_err(|e| Fallback::template_error("rubrics_component", &e))?;
-    if !p.quiz_lti {
-        html.push_str(&rubrics);
-    }
-    html.push('\n');
     let mut js_bundles = vec!["external_tools_show"];
-    if !launch.new_tab {
+    if !in_rce && !launch.new_tab {
         js_bundles.push("external_tool_redirect");
     }
-    js_bundles.push("edit_rubric");
+    if !in_rce && p.sidebar.as_ref().is_some_and(|(_, progress)| *progress) {
+        js_bundles.push("progress_pill");
+    }
+    if !in_rce && (!p.rubrics.enhanced || p.rubrics.component.is_some()) {
+        js_bundles.push("edit_rubric");
+    }
     let mut css_bundles = Vec::new();
-    if !p.borderless {
+    if prepend {
         css_bundles.push("assignments");
     }
-    if !p.quiz_lti {
+    if !in_rce && p.rubrics.component.is_some() {
         css_bundles.push("learning_outcomes");
         if p.can_update {
             css_bundles.push("side_tabs_table");
         }
     }
     // `context_modules/_tool_sequence_footer`: `shared/_sequence_footer` for `@module_tag`
-    if !p.borderless && let Some(tag_id) = p.module_tag_id {
+    if append && let Some(tag_id) = module_tag_id {
         html.push_str(&format!(
             "  <div id=\"sequence_footer\" data-course-id=\"{cid}\" data-asset-id=\"{tag_id}\" data-asset-type=\"ModuleItem\"></div>\n"
         ));
     }
-    html.push_str("<div id=\"module_sequence_footer\"></div>\n");
-
+    if !in_rce {
+        html.push_str("<div id=\"module_sequence_footer\"></div>\n");
+    }
     // `context_modules/_tool_sequence_footer`'s right side
-    let mut right = String::new();
-    if !p.borderless && p.can_edit_assignments {
+    let mut right = p.sidebar.map(|(html, _)| html).unwrap_or_default();
+    if append && p.can_edit_assignments {
         let return_to = form_urlencoded::byte_serialize(req_url(req, base).as_bytes()).collect::<String>();
         right.push_str(&format!(
-            "      <a href=\"/courses/{cid}/assignments/{}/edit?return_to={return_to}\" class=\"btn button-sidebar-wide\">\n        <i class=\"icon-edit\"></i>\n        Edit Assignment Settings\n      </a>\n",
-            p.assignment_id
+            "      <a href=\"/courses/{cid}/assignments/{}/edit?return_to={return_to}\" class=\"btn button-sidebar-wide\">\n        <i class=\"icon-edit\"></i>\n        {}\n      </a>\n",
+            p.assignment_id, esc(&crate::i18n::t(l, "context_modules.tool_sequence_footer.edit_assignment_settings", "Edit Assignment Settings", &[]))
         ));
     }
-    if !p.borderless && p.can_view_sg_link {
+    if append && p.can_view_sg_link {
         right.push_str("      <div id=\"student_group_filter_container\"></div>\n      <div id=\"speed_grader_link_container\"></div>\n");
     }
 
-    let student_view_button = (!p.borderless && ctx.can("use_student_view")).then(|| format!("/courses/{cid}/student_view/1"));
-    if !p.borderless {
+    let student_view_button = (!p.borderless && !p.rubrics.hide_student_view && ctx.can("use_student_view")).then(|| format!("/courses/{cid}/student_view/1"));
+    if append {
         js_bundles.push("module_sequence_footer");
     }
-    let page = ctx.page_k5_mode(
+    let body_class = match display {
+        "in_rce" | "borderless" => None,
+        "full_width" => Some("full-width ic-no-flex-layout ic-full-screen-lti-tool"),
+        "full_width_in_context" | "in_nav_context" => Some("full-width"),
+        "full_width_with_nav" => Some("full-width ic-full-screen-lti-tool ic-full-width-with-nav"),
+        _ => Some("ic-framed-lti-tool"),
+    };
+    let mut page = ctx.page_k5_mode(
         shell,
         Page {
-            title: Some(p.title.to_string()),
+            title: (!in_rce).then(|| p.title.to_string()),
             js_bundles,
             css_bundles,
-            borderless_lti: p.borderless,
-            body_classes: if p.borderless { vec![] } else { vec!["ic-framed-lti-tool"] },
+            borderless_lti: display == "borderless",
+            in_rce_lti: in_rce,
+            body_classes: body_class.into_iter().collect(),
             env,
             crumbs: vec![
-                Crumb::link("Assignments", format!("/courses/{cid}/assignments")),
+                Crumb::link(crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]), format!("/courses/{cid}/assignments")),
                 Crumb::link(p.title.to_string(), format!("{base}/courses/{cid}/assignments/{}", p.assignment_id)),
                 Crumb { name: p.title.to_string(), url: None },
             ],
             active_tab: Some("assignments".into()),
             context_in_env: true,
             content: html,
-            right_side: (!right.is_empty()).then_some(right),
+            right_side: (!in_rce && !right.is_empty()).then_some(right),
             student_view_button,
             ..Page::default()
         },
     );
+    match display {
+        "in_rce" => page.css_bundles.insert(0, "external_tool_full_width"),
+        "full_width" => {
+            page.tabs = None;
+            page.crumbs.clear();
+            page.css_bundles.insert(0, "external_tool_full_width");
+        }
+        "full_width_in_context" | "in_nav_context" => page.css_bundles.insert(0, "external_tool_full_width_in_context"),
+        "full_width_with_nav" => page.css_bundles.insert(0, "external_tool_full_width_with_nav"),
+        _ => {}
+    }
     page::render(req, shell, page).await
 }
 
@@ -264,94 +309,69 @@ fn req_url(req: &Req, base: &str) -> String {
     format!("{base}{}", req.fullpath)
 }
 
-fn overview_html(o: &Overview) -> String {
-    let mut out = String::from(
-        "<ul class='student-assignment-overview'>\n  <li>\n    <span class='title'>Due</span>\n    <span class='value'>\n          <span class=\"date_text\">\n",
-    );
-    match &o.due {
-        Some((date, time)) => out.push_str(&format!(
-            "            <span class=\"display_date\">{}</span> by <span class=\"display_time\">{}</span>\n",
-            esc(date),
-            esc(time)
-        )),
-        None => out.push_str("              No Due Date\n"),
-    }
-    out.push_str("          </span><!--\n        --></span>\n  </li>\n");
-    if let Some(points) = &o.points {
-        out.push_str(&format!(
-            "    <li>\n      <span class='title'>Points</span>\n      <span class='value'>{}</span>\n    </li>\n",
-            esc(points)
-        ));
-    }
-    out.push_str(&format!(
-        "    <li>\n      <span class='title'>Submitting</span>\n      <span class='value'>{}</span>\n    </li>\n",
-        esc(&o.submitting)
-    ));
-    if let Some((attempt, allowed)) = o.attempts {
-        out.push_str(&format!(
-            "    <li>\n      <span class='title'>Attempts</span>\n      <span class='value'>{attempt}</span>\n    </li>\n    <li>\n      <span class='title'>Allowed Attempts</span>\n      <span class='value'>{allowed}</span>\n    </li>\n"
-        ));
-    }
-    if let Some((avail, duration)) = &o.available {
-        out.push_str(&format!(
-            "<li>\n    <span class=\"title\">Available</span>\n    <span class=\"value\"> {}{} </span>\n  </li>",
-            esc(avail),
-            duration
-                .as_ref()
-                .map(|d| format!(" <span style=\"font-size: 0.8em;\">{}</span>", esc(d)))
-                .unwrap_or_default()
-        ));
-    }
-    out.push_str("\n  <div class=\"clear\"></div>\n</ul>\n");
-    out
+pub(super) struct ToolRubrics {
+    enhanced: bool,
+    active: bool,
+    component: Option<String>,
+    show_external_tools: bool,
+    self_assessment: bool,
+    hide_student_view: bool,
 }
 
-/// What the tool page doesn't model yet: hand those to Rails.
+/// AssignmentsController#show sets the rubric environment before the launch.
+/// The framed view keeps the legacy component for students even when the
+/// enhanced editor is enabled for instructors.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn guard(
+pub(super) async fn rubrics(
     req: &Req,
     shell: &Shell,
     ctx: &CourseShell,
     fenv: &canvas_flags::Env<'_>,
-    course_target: &canvas_flags::Target,
-    course_id: i64,
-    asg_id: i64,
-    is_quiz_lti: bool,
-    description: &str,
-    has_current_submission: bool,
-) -> Result<(), Fallback> {
-    if is_quiz_lti {
-        if !ctx.can("manage_assignments_edit") || ctx.can("participate_as_student") {
-            return Err(Fallback("assignments#show external_tool quiz_lti"));
-        }
-        if fenv.feature_enabled(course_target, "new_quizzes_native_experience").await? {
-            return Err(Fallback("assignments#show quiz_lti native experience"));
-        }
-        let site_admin = canvas_flags::Target::existing(fenv, canvas_db::feature_flags::ContextRef::Account(shell.site_admin))
-            .await?;
-        if fenv.feature_enabled(&site_admin, "new_quizzes_navigation_updates").await? {
-            // `show_student_view_button?` is false for a quiz tool
-            return Err(Fallback("assignments#show quiz_lti navigation updates"));
-        }
-    }
-    // The dedicated tool_launch action already renders borderless.
-    let borderless = req.path.ends_with("/tool_launch") && req.params.get("display") == Some("borderless");
-    if (req.params.get("display").is_some() && !borderless) || req.params.get("module_item_id").is_some() {
-        return Err(Fallback("assignments#show external_tool display or module item"));
-    }
-    if has_current_submission {
-        // `lti/_conditional_submission_sidebar`
-        return Err(Fallback("assignments#show external_tool submission sidebar"));
-    }
-    if fenv.feature_enabled(course_target, "enhanced_rubrics").await? {
-        return Err(Fallback("assignments#show external_tool enhanced rubrics"));
-    }
-    let _ = description;
+    course: &canvas_flags::Target,
+    root: &canvas_flags::Target,
+    site: &canvas_flags::Target,
+    assignment: &super::adb::Assignment,
+    active: Option<&super::super::rubric_views::ActiveRubricCtx>,
+    can_update: bool,
+    a2: bool,
+    quiz: bool,
+    in_module: bool,
+    rqd: bool,
+    submission: Option<&super::store::StudentSubmissionPageRow>,
+    env: &mut Map<String, Value>,
+) -> Result<ToolRubrics, Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    if super::super::rubric_views::load_active_rubric(req, shell, pool, ctx, course_id, asg_id).await?.is_some() {
-        return Err(Fallback("assignments#show external_tool active rubric"));
+    let admin = ctx.can("read_as_admin");
+    let enabled = fenv.feature_enabled(course, "enhanced_rubrics").await?;
+    let enhanced = enabled && fenv.feature_enabled(site, "enhanced_rubrics_assignments").await?;
+    let self_assessment = enabled && a2 && fenv.feature_enabled(root, "rubric_self_assessment").await?;
+    env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": can_update }));
+    if enhanced {
+        env.insert("ASSIGNMENT_ID".into(), json!(assignment.id));
+        super::super::rubric_views::insert_enhanced_rubrics_env(
+            env, pool, assignment, active, req.ctx.clock.now_naive(),
+            fenv.feature_enabled(root, "ai_rubrics").await?, self_assessment,
+        ).await?;
     }
-    Ok(())
+    let before_results = submission.is_some_and(|s| s.submission_type.is_some())
+        && fenv.feature_enabled(root, "lti_before_assignment_results").await?;
+    let component = if !quiz && (!enhanced || !admin) {
+        let student = super::store::user_has_active_student_enrollment(pool, assignment.context_id, shell.user.id).await?;
+        Some(super::legacy_rubrics(
+            pool, shell, fenv, root, assignment.context_id, assignment, active,
+            can_update, rqd, student, in_module, a2 && !admin, before_results,
+        ).await?)
+    } else {
+        None
+    };
+    Ok(ToolRubrics {
+        enhanced,
+        active: active.is_some(),
+        component,
+        show_external_tools: !before_results,
+        self_assessment: !enhanced && admin && self_assessment,
+        hide_student_view: quiz && fenv.feature_enabled(site, "new_quizzes_navigation_updates").await?,
+    })
 }
 
 /// `@external_tools` (`homework_submission` placement) for the submit form:
@@ -465,13 +485,15 @@ fn courses_any_then(r: &str, needle: &str) -> bool {
 }
 
 /// `shared/_mark_as_done` for a `has_requirement?` presenter.
-fn mark_as_done_html(course_id: i64, (item_id, module_id, checked): (i64, i64, bool)) -> String {
+fn mark_as_done_html(l: &str, course_id: i64, (item_id, module_id, checked): (i64, i64, bool)) -> String {
     let on = |a: &'static str, b: &'static str| if checked { a } else { b };
     format!(
-        "  <span id=\"mark-as-done-container\">\n    <button id=\"mark-as-done-checkbox\" class=\"btn {}\"\n         data-url=\"/api/v1/courses/{course_id}/modules/{module_id}/items/{item_id}/done\" data-is-checked=\"{checked}\">\n      <i class=\"{}\"> </i>\n      <span class=\"mark-done-labels\">\n        <span class=\"{}\">Done</span>\n        <span class=\"{}\">Mark as done</span>\n      </span>\n    </button>\n  </span>\n",
+        "  <span id=\"mark-as-done-container\">\n    <button id=\"mark-as-done-checkbox\" class=\"btn {}\"\n         data-url=\"/api/v1/courses/{course_id}/modules/{module_id}/items/{item_id}/done\" data-is-checked=\"{checked}\">\n      <i class=\"{}\"> </i>\n      <span class=\"mark-done-labels\">\n        <span class=\"{}\">{}</span>\n        <span class=\"{}\">{}</span>\n      </span>\n    </button>\n  </span>\n",
         on("btn-success", ""),
         on("icon-complete", "icon-empty"),
         on("visible", ""),
+        esc(&crate::i18n::t_inferred(l, "Done", &[])),
         on("", "visible"),
+        esc(&crate::i18n::t_inferred(l, "Mark as done", &[])),
     )
 }
