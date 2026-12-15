@@ -1244,14 +1244,15 @@ pub async fn clear_topic_scans(pool: &PgPool, id: i64, announcement: bool) -> Re
 /// the assignment. The version written afterwards sees the new attributes.
 pub async fn removed_assignment_grading(
     pool: &PgPool, id: i64, points: Option<f64>, grading: Option<&str>,
-    important: Option<bool>, sis: Option<bool>,
+    important: Option<bool>, sis: Option<bool>, suppress: Option<bool>,
 ) -> Result<(), Error> {
     sqlx::query(
         "UPDATE public.assignments SET points_possible = COALESCE($2, points_possible),
          grading_type = COALESCE($3, grading_type), important_dates = COALESCE($4, important_dates),
-         post_to_sis = COALESCE($5, post_to_sis) WHERE id = $1 AND workflow_state = 'deleted'",
+         post_to_sis = COALESCE($5, post_to_sis), suppress_assignment = COALESCE($6, suppress_assignment)
+         WHERE id = $1 AND workflow_state = 'deleted'",
     )
-    .bind(id).bind(points).bind(grading).bind(important).bind(sis)
+    .bind(id).bind(points).bind(grading).bind(important).bind(sis).bind(suppress)
     .execute(pool).await?;
     Ok(())
 }

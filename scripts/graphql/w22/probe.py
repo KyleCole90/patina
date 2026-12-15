@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 from served import rust_served
 import gate_db
-WT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../crates/web/src/routes/graphql/")
+WT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../crates/web-graphql/src/routes/graphql/")
 D = os.environ.get("GQLB_DIR", "/scratch/wave22/graphql/")
 SLOT = os.environ.get("SLOT", "5")
 S = json.load(open(D + f"gx_{SLOT}.json"))

@@ -1279,6 +1279,16 @@ pub(super) async fn run_graded_create(
 /// `update_api_assignment` through the ported REST update.
 pub(super) async fn run_graded_update(req: &GqlRequest, plan: &GradedTopicPlan, topic_id: i64) -> Result<super::ops_w12_inbox::RestResult, Fallback> {
     let (course_id, asg_id) = (plan.assignment.context_id, plan.assignment.id);
+    // Without nested assignment inputs, publish! only syncs the topic
+    // to its assignment. This uses the same save order as a REST edit.
+    if !plan.checkpointed && plan.assignment.workflow_state == "unpublished"
+        && req.variables.get("published") == Some(&Value::Bool(true))
+        && !req.variables.get("assignment").is_some_and(Value::is_object)
+    {
+        return super::ops_w12_inbox::rest_call(req, plan.params.clone(), |call| {
+            crate::routes::assignments::update_for_rest_topic(call, course_id, asg_id, topic_id, plan.description.clone())
+        }).await;
+    }
     let early_save = req.variables.contains_key("groupCategoryId")
         || !req.variables.get("assignment").is_some_and(Value::is_object);
     super::ops_w12_inbox::rest_call(req, plan.params.clone(), |call| {
@@ -1398,6 +1408,28 @@ pub(super) async fn graded_topic_assignment_json(
     }
     out["__typename"] = json!("Assignment");
     Ok(out)
+}
+
+pub(super) fn removal_errors(req: &GqlRequest, plan: &GradedRemovePlan) -> Outcome {
+    if let Some(validation) = &plan.override_errors {
+        let mut errors = Vec::new();
+        for (key, entries) in validation["errors"].as_object().into_iter().flatten() {
+            for entry in entries.as_array().into_iter().flatten() {
+                if let Some(message) = entry["message"].as_str() {
+                    errors.push((key.as_str(), message));
+                }
+            }
+        }
+        return super::ops_wave10::update_topic_errors(req, &errors);
+    }
+    let mut errors = plan.validation.clone();
+    let messages = errors.iter().map(|&(field, message)| {
+        let label = if field == "due_at" { "Due at" } else { "Points possible" };
+        format!("{label} {message}")
+    }).collect::<Vec<_>>().join(", ");
+    let invalid = format!("Validation failed: {messages}");
+    errors.push(("invalid_record", &invalid));
+    super::ops_wave10::update_topic_errors(req, &errors)
 }
 
 /// The mutation returns the reloaded, deleted assignment.
