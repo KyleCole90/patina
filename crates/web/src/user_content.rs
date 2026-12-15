@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use canvas_a11y::user_content::{
     FileUrlMatch, MediaTrackTag, finish_api_user_content_with_tracks, finish_html_user_content,
-    prepare_api_user_content_with_media, prepare_html_user_content,
+    prepare_with_ids,
 };
 use canvas_db::user_content_store::{self as store, FileRow};
 use canvas_flags::{Env, Target};
@@ -103,14 +103,12 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
     let ctx_table = &tableize(c.ctx_type);
     let ctx_table = ctx_table.as_str();
 
-    let (stage1, file_matches, media_refs) = if html_mode {
-        let (s1, fm) = prepare_html_user_content(html, ctx_table, c.ctx_id, true)
+    let (stage1, file_matches, mut media_refs) =
+        prepare_with_ids(html, ctx_table, c.ctx_id, crate::api::find::integral_id_for)
             .map_err(|u| html_error(u, "user_content HTML rewrite"))?;
-        (s1, fm, Vec::new())
-    } else {
-        prepare_api_user_content_with_media(html, ctx_table, c.ctx_id)
-            .map_err(|u| html_error(u, "api_user_content HTML rewrite"))?
-    };
+    if html_mode {
+        media_refs.clear();
+    }
 
     let mut media_ctx = c.media_ctx;
     let mut media_tracks: HashMap<String, Vec<MediaTrackTag>> = HashMap::new();
@@ -692,7 +690,11 @@ fn processed_url(
         _ => String::new(),
     };
     // `uri.path.gsub(%r{/(files|media_attachments_iframe)/#{obj_id}/}, ...)` needs the trailing slash.
-    let id = if att.id != m.obj_id && tail.starts_with('/') { att.id } else { m.obj_id };
+    let id = if att.id != m.obj_id && tail.starts_with('/') {
+        att.id.to_string()
+    } else {
+        m.raw_obj_id.clone()
+    };
     let mut url = format!("{host}{prefix}/{}/{id}{tail}", m.kind);
     let mut all_qv: Vec<(String, Option<String>)> = str_qv;
     all_qv.extend(sym_qv);
@@ -962,7 +964,7 @@ pub async fn plan_associations(
     };
     let links = match html {
         Some(h) if !h.is_empty() => {
-            canvas_a11y::user_content::associable_links(h).map_err(|u| unparsable(u, "attachment association links"))?
+            canvas_a11y::user_content::associable_links_with_ids(h, crate::api::find::integral_id_for).map_err(|u| unparsable(u, "attachment association links"))?
         }
         _ => Vec::new(),
     };
@@ -1148,15 +1150,18 @@ fn unparsable(u: canvas_a11y::Unsupported, reason: &'static str) -> Fallback {
     }
 }
 
-/// An HTML rewrite the a11y port refused: the exception Rails raises on the
-/// same input, else `reason` for a case the port doesn't model.
+/// Every server rewrite supplies a signer and UUID generator, accepts
+/// equations and media anchors, and looks up files with Switchman. The
+/// remaining HTML errors are parser limits and Ruby exceptions.
 pub(crate) fn html_error(u: canvas_a11y::Unsupported, reason: &'static str) -> Fallback {
-    match u.rails_raises() {
-        Some((class, message)) => Fallback::raised(class, message.to_string()),
-        None => {
-            tracing::info!(why = u.0, reason, "HTML rewrite not ported");
-            Fallback(reason)
-        }
+    if let Some((class, message)) = u.rails_raises() {
+        return Fallback::raised(class, message.to_string());
+    }
+    match u.0 {
+        // HtmlFixer's rescue logs rule.class.id for a missing rule.
+        "unknown-rule" => Fallback::raised("NoMethodError", "undefined method 'id' for class NilClass".into()),
+        "undefined method 'request_uri' for an instance of URI::Generic" => Fallback::raised("NoMethodError", u.0.into()),
+        _ => unreachable!("server {reason} violated its rewrite preconditions: {}", u.0),
     }
 }
 

@@ -50,7 +50,9 @@ pub struct FileUrlMatch {
     pub context_id: Option<String>,
     /// `"files"` or `"media_attachments_iframe"`.
     pub kind: String,
-    /// Numeric local attachment id.
+    /// Original path segment, preserved even when resolving a shard-relative ID.
+    pub raw_obj_id: String,
+    /// Numeric attachment id.
     pub obj_id: i64,
     /// Trailing path + query (e.g. `"/download?wrap=1"`).
     pub rest: String,
@@ -290,6 +292,7 @@ fn has_class(attrs: &[(String, String)], class: &str) -> bool {
 }
 
 fn toplevel_regex(ctx_table: &str, ctx_id: i64) -> Result<Regex, Unsupported> {
+    let ctx_table = regex::escape(ctx_table);
     let pat = format!(
         r#"(https?://[\w-]+(?:\.[\w-]+)*(?::\d{{1,5}})?)?(?:/({ctx_table})/({ctx_id})|/(users|assessment_questions|groups|folders)/([^\s"<'?/]+))?/(\w+)(?:/([^\s"<'?/]*)([^\s"<']*))?"#
     );
@@ -366,7 +369,7 @@ pub fn prepare_api_user_content(
     ctx_table: &str,
     ctx_id: i64,
 ) -> Result<(String, Vec<FileUrlMatch>), Unsupported> {
-    let (stage1, matches, media) = prepare_api_user_content_inner(html, ctx_table, ctx_id, false, false)?;
+    let (stage1, matches, media) = prepare_api_user_content_inner(html, ctx_table, ctx_id, false, true, |id| id.parse().ok())?;
     debug_assert!(media.is_empty());
     Ok((stage1, matches))
 }
@@ -378,7 +381,7 @@ pub fn prepare_api_user_content_with_media(
     ctx_table: &str,
     ctx_id: i64,
 ) -> Result<(String, Vec<FileUrlMatch>, Vec<MediaCommentRef>), Unsupported> {
-    prepare_api_user_content_inner(html, ctx_table, ctx_id, true, false)
+    prepare_api_user_content_inner(html, ctx_table, ctx_id, true, true, |id| id.parse().ok())
 }
 
 /// Stage 1 for HTML-page `ApplicationController#user_content` (no outgoing API
@@ -390,8 +393,18 @@ pub fn prepare_html_user_content(
     allow_equation_image: bool,
 ) -> Result<(String, Vec<FileUrlMatch>), Unsupported> {
     let (stage1, matches, _) =
-        prepare_api_user_content_inner(html, ctx_table, ctx_id, true, allow_equation_image)?;
+        prepare_api_user_content_inner(html, ctx_table, ctx_id, true, allow_equation_image, |id| id.parse().ok())?;
     Ok((stage1, matches))
+}
+
+/// Server-side HTML and API rewrites resolve file IDs with Switchman.
+pub fn prepare_with_ids(
+    html: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    integral_id: fn(&str) -> Option<i64>,
+) -> Result<(String, Vec<FileUrlMatch>, Vec<MediaCommentRef>), Unsupported> {
+    prepare_api_user_content_inner(html, ctx_table, ctx_id, true, true, integral_id)
 }
 
 fn prepare_api_user_content_inner(
@@ -400,6 +413,7 @@ fn prepare_api_user_content_inner(
     ctx_id: i64,
     allow_media: bool,
     allow_equation_image: bool,
+    integral_id: fn(&str) -> Option<i64>,
 ) -> Result<(String, Vec<FileUrlMatch>, Vec<MediaCommentRef>), Unsupported> {
     if html.chars().all(char::is_whitespace) {
         return Ok((html.to_string(), Vec::new(), Vec::new()));
@@ -475,26 +489,24 @@ fn prepare_api_user_content_inner(
             continue;
         }
         let raw_obj_id = cap.get(7).map(|m| m.as_str()).unwrap_or("");
-        if raw_obj_id.contains('~') {
-            return Err(Unsupported("api_user_content shard id"));
-        }
-        let Ok(obj_id) = raw_obj_id.parse::<i64>() else {
+        let Some(obj_id) = integral_id(raw_obj_id).filter(|&id| id > 0) else {
             continue;
         };
-        if obj_id <= 0 {
-            continue;
-        }
-        // The files handler parses the stripped URL; the resolver reads the raw one.
-        if strip_home_link_slash(full) != full {
-            return Err(Unsupported("api_user_content course link with a trailing slash"));
-        }
-        let rest = cap.get(8).map(|m| m.as_str().to_string()).unwrap_or_default();
+        // Match against the original URL, parse the suffix after the course
+        // home-link normalization performed by UserContent::HtmlRewriter.
+        let rest = cap.get(8).map(|m| m.as_str()).unwrap_or_default();
+        let rest = if strip_home_link_slash(full) != full {
+            rest.strip_suffix('/').unwrap_or(rest)
+        } else {
+            rest
+        }.to_string();
         matches.push(FileUrlMatch {
             raw_match: full.to_string(),
             host,
             context_type: ctype,
             context_id: cid,
             kind: kind.to_string(),
+            raw_obj_id: raw_obj_id.to_owned(),
             obj_id,
             rest,
         });
@@ -817,7 +829,6 @@ fn precise_translate(
             continue;
         }
         let is_a = name == "a";
-        let mut rewrites = 0;
         for attr in ["value", "href", "longdesc", "src", "srcset", "title"] {
             let FKind::Element { attrs, .. } = &frag.nodes[idx].kind else {
                 continue;
@@ -833,11 +844,6 @@ fn precise_translate(
             if let Some(href) = get_attr(attrs, "href").filter(|_| is_a) {
                 let inner = frag.inner_html(idx);
                 if crate::ruby_strip(&inner.replace('\n', "")).contains(crate::ruby_strip(href)) {
-                    rewrites += 1;
-                    // A second pass would rewrite links the first one produced.
-                    if rewrites > 1 && re.is_match(&inner) {
-                        return Err(Unsupported("api_user_content precise anchor text twice"));
-                    }
                     let out = re
                         .replace_all(&inner, |caps: &regex::Captures<'_>| replace(caps.get(0).unwrap().as_str()))
                         .into_owned();
@@ -945,6 +951,18 @@ fn finish_rewritten(
     apply_user_content_attributes(&mut frag, sign)?;
     for node in &mut frag.nodes {
         if let FKind::Element { name, attrs, .. } = &mut node.kind {
+            // Api::Html::Content.apply_mathml only trusts markup generated
+            // from the equation, never a client-supplied safe attribute.
+            if name == "img" && has_class(attrs, "equation_image") {
+                attrs.retain(|(key, _)| key != "x-canvaslms-safe-mathml");
+                if let Some(math) = get_attr(attrs, "data-equation-content")
+                    .or_else(|| get_attr(attrs, "alt")).and_then(Equation::mathml)
+                {
+                    set_attr(attrs, "x-canvaslms-safe-mathml", format!(
+                        r#"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline">{math}</math>"#
+                    ));
+                }
+            }
             let url_attr = match name.as_str() {
                 "a" => Some("href"),
                 "img" | "iframe" | "embed" => Some("src"),
@@ -1077,11 +1095,13 @@ impl<'a> Equation<'a> {
 
     fn sequence(&mut self, depth: usize) -> Option<String> {
         let mut result = String::new();
+        let mut unary = true;
         while let Some(c) = self.peek() {
-            if c == '}' {
+            if matches!(c, '}' | '&') || self.rest.starts_with(r"\\") || self.rest.starts_with("\\right") && !self.rest[6..].starts_with(|c: char| c.is_ascii_alphabetic()) {
                 break;
             }
-            let base = self.atom(depth, result.is_empty())?;
+            let base = self.atom(depth, unary)?;
+            unary = "+-*/=<>".contains(c);
             let mut sub = None;
             let mut sup = None;
             while let Some(op @ ('^' | '_')) = self.peek() {
@@ -1099,6 +1119,42 @@ impl<'a> Equation<'a> {
             }
         }
         Some(result)
+    }
+
+    fn delimiter(&mut self) -> Option<String> {
+        let c = self.peek()?;
+        if let Some(tail) = self.rest.strip_prefix(r"\{") {
+            self.rest = tail;
+            return Some("<mo>{</mo>".into());
+        }
+        if let Some(tail) = self.rest.strip_prefix(r"\}") {
+            self.rest = tail;
+            return Some("<mo>}</mo>".into());
+        }
+        if !"()[]|.".contains(c) {
+            return None;
+        }
+        self.rest = &self.rest[1..];
+        Some(if c == '.' { String::new() } else { format!("<mo>{c}</mo>") })
+    }
+
+    fn array(&mut self, depth: usize) -> Option<String> {
+        self.rest = self.rest.trim_start().strip_prefix('{')?;
+        let mut table = String::from("<mrow><mtable><mtr>");
+        loop {
+            let cell = self.sequence(depth + 1)?;
+            table.push_str(&format!("<mtd>{cell}</mtd>"));
+            if let Some(next) = self.rest.strip_prefix('&') {
+                self.rest = next;
+            } else if let Some(next) = self.rest.strip_prefix(r"\\") {
+                table.push_str("</mtr><mtr>");
+                self.rest = next;
+            } else {
+                self.rest = self.rest.strip_prefix('}')?;
+                table.push_str("</mtr></mtable></mrow>");
+                return Some(table);
+            }
+        }
     }
 
     fn atom(&mut self, depth: usize, first: bool) -> Option<String> {
@@ -1120,31 +1176,107 @@ impl<'a> Equation<'a> {
                 self.rest = tail;
                 format!("<mn>{n}</mn>")
             }
-            'a'..='z' | 'A'..='Z' => format!("<mi>{c}</mi>"),
-            '(' | ')' | '[' | ']' => format!(r#"<mo stretchy="false">{c}</mo>"#),
-            '+' | '=' | '/' | '*' | '.' | ',' | '!' => format!("<mo>{c}</mo>"),
-            '-' if first => r#"<mo lspace="verythinmathspace" rspace="0em">−</mo>"#.into(),
-            '-' => "<mo>−</mo>".into(),
+            'a'..='z' | 'A'..='Z' => {
+                let n = input.bytes().take_while(u8::is_ascii_alphabetic).count();
+                let (word, tail) = input.split_at(n);
+                self.rest = tail;
+                word.chars().map(|c| format!("<mi>{c}</mi>")).collect()
+            }
+            '(' | ')' | '[' | ']' | '|' => format!("<mo stretchy='false'>{c}</mo>"),
+            '+' | '=' | '/' | '*' | '.' | ',' | '!' | ':' | ';' | '?' | '%' | '\'' => format!("<mo>{c}</mo>"),
+            '<' => "<mo>&lt;</mo>".into(),
+            '>' => "<mo>&gt;</mo>".into(),
+            '-' if first => r#"<mo lspace="verythinmathspace" rspace="0em">&minus;</mo>"#.into(),
+            '-' => "<mo>&minus;</mo>".into(),
             '\\' => {
-                let n = self.rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                let n = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'*').count();
+                let n = if n == 0 { self.rest.chars().next()?.len_utf8() } else { n };
                 let (name, tail) = self.rest.split_at(n);
                 self.rest = tail;
                 match name {
-                    "frac" => {
-                        let top = self.atom(depth + 1, true)?;
-                        let bottom = self.atom(depth + 1, true)?;
-                        format!("<mfrac>{top}{bottom}</mfrac>")
+                    "frac" | "binom" | "overset" | "underset" | "root" => {
+                        let a = self.atom(depth + 1, true)?;
+                        let b = self.atom(depth + 1, true)?;
+                        match name {
+                            "frac" => format!("<mfrac>{a}{b}</mfrac>"),
+                            "binom" => format!(r#"<mfrac linethickness="0">{a}{b}</mfrac>"#),
+                            "overset" => format!("<mover>{b}{a}</mover>"),
+                            "underset" => format!("<munder>{b}{a}</munder>"),
+                            _ => format!("<mroot>{b}{a}</mroot>"),
+                        }
+                    }
+                    "array" => self.array(depth)?,
+                    "{" | "}" => format!("<mo>{name}</mo>"),
+                    "," => r#"<mspace width="thinmathspace"/>"#.into(),
+                    " " => r#"<mspace width="mediummathspace"/>"#.into(),
+                    "phantom" => format!("<mphantom>{}</mphantom>", self.atom(depth + 1, true)?),
+                    "underoverset" => {
+                        let under = self.atom(depth + 1, true)?;
+                        let over = self.atom(depth + 1, true)?;
+                        let base = self.atom(depth + 1, true)?;
+                        format!("<munderover>{base}{under}{over}</munderover>")
+                    }
+                    "textstyle" | "displaystyle" => {
+                        let display = name == "displaystyle";
+                        let term = self.atom(depth + 1, true)?;
+                        format!(r#"<mstyle displaystyle="{display}">{term}</mstyle>"#)
+                    }
+                    "vec" | "widevec" | "dot" | "ddot" | "tilde" | "widetilde" | "check"
+                    | "widecheck" | "hat" | "widehat" | "bar" | "closure" | "overline"
+                    | "widebar" | "overbrace" | "underbrace" => {
+                        let accent = match name {
+                            "vec" | "widevec" => "RightVector",
+                            "dot" => "dot",
+                            "ddot" => "Dot",
+                            "tilde" | "widetilde" => "tilde",
+                            "check" | "widecheck" => "macr",
+                            "hat" | "widehat" => "Hat",
+                            "overbrace" => "OverBrace",
+                            "underbrace" => "UnderBrace",
+                            _ => "OverBar",
+                        };
+                        let tag = if name == "underbrace" { "munder" } else { "mover" };
+                        let base = self.atom(depth + 1, true)?;
+                        format!("<{tag}>{base}<mo>&{accent};</mo></{tag}>")
                     }
                     "sqrt" => format!("<msqrt>{}</msqrt>", self.atom(depth + 1, true)?),
-                    "sin" | "cos" | "tan" | "log" | "ln" | "exp" => format!("<mi>{name}</mi>"),
-                    "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "eta" | "theta" | "lambda"
-                    | "mu" | "pi" | "rho" | "sigma" | "tau" | "phi" | "omega" =>
-                        format!("<mi>&{name};</mi>"),
-                    "times" | "div" | "leq" | "geq" | "le" | "ge" | "pm" | "ne" | "approx" =>
-                        format!("<mo>&{name};</mo>"),
-                    "cdot" => "<mo>⋅</mo>".into(),
-                    "infty" => "<mn>∞</mn>".into(),
-                    _ => return None,
+                    "left" => {
+                        let left = self.delimiter()?;
+                        let row = self.sequence(depth + 1)?;
+                        self.rest = self.rest.strip_prefix("\\right")?;
+                        let right = self.delimiter()?;
+                        format!("<mrow>{left}{row}{right}</mrow>")
+                    }
+                    "mathbb" | "mathfr" | "mathcal" | "text" | "mathrm" | "mathbf" | "mathit" | "mathop" => {
+                        let (text, tail) = self.rest.trim_start().strip_prefix('{')?.split_once('}')?;
+                        if text.contains(['{', '\\']) || !text.is_ascii() {
+                            return None;
+                        }
+                        self.rest = tail;
+                        let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                        match name {
+                            "mathbb" | "mathfr" | "mathcal" => {
+                                if !text.bytes().all(|b| b.is_ascii_alphabetic()) {
+                                    return None;
+                                }
+                                let suffix = match name { "mathbb" => "opf", "mathfr" => "fr", _ => "scr" };
+                                let letters: String = text.chars().map(|c| format!("&{c}{suffix};")).collect();
+                                format!("<mi>{letters}</mi>")
+                            }
+                            "text" => format!("<mtext>{text}</mtext>"),
+                            "mathbf" => format!(r#"<mstyle fontweight="bold">{text}</mstyle>"#),
+                            "mathit" => format!(r#"<mstyle fontstyle="italic">{text}</mstyle>"#),
+                            "mathop" => format!(r#"<mo lspace="0em" rspace="thinmathspace">{text}</mo>"#),
+                            _ => format!(r#"<mstyle fontstyle="normal" fontweight="normal">{text}</mstyle>"#),
+                        }
+                    }
+                    _ => {
+                        static SYMBOLS: OnceLock<HashMap<String, String>> = OnceLock::new();
+                        let symbols = SYMBOLS.get_or_init(|| {
+                            serde_json::from_str(include_str!("ritex_symbols.json")).expect("Ritex symbol table")
+                        });
+                        symbols.get(name)?.clone()
+                    }
                 }
             }
             _ => return None,
@@ -1558,11 +1690,11 @@ fn api_route_rules() -> &'static [ApiRouteRule] {
                 re: Regex::new(&format!(r"^/courses/({id})/external_tools/retrieve\?url=(.*)$")).unwrap(),
                 ret_type: "SessionlessLaunchUrl",
                 template: |c, o| {
-                    let url = percent_decode(&c[2])?;
+                    let url = percent_decode(&c[2]);
                     Ok(format!(
                         "{o}/api/v1/courses/{}/external_tools/sessionless_launch?url={}",
                         &c[1],
-                        cgi_escape(&url)
+                        cgi_escape_bytes(&url)
                     ))
                 },
             },
@@ -1577,7 +1709,7 @@ fn page_slug(c: &regex::Captures<'_>) -> Result<String, Unsupported> {
 }
 
 /// `URI::DEFAULT_PARSER.unescape`: `%XX` to bytes, which must be UTF-8 here.
-fn percent_decode(s: &str) -> Result<String, Unsupported> {
+fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1592,7 +1724,7 @@ fn percent_decode(s: &str) -> Result<String, Unsupported> {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8(out).map_err(|_| Unsupported("api_endpoint non-utf8 escape"))
+    out
 }
 
 /// `ActionDispatch::Journey::Router::Utils.escape_segment`.
@@ -1610,8 +1742,13 @@ fn escape_segment(s: &str) -> String {
 
 /// `CGI.escape`, as `Hash#to_query` writes a query value.
 fn cgi_escape(s: &str) -> String {
+    cgi_escape_bytes(s.as_bytes())
+}
+
+// CGI.unescape may return arbitrary bytes. CGI.escape re-encodes each byte.
+fn cgi_escape_bytes(s: &[u8]) -> String {
     let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
+    for &b in s {
         if b.is_ascii_alphanumeric() || b"_.-~".contains(&b) {
             out.push(b as char);
         } else if b == b' ' {
@@ -1661,7 +1798,7 @@ pub fn incoming_attachment_ids(html: &str) -> Result<Vec<i64>, Unsupported> {
             for attr in ["href", "src"] {
                 if let Some(link) = get_attr(attrs, attr) {
                     if let Some(c) = file_link_regex().captures(link) {
-                        let id = c[1].parse::<i64>().map_err(|_| Unsupported("incoming file id"))?;
+                        let Ok(id) = c[1].parse::<i64>() else { continue };
                         if !ids.contains(&id) {
                             ids.push(id);
                         }
@@ -1842,14 +1979,23 @@ fn strip_host(link: &str, host: Option<&str>, port: u16) -> Result<String, Unsup
         return Ok(link.to_string());
     };
     let lower = link.to_ascii_lowercase();
-    let (scheme_port, rest) = if lower.starts_with("http://") {
-        (80, &link[7..])
+    let (scheme_port, rest, generic) = if lower.starts_with("http://") {
+        (80, &link[7..], false)
     } else if lower.starts_with("https://") {
-        (443, &link[8..])
+        (443, &link[8..], false)
+    } else if let Some(rest) = link.strip_prefix("//") {
+        (port, rest, true)
+    } else if let Some((scheme, rest)) = link.split_once("://") {
+        let default = match scheme.to_ascii_lowercase().as_str() {
+            "ftp" => 21,
+            "ldap" => 389,
+            "ldaps" => 636,
+            "ws" => 80,
+            "wss" => 443,
+            _ => port,
+        };
+        (default, rest, true)
     } else {
-        if link.contains(host) && link.contains("//") {
-            return Err(Unsupported("process_incoming host link"));
-        }
         return Ok(link.to_string());
     };
     let (authority, path_etc) = match rest.find(['/', '?', '#']) {
@@ -1864,9 +2010,10 @@ fn strip_host(link: &str, host: Option<&str>, port: u16) -> Result<String, Unsup
     let plain = |s: &str| {
         s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/?#=&%:;,+!*()@$'[]".contains(&b))
     };
-    if authority.contains('@') || !plain(path_etc) || !plain(authority) {
-        return Err(Unsupported("process_incoming host link"));
+    if !plain(path_etc) || !plain(authority) {
+        return Ok(link.to_string());
     }
+    let authority = authority.rsplit('@').next().unwrap_or_default();
     let (h, p) = match authority.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() => match p.parse::<u16>() {
             Ok(p) => (h, p),
@@ -1878,6 +2025,11 @@ fn strip_host(link: &str, host: Option<&str>, port: u16) -> Result<String, Unsup
     // `URI#host` keeps the link's case, so only an exact match strips.
     if h != host || p != port {
         return Ok(link.to_string());
+    }
+    if generic {
+        // A matching URI::Generic has no request_uri. Link.strip_host
+        // rescues URI::Error only, so this NoMethodError escapes.
+        return Err(Unsupported("undefined method 'request_uri' for an instance of URI::Generic"));
     }
     // `"#{uri.request_uri}#{fragment}"`: request_uri is path (or "/") plus "?query".
     let (before_frag, frag) = match path_etc.split_once('#') {
@@ -1905,6 +2057,13 @@ fn strip_host(link: &str, host: Option<&str>, port: u16) -> Result<String, Unsup
 /// `href`/`src` with a `/files/:id` or `/media_attachments_iframe/:id` link,
 /// with the link's host (`None` for a relative link).
 pub fn associable_links(html: &str) -> Result<Vec<(Option<String>, i64)>, Unsupported> {
+    associable_links_with_ids(html, |id| id.parse().ok())
+}
+
+pub fn associable_links_with_ids(
+    html: &str,
+    integral_id: fn(&str) -> Option<i64>,
+) -> Result<Vec<(Option<String>, i64)>, Unsupported> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"/(?:files|media_attachments_iframe)/([0-9~]+)").unwrap());
     if !re.is_match(html) {
@@ -1923,11 +2082,9 @@ pub fn associable_links(html: &str) -> Result<Vec<(Option<String>, i64)>, Unsupp
             let Some(c) = re.captures(link) else {
                 continue;
             };
-            let id = c[1].parse::<i64>().map_err(|_| Unsupported("associable link shard id"))?;
+            let Some(id) = integral_id(&c[1]) else { continue };
             let host = if let Some(rest) = link.split_once("://").map(|(_, r)| r).or_else(|| link.strip_prefix("//")) {
                 Some(rest.split(['/', '?', '#']).next().unwrap_or("").to_string())
-            } else if link.contains(':') && !link.starts_with('/') {
-                return Err(Unsupported("associable link scheme"));
             } else {
                 None
             };
