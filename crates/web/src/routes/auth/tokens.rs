@@ -212,8 +212,7 @@ async fn load_token_ctx(call: &Call, raw_user_id: &str) -> Result<Result<(i64, i
     }
     let current_user_id = login.user.id;
     let logged_in_user_id = login.real.as_ref().map_or(current_user_id, |r| r.user.id);
-    let pool = call.ctx.app.db.default_pool();
-    let Some(target_user_id) = resolve_user_id(pool, raw_user_id, current_user_id).await? else {
+    let Some(target_user_id) = resolve_user_id(&call.ctx, raw_user_id, current_user_id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     Ok(Ok((current_user_id, logged_in_user_id, target_user_id)))

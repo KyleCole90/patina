@@ -510,8 +510,7 @@ pub(crate) async fn load_context_for(
             let Some(mut c) = db::find_course(pool, id).await? else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
-            if c.workflow_state == "deleted" {
-                crate::api::find::deleted_course(&call.ctx)?;
+            if c.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
                 return Ok(Err(call.error(ApiError::NotFound)));
             }
             crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(c.locale.as_deref(), c.account_id)).await?;

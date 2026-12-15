@@ -63,12 +63,8 @@ pub(super) async fn active_course(call: &Call, raw: &str) -> Result<Result<canva
         return Err(Fallback::NOT_FOUND);
     };
     match canvas_db::nav_tabs::course(pool, id).await? {
-        Some(c) if c.workflow_state != "deleted" => Ok(Ok(c)),
-        Some(_) => {
-            find::deleted_course(&call.ctx)?;
-            Err(Fallback::NOT_FOUND)
-        }
-        None => Err(Fallback::NOT_FOUND),
+        Some(c) if c.workflow_state != "deleted" || find::includes_deleted_courses(&call.ctx) => Ok(Ok(c)),
+        _ => Err(Fallback::NOT_FOUND),
     }
 }
 

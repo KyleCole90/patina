@@ -635,8 +635,7 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseC
     let Some(c) = course else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if c.workflow_state == "deleted" {
-        crate::api::find::deleted_course(&call.ctx)?;
+    if c.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
         return Ok(Err(call.error(ApiError::NotFound)));
     }
     Ok(Ok(c))

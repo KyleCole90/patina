@@ -25,7 +25,7 @@ pub(super) async fn account_files_html(State(app): State<AppState>, Path(raw): P
     page::serve(app, req, move |r| async move {
         // `get_context`: `api_find(Account, params[:account_id])`, else the 404 page
         let pool = r.ctx.app.db.default_pool();
-        let aid = match crate::api::find::plain_id(&raw)? {
+        let aid = match crate::api::find::account_id(&r.ctx, &raw).await? {
             Some(aid) if canvas_db::auth_rows::find_account(pool, aid).await?.is_some_and(|a| a.workflow_state != "deleted") => aid,
             _ => return crate::page::error_pages::not_found_page(&r, &headers, None).await,
         };

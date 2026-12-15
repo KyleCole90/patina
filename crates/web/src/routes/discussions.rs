@@ -1738,8 +1738,7 @@ pub(crate) async fn resolve_context(
             let Some(course) = sdb::courses(pool, &[id]).await?.pop() else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
-            if course.workflow_state == "deleted" {
-                crate::api::find::deleted_course(&call.ctx)?;
+            if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
                 return Ok(Err(call.error(ApiError::NotFound)));
             }
             english_context(call, &course).await?;

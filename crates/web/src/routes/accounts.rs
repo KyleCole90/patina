@@ -587,7 +587,7 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
 }
 
 /// `api_find(Account.active, raw)`: `self`, `site_admin`, `default`, a plain
-/// id, or `sis_account_id:` / `sis_integration_id:`. Other SIS forms go to Rails.
+/// id, or `sis_account_id:` / `sis_integration_id:`. Named columns use the shared account lookup.
 pub(crate) async fn resolve_account(
     call: &Call,
     raw: &str,
@@ -619,7 +619,9 @@ pub(crate) async fn resolve_account(
         return Ok(Ok(acct));
     }
 
-    if let Some(sis_id) = raw.strip_prefix("sis_account_id:") {
+    if let Some(crate::api::find::SisKey::Column(key, value)) = crate::api::find::sis_key(raw)?
+        && matches!(key.as_str(), "sis_account_id" | "sis_integration_id")
+    {
         let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
             return Ok(Err(call.error(ApiError::NotFound)));
         };
@@ -639,41 +641,17 @@ pub(crate) async fn resolve_account(
         if !can_sis {
             return Ok(Err(call.error(ApiError::NotFound)));
         }
-        let Some(acct) = adb::find_active_account_by_sis(pool, root_id, sis_id).await? else {
-            return Ok(Err(call.error(ApiError::NotFound)));
+        let account = if key == "sis_account_id" {
+            adb::find_active_account_by_sis(pool, root_id, &value).await?
+        } else {
+            adb::find_active_account_by_integration_id(pool, root_id, &value).await?
         };
-        return Ok(Ok(acct));
-    }
-
-    if let Some(int_id) = raw.strip_prefix("sis_integration_id:") {
-        let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-            return Ok(Err(call.error(ApiError::NotFound)));
-        };
-        let root_id = call.ctx.domain_root_account.id;
-        let scope = GroupScope {
-            users: vec![UserId(me)],
-            accounts: vec![AccountId(root_id)],
-            ..Default::default()
-        };
-        let mut perm = Perm::load(call, &scope).await?;
-        let can_sis = perm
-            .ask(|p| {
-                let a = p.account(AccountId(root_id));
-                p.grants(a, Some(UserId(me)), "read_sis") || p.grants(a, Some(UserId(me)), "manage_sis")
-            })
-            .await?;
-        if !can_sis {
-            return Ok(Err(call.error(ApiError::NotFound)));
-        }
-        let Some(acct) = adb::find_active_account_by_integration_id(pool, root_id, int_id).await? else {
-            return Ok(Err(call.error(ApiError::NotFound)));
-        };
-        return Ok(Ok(acct));
+        return Ok(account.ok_or_else(|| call.error(ApiError::NotFound)));
     }
 
     let id = match crate::api::find::global_id(raw) {
         Some(global) => crate::shard::local_id(pool, global).await?,
-        None => crate::api::find::plain_id(raw)?,
+        None => crate::api::find::account_id(&call.ctx, raw).await?,
     };
     let Some(id) = id else {
         return Ok(Err(call.error(ApiError::NotFound)));

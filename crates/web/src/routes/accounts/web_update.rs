@@ -979,7 +979,7 @@ async fn web_update_action(
         } else {
             // `return if @account.course_template_id == param.to_i`, then `api_find`
             if full.course_template_id != Some(crate::api::paginate::ruby_to_i(raw_ct)) {
-                let found = match crate::api::find::plain_id(raw_ct)? {
+                let found = match crate::api::find::course_id_in(&call.ctx, raw_ct).await? {
                     Some(id) => adb::find_template_course(pool, root_id, id).await?,
                     None => None,
                 };

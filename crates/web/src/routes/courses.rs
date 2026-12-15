@@ -52,7 +52,7 @@ use serde_json::Value;
 use super::ported;
 use crate::api::{self, ApiError, Call, Fallback, Page, Params};
 use crate::policy_flags::PolicyFlags;
-use crate::{AppState, Source};
+use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -411,8 +411,7 @@ pub(crate) async fn find_course_full(
     let Some(course) = cdb::course_by_id(pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if course.workflow_state == "deleted" && !include_deleted {
-        crate::api::find::deleted_course(&call.ctx)?;
+    if course.workflow_state == "deleted" && !include_deleted && !crate::api::find::includes_deleted_courses(&call.ctx) {
         return Err(Fallback::NOT_FOUND);
     }
     Ok(Ok(course))
@@ -633,8 +632,7 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<db::Cou
     let Some(course) = db::courses(pool, &[id]).await?.pop() else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if course.workflow_state == "deleted" {
-        crate::api::find::deleted_course(&call.ctx)?;
+    if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
         return Ok(Err(call.error(ApiError::NotFound)));
     }
     Ok(Ok(course))
@@ -881,7 +879,7 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
 
     // `log_api_asset_access(["roster", @context], "roster", "other")` on token requests (page <= 1).
     // Written only once no Fallback can follow, so Rails doesn't log it twice.
-    let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
+    let token = call.token_request();
     let log_roster = token && params.get("page").is_none_or(|p| api::paginate::ruby_to_i(p) <= 1);
 
     // Validate `search_term` (matches `UserSearch.for_user_in_context` + `SearchTermHelper`)

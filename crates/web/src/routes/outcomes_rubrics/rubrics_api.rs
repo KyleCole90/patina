@@ -373,6 +373,7 @@ fn validate_args(call: &Call) -> Result<Option<Value>, Fallback> {
 }
 
 async fn index(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outcome {
+    super::common::require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -400,6 +401,7 @@ async fn index(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outcome {
 }
 
 async fn show(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_rubric_id: String) -> Outcome {
+    super::common::require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),

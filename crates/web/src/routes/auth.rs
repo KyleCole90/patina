@@ -59,7 +59,6 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
-use canvas_db::PgPool;
 use canvas_db::auth_rows::{self as db, AuthAccountRow};
 use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
@@ -425,9 +424,9 @@ pub fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
     Ok(Some(gid.0))
 }
 
-/// `api_find(User, raw)`: `"self"` -> current_user, numeric -> active user row.
+/// `api_find(User, raw)` in the request domain, restricted to active users.
 pub async fn resolve_user_id(
-    pool: &PgPool,
+    ctx: &Ctx,
     raw: &str,
     current_user_id: i64,
 ) -> Result<Option<i64>, Fallback> {
@@ -435,8 +434,8 @@ pub async fn resolve_user_id(
     if clean == "self" {
         return Ok(Some(current_user_id));
     }
-    // SIS forms still go to Rails: this has no root account to scope them
-    let Some(id) = crate::api::find::plain_id(clean)? else {
+    let pool = ctx.app.db.default_pool();
+    let Some(id) = crate::api::find::user_id(pool, ctx.domain_root_account.id, Some(current_user_id), clean).await? else {
         return Ok(None);
     };
     let user = db::find_active_user(pool, id)

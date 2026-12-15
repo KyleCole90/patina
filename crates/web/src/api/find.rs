@@ -188,17 +188,10 @@ pub async fn assignment_id(
         .await.map_err(db_err)
 }
 
-/// A deleted course in `get_context`'s `api_find(@token ? Course :
-/// Course.active, ...)`. `@token` is set only by
-/// `load_pseudonym_from_inst_access_token`, so for a session or an API
-/// access token the deleted course is `RecordNotFound` (`Ok(())`: the
-/// caller answers its 404). With an InstAccess token Rails carries on with
-/// the deleted course, which isn't ported.
-pub fn deleted_course(ctx: &crate::ctx::Ctx) -> Result<(), Fallback> {
-    match ctx.login.as_ref().map(|l| &l.source) {
-        Some(crate::Source::InstAccess) => Err(Fallback("deleted course with an InstAccess token")),
-        _ => Ok(()),
-    }
+/// ApplicationController#get_context uses Course instead of Course.active
+/// for an InstAccess token. Authorization still runs on the loaded course.
+pub fn includes_deleted_courses(ctx: &crate::ctx::Ctx) -> bool {
+    matches!(ctx.login.as_ref().map(|l| &l.source), Some(crate::Source::InstAccess))
 }
 
 /// `api_find(User, raw)` to a user id, `Ok(None)` being the `RecordNotFound`.
@@ -280,15 +273,16 @@ pub async fn group_id(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, F
 }
 
 async fn sis_table_id(ctx: &crate::ctx::Ctx, table: SisTable, raw: &str) -> Result<Option<i64>, Fallback> {
-    let (name, value) = match sis_parse_id(raw) {
-        Parsed::Id(id) => return Ok(id),
-        Parsed::Nothing => return Ok(None),
-        Parsed::Binary => return Err(binary_hex_error()),
-        Parsed::Overflow(v) => return Err(range_error(&v)),
-        Parsed::Column(n, v) => (n, v),
+    mapped_id(ctx.app.db.default_pool(), ctx.domain_root_account.id, table, raw).await
+}
+
+pub(crate) async fn mapped_id(pool: &PgPool, root: i64, table: SisTable, raw: &str) -> Result<Option<i64>, Fallback> {
+    let (name, value) = match sis_key(raw)? {
+        Some(SisKey::Id(id)) => return Ok(Some(id)),
+        Some(SisKey::Column(n, v)) => (n, v),
+        None => return Ok(None),
     };
-    let pool = ctx.app.db.default_pool();
-    let ids = sis_id_by(pool, table, &name, &value, ctx.domain_root_account.id).await.map_err(db_err)?;
+    let ids = sis_id_by(pool, table, &name, &value, root).await.map_err(db_err)?;
     Ok(ids.and_then(first))
 }
 
@@ -347,13 +341,27 @@ pub fn global_id(raw: &str) -> Option<i64> {
     id.parse::<i64>().ok().filter(|n| *n >= IDS_PER_SHARD)
 }
 
-/// `api_find`'s id for a numeric-only caller: the plain id, or `Ok(None)`
-/// for anything `sis_parse_id` doesn't read as one. SIS-style ids still go to
-/// Rails; use [`account_id`] or [`group_id`] to look those up.
+/// `api_find(CourseSection, raw)`. Decode hex IDs before choosing the
+/// indexed column and retain the domain root scope on both SIS forms.
+pub(crate) async fn section_id(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, Fallback> {
+    use canvas_db::enrollments_store as sections;
+    let pool = ctx.app.db.default_pool();
+    let root = ctx.domain_root_account.id;
+    let row = match sis_key(raw)? {
+        Some(SisKey::Id(id)) => return Ok(Some(id)),
+        Some(SisKey::Column(n, v)) if n == "sis_section_id" => sections::section_by_sis(pool, root, &v).await?,
+        Some(SisKey::Column(n, v)) if n == "sis_integration_id" => sections::section_by_integration(pool, root, &v).await?,
+        _ => return Ok(None),
+    };
+    Ok(row.map(|s| s.id))
+}
+
+/// Numeric-only collections have no SIS mapping for a named column.
+/// Rails skips unknown columns in `Api.sis_parse_ids`.
 pub fn plain_id(raw: &str) -> Result<Option<i64>, Fallback> {
     match sis_parse_id(raw) {
         Parsed::Id(id) => Ok(id),
-        Parsed::Column(..) => Err(Fallback("api_find with a sis id")),
+        Parsed::Column(..) => Ok(None),
         Parsed::Binary => Err(binary_hex_error()),
         Parsed::Overflow(v) => Err(range_error(&v)),
         Parsed::Nothing => Ok(None),

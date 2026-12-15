@@ -584,6 +584,11 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
 
     let url = format!("{}{}/discussion_topics", call.origin, ctx.api_prefix());
     let link = page.link_header(&url, &call.params);
+    let root = match &ctx {
+        ResolvedContext::Course(c) => c.root_account_id,
+        ResolvedContext::Group(g) => g.root_account_id,
+    };
+    call.log_index_access("topics", ctx.context_type(), ctx.id(), root).await?;
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 

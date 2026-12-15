@@ -197,8 +197,7 @@ pub async fn load_context(
             let Some(course) = db::find_course(pool, id).await? else {
                 return Err(Fallback::NOT_FOUND);
             };
-            if course.workflow_state == "deleted" {
-                crate::api::find::deleted_course(&call.ctx)?;
+            if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
                 return Err(Fallback::NOT_FOUND);
             }
             Ok(Ok(ContextObj::Course(course)))

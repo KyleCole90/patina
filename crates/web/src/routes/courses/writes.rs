@@ -929,7 +929,7 @@ async fn run_course_update(
     if let Some(ts) = raw_term {
         if can_manage_courses_admin {
             // `api_find(@course.root_account.enrollment_terms, enrollment_term_id)`
-            let Some(term_id) = crate::api::find::plain_id(&ts)? else {
+            let Some(term_id) = crate::api::find::enrollment_term_id(&call.ctx, destination_root, &ts, true).await? else {
                 return Ok(call.error(ApiError::NotFound));
             };
             if !cdb::enrollment_term_exists_in_root(pool, destination_root, term_id).await? {
@@ -3394,7 +3394,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         .or_else(|| get_str("enrollment_term_id").filter(|s| !s.is_empty()));
     let explicit_term_id = if let Some(ts) = raw_term {
         // `api_find(@account.root_account.enrollment_terms, term_id)`
-        let Some(term_id) = crate::api::find::plain_id(&ts)? else {
+        let Some(term_id) = crate::api::find::enrollment_term_id(&call.ctx, target_root_id, &ts, true).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
         if !cdb::enrollment_term_exists_in_root(pool, target_root_id, term_id).await? {

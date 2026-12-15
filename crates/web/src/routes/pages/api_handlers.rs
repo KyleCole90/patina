@@ -422,6 +422,7 @@ pub(crate) async fn index(
 
     let base_url = format!("{}/api/v1/{}/{}/pages", call.origin, ctx.path_prefix(), ctx.id());
     let link = pager.link_header(&base_url, &call.params);
+    call.log_index_access("pages", ctx.context_type(), ctx.id(), ctx.root_account_id()).await?;
     Ok(api::with_link(call.json(Value::Array(items)), &link))
 }
 

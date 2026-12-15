@@ -1362,7 +1362,7 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
             } else {
                 // `return if @account.course_template_id == param.to_i`, then `api_find`
                 if account.course_template_id != Some(crate::api::paginate::ruby_to_i(&raw_ct)) {
-                    let Some(id) = crate::api::find::plain_id(&raw_ct)? else {
+                    let Some(id) = crate::api::find::course_id_in(&call.ctx, &raw_ct).await? else {
                         return Ok(call.error(ApiError::NotFound));
                     };
                     let Some(cid) = adb::find_template_course(pool, root_id, id).await? else {

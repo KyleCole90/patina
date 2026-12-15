@@ -510,8 +510,7 @@ async fn load_course_ctx(
     let Some(course) = db::find_course(e.pool, course_id).await? else {
         return Ok(Err(e.call.error(ApiError::NotFound)));
     };
-    if course.workflow_state == "deleted" {
-        crate::api::find::deleted_course(&e.call.ctx)?;
+    if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&e.call.ctx) {
         return Ok(Err(e.call.error(ApiError::NotFound)));
     }
     if !e.course_feature_enabled(course.id, "ai_experiences").await? {

@@ -780,7 +780,9 @@ async fn resolve_target_user(
         };
         return Ok(Ok(u));
     }
-    if let Some(sis_id) = raw.strip_prefix("sis_user_id:") {
+    if let Some(crate::api::find::SisKey::Column(key, sis_id)) = crate::api::find::sis_key(raw)?
+        && key == "sis_user_id"
+    {
         let scope = GroupScope {
             users: vec![UserId(me)],
             accounts: vec![AccountId(root_account_id)],
@@ -797,12 +799,12 @@ async fn resolve_target_user(
         if !can_sis {
             return Ok(Err(call.error(ApiError::NotFound)));
         }
-        let Some(u) = rdb::find_user_by_sis(pool, root_account_id, sis_id).await? else {
+        let Some(u) = rdb::find_user_by_sis(pool, root_account_id, &sis_id).await? else {
             return Ok(Err(call.error(ApiError::NotFound)));
         };
         return Ok(Ok(u));
     }
-    let Some(id) = crate::api::find::plain_id(raw)? else {
+    let Some(id) = crate::api::find::user_id(pool, root_account_id, Some(me), raw).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     let Some(u) = rdb::find_user_by_id(pool, id).await? else {

@@ -76,7 +76,7 @@ async fn load(call: &Call, kind: Kind, raw_course: &str, raw_context: &str) -> R
     let pool = call.ctx.app.db.default_pool();
     let ctx = match kind {
         Kind::Section => {
-            let section = match crate::api::find::plain_id(raw_context)? {
+            let section = match crate::api::find::section_id(&call.ctx, raw_context).await? {
                 Some(id) => db::find_section(pool, id).await?,
                 None => None,
             };

@@ -323,8 +323,7 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseR
     let Some(course) = db::find_course(pool, id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if course.workflow_state == "deleted" {
-        crate::api::find::deleted_course(&call.ctx)?;
+    if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
         return Ok(Err(call.error(ApiError::NotFound)));
     }
     crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;

@@ -40,6 +40,34 @@ pub struct Call {
 }
 
 impl Call {
+    /// ApplicationController#in_app? checks for a pseudonym session,
+    /// which neither an API token nor a verified JWT creates.
+    pub(crate) fn token_request(&self) -> bool {
+        self.ctx.login.as_ref().is_some_and(|l| !matches!(l.source, crate::Source::Session))
+    }
+
+    /// log_api_asset_access([category, @context], category, "other").
+    pub(crate) async fn log_index_access(
+        &self, category: &str, kind: &str, id: i64, root: i64,
+    ) -> Result<(), Fallback> {
+        use canvas_db::discussions_store as db;
+        if !self.token_request() || self.params.get("page").is_some_and(|p| paginate::ruby_to_i(p) > 1) {
+            return Ok(());
+        }
+        let Some(me) = self.ctx.user_id() else { return Ok(()) };
+        let pool = self.ctx.app.db.default_pool();
+        let membership = if kind == "Group" {
+            db::user_group_membership_uuid(pool, id, me).await?.map(|_| "GroupMembership".to_owned())
+        } else {
+            db::user_course_enrollment_feed(pool, id, me).await?.map(|(_, t)| t)
+        };
+        let code = format!("{category}:{}_{id}", kind.to_ascii_lowercase());
+        db::log_asset_access(
+            pool, me, kind, id, root, &code, category, "other", Some(category),
+            membership.as_deref(), self.ctx.clock.now_naive(),
+        ).await.map_err(Fallback::after_write)
+    }
+
     pub fn json(&self, value: serde_json::Value) -> Response {
         self.enc.render(axum::http::StatusCode::OK, value)
     }

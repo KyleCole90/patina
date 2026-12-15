@@ -137,15 +137,12 @@ async fn load_context<'a>(
     // `Account.active`, `Course.active`, `User.active`
     let deleted = match &target.kind {
         Kind::Account { account, .. } => account.workflow_state == "deleted",
-        Kind::Course { course } => course.workflow_state == "deleted",
+        Kind::Course { course } => course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx),
         Kind::User(_) => canvas_db::users::find(pool, context.id())
             .await?
             .is_none_or(|u| u.workflow_state == "deleted"),
     };
     if deleted {
-        if matches!(target.kind, Kind::Course { .. }) {
-            crate::api::find::deleted_course(&call.ctx)?;
-        }
         return Ok(Err(ApiError::NotFound));
     }
     Ok(Ok(Loaded { env, target, user }))

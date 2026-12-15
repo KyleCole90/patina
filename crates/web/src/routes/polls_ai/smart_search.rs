@@ -90,8 +90,7 @@ async fn handle_search(e: &Env<'_>, course_id_raw: &str) -> Outcome {
     let Some(course) = db::find_course(e.pool, course_id).await? else {
         return Ok(e.call.error(ApiError::NotFound));
     };
-    if course.workflow_state == "deleted" {
-        crate::api::find::deleted_course(&e.call.ctx)?;
+    if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&e.call.ctx) {
         return Ok(e.call.error(ApiError::NotFound));
     }
     if !e.course_grants(course.id, &["read"]).await?[0] {

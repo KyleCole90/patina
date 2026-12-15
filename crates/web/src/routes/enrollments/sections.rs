@@ -1998,7 +1998,7 @@ pub async fn web_show_html(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let Some(section_id) = crate::api::find::plain_id(&raw_id)? else {
+    let Some(section_id) = crate::api::find::section_id(&req.ctx, &raw_id).await? else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     };
     let ctx = CourseShell::load(&req, &shell, course_id, SECTION_SHOW_RIGHTS).await?;

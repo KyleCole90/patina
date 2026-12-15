@@ -1300,7 +1300,7 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
     let term_id = match call.params.get("enrollment_term_id") {
         Some(raw) => {
             // `api_find(@account.root_account.enrollment_terms, ..)`
-            let found = match api::find::plain_id(raw)? {
+            let found = match api::find::enrollment_term_id(&call.ctx, root_id, raw, true).await? {
                 Some(id) => db::find_enrollment_term_id(pool, root_id, id).await?,
                 None => None,
             };

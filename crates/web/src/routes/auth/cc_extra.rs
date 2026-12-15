@@ -102,8 +102,7 @@ async fn index_web_action(call: Call, json_fmt: bool, xhr: bool) -> Outcome {
     let Some(raw_uid) = call.params.get("user_id").filter(|s| !s.is_empty()) else {
         return Err(Fallback::NOT_FOUND);
     };
-    let pool = call.ctx.app.db.default_pool();
-    let Some(target_user_id) = resolve_user_id(pool, raw_uid, actor_id).await? else {
+    let Some(target_user_id) = resolve_user_id(&call.ctx, raw_uid, actor_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
     let allowed = eval_policy(&call.ctx, &[actor_id, target_user_id], &[], |p| {
@@ -224,7 +223,7 @@ async fn reset_bounce_count_action(call: Call, raw_user_id: String, raw_id: Stri
         Err(res) => return res,
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+    let Some(target_user_id) = resolve_user_id(&call.ctx, &raw_user_id, actor_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(cc_id) = parse_local_id(&raw_id)? else {

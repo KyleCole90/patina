@@ -60,8 +60,9 @@ async fn action(call: &ServiceCall, parts: &Parts, raw_id: &str, id: Option<Stri
     let by_id = match raw_id {
         "self" => call.domain_root_account_id,
         "default" | "site_admin" => canvas_db::accounts::special(pool, raw_id).await?.map(|a| a.id),
-        // SIS ids still go to Rails (`plain_id`)
-        _ => crate::api::find::plain_id(raw_id)?,
+        _ => crate::api::find::mapped_id(
+            pool, call.domain_root_account_id.unwrap_or_default(), canvas_db::api_find::SisTable::Accounts, raw_id,
+        ).await?,
     };
     let by_id = match by_id {
         Some(id) => db::find_account(pool, id).await?,

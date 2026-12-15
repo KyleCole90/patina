@@ -57,7 +57,7 @@ use chrono::NaiveDateTime;
 use super::ported;
 use crate::api::{ApiError, Call, Fallback, Params};
 use crate::policy_flags::PolicyFlags;
-use crate::{AppState, Source};
+use crate::AppState;
 
 /// `HostUrl.default_host`: `X-Canvas-Test-Host` in test mode, else `localhost`.
 pub(crate) fn default_host(ctx: &crate::ctx::Ctx) -> Option<String> {
@@ -341,8 +341,7 @@ pub(crate) async fn find_course(
     let Some(course) = mdb::find_course(pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if course.workflow_state == "deleted" {
-        crate::api::find::deleted_course(&call.ctx)?;
+    if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
         return Err(Fallback::NOT_FOUND);
     }
     Ok(Ok(course))
@@ -482,10 +481,7 @@ pub(crate) fn ruby_array(params: &Params, key: &str) -> Vec<String> {
 }
 
 pub(crate) fn is_token_request(call: &Call) -> bool {
-    call.ctx
-        .login
-        .as_ref()
-        .is_some_and(|l| matches!(l.source, Source::Token(_)))
+    call.token_request()
 }
 
 /// Checks `ContextModuleProgression#outdated?` without mutating DB.

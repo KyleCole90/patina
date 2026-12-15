@@ -223,7 +223,7 @@ async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let is_api = raw_user_id.is_some();
     let target_user_id = match &raw_user_id {
-        Some(raw) => match resolve_user_id(pool, raw, actor_id).await? {
+        Some(raw) => match resolve_user_id(&call.ctx, raw, actor_id).await? {
             Some(id) => id,
             None => return Ok(call.error(ApiError::NotFound)),
         },
@@ -562,7 +562,7 @@ async fn destroy_id_action(call: Call, raw_user_id: String, raw_id: String) -> O
         Err(res) => return res,
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+    let Some(target_user_id) = resolve_user_id(&call.ctx, &raw_user_id, actor_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(cc_id) = parse_local_id(&raw_id)? else {
@@ -588,7 +588,7 @@ async fn destroy_type_address_action(
         Err(res) => return res,
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+    let Some(target_user_id) = resolve_user_id(&call.ctx, &raw_user_id, actor_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let clean_address = strip_json_ext(&address);

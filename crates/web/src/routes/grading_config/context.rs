@@ -156,8 +156,7 @@ pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option
             let Some(course) = rows::course(pool, id).await? else {
                 return Ok(None);
             };
-            if course.workflow_state == "deleted" {
-                crate::api::find::deleted_course(&call.ctx)?;
+            if course.workflow_state == "deleted" && !crate::api::find::includes_deleted_courses(&call.ctx) {
                 return Ok(None);
             }
             let chain = rows::account_chain(pool, course.account_id).await?;

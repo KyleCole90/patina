@@ -141,12 +141,11 @@ async fn get_target_user(
     path_user_id: Option<&str>,
     actor_id: i64,
 ) -> Result<Option<i64>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
     let param_uid = path_user_id
         .map(str::to_string)
         .or_else(|| call.params.get("user[id]").map(str::to_string));
     match param_uid {
-        Some(raw) => resolve_user_id(pool, &raw, actor_id).await,
+        Some(raw) => resolve_user_id(&call.ctx, &raw, actor_id).await,
         None => Ok(Some(actor_id)),
     }
 }
@@ -237,7 +236,7 @@ async fn web_error(call: &Call, parts: &axum::http::request::Parts, user: Option
             let mut req = crate::page::Req::from_parts(call.ctx.clone(), parts);
             req.ctx.localized = true;
             let at = if let (Some(raw), Some(login)) = (user, &call.ctx.login) {
-                let id = resolve_user_id(call.ctx.app.db.default_pool(), raw, login.user.id).await?.ok_or(Fallback::NOT_FOUND)?;
+                let id = resolve_user_id(&call.ctx, raw, login.user.id).await?.ok_or(Fallback::NOT_FOUND)?;
                 crate::page::error_pages::ErrorAt::new("User", id, None)
             } else {
                 Default::default()
@@ -665,7 +664,7 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
         return Ok(call.error(ApiError::NotFound));
     };
     if let Some(ref wuid) = web_user_id {
-        let Some(target_uid) = resolve_user_id(pool, wuid, actor_id).await? else {
+        let Some(target_uid) = resolve_user_id(&call.ctx, wuid, actor_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
         if ps.user_id != target_uid {
@@ -1015,7 +1014,7 @@ async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api:
     };
     let actor_id = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+    let Some(target_user_id) = resolve_user_id(&call.ctx, &raw_user_id, actor_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(ps_id) = parse_local_id(&raw_id)? else {
