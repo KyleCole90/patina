@@ -422,15 +422,24 @@ async fn tls_wrap(cfg: &Config, tcp: TcpStream) -> Result<tokio_rustls::client::
 /// `Services::NotificationService.process(global_id, body, type, to, priority:)`:
 /// nothing without a configured queue, else one SQS `SendMessage`.
 async fn notification_service(ctx: &Ctx, global_id: &str, body: &str, kind: &str, to: &str, priority: bool) -> Result<(), Fallback> {
+    send_notification(&ctx.app, ctx.clock.now(), &ctx.request_id(), global_id, body, kind, to, priority).await
+}
+
+/// Also used by LTI platform notices, which authenticate a tool without a user session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_notification(
+    app: &crate::AppState, now: chrono::DateTime<chrono::Utc>, request_id: &str,
+    global_id: &str, body: &str, kind: &str, to: &str, priority: bool,
+) -> Result<(), Fallback> {
     use yaml_rust2::Yaml;
     // `Canvas.load_config_file_or_consul("notification_service", failsafe_cache: true)`
     let conf = match config_file("notification_service") {
         Some(c) => c,
         None => {
-            let pool = ctx.app.db.default_pool();
+            let pool = app.db.default_pool();
             let raw = crate::dynamic_settings::find(None)
                 .tree("private")
-                .fetch(Some(pool), ctx.app.test_mode, "notification_service.yml", Some(None))
+                .fetch(Some(pool), app.test_mode, "notification_service.yml", Some(None))
                 .await
                 .ok()
                 .flatten()
@@ -458,13 +467,12 @@ async fn notification_service(ctx: &Ctx, global_id: &str, body: &str, kind: &str
     let endpoint = s("endpoint").unwrap_or_else(|| format!("https://sqs.{region}.amazonaws.com"));
     let (key, secret, token) = match (s("access_key_id"), s("secret_access_key")) {
         (Some(k), Some(sec)) => (Some(k), Some(sec), s("session_token")),
-        _ => crate::vault::aws_credentials(&s("vault_credential_path").unwrap_or_default(), ctx.app.test_mode)?,
+        _ => crate::vault::aws_credentials(&s("vault_credential_path").unwrap_or_default(), app.test_mode)?,
     };
     let creds = match (key.filter(|k| !k.is_empty()), secret.filter(|s| !s.is_empty())) {
         (Some(access_key_id), Some(secret_access_key)) => crate::aws_sigv4::Creds { access_key_id, secret_access_key, session_token: token },
         _ => return Err(raised("Aws::Errors::MissingCredentialsError", "unable to sign request without credentials set".into())),
     };
-    let now = ctx.clock.now();
     let url = sqs_call(&creds, &region, &endpoint, "GetQueueUrl", &serde_json::json!({ "QueueName": queue }), now).await?;
     let queue_url = url["QueueUrl"].as_str().unwrap_or_default().to_string();
     let message = serde_json::json!({
@@ -472,7 +480,7 @@ async fn notification_service(ctx: &Ctx, global_id: &str, body: &str, kind: &str
         "type": kind,
         "message": body,
         "target": to,
-        "request_id": ctx.request_id(),
+        "request_id": request_id,
     });
     sqs_call(&creds, &region, &endpoint, "SendMessage", &serde_json::json!({ "QueueUrl": queue_url, "MessageBody": message.to_string() }), now).await?;
     Ok(())

@@ -37,6 +37,7 @@ pub(crate) mod otp;
 mod otp_extra;
 mod login_success;
 mod otp_mail;
+pub(crate) use otp_mail::send_notification;
 mod qr_png;
 pub(crate) mod totp;
 mod provider_debugging;
