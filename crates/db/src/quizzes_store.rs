@@ -3513,6 +3513,17 @@ pub async fn set_quiz_assignment(pool: &PgPool, quiz_id: i64, assignment_id: i64
     Ok(())
 }
 
+/// QuizzesController#update saves did_edit without versioning before
+/// attempting the override batch, even if that batch is later rejected.
+pub async fn did_edit_without_version(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quizzes SET workflow_state = 'edited', updated_at = $2 WHERE id = $1 AND workflow_state = 'created'")
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// `built`: the assignment and group `build_assignment` gave this save.
 pub async fn mark_quiz_did_edit(
     pool: &PgPool,
