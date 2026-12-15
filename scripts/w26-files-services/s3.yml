@@ -1,0 +1,7 @@
+test:
+  bucket_name: fixture
+  endpoint: http://fake-s3-5:8080
+  force_path_style: true
+  region: us-west-2
+  access_key_id: fixture
+  secret_access_key: testsecret
