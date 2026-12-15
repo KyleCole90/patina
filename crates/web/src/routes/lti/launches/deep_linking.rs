@@ -148,7 +148,10 @@ pub(super) async fn resource_selection_login(
     let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings, super::eula::LaunchUrl::Placement(Some(placement)), None).await?;
     let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
     let course_id = (course.kind == "Course").then_some(course.id);
-    let path = if course_id.is_some() { "courses" } else { "accounts" };
+    let path = match course.kind { "Group" => "groups", "Course" => "courses", _ => "accounts" };
+    let role_course = if course.kind == "Group" {
+        canvas_db::lti_rows::find_group(pool, course.id).await?.filter(|g| g.context_type == "Course").map(|g| g.context_id)
+    } else { course_id };
     let vars = super::variables::Vars13::load(&req.ctx, &req.params, Some(&shell), &shell.default_host, course, me, tool, settings, &req.base_url(), assignment.as_ref().map(|(id, _)| *id), None).await?;
     let custom = custom_claim(settings, Some(placement), &vars)?;
     let height = launch_size(tool, settings, placement, "selection_height")?;
@@ -163,12 +166,12 @@ pub(super) async fn resource_selection_login(
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
     let enc_key = req.ctx.app.encryption_keys.current().clone();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let roles = all_roles_lti13(pool, me, course_id, course.account_id, course.root_account_id).await?;
+    let roles = all_roles_lti13(pool, me, role_course, course.account_id, course.root_account_id).await?;
     let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let eula = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(tool.root_account_id), "lti_asset_processor").await?;
-    let contexts = match course_id {
+    let contexts = match role_course {
         Some(cid) => super::super::tool_finder::course_contexts(pool, cid, course.account_id).await?,
-        None => super::super::tool_finder::account_contexts(pool, course.id).await?,
+        None => super::super::tool_finder::account_contexts(pool, course.account_id).await?,
     };
     let assoc = super::super::tool_finder::associated_1_1_tool(pool, tool, &contexts, Some(&target_link_uri)).await?;
     let installation = super::eula::Installation::load(pool, tool, course.kind, course.id).await?;

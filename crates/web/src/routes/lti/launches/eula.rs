@@ -62,6 +62,9 @@ impl LaunchCtx {
 
     pub(in crate::routes::lti) fn claim(&self, opaque_id: &str) -> Value {
         let mut claim = json!({"id": opaque_id, "title": self.name, "type": ["Account"]});
+        if self.kind == "Group" {
+            claim["type"] = json!(["http://purl.imsglobal.org/vocab/lis/v2/course#Group"]);
+        }
         if self.kind == "Course" {
             claim["label"] = json!(self.label);
             claim["type"] = json!(["http://purl.imsglobal.org/vocab/lis/v2/course#CourseOffering"]);
@@ -237,6 +240,8 @@ pub(super) async fn context_opaque_id(ctx: &crate::ctx::Ctx, c: &LaunchCtx, shar
     let (pool, now) = (ctx.app.db.default_pool(), ctx.clock.now_naive());
     if c.kind == "Course" {
         db::set_course_lti_context_id(pool, c.id, &id, now).await?;
+    } else if c.kind == "Group" {
+        canvas_db::lti_ags::set_group_lti_context_id(pool, c.id, &id, now).await?;
     } else {
         db::set_account_lti_context_id(pool, c.id, &id, now).await?;
     }

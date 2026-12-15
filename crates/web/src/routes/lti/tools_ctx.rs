@@ -8,7 +8,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 
-use super::{Env, Outcome, path_id};
+use super::{Env, Outcome, path_id, launches::other_context::{self, Context}};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::error_pages::ErrorAt;
@@ -43,11 +43,14 @@ async fn group(e: &Env<'_>, raw: &str) -> Result<Result<canvas_db::lti_rows::Gro
 
 /// `GET /groups/:group_id/external_tools/:id` (also `.../new`),
 /// `.../resource_selection` and `.../retrieve`: no `require_user`; the
-/// group, then `require_access_to_context` (`:read`); the launch is Rails'.
+/// group, then `require_access_to_context` (`:read`).
 pub async fn group_launch(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+    let tool_id = p.iter().find(|(k, _)| k == "id").map(|(_, v)| v.clone());
     let raw = p.into_iter().find(|(k, _)| k == "group_id").map(|(_, v)| v).unwrap_or_default();
     let json = wants_json(&req);
     let post = req.method() == axum::http::Method::POST;
+    let parts = super::authorize::capture_parts(&req);
+    let selection = req.uri().path().ends_with("/resource_selection");
     let run = move |call: Call| async move {
         let e = Env::new(&call).await?;
         let g = match group(&e, &raw).await? {
@@ -57,7 +60,9 @@ pub async fn group_launch(State(app): State<AppState>, Path(p): Path<Vec<(String
         if !e.grants_group(&g).await? {
             return refuse(&call, json, ErrorAt::new("Group", g.id, None));
         }
-        Err(Fallback("external_tools launch in a group"))
+        let mut req = crate::page::Req::from_parts(call.ctx, &parts);
+        req.params = call.params;
+        Box::pin(other_context::launch(req, &parts, Context::Group(g), tool_id, selection)).await
     };
     if post {
         // `resource_selection` skips the authenticity token
@@ -122,7 +127,7 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
     let json = wants_json(&req);
     let post = req.method() == axum::http::Method::POST;
     // `show`: an HTML launch
-    if let Some(tool_id) = tool_id.filter(|_| !json && !post && !req.uri().path().ends_with("/resource_selection")) {
+    if let Some(tool_id) = tool_id.clone().filter(|_| !post && !req.uri().path().ends_with("/resource_selection")) {
         let parts = super::authorize::capture_parts(&req);
         return crate::page::serve(app, req, move |req| async move {
             let pool = req.ctx.app.db.default_pool();
@@ -141,6 +146,8 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
         })
         .await;
     }
+    let parts = super::authorize::capture_parts(&req);
+    let selection = req.uri().path().ends_with("/resource_selection");
     let run = move |call: Call| async move {
         let e = Env::new(&call).await?;
         let Some(acc) = e.find_account(path_id(&raw)?).await? else {
@@ -153,7 +160,9 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
             }
             return Err(Fallback::unauthorized_at(ErrorAt::new("Account", acc.id, None)));
         }
-        Err(Fallback("external_tools launch in an account"))
+        let mut req = crate::page::Req::from_parts(call.ctx, &parts);
+        req.params = call.params;
+        Box::pin(other_context::launch(req, &parts, Context::Account(acc), tool_id, selection)).await
     };
     if post {
         return api::serve_json_no_csrf(app, req, run).await;

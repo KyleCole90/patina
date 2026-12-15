@@ -443,7 +443,7 @@ fn tool_setting_type(ts: &ToolSettingRow) -> &'static str {
     }
 }
 
-fn decode_custom(raw: Option<&str>) -> Map<String, Value> {
+pub(super) fn decode_custom(raw: Option<&str>) -> Map<String, Value> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Map::new();
     };

@@ -64,6 +64,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 opener = urllib.request.build_opener(NoRedirect)
 
+def check_launch_signature(body):
+    import html
+    url = re.search(r'<form action="(https://tool2\.example\.com/[^"]+)"', body)
+    if not url:
+        return
+    fields = [(name, html.unescape(v)) for name, v in re.findall(
+        r'<input type="hidden" name="([^"]+)"[^>]*value="([^"]*)"', body[url.end():].split("</form>", 1)[0])]
+    signature = dict(fields)["oauth_signature"]
+    quote = lambda value: urllib.parse.quote(value, safe="~-._")
+    params = "&".join(sorted(f"{quote(k)}={quote(v)}" for k, v in fields if k != "oauth_signature"))
+    base = f"POST&{quote(html.unescape(url[1]))}&{quote(params)}"
+    mac = hmac.digest(b"proxy_shared_secret_123&", base.encode(), hashlib.sha1)
+    assert hmac.compare_digest(mac, base64.b64decode(signature)), url[1]
+
+
 def send(base, s, c):
     h = {
         "Host": "www.example.com",
@@ -92,6 +107,8 @@ def send(base, s, c):
     except urllib.error.HTTPError as e:
         r = e
     body = r.read().decode("utf-8", "replace")
+    if caseset == "messages" and r.status == 200:
+        check_launch_signature(body)
     if hasattr(c, "launch"):
         assert subprocess.check_output(redis + ["EXISTS", key]).strip() == b"0", c.name
     if "/jwt_token?" in c.path and r.status == 200:
@@ -196,6 +213,12 @@ def norm_files_contexts(b):
 def norm(b):
     if b is None:
         return None
+    if 'name="reg_key"' in b:
+        fields = dict(re.findall(r'name="(reg_key|reg_password|tool_proxy_guid)"[^>]*value="([^"]+)"', b))
+        assert fields["reg_key"] == fields["tool_proxy_guid"] != fields["reg_password"]
+        for key in ("reg_key", "reg_password"):
+            assert re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", fields[key])
+            b = b.replace(fields[key], key)
     b = norm_files_contexts(b)
     b = re.sub(r'sf_verifier=([A-Za-z0-9._~+/-]+)', norm_jwt_match, b)
     b = re.sub(r'(csrf|nonce|request_id|session_id|authenticity_token|page_view_id)(\\?"?\s*[:=]?\s*\\?"?)[A-Za-z0-9._~+/=%-]{5,}', r'\1 U', b)

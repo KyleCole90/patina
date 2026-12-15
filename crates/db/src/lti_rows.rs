@@ -7,6 +7,8 @@
 //! `originality_reports`, `assignment_configuration_tool_lookups`,
 //! `user_past_lti_ids`, and read-only lookups on shared tables.
 
+pub mod messages;
+
 use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgExecutor, PgPool};
 
@@ -853,7 +855,7 @@ pub async fn tool_proxy_has_reregistration_handler(
          JOIN public.lti_message_handlers mh ON mh.resource_handler_id = rh.id
          WHERE rh.tool_proxy_id = $1
            AND rh.resource_type_code = 'instructure.com:default'
-           AND mh.message_type = 'ToolProxyReregistrationRequest'
+           AND mh.message_type = 'ToolProxyUpdateRequest'
          LIMIT 1",
     )
     .bind(tool_proxy_id)

@@ -26,6 +26,8 @@ use super::settings::{
 use super::{ContextKind, Env, Outcome, path_id, require_user};
 
 mod content_item;
+pub(super) mod messages;
+pub(super) mod other_context;
 mod deep_linking;
 pub(super) mod eula;
 pub(super) mod jwt_token;
@@ -2412,26 +2414,7 @@ async fn resource_selection_action(
                 lti_params.insert("resource_link_title".into(), title.clone());
             }
         }
-        // `LtiOutbound::ToolLaunch#set_resource_type_keys`
-        let rt: &[(&str, &str)] = match selection_type {
-            "editor_button" => &[
-                ("selection_directive", "embed_content"),
-                ("ext_content_intended_use", "embed"),
-                ("ext_content_return_types", "oembed,lti_launch_url,url,image_url,iframe"),
-            ],
-            "resource_selection" => &[
-                ("selection_directive", "select_link"),
-                ("ext_content_intended_use", "navigation"),
-                ("ext_content_return_types", "lti_launch_url"),
-            ],
-            "homework_submission" => &[("ext_content_intended_use", "homework")],
-            "migration_selection" => &[
-                ("ext_content_intended_use", "content_package"),
-                ("ext_content_return_types", "file"),
-                ("ext_content_file_extensions", "zip,imscc"),
-            ],
-            _ => &[],
-        };
+        let rt = resource_type_keys(selection_type);
         for (k, v) in rt {
             lti_params.insert((*k).into(), (*v).into());
         }
@@ -2569,6 +2552,29 @@ async fn resource_selection_action(
     }
     page.content = html;
     page::render(&req, &shell, page).await
+}
+
+/// LtiOutbound::ToolLaunch#set_resource_type_keys for all launch contexts.
+fn resource_type_keys(selection_type: &str) -> &'static [(&'static str, &'static str)] {
+    match selection_type {
+        "editor_button" => &[
+            ("selection_directive", "embed_content"),
+            ("ext_content_intended_use", "embed"),
+            ("ext_content_return_types", "oembed,lti_launch_url,url,image_url,iframe"),
+        ],
+        "resource_selection" => &[
+            ("selection_directive", "select_link"),
+            ("ext_content_intended_use", "navigation"),
+            ("ext_content_return_types", "lti_launch_url"),
+        ],
+        "homework_submission" => &[("ext_content_intended_use", "homework")],
+        "migration_selection" => &[
+            ("ext_content_intended_use", "content_package"),
+            ("ext_content_return_types", "file"),
+            ("ext_content_file_extensions", "zip,imscc"),
+        ],
+        _ => &[],
+    }
 }
 
 /// `generate_params_deprecated`'s body order: the OAuth header params, the
@@ -3282,6 +3288,7 @@ struct LaunchShape<'a> {
 pub(super) enum LtiContext<'a> {
     Course(&'a db::CourseRow),
     Account(&'a LtiAccount),
+    Group(&'a db::GroupRow),
 }
 
 /// An account as `Lti::LtiAccountCreator` reads it.
@@ -3296,24 +3303,28 @@ impl LtiContext<'_> {
     fn id(self) -> i64 {
         match self {
             LtiContext::Course(c) => c.id,
+            LtiContext::Group(g) => g.id,
             LtiContext::Account(a) => a.id,
         }
     }
     fn db_type(self) -> &'static str {
         match self {
             LtiContext::Course(_) => "Course",
+            LtiContext::Group(_) => "Group",
             LtiContext::Account(_) => "Account",
         }
     }
     fn name(&self) -> &str {
         match self {
             LtiContext::Course(c) => &c.name,
+            LtiContext::Group(g) => g.name.as_deref().unwrap_or_default(),
             LtiContext::Account(a) => &a.name,
         }
     }
     fn course_id(self) -> Option<i64> {
         match self {
             LtiContext::Course(c) => Some(c.id),
+            LtiContext::Group(g) => (g.context_type == "Course").then_some(g.context_id),
             LtiContext::Account(_) => None,
         }
     }
@@ -3321,12 +3332,14 @@ impl LtiContext<'_> {
     fn account_id(self) -> i64 {
         match self {
             LtiContext::Course(c) => c.account_id,
+            LtiContext::Group(g) => g.account_id,
             LtiContext::Account(a) => a.id,
         }
     }
     fn root_account_id(self) -> i64 {
         match self {
             LtiContext::Course(c) => c.root_account_id,
+            LtiContext::Group(g) => g.root_account_id,
             LtiContext::Account(a) => a.root_account_id,
         }
     }
@@ -3611,6 +3624,7 @@ async fn launch_fields(
                     out.insert("custom_canvas_course_id".into(), course.id.to_string());
                     out.insert("custom_canvas_workflow_state".into(), course.workflow_state.clone());
                 }
+                LtiContext::Group(_) => {}
                 LtiContext::Account(a) => {
                     out.insert("custom_canvas_account_id".into(), a.id.to_string());
                     // `$Canvas.account.sisSourceId` stays as written when nil
@@ -3686,7 +3700,7 @@ async fn launch_fields(
     let base_url = req.base_url();
     let (course_id, course_name, course_wf) = match lctx {
         LtiContext::Course(c) => (Some(c.id), Some(c.name.as_str()), Some(c.workflow_state.as_str())),
-        LtiContext::Account(_) => (None, None, None),
+        LtiContext::Account(_) | LtiContext::Group(_) => (None, None, None),
     };
     let enroll_state_ref = out
         .get("custom_canvas_enrollment_state")
@@ -4549,7 +4563,7 @@ fn render_launch_iframe_inner<K: AsRef<str>, V: AsRef<str>>(
     let params: Vec<_> = params.into_iter().collect();
     let message_type = if message_type == "tool_launch" {
         params.iter().find(|(k, _)| k.as_ref() == "lti_message_type")
-            .map(|(_,v)| v.as_ref()).filter(|s| *s != "basic-lti-launch-request")
+            .map(|(_,v)| v.as_ref()).filter(|s| !matches!(*s, "basic-lti-launch-request" | "ToolProxyUpdateRequest"))
             .unwrap_or(message_type)
     } else {
         message_type

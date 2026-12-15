@@ -18,6 +18,8 @@ fn param(p: &[(String, String)], key: &str) -> Option<String> {
 pub async fn message(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
     use super::ContextKind;
     use canvas_db::lti_rows as db;
+    use super::launches::messages::{self, Action};
+    let parts = super::authorize::capture_parts(&req);
     let xhr = super::web_index::is_xhr(&req);
     let post = req.method() == axum::http::Method::POST;
     let run = move |call: Call| async move {
@@ -32,7 +34,7 @@ pub async fn message(State(app): State<AppState>, Path(p): Path<Vec<(String, Str
         if call.ctx.login.is_none() {
             return Err(Fallback::unauthorized_at(at));
         }
-        if post {
+        let action = if post {
             if !e.grants_context(&ctx, "update").await? {
                 return Err(Fallback::unauthorized_at(at));
             }
@@ -43,23 +45,29 @@ pub async fn message(State(app): State<AppState>, Path(p): Path<Vec<(String, Str
                 let response = (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "text/html")]).into_response();
                 return Ok(super::web_index::cache_buster(xhr, response));
             }
+            let url = call.params.get("tool_consumer_url").unwrap_or_default();
+            if !crate::ruby_uri::valid_reference(url) {
+                return Err(Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {url:?}")));
+            }
+            if url.is_empty() {
+                return Ok(super::web_index::cache_buster(xhr, StatusCode::BAD_REQUEST.into_response()));
+            }
+            Action::Register(url.to_owned())
         } else if let Some(raw) = param(&p, "tool_proxy_id") {
-            let id = e.local_id(path_id(&raw)?)?;
-            if !e.grants_context(&ctx, "update").await? || !db::tool_proxy_has_reregistration_handler(e.pool, id).await? {
+            if !e.grants_context(&ctx, "update").await? {
                 return Err(Fallback::not_found_at(at));
             }
+            Action::Update(e.local_id(path_id(&raw)?)?)
         } else if let Some(raw) = param(&p, "message_handler_id") {
-            if db::tool_proxy_guid_by_message_handler(e.pool, e.local_id(path_id(&raw)?)?).await?.is_none() {
-                return Err(Fallback::not_found_at(at));
-            }
+            Action::Basic(e.local_id(path_id(&raw)?)?)
         } else if let Some(raw) = param(&p, "resource_link_id") {
-            if !db::has_resource_link(e.pool, path_id(&raw)?).await? {
-                return Err(Fallback::not_found_at(at));
-            }
+            Action::Resource(path_id(&raw)?.to_owned())
         } else {
             return registration_return(&e).await.map(|res| super::web_index::cache_buster(xhr, res));
-        }
-        Err(Fallback("lti message launch or registration"))
+        };
+        let mut req = crate::page::Req::from_parts(call.ctx, &parts);
+        req.params = call.params;
+        Box::pin(messages::launch(req, ctx, action, xhr)).await
     };
     if post {
         // `registration` skips `verify_authenticity_token`

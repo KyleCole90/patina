@@ -613,3 +613,34 @@ def regression_cases(s):
 
 
 SETS["regression"] = regression_cases
+
+
+def context_launches(s):
+    for ctx, user in [(f"accounts/{s['root']}", "admin"), (f"groups/{s['group']}", "s1")]:
+        path = f"/{ctx}/external_tools/"
+        for name, suffix in [
+            ("show", str(s["tool"])),
+            ("picker", f"{s['tool']}/resource_selection"),
+            ("editor", f"{s['etool']}/resource_selection?editor=1"),
+            ("retrieve", "retrieve?url=https://test.example.org/launch"),
+            ("bad", "retrieve"),
+            ("missing", "999999"),
+        ]:
+            yield Case(f"{ctx} {name}", path + suffix, user, accept=HTML, write=True)
+        for who in [None, "outsider"]:
+            yield Case(f"{ctx} {who}", f"{path}{s['tool']}/resource_selection", who, accept=HTML, write=True)
+
+
+def message_launches(s):
+    for ctx, user in [(f"accounts/{s['root']}", "admin"), (f"courses/{s['course']}", "teacher")]:
+        path = f"/{ctx}/lti/"
+        for who in [user, "s1", None]:
+            yield Case(f"register {ctx} {who}", path + "tool_proxy_registration", who, "POST",
+                       form={"tool_consumer_url": "https://test.example.org/reg"}, accept=HTML, write=True)
+        for suffix in [f"basic_lti_launch_request/{s['mh']}", "resource/link", "resource/bad",
+                       f"tool_proxy_reregistration/{s['proxy']}"]:
+            yield Case(f"message {ctx} {suffix}", path + suffix, user, accept=HTML, write=True)
+
+
+# SEED_EXTRA=messages.rb
+SETS["messages"] = lambda s: list(context_launches(s)) + list(message_launches(s))
