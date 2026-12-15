@@ -706,11 +706,7 @@ async fn web_create_assignment_action(
     // with the course's quiz tool, an external tool assignment tagged with that tool
     let quiz_lti = call.params.has("quiz_lti") || ap.get("quiz_lti").is_some_and(|v| !matches!(v, crate::api::Param::Null));
     let quiz_tool = if quiz_lti {
-        let tool = store::course_quiz_lti_tool(pool, course.id, &chain_ids).await?;
-        if tool.as_ref().is_some_and(|t| t.lti_version.as_deref() == Some("1.3")) {
-            return Err(Fallback("assignments#create web quiz_lti 1.3"));
-        }
-        tool
+        store::course_quiz_lti_tool(pool, course.id, &chain_ids).await?
     } else {
         None
     };
@@ -965,6 +961,12 @@ async fn web_create_assignment_action(
             now,
         )
         .await?;
+        if tool.lti_version.as_deref() == Some("1.3") {
+            // quiz_lti! supplies only the tool and its URL. The new
+            // assignment has no prior resource link or coupled line item.
+            super::api_crud::create_primary_link(pool, new_id, course.root_account_id, tool.id, &lti_context_id, None, now)
+                .await.map_err(Fallback::after_write)?;
+        }
     }
 
     // `@assignment.save`, as API create: the new record's version, the default
