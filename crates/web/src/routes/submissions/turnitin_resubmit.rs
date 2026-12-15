@@ -60,7 +60,7 @@ fn ruby_as_json(v: &R) -> R {
 }
 
 /// `Lti::ToolFinder.from_assignment(assignment)`.
-async fn find_lti_tool(pool: &canvas_db::PgPool, course_id: i64, account_id: i64, assignment_id: i64) -> Result<Option<i64>, Fallback> {
+pub(super) async fn find_lti_tool(pool: &canvas_db::PgPool, course_id: i64, account_id: i64, assignment_id: i64) -> Result<Option<i64>, Fallback> {
     let Some(tag) = tdb::assignment_external_tool_tag(pool, assignment_id).await? else {
         return Ok(None);
     };

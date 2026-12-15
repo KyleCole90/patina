@@ -24,6 +24,7 @@ mod pending;
 mod plagiarism;
 mod show_vericite;
 mod support_helpers;
+mod turnitin_repair;
 mod what_if;
 pub(crate) mod previews;
 pub(crate) mod read_state;

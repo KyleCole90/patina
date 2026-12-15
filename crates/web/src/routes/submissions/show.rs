@@ -424,6 +424,9 @@ async fn submission_show_action(
     let cid = parse_local_id(&raw_course)?;
     let asg_id = parse_local_id(&raw_asg)?;
 
+    if req.ctx.login.is_none() {
+        return Err(Fallback::UNAUTHORIZED);
+    }
     let shell = if mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load_k5(&req).await? };
     let course_shell = CourseShell::load_k5(
         &req,
@@ -496,7 +499,7 @@ async fn submission_show_action(
 
     // Resolve target user & submission matching `SubmissionForShow` / `AnonymousSubmissionForShow`
     let mut unsaved = false;
-    let (target_user, sub) = if let Some(ref anon_raw) = raw_anon {
+    let (target_user, mut sub) = if let Some(ref anon_raw) = raw_anon {
         let clean = strip_json_suffix(anon_raw);
         let Some(sub) = sgdb::find_submission_by_anonymous_id(pool, asg.id, clean).await? else {
             return render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, true)
@@ -1062,6 +1065,7 @@ async fn submission_show_action(
     let current_submission_graded = sub.workflow_state == "graded"
         && (sub.submitted_at.is_none()
             || sub.graded_at.is_some_and(|g| sub.submitted_at.is_some_and(|s| g >= s)));
+    let mut score_refresh = None;
     let plagiarism_html = crate::routes::submissions::show_vericite::header_html(
         pool,
         &crate::routes::submissions::show_vericite::Facts {
@@ -1082,8 +1086,14 @@ async fn submission_show_action(
             peer_reviews: asg.peer_reviews.unwrap_or(false),
             updated_icons: updated_plagiarism_icons,
         },
+        &mut score_refresh,
     )
     .await?;
+    // The in-memory score check timestamp reaches the page even if Rails
+    // does not persist it until a score or status changes.
+    if let Some((yaml, _)) = &score_refresh {
+        sub.turnitin_data = Some(yaml.clone());
+    }
 
     let grading_type = asg.grading_type.as_deref().unwrap_or("points");
     let points_deducted = sub.points_deducted.unwrap_or(0.0);
@@ -1888,7 +1898,11 @@ async fn submission_show_action(
         },
     );
 
-    page::render(&req, &shell, page).await
+    let response = page::render(&req, &shell, page).await?;
+    if let Some((yaml, true)) = score_refresh {
+        crate::routes::submissions::show_vericite::save_refresh(pool, sub.id, asg.id, cid, &yaml, now).await?;
+    }
+    Ok(response)
 }
 
 // ============================================================================

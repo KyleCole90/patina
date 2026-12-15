@@ -6484,3 +6484,13 @@ async fn late_policy_applicator(
     }
     Ok(())
 }
+
+/// A plagiarism status save replaces the current attempt's version.
+pub async fn refresh_plagiarism_version(pool: &PgPool, id: i64, lead: &[&str]) -> Result<(), sqlx::Error> {
+    let Some(sub) = load_submission_by_id(pool, id).await? else { return Ok(()) };
+    let number = max_submission_version_number(pool, id).await?;
+    if number > 0 {
+        update_current_submission_version(pool, &sub, sub.to_loaded_version_yaml(lead), number).await?;
+    }
+    Ok(())
+}

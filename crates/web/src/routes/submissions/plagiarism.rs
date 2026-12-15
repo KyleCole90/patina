@@ -521,7 +521,7 @@ async fn plagiarism_report_action(
     Ok(with_flash(&call, &headers, res, "error", "Couldn't find a report for that submission item"))
 }
 
-fn cgi_escape_tii(s: &str) -> String {
+pub(super) fn cgi_escape_tii(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -630,6 +630,20 @@ async fn build_legacy_turnitin_url(
     params.push(("assign", format!("{asg_title} - {asg_id}")));
     params.push(("assignid", format!("assignment_{asg_id}")));
 
+    let md5 = request_md5(&params, &secret);
+    let mut q = String::new();
+    for (k, v) in &params {
+        q.push('&');
+        q.push_str(k);
+        q.push('=');
+        q.push_str(&cgi_escape_tii(v));
+    }
+    q.push_str("&md5=");
+    q.push_str(&md5);
+    Some(format!("https://{host}/api.asp?{q}"))
+}
+
+pub(super) fn request_md5(params: &[(&str, String)], secret: &str) -> String {
     const MD5_KEYS: &[&str] = &[
         "aid", "assign", "assignid", "cid", "cpw", "ctl", "diagnostic", "dis", "dtdue", "dtstart",
         "dtpost", "encrypt", "fcmd", "fid", "gmtime", "newassign", "newupw", "oid", "pfn", "pln",
@@ -641,18 +655,8 @@ async fn build_legacy_turnitin_url(
             raw.push_str(v);
         }
     }
-    raw.push_str(&secret);
-    let md5 = crate::file_store::md5_hex(raw.as_bytes());
-    let mut q = String::new();
-    for (k, v) in &params {
-        q.push('&');
-        q.push_str(k);
-        q.push('=');
-        q.push_str(&cgi_escape_tii(v));
-    }
-    q.push_str("&md5=");
-    q.push_str(&md5);
-    Some(format!("https://{host}/api.asp?{q}"))
+    raw.push_str(secret);
+    crate::file_store::md5_hex(raw.as_bytes())
 }
 
 /// Real outbound VeriCite API call (`GET https://{host}/lms/v1/reports/urls/{contextID}`),

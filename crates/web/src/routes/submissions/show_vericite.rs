@@ -107,32 +107,76 @@ fn truthy(v: Option<&Yaml>) -> bool {
     !matches!(v, None | Some(Yaml::Nil) | Some(Yaml::Bool(false)))
 }
 
-/// `Submission#vericite_recheck_score(data)`: stale (>20 min) & not checked in last 20s.
-fn vericite_needs_recheck(data: &Yaml, now_ts: i64) -> bool {
-    let entries = match data {
-        Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e,
-        _ => return false,
+fn stale(asset: &Yaml, now: i64) -> bool {
+    get_sym(asset, "similarity_score_time").and_then(as_i64).is_some_and(|t| now.saturating_sub(t) > 1200)
+        && get_sym(asset, "similarity_score_check_time").and_then(as_i64).is_none_or(|t| now.saturating_sub(t) > 20)
+}
+
+pub(super) fn set_field(asset: &mut Yaml, name: &str, value: Yaml) {
+    let (pairs, key) = match asset {
+        Yaml::Hash(pairs) => (pairs, Yaml::Symbol(name.into())),
+        Yaml::HashWithIndifferentAccess(pairs) => (pairs, Yaml::Str(name.into())),
+        _ => return,
     };
-    for (_, val) in entries {
-        if !matches!(val, Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_)) {
+    if let Some(pair) = pairs.iter_mut().find(|(k, _)| *k == key) {
+        pair.1 = value;
+    } else {
+        pairs.push((key, value));
+    }
+}
+
+/// Submission#check_vericite_status(0) refreshes all attempts together.
+/// A changed timestamp alone does not cause a save or schedule a retry.
+async fn refresh_scores(pool: &PgPool, f: &Facts<'_>, data: &mut Yaml) -> Result<Option<(String, bool)>, Fallback> {
+    let now = f.now.and_utc().timestamp();
+    let (Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) = data else { return Ok(None) };
+    if !entries.iter().any(|(_, a)| truthy(get_sym(a, "object_id")) && stale(a, now)) {
+        return Ok(None);
+    }
+    let Some((raw, disabled)) = canvas_db::settings::plugin_setting(pool, "vericite").await? else { return Ok(None) };
+    if disabled == Some(true) {
+        return Ok(None);
+    }
+    let settings = canvas_policy::facts::Settings::parse(raw.as_deref());
+    // The pinned vericite_api 1.5.3 builds every request with URI.encode,
+    // removed from Ruby's URI. Client#sendRequest rescues that exception
+    // before any HTTP or cache write. Client.new still validates credentials.
+    if !settings.truthy("account_id") {
+        return Err(Fallback::raised("RuntimeError", "Account ID required".into()));
+    }
+    if !settings.truthy("shared_secret") {
+        return Err(Fallback::raised("RuntimeError", "Shared secret required".into()));
+    }
+    let mut changed = false;
+    for (_, asset) in entries {
+        if !truthy(get_sym(asset, "object_id")) {
             continue;
         }
-        if !truthy(get_sym(val, "object_id")) {
-            continue;
-        }
-        let Some(score_time) = get_sym(val, "similarity_score_time").and_then(as_i64) else {
-            continue;
-        };
-        if now_ts - score_time > 1200 {
-            let last_checked = get_sym(val, "similarity_score_check_time")
-                .and_then(as_i64)
-                .map_or(1000, |t| now_ts - t);
-            if last_checked > 20 {
-                return true;
-            }
+        if stale(asset, now) || !truthy(get_sym(asset, "similarity_score")) {
+            set_field(asset, "similarity_score_check_time", Yaml::Int(now));
+        } else if get_sym(asset, "status").and_then(Yaml::as_str) != Some("scored") {
+            set_field(asset, "status", Yaml::Str("scored".into()));
+            changed = true;
         }
     }
-    false
+    Ok(Some((canvas_core::yaml::encode(data), changed)))
+}
+
+/// Commit only after the page has rendered, so a layout fallback cannot
+/// replay the submission save.
+pub(super) async fn save_refresh(
+    pool: &PgPool, id: i64, assignment: i64, course: i64, yaml: &str, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::turnitin_rows;
+    let sub = turnitin_rows::submission(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let submitted = sub.submission_type.is_some() || sub.excused.unwrap_or(false);
+    turnitin_rows::save(pool, id, Some(yaml), sub.user_id, assignment, submitted, now)
+        .await.map_err(Fallback::after_write)?;
+    super::updates::enqueue_submission_save_jobs(pool, course, &[id], now)
+        .await.map_err(Fallback::after_write)?;
+    canvas_db::submissions_grading::refresh_plagiarism_version(pool, id, &["workflow_state", "grade", "id"])
+        .await.map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 /// Port of `app/views/shared/_originality_score_icon.html.erb`.
@@ -191,12 +235,12 @@ fn render_updated_icon(
 }
 
 /// The header's plagiarism HTML, `""` when it shows none.
-pub(super) async fn header_html(pool: &PgPool, f: &Facts<'_>) -> Result<String, Fallback> {
+pub(super) async fn header_html(pool: &PgPool, f: &Facts<'_>, refresh: &mut Option<(String, bool)>) -> Result<String, Fallback> {
     let raw = f.turnitin_data.map(str::trim).unwrap_or("");
     if raw.is_empty() || raw == "{}" || raw == "--- {}" {
         return Ok(String::new());
     }
-    let data = crate::api::raised::yaml(raw)?;
+    let mut data = crate::api::raised::yaml(raw)?;
     let asset = format!("submission_{}", f.submission_id);
     let provider = get_sym(&data, "provider");
     let score = get_str(&data, &asset);
@@ -208,16 +252,14 @@ pub(super) async fn header_html(pool: &PgPool, f: &Facts<'_>) -> Result<String, 
     if provider.map(to_s).as_deref() != Some("vericite") {
         return Ok(String::new());
     }
-    // `vericite_data(lookup_data: true)`: only calls external VeriCite API when plugin enabled AND score stale
-    if canvas_db::submissions_rows::plugin_setting_enabled(pool, "vericite").await?
-        && vericite_needs_recheck(&data, f.now.and_utc().timestamp())
-    {
-        return Err(Fallback("submissions#show vericite score lookup"));
-    }
     let can_view = (f.read_grade_for_plagiarism || (f.peer_reviews && peer_review_plagiarism(pool, f).await?))
         && (f.manage_or_view_all_grades || visibility_allows(pool, f).await?);
     // `vericite_data[:provider] == :vericite`: the copy always says so
-    let Some(score) = score.filter(|_| can_view && f.posted) else {
+    if !can_view || !f.posted {
+        return Ok(String::new());
+    }
+    *refresh = refresh_scores(pool, f, &mut data).await?;
+    let Some(score) = get_str(&data, &asset) else {
         return Ok(String::new());
     };
     let Some(similarity) = get_sym(score, "similarity_score").filter(|v| truthy(Some(v))) else {

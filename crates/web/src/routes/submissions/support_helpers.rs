@@ -3,9 +3,6 @@
 //! `SupportHelpers::Fixer`. Outside production `delay_if_production` runs the
 //! fixer inline (`synchronous: true`), so the request does the fix, mails the
 //! site admin (no rows), and answers `Enqueued <fixer_name>...`.
-//!
-//! Each fix that would call Turnitin or save rows Rust doesn't model goes to
-//! Rails before anything is written; finding nothing to fix is served here.
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -15,6 +12,7 @@ use canvas_db::turnitin_rows as tii;
 use chrono::NaiveDateTime;
 
 use super::parse_local_id;
+use super::turnitin_repair::{self, Fix};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::routes::sis_jobs::require_site_admin_permission;
@@ -110,7 +108,7 @@ fn plain(status: StatusCode, body: String) -> Response {
 enum RepairKind {
     None,
     Resubmit,
-    Remote,
+    Remote(Fix),
 }
 
 fn repair_kind(raw: &str) -> Result<Option<RepairKind>, Fallback> {
@@ -138,9 +136,11 @@ fn repair_kind(raw: &str) -> Result<Option<RepairKind>, Fallback> {
         return Ok(None);
     }
     Ok(Some(match get(items, "student_error").and_then(code) {
-        Some(204) => RepairKind::Remote,
+        Some(204) => RepairKind::Remote(Fix::Course),
         Some(216) => RepairKind::Resubmit,
-        _ if any_206 || get(items, "assignment_error").and_then(code) == Some(419) => RepairKind::Remote,
+        _ if get(items, "assignment_error").and_then(code) == Some(206) => RepairKind::Remote(Fix::Create),
+        _ if get(items, "assignment_error").and_then(code) == Some(419) => RepairKind::Remote(Fix::Update),
+        _ if any_206 => RepairKind::Remote(Fix::Create),
         _ => RepairKind::None,
     }))
 }
@@ -150,7 +150,8 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
     let before = call.ctx.clock.now_naive() - chrono::TimeDelta::hours(1);
     let pool = call.ctx.app.db.default_pool();
     let mut pending = Vec::new();
-    let mut remote = false;
+    let mut checks = Vec::new();
+    let mut repairs = Vec::new();
     match fixer {
         Tii::Md5 | Tii::Error2305 => {
             let pattern = if matches!(fixer, Tii::Md5) {
@@ -160,7 +161,11 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
             };
             for id in tii::broken_assignments(pool, pattern, after).await? {
                 if let Some(Some(account)) = sdb::support_assignment_account(pool, id).await? {
-                    remote |= tii::turnitin_settings(pool, account).await?;
+                    if !tii::turnitin_settings(pool, account).await? { continue }
+                    repairs.push((id, if matches!(fixer, Tii::Md5) { Fix::Md5 } else { Fix::Create }));
+                    for row in tii::broken_submissions(pool, Some(id), after, before, &["%error%"]).await? {
+                        if repair_kind(&row.turnitin_data)?.is_some() { pending.push(row); }
+                    }
                 }
             }
         }
@@ -173,7 +178,12 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
                 match *kinds.entry(row.assignment_id).or_insert(kind) {
                     RepairKind::None => {}
                     RepairKind::Resubmit => pending.push(row),
-                    RepairKind::Remote => remote = true,
+                    RepairKind::Remote(fix) => {
+                        if !repairs.iter().any(|(id, _)| *id == row.assignment_id) {
+                            repairs.push((row.assignment_id, fix));
+                        }
+                        pending.push(row);
+                    }
                 }
             }
         }
@@ -190,30 +200,40 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
                 ]
             };
             for row in tii::broken_submissions(pool, None, after, before, patterns).await? {
-                if row.turnitin_data.contains(":object_id:") {
-                    remote = true;
+                if matches!(fixer, Tii::Pending) && row.turnitin_data.contains(":object_id:") {
+                    checks.push(row);
                 } else {
                     pending.push(row);
                 }
             }
         }
     }
-    // Check the entire batch before any resubmission can save or enqueue.
-    if remote {
-        return Err(Fallback("Turnitin client assignment repair or originality report"));
+    // AssignmentFixer resubmits each assignment's broken rows before
+    // moving on to the next assignment. Preserve this order for versions.
+    for (id, fix) in repairs {
+        turnitin_repair::repair(call, id, fix).await.map_err(Fallback::after_write)?;
+        for row in pending.iter().filter(|r| r.assignment_id == id) {
+            resubmit_row(call, row, fixer).await.map_err(Fallback::after_write)?;
+        }
+        pending.retain(|r| r.assignment_id != id);
     }
-    for row in pending {
-        super::turnitin_resubmit::resubmit(
-            call,
-            row.course_id,
-            row.account_id,
-            row.assignment_id,
-            row.turnitin_enabled,
-            row.id,
-        )
-        .await
-        .map_err(Fallback::after_write)?;
+    for row in &pending {
+        resubmit_row(call, row, fixer).await.map_err(Fallback::after_write)?;
     }
+    for row in &checks {
+        turnitin_repair::check_status(call, row).await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
+
+async fn resubmit_row(call: &Call, row: &tii::Repair, fixer: Tii) -> Result<(), Fallback> {
+    super::turnitin_resubmit::resubmit(call, row.course_id, row.account_id, row.assignment_id, row.turnitin_enabled, row.id).await?;
+    let lead: &[&str] = match fixer {
+        Tii::Shard => &["assignment_id", "turnitin_data", "workflow_state", "grade", "id"],
+        Tii::Pending | Tii::Expired => &["workflow_state", "grade", "id"],
+        _ => &["assignment_id", "workflow_state", "grade", "id"],
+    };
+    canvas_db::submissions_grading::refresh_plagiarism_version(call.ctx.app.db.default_pool(), row.id, lead).await?;
     Ok(())
 }
 
@@ -262,21 +282,17 @@ async fn tii_lti_attachment_action(call: Call) -> Outcome {
         if !canvas_db::lti_rows::attachment_exists(pool, aid).await? {
             return Ok(call.error(ApiError::NotFound));
         }
-        if tii::assignment_external_tool_tag(pool, sub.assignment_id)
-            .await?
-            .is_none()
-        {
+        if tii::assignment_external_tool_tag(pool, sub.assignment_id).await?.is_none() {
             return Err(Fallback::nil_method("content"));
         }
         let key = format!("attachment_{aid}");
         let data = sub.turnitin_data.as_deref().map(api::raised::yaml).transpose()?;
-        use canvas_core::yaml::Value as Y;
-        if !matches!(data, Some(Y::Hash(ref h) | Y::HashWithIndifferentAccess(ref h))
-            if h.iter().any(|(k, v)| matches!(k, Y::Str(s) if s == &key) && !matches!(v, Y::Nil)))
-        {
-            return Err(Fallback::nil_method("[]"));
-        }
-        return Err(Fallback("Turnitin client original_submission download"));
+        let asset = data.as_ref().and_then(|d| d.get(&key))
+            .filter(|v| !matches!(v, canvas_core::yaml::Value::Nil))
+            .ok_or_else(|| Fallback::nil_method("[]"))?;
+        turnitin_repair::update_attachment(&call, sub.assignment_id, sub.user_id, aid, asset)
+            .await.map_err(Fallback::after_write)?;
+        return Ok(enqueued(&call, "TurnItIn LtiAttachmentFixer"));
     }
     Ok(call.error(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR)))
 }

@@ -80,13 +80,14 @@ pub async fn assignment_external_tool_tag(pool: &PgPool, assignment_id: i64) -> 
 pub struct TurnitinAccount {
     pub turnitin_account_id: Option<String>,
     pub has_secret: bool,
+    pub turnitin_host: Option<String>,
     pub settings: Option<String>,
     pub parent_account_id: Option<i64>,
 }
 
 pub async fn account(pool: &PgPool, id: i64) -> Result<Option<TurnitinAccount>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT turnitin_account_id, COALESCE(turnitin_crypted_secret, '') <> '' AS has_secret, settings, parent_account_id \
+        "SELECT turnitin_account_id, COALESCE(turnitin_crypted_secret, '') <> '' AS has_secret, turnitin_host, settings, parent_account_id \
          FROM public.accounts WHERE id = $1",
     )
     .bind(id)
@@ -166,7 +167,11 @@ pub enum Service {
 
 /// Course#turnitin_settings stops at the first ancestor with credentials,
 /// even if that ancestor has disabled Turnitin.
-pub async fn turnitin_settings(pool: &PgPool, mut id: i64) -> Result<bool, sqlx::Error> {
+pub async fn turnitin_settings(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    Ok(enabled_account(pool, id).await?.is_some())
+}
+
+pub async fn enabled_account(pool: &PgPool, mut id: i64) -> Result<Option<TurnitinAccount>, sqlx::Error> {
     use canvas_core::yaml::{self, Value as Y};
     let mut visited = std::collections::HashSet::new();
     while visited.insert(id) {
@@ -174,17 +179,18 @@ pub async fn turnitin_settings(pool: &PgPool, mut id: i64) -> Result<bool, sqlx:
         if a.turnitin_account_id.as_deref().is_some_and(|v| !v.trim().is_empty()) && a.has_secret {
             let entries = match a.settings.as_deref().and_then(|v| yaml::decode(v).ok()) {
                 Some(Y::Hash(items) | Y::HashWithIndifferentAccess(items)) => items,
-                _ => return Ok(false),
+                _ => return Ok(None),
             };
-            return Ok(entries.iter().any(|(k, v)| {
+            let enabled = entries.iter().any(|(k, v)| {
                 matches!(k, Y::Symbol(key) | Y::Str(key) if key == "enable_turnitin")
                     && !matches!(v, Y::Nil | Y::Bool(false))
-            }));
+            });
+            return Ok(enabled.then_some(a));
         }
         let Some(parent) = a.parent_account_id else { break };
         id = parent;
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub async fn service(pool: &PgPool, account: i64) -> Result<Option<Service>, sqlx::Error> {
@@ -309,4 +315,81 @@ pub async fn broken_submissions(
     .bind(assignment)
     .fetch_all(pool)
     .await
+}
+
+#[derive(FromRow)]
+pub struct TurnitinAssignment {
+    pub lti_context_id: Option<String>,
+    pub id: i64,
+    pub title: String,
+    pub course_id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub name: String,
+    pub time_zone: Option<String>,
+    pub course_tii_id: Option<i64>,
+    pub assignment_tii_id: Option<i64>,
+    pub turnitin_settings: Option<String>,
+}
+
+pub async fn repair_assignment(pool: &PgPool, id: i64) -> Result<Option<TurnitinAssignment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, c.lti_context_id, COALESCE(a.title, '') AS title, c.id AS course_id, c.account_id, c.root_account_id,
+                COALESCE(c.name, '') AS name, c.time_zone, c.turnitin_id AS course_tii_id,
+                a.turnitin_id AS assignment_tii_id, a.turnitin_settings
+         FROM public.assignments a JOIN public.courses c ON c.id = a.context_id
+         WHERE a.context_type = 'Course' AND a.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// TurnitinID#generate_turnitin_id! persists the shard-stable ID on first use.
+pub async fn ensure_course_tii_id(pool: &PgPool, id: i64, global: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET turnitin_id = $2, updated_at = $3 WHERE id = $1 AND turnitin_id IS NULL")
+        .bind(id).bind(global).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+/// The settings saves and the first turnitin_id save touch the same parents.
+pub async fn save_repair(
+    pool: &PgPool, id: i64, tii_id: Option<i64>, settings: Option<&str>, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let (course, group): (i64, Option<i64>) = sqlx::query_as(
+        "UPDATE public.assignments SET turnitin_id = COALESCE(turnitin_id,$2),
+         turnitin_settings = COALESCE($3,turnitin_settings), updated_at = $4
+         WHERE id = $1 RETURNING context_id, assignment_group_id",
+    ).bind(id).bind(tii_id).bind(settings).bind(now).fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE public.assignment_groups SET updated_at = $2 WHERE id = $1")
+        .bind(group).bind(now).execute(&mut *tx).await?;
+    sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+        .bind(course).bind(now).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+/// Replacing the original file on a persisted attachment preserves its
+/// workflow state and modified_at. Return whether to infer encoding.
+pub async fn replace_original_file(
+    pool: &PgPool,
+    id: i64,
+    user_id: i64,
+    filename: &str,
+    display_name: &str,
+    content_type: &str,
+    size: i64,
+    md5: &str,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE public.attachments SET user_id = COALESCE(user_id, $2),
+         filename = $3, display_name = $4, content_type = $5,
+         size = $6, md5 = $7, updated_at = $8 WHERE id = $1
+         RETURNING encoding IS NULL AND content_type LIKE '%text%'
+             AND context_type IS DISTINCT FROM 'SisBatch'",
+    )
+    .bind(id).bind(user_id).bind(filename).bind(display_name)
+    .bind(content_type).bind(size).bind(md5).bind(now)
+    .fetch_one(pool).await
 }
