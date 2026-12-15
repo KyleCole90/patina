@@ -483,7 +483,7 @@ pub(super) async fn render_accounts_list(
 fn normalize_rails_tz_in_rows(rows: &mut Rows) {
     for a in rows.account_details.values_mut() {
         if let Some(ref tz) = a.default_time_zone {
-            if let Ok(iana) = crate::time_parse::tzinfo_name(tz) {
+            if let Some(iana) = crate::time_parse::tzinfo_name(tz) {
                 a.default_time_zone = Some(iana);
             }
         }

@@ -250,13 +250,9 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     let show_user_services = scalar("show_user_services").map_or(existing.is_none().then_some(true), Param::ar_bool);
     let subscribe_to_emails = scalar("subscribe_to_emails").and_then(Param::ar_bool);
     let clear_avatar = scalar("avatar_image").is_some();
-    let time_zone = match text(user_p, "time_zone").filter(|z| !z.is_empty()) {
-        None => None,
-        Some(z) => {
-            crate::time_parse::tzinfo_name(z)?;
-            Some(z.to_string())
-        }
-    };
+    let time_zone = text(user_p, "time_zone")
+        .filter(|z| crate::time_parse::rails_zone_exists(z))
+        .map(str::to_owned);
     let locale = text(user_p, "locale").filter(|l| !l.is_empty()).map(str::to_string);
     let mut name = text(user_p, "name").map(str::to_string).or_else(|| previous.as_ref()?.name.clone());
     let short_name = text(user_p, "short_name").filter(|s| !s.is_empty()).map(str::to_string);

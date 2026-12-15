@@ -522,7 +522,7 @@ async fn profile_json(call: &Call, me: i64, stuck_json: &[String], eff_locale: &
     m.insert("avatar_url".into(), json!(avatar));
     // `time_zone_attribute` serializes the zone as its tzinfo name
     if let Some(tz) = user.time_zone.as_deref() {
-        m.insert("time_zone".into(), json!(crate::time_parse::tzinfo_name(tz)?));
+        m.insert("time_zone".into(), json!(crate::time_parse::tzinfo_name(tz)));
     }
     // `User#pronouns` reads nil unless the root account allows pronouns
     let root_settings = Settings::parse(

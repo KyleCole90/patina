@@ -2591,10 +2591,7 @@ pub async fn known_user_json(
             }),
             "workflow_state": row.workflow_state,
             // `time_zone_attribute` serializes the zone as its tzinfo name
-            "time_zone": match row.time_zone.as_deref() {
-                Some(tz) => Some(crate::time_parse::tzinfo_name(tz)?),
-                None => None,
-            },
+            "time_zone": row.time_zone.as_deref().and_then(crate::time_parse::tzinfo_name),
             "created_at": fmt_dt(Some(row.created_at)),
             "updated_at": fmt_dt(Some(row.updated_at)),
             "avatar_image_url": row.avatar_image_url,
@@ -2827,10 +2824,8 @@ pub async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, Value>,
     let root_tz = db::account_tz_and_settings(pool, root_id)
         .await?
         .and_then(|(tz, _)| tz);
-    let raw_tz = time_zone
-        .or(root_tz.as_deref())
-        .unwrap_or("UTC");
-    profile_json.insert("time_zone".into(), Value::String(crate::time_parse::tzinfo_name(raw_tz)?));
+    let zone = crate::time_parse::profile_zone_name(time_zone, root_tz.as_deref());
+    profile_json.insert("time_zone".into(), Value::String(zone));
     profile_json.insert("locale".into(), user_locale.map_or(Value::Null, |s| Value::String(s.to_string())));
     profile_json.insert("effective_locale".into(), Value::String(locale.to_string()));
     let feed_code = format!("user_{}", uuid.unwrap_or(""));

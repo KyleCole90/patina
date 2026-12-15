@@ -2280,17 +2280,13 @@ fn resolve_as_json_tz(
     call: &Call,
     row: &AccountFullRow,
     parent_chain: &[AccountRow],
-) -> Result<Option<String>, Fallback> {
+) -> Option<String> {
     let raw = row
         .default_time_zone
         .as_deref()
         .or_else(|| parent_chain.iter().find_map(|a| a.default_time_zone.as_deref()))
         .or_else(|| if call.ctx.app.test_mode { Some("UTC") } else { Some("Mountain Time (US & Canada)") });
-    let Some(tz) = raw else {
-        return Ok(None);
-    };
-    // `ActiveSupport::TimeZone#as_json`
-    Ok(Some(crate::time_parse::tzinfo_name(tz)?))
+    raw.and_then(crate::time_parse::tzinfo_name)
 }
 
 /// Renders `Account#as_json` (`{"account": {...}}`) matching Rails `format.json { render json: @account }`.
@@ -2324,7 +2320,7 @@ fn render_account_as_json(
         .default_group_storage_quota
         .or_else(|| parent_chain.iter().find_map(|a| a.default_group_storage_quota))
         .unwrap_or(DEFAULT_GROUP_STORAGE_QUOTA);
-    let resolved_tz = resolve_as_json_tz(call, row, parent_chain)?;
+    let resolved_tz = resolve_as_json_tz(call, row, parent_chain);
     let oj_time = crate::time_parse::oj_time;
 
     let mut acc = Map::new();

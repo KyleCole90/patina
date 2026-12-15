@@ -226,7 +226,7 @@ async fn observer_registration(
     if let Some(row) = rows.account_details.get_mut(&root.id)
         && let Some(tz) = &row.default_time_zone
     {
-        row.default_time_zone = Some(crate::time_parse::tzinfo_name(tz)?);
+        row.default_time_zone = crate::time_parse::tzinfo_name(tz);
     }
     let origin = req.base_url();
     let mut account = eval_policy(&req.ctx, &[], &[root.id], |p| {

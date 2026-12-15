@@ -1596,12 +1596,8 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     let root_tz = db::account_tz_and_settings(pool, root_id)
         .await?
         .and_then(|(tz, _)| tz);
-    let raw_tz = user
-        .time_zone
-        .as_deref()
-        .or(root_tz.as_deref())
-        .unwrap_or("UTC");
-    json.insert("time_zone".into(), Value::String(crate::time_parse::tzinfo_name(raw_tz)?));
+    let zone = crate::time_parse::profile_zone_name(user.time_zone.as_deref(), root_tz.as_deref());
+    json.insert("time_zone".into(), Value::String(zone));
     let loc = user.locale.as_deref().filter(|l| crate::api::locale::available(l));
     json.insert("locale".into(), loc.map_or(Value::Null, |l| Value::String(l.to_string())));
 

@@ -204,14 +204,18 @@ pub fn twz_to_s(zone: &CalTz, t: NaiveDateTime) -> String {
 /// `ActiveSupport::TimeZone[name].tzinfo.name` (a zone's `as_json`): the
 /// mapped IANA name for a Rails zone name, else the TZInfo name as given
 /// (`GMT`, `Zulu`, `US/Mountain` and `Asia/Calcutta` keep their own).
-pub fn tzinfo_name(name: &str) -> Result<String, crate::api::Fallback> {
+pub fn tzinfo_name(name: &str) -> Option<String> {
     if let Some(iana) = canvas_serializers::course::rails_zone_iana(name) {
-        return Ok(iana.to_string());
+        return Some(iana.to_string());
     }
-    if rails_zone_exists(name) {
-        return Ok(name.to_string());
-    }
-    Err(crate::api::Fallback("unknown zone tzinfo name"))
+    rails_zone_exists(name).then(|| name.to_string())
+}
+
+/// UserProfile uses the first zone known to ActiveSupport.
+pub fn profile_zone_name(user: Option<&str>, root: Option<&str>) -> String {
+    user.and_then(tzinfo_name)
+        .or_else(|| account_zone_name(root).as_deref().and_then(tzinfo_name))
+        .unwrap_or_else(|| "UTC".into())
 }
 
 /// `Time.zone.parse(str)` with `Time.zone.now` at `now_utc`.
