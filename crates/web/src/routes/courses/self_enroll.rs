@@ -71,9 +71,9 @@ pub(crate) async fn generate_code(pool: &canvas_db::PgPool) -> Result<Option<Str
     Ok(None)
 }
 
-/// `mt(key, default, course: name)`; `new_page` checked the name with `mt_value`.
+/// `mt(key, default, course: name)`.
 fn mt_course(locale: &str, key: &str, default: &str, name: &str) -> String {
-    crate::i18n::mt_literal(locale, key, default, &[("course", name)]).unwrap_or_default()
+    crate::i18n::mt_title(locale, key, default, &[("course", name)])
 }
 
 async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<Response, Fallback> {
@@ -82,9 +82,6 @@ async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<
     // `infer_signup_info`: an unknown code raises RecordNotFound
     let course = db::course_for_code(pool, root_id, &code).await?.ok_or(Fallback::NOT_FOUND)?;
     let name = course.name.clone().unwrap_or_default();
-    if crate::i18n::mt_value(&name).is_none() {
-        return Err(Fallback("self_enrollments#new markdown course name"));
-    }
     let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
     let provider = db::first_provider(pool, root_id).await?;

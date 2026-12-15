@@ -481,6 +481,32 @@ pub fn wrap_html_first(raw: &str, open: &str, close: &str) -> String {
     wrap(&escaped, &[&wrapper])
 }
 
+/// TextHelper#mt for single-line translations with untrusted string values.
+/// Escape before interpolation, then let Redcarpet parse the entire sentence
+/// (an empty value inside **...** changes the surrounding Markdown).
+pub fn mt_title(locale: &str, key: &str, default: &str, vars: &[(&str, &str)]) -> String {
+    let values: Vec<_> = vars.iter().map(|(key, value)| {
+        let mut escaped = String::new();
+        for ch in value.split_ascii_whitespace().collect::<Vec<_>>().join(" ").trim_matches('\0').chars() {
+            if r"\`*_{}[]()#+-.!".contains(ch) {
+                escaped.push('\\');
+            }
+            // i18nliner's wrapper processing consumes one level of escaping.
+            if ch == '*' {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        (*key, escaped)
+    }).collect();
+    let args: Vec<_> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let text = t(locale, key, default, &args);
+    let html = redcarpet::render_html(&crate::redirect::html_escape(&text), "");
+    let html = html.trim();
+    html.strip_prefix("<p>").and_then(|s| s.strip_suffix("</p>"))
+        .filter(|s| !s.contains("<p>")).unwrap_or(html).trim().to_owned()
+}
+
 /// Renders a subset of Canvas's `mt` (Markdown-translated string):
 /// `**bold**`, `[text](url)`, `  \n` -> `<br />\n`, and multi-paragraph `<p>` blocks.
 /// An `mt` value as Rails renders it: i18nliner's `markdown_escape` makes it
