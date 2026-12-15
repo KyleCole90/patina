@@ -743,8 +743,7 @@ pub(crate) async fn create(
         None | Some(api::Param::Null | api::Param::Bool(false)) => None,
         Some(v @ (api::Param::Hash(_) | api::Param::Bool(true))) => return Err(Fallback::no_method_on("size", v)),
         Some(v) if v.blank() => None,
-        Some(v @ api::Param::Str(s)) if can_moderate && s.len() <= 1024 && !call.params.has("assignment") => Some(v),
-        Some(_) => return Err(Fallback("discussion_topic#create complex params")),
+        Some(v) => Some(v),
     };
     // `authorized_action(@context.assignments.temp_record, :create)` for any `assignment` param
     if call.params.has("assignment")
@@ -753,27 +752,16 @@ pub(crate) async fn create(
         return Ok(unauthorized(&call));
     }
     // `apply_assignment_parameters` after the save; `set_assignment: false` is a no-op
-    let create_assignment = match call.params.value("assignment") {
+    let mut assignment = match call.params.value("assignment") {
         None | Some(api::Param::Null) => None,
-        Some(crate::api::Param::Hash(ap)) => {
-            let setting = ap.get("set_assignment").and_then(|v| v.text()).is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"));
-            if !setting {
-                None
-            } else {
-                if !matches!(ctx, ResolvedContext::Course(_))
-                    || ["delayed_post_at", "lock_at", "unlock_at", "group_category_id"]
-                        .iter()
-                        .any(|k| call.params.has(k))
-                {
-                    return Err(Fallback("discussion_topic#create complex params"));
-                }
-                Some(ap.clone())
-            }
-        }
+        Some(api::Param::Hash(ap)) => Some(ap.clone()),
         Some(v) => return Err(Fallback::no_method_on("key?", v)),
     };
-    // `process_group_parameters`: a blank id means no group set
-    let group_category_raw = call.params.get("group_category_id").filter(|s| !s.is_empty() && *s != "null");
+    // process_group_parameters consumes the nested value before the assignment save.
+    let nested_group = assignment.as_mut().and_then(|ap| ap.shift_remove("group_category_id"));
+    let group_category_raw = call.params.get("group_category_id").or_else(|| nested_group.as_ref()?.text());
+    let prefer_date = |key: &str| assignment.as_ref().is_some_and(|ap| ap.contains_key(key));
+    let create_assignment = assignment.as_ref().filter(|ap| assignment_requested(ap));
 
     let is_announcement = call.params.boolean("is_announcement") && can_create_ann;
     // Check DiscussionTopic#user_can_create
@@ -948,12 +936,6 @@ pub(crate) async fn create(
             }
         }
     };
-    if group_category_id.is_some()
-        && !is_section_specific && super::topic_stream::topic_notifications_exist(pool).await?
-    {
-        return Err(Fallback("discussion_topic#create complex params"));
-    }
-
     let sort_order = if !can_edit_views {
         "desc"
     } else {
@@ -971,12 +953,12 @@ pub(crate) async fn create(
     let expanded_locked = can_edit_opts && call.params.boolean("expanded_locked");
 
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let delayed_post_at = if !is_group && call.params.has("delayed_post_at") {
+    let delayed_post_at = if !is_group && call.params.has("delayed_post_at") && !prefer_date("unlock_at") {
         parse_optional_dt(&zone, call.params.get("delayed_post_at"), now)
     } else {
         None
     };
-    let lock_at = if !is_group && call.params.has("lock_at") {
+    let lock_at = if !is_group && call.params.has("lock_at") && !prefer_date("lock_at") {
         parse_optional_dt(&zone, call.params.get("lock_at"), now)
     } else {
         None
@@ -1129,7 +1111,7 @@ pub(crate) async fn create(
 
     // `has_a_broadcast_policy` (`Announcement`'s replaces `DiscussionTopic`'s): a new
     // active topic broadcasts when its context is available
-    let broadcast = if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
+    let mut broadcast = if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
         match &ctx {
             ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
             ResolvedContext::Course(c) if is_announcement => crate::notifications::plan_announcement_sections(
@@ -1147,17 +1129,25 @@ pub(crate) async fn create(
             )
             .await?
             .map(TopicCreateBroadcast::Announcement),
-            ResolvedContext::Course(c) if create_assignment.is_none() && group_category_id.is_none() => {
+            ResolvedContext::Course(c) => {
                 let scope = crate::notifications::TopicScope {
                     sections: is_section_specific.then_some(section_ids.as_slice()),
                     admins_only: should_lock_yet,
                 };
-                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, Some(me), message.as_deref(), scope)
+                let visible = if create_assignment.is_some() {
+                    Some(canvas_db::notify_store::course_participants_by_date(pool, c.id).await?)
+                } else {
+                    None
+                };
+                crate::notifications::plan_visible_topic(pool, c.id, c.root_account_id, Some(me), message.as_deref(), scope, visible.as_deref())
                     .await?
                     .map(TopicCreateBroadcast::Topic)
             }
             // a course group's topic: `send_notification_for_context?` asks the course
-            ResolvedContext::Group(g) if !is_announcement && g.context_type == "Course" && create_assignment.is_none() => {
+            ResolvedContext::Group(g) if is_announcement && g.context_type == "Course" => {
+                group_announcement(pool, g.id, g.context_id, g.root_account_id, Some(me), locked, message.as_deref()).await?
+            }
+            ResolvedContext::Group(g) if g.context_type == "Course" => {
                 if canvas_db::notify_store::course_available(pool, g.context_id).await? {
                     crate::notifications::plan_new_group_topic(pool, g.id, g.context_id, g.root_account_id, Some(me), message.as_deref())
                         .await?
@@ -1166,7 +1156,7 @@ pub(crate) async fn create(
                     None
                 }
             }
-            _ => return Err(Fallback("discussion_topic#create broadcast notification")),
+            ResolvedContext::Group(_) => None,
         }
     } else {
         None
@@ -1230,17 +1220,13 @@ pub(crate) async fn create(
     // `is_new && @topic.published? && params[:assignment]`: the topic is saved
     // unpublished, then `publish!`ed after `apply_assignment_parameters`
     let publish_later = assignment_supplied && workflow_state == "active";
-    let can_build_assignment = create_assignment.is_some();
-    // the assignment is built and updated before the topic is written, so a fallback
-    // there leaves nothing behind; the new topic then points at it
-    let new_assignment = match &create_assignment {
-        Some(ap) if can_build_assignment => {
-            let asg_id = run_graded_topic_create(&call, ctx.id(), None, ap, title, !publish_later && workflow_state == "active", message.as_deref(), now).await?;
+    let new_assignment = match create_assignment {
+        Some(ap) => {
+            let asg_id = run_graded_topic_create(&call, ctx.id(), None, ap, title, !publish_later && workflow_state != "unpublished", message.as_deref(), now).await?;
             if publish_later {
-                // write-safety: a failed publish undoes the create just below
                 if let Err(why) = run_graded_topic_publish(&call, ctx.id(), asg_id, title, message.as_deref()).await {
                     ddb::undo_topic_assignment_create(pool, 0, asg_id).await?;
-                    return Err(why);
+                    return Err(Fallback::after_write(why));
                 }
             }
             Some(asg_id)
@@ -1295,9 +1281,24 @@ pub(crate) async fn create(
     // `after_save :update_subtopics`
     if group_category_id.is_some() {
         let plan = plan_subtopics(pool, new_id, None, None).await?;
-        ddb::refresh_subtopics(pool, new_id, &plan, now)
+        let children = ddb::refresh_subtopics(pool, new_id, &plan, now)
             .await
-            .map_err(crate::api::Fallback::after_write)?;
+            .map_err(Fallback::after_write)?;
+        // The child saves happen before the parent broadcasts.
+        if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
+            for ((group, child_title), child) in plan.iter().zip(children) {
+                let notification = crate::notifications::plan_new_group_topic(
+                    pool, *group, ctx.id(), ctx_root_account_id, Some(me), message.as_deref(),
+                ).await.map_err(Fallback::after_write)?;
+                if let Some(b) = notification {
+                    TopicCreateBroadcast::Topic(b).send(&call, child, child_title, message.as_deref(), now)
+                        .await.map_err(Fallback::after_write)?;
+                }
+            }
+            if let Some(TopicCreateBroadcast::Topic(parent)) = &mut broadcast {
+                parent.refresh_policies(pool).await.map_err(Fallback::after_write)?;
+            }
+        }
         // `create_participant` held the author's subscription (`:not_in_group_set`)
         ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
     }
@@ -1327,7 +1328,12 @@ pub(crate) async fn create(
     }
     if let Some(recips) = &stream_recips {
         let zone = crate::time_parse::request_zone(&call.ctx).await?;
-        let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
+        let times = if publish_later {
+            // publish! saves the topic again, so the timestamps no longer alias.
+            crate::routes::graphql::StreamTimes::Loaded
+        } else {
+            crate::routes::graphql::StreamTimes::Fresh(&zone)
+        };
         super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, None)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -1335,6 +1341,26 @@ pub(crate) async fn create(
 
     if let Some(b) = broadcast {
         b.send(&call, new_id, title, message.as_deref(), now).await.map_err(Fallback::after_write)?;
+        // A graded create publishes the saved draft, then the controller
+        // reloads the topic and broadcasts against the original version.
+        if publish_later && new_assignment.is_some() && !is_announcement {
+            if let ResolvedContext::Course(c) = &ctx {
+                let topic = canvas_db::graphql_discussions::find_topic(pool, new_id).await?
+                    .ok_or(Fallback::AFTER_WRITE)?;
+                let visible = super::topic_stream::participants_with_visibility(pool, &ctx, &topic, now)
+                    .await.map_err(Fallback::after_write)?;
+                let scope = crate::notifications::TopicScope {
+                    sections: is_section_specific.then_some(section_ids.as_slice()),
+                    admins_only: should_lock_yet,
+                };
+                if let Some(parent) = crate::notifications::plan_visible_topic(
+                    pool, c.id, c.root_account_id, Some(me), message.as_deref(), scope, Some(&visible),
+                ).await.map_err(Fallback::after_write)? {
+                    TopicCreateBroadcast::Topic(parent).send(&call, new_id, title, message.as_deref(), now)
+                        .await.map_err(Fallback::after_write)?;
+                }
+            }
+        }
     }
     // `process_discussion_topic` logs the save as participation
     super::log_topic_participate(pool, &ctx, me, new_id, Some(title), now).await.map_err(Fallback::after_write)?;
@@ -1391,6 +1417,17 @@ pub(crate) async fn enqueue_observer_alerts(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
     Ok(())
+}
+
+async fn group_announcement(
+    pool: &canvas_db::PgPool, group_id: i64, course_id: i64, root_account_id: i64,
+    author: Option<i64>, locked: bool, message: Option<&str>,
+) -> Result<Option<TopicCreateBroadcast>, Fallback> {
+    let facts = crate::notifications::AnnouncementFacts {
+        course_id, root_account_id, author, locked, message, section_specific: false, admins_only: false,
+    };
+    Ok(crate::notifications::plan_context_announcement(pool, &facts, None, Some(group_id))
+        .await?.map(TopicCreateBroadcast::Announcement))
 }
 
 /// The broadcast a new topic sends once it is written.
@@ -1481,119 +1518,38 @@ pub(crate) async fn update(
         }
     }
 
-    // `apply_assignment_parameters` on a graded course topic: `update_api_assignment`
-    // through the assignments core's topic mode, before the topic's own writes so a
-    // fallback never follows a write. A graded save without `assignment` params syncs
-    // the assignment differently and stays on Rails, as do removal and creation.
-    // A graded save without `assignment` params only syncs the topic into its assignment
-    // (`update_assignment`); the REST topic mode with no extra params writes the same.
-    let empty = indexmap::IndexMap::new();
-    let mut assignment_param = match (topic.assignment_id, call.params.value("assignment")) {
-        (Some(_), None | Some(api::Param::Null)) => Some(empty),
-        (None, None | Some(api::Param::Null)) => None,
-        (_, Some(api::Param::Hash(p))) => Some(p.clone()),
-        (_, Some(v)) => return Err(Fallback::no_method_on("key?", v)),
+    // apply_assignment_parameters is skipped for child topics. A graded
+    // topic saved without assignment parameters still runs update_assignment.
+    let mut assignment_param = match call.params.value("assignment") {
+        None | Some(api::Param::Null) => topic.assignment_id.map(|_| indexmap::IndexMap::new()),
+        Some(api::Param::Hash(p)) => Some(p.clone()),
+        Some(v) => return Err(Fallback::no_method_on("key?", v)),
     };
-    let mut adding: Option<indexmap::IndexMap<String, crate::api::Param>> = None;
+    let nested_group = assignment_param.as_mut().and_then(|ap| ap.shift_remove("group_category_id"));
+    let group_category_raw = call.params.get("group_category_id").or_else(|| nested_group.as_ref()?.text());
+    let mut new_group_category = None;
+    let prefer_date = |key: &str| assignment_param.as_ref().is_some_and(|ap| ap.contains_key(key));
+    let mut adding = None;
     let mut removing_plan = None;
-    // `prefer_assignment_availability_dates`: assignment dates null the
-    // topic's; ported only where the topic has no such date to change
-    let asg_has = |k: &str| matches!(call.params.value("assignment"), Some(crate::api::Param::Hash(h)) if h.contains_key(k));
-    let nulled_dpa = asg_has("unlock_at") && topic.delayed_post_at.is_none() && topic.unlock_at.is_none();
-    let nulled_lock = asg_has("lock_at") && topic.lock_at.is_none();
-    let date_param = |k: &str| {
-        call.params.has(k) && !(k == "delayed_post_at" && nulled_dpa) && !(k == "lock_at" && nulled_lock)
-    };
-    // `process_group_parameters` moves `assignment[group_category_id]` onto the topic
-    let mut new_group_category: Option<i64> = None;
-    if let Some(ap) = assignment_param.as_mut() {
-        if let Some(v) = ap.shift_remove("group_category_id") {
-            let raw = v.text().unwrap_or("").to_string();
-            const UNSUPPORTED: Fallback = Fallback("discussion_topic#update assignment group_category_id");
-            if !raw.is_empty() {
-                // an ungraded topic gets its assignment from the rest of the params
-                let (ResolvedContext::Course(c), false) = (&ctx, call.params.has("group_category_id")) else {
-                    return Err(UNSUPPORTED);
-                };
-                let asg_id = topic.assignment_id.unwrap_or(0);
-                let id: i64 = raw.parse().map_err(|_| UNSUPPORTED)?;
-                if topic.group_category_id != Some(id) {
-                    // `can_set_group_category?` and `@context.group_categories.find`
-                    let can_set = perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_groups_add")).await?;
-                    if !can_set
-                        || ddb::course_group_category(pool, c.id, id).await?.is_none()
-                        || ddb::group_category_change_blocked(pool, topic.id, asg_id).await?
-                        || super::topic_stream::topic_notifications_exist(pool).await?
-                    {
-                        return Err(UNSUPPORTED);
-                    }
-                    new_group_category = Some(id);
-                }
-            } else {
-                // `""` is no nil: `group_categories.find("")`, or ungrouping
-                return Err(UNSUPPORTED);
-            }
-        }
-    }
     let graded = match (topic.assignment_id, assignment_param.as_ref()) {
-        (Some(asg_id), Some(ap)) => {
-            let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
-            if !can_update || !matches!(ctx, ResolvedContext::Course(_)) {
-                return Err(Fallback("discussion_topic#update assignment params"));
-            }
-            if removing {
-                // `submittable.assignment = nil; save!; assignment.destroy`, planned before any write
-                if topic.group_category_id.is_some()
-                    || topic.root_topic_id.is_some()
-                    || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
-                        .iter()
-                        .any(|k| call.params.has(k))
-                {
-                    return Err(Fallback("discussion_topic#update remove assignment"));
-                }
-                removing_plan = Some(
-                    crate::routes::graphql::plan_graded_remove(&call, &serde_json::Map::new(), asg_id, topic.id).await?,
-                );
-                None
-            } else {
-            if topic.is_section_specific || topic.group_category_id.is_some() {
-                return Err(Fallback("discussion_topic#update graded sections or group set"));
-            }
-            if ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
-                .iter()
-                .any(|k| date_param(k))
-            {
-                return Err(Fallback("discussion_topic#update graded dates or sections"));
-            }
-            Some((asg_id, ap.clone()))
-            }
+        _ if topic.root_topic_id.is_some() => None,
+        (Some(id), Some(ap)) if !assignment_requested(ap) => {
+            removing_plan = Some(
+                crate::routes::graphql::plan_graded_remove(&call, &serde_json::Map::new(), id, topic.id).await?,
+            );
+            None
         }
-        (_, None) => None,
-        (None, Some(ap)) => {
-            let setting = ap.get("set_assignment").and_then(|v| v.text()).is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"));
-            if !setting {
-                None
-            } else {
-                if !can_update
-                    || !matches!(ctx, ResolvedContext::Course(_))
-                    || topic.is_section_specific
-                    || topic.group_category_id.is_some()
-                    || topic.root_topic_id.is_some()
-                    || ddb::topic_has_old_assignment(pool, topic.id).await?
-                    || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
-                        .iter()
-                        .any(|k| date_param(k))
-                {
-                    return Err(Fallback("discussion_topic#update add assignment"));
-                }
-                adding = Some(ap.clone());
-                None
-            }
+        (Some(id), Some(ap)) => Some((id, ap.clone())),
+        (None, Some(ap)) if assignment_requested(ap) => {
+            adding = Some(ap.clone());
+            None
         }
+        _ => None,
     };
     // `apply_attachment_parameters` only acts on these params; an existing
     // attachment is otherwise left alone (see the publish sync check below).
     let mut invalid_upload = None;
+    let mut remove_attachment = false;
     let upload = call.params.value("attachment").filter(|v| !matches!(v, api::Param::Bool(false)) && !v.blank());
     if upload.is_some() || (call.params.has("remove_attachment") && topic.attachment_id.is_some()) {
         let can_attach = perm.ask(|p| {
@@ -1602,20 +1558,14 @@ pub(crate) async fn update(
         }).await?;
         if can_attach {
             match upload {
-                Some(v @ api::Param::Str(s)) if s.len() <= 1024 && topic.attachment_id.is_none()
-                    && topic.assignment_id.is_none() && !call.params.has("assignment") => invalid_upload = Some(v),
-                _ => return Err(Fallback("discussion_topic#update attachment params")),
+                Some(v @ (api::Param::Hash(_) | api::Param::Bool(true))) => return Err(Fallback::no_method_on("size", v)),
+                Some(v) => invalid_upload = Some(v),
+                None => remove_attachment = true,
             }
         }
     }
     // a group's child topic: decided once `only_pinning` is known
     let child_topic = topic.root_topic_id.is_some();
-    // `after_save :update_subtopics` syncs each group's child topic
-    if topic.group_category_id.is_some()
-        && crate::routes::discussions::topic_stream::topic_notifications_exist(pool).await?
-    {
-        return Err(Fallback("discussion_topic#update group params"));
-    }
     if !can_update && !child_topic {
         return Ok(unauthorized(&call));
     }
@@ -1720,7 +1670,7 @@ pub(crate) async fn update(
 
     let mut errors = Map::new();
 
-    if let (ResolvedContext::Course(c), Some(raw)) = (&ctx, call.params.get("group_category_id")) {
+    if let (ResolvedContext::Course(c), Some(raw)) = (&ctx, group_category_raw) {
         let id = crate::api::find::find_id(raw)?;
         if id != topic.group_category_id || id.is_none() {
             let can_set = perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_groups_add")).await?;
@@ -1916,15 +1866,15 @@ pub(crate) async fn update(
     // Dates: `process_future_date_parameters`, cast in the request's `Time.zone`
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let (mut new_delayed_post_at, mut new_unlock_at, delayed_changed) =
-        if !is_group && call.params.has("delayed_post_at") && !nulled_dpa {
-            let parsed = parse_optional_dt(&zone, call.params.get("delayed_post_at"), now);
+        if !is_group && call.params.has("delayed_post_at") {
+            let parsed = if prefer_date("unlock_at") { None } else { parse_optional_dt(&zone, call.params.get("delayed_post_at"), now) };
             let changed = parsed != topic.delayed_post_at || parsed != topic.unlock_at;
             (parsed, parsed, changed)
         } else {
             (topic.delayed_post_at, topic.unlock_at, false)
         };
-    let (mut new_lock_at, lock_at_changed) = if !is_group && call.params.has("lock_at") && !nulled_lock {
-        let parsed = parse_optional_dt(&zone, call.params.get("lock_at"), now);
+    let (mut new_lock_at, lock_at_changed) = if !is_group && call.params.has("lock_at") {
+        let parsed = if prefer_date("lock_at") { None } else { parse_optional_dt(&zone, call.params.get("lock_at"), now) };
         // `discussion_topics_controller.rb:1744`: same second -> treat as unchanged
         let same_sec = match (parsed, topic.lock_at) {
             (Some(a), Some(b)) => a.and_utc().timestamp() == b.and_utc().timestamp(),
@@ -1983,21 +1933,19 @@ pub(crate) async fn update(
                     // `lock` raises `LockBeforeDueDate` unless `can_lock?` (assignment and
                     // checkpoint due dates)
                     if let Some(asg_id) = topic.assignment_id {
-                        let asg_params = matches!(call.params.value("assignment"), Some(crate::api::Param::Hash(h)) if !h.is_empty());
                         let can_lock = match ddb::assignment_due_at_and_checkpoints(pool, asg_id).await? {
-                            Some((due_at, false)) => due_at.is_none_or(|d| d <= now),
-                            _ => false,
+                            Some((Some(due), _)) if due > now => false,
+                            Some((_, true)) => canvas_db::graphql_w12_writes::ordered_checkpoints(pool, asg_id)
+                                .await?.iter().all(|cp| cp.due_at.is_none_or(|due| due <= now)),
+                            _ => true,
                         };
-                        if asg_params {
-                            return Err(Fallback("discussion_topic#update lock graded topic"));
-                        }
                         // `LockBeforeDueDate` rolls the update's transaction back: a 500
                         // and an ErrorReport, before anything is written
                         if !can_lock {
-                            let Some(raw) = &raw else {
-                                return Err(Fallback("discussion_topic#update lock graded topic"));
-                            };
                             let class = "DiscussionTopic::Errors::LockBeforeDueDate";
+                            let Some(raw) = &raw else {
+                                return Err(Fallback::raised(class, class.to_string()));
+                            };
                             let ctx_tag = match &ctx {
                                 ResolvedContext::Course(c) => ("Course", c.id),
                                 ResolvedContext::Group(g) => ("Group", g.id),
@@ -2126,6 +2074,12 @@ pub(crate) async fn update(
         &call, &ctx, is_ann, (new_is_section_specific && replace_sections).then_some(new_section_ids.as_slice()),
         new_group_category.or(topic.group_category_id).is_some(), &mut model_errors,
     ).await?;
+    let section_error = "Discussion assignments cannot be section-specific";
+    if new_is_section_specific && graded.is_some() {
+        model_errors.insert("is_section_specific".into(), json!([{
+            "attribute": "is_section_specific", "message": section_error, "type": section_error,
+        }]));
+    }
     if !model_errors.is_empty() {
         if replace_sections && new_is_section_specific {
             let mut tx = pool.begin().await?;
@@ -2207,27 +2161,29 @@ pub(crate) async fn update(
                 },
                 sections,
             ).await?.map(TopicCreateBroadcast::Announcement),
-            ResolvedContext::Course(c)
-                if topic.assignment_id.is_none()
-                    && graded.is_none()
-                    && adding.is_none()
-                    && topic.group_category_id.is_none()
-                    && new_group_category.is_none()
-                    && !canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? =>
-            {
+            ResolvedContext::Course(c) => {
                 let scope = crate::notifications::TopicScope { sections, admins_only: should_lock_yet };
-                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, topic.user_id, new_message.as_deref(), scope)
-                    .await?
-                    .map(TopicCreateBroadcast::Topic)
+                // Assignment visibility still reads the unpublished DB row
+                // here. A full-course assignment will be visible on publish.
+                let visible = if adding.is_some() || (graded.is_some()
+                    && !canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await?) {
+                    Some(canvas_db::notify_store::course_participants_by_date(pool, c.id).await?)
+                } else if graded.is_some() || canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? {
+                    let mut published = canvas_db::graphql_discussions::find_topic(pool, topic.id).await?.ok_or(Fallback::NOT_FOUND)?;
+                    published.workflow_state = new_ws.clone();
+                    published.delayed_post_at = new_delayed_post_at;
+                    published.lock_at = new_lock_at;
+                    Some(super::topic_stream::participants_with_visibility(pool, &ctx, &published, now).await?)
+                } else {
+                    None
+                };
+                crate::notifications::plan_visible_topic(pool, c.id, c.root_account_id, topic.user_id, new_message.as_deref(), scope, visible.as_deref())
+                    .await?.map(TopicCreateBroadcast::Topic)
             }
-            ResolvedContext::Group(g)
-                if !is_ann
-                    && g.context_type == "Course"
-                    && topic.assignment_id.is_none()
-                    && graded.is_none()
-                    && adding.is_none()
-                    && !canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? =>
-            {
+            ResolvedContext::Group(g) if is_ann && g.context_type == "Course" => {
+                group_announcement(pool, g.id, g.context_id, g.root_account_id, topic.user_id, new_locked, new_message.as_deref()).await?
+            }
+            ResolvedContext::Group(g) if g.context_type == "Course" => {
                 if canvas_db::notify_store::course_available(pool, g.context_id).await? {
                     crate::notifications::plan_new_group_topic(pool, g.id, g.context_id, g.root_account_id, topic.user_id, new_message.as_deref())
                         .await?
@@ -2236,7 +2192,7 @@ pub(crate) async fn update(
                     None
                 }
             }
-            _ => return Err(Fallback("discussion_topic#update publish broadcasts/streams")),
+            ResolvedContext::Group(_) => None,
         }
     } else {
         None
@@ -2362,6 +2318,11 @@ pub(crate) async fn update(
     } else {
         None
     };
+    if new_is_section_specific && adding.is_some() {
+        return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({
+            "errors": [{"field": "is_section_specific", "message": section_error, "error_code": section_error}],
+        })));
+    }
     let subtopics = if topic.group_category_id.is_some() || new_group_category.is_some() {
         Some(plan_subtopics(pool, topic.id, Some(&new_title), new_group_category).await?)
     } else {
@@ -2375,15 +2336,25 @@ pub(crate) async fn update(
         return Err(Fallback::no_method_on("rewind", upload));
     }
     if let Some(ap) = &adding {
-        run_graded_topic_create(&call, ctx.id(), Some(topic.id), ap, &new_title, new_ws == "active", new_message.as_deref(), now).await?;
+        run_graded_topic_create(&call, ctx.id(), Some(topic.id), ap, &new_title, new_ws != "unpublished", new_message.as_deref(), now).await?;
     }
     if let Some((asg_id, ap)) = &graded {
-        run_graded_topic_update(&call, ctx.id(), *asg_id, topic.id, ap, &new_title, new_ws == "active", new_message.as_deref()).await.map_err(Fallback::after_write)?;
+        let published = new_ws != "unpublished";
+        if !call.params.has("assignment") && !content_changed && topic.published() == published {
+            // A sync save with no changed assignment attributes still touches
+            // the assignment group and course, including for checkpoint parents.
+            canvas_db::assignments_store::touch_assignment_group_of(pool, *asg_id, now).await?;
+            canvas_db::assignments_store::touch_course(pool, ctx.id(), now).await?;
+        } else {
+            run_graded_topic_update(&call, ctx.id(), *asg_id, topic.id, ap, &new_title, published, new_message.as_deref())
+                .await.map_err(Fallback::after_write)?;
+        }
     }
     // write-safety: the db helper, not graphql's update_discussion_topic
     ddb::update_discussion_topic(
         pool,
         &ddb::UpdateTopicInput {
+            remove_attachment,
             id: topic.id,
             context_type: ctx.context_type(),
             context_id: ctx.id(),
@@ -2416,7 +2387,17 @@ pub(crate) async fn update(
             is_section_specific: new_is_section_specific,
             replace_sections,
             section_ids: &new_section_ids,
+            // A nested grade change alone leaves the topic's timestamp intact.
             now,
+            topic_updated_at: if only_pinning && graded.is_some() && new_group_category.is_none()
+                && new_ws == topic.workflow_state && new_pinned == topic.pinned
+                && new_locked == topic.locked && !remove_attachment && !replace_sections
+                && !call.params.has("sort_order") && !call.params.has("expanded")
+            {
+                topic.updated_at
+            } else {
+                now
+            },
         },
     )
     .await?;
@@ -2448,7 +2429,11 @@ pub(crate) async fn update(
         a.apply(&ucreq, topic.id).await?;
     }
 
-    if sync_attachment_locked {
+    if remove_attachment {
+        if let Some(id) = topic.attachment_id {
+            canvas_db::files_store::soft_delete_attachment(pool, id, now).await?;
+        }
+    } else if sync_attachment_locked {
         if let Some(att_id) = topic.attachment_id {
             let att_locked = new_ws == "unpublished"
                 || new_delayed_post_at.is_some_and(|d| d > now)
@@ -2483,6 +2468,8 @@ pub(crate) async fn update(
     }
     if let Some(cat) = new_group_category {
         ddb::set_topic_group_category(pool, topic.id, cat, now).await?;
+        let jan_2000 = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap().and_time(chrono::NaiveTime::MIN);
+        ddb::default_subtopics_refreshed_at(pool, topic.id, zone.local_to_utc(jan_2000)).await?;
     }
     if let Some(plan) = &subtopics {
         ddb::refresh_subtopics(pool, topic.id, plan, now)
@@ -3129,25 +3116,21 @@ pub(crate) async fn duplicate(
     // `assignment.duplicate(duplicate_discussion_topic: false, discussion_topic_for_checkpoints:)`
     // for an unpublished copy of a course topic; its checkpoints are recreated by the
     // creator service. Planned before any write.
-    const DUP: Fallback = Fallback("discussion_topic#duplicate model duplication");
     let mut checkpoints = Vec::new();
     let mut graded_course = None;
     if let Some(aid) = topic.assignment_id {
-        let ResolvedContext::Course(_) = &ctx else { return Err(DUP) };
-        if !can_moderate || topic.group_category_id.is_some() || topic.require_initial_post || topic.root_topic_id.is_some() {
-            return Err(DUP);
-        }
-        match canvas_db::assignments_store::duplicate_unsupported(pool, aid).await? {
-            None | Some("assignment duplicate discussion topic") => {}
-            Some("assignment duplicate sub-assignments") => {
-                checkpoints = canvas_db::discussions_dup_rows::duplicable_checkpoints(pool, aid).await?.ok_or(DUP)?;
-                crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, ctx.id()).await?;
+        let course_id = super::module_action::context_course_id(&ctx).ok_or(Fallback::NOT_FOUND)?;
+        let course = canvas_db::modules_rows::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        if super::entries::checkpoints_enabled(&call, course.account_id).await? {
+            checkpoints = canvas_db::modules_rows::discussion_checkpoints_to_copy(pool, aid).await?.unwrap_or_default();
+            if !checkpoints.is_empty() {
+                crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, course_id).await?;
             }
-            Some(_) => return Err(DUP),
         }
-        let course = canvas_db::modules_rows::find_course(pool, ctx.id()).await?.ok_or(DUP)?;
-        let position = canvas_db::discussions_dup_rows::assignment_list_position(pool, aid).await?;
-        graded_course = Some((aid, course, position));
+        let position = canvas_db::discussions_dup_rows::assignment_list_position(pool, aid).await?
+            .ok_or_else(|| Fallback::nil_method("+"))?;
+        let horizon = crate::file_store::horizon_course(&call, course_id).await?;
+        graded_course = Some((aid, course, position, horizon));
     }
 
     let now = call.ctx.clock.now_naive();
@@ -3177,7 +3160,7 @@ pub(crate) async fn duplicate(
     let broadcast = if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
         match &ctx {
             ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
-            ResolvedContext::Course(c) if topic.group_category_id.is_none() => {
+            ResolvedContext::Course(c) => {
                 let sids = if topic.is_section_specific {
                     Some(ddb::topic_section_visibility_ids(pool, topic.id).await?)
                 } else {
@@ -3189,7 +3172,14 @@ pub(crate) async fn duplicate(
                 };
                 crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, Some(me), topic.message.as_deref(), scope).await?
             }
-            _ => return Err(DUP),
+            ResolvedContext::Group(g) if g.context_type == "Course"
+                && canvas_db::notify_store::course_available(pool, g.context_id).await? =>
+            {
+                crate::notifications::plan_new_group_topic(
+                    pool, g.id, g.context_id, g.root_account_id, Some(me), topic.message.as_deref(),
+                ).await?
+            }
+            ResolvedContext::Group(_) => None,
         }
     } else {
         None
@@ -3211,11 +3201,20 @@ pub(crate) async fn duplicate(
         duplicate_topic_rows(pool, &ctx, &topic, me, workflow_state, initial_pos, last_reply_at, hold, None, now).await?;
     // the copy's assignment, saved with the topic
     let mut new_assignment = None;
-    if let Some((aid, course, _)) = &graded_course {
+    if let Some((aid, course, _, horizon)) = &graded_course {
         let title = canvas_db::modules_rows::topic_title(pool, new_id).await?.unwrap_or_default();
         let new_aid = canvas_db::assignments_store::insert_duplicate_assignment(pool, *aid, &title, now).await?;
+        canvas_db::outcomes_rubrics_writes::duplicate_assignment_rubric(pool, *aid, new_aid, now).await?;
+        canvas_db::assignments_store::touch_assignment_group_of(pool, new_aid, now).await?;
+        if *horizon {
+            canvas_db::modules_rows::copy_estimated_duration(pool, "assignment_id", *aid, new_aid, course.root_account_id, now).await?;
+        }
         canvas_db::assignments_store::create_default_post_policy(pool, course.id, new_aid, course.root_account_id, now).await?;
         canvas_db::modules_rows::link_topic_assignment(pool, new_id, new_aid).await?;
+        if topic.group_category_id.is_some() {
+            let children = plan_subtopics(pool, new_id, None, None).await?;
+            ddb::refresh_subtopics(pool, new_id, &children, now).await.map_err(Fallback::after_write)?;
+        }
         if !checkpoints.is_empty() {
             crate::routes::modules::duplicate_content::copy_checkpoints(
                 &call, course, *aid, new_aid, new_id, topic.reply_to_entry_required_count, &checkpoints, now,
@@ -3306,8 +3305,8 @@ pub(crate) async fn duplicate(
     }
     // `new_topic.assignment.insert_at(@topic.assignment.position + 1)`, then a
     // version for that save
-    if let (Some(new_aid), Some((_, _, position))) = (new_assignment, &graded_course) {
-        let target = position.ok_or(DUP)? + 1;
+    if let (Some(new_aid), Some((_, _, position, _))) = (new_assignment, &graded_course) {
+        let target = *position + 1;
         if canvas_db::discussions_dup_rows::assignment_insert_at(pool, new_aid, target, now).await? {
             let mut attrs = canvas_db::assignment_versions::load_attrs(pool, new_aid)
                 .await
@@ -3358,14 +3357,6 @@ pub(crate) async fn duplicate_topic_rows(
     title: Option<String>,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Fallback> {
-    let subtopics = if topic.group_category_id.is_some() {
-        if super::topic_stream::topic_notifications_exist(pool).await? {
-            return Err(Fallback("discussion_topic#duplicate model duplication"));
-        }
-        Some(())
-    } else {
-        None
-    };
     let copy_title = match title {
         Some(title) => title,
         None => compute_copy_title(pool, ctx.context_type(), ctx.id(), topic.title.as_deref().unwrap_or("")).await?,
@@ -3384,7 +3375,7 @@ pub(crate) async fn duplicate_topic_rows(
     if hold {
         ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
     }
-    if subtopics.is_some() {
+    if topic.group_category_id.is_some() {
         let plan = plan_subtopics(pool, new_id, None, None).await?;
         ddb::refresh_subtopics(pool, new_id, &plan, now)
             .await
@@ -3781,6 +3772,12 @@ fn topic_raw_as_json(
     Value::Object(outer)
 }
 
+fn assignment_requested(params: &indexmap::IndexMap<String, api::Param>) -> bool {
+    params.get("set_assignment").is_none_or(|v| {
+        v.text().is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"))
+    })
+}
+
 /// `apply_assignment_parameters` for a graded topic's existing assignment: the
 /// submittable's `name`/`published` and the `group_category_id` reset go into the
 /// params, then `update_api_assignment` runs through the assignments core in topic
@@ -3812,10 +3809,15 @@ async fn run_graded_topic_update(
         enc: crate::api::json::Encoding::default(),
         origin: call.origin.clone(),
     };
-    let res = crate::routes::assignments::update_for_rest_topic(inner, course_id, asg_id, topic_id, message.map(str::to_string)).await?;
-    if res.status() != StatusCode::OK {
-        // write-safety: a refused update wrote nothing
-        return Err(Fallback("discussion_topic#update assignment validation"));
+    // SubmittableHelper ignores the return value of update_api_assignment.
+    // On validation errors the sync save still stands, without the invalid fields.
+    let res = crate::routes::assignments::update_for_rest_topic(
+        inner, course_id, asg_id, topic_id, message.map(str::to_string),
+    ).await?;
+    if res.status() == StatusCode::BAD_REQUEST {
+        let now = call.ctx.clock.now_naive();
+        canvas_db::assignments_store::touch_assignment_group_of(pool, asg_id, now).await?;
+        canvas_db::assignments_store::touch_course(pool, course_id, now).await?;
     }
     Ok(())
 }
@@ -3825,7 +3827,7 @@ async fn run_graded_topic_update(
 /// published state, the message as description), which is the core's topic-mode
 /// create with only those attributes; then the topic points at it; then
 /// `update_api_assignment` with the request's params. If that last step can't be
-/// served, the bare assignment is removed before falling back.
+/// served, remove the bare assignment and report the failed save.
 #[allow(clippy::too_many_arguments)]
 async fn run_graded_topic_create(
     call: &Call,
@@ -3838,6 +3840,22 @@ async fn run_graded_topic_create(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
+    if let Some(tid) = topic_id {
+        if let Some(id) = ddb::restore_topic_assignment(pool, tid, now).await? {
+            // The restore publishes the old assignment before applying the
+            // new points. SimplyVersioned sees both saves independently.
+            let attrs = canvas_db::assignment_versions::load_attrs(pool, id).await.map_err(Fallback::after_write)?;
+            let yaml = attrs.version_yaml(&["workflow_state", "context_type", "title", "points_possible"]);
+            canvas_db::assignment_versions::insert_version_now(pool, id, &yaml, now).await?;
+            crate::routes::assignments::refresh_participation_counts(pool, course_id, 1, now)
+                .await.map_err(Fallback::after_write)?;
+            ddb::link_topic_assignment(pool, tid, id, now).await?;
+            run_graded_topic_update(call, course_id, id, tid, ap, title, published, message)
+                .await.map_err(Fallback::after_write)?;
+            return Ok(id);
+        }
+    }
+    // write-safety-reset: the restore returns above. A missing old assignment changed no rows.
     let bare = json!({
         "name": title,
         "published": published,
@@ -3853,8 +3871,8 @@ async fn run_graded_topic_create(
     };
     let res = crate::routes::assignments::create_bare_for_rest_topic(inner, course_id, message.map(str::to_string)).await?;
     if !matches!(res.status(), StatusCode::OK | StatusCode::CREATED) {
-        // write-safety: a refused create wrote nothing
-        return Err(Fallback("discussion_topic#update add assignment validation"));
+        // write-safety: a refused bare create writes nothing. The sync save! raises RecordInvalid.
+        return Err(Fallback::raised("ActiveRecord::RecordInvalid", "Validation failed".to_string()));
     }
     let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024)
         .await
@@ -3867,10 +3885,9 @@ async fn run_graded_topic_create(
     }
     let mut rest = ap.clone();
     rest.shift_remove("set_assignment");
-    // write-safety: the undo below deletes what the bare create wrote before Rails redoes it
     if let Err(why) = run_graded_topic_update(call, course_id, asg_id, topic_id.unwrap_or(0), &rest, title, published, message).await {
         ddb::undo_topic_assignment_create(pool, topic_id.unwrap_or(0), asg_id).await?;
-        return Err(why);
+        return Err(Fallback::after_write(why));
     }
     Ok(asg_id)
 }
@@ -3888,7 +3905,7 @@ async fn run_graded_topic_publish(call: &Call, course_id: i64, asg_id: i64, titl
     };
     let res = crate::routes::assignments::publish_for_rest_topic(inner, course_id, asg_id, 0, message.map(str::to_string)).await?;
     if res.status() != StatusCode::OK {
-        return Err(Fallback::after_write(Fallback("discussion_topic#create publish assignment")));
+        return Err(Fallback::AFTER_WRITE);
     }
     Ok(())
 }

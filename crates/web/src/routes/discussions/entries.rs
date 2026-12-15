@@ -1560,7 +1560,7 @@ fn include_mobile_overrides(v: &mut Value, css: &[String], js: &[String]) -> Res
 }
 
 /// `context.discussion_checkpoints_enabled?`: the course account's flag.
-async fn checkpoints_enabled(call: &Call, account_id: i64) -> Result<bool, Fallback> {
+pub(super) async fn checkpoints_enabled(call: &Call, account_id: i64) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let env = canvas_flags::Env {

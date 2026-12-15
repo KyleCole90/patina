@@ -2185,6 +2185,11 @@ pub(crate) fn build_topic_stream_item_yaml_keyed(
     let leading = match (times, update) {
         (StreamTimes::Assignment { edited: true }, _) => ASSIGNMENT.to_vec(),
         (StreamTimes::Assignment { edited: false }, _) => ASSIGNMENT[..6].to_vec(),
+        (_, Some(params)) if !topic.is_announcement() && topic.assignment_id.is_some()
+            && params.boolean("published") && !params.has("message") && !params.has("title") => {
+            vec!["context_id", "unlock_at", "delayed_post_at", "lock_at", "workflow_state",
+                 "last_reply_at", "posted_at", "reply_to_entry_required_count"]
+        }
         (_, Some(params)) => update_leading(topic.is_announcement(), params),
         _ => Vec::new(),
     };

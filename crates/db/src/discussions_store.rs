@@ -823,12 +823,21 @@ pub async fn undo_topic_assignment_create(pool: &PgPool, topic_id: i64, assignme
     Ok(())
 }
 
-/// Whether a topic has a removed assignment that `restore_old_assignment` would revive.
-pub async fn topic_has_old_assignment(pool: &PgPool, topic_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT old_assignment_id IS NOT NULL FROM public.discussion_topics WHERE id = $1")
-        .bind(topic_id)
-        .fetch_one(pool)
-        .await
+/// Submittable#restore_old_assignment only revives a deleted assignment.
+pub async fn restore_topic_assignment(
+    pool: &PgPool,
+    topic_id: i64,
+    now: NaiveDateTime,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE public.assignments a SET workflow_state = 'published', updated_at = $2
+         FROM public.discussion_topics t WHERE t.id = $1 AND a.id = t.old_assignment_id
+         AND a.workflow_state = 'deleted' RETURNING a.id",
+    )
+    .bind(topic_id)
+    .bind(now)
+    .fetch_optional(pool)
+    .await
 }
 
 /// `Assignment#has_submitted_submissions?`
@@ -4119,6 +4128,7 @@ pub async fn insert_discussion_topic(
 }
 
 pub struct UpdateTopicInput<'a> {
+    pub remove_attachment: bool,
     pub id: i64,
     pub context_type: &'a str,
     pub context_id: i64,
@@ -4152,6 +4162,7 @@ pub struct UpdateTopicInput<'a> {
     pub is_section_specific: bool,
     pub replace_sections: bool,
     pub section_ids: &'a [i64],
+    pub topic_updated_at: NaiveDateTime,
     pub now: NaiveDateTime,
 }
 
@@ -4217,7 +4228,8 @@ pub async fn update_discussion_topic(
            allow_rating = $18, only_graders_can_rate = $19, sort_by_rating = $20, \
            sort_order = $21, sort_order_locked = $22, expanded = $23, expanded_locked = $24, \
            anonymous_state = $25, is_section_specific = $26, \
-           updated_at = $27, last_reply_at = COALESCE($29, last_reply_at) \
+           updated_at = $27, last_reply_at = COALESCE($29, last_reply_at), \
+           attachment_id = CASE WHEN $30 THEN NULL ELSE attachment_id END \
          WHERE id = $28",
     )
     .bind(inp.title)
@@ -4246,9 +4258,10 @@ pub async fn update_discussion_topic(
     .bind(inp.expanded_locked)
     .bind(inp.anonymous_state)
     .bind(inp.is_section_specific)
-    .bind(inp.now)
+    .bind(inp.topic_updated_at)
     .bind(inp.id)
     .bind(inp.last_reply_at)
+    .bind(inp.remove_attachment)
     .execute(&mut *tx)
     .await?;
 
@@ -5213,8 +5226,8 @@ async fn sync_child_topic(
     .await?;
     let synced = "message = r.message, \
          reply_to_entry_required_count = COALESCE(r.reply_to_entry_required_count, c.reply_to_entry_required_count), \
-         title = $3, assignment_id = r.assignment_id, attachment_id = r.attachment_id, \
-         group_category_id = r.group_category_id, user_id = r.user_id, \
+         title = $3, assignment_id = r.assignment_id, old_assignment_id = COALESCE(r.assignment_id, c.old_assignment_id), attachment_id = r.attachment_id, \
+         group_category_id = r.group_category_id, \
          discussion_type = r.discussion_type, workflow_state = r.workflow_state, \
          allow_rating = r.allow_rating, only_graders_can_rate = r.only_graders_can_rate, \
          sort_by_rating = r.sort_by_rating, sort_order = r.sort_order, \
@@ -5222,7 +5235,8 @@ async fn sync_child_topic(
          expanded_locked = r.expanded_locked";
     let id = match existing {
         Some(cid) => {
-            // `topic.save if topic.changed?`
+            // `topic.save if topic.changed?`: a different author triggers a save,
+            // but user_id is attr_readonly and is omitted from the UPDATE.
             let changed: bool = sqlx::query_scalar(&format!(
                 "SELECT (c.message, c.title, c.assignment_id, c.attachment_id, c.group_category_id, \
                          c.user_id, c.discussion_type, c.workflow_state, c.allow_rating, \
@@ -5265,12 +5279,12 @@ async fn sync_child_topic(
             let cid: i64 = sqlx::query_scalar(
                 "INSERT INTO public.discussion_topics ( \
                    title, message, context_id, context_type, context_code, user_id, root_topic_id, \
-                   reply_to_entry_required_count, assignment_id, attachment_id, group_category_id, \
+                   reply_to_entry_required_count, assignment_id, old_assignment_id, attachment_id, group_category_id, \
                    workflow_state, discussion_type, posted_at, allow_rating, only_graders_can_rate, \
                    sort_by_rating, sort_order, sort_order_locked, expanded, expanded_locked, \
                    root_account_id, subtopics_refreshed_at, created_at, updated_at) \
                  SELECT $3, r.message, $1, 'Group', 'group_' || $1, r.user_id, r.id, \
-                   COALESCE(r.reply_to_entry_required_count, 0), r.assignment_id, r.attachment_id, \
+                   COALESCE(r.reply_to_entry_required_count, 0), r.assignment_id, r.assignment_id, r.attachment_id, \
                    r.group_category_id, r.workflow_state, r.discussion_type, $4, r.allow_rating, \
                    r.only_graders_can_rate, r.sort_by_rating, r.sort_order, r.sort_order_locked, \
                    r.expanded, r.expanded_locked, r.root_account_id, \

@@ -2918,7 +2918,15 @@ async fn update_action_as(
         .annotatable_attachment_id
         .filter(|_| parsed_sub_types.is_none());
     // planned with the new values, before the save
-    let notifications_exist = store::any_notifications_exist(pool).await?;
+    // Topic callbacks handle their own broadcasts. Check only the three
+    // Assignment broadcast policies when saving through SubmittableHelper.
+    let notifications_exist = if matches!(caller, UpdateCaller::Topic { rest: true, .. }) {
+        canvas_db::graphql_wave7::has_any_notification(pool, &[
+            "Assignment Created", "Assignment Changed", "Assignment Due Date Changed",
+        ]).await?
+    } else {
+        store::any_notifications_exist(pool).await?
+    };
     let freezer_raw = if store::assignment_is_frozen_copy(pool, asg_id).await? {
         match store::assignment_freezer_settings(pool).await? {
             Some(raw) => {
@@ -4780,7 +4788,14 @@ pub(super) async fn write_update_versions_in(
             }
             if changed {
                 synced.set("updated_at", av::yaml_time(now));
-                av::insert_version(&mut tx, asg_id, &synced.version_yaml(&[]), now).await?;
+                let lead: &[&str] = if rest && pre.get("workflow_state") != post.get("workflow_state") {
+                    &["title", "submission_types", "workflow_state", "description", "final_grader_id",
+                      "grader_count", "grader_names_visible_to_final_grader", "grader_comments_visible_to_graders",
+                      "graders_anonymous_to_graders"]
+                } else {
+                    &[]
+                };
+                av::insert_version(&mut tx, asg_id, &synced.version_yaml(lead), now).await?;
             }
             // update_api_assignment_with_overrides saves the parent before
             // the batch, even when the sync already wrote the same values.
