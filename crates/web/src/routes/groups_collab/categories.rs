@@ -1719,11 +1719,7 @@ async fn destroy_action(
 
     if cat.non_collaborative {
         let group_ids = gdb::category_active_group_ids(pool, cat.id).await?;
-        for gid in group_ids {
-            if gdb::active_group_overrides_exist(pool, gid).await? {
-                return Err(Fallback("non-collaborative category destroy with active overrides"));
-            }
-        }
+        destroy_tag_overrides(&call, &group_ids, ctx.id(), ctx.root_account_id()).await?;
     }
 
     let now = call.ctx.clock.now_naive();
@@ -1737,6 +1733,65 @@ async fn destroy_action(
     }
     let mut rendered = render_categories_json(&call, &[deleted], &[]).await?;
     Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+/// Group#destroy runs AssignmentOverride#destroy before saving a tag.
+/// Prepare the recomputes after validation and before the first write.
+pub(super) async fn destroy_tag_overrides(
+    call: &Call,
+    groups: &[i64],
+    course_id: i64,
+    root_account_id: i64,
+) -> Result<(), Fallback> {
+    use crate::routes::assignments::{overrides, slm};
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let rows = gdb::tag_overrides(pool, groups).await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
+    let mut runs = Vec::new();
+    for &(_, aid, update_grades) in &rows {
+        let Some(aid) = aid else { continue };
+        if canvas_db::assignments_store::assignment_has_any_submissions(pool, aid).await? {
+            let checkpoints = slm::checkpoints(call, course_id, &[aid]).await?;
+            runs.push((aid, update_grades, checkpoints));
+        }
+    }
+    let deprioritize_nonactive = if runs.is_empty() || !call.ctx.app.test_mode {
+        false
+    } else {
+        let mut perm = Perm::load(call, &Default::default()).await?;
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments")).await?
+    };
+    for (id, aid, _) in rows {
+        // Non-assignment targets have no assignment to touch.
+        // Loading through Group#assignment_overrides assigns set_id first.
+        let lead: &[&str] = if aid.is_some() {
+            &["set_id", "workflow_state", "assignment_version", "quiz_id", "title"]
+        } else {
+            &["set_id", "workflow_state", "title"]
+        };
+        overrides::destroy_override_rows(pool, id, aid.unwrap_or_default(), lead, &zone, now)
+            .await.map_err(Fallback::after_write)?;
+    }
+    for (aid, update_grades, checkpoints) in runs {
+        if call.ctx.app.test_mode {
+            slm::recompute(pool, &slm::SlmRun {
+                course_id, root_account_id, assignment_ids: &[aid], update_grades,
+                deprioritize_nonactive, checkpoints, executing_user: None, late_policy: true,
+            }, now).await?;
+        } else {
+            crate::routes::assignments::enqueue_slm_recompute(
+                pool, course_id, vec![aid], update_grades, None, "rust:group#destroy", now,
+            ).await.map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn bulk_manage_differentiation_tag(
@@ -1764,6 +1819,8 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
 
+    // Bulk manage loads the course directly, without require_context.
+    call.ctx.skip_context_enrollment();
     let Some(Param::Hash(ops)) = call.params.value("operations") else {
         return Ok(call.error(ApiError::param_missing("operations")));
     };
@@ -1900,9 +1957,6 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
         if !cat_groups.contains(&gid) {
             return Ok(not_found_grp(Some(raw)));
         }
-        if gdb::active_group_overrides_exist(pool, gid).await? {
-            return Err(Fallback("bulk_manage delete group with active overrides"));
-        }
         delete_ids.push(gid);
     }
 
@@ -1942,6 +1996,7 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
         return Ok(bad_val(&msg));
     }
 
+    destroy_tag_overrides(&call, &delete_ids, ctx.id(), ctx.root_account_id()).await?;
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     let cat = match existing_cat {

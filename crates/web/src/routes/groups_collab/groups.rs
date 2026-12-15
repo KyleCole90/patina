@@ -1700,8 +1700,8 @@ async fn destroy_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
-        return Err(Fallback("non-collaborative group destroy with active assignment_overrides"));
+    if group.non_collaborative {
+        super::categories::destroy_tag_overrides(&call, &[group.id], group.context_id, group.root_account_id).await?;
     }
 
     let now = call.ctx.clock.now_naive();
