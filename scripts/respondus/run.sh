@@ -14,7 +14,7 @@ export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/
 export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w19-respondus/x86_64-unknown-linux-musl/gate/canvas-server}
 rust/scripts/rails-test-server.sh >/dev/null
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$1" | tr ' ' '\n' | grep -v '^198\.18\.' | head -1; }
-seed="docker exec -i -e DISABLE_SPRING=1 -e RESPONDUS_ACCOUNT_TESTS=${RESPONDUS_ACCOUNT_TESTS:-0} -e RESPONDUS_ENABLED=${RESPONDUS_ENABLED:-true} $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < '$d/seed.rb'"
+seed="docker exec -i -e RESPONDUS_LDAP_HOST=${RESPONDUS_LDAP_HOST:-} -e DISABLE_SPRING=1 -e RESPONDUS_ACCOUNT_TESTS=${RESPONDUS_ACCOUNT_TESTS:-0} -e RESPONDUS_ENABLED=${RESPONDUS_ENABLED:-true} $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < '$d/seed.rb'"
 if [[ "${1:-}" == rails-only ]]; then
   rust_url=-
 else

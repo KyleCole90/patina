@@ -25,16 +25,25 @@ pub type Errors = Vec<(&'static str, String)>;
 
 impl<'a> LdapProvider<'a> {
     pub async fn load(ctx: &Ctx, row: &'a AuthProviderRow) -> Result<LdapProvider<'a>, Fallback> {
-        let verify_ldap_certs = account_feature(ctx, row.account_id, "verify_ldap_certs").await?;
+        Self::load_at(&ctx.app, ctx.clock, ctx.domain_root_account.id, row).await
+    }
+
+    pub(super) async fn load_at(
+        app: &crate::AppState,
+        clock: crate::ctx::Clock,
+        root: i64,
+        row: &'a AuthProviderRow,
+    ) -> Result<LdapProvider<'a>, Fallback> {
+        let verify_ldap_certs = account_feature_at(app, clock, root, row.account_id, "verify_ldap_certs").await?;
         let password = match (&row.auth_crypted_password, &row.auth_password_salt) {
             (Some(enc), Some(salt)) => {
-                canvas_core::security::decrypt_password(enc, salt, "instructure_auth", &ctx.app.encryption_keys)
+                canvas_core::security::decrypt_password(enc, salt, "instructure_auth", &app.encryption_keys)
                     .map(Some)
                     .ok_or_else(|| RubyErr { kind: ErrKind::RuntimeError, message: "bad decrypt".into() })
             }
             _ => Ok(None),
         };
-        Ok(LdapProvider { row, verify_ldap_certs, password, now: ctx.clock.now_naive() })
+        Ok(LdapProvider { row, verify_ldap_certs, password, now: clock.now_naive() })
     }
 
     /// `auth_over_tls`: the column through `auth_over_tls_setting`.
@@ -190,14 +199,20 @@ async fn timed<T>(setting: &str, f: impl std::future::Future<Output = T>) -> Tim
 
 /// `account.feature_enabled?(flag)` for the provider's account.
 pub async fn account_feature(ctx: &Ctx, account_id: i64, flag: &str) -> Result<bool, Fallback> {
-    let pool = ctx.app.db.default_pool();
-    let site_admin = crate::site_admin::id(ctx).await?;
+    account_feature_at(&ctx.app, ctx.clock, ctx.domain_root_account.id, account_id, flag).await
+}
+
+async fn account_feature_at(
+    app: &crate::AppState, clock: crate::ctx::Clock, root: i64, account_id: i64, flag: &str,
+) -> Result<bool, Fallback> {
+    let pool = app.db.default_pool();
+    let site_admin = crate::site_admin::id_at(app, clock.now_naive()).await?;
     let env = canvas_flags::Env {
         pool,
-        registry: &ctx.app.flags,
+        registry: &app.flags,
         site_admin_id: Some(site_admin),
-        domain_root_account_id: Some(ctx.domain_root_account.id),
-        local: ctx.app.test_mode,
+        domain_root_account_id: Some(root),
+        local: app.test_mode,
     };
     let target = canvas_flags::Target::account(&env, account_id).await?;
     Ok(env.feature_enabled(&target, flag).await?)

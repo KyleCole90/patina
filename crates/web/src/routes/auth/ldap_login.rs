@@ -11,7 +11,7 @@ use crate::api::Fallback;
 use crate::ctx::Ctx;
 
 /// A successful LDAP bind: the provider and the entry it found.
-pub(super) struct LdapLogin {
+pub(crate) struct LdapLogin {
     pub provider: AuthProviderRow,
     pub entry: Entry,
 }
@@ -26,20 +26,27 @@ pub(super) async fn ldap_bind_result(
     unique_id: &str,
     password: &str,
 ) -> Result<Option<Entry>, Fallback> {
+    bind_at(&ctx.app, ctx.clock, ctx.domain_root_account.id, row, unique_id, password).await
+}
+
+async fn bind_at(
+    app: &crate::AppState, clock: crate::ctx::Clock, root: i64,
+    row: &AuthProviderRow, unique_id: &str, password: &str,
+) -> Result<Option<Entry>, Fallback> {
     if password.trim().is_empty() {
         return Ok(None);
     }
-    let pool = ctx.app.db.default_pool();
+    let pool = app.db.default_pool();
     let fallback = canvas_db::settings::get(pool, "ldap_timelimit")
         .await
         .map_err(crate::api::raised::db_err)?
         .map_or(5.0, |s| crate::api::format::ruby_to_f(&s));
     let global_id = crate::routes::speedgrader::common::global_id(pool, row.id).await?;
-    let ap = LdapProvider::load(ctx, row).await?;
+    let ap = LdapProvider::load_at(app, clock, root, row).await?;
     let service = format!("ldap:{global_id}");
     let run = ap.bind_as_login(unique_id, password);
     use crate::canvas_http::Protected;
-    match crate::canvas_http::protect(pool, &service, ctx.app.test_mode, ctx.clock, fallback, run).await? {
+    match crate::canvas_http::protect(pool, &service, app.test_mode, clock, fallback, run).await? {
         Protected::Ran(Ok(entry)) => Ok(entry),
         Protected::Ran(Err(_)) => Ok(None),
         // `Canvas::TimeoutCutoff` is a `Timeout::Error` too
@@ -47,7 +54,7 @@ pub(super) async fn ldap_bind_result(
             // `update_attribute(:last_timeout_failure, Time.zone.now)`
             // Rails' rerun meets the cutoff, which stamps it again and
             // write-safety: fails the bind the same way (an idempotent rerun)
-            ldap_rows::set_auth_provider_last_timeout_failure(pool, row.id, ctx.clock.now_naive())
+            ldap_rows::set_auth_provider_last_timeout_failure(pool, row.id, clock.now_naive())
                 .await
                 .map_err(crate::api::raised::db_err)?;
             Ok(None)
@@ -62,18 +69,26 @@ pub(super) async fn pseudonym_ldap_bind(
     ps: &AuthPseudonymRow,
     password: &str,
 ) -> Result<Option<LdapLogin>, Fallback> {
-    let pool = ctx.app.db.default_pool();
+    pseudonym_ldap_bind_at(&ctx.app, ctx.clock, ctx.domain_root_account.id, ps, password).await
+}
+
+/// SOAP runs as middleware, before a controller session or Ctx exists.
+pub(crate) async fn pseudonym_ldap_bind_at(
+    app: &crate::AppState, clock: crate::ctx::Clock, root: i64,
+    ps: &AuthPseudonymRow, password: &str,
+) -> Result<Option<LdapLogin>, Fallback> {
+    let pool = app.db.default_pool();
     let providers: Vec<AuthProviderRow> = match (ps.authentication_provider_id, ps.authentication_provider_type.as_deref()) {
         (Some(id), Some("ldap")) => db::find_active_auth_provider_by_id(pool, ps.account_id, id)
             .await
             .map_err(crate::api::raised::db_err)?
             .into_iter()
             .collect(),
-        (None, _) => active_ldap_providers(ctx, ps.account_id).await?,
+        (None, _) => active_providers(pool, ps.account_id).await?,
         _ => vec![],
     };
     for provider in providers {
-        if let Some(entry) = ldap_bind_result(ctx, &provider, &ps.unique_id, password).await? {
+        if let Some(entry) = bind_at(app, clock, root, &provider, &ps.unique_id, password).await? {
             return Ok(Some(LdapLogin { provider, entry }));
         }
     }
@@ -82,7 +97,10 @@ pub(super) async fn pseudonym_ldap_bind(
 
 /// `account.authentication_providers.active.where(auth_type: "ldap")`
 pub(super) async fn active_ldap_providers(ctx: &Ctx, account_id: i64) -> Result<Vec<AuthProviderRow>, Fallback> {
-    let pool = ctx.app.db.default_pool();
+    active_providers(ctx.app.db.default_pool(), account_id).await
+}
+
+async fn active_providers(pool: &canvas_db::PgPool, account_id: i64) -> Result<Vec<AuthProviderRow>, Fallback> {
     Ok(db::list_active_auth_providers(pool, account_id)
         .await
         .map_err(crate::api::raised::db_err)?
@@ -150,9 +168,13 @@ pub(super) async fn infer_auth_provider(ctx: &Ctx, ps: &AuthPseudonymRow, provid
 /// entry's first `mail` becomes the user's active email channel and the
 /// pseudonym's `communication_channel`. Runs after the login writes.
 pub(super) async fn add_ldap_channel(ctx: &Ctx, ps: &AuthPseudonymRow, entry: &Entry) -> Result<(), Fallback> {
+    add_ldap_channel_at(ctx.app.db.default_pool(), ctx.clock.now_naive(), ps, entry).await
+}
+
+pub(crate) async fn add_ldap_channel_at(
+    pool: &canvas_db::PgPool, now: chrono::NaiveDateTime, ps: &AuthPseudonymRow, entry: &Entry,
+) -> Result<(), Fallback> {
     let Some(email) = entry.get("mail").into_iter().next() else { return Ok(()) };
-    let pool = ctx.app.db.default_pool();
-    let now = ctx.clock.now_naive();
     let roots = canvas_db::feature_flag_writes::user_root_account_ids(pool, ps.user_id)
         .await
         .map_err(Fallback::after_write)?;

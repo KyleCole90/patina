@@ -150,7 +150,7 @@ async fn serve(app: &AppState, parts: &axum::http::request::Parts, body: &[u8]) 
         .ok_or(Fallback::NOT_FOUND)?;
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
     let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer).map(|ip| ip.to_string());
-    let api = Api { app, remote_ip, root: root_row, now: clock.now_naive(), key: app.encryption_keys.current().as_str() };
+    let api = Api { app, clock, remote_ip, root: root_row, now: clock.now_naive(), key: app.encryption_keys.current().as_str() };
     let result = match api.make_call(&call).await? {
         Reply::Values(result) => result,
         Reply::NotImplemented => {
@@ -166,6 +166,7 @@ async fn serve(app: &AppState, parts: &axum::http::request::Parts, body: &[u8]) 
 
 struct Api<'a> {
     app: &'a AppState,
+    clock: crate::ctx::Clock,
     root: AuthAccountRow,
     remote_ip: Option<String>,
     now: NaiveDateTime,
@@ -202,6 +203,7 @@ enum Auth {
         needs_persistence_token: bool,
         rehash: Option<(String, String)>,
         provider: Option<i64>,
+        ldap: Option<super::auth::ldap_login::LdapLogin>,
     },
     /// Blank fields or no such login: no writes; delegated accounts ask
     /// for a token.
@@ -473,6 +475,7 @@ impl Api<'_> {
                 needs_persistence_token,
                 rehash,
                 provider,
+                ldap,
             } => {
                 // Authlogic's password migration saves the pseudonym
                 // through its successful login callbacks, rotating tokens.
@@ -509,6 +512,10 @@ impl Api<'_> {
                     if user_unavailable {
                         remember(None);
                     } else {
+                        if let Some(login) = ldap {
+                            super::auth::ldap_login::add_ldap_channel_at(self.pool(), self.now, &ps, &login.entry)
+                                .await.map_err(Fallback::after_write)?;
+                        }
                         // `login_assertions_for_user`: register and/or set time zone
                         if register_user || user_tz_unset {
                             let new_state = register_user.then_some("registered");
@@ -615,20 +622,18 @@ impl Api<'_> {
             return Ok(Auth::Refused);
         };
         // `valid_arbitrary_credentials?`: LDAP binds first
-        match ps.authentication_provider_type.as_deref() {
-            Some("ldap") => return Err(Fallback("respondus LDAP login")),
-            None if adb::find_active_auth_provider_by_type(pool, ps.account_id, "ldap").await.map_err(db_err)?.is_some() => {
-                return Err(Fallback("respondus LDAP login"));
-            }
-            _ => {}
-        }
+        let ldap = super::auth::ldap_login::pseudonym_ldap_bind_at(
+            self.app, self.clock, self.root.id, &ps, plain,
+        ).await?;
         let canvas_ap = adb::find_active_auth_provider_by_type(pool, ps.account_id, "canvas").await.map_err(db_err)?;
         let passwordable = match ps.authentication_provider_type.as_deref() {
             Some("canvas") => true,
             None => canvas_ap.is_some(),
             _ => false,
         };
-        let (matched, needs_rehash) = if passwordable {
+        let (matched, needs_rehash) = if ldap.is_some() {
+            (true, false)
+        } else if passwordable {
             verify_pseudonym_password(
                 &ps.crypted_password,
                 &ps.password_salt,
@@ -649,6 +654,7 @@ impl Api<'_> {
                 user_missing: false,
                 needs_persistence_token: false,
                 provider: None,
+                ldap: None,
                 rehash: None,
             });
         }
@@ -658,7 +664,8 @@ impl Api<'_> {
             (scrypt_encrypt(plain, &salt), salt)
         });
         let mut provider = None;
-        if ps.authentication_provider_id.is_none() && let Some(ap) = canvas_ap {
+        let inferred = ldap.as_ref().map(|login| &login.provider).or(canvas_ap.as_ref());
+        if ps.authentication_provider_id.is_none() && let Some(ap) = inferred {
             let env = canvas_flags::Env {
                 pool, registry: &self.app.flags,
                 site_admin_id: Some(crate::site_admin::id_at(self.app, self.now).await?),
@@ -683,6 +690,7 @@ impl Api<'_> {
                 user_missing: true,
                 rehash,
                 provider,
+                ldap,
                 needs_persistence_token,
             });
         };
@@ -698,6 +706,7 @@ impl Api<'_> {
             user_missing: false,
             rehash,
             provider,
+            ldap,
             needs_persistence_token,
         })
     }

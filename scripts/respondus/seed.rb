@@ -53,6 +53,19 @@ c3u = User.create!(name: "Cas3", workflow_state: "registered")
 c3u.pseudonyms.create!(account: root3, unique_id: "cas3@example.com", password: "caspass1", password_confirmation: "caspass1")
 cu = User.create!(name: "Cas", workflow_state: "registered")
 cu.pseudonyms.create!(account: root2, unique_id: "cas@example.com", password: "caspass1", password_confirmation: "caspass1")
+if ENV["RESPONDUS_LDAP_HOST"].present?
+  root.enable_feature!(:persist_inferred_authentication_providers)
+  ap = root.authentication_providers.new(auth_type: "ldap", auth_host: ENV.fetch("RESPONDUS_LDAP_HOST"),
+                                         auth_port: 389, auth_base: "dc=example,dc=com", auth_filter: "(uid={{login}})",
+                                         auth_username: "cn=admin,dc=example,dc=com", auth_password: "adminpw")
+  ap.save!(validate: false)
+  %w[ldapuser1 ldapuser2 nomail].each do |name|
+    person = User.create!(name:, workflow_state: "registered")
+    person.pseudonyms.create!(account: root, unique_id: name, password: "localpass", password_confirmation: "localpass",
+                              authentication_provider: (ap unless name == "ldapuser2"))
+    person.communication_channels.create!(path: "#{name}@example.com", path_type: "email", workflow_state: "active")
+  end
+end
 if ENV["RESPONDUS_ACCOUNT_TESTS"] == "1"
   owner, login = mk.call("Legacy", "original1")
   login.update_columns(authentication_provider_id: nil,

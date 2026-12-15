@@ -1,4 +1,6 @@
 """Gate 1 flows for respondus. Each flow is (name, fn(side))."""
+import os
+
 U, P = "nobody@example.com", "asdfasdf"
 U2, P2 = "nobody2@example.com", "test1234"
 SU, SP = "student@example.com", "studpass1"
@@ -31,6 +33,15 @@ def flows(s):
 
     def va(d, u=U, p=P, c=""):
         return d.call("ValidateAuth", creds(u, p, c) + [("Institution", "")])
+
+    if os.environ.get("RESPONDUS_LDAP_HOST"):
+        add("ldap explicitly managed", lambda d: va(d, "ldapuser1", "secret1"))
+        add("ldap inferred", lambda d: va(d, "ldapuser2", "secret2"))
+        add("ldap no email", lambda d: va(d, "nomail", "secret3"))
+        add("ldap invalid", lambda d: va(d, "ldapuser1", "wrong"))
+        add("ldap canvas password", lambda d: va(d, "ldapuser2", "localpass"))
+        add("ldap no local account", lambda d: va(d, "missing", "wrong"))
+        add("ldap blank", lambda d: va(d, "", ""))
 
     def gsi(d, t, c="", u=U, p=P):
         return d.call("GetServerItems", creds(u, p, c) + [("itemType", t)])
@@ -88,7 +99,6 @@ def flows(s):
     add("identify no-dashes context", lambda d: (va(d), d.call("IdentifyServer", creds("", "", "BAh7AA=="))))
     add("identify blank-space context", lambda d: (va(d), d.call("IdentifyServer", creds("", "", "  \n "))))
     # validate
-    import os
     if os.environ.get("RESPONDUS_ACCOUNT_TESTS"):
         add("legacy credentials", lambda d: va(d, u="legacy@example.com", p="original1"))
         add("legacy enrollments", lambda d: gsi(d, "course", u="legacy@example.com", p="original1"))
