@@ -2,7 +2,7 @@
 //! rust/crates/web-modules/src/routes/pages.rs.
 
 pub mod api_handlers;
-pub use api_handlers::unique_page_title;
+pub use api_handlers::{delete_page_rows, duplicate_page_rows, unique_page_title};
 pub mod assignment_json;
 pub mod html;
 pub use html::{add_temporary_page_facts, course_home_wiki_json, temporary_course_page};
