@@ -986,6 +986,56 @@ pub async fn find_or_create_submission_full(
         .expect("just inserted submission"))
 }
 
+/// The two proxy timestamps share a zone within the serialized webhook.
+/// When loaded back into a submission version, that zone is distinct
+/// from the surrounding submission's zone.
+fn turnitin_yaml(value: Yaml, anchor: u32) -> yaml::RubyValue {
+    use yaml::RubyValue as R;
+    let mut data = R::from(value);
+    if let R::Hash(entries) = &mut data
+        && let Some((_, R::Hash(info))) = entries.iter_mut().find(|(k, _)| matches!(k, R::Symbol(s) if s == "webhook_info"))
+    {
+        let mut written = false;
+        for (key, value) in info {
+            if !matches!(key, R::Symbol(s) if matches!(s.as_str(), "tool_proxy_created_at" | "tool_proxy_updated_at")) {
+                continue;
+            }
+            if let R::Time(time) = value {
+                *value = submission_time(*time, &mut written, anchor);
+            } else if let R::Object { class, ivars } = value
+                && class == "ActiveSupport::TimeWithZone"
+                && let Some((_, zone)) = ivars.iter_mut().find(|(k, _)| matches!(k, R::Str(s) if s == "zone"))
+            {
+                // YAML decoding has expanded the alias.
+                *zone = if written { R::Alias(anchor) } else { R::Anchor(anchor, Box::new(zone.clone())) };
+                written = true;
+            }
+        }
+    }
+    data
+}
+
+fn submission_time(t: YamlTime, written: &mut bool, anchor: u32) -> yaml::RubyValue {
+    use yaml::RubyValue as R;
+    let zone = if *written {
+        R::Alias(anchor)
+    } else {
+        *written = true;
+        R::Anchor(anchor, Box::new(R::Object {
+            class: "ActiveSupport::TimeZone".into(),
+            ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
+        }))
+    };
+    R::Object {
+        class: "ActiveSupport::TimeWithZone".into(),
+        ivars: vec![
+            (R::Str("utc".into()), R::Time(t)),
+            (R::Str("zone".into()), zone),
+            (R::Str("time".into()), R::Time(t)),
+        ],
+    }
+}
+
 impl SubmissionFullRow {
     pub fn has_submission(&self) -> bool {
         self.submission_type.is_some()
@@ -1074,6 +1124,18 @@ impl SubmissionFullRow {
 
     /// Encode attributes to Psych YAML matching `SimplyVersioned::Version`.
     pub fn to_version_yaml(&self) -> String {
+        if self.turnitin_data.as_deref().is_some_and(|s| s.contains(":webhook_info:")) {
+            use yaml::RubyValue as R;
+            let entries = self.version_entries().into_iter().map(|(k, v)| {
+                let value = if matches!(&k, Yaml::Str(name) if name == "turnitin_data") {
+                    turnitin_yaml(v, 1)
+                } else {
+                    R::from(v)
+                };
+                (R::from(k), value)
+            }).collect();
+            return yaml::encode_ruby(&R::Hash(entries));
+        }
         yaml::encode(&Yaml::Hash(self.version_entries()))
     }
 
@@ -1102,22 +1164,8 @@ impl SubmissionFullRow {
             .into_iter()
             .map(|(k, v)| {
                 let v = match v {
-                    Yaml::Time(t) => {
-                        let zone = R::Object {
-                            class: "ActiveSupport::TimeZone".into(),
-                            ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
-                        };
-                        let zone = if zone_written { R::Alias(1) } else { R::Anchor(1, Box::new(zone)) };
-                        zone_written = true;
-                        R::Object {
-                            class: "ActiveSupport::TimeWithZone".into(),
-                            ivars: vec![
-                                (R::Str("utc".into()), R::Time(t.clone())),
-                                (R::Str("zone".into()), zone),
-                                (R::Str("time".into()), R::Time(t)),
-                            ],
-                        }
-                    }
+                    Yaml::Time(t) => submission_time(t, &mut zone_written, 1),
+                    other if key_is(&k, "turnitin_data") => turnitin_yaml(other, 2),
                     other => R::from(other),
                 };
                 (R::from(k), v)
@@ -5110,7 +5158,7 @@ fn prepare_plagiarism(
         entries.push((previous, Yaml::Int(i64::from(attempt))));
     }
     if entries != original {
-        sub.turnitin_data = (!entries.is_empty()).then(|| yaml::encode(&Yaml::Hash(entries)));
+        sub.turnitin_data = (!entries.is_empty()).then(|| yaml::encode_ruby(&turnitin_yaml(Yaml::Hash(entries), 1)));
     }
     send
 }
