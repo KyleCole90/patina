@@ -40,20 +40,19 @@ pub async fn active_course_section_ids_in(
 
 /// Returns `(course_section_id, limit_privileges_to_course_section, type)` for
 /// the user's non-deleted/rejected/inactive enrollments in `course_id`, matching
-/// `Course#section_visibilities_for(user)` for permanent enrollments.
+/// `Course#section_visibilities_for(user)` including active temporary enrollments.
 pub async fn user_course_enrollment_sections(
     pool: &PgPool,
     course_id: i64,
     user_id: i64,
-) -> Result<Vec<(i64, bool, String, bool)>, sqlx::Error> {
+) -> Result<Vec<(i64, bool, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT course_section_id, \
-                COALESCE(limit_privileges_to_course_section, false), \
-                type, \
-                (temporary_enrollment_source_user_id IS NOT NULL) \
-         FROM public.enrollments \
-         WHERE course_id = $1 AND user_id = $2 \
-           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
+        "SELECT course_section_id, COALESCE(limit_privileges_to_course_section, false), type
+         FROM public.enrollments e
+         WHERE course_id = $1 AND user_id = $2
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND (temporary_enrollment_source_user_id IS NULL OR EXISTS (
+               SELECT 1 FROM public.enrollment_states es WHERE es.enrollment_id = e.id AND es.state = 'active'))",
     )
     .bind(course_id)
     .bind(user_id)

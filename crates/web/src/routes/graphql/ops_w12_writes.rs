@@ -1572,6 +1572,8 @@ pub(super) async fn graded_topic_assignment_json(
 /// topic's early save syncs, `assignment.destroy`, then `UpdateAssignment`
 /// still applies the input (including any override batch) to the deleted row.
 pub(crate) struct GradedRemovePlan {
+    points_before: Option<f64>,
+    changes: Map<String, Value>,
     asg_id: i64,
     dates: Option<RemovedAssignmentDates>,
     course_id: i64,
@@ -1643,15 +1645,7 @@ pub(crate) async fn plan_graded_remove(
     if slm_blocked {
         return Err(fb("graphql: UpdateDiscussionTopic remove assignment SLM edge case"));
     }
-    let pre = av::load_attrs(pool, assignment_id)
-        .await
-        .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment version"))?;
-    // Other assignment changes may require a separate grading or policy update.
-    let num = |y: Option<&Y>| match y {
-        Some(Y::Float(f)) => Some(*f),
-        Some(Y::Int(i)) => Some(*i as f64),
-        _ => None,
-    };
+    let pre = av::load_attrs(pool, assignment_id).await?;
     let Some(asg_meta) = canvas_db::assignments_store::find_active_assignment_meta(pool, a.context_id, assignment_id)
         .await.map_err(db_err)?
     else {
@@ -1683,12 +1677,10 @@ pub(crate) async fn plan_graded_remove(
     });
     for (k, v) in &ap {
         let ok = match k.as_str() {
-            "points_possible" => v.as_f64() == num(pre.get("points_possible")),
-            "grading_type" => pre.get("grading_type") == Some(&Y::Str(v.as_str().unwrap_or("").into())),
+            "points_possible" => v.as_f64().is_some_and(|n| n >= 0.0),
+            "grading_type" => matches!(v.as_str(), Some("points" | "percent" | "pass_fail" | "letter_grade" | "gpa_scale")),
             "assignment_group_id" => v.as_str().and_then(|s| s.parse::<i64>().ok()) == a.assignment_group_id,
-            "post_to_sis" | "important_dates" => {
-                pre.get(k) == Some(&Y::Bool(v.as_bool().unwrap_or(false)))
-            }
+            "post_to_sis" | "important_dates" => v.is_boolean(),
             "due_at" | "lock_at" | "unlock_at" | "only_visible_to_overrides" => true,
             "suppress_from_gradebook" => v.as_bool().unwrap_or(false) == a.suppress_assignment,
             "grading_standard_id" => v.is_null() && matches!(pre.get(k), Some(Y::Nil)),
@@ -1702,7 +1694,7 @@ pub(crate) async fn plan_graded_remove(
         }
     }
     let (override_plan, root_account_id) = if has_ov_batch {
-        let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(fb("graphql: UpdateDiscussionTopic no user"))?;
+        let me = call.ctx.login.as_ref().ok_or(Fallback::UNAUTHORIZED)?.user.id;
         let sec_ids = canvas_db::assignments_store::active_course_section_ids(pool, a.context_id)
             .await
             .map_err(db_err)?;
@@ -1738,6 +1730,8 @@ pub(crate) async fn plan_graded_remove(
         (None, None)
     };
     Ok(GradedRemovePlan {
+        points_before: a.points_possible,
+        changes: ap,
         dates,
         asg_id: assignment_id,
         course_id: a.context_id,
@@ -1814,6 +1808,20 @@ pub(crate) async fn finish_graded_remove(
         return Ok(());
     }
     // `UpdateAssignment`'s save of the deleted row
+    let changes = &plan.changes;
+    if ["points_possible", "grading_type", "important_dates", "post_to_sis"].iter().any(|k| changes.contains_key(*k)) {
+        wdb::removed_assignment_grading(
+            pool, plan.asg_id, changes.get("points_possible").and_then(Value::as_f64),
+            changes.get("grading_type").and_then(Value::as_str),
+            changes.get("important_dates").and_then(Value::as_bool),
+            changes.get("post_to_sis").and_then(Value::as_bool),
+        ).await.map_err(db_err)?;
+    }
+    if changes.get("points_possible").and_then(Value::as_f64).is_some_and(|n| Some(n) != plan.points_before) {
+        crate::routes::assignments::api_crud::points_changed_on_destroy(
+            call, plan.course_id, plan.asg_id, plan.points_before, now,
+        ).await.map_err(Fallback::after_write)?;
+    }
     if let Some(dates) = &plan.dates {
         use crate::routes::assignments::micros;
         canvas_db::assignments_store::update_assignment_dates_only(
@@ -1890,63 +1898,58 @@ pub(crate) async fn finish_graded_remove(
 
 // ---- UpdateDiscussionTopic ungraded overrides ----
 
-/// `update_ungraded_discussion(topic, overrides)` through the ported date
-/// details update; returns the overrides as they were, for their versions.
+/// DiscussionBase#update_ungraded_discussion runs after the topic save.
+/// The date-details writer already writes AssignmentOverride versions.
 pub(super) async fn apply_ungraded_overrides(
     req: &GqlRequest,
     course_id: i64,
     topic_id: i64,
     overrides: &[Value],
-) -> Result<Vec<(i64, Option<NaiveDateTime>)>, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let before = canvas_db::assignment_versions::topic_override_stamps(pool, topic_id).await.map_err(db_err)?;
-    let list = overrides.iter().map(override_params).collect();
-    let mut params = Map::new();
-    params.insert("assignment_overrides".into(), Value::Array(list));
-    let call = crate::api::Call {
-        ctx: req.call.ctx.clone(),
-        params: crate::api::Params::from_query("").with_json(params),
-        enc: crate::api::Encoding::default(),
-        origin: req.call.origin.clone(),
-    };
-    let resp = crate::routes::assignments::update_discussion_overrides(call, course_id, topic_id).await?;
-    if !resp.status().is_success() {
-        // write-safety: a refused update wrote nothing
-        return Err(Fallback("graphql: UpdateDiscussionTopic ungraded overrides refused"));
-    }
-    Ok(before)
+) -> Result<Option<axum::response::Response>, Fallback> {
+    let call = overrides_call(req, overrides)?;
+    let response = crate::routes::assignments::update_discussion_overrides(call, course_id, topic_id).await?;
+    override_error(req, response).await
 }
 
-/// The versions of the topic overrides the update saved.
-pub(super) async fn version_ungraded_overrides(
-    req: &GqlRequest,
-    topic_id: i64,
-    before: &[(i64, Option<NaiveDateTime>)],
-    now: NaiveDateTime,
-) -> Result<(), Fallback> {
-    use canvas_db::assignment_versions as av;
-    let pool = req.call.ctx.app.db.default_pool();
-    for (id, stamp) in av::topic_override_stamps(pool, topic_id).await.map_err(db_err)? {
-        let prev = before.iter().find(|(pid, _)| *pid == id);
-        if prev.is_some_and(|(_, s)| *s == stamp) {
-            continue;
-        }
-        let attrs = av::load_override_attrs(pool, id)
-            .await
-            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic override version"))?;
-        let body = if prev.is_none() {
-            attrs.new_record_version_yaml()
-        } else {
-            // `destroy`'s save of a topic's override
-            attrs.version_yaml(&["discussion_topic_id", "workflow_state"])
-        };
-        let mut tx = pool.begin().await.map_err(db_err)?;
-        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now)
-            .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+// write-safety: validate_only returns before the first date or override write.
+pub(super) async fn validate_ungraded_overrides(
+    req: &GqlRequest, course_id: i64, topic_id: i64, overrides: &[Value],
+) -> Result<Option<axum::response::Response>, Fallback> {
+    let call = overrides_call(req, overrides)?;
+    let response = crate::routes::assignments::validate_discussion_overrides(call, course_id, topic_id).await?;
+    override_error(req, response).await
+}
+
+async fn override_error(
+    req: &GqlRequest, response: axum::response::Response,
+) -> Result<Option<axum::response::Response>, Fallback> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(None);
     }
-    Ok(())
+    if status != axum::http::StatusCode::UNPROCESSABLE_ENTITY {
+        return Ok(Some(response));
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.map_err(Fallback::after_write)?;
+    let body: Value = serde_json::from_slice(&bytes).map_err(Fallback::after_write)?;
+    let mut errors = Vec::new();
+    match &body["errors"] {
+        Value::Array(list) => {
+            for entry in list {
+                let message = entry.get("message").unwrap_or(entry);
+                errors.push(json!({"field": null, "message": message, "error_code": message}));
+            }
+        }
+        Value::Object(map) => {
+            for (key, entries) in map {
+                for error in entries.as_array().into_iter().flatten() {
+                    errors.push(json!({"field": key, "message": error["message"], "error_code": error["type"]}));
+                }
+            }
+        }
+        _ => return Ok(Some(req.call.error(ApiError::Json(status, body)))),
+    }
+    Ok(Some(req.call.error(ApiError::Json(status, json!({"errors": errors})))))
 }
 
 /// A Call carrying `assignment_overrides` shaped like the date details API's.

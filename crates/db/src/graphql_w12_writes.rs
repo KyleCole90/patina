@@ -578,6 +578,7 @@ pub async fn topic_update_guards(pool: &PgPool, topic_id: i64) -> Result<TopicUp
 }
 
 pub struct TopicUpdate<'a> {
+    pub sections: Option<&'a [i64]>,
     pub id: i64,
     pub title: &'a str,
     pub message: Option<&'a str>,
@@ -618,7 +619,7 @@ pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, context_type: &str
            sort_order = $12, sort_order_locked = $13, todo_date = $14, delayed_post_at = $15, \
            lock_at = $16, locked = $17, workflow_state = $18, last_reply_at = $19, edited_at = $20, \
            editor_id = $21, updated_at = $22, unlock_at = $23, anonymous_state = $24, only_visible_to_overrides = $25, \
-           posted_at = $26 \
+           posted_at = $26, is_section_specific = COALESCE($27, is_section_specific) \
          WHERE id = $1",
     )
     .bind(u.id)
@@ -647,8 +648,12 @@ pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, context_type: &str
     .bind(u.anonymous_state)
     .bind(u.only_visible_to_overrides)
     .bind(u.posted_at)
+    .bind(u.sections.map(|ids| !ids.is_empty()))
     .execute(&mut *tx)
     .await?;
+    if let Some(ids) = u.sections {
+        crate::discussions_store::replace_topic_sections(&mut tx, u.id, ids, u.now).await?;
+    }
     let touch = if context_type == "Group" {
         "UPDATE groups SET updated_at = $2 WHERE id = $1"
     } else {
@@ -1061,26 +1066,16 @@ pub async fn missing_topic_group_constraint(pool: &PgPool, category_id: i64) -> 
     .await
 }
 
-/// A course group category's active groups, by id (`category.groups.active.order(:id)`);
-/// `None` when the category isn't the course's or is deleted.
-pub async fn course_category_groups(pool: &PgPool, course_id: i64, category_id: i64) -> Result<Option<Vec<(i64, String)>>, Error> {
-    let ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM group_categories WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND deleted_at IS NULL)",
-    )
-    .bind(category_id)
-    .bind(course_id)
-    .fetch_one(pool)
-    .await?;
-    if !ok {
-        return Ok(None);
-    }
+/// DiscussionTopic#refresh_subtopics follows belongs_to :group_category
+/// directly, including soft-deleted categories. Only the groups are scoped.
+pub async fn topic_category_groups(pool: &PgPool, category_id: i64) -> Result<Vec<(i64, String)>, Error> {
     let groups = sqlx::query_as(
         "SELECT id, COALESCE(name, '') FROM groups WHERE group_category_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(category_id)
     .fetch_all(pool)
     .await?;
-    Ok(Some(groups))
+    Ok(groups)
 }
 
 /// The topic's `group_category_id` (with `subtopics_refreshed_at ||= Jan 1 2000`).
@@ -1229,4 +1224,44 @@ pub async fn copy_topic_attachment_associations(pool: &PgPool, root_id: i64, chi
     .execute(pool)
     .await
     .map(drop)
+}
+
+/// AccessibilityResourceScan.for_resource(topic).destroy_all, including dependent issues.
+pub async fn clear_topic_scans(pool: &PgPool, id: i64, announcement: bool) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM accessibility_resource_scans
+         WHERE CASE WHEN $2 THEN announcement_id ELSE discussion_topic_id END = $1 FOR UPDATE",
+    ).bind(id).bind(announcement).fetch_all(&mut *tx).await?;
+    sqlx::query("DELETE FROM accessibility_issues WHERE accessibility_resource_scan_id = ANY($1)")
+        .bind(&ids).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM accessibility_resource_scans WHERE id = ANY($1)")
+        .bind(&ids).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+/// UpdateAssignment saves the changes even after unlinking and destroying
+/// the assignment. The version written afterwards sees the new attributes.
+pub async fn removed_assignment_grading(
+    pool: &PgPool, id: i64, points: Option<f64>, grading: Option<&str>,
+    important: Option<bool>, sis: Option<bool>,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET points_possible = COALESCE($2, points_possible),
+         grading_type = COALESCE($3, grading_type), important_dates = COALESCE($4, important_dates),
+         post_to_sis = COALESCE($5, post_to_sis) WHERE id = $1 AND workflow_state = 'deleted'",
+    )
+    .bind(id).bind(points).bind(grading).bind(important).bind(sis)
+    .execute(pool).await?;
+    Ok(())
+}
+
+/// Rails' deleted asset callback drops the parent item after regenerating
+/// the recipients. The instance cleanup is separate from that callback.
+pub async fn discard_deleted_topic_stream(pool: &PgPool, topic_id: i64) -> Result<(), Error> {
+    sqlx::query("DELETE FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1")
+        .bind(topic_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
