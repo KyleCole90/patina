@@ -2563,6 +2563,7 @@ pub async fn soft_delete_topic_after_stream_update(
     let sql = format!(
         "UPDATE discussion_topics \
          SET workflow_state = 'deleted', deleted_at = $1, updated_at = $1, \
+             old_assignment_id = COALESCE(assignment_id, old_assignment_id), \
              edited_at = CASE WHEN type = 'Announcement' AND title IS NULL THEN $1 ELSE edited_at END, \
              title = CASE WHEN type = 'Announcement' THEN COALESCE(title, 'No Title') ELSE title END \
          WHERE id = $2 RETURNING {TOPIC_COLS}"

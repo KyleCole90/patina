@@ -2828,67 +2828,43 @@ impl QuizTagsDestroy {
 }
 
 pub(super) struct AssignmentDestroy {
-    id: i64,
-    group: Option<i64>,
-    tags: QuizTagsDestroy,
-    rubric: Option<crate::routes::outcomes_rubrics::rubrics_writes::AssociationDestroy>,
+    assignment: canvas_db::assignments_store::AssignmentWriteMeta,
+    cascade: crate::routes::assignments::DestroyPlan,
 }
 
-/// Assignment#destroy calls the rubric and module callbacks after the quiz
-/// has been saved. Check their prerequisites before deleting either record.
+/// Resolve the assignment callbacks before deleting either record.
 pub(super) async fn plan_assignment_destroy(
-    call: &Call, course: i64, quiz_id: i64, assignment: Option<(i64, Option<i64>)>,
-) -> Result<Option<AssignmentDestroy>, Fallback> {
-    use canvas_db::outcomes_rubrics_writes as writes;
-    use crate::routes::outcomes_rubrics::rubrics_writes::AssociationDestroy;
-    let Some((id, group)) = assignment else {return Ok(None)};
-    let pool = call.ctx.app.db.default_pool();
-    if canvas_db::assignments_store::assignment_has_other_links(pool, id, quiz_id, false).await? {
-        return Err(Fallback("quiz assignment owns other submission types"));
-    }
-    let tags = QuizTagsDestroy::plan_for(call,course,"Assignment",id).await?;
-    let mut rubric = None;
-    if let Some(link) = canvas_db::rubric_assessments_extra::assignment_grading_rubric_association(pool,id)
-        .await?.filter(|r| r.workflow_state == "active") {
-        let assoc = writes::find_rubric_association_in_context(pool,&link.context_type,link.context_id,link.id)
-            .await?.ok_or(Fallback::NOT_FOUND)?;
-        let row = writes::find_rubric_full(pool,assoc.rubric_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        rubric = Some(AssociationDestroy::prepare(pool,&assoc,&row).await?);
-    }
-    canvas_db::assignment_versions::load_attrs(pool, id).await?;
-    Ok(Some(AssignmentDestroy { id, group, tags, rubric }))
-}
-
-/// `Quizzes::Quiz#destroy`'s `assignment.destroy`, after the quiz's save.
-/// Its score recompute runs outside the request's other saves, so the
-/// inline statistics see the recomputed scores.
-pub(super) async fn destroy_quiz_assignment(
     call: &Call,
     course_id: i64,
-    root_account_id: i64,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<Option<AssignmentDestroy>, Fallback> {
+    let Some(id) = assignment_id else { return Ok(None) };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(assignment) = canvas_db::assignments_store::find_active_assignment_meta(pool, course_id, id).await? else {
+        return Ok(None);
+    };
+    let cascade = crate::routes::assignments::DestroyPlan::for_quiz(call, course_id, &assignment, quiz_id).await?;
+    canvas_db::assignment_versions::load_attrs(pool, id).await?;
+    Ok(Some(AssignmentDestroy { assignment, cascade }))
+}
+
+/// Quiz#destroy saves the quiz first. Its inline statistics see the
+/// recomputed scores after the assignment's save.
+pub(super) async fn destroy_quiz_assignment(
+    call: &Call,
+    course: &Course,
     plan: AssignmentDestroy,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_db::assignments_store as adb;
     let pool = call.ctx.app.db.default_pool();
-    let AssignmentDestroy { id: aid, group: group_id, tags, rubric } = plan;
-    tags.run(call,now).await.map_err(Fallback::after_write)?;
-    if let Some(rubric) = rubric {
-        rubric.apply(call,root_account_id).await.map_err(Fallback::after_write)?;
-    }
-    adb::destroy_assignment_conditional_release(pool, aid, now).await.map_err(Fallback::after_write)?;
-    adb::destroy_assignment_extra_cascades(pool, aid, now).await.map_err(Fallback::after_write)?;
-    crate::routes::assignments::api_crud::destroy_assignment_saves(
-        call,
-        course_id,
-        root_account_id,
-        aid,
-        group_id,
-        super::index_page::QUIZ_ASSIGNMENT_VERSION_LEAD,
-        now,
-    )
-    .await
-    .map_err(Fallback::after_write)?;
+    let course_id = course.id;
+    let AssignmentDestroy { assignment, cascade } = plan;
+    let lead = super::index_page::QUIZ_ASSIGNMENT_VERSION_LEAD;
+    cascade.apply(call, course, &assignment, assignment.id, Some(lead), true, now)
+        .await
+        .map_err(Fallback::after_write)?;
     if call.ctx.app.test_mode && adb::course_has_student_enrollments(pool, course_id).await.map_err(Fallback::after_write)? {
         canvas_db::score_statistics::update(pool, course_id, now).await.map_err(Fallback::after_write)?;
     }

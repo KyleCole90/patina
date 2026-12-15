@@ -2417,8 +2417,7 @@ pub async fn account_assoc_destroy(
     api::serve_json(app, req, move |call| assoc_destroy(call, ScopeKind::Account, aid, id)).await
 }
 
-/// Shared callbacks for an explicit rubric removal and the implicit removal
-/// inside Assignment#destroy. Resolve all policy-dependent work before saving.
+/// Explicit rubric removal runs the assignment update as a separate save.
 pub(crate) struct AssociationDestroy {
     assoc_id: i64,
     rubric_id: i64,
@@ -2432,24 +2431,6 @@ pub(crate) struct AssociationDestroy {
 }
 
 impl AssociationDestroy {
-    /// For Assignment#destroy (quiz deletion). Rails folds the rubric's
-    /// points into the assignment's own destroy save there (one version,
-    /// no submission touch), which that caller doesn't model yet.
-    pub(crate) async fn prepare(
-        pool: &canvas_db::PgPool,
-        assoc: &writes::RubricAssociationFullRow,
-        rubric: &writes::RubricFullRow,
-    ) -> Result<Self, Fallback> {
-        let plan = Self::plan(pool, assoc, rubric).await?;
-        if plan.points.is_some() {
-            return Err(Fallback("rubric_association destroy updates assignment points"));
-        }
-        if !plan.replaced.is_empty() {
-            return Err(Fallback("rubric_association destroy assert_uniqueness"));
-        }
-        Ok(plan)
-    }
-
     /// `RubricAssociation#destroy`'s callbacks, resolved before the save.
     pub(crate) async fn plan(
         pool: &canvas_db::PgPool,

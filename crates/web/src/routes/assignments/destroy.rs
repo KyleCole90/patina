@@ -146,6 +146,28 @@ impl DestroyPlan {
         asg_id: i64,
         deleted_topic: Option<i64>,
     ) -> Result<Self, Fallback> {
+        Self::plan_cascade(call, course_id, existing, asg_id, deleted_topic, None).await
+    }
+
+    /// Quiz#destroy saves the deleted quiz before calling assignment.destroy.
+    /// Plan against that future state so the cascade skips the same quiz.
+    pub(crate) async fn for_quiz(
+        call: &Call,
+        course_id: i64,
+        existing: &store::AssignmentWriteMeta,
+        quiz_id: i64,
+    ) -> Result<Self, Fallback> {
+        Self::plan_cascade(call, course_id, existing, existing.id, None, Some(quiz_id)).await
+    }
+
+    async fn plan_cascade(
+        call: &Call,
+        course_id: i64,
+        existing: &store::AssignmentWriteMeta,
+        asg_id: i64,
+        deleted_topic: Option<i64>,
+        deleting_quiz: Option<i64>,
+    ) -> Result<Self, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     // a checkpointed topic's parent: `before_soft_delete` destroys the sub-assignments
     let checkpoints = match existing.has_sub_assignments {
@@ -164,7 +186,7 @@ impl DestroyPlan {
         Some(_) => None,
         None => match match deleted_topic {
             Some(_) => canvas_db::discussions_store::graded_topic_assignment_submittable(pool, asg_id).await?,
-            None => store::assignment_destroy_submittable(pool, asg_id).await?,
+            None => store::assignment_destroy_submittable(pool, asg_id, deleting_quiz).await?,
         } {
             store::DestroySubmittable::None => None,
             store::DestroySubmittable::Topic(id) => {

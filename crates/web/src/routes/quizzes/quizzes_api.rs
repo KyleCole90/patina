@@ -1892,14 +1892,7 @@ async fn destroy_action(
     }
 
     let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
-    // `for_assignment? && !assignment.deleted?`: (id, assignment group)
-    let mut live_asg = None;
-    if let Some(aid) = quiz.assignment_id {
-        live_asg = canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid)
-            .await?
-            .map(|a| (a.id, a.assignment_group_id));
-    }
-    let assignment = super::common::plan_assignment_destroy(&call, course.id, quiz.id, live_asg).await?;
+    let assignment = super::common::plan_assignment_destroy(&call, course.id, quiz.id, quiz.assignment_id).await?;
     let tags = super::common::QuizTagsDestroy::plan(&call, course.id, quiz.id).await?;
 
     let now = call.ctx.clock.now_naive();
@@ -1918,7 +1911,7 @@ async fn destroy_action(
     .await?;
     if let Some(plan) = assignment {
         // `Quizzes::Quiz#destroy` -> `assignment.destroy`
-        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, plan, now).await?;
+        super::common::destroy_quiz_assignment(&call, &course, plan, now).await?;
     }
     quiz.workflow_state = "deleted".into();
     quiz.deleted_at = Some(now);

@@ -735,26 +735,18 @@ pub async fn assignment_has_links_besides_quiz(
     assignment_id: i64,
     quiz_id: i64,
 ) -> Result<bool, sqlx::Error> {
-    assignment_has_other_links(pool, assignment_id, quiz_id, true).await
-}
-
-/// The quiz controller plans ContentTag.delete_for separately.
-pub async fn assignment_has_other_links(
-    pool: &PgPool, assignment_id: i64, quiz_id: i64, include_tags: bool,
-) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT ( \
            EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
-           OR $3 AND EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
-           OR $3 AND EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
          )",
     )
     .bind(assignment_id)
     .bind(quiz_id)
-    .bind(include_tags)
     .fetch_one(pool)
     .await
 }
@@ -6313,7 +6305,11 @@ pub enum DestroySubmittable {
 /// `each_submission_type { |s| s.destroy if s && !s.deleted? }` for an
 /// assignment's `discussion_topic` (first root topic by `created_at`) and
 /// `quiz` (`has_one`, no order). Content tags are destroyed separately.
-pub async fn assignment_destroy_submittable(pool: &PgPool, assignment_id: i64) -> Result<DestroySubmittable, sqlx::Error> {
+pub async fn assignment_destroy_submittable(
+    pool: &PgPool,
+    assignment_id: i64,
+    deleting_quiz: Option<i64>,
+) -> Result<DestroySubmittable, sqlx::Error> {
     let topic: Option<(i64, String, Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT id, workflow_state, type, attachment_id FROM public.discussion_topics \
          WHERE assignment_id = $1 AND root_topic_id IS NULL ORDER BY created_at LIMIT 1",
@@ -6322,8 +6318,9 @@ pub async fn assignment_destroy_submittable(pool: &PgPool, assignment_id: i64) -
     .fetch_optional(pool)
     .await?;
     let quizzes: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, workflow_state FROM public.quizzes WHERE assignment_id = $1")
+        sqlx::query_as("SELECT id, workflow_state FROM public.quizzes WHERE assignment_id = $1 AND id IS DISTINCT FROM $2")
             .bind(assignment_id)
+            .bind(deleting_quiz)
             .fetch_all(pool)
             .await?;
     let topic = topic.filter(|t| t.1 != "deleted");

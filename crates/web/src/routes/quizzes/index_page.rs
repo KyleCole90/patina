@@ -10,7 +10,6 @@ use chrono::NaiveDateTime;
 use axum::response::{IntoResponse, Response};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store as penv;
-use canvas_db::assignments_store as adb;
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow, QuizRow};
 use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::facts::Settings;
@@ -766,11 +765,17 @@ pub async fn quizzes_web_destroy(
     let wants_json = req.uri().path().ends_with(".json") || super::classic_writes::wants_json(
         req.headers().get("accept").and_then(|v| v.to_str().ok()), xhr,
     );
-    let res = api::serve_json(app, req, move |call| {
+    let mut login_redirected = false;
+    let res = api::serve_json(app, req, |call| {
+        login_redirected = call.ctx.login.is_none();
         quizzes_web_destroy_action(call, course_id, quiz_id, lang, wants_json)
     })
     .await;
-    crate::routes::auth::login_redirect::cache_buster(xhr, res)
+    if login_redirected {
+        login_redirect::halted_before_cache_buster(res)
+    } else {
+        login_redirect::cache_buster(xhr, res)
+    }
 }
 
 pub(super) const QUIZ_ASSIGNMENT_VERSION_LEAD: &[&str] = &[
@@ -789,8 +794,8 @@ pub(super) async fn quizzes_web_destroy_action(
     lang: Option<String>,
     wants_json: bool,
 ) -> Outcome {
-    if let Some(resp) = require_user(&call)? {
-        return Ok(resp);
+    if require_user(&call)?.is_some() {
+        return Err(Fallback::UNAUTHORIZED);
     }
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw_course_id).await? {
@@ -811,7 +816,9 @@ pub(super) async fn quizzes_web_destroy_action(
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.delete {
-        return Ok(unauthorized(&call));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(
+            "Course", course.id, Some("quizzes"),
+        )));
     }
     if crate::master_courses::is_editing_restricted(
         pool,
@@ -821,16 +828,11 @@ pub(super) async fn quizzes_web_destroy_action(
     )
     .await?
     {
-        return Ok(unauthorized(&call));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(
+            "Course", course.id, Some("quizzes"),
+        )));
     }
-    // `for_assignment? && !assignment.deleted?`: (id, assignment group)
-    let mut live_asg = None;
-    if let Some(aid) = quiz.assignment_id {
-        live_asg = adb::find_active_assignment_meta(pool, course.id, aid)
-            .await?
-            .map(|a| (a.id, a.assignment_group_id));
-    }
-    let assignment = super::common::plan_assignment_destroy(&call, course.id, quiz.id, live_asg).await?;
+    let assignment = super::common::plan_assignment_destroy(&call, course.id, quiz.id, quiz.assignment_id).await?;
     let tags = super::common::QuizTagsDestroy::plan(&call, course.id, quiz.id).await?;
 
     let now = call.ctx.clock.now_naive();
@@ -849,7 +851,7 @@ pub(super) async fn quizzes_web_destroy_action(
     .await?;
     if let Some(plan) = assignment {
         // `Quizzes::Quiz#destroy` -> `assignment.destroy`
-        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, plan, now).await?;
+        super::common::destroy_quiz_assignment(&call, &course, plan, now).await?;
     }
     if wants_json {
         // `render json: @quiz`: the destroy's writes lead, then the columns
