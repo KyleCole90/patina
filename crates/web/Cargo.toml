@@ -5,6 +5,21 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+canvas-web-core = { path = "../web-core" }
+canvas-web-accounts = { path = "../web-accounts" }
+canvas-web-assignments = { path = "../web-assignments" }
+canvas-web-auth = { path = "../web-auth" }
+canvas-web-courses = { path = "../web-courses" }
+canvas-web-discussions = { path = "../web-discussions" }
+canvas-web-files = { path = "../web-files" }
+canvas-web-grading = { path = "../web-grading" }
+canvas-web-graphql = { path = "../web-graphql" }
+canvas-web-groups = { path = "../web-groups" }
+canvas-web-lti = { path = "../web-lti" }
+canvas-web-modules = { path = "../web-modules" }
+canvas-web-quizzes = { path = "../web-quizzes" }
+canvas-web-submissions = { path = "../web-submissions" }
+canvas-web-users = { path = "../web-users" }
 async-graphql-parser = "7"
 async-graphql-value = "7"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }

@@ -9,6 +9,10 @@
 # Every build appends its queue wait, build time and exit to
 # $dir/timing.log, so waits and build times are measured, not guessed.
 n=${CARGO_SLOTS:-4}
+# canvas-web is split into ~16 crates that build in parallel: at cargo's
+# default jobs (32) one cold build peaked at 36 GB, at 8 jobs 22 GB (857s
+# instead of 584s), so 4 slots stay under the box's 128 GB.
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
 dir=/scratch/cargo/slots
 q=$dir/queue
 mkdir -p "$q"

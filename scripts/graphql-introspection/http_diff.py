@@ -7,7 +7,7 @@ import json, os, sys, urllib.request, urllib.error
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, admin, student = sys.argv[1:5]
-doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../crates/web/src/routes/graphql/introspection/query.graphql")).read()
+doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../crates/web-graphql/src/routes/graphql/introspection/query.graphql")).read()
 
 
 def post(base, pid, query):

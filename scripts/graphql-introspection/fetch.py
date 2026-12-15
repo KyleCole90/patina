@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """POST GraphiQL's IntrospectionQuery the way GraphiQL sends it (no
 operationName, no variables) and print the raw response body. The document
-is crates/web/src/routes/graphql/introspection/query.graphql.
+is crates/web-graphql/src/routes/graphql/introspection/query.graphql.
 Usage: fetch.py BASE_URL [PSEUDONYM_ID]"""
 import json, os, sys, urllib.request
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 base = sys.argv[1].rstrip("/")
-doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../crates/web/src/routes/graphql/introspection/query.graphql")).read()
+doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../crates/web-graphql/src/routes/graphql/introspection/query.graphql")).read()
 h = {"Host": "www.example.com", "Content-Type": "application/json", "Accept": "application/json",
      "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Forgery": "0"}
 if len(sys.argv) > 2:

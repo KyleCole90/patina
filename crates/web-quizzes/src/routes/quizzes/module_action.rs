@@ -1,0 +1,174 @@
+//! `Quizzes::Quiz#context_module_action`: each module item for the quiz (or
+//! its assignment) runs `ContextModule#update_for`, which evaluates the
+//! user's progression and records the completion requirement the action meets
+//! (`ContextModuleProgression#update_requirement_met!`).
+
+pub use canvas_web_core::routes::quizzes::module_action::*;
+use canvas_db::modules_rows::{self as mdb, RequirementMet};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use chrono::NaiveDateTime;
+
+use canvas_policy::ids::AccountId;
+
+use crate::api::Fallback;
+use crate::ctx::Ctx;
+use crate::routes::modules::{ModPerm, progression};
+
+/// `ModPerm::load` for a page or API context (the course, the user, these modules).
+async fn load_perm<'a>(
+    ctx: &'a Ctx,
+    course_id: i64,
+    user_id: i64,
+    module_ids: &[i64],
+    tag_ids: &[i64],
+) -> Result<ModPerm<'a>, Fallback> {
+    let app = &ctx.app;
+    let pool = app.db.default_pool();
+    let site_admin = crate::site_admin::id(ctx).await?;
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        courses: vec![CourseId(course_id)],
+        accounts: vec![AccountId(site_admin), AccountId(ctx.domain_root_account.id)],
+        ..Default::default()
+    };
+    let mut facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+    canvas_policy::modules_facts::load_into(pool, &mut facts, module_ids, tag_ids).await?;
+    Ok(ModPerm {
+        facts,
+        flags: crate::policy_flags::PolicyFlags::new(&app.flags),
+        env: canvas_flags::Env {
+            pool,
+            registry: &app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(ctx.domain_root_account.id),
+            local: app.test_mode,
+        },
+        now: ctx.clock.now_naive(),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Read,
+    Scored,
+    Submitted,
+}
+
+/// Loading the items for a progression update does not decide whether
+/// a user can start an attempt. Eligibility uses `load_with_lock`.
+pub(super) async fn load_tags(
+    pool: &canvas_db::PgPool,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<QuizModuleTags, Fallback> {
+    let tags = canvas_db::quizzes_store::quiz_module_tags(pool, quiz_id, assignment_id).await?;
+    Ok(QuizModuleTags { tags })
+}
+
+/// `quiz.context_module_action(user, action, points)` for every module item.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run(
+    ctx: &Ctx,
+    tags: &QuizModuleTags,
+    course_id: i64,
+    assignment_id: Option<i64>,
+    user_id: i64,
+    action: Action,
+    points: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let pool = ctx.app.db.default_pool();
+    let course = mdb::find_course(pool, course_id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let module_ids: Vec<i64> = mdb::uniq_i64(tags.tags.iter().map(|t| t.1).collect::<Vec<i64>>());
+    let tag_ids: Vec<i64> = tags.tags.iter().map(|t| t.0).collect();
+    let mut perm = load_perm(ctx, course_id, user_id, &module_ids, &tag_ids).await?;
+    // `return nil unless context.grants_right?(user, :participate_as_student)`
+    let participates = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(user_id)), "participate_as_student"))
+        .await?;
+    if !participates {
+        return Ok(());
+    }
+    let (muted, points_possible) = match assignment_id {
+        Some(aid) => canvas_db::quizzes_store::assignment_muted_points(pool, aid).await?,
+        None => (false, None),
+    };
+    let modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
+    for &(tag_id, module_id) in &tags.tags {
+        let Some(cm) = modules.iter().find(|m| m.id == module_id) else {
+            continue;
+        };
+        let Some(prog) = progression::evaluate_for(pool, &mut perm, &course, cm, user_id, now).await?
+        else {
+            continue;
+        };
+        if prog.workflow_state == "locked" {
+            continue;
+        }
+        // `completion_requirement_for(action, tag)`
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
+        let Some(req) = reqs.iter().find(|r| {
+            r.id == tag_id
+                && match r.kind.as_str() {
+                    "must_view" => action == Action::Read,
+                    "must_submit" | "min_score" | "min_percentage" => {
+                        matches!(action, Action::Scored | Action::Submitted)
+                    }
+                    _ => false,
+                }
+        }) else {
+            continue;
+        };
+        let met = match req.kind.as_str() {
+            "must_submit" => false,
+            "min_score" => {
+                points.is_some_and(|p| p >= req.min_score.unwrap_or(0.0)) && !muted
+            }
+            "min_percentage" => match points_possible.filter(|pp| *pp > 0.0) {
+                Some(pp) => {
+                    points.is_some_and(|p| p / pp * 100.0 >= req.min_percentage.unwrap_or(0.0))
+                        && !muted
+                }
+                None => true,
+            },
+            _ => true,
+        };
+        let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
+        let as_met = RequirementMet {
+            id: req.id,
+            kind: req.kind.clone(),
+            min_score: req.min_score,
+            min_percentage: req.min_percentage,
+        };
+        let present = reqs_met.contains(&as_met);
+        let changed = if !met {
+            reqs_met.retain(|r| r != &as_met);
+            true
+        } else if !present {
+            reqs_met.push(as_met);
+            true
+        } else {
+            false
+        };
+        if !changed {
+            continue;
+        }
+        let saved = canvas_db::quizzes_store::save_progression_requirements_met(
+            pool,
+            prog.id,
+            &mdb::dump_requirements_met(&reqs_met),
+            now,
+        )
+        .await?;
+        mdb::touch_user(pool, user_id, now).await?;
+        // `delay_if_production.evaluate!` runs inline outside production
+        progression::evaluate_existing(pool, &mut perm, &course, cm, saved, now).await?;
+    }
+    Ok(())
+}

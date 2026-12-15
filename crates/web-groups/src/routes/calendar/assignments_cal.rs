@@ -1,0 +1,1209 @@
+//! Assignment & SubAssignment calendar events (`type=assignment`, `type=sub_assignment`,
+//! and `GET /api/v1/calendar_events/assignment_:id`) using `canvas-serializers`.
+
+pub use canvas_web_core::routes::calendar::assignments_cal::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use axum::http::StatusCode;
+use canvas_db::calendar_rows::{
+    self as cdb, CalendarAssignmentQuery, CalendarAssignmentStub, CourseCalRow, DateFilter,
+};
+use canvas_db::serializer_assignment_rows as adb;
+use canvas_flags::{Env, Target};
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::View;
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+use super::tz::CalTz;
+use super::{CalPerm, ContextRef, Outcome, get_user_course_nicknames, needs_api_user_content, invalid_page, param_strings, parse_id, unauthorized};
+use crate::api::{self, ApiError, Call, Fallback, Page};
+
+async fn account_flag(env: &Env<'_>, account_id: i64, flag: &str) -> Result<bool, Fallback> {
+    let target = Target::account(env, account_id).await?;
+    Ok(env.feature_enabled(&target, flag).await?)
+}
+
+async fn course_flag(env: &Env<'_>, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+    let Some(target) =
+        Target::load(env, canvas_db::feature_flags::ContextRef::Course(course_id)).await?
+    else {
+        return Ok(false);
+    };
+    Ok(env.feature_enabled(&target, flag).await?)
+}
+
+/// One expanded assignment calendar event (either base assignment or an overridden copy).
+struct ExpandedAssignment {
+    base_id: i64,
+    effective: adb::Assignment,
+    applied_overrides: Vec<adb::AssignmentOverride>,
+    /// True when `overridden_for(user)` was applied (student), false for teacher/admin clones.
+    is_student_override: bool,
+}
+
+/// The stubs `assignment_scope(user)` selects for `selected_contexts`, with the
+/// courses they came from, or `None` when there are none.
+#[allow(clippy::too_many_arguments)]
+async fn visible_assignment_stubs(
+    call: &Call,
+    flag_env: &Env<'_>,
+    target_user_id: Option<i64>,
+    selected_contexts: &[ContextRef],
+    public_to_auth: bool,
+    date_filter: DateFilter,
+    important_dates: bool,
+    sub_assignment: bool,
+    submission_types: &[String],
+    exclude_submission_types: &[String],
+) -> Result<Option<(Vec<CalendarAssignmentStub>, Vec<CourseCalRow>)>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+    let course_ids: Vec<i64> = selected_contexts
+        .iter()
+        .filter_map(|c| match c {
+            ContextRef::Course(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+
+    if course_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let courses_vec = cdb::courses_by_ids(pool, &course_ids).await?;
+
+    // Determine which courses have `discussion_checkpoints` enabled (`applies_to: Account`).
+    let mut checkpoint_courses: Vec<i64> = Vec::new();
+    for c in &courses_vec {
+        if account_flag(flag_env, c.account_id, "discussion_checkpoints").await? {
+            checkpoint_courses.push(c.id);
+        }
+    }
+
+    let active_course_ids: Vec<i64> = if sub_assignment {
+        course_ids
+            .iter()
+            .copied()
+            .filter(|id| checkpoint_courses.contains(id))
+            .collect()
+    } else {
+        course_ids.clone()
+    };
+
+    if active_course_ids.is_empty() {
+        return Ok(None);
+    }
+
+    // Partition courses by `view_unpublished_items` permission for `target_user_id`.
+    let scope = GroupScope {
+        users: target_user_id.map(UserId).into_iter().collect(),
+        courses: active_course_ids.iter().copied().map(CourseId).collect(),
+        ..GroupScope::default()
+    };
+    let mut perm = CalPerm::load(call, &scope).await?;
+    let (view_unpublished, published_only): (Vec<i64>, Vec<i64>) = perm
+        .ask(|p| {
+            let mut vu = Vec::new();
+            let mut po = Vec::new();
+            for &cid in &active_course_ids {
+                let can_vu = p
+                    .facts
+                    .courses
+                    .get(&CourseId(cid))
+                    .is_some_and(|c| p.grants(c, target_user_id.map(UserId), "view_unpublished_items"));
+                if can_vu {
+                    vu.push(cid);
+                } else {
+                    po.push(cid);
+                }
+            }
+            (vu, po)
+        })
+        .await?;
+
+    let mut stubs = cdb::list_calendar_assignments(
+        pool,
+        &CalendarAssignmentQuery {
+            view_unpublished_courses: &view_unpublished,
+            published_only_courses: &published_only,
+            checkpoint_courses: &checkpoint_courses,
+            sub_assignment,
+            submission_types,
+            exclude_submission_types,
+            date_filter,
+            important_dates,
+        },
+    )
+    .await?;
+
+    if stubs.is_empty() {
+        return Ok(None);
+    }
+
+    // Differentiated assignments visibility filter (`assignment_context_scope` lines 1783-1807).
+    if !public_to_auth {
+        if let Some(uid) = target_user_id {
+            if !published_only.is_empty() {
+                let obs_rows = cdb::user_all_observer_enrollments(pool, uid).await?;
+                let mut student_ids: Vec<i64> = vec![uid];
+                let mut courses_to_not_filter: HashSet<i64> = HashSet::new();
+                for (cid, assoc) in obs_rows {
+                    if let Some(sid) = assoc {
+                        if !student_ids.contains(&sid) {
+                            student_ids.push(sid);
+                        }
+                    } else {
+                        courses_to_not_filter.insert(cid);
+                    }
+                }
+                let courses_to_filter: HashSet<i64> = published_only
+                    .iter()
+                    .copied()
+                    .filter(|cid| !courses_to_not_filter.contains(cid))
+                    .collect();
+
+                if !courses_to_filter.is_empty() {
+                    let check_ids: Vec<i64> = stubs
+                        .iter()
+                        .filter(|s| courses_to_filter.contains(&s.context_id))
+                        .map(|s| s.id)
+                        .collect();
+                    if !check_ids.is_empty() {
+                        let vis_need = AssignmentNeed {
+                            assignments: check_ids.clone(),
+                            users: student_ids.clone(),
+                            viewer: Some(uid),
+                            ..AssignmentNeed::default()
+                        };
+                        let vis_rows =
+                            AssignmentRows::load(pool, &vis_need, domain_root, now).await?;
+                        let (gscope, cw_scope) = vis_rows.policy_scopes(Some(uid), domain_root);
+                        let mut gscope = gscope;
+                        for &sid in &student_ids {
+                            if !gscope.users.contains(&UserId(sid)) {
+                                gscope.users.push(UserId(sid));
+                            }
+                        }
+                        let mut vperm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
+                        let enc_key = encryption_key(call)?.to_string();
+                        let jwt_key = jwt_encryption_key()?;
+                        let visible_set: HashSet<i64> = vperm
+                            .ask(|p| {
+                                let v = View {
+                                    p,
+                                    rows: &vis_rows.base,
+                                    viewer: Some(uid),
+                                    domain_root,
+                                    origin: &call.origin,
+                                };
+                                let av = AssignmentView {
+                                    view: &v,
+                                    rows: &vis_rows,
+                                    encryption_key: &enc_key,
+                                    jwt_key,
+                                };
+                                check_ids
+                                    .iter()
+                                    .copied()
+                                    .filter(|aid| {
+                                        vis_rows.assignments.get(aid).is_some_and(|a| {
+                                            // VisibilitySqlHelper joins student enrollments,
+                                            // including concluded but not inactive students.
+                                            use canvas_policy::facts::EnrollmentType;
+                                            p.facts.enrollments.iter().any(|e| {
+                                                e.course == CourseId(a.context_id)
+                                                    && student_ids.contains(&e.user.0)
+                                                    && matches!(e.kind, EnrollmentType::Student | EnrollmentType::StudentView)
+                                                    && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                                                    && av.assignment_visible_to_student(a, e.user.0, true)
+                                            })
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .await?;
+                        stubs.retain(|s| {
+                            !courses_to_filter.contains(&s.context_id)
+                                || visible_set.contains(&s.id)
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some((stubs, courses_vec)))
+}
+
+/// `CalendarEventsApiController#render_events_for_user` when `type` is `assignment` or `sub_assignment`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_assignment_events_for_user(
+    call: &Call,
+    target_user_id: Option<i64>,
+    selected_contexts: &[ContextRef],
+    public_to_auth: bool,
+    date_filter: DateFilter,
+    all_events: bool,
+    undated: bool,
+    start_date: Option<NaiveDateTime>,
+    end_date: Option<NaiveDateTime>,
+    important_dates: bool,
+    sub_assignment: bool,
+    tz: &CalTz,
+    errors: &Map<String, Value>,
+    base_url: &str,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    // Check `calendar_events_api_pagination_enhancements` feature flag (off by default).
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
+    let flag_env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: call.ctx.app.test_mode,
+    };
+    let pagination_enhancements =
+        account_flag(&flag_env, domain_root, "calendar_events_api_pagination_enhancements").await?;
+
+    let submission_types = param_strings(&call.params, "submission_types");
+    let exclude_submission_types = param_strings(&call.params, "exclude_submission_types");
+
+    let Some((mut stubs, courses_vec)) = visible_assignment_stubs(
+        call,
+        &flag_env,
+        target_user_id,
+        selected_contexts,
+        public_to_auth,
+        date_filter,
+        important_dates,
+        sub_assignment,
+        &submission_types,
+        &exclude_submission_types,
+    )
+    .await?
+    else {
+        return empty_paginated(call, base_url, errors);
+    };
+    let courses_map: HashMap<i64, CourseCalRow> =
+        courses_vec.iter().cloned().map(|c| (c.id, c)).collect();
+
+    // Standard mode: `Api.paginate(scope, self, route_url)` before `apply_assignment_overrides`.
+    // Enhanced pagination mode: cap at 1000 before overrides, then `Api.jsonapi_paginate` after.
+    let mut pre_link = String::new();
+    let page_stubs = if pagination_enhancements {
+        if stubs.len() > 1000 {
+            stubs.truncate(1000);
+        }
+        if !errors.is_empty() {
+            let res = call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": errors }),
+            ));
+            return Ok(res);
+        }
+        &stubs[..]
+    } else {
+        let Some(page) = Page::from_params(&call.params, stubs.len()) else {
+            return Ok(invalid_page(call));
+        };
+        pre_link = page.link_header(base_url, &call.params);
+        if !errors.is_empty() {
+            let res = call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": errors }),
+            ));
+            return Ok(api::with_link(res, &pre_link));
+        }
+        let slice = page.slice(&stubs);
+        if slice.is_empty() {
+            return Ok(api::with_link(call.json(Value::Array(vec![])), &pre_link));
+        }
+        slice
+    };
+
+    let includes = param_strings(&call.params, "include");
+    let excludes = param_strings(&call.params, "excludes");
+    let include_submission = includes.iter().any(|s| s == "submission");
+
+    // Collect assignment IDs (plus parent_assignment_ids for sub_assignments).
+    let page_ids: Vec<i64> = page_stubs.iter().map(|s| s.id).collect();
+    let mut load_asg_ids: BTreeSet<i64> = page_ids.iter().copied().collect();
+    if sub_assignment {
+        for s in page_stubs {
+            if let Some(pid) = s.parent_assignment_id {
+                load_asg_ids.insert(pid);
+            }
+        }
+    }
+
+    // Load user submissions for `mark_submitted_assignments` & `include[]=submission`.
+    let mut submitted_set: HashSet<i64> = HashSet::new();
+    let mut best_sub_by_asg: HashMap<i64, i64> = HashMap::new();
+    let mut sub_ids_to_load: Vec<i64> = Vec::new();
+    if let Some(uid) = target_user_id {
+        let subs = cdb::user_submissions_for_assignments(pool, uid, &page_ids).await?;
+        let mut by_asg: HashMap<i64, Vec<(i64, Option<NaiveDateTime>)>> = HashMap::new();
+        for (sid, aid, sat, stype) in subs {
+            if stype.is_some() {
+                submitted_set.insert(aid);
+            }
+            if include_submission {
+                by_asg.entry(aid).or_default().push((sid, sat));
+            }
+        }
+        if include_submission {
+            for (aid, list) in by_asg {
+                // Ruby: `subs.max_by(&:submitted_at)` raises ArgumentError when mixing nil and Time
+                if list.len() > 1
+                    && list.iter().any(|(_, sat)| sat.is_none())
+                    && list.iter().any(|(_, sat)| sat.is_some())
+                {
+                    return Err(Fallback::raised(
+                        "ArgumentError",
+                        "comparison of ActiveSupport::TimeWithZone with nil failed".into(),
+                    ));
+                }
+                if let Some(&(best_id, _)) = list.iter().max_by_key(|(_, sat)| *sat) {
+                    best_sub_by_asg.insert(aid, best_id);
+                    sub_ids_to_load.push(best_id);
+                }
+            }
+        }
+    }
+
+    // Check if any course has `peer_review_allocation_and_grading` enabled.
+    let mut pr_courses: HashSet<i64> = HashSet::new();
+    for c in &courses_vec {
+        if course_flag(&flag_env, c.id, "peer_review_allocation_and_grading").await? {
+            pr_courses.insert(c.id);
+        }
+    }
+
+    // Preload enrollment buckets for `apply_assignment_overrides` before loading AssignmentRows
+    // so observed students are included in `need.users` and `gscope.users`.
+    let page_course_ids: Vec<i64> = page_stubs
+        .iter()
+        .map(|s| s.context_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut student_courses: HashSet<i64> = HashSet::new();
+    let mut admin_courses: HashSet<i64> = HashSet::new();
+    let mut observer_courses: HashMap<i64, Vec<Option<i64>>> = HashMap::new();
+    let mut obs_student_ids: Vec<i64> = Vec::new();
+    if let Some(uid) = target_user_id {
+        for (cid, kind, assoc) in
+            cdb::precache_user_course_enrollments(pool, uid, &page_course_ids).await?
+        {
+            match kind.as_str() {
+                "ObserverEnrollment" => {
+                    if let Some(sid) = assoc {
+                        if !obs_student_ids.contains(&sid) {
+                            obs_student_ids.push(sid);
+                        }
+                    }
+                    observer_courses.entry(cid).or_default().push(assoc);
+                }
+                "StudentEnrollment" | "StudentViewEnrollment" => {
+                    student_courses.insert(cid);
+                }
+                _ => {
+                    admin_courses.insert(cid);
+                }
+            }
+        }
+    }
+
+    let need = AssignmentNeed {
+        assignments: load_asg_ids.into_iter().collect(),
+        users: obs_student_ids.clone(),
+        submissions: sub_ids_to_load,
+        viewer: target_user_id,
+        include_needs_grading: true,
+        include_peer_review: !pr_courses.is_empty(),
+        ..AssignmentNeed::default()
+    };
+    let mut rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+
+    // Course nicknames for target_user
+    let nicknames: HashMap<i64, String> = match target_user_id {
+        Some(uid) => match cdb::users_by_ids(pool, &[uid]).await?.pop() {
+            Some(u) => get_user_course_nicknames(pool, &u).await?,
+            None => HashMap::new(),
+        },
+        None => HashMap::new(),
+    };
+
+    let (mut gscope, cw_scope) = rows.policy_scopes(target_user_id, domain_root);
+    for &sid in &obs_student_ids {
+        if !gscope.users.contains(&UserId(sid)) {
+            gscope.users.push(UserId(sid));
+        }
+    }
+    let mut cw_perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    // Step 1: Expand overrides for each assignment on the page.
+    let mut expanded: Vec<ExpandedAssignment> = cw_perm
+        .ask(|p| {
+            expand_page_assignments(
+                page_stubs,
+                &rows,
+                p,
+                target_user_id,
+                &student_courses,
+                &admin_courses,
+                &observer_courses,
+                important_dates,
+                all_events,
+                undated,
+                start_date,
+                end_date,
+                tz,
+            )
+        })
+        .await??;
+
+    let link = if pagination_enhancements {
+        let Some(page) = Page::from_params(&call.params, expanded.len()) else {
+            return Ok(invalid_page(call));
+        };
+        let hdr = page.link_header(base_url, &call.params);
+        let start = (page.current.saturating_sub(1) as usize)
+            .saturating_mul(page.per_page as usize)
+            .min(expanded.len());
+        let end = start.saturating_add(page.per_page as usize).min(expanded.len());
+        expanded = expanded.into_iter().skip(start).take(end - start).collect();
+        hdr
+    } else {
+        pre_link
+    };
+
+    // Pre-rewrite HTML descriptions (`api_user_content`) for expanded items when not excluded.
+    let mut rewritten_descs: HashMap<i64, Result<String, Fallback>> = HashMap::new();
+    if !excludes.iter().any(|e| e == "description") {
+        let loc_prefix = if sub_assignment { "sub_assignment" } else { "assignment" };
+        for item in &expanded {
+            if rewritten_descs.contains_key(&item.effective.id) {
+                continue;
+            }
+            if let Some(desc) = item.effective.description.as_deref() {
+                if needs_api_user_content(call, desc) {
+                    let loc = format!("{loc_prefix}_{}", item.effective.id);
+                    let res = super::rewrite_api_user_content(
+                        call,
+                        desc,
+                        "Course",
+                        item.effective.context_id,
+                        Some(("courses", item.effective.context_id)),
+                        Some(&loc),
+                        target_user_id,
+                        false,
+                    )
+                    .await;
+                    rewritten_descs.insert(item.effective.id, res);
+                }
+            }
+        }
+    }
+
+    // Step 2: Render each expanded item by temporarily applying its overridden row into `rows.assignments`.
+    let mut rendered: Vec<Value> = Vec::with_capacity(expanded.len());
+    for item in expanded {
+        let orig_row = rows.assignments.get(&item.base_id).cloned();
+        rows.assignments.insert(item.base_id, item.effective.clone());
+
+        let sub_id = best_sub_by_asg.get(&item.base_id).copied();
+        let user_submitted = target_user_id.map(|_| submitted_set.contains(&item.base_id));
+        let course_row = courses_map.get(&item.effective.context_id);
+        let pr_flag = pr_courses.contains(&item.effective.context_id);
+
+        let val = cw_perm
+            .ask(|p| {
+                let v = View {
+                    p,
+                    rows: &rows.base,
+                    viewer: target_user_id,
+                    domain_root,
+                    origin: &call.origin,
+                };
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &rows,
+                    encryption_key: &enc_key,
+                    jwt_key,
+                };
+                if sub_assignment {
+                    build_sub_assignment_event_json(
+                        &av,
+                        &item.effective,
+                        &item.applied_overrides,
+                        course_row,
+                        &nicknames,
+                        sub_id,
+                        user_submitted,
+                        &excludes,
+                        &call.origin,
+                        Some(&rewritten_descs),
+                    )
+                } else {
+                    build_assignment_event_json(
+                        &av,
+                        &item.effective,
+                        &item.applied_overrides,
+                        course_row,
+                        &nicknames,
+                        sub_id,
+                        user_submitted,
+                        pr_flag,
+                        &excludes,
+                        &call.origin,
+                        Some(&rewritten_descs),
+                    )
+                }
+            })
+            .await??;
+
+        if let Some(orig) = orig_row {
+            rows.assignments.insert(item.base_id, orig);
+        }
+        rendered.push(val);
+    }
+
+    Ok(api::with_link(call.json(Value::Array(rendered)), &link))
+}
+
+/// `CalendarEventsApiController#show` for `id = "assignment_<id>"`.
+pub(crate) async fn show_assignment_event(
+    call: &Call,
+    raw_id: &str,
+    viewer_id: i64,
+    right: &'static str,
+) -> Outcome {
+    let rest = raw_id
+        .strip_prefix("assignment_")
+        .expect("callers match the assignment_ prefix");
+    let aid = parse_id(rest)?;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(stub) = cdb::calendar_assignment_by_id(pool, aid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if stub.parent_assignment_id.is_some() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let courses_vec = cdb::courses_by_ids(pool, &[stub.context_id]).await?;
+    let course_row = courses_vec.first();
+
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
+    let flag_env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: call.ctx.app.test_mode,
+    };
+    let pr_flag = match course_row {
+        Some(c) => course_flag(&flag_env, c.id, "peer_review_allocation_and_grading").await?,
+        None => false,
+    };
+
+    let need = AssignmentNeed {
+        assignments: vec![aid],
+        viewer: Some(viewer_id),
+        include_needs_grading: true,
+        include_peer_review: pr_flag,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let Some(asg) = rows.assignments.get(&aid) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let (gscope, cw_scope) = rows.policy_scopes(Some(viewer_id), domain_root);
+    let mut cw_perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
+    let allowed = cw_perm
+        .ask(|p| {
+            let Some(pa) = p.facts.coursework.assignments.get(&aid) else {
+                return false;
+            };
+            p.grants(pa, Some(UserId(viewer_id)), right)
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(call));
+    }
+
+    let nicknames: HashMap<i64, String> = match cdb::users_by_ids(pool, &[viewer_id]).await?.pop() {
+        Some(u) => get_user_course_nicknames(pool, &u).await?,
+        None => HashMap::new(),
+    };
+    let excludes = param_strings(&call.params, "excludes");
+    let enc_key = encryption_key(call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let mut rewritten_descs: HashMap<i64, Result<String, Fallback>> = HashMap::new();
+    if !excludes.iter().any(|e| e == "description") {
+        if let Some(desc) = asg.description.as_deref() {
+            if needs_api_user_content(call, desc) {
+                let loc = format!("assignment_{}", asg.id);
+                let res = super::rewrite_api_user_content(
+                    call,
+                    desc,
+                    "Course",
+                    asg.context_id,
+                    Some(("courses", asg.context_id)),
+                    Some(&loc),
+                    Some(viewer_id),
+                    false,
+                )
+                .await;
+                rewritten_descs.insert(asg.id, res);
+            }
+        }
+    }
+
+    let val = cw_perm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows.base,
+                viewer: Some(viewer_id),
+                domain_root,
+                origin: &call.origin,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            build_assignment_event_json(
+                &av,
+                asg,
+                &[],
+                course_row,
+                &nicknames,
+                None,
+                None,
+                pr_flag,
+                &excludes,
+                &call.origin,
+                Some(&rewritten_descs),
+            )
+        })
+        .await??;
+
+    Ok(call.json(val))
+}
+
+/// Expands `page_stubs` via `apply_assignment_overrides` (`CalendarEventsApiController#apply_assignment_overrides`).
+#[allow(clippy::too_many_arguments)]
+fn expand_page_assignments(
+    page_stubs: &[CalendarAssignmentStub],
+    rows: &AssignmentRows,
+    p: &Policy,
+    target_user_id: Option<i64>,
+    student_courses: &HashSet<i64>,
+    admin_courses: &HashSet<i64>,
+    observer_courses: &HashMap<i64, Vec<Option<i64>>>,
+    important_dates: bool,
+    all_events: bool,
+    undated: bool,
+    start_date: Option<NaiveDateTime>,
+    end_date: Option<NaiveDateTime>,
+    tz: &CalTz,
+) -> Result<Vec<ExpandedAssignment>, Fallback> {
+    let mut out = Vec::with_capacity(page_stubs.len());
+
+    for stub in page_stubs {
+        let Some(base) = rows.assignments.get(&stub.id) else {
+            continue;
+        };
+        let active_ovs: Vec<&adb::AssignmentOverride> = rows
+            .overrides
+            .iter()
+            .filter(|o| o.assignment_id == Some(base.id) && o.workflow_state == "active")
+            .collect();
+
+        if let Some(uid) = target_user_id {
+            if student_courses.contains(&base.context_id) {
+                // Student path: `assignment.overridden_for(user)` + `infer_all_day(Time.zone)`
+                let applied = calendar_overrides_for_user(base, &active_ovs, p, uid);
+                let mut eff = apply_overrides_to_assignment(base, &applied);
+                (eff.all_day, eff.all_day_date) = crate::routes::assignments::all_day_interpretation(
+                    eff.due_at.map(|due| tz.utc_to_local(due)),
+                    base.due_at.map(|due| tz.utc_to_local(due)),
+                    base.all_day,
+                    base.all_day_date,
+                );
+                if !(important_dates && eff.important_dates && eff.due_at.is_none()) {
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: eff,
+                        applied_overrides: applied.into_iter().cloned().collect(),
+                        is_student_override: true,
+                    });
+                }
+                continue;
+            }
+        }
+
+        // Non-student path (teacher / admin / observer / anonymous): `all_dates_visible_to(user)`
+        if let Some(obs_assocs) = observer_courses.get(&base.context_id) {
+            let obs_sids: Vec<i64> = obs_assocs.iter().flatten().copied().collect();
+            if !obs_sids.is_empty() && !admin_courses.contains(&base.context_id) {
+                // `DatesOverridable#observed_student_due_dates`: union of each observed student's
+                // `all_dates_visible_to(student)` (overrides + base if !only_visible_to_overrides && empty).
+                let mut seen_ov_ids: HashSet<i64> = HashSet::new();
+                let mut obs_ovs: Vec<&adb::AssignmentOverride> = Vec::new();
+                let mut show_base_for_obs = false;
+                for &sid in &obs_sids {
+                    let s_ovs = calendar_overrides_for_user(base, &active_ovs, p, sid);
+                    if s_ovs.is_empty() && !base.only_visible_to_overrides {
+                        show_base_for_obs = true;
+                    }
+                    for ov in s_ovs {
+                        if seen_ov_ids.insert(ov.id) {
+                            obs_ovs.push(ov);
+                        }
+                    }
+                }
+                if obs_ovs.is_empty() && !show_base_for_obs {
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: base.clone(),
+                        applied_overrides: vec![],
+                        is_student_override: false,
+                    });
+                    continue;
+                }
+                let mut produced = 0usize;
+                for ov in &obs_ovs {
+                    let eff = apply_overrides_to_assignment(base, &[*ov]);
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: eff,
+                        applied_overrides: vec![(*ov).clone()],
+                        is_student_override: false,
+                    });
+                    produced += 1;
+                }
+                if show_base_for_obs {
+                    let section_ov_count = obs_ovs
+                        .iter()
+                        .filter(|o| o.set_type.as_deref() == Some("CourseSection"))
+                        .count() as i64;
+                    let active_sec_count = rows
+                        .active_section_counts
+                        .get(&base.context_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let all_sections_overridden =
+                        section_ov_count > 0 && section_ov_count == active_sec_count;
+                    if !all_sections_overridden || produced == 0 {
+                        out.push(ExpandedAssignment {
+                            base_id: base.id,
+                            effective: base.clone(),
+                            applied_overrides: vec![],
+                            is_student_override: false,
+                        });
+                    }
+                }
+                continue;
+            }
+            if !active_ovs.is_empty() && !admin_courses.contains(&base.context_id) {
+                // An observer following no one gets the overrides for
+                // their own enrollments, group category and tags.
+                let applied = target_user_id.map_or_else(Vec::new, |uid| {
+                    calendar_overrides_for_user(base, &active_ovs, p, uid)
+                });
+                if applied.is_empty() {
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: base.clone(),
+                        applied_overrides: vec![],
+                        is_student_override: false,
+                    });
+                }
+                for ov in applied {
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: apply_overrides_to_assignment(base, &[ov]),
+                        applied_overrides: vec![ov.clone()],
+                        is_student_override: false,
+                    });
+                }
+                continue;
+            }
+        }
+
+        let visible_ovs: Vec<&adb::AssignmentOverride> = match target_user_id {
+            None => active_ovs.clone(),
+            Some(uid) => {
+                let is_course_admin = p
+                    .facts
+                    .courses
+                    .get(&CourseId(base.context_id))
+                    .is_some_and(|c| p.grants(c, Some(UserId(uid)), "read_as_admin"));
+                if is_course_admin || admin_courses.contains(&base.context_id) {
+                    let visible_users = visible_course_users(p, base.context_id, uid);
+                    active_ovs
+                        .iter()
+                        .copied()
+                        .filter(|o| {
+                            if o.set_type.as_deref() == Some("Noop") {
+                                return false;
+                            }
+                            if o.set_type.as_deref() == Some("ADHOC") {
+                                return rows.override_students.get(&o.id).is_some_and(|sids| {
+                                    sids.iter().any(|sid| match &visible_users {
+                                        None => true,
+                                        Some(set) => set.contains(sid),
+                                    })
+                                });
+                            }
+                            true
+                        })
+                        .collect()
+                } else {
+                    // Unassociated observer or non-enrolled user: all active overrides
+                    active_ovs
+                        .iter()
+                        .copied()
+                        .filter(|o| o.set_type.as_deref() != Some("Noop"))
+                        .collect()
+                }
+            }
+        };
+
+        let show_base = !base.only_visible_to_overrides;
+        if visible_ovs.is_empty() && !show_base {
+            // `dates_list.empty?` -> Rails pushes base assignment
+            out.push(ExpandedAssignment {
+                base_id: base.id,
+                effective: base.clone(),
+                applied_overrides: vec![],
+                is_student_override: false,
+            });
+            continue;
+        }
+
+        let mut produced_for_this = 0usize;
+        for ov in &visible_ovs {
+            let eff = apply_overrides_to_assignment(base, &[*ov]);
+            out.push(ExpandedAssignment {
+                base_id: base.id,
+                effective: eff,
+                applied_overrides: vec![(*ov).clone()],
+                is_student_override: false,
+            });
+            produced_for_this += 1;
+        }
+
+        if show_base {
+            let section_ov_count = visible_ovs
+                .iter()
+                .filter(|o| o.set_type.as_deref() == Some("CourseSection"))
+                .count() as i64;
+            let active_sec_count = rows
+                .active_section_counts
+                .get(&base.context_id)
+                .copied()
+                .unwrap_or(0);
+            let all_sections_overridden =
+                section_ov_count > 0 && section_ov_count == active_sec_count;
+            let is_observer = observer_courses.contains_key(&base.context_id);
+            if !all_sections_overridden || (produced_for_this == 0 && is_observer) {
+                out.push(ExpandedAssignment {
+                    base_id: base.id,
+                    effective: base.clone(),
+                    applied_overrides: vec![],
+                    is_student_override: false,
+                });
+            }
+        }
+    }
+
+    // Filter out overridden items whose due_at falls outside [start_date, end_date].
+    if !all_events && !undated {
+        if let (Some(s), Some(e)) = (start_date, end_date) {
+            out.retain(|item| match item.effective.due_at {
+                Some(due) => due >= s && due <= e,
+                None => true,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+/// Returns `None` if all users in the course are visible to `uid`, or `Some(set)` of visible user IDs
+/// when `uid` has `limit_privileges_to_course_section`.
+fn visible_course_users(p: &Policy, course_id: i64, uid: i64) -> Option<HashSet<i64>> {
+    let cw = &p.facts.coursework;
+    let viewer_enrs: Vec<_> = cw
+        .cw_enrollments
+        .iter()
+        .filter(|e| {
+            e.course_id == CourseId(course_id)
+                && e.user_id == UserId(uid)
+                && !matches!(
+                    e.workflow_state.as_str(),
+                    "deleted" | "rejected" | "inactive" | "completed"
+                )
+        })
+        .collect();
+    if viewer_enrs.is_empty()
+        || viewer_enrs.iter().any(|e| !e.limit_privileges_to_course_section)
+    {
+        return None;
+    }
+    let allowed_sections: HashSet<i64> = viewer_enrs.iter().map(|e| e.course_section_id).collect();
+    let users: HashSet<i64> = cw
+        .cw_enrollments
+        .iter()
+        .filter(|e| {
+            e.course_id == CourseId(course_id)
+                && allowed_sections.contains(&e.course_section_id)
+                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
+        })
+        .map(|e| e.user_id.0)
+        .collect();
+    Some(users)
+}
+
+/// The policy preload includes course group memberships even when the
+/// student has no submission, and also covers the observer's students.
+fn calendar_overrides_for_user<'a>(
+    base: &adb::Assignment,
+    active: &[&'a adb::AssignmentOverride],
+    p: &Policy,
+    uid: i64,
+) -> Vec<&'a adb::AssignmentOverride> {
+    let Some(fact) = p.facts.coursework.assignments.get(&base.id) else {
+        return vec![];
+    };
+    p.assignment_overrides_for_user(fact, Some(UserId(uid)))
+        .into_iter()
+        .filter_map(|id| active.iter().copied().find(|o| o.id == id))
+        .take_while(|o| !o.unassign_item)
+        .collect()
+}
+
+fn empty_paginated(call: &Call, base_url: &str, errors: &Map<String, Value>) -> Outcome {
+    let Some(page) = Page::from_params(&call.params, 0) else {
+        return Ok(invalid_page(call));
+    };
+    let link = page.link_header(base_url, &call.params);
+    if !errors.is_empty() {
+        let res = call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": errors }),
+        ));
+        return Ok(api::with_link(res, &link));
+    }
+    Ok(api::with_link(call.json(Value::Array(vec![])), &link))
+}
+
+/// One assignment (or sub-assignment) a calendar feed lists, after
+/// `apply_assignment_overrides`.
+pub(crate) struct FeedAssignment {
+    pub row: adb::Assignment,
+    pub applied_overrides: Vec<adb::AssignmentOverride>,
+    /// `include_description?(user)`: the user can see the description.
+    pub include_description: bool,
+    /// Atom's `locked_for?(user)`, without `check_policies`.
+    pub locked: bool,
+}
+
+/// `public_feed`'s `assignment_scope(user[, sub_assignment: true])` capped at 1000,
+/// then `apply_assignment_overrides`, for the feed's user.
+pub(crate) async fn feed_assignments(
+    call: &Call,
+    uid: i64,
+    selected_contexts: &[ContextRef],
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    sub_assignment: bool,
+    tz: &CalTz,
+    atom: bool,
+) -> Result<Vec<FeedAssignment>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
+    let flag_env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: call.ctx.app.test_mode,
+    };
+    let Some((mut stubs, _)) = visible_assignment_stubs(
+        call,
+        &flag_env,
+        Some(uid),
+        selected_contexts,
+        false,
+        DateFilter::Between(start, end),
+        false,
+        sub_assignment,
+        &[],
+        &[],
+    )
+    .await?
+    else {
+        return Ok(vec![]);
+    };
+    stubs.truncate(1000);
+
+    let course_ids: Vec<i64> = stubs
+        .iter()
+        .map(|s| s.context_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut student_courses: HashSet<i64> = HashSet::new();
+    let mut admin_courses: HashSet<i64> = HashSet::new();
+    let mut observer_courses: HashMap<i64, Vec<Option<i64>>> = HashMap::new();
+    let mut obs_student_ids: Vec<i64> = Vec::new();
+    for (cid, kind, assoc) in cdb::precache_user_course_enrollments(pool, uid, &course_ids).await? {
+        match kind.as_str() {
+            "ObserverEnrollment" => {
+                if let Some(sid) = assoc {
+                    if !obs_student_ids.contains(&sid) {
+                        obs_student_ids.push(sid);
+                    }
+                }
+                observer_courses.entry(cid).or_default().push(assoc);
+            }
+            "StudentEnrollment" | "StudentViewEnrollment" => {
+                student_courses.insert(cid);
+            }
+            _ => {
+                admin_courses.insert(cid);
+            }
+        }
+    }
+
+    let mut ids: BTreeSet<i64> = stubs.iter().map(|s| s.id).collect();
+    ids.extend(stubs.iter().filter_map(|s| s.parent_assignment_id));
+    let need = AssignmentNeed {
+        assignments: ids.into_iter().collect(),
+        users: obs_student_ids.clone(),
+        viewer: Some(uid),
+        ..AssignmentNeed::default()
+    };
+    let mut rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let (mut gscope, cw_scope) = rows.policy_scopes(Some(uid), domain_root);
+    for &sid in &obs_student_ids {
+        if !gscope.users.contains(&UserId(sid)) {
+            gscope.users.push(UserId(sid));
+        }
+    }
+    let mut cw_perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let expanded = cw_perm
+        .ask(|p| {
+            expand_page_assignments(
+                &stubs,
+                &rows,
+                p,
+                Some(uid),
+                &student_courses,
+                &admin_courses,
+                &observer_courses,
+                false,
+                false,
+                false,
+                Some(start),
+                Some(end),
+                tz,
+            )
+        })
+        .await??;
+
+    let mut out = Vec::with_capacity(expanded.len());
+    for item in expanded {
+        let orig = rows.assignments.insert(item.base_id, item.effective.clone());
+        let lock_info = cw_perm
+            .ask(|p| {
+                let v = View {
+                    p,
+                    rows: &rows.base,
+                    viewer: Some(uid),
+                    domain_root,
+                    origin: &call.origin,
+                };
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &rows,
+                    encryption_key: &enc_key,
+                    jwt_key,
+                };
+                if atom {
+                    av.assignment_lock_info_unchecked(&item.effective)
+                } else {
+                    av.assignment_lock_info(&item.effective)
+                }
+            })
+            .await?
+            .map_err(Fallback::from)?;
+        if let Some(orig) = orig {
+            rows.assignments.insert(item.base_id, orig);
+        }
+        out.push(FeedAssignment {
+            row: item.effective,
+            applied_overrides: item.applied_overrides,
+            include_description: lock_info.as_ref().is_none_or(|li| li.can_view_description()),
+            locked: lock_info.is_some(),
+        });
+    }
+    Ok(out)
+}
+
+/// The public course Atom feed checks `locked_for?(nil)` without an enrollment.
+pub(super) async fn course_atom_assignments(
+    call: &Call,
+    ids: &[i64],
+) -> Result<HashMap<i64, FeedAssignment>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = AssignmentNeed { assignments: ids.to_vec(), ..Default::default() };
+    let rows = AssignmentRows::load(pool, &need, domain_root, call.ctx.clock.now_naive()).await?;
+    let (scope, cw) = rows.policy_scopes(None, domain_root);
+    let mut perm = CwCalPerm::load(call, &scope, &cw).await?;
+    let encryption_key = encryption_key(call)?;
+    let jwt_key = jwt_encryption_key()?;
+    let locked = perm.ask(|p| {
+        let view = View { p, rows: &rows.base, viewer: None, domain_root, origin: &call.origin };
+        let av = AssignmentView { view: &view, rows: &rows, encryption_key, jwt_key };
+        let mut locked = HashSet::new();
+        for id in ids {
+            if let Some(row) = rows.assignments.get(id) {
+                if av.assignment_lock_info_unchecked(row)?.is_some() {
+                    locked.insert(*id);
+                }
+            }
+        }
+        Ok::<_, canvas_serializers::Unported>(locked)
+    }).await??;
+    Ok(rows.assignments.into_iter().map(|(id, row)| (id, FeedAssignment {
+        row, applied_overrides: vec![], include_description: false, locked: locked.contains(&id),
+    })).collect())
+}

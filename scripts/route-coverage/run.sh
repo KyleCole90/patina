@@ -20,6 +20,6 @@ uniq_paths() { tail -q -n +2 "$@" | cut -f3,4 | awk -F'\t' '{sub(/\?.*/,"",$2); 
 uniq_paths rust/oracle/traffic/*.tsv > "$work/suite_raw.tsv"
 uniq_paths "$proxied"/*.tsv > "$work/proxied_raw.tsv"
 sort -u "$work/suite_raw.tsv" "$work/proxied_raw.tsv" | rails /tmp/rc_recognize.rb > "$work/recognized.tsv"
-python3 "$here/rust_routes.py" rust/crates/web/src > "$work/rust.tsv"
+python3 "$here/rust_routes.py" rust/crates/web*/src > "$work/rust.tsv"
 python3 "$here/join.py" "$work" "$unregistered" > rust/oracle/route-coverage.tsv
 python3 "$here/join.py" --summary "$work" "$unregistered"

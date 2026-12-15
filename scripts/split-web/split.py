@@ -461,6 +461,7 @@ def main():
                 return None
         kept = " ".join(kept_text) + " ".join(
             c.text(m.file)[ch[2]:ch[3]] for ch in chosen if ch[0] == "mod")
+        raw_kept = "".join(raw[ch[2]:ch[3]] for ch in chosen if ch[0] == "item")
         idents = set(re.findall(NAMES, kept)) | mg.format_args(raw) | {
             n for mp, n in need[side] if mp == m.path}
         for ch in chosen:  # `use a::b; use b::c;`: an import used by another import
@@ -471,7 +472,7 @@ def main():
         for ch in chosen:
             if ch[0] == "use":
                 _, full, s, e = ch
-                u = render_use(c, m, o, s, e, side, idents, visible, lambda x: module_on(x, side))
+                u = render_use(c, m, o, s, e, side, idents, visible, lambda x: module_on(x, side), raw_kept)
                 if u:
                     parts.append(gap(raw[full:s]))
                     parts.append(u)
@@ -670,7 +671,32 @@ def named_below(c, m, side_has):
     return out
 
 
-def render_use(c, m, o, s, e, side, idents, visible, side_has):
+# Traits imported only for their methods, and the calls that need them. An
+# import the original module never names is a trait used this way; one not
+# listed here is always kept.
+TRAIT_CALLS = {
+    "IntoResponse": r"\.into_response\(",
+    "Timelike": r"\.(?:hour|minute|second|nanosecond|num_seconds_from_midnight|with_(?:hour|minute|second|nanosecond))\(",
+    "Datelike": r"\.(?:year|month0?|day0?|weekday|ordinal0?|iso_week|num_days_from_ce|with_(?:year|month0?|day0?|ordinal0?))\(",
+    "Engine": r"\.(?:encode|decode)(?:_\w+)?\(",
+    "Write": r"\b(?:write|writeln)!|\.write_(?:str|fmt|all|char)\(|\.flush\(",
+    "Read": r"\.read(?:_to_string|_to_end|_exact)?\(",
+    "TimeZone": r"\.(?:from_utc_datetime|from_local_datetime|with_ymd_and_hms|timestamp_opt|timestamp_millis_opt|offset_from_utc_datetime|offset_from_local_datetime|from_offset|ymd|ymd_opt)\(",
+    "Digest": r"\b\w+::(?:new|digest)\(|\.(?:update|finalize|chain_update)\(",
+}
+
+
+def trait_used(name, text):
+    pattern = TRAIT_CALLS.get(name)
+    return pattern is None or re.search(pattern, text) is not None
+
+
+def raw_below(c, m, side_has):
+    """Source of the modules on this side that glob-import m."""
+    return "".join(c.files[o.file][1] for o in c.mods.values() if m.path in o.globs and o is not m and side_has(o))
+
+
+def render_use(c, m, o, s, e, side, idents, visible, side_has, raw_kept):
     """A `use` statement with the leaves crate `side` can't resolve dropped."""
     t = c.text(m.file)
     stmt = t[s:e]
@@ -688,8 +714,11 @@ def render_use(c, m, o, s, e, side, idents, visible, side_has):
                 continue
             # another crate: keep it if the kept code names it, or if the
             # original module never named it (a trait used for its methods)
-            if alias in idents or alias in ("_", "*") or alias not in named_in(c, m) or alias in named_below(c, m, side_has):
+            if alias == "*" or alias in idents or alias in named_below(c, m, side_has):
                 keep.append((path, alias))
+            elif alias == "_" or alias not in named_in(c, m):
+                if trait_used(path[-1], raw_kept) or trait_used(path[-1], raw_below(c, m, side_has)):
+                    keep.append((path, alias))
             continue
         if not visible(side, ab):
             continue

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Regenerates the stored IntrospectionQuery answer from a running Rails test
 # server, and the app/graphql inputs hash the lib test checks it against.
-# Never hand-edit crates/web/src/routes/graphql/introspection/*.
+# Never hand-edit crates/web-graphql/src/routes/graphql/introspection/*.
 # Usage: SLOT=n rust/scripts/graphql-introspection/regen.sh
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 slot=${SLOT:?}
 rc=canvas-test-server-$slot
-out=rust/crates/web/src/routes/graphql/introspection
+out=rust/crates/web-graphql/src/routes/graphql/introspection
 ip=$(docker inspect "$rc" -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 # any logged-in user gets the same answer; make one
 pid=$(docker exec -e DISABLE_SPRING=1 "$rc" bin/rails runner '

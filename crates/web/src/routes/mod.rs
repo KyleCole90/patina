@@ -1,66 +1,26 @@
 //! The Rust-handled routes. A path listed here with a method it doesn't
 //! handle still goes to Rails, so a route only takes what it ports.
 
-pub(crate) mod accessibility;
-mod action_not_found;
-mod block_editor_templates;
-mod accounts;
-mod assignments;
-pub(crate) mod calendar;
-mod audit;
-pub(crate) mod auth;
-pub(crate) mod chrome;
-mod courses;
-mod dashboard;
-mod context_pages;
-pub(crate) mod dev_keys;
-pub(crate) mod discussions;
-mod enrollments;
-mod eportfolios;
-mod feature_flags;
-mod files;
-pub(crate) use files::kaltura_config;
-mod grading_config;
-mod graphql;
-pub(crate) mod groups_collab;
-mod health;
-mod inbox;
-mod info;
-mod jobs;
-mod k5_subject;
-mod modules;
-mod outcomes_rubrics;
-mod pages;
-mod page_views;
-mod pacing;
-mod grading_content;
-mod polls_ai;
-mod profile;
-mod sis_jobs;
-pub(crate) mod speedgrader;
-mod submissions;
-pub(crate) mod users;
-mod quizzes;
-pub(crate) mod respondus;
-mod registration;
-pub(crate) mod security;
-mod release_notes;
-mod migrations;
-pub(crate) mod lti;
-mod gradebook;
-pub(crate) mod raw_request;
-mod microfrontends;
-mod misc;
-pub(crate) use misc::has_session_cookie;
-mod bookmarks;
-mod gated;
-pub(crate) use gated::{career_redirect, show_career_switch};
-pub(crate) use files::{MODULE_GATED_ATTACHMENT, attachment_json_raises, attachment_json_unported, module_gate_locks};
+use canvas_web_core::routes::*;
+use canvas_web_accounts::routes::{accounts, dev_keys, migrations, sis_jobs};
+use canvas_web_assignments::routes::{assignments, grading_config, grading_content};
+use canvas_web_auth::routes::{action_not_found, auth, bookmarks, chrome, feature_flags, gated, health, info, jobs, microfrontends, misc, registration, release_notes, security};
+use canvas_web_courses::routes::{audit, block_editor_templates, context_pages, courses, enrollments};
+use canvas_web_discussions::routes::{discussions};
+use canvas_web_files::routes::{files};
+use canvas_web_grading::routes::{gradebook, outcomes_rubrics};
+use canvas_web_graphql::routes::{graphql};
+use canvas_web_groups::routes::{calendar, groups_collab};
+use canvas_web_lti::routes::{lti};
+use canvas_web_modules::routes::{accessibility, modules, pacing, pages};
+use canvas_web_quizzes::routes::{quizzes, respondus};
+use canvas_web_submissions::routes::{eportfolios, polls_ai, speedgrader, submissions};
+use canvas_web_users::routes::{dashboard, inbox, page_views, profile, users};
 
 use axum::Router;
-use axum::routing::{MethodRouter, get};
+use axum::routing::get;
 
-use crate::{AppState, proxy};
+use crate::AppState;
 
 pub fn table() -> Router<AppState> {
     use feature_flags as ff;
@@ -124,10 +84,6 @@ pub fn table() -> Router<AppState> {
         .merge(bookmarks::routes())
         .merge(gated::routes())
         .merge(respondus::routes())
-}
-
-pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
-    route.fallback(proxy::forward)
 }
 
 #[cfg(test)]

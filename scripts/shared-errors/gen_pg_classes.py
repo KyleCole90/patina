@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generates crates/web/src/pg_classes.rs from the pg gem's ext/errorcodes.def.
+"""Generates crates/web-core/src/pg_classes.rs from the pg gem's ext/errorcodes.def.
 
-Usage: gen_pg_classes.py errorcodes.def > crates/web/src/pg_classes.rs
+Usage: gen_pg_classes.py errorcodes.def > crates/web-core/src/pg_classes.rs
 Get the file from the Rails container: `gem contents pg | grep errorcodes.def`.
 """
 import re, sys

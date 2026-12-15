@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Print VERB\tPATH for every `.route(...)` call in the Rust web crate.
+"""Print VERB\tPATH for every `.route(...)` call in the Rust web crates
+(canvas-web and its split-out crates: pass each src/ dir).
 
 Reads the axum routers as source text: the path is a string literal or a
 `&format!` over `let` string bindings in the same file; the verbs are the
@@ -7,7 +8,7 @@ Reads the axum routers as source text: the path is a string literal or a
 """
 import re, sys, pathlib
 
-src = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "rust/crates/web/src")
+srcs = [pathlib.Path(a) for a in sys.argv[1:]] or sorted(pathlib.Path("rust/crates").glob("web*/src"))
 VERB = re.compile(r"(?<![\w:])(get|post|put|patch|delete|head|options)\(")
 STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
@@ -35,7 +36,7 @@ def split_first_arg(args):
     return args, ""
 
 out = set()
-for f in sorted(src.rglob("*.rs")):
+for f in sorted(f for src in srcs for f in src.rglob("*.rs")):
     text = re.sub(r"\b(axum::)?routing::", "", f.read_text())
     lets = dict(re.findall(r'let\s+(\w+)\s*(?::\s*&str)?\s*=\s*"([^"]*)"', text))
     lets.update(re.findall(r'const\s+(\w+)\s*:\s*&str\s*=\s*"([^"]*)"', text))

@@ -1,0 +1,224 @@
+//! The part of `routes::submissions::updates` other areas use; the rest is in
+//! rust/crates/web-submissions/src/routes/submissions/updates.rs.
+
+use canvas_db::submissions_grading as sg;
+use canvas_db::submissions_grading::GradeError;
+use serde_json::json;
+use crate::api::Fallback;
+
+/// Mirror `Submission` `after_save` delayed jobs (`app/models/submission.rb`):
+/// - `touch_graders` -> `Course#clear_todo_list_cache_later(:admins)` (15s future singleton)
+/// - `update_assignment` -> `Submission#context_module_action` (immediate singleton)
+pub async fn enqueue_submission_save_jobs(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    sub_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::queue::OnConflict;
+    use canvas_jobs::ruby::{
+        PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender, enqueue, shard_id_from_default,
+    };
+
+    if sub_ids.is_empty() {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+    let to_gid = |id: i64| {
+        if default_shard == 0 {
+            id
+        } else {
+            default_shard * 10_000_000_000_000 + id
+        }
+    };
+    let mut conn = pool.acquire().await?;
+
+    let clear_job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("Course", course_id, "clear_todo_list_cache")
+            .arg(RubyValue::Symbol("admins".into()))
+            .sender(Sender::SelfObject),
+    );
+    let clear_opts = RubyOptions {
+        run_at: Some(now + chrono::TimeDelta::seconds(15)),
+        singleton: Some(format!("course_clear_cache_{}_admins", to_gid(course_id))),
+        on_conflict: Some(OnConflict::Patient),
+        shard_id,
+        ..RubyOptions::default()
+    };
+    enqueue(&mut conn, &clear_job, &clear_opts, now)
+        .await
+        .map_err(Fallback::after_write)?;
+
+    let mut seen = std::collections::HashSet::with_capacity(sub_ids.len());
+    for &sub_id in sub_ids {
+        if !seen.insert(sub_id) {
+            continue;
+        }
+        let mod_job = RubyJob::PerformableMethod(
+            PerformableMethod::on_record("Submission", sub_id, "context_module_action")
+                .sender(Sender::SelfObject),
+        );
+        let mod_opts = RubyOptions {
+            singleton: Some(format!("submission_context_module_action_{}", to_gid(sub_id))),
+            on_conflict: Some(OnConflict::Patient),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        enqueue(&mut conn, &mod_job, &mod_opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
+
+/// Mirror `Submission#find_or_create_provisional_grade!` & `ModeratedGrading::ProvisionalGrade` callbacks.
+#[allow(clippy::too_many_arguments)]
+pub async fn ensure_provisional_grade(
+    pool: &canvas_db::PgPool,
+    sga: &canvas_db::speedgrader_rows::SgAssignment,
+    course_id: i64,
+    sub_id: i64,
+    scorer_id: i64,
+    is_final: bool,
+    grade_input: Option<(&str, bool)>,
+    now: chrono::NaiveDateTime,
+) -> Result<canvas_db::speedgrader_rows::ProvisionalGradeRow, GradeError> {
+    use crate::routes::speedgrader::common as sgc;
+    use canvas_db::speedgrader_rows as sgdb;
+
+    let pgs = sgdb::provisional_grades_for_submission(pool, sub_id).await?;
+    let existing = if is_final {
+        pgs.iter().find(|p| p.r#final).cloned()
+    } else {
+        pgs.iter()
+            .find(|p| !p.r#final && p.scorer_id == scorer_id)
+            .cloned()
+    };
+
+    if existing.is_none() {
+        if is_final && !pgs.iter().any(|p| !p.r#final) {
+            return Err(GradeError::BadRequest(
+                "Cannot give a final mark for a student with no other provisional grades".into(),
+            ));
+        }
+        if !is_final {
+            let graders = sgdb::moderation_graders_for_assignment(pool, sga.id).await?;
+            // `ensure_grader_can_adjudicate`: taking a slot raises
+            // `MaxGradersReachedError` once `provisional_moderation_graders`
+            // (slot holders but the final grader) reach `grader_count`; the final
+            // grader is exempt. After that the per-submission check passes.
+            let is_final_grader = sga.final_grader_id == Some(scorer_id);
+            let holds_slot = graders.iter().any(|g| g.user_id == scorer_id && g.slot_taken);
+            let provisional = graders
+                .iter()
+                .filter(|g| g.slot_taken && Some(g.user_id) != sga.final_grader_id)
+                .count() as i32;
+            if !is_final_grader && !holds_slot && provisional >= sga.grader_count {
+                return Err(GradeError::Forbidden(
+                    "The maximum number of graders has been reached for this assignment.".into(),
+                ));
+            }
+            if let Some(g) = graders.iter().find(|g| g.user_id == scorer_id) {
+                if !g.slot_taken {
+                    // write-safety: Rails' rerun finds the slot taken
+                    sgdb::update_moderation_grader_slot(pool, g.id, true, now).await?;
+                }
+            } else {
+                let existing_ids: Vec<String> =
+                    graders.iter().map(|g| g.anonymous_id.clone()).collect();
+                let anon = sgc::generate_anonymous_id(&existing_ids);
+                // write-safety: Rails' rerun finds the grader
+                sgdb::create_moderation_grader(pool, sga.id, scorer_id, &anon, true, now).await?;
+            }
+        }
+    }
+
+    let (pg, created) = if let Some((grade_str, prefer_points_over_scheme)) = grade_input {
+        let ga = sg::load_grading_assignment(pool, sga.id)
+            .await?
+            .ok_or(GradeError::NotFound)?;
+        let gc = sg::load_grading_course(pool, course_id)
+            .await?
+            .ok_or(GradeError::NotFound)?;
+        let gs = sg::resolve_grading_standard_or_default(pool, &ga, &gc, now).await?;
+        let (computed_grade, computed_score) = sg::compute_grade_and_score(
+            Some(grade_str),
+            None,
+            ga.points_possible,
+            ga.grading_type.as_deref().unwrap_or("points"),
+            &gs,
+            prefer_points_over_scheme,
+        );
+        if let Some(ex) = existing {
+            let updated = sgdb::update_provisional_grade_score(
+                pool,
+                ex.id,
+                computed_score,
+                computed_grade.as_deref(),
+                Some(now),
+                now,
+            )
+            .await?;
+            (updated, false)
+        } else {
+            let inserted = sgdb::insert_provisional_grade(
+                pool,
+                sub_id,
+                scorer_id,
+                is_final,
+                computed_score,
+                computed_grade.as_deref(),
+                Some(now),
+                Some(sga.anonymous_grading),
+                now,
+            )
+            .await?;
+            (inserted, true)
+        }
+    } else if let Some(ex) = existing {
+        return Ok(ex);
+    } else {
+        let inserted = sgdb::insert_provisional_grade(
+            pool,
+            sub_id,
+            scorer_id,
+            is_final,
+            None,
+            None,
+            None,
+            Some(sga.anonymous_grading),
+            now,
+        )
+        .await?;
+        (inserted, true)
+    };
+
+    sgdb::touch_submissions(pool, &[sub_id], now).await?;
+    sgdb::delete_non_permanent_moderation_ignores(pool, sga.id).await?;
+    if sga.moderated_grading || sga.anonymous_grading {
+        let ev = if created {
+            "provisional_grade_created"
+        } else {
+            "provisional_grade_updated"
+        };
+        let payload = json!({
+            "provisional_grade_id": pg.id,
+            "grade": pg.grade,
+            "score": pg.score,
+            "final": pg.r#final,
+        })
+        .to_string();
+        let _ = sgdb::create_moderation_event(
+            pool,
+            sga.id,
+            Some(sub_id),
+            scorer_id,
+            ev,
+            &payload,
+            now,
+        )
+        .await;
+    }
+    Ok(pg)
+}
