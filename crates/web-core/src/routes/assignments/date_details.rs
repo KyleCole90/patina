@@ -100,7 +100,7 @@ pub async fn prepare_quiz_override_batch(
     quiz_id: i64,
     group_category_id: Option<i64>,
     raw: Option<&Param>,
-) -> Result<QuizOverrideBatch, Fallback> {
+) -> Result<Result<QuizOverrideBatch, Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().expect("require_user").user.id;
     let sec_ids = store::active_course_section_ids(pool, course_id).await?;
@@ -117,9 +117,16 @@ pub async fn prepare_quiz_override_batch(
         pool, course_id, existing, group_category_id, true, false, raw, &mut perm, me,
         &super::overrides::ZoneNow::of(&call.ctx).await?,
     )
-    .await?
-    .map_err(|_| Fallback("quizzes sync_overrides validation"))?;
-    Ok(QuizOverrideBatch(plan))
+    .await?;
+    // perform_batch_update_assignment_overrides adds interpretation
+    // errors to the quiz. A failed override save leaves quiz.errors empty.
+    Ok(plan.map(QuizOverrideBatch).map_err(|validation| {
+        let Some(errors) = validation["errors"].as_array() else {
+            return json!({ "errors": {} });
+        };
+        let message = errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+        json!({ "errors": { "base": [{ "attribute": null, "type": message, "message": message }] } })
+    }))
 }
 
 /// `update_quiz_and_assignment_versions` then the batch: the overrides carry
@@ -132,7 +139,9 @@ pub async fn apply_quiz_override_batch(
     batch: &QuizOverrideBatch,
     now: NaiveDateTime,
 ) -> Result<usize, Fallback> {
-    let quiz = store::find_course_quiz(pool, course_id, quiz_id).await?.ok_or(Fallback("quiz override batch quiz"))?;
+    // Both callers have already saved this quiz. A concurrent deletion
+    // cannot safely restart the action.
+    let quiz = store::find_course_quiz(pool, course_id, quiz_id).await?.ok_or(Fallback::AFTER_WRITE)?;
     let asg = match quiz.assignment_id {
         Some(aid) => store::find_active_assignment_meta(pool, course_id, aid).await?,
         None => None,

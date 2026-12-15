@@ -733,11 +733,14 @@ async fn classic_quizzes_create_action(
     let is_graded = matches!(quiz_type.as_str(), "assignment" | "graded_survey");
     // The create batch has no existing overrides or module items. Bind
     // the new quiz's real id when applying the prepared changes.
-    let batch = match qhash.get("assignment_overrides") {
-        Some(raw) if !is_empty_overrides_param(Some(raw)) => Some(
-            crate::routes::assignments::prepare_quiz_override_batch(&call, course.id, 0, None, Some(raw)).await?
-        ),
-        _ => None,
+    let (batch, batch_error) = match qhash.get("assignment_overrides") {
+        Some(raw) if !is_empty_overrides_param(Some(raw)) => {
+            match crate::routes::assignments::prepare_quiz_override_batch(&call, course.id, 0, None, Some(raw)).await? {
+                Ok(batch) => (Some(batch), None),
+                Err(errors) => (None, Some(errors)),
+            }
+        }
+        _ => (None, None),
     };
     if !cp.account_membership_allows && qdb::course_has_grading_periods(pool, course.id).await? {
         let periods = qdb::course_grading_periods(pool, course.id).await?;
@@ -796,6 +799,13 @@ async fn classic_quizzes_create_action(
                 now,
             )
             .await?;
+            // The linked assignment saves outside the quiz transaction.
+            // A rejected override rolls back only the later quiz changes.
+            if let Some(errors) = batch_error {
+                save.after_create(&call, course.id, course.root_account_id, aid, me, "rust:quizzes/quizzes#create", now)
+                    .await.map_err(Fallback::after_write)?;
+                return Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, call.enc.render(StatusCode::BAD_REQUEST, errors)));
+            }
             qdb::sync_quiz_linked_assignment(
                 pool, aid, Some(&title), description.as_deref(), due_at, lock_at, unlock_at,
                 points_possible, Some(ag_id), "unpublished", only_visible_to_overrides, None, now,
@@ -828,6 +838,10 @@ async fn classic_quizzes_create_action(
             }
             assignment_id = Some(aid);
         }
+    }
+
+    if let Some(errors) = batch_error {
+        return Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, call.enc.render(StatusCode::BAD_REQUEST, errors)));
     }
 
     let mut quiz = qdb::insert_api_quiz(
@@ -1425,6 +1439,9 @@ async fn classic_quizzes_update_action(
     headers: axum::http::HeaderMap,
 ) -> Outcome {
 
+    if wants_json(accept.as_deref(), is_xhr) && let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -1487,17 +1504,24 @@ async fn classic_quizzes_update_action(
         // "false" (no overrides through form params) is an empty batch
         let raw = qhash.get("assignment_overrides").filter(|p| !is_empty_overrides_param(Some(p)));
         static EMPTY_LIST: Param = Param::List(Vec::new());
-        Some(
-            crate::routes::assignments::prepare_quiz_override_batch(
-                &call,
-                course.id,
-                quiz.id,
-                linked.as_ref().and_then(|a| a.group_category_id),
-                Some(raw.unwrap_or(&EMPTY_LIST)),
-            )
-            .await?,
-        )
-        .map(|b| (b, sis_due_required))
+        match crate::routes::assignments::prepare_quiz_override_batch(
+            &call,
+            course.id,
+            quiz.id,
+            linked.as_ref().and_then(|a| a.group_category_id),
+            Some(raw.unwrap_or(&EMPTY_LIST)),
+        ).await? {
+            Ok(batch) => Some((batch, sis_due_required)),
+            Err(errors) => {
+                let response = update_failed_response(
+                    &call, &headers, accept.as_deref(), is_xhr, course.id, quiz.id, errors,
+                )?;
+                if quiz.workflow_state == "created" {
+                    qdb::did_edit_without_version(pool, quiz.id, now).await?;
+                }
+                return Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, response));
+            }
+        }
     } else {
         None
     };

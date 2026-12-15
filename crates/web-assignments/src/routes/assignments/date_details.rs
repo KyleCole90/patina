@@ -1422,11 +1422,7 @@ async fn update_quiz_action(
     }
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
-        || store::any_notifications_exist(pool).await?
-    {
-        return Err(Fallback("learning_object_dates update quiz complex"));
-    }
+    let grading_periods = store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?;
     let (zone, _) = super::assignment_zone(&call).await?;
     if lod_blueprint_date_lock_blocks(
         &call,
@@ -1445,10 +1441,24 @@ async fn update_quiz_action(
     } else {
         None
     };
-    if call.params.has("assignment_overrides")
-        && linked_asg.as_ref().is_some_and(|a| a.post_to_sis)
-    {
-        return Err(Fallback("learning_object_dates update quiz post_to_sis overrides"));
+    let constrained = grading_periods && !perm.ask(|p| {
+        p.facts.courses.get(&CourseId(course.id)).is_some_and(|c| me.is_some_and(|u| {
+            crate::routes::speedgrader::common::course_account_membership_allows(p, c, UserId(u), None)
+        }))
+    }).await?;
+    if constrained && linked_asg.is_some() {
+        let was = super::grading_periods::Was {
+            submission_types: Some("online_quiz"),
+            due_at: quiz.due_at,
+            only_visible_to_overrides: quiz.only_visible_to_overrides,
+        };
+        let params = super::grading_periods::UpdateParams {
+            only_visible_to_overrides: call.params.value("only_visible_to_overrides"),
+            due_at: call.params.has("due_at").then(|| call.params.value("due_at")),
+        };
+        if let Some(res) = super::grading_periods::allow_update(&call, course.id, params, &was, true, false, &zone, now).await? {
+            return Ok(res);
+        }
     }
 
     let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Option<NaiveDateTime> {
@@ -1524,7 +1534,40 @@ async fn update_quiz_action(
         )
         .await?
         {
-            Ok(plan) => Some(plan),
+            Ok(plan) => {
+                let batch = QuizOverrideBatch(plan);
+                if constrained {
+                    let periods = canvas_db::quizzes_store::course_grading_periods(pool, course.id).await?;
+                    if let Some(msg) = batch.closed_grading_period_error(pool, &periods, now).await? {
+                        return Ok(super::grading_periods::forbidden(&call, "due_at", msg));
+                    }
+                }
+                if let Some(a) = linked_asg.as_ref().filter(|a| a.post_to_sis)
+                    && crate::routes::quizzes::common::due_date_required_for_account(&call, course.account_id).await?
+                    && !batch.sis_due_dates_ok(pool, a.id).await?
+                {
+                    // RecordInvalid has no record. api_error_json captures
+                    // the nested nil.errors exception and returns an empty 422.
+                    use canvas_core::yaml::Value as Y;
+                    use crate::api::error_report;
+                    let message = "undefined method 'errors' for nil caused by Record invalid";
+                    if let Some(rc) = &call.ctx.request_context {
+                        rc.add_meta("t", "Course");
+                        rc.add_meta("i", course.id);
+                    }
+                    let data = error_report::capture_message_in_context(&call.ctx, vec![
+                        (Y::Str("exception_message".into()), Y::Str(message.into())),
+                    ]);
+                    canvas_db::auth_error_reports::insert_captured(
+                        pool, "NoMethodError", message, &error_report::unknown_email(), None, &data, now,
+                    ).await?;
+                    let mut response = Response::new(axum::body::Body::empty());
+                    *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+                    response.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+                    return Ok(response);
+                }
+                Some(batch.0)
+            }
             Err(err_json) => return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, err_json)),
         }
     } else {
@@ -1554,6 +1597,8 @@ async fn update_quiz_action(
         false
     };
 
+    // Quiz#update_assignment saves without broadcasting unless the
+    // caller explicitly sets notify_of_update, which this controller omits.
     let mut quiz_leading: Vec<&str> = vec!["context_id"];
     if call.params.has("due_at") {
         quiz_leading.push("due_at");
@@ -1568,6 +1613,9 @@ async fn update_quiz_action(
     }
     if quiz.assignment_id.is_some() {
         quiz_leading.push("only_visible_to_overrides");
+        if constrained && !call.params.has("due_at") {
+            quiz_leading.push("due_at");
+        }
     }
     for k in ["unlock_at", "lock_at", "only_visible_to_overrides"] {
         if call.params.has(k) && !quiz_leading.contains(&k) {
@@ -1594,6 +1642,15 @@ async fn update_quiz_action(
             "require_lockdown_browser_for_results",
             "question_count",
         ]);
+        // Override validation reads the quiz availability window after
+        // checking the grading period, before versioning its attributes.
+        if constrained && ov_plan.is_some() {
+            for field in ["lock_at", "unlock_at"] {
+                if !quiz_leading.contains(&field) {
+                    quiz_leading.push(field);
+                }
+            }
+        }
     } else {
         quiz_leading.extend([
             "workflow_state",
@@ -1674,24 +1731,9 @@ async fn update_quiz_action(
         .await?;
     }
 
-    if let Some(ref plan) = ov_plan {
-        // `default_values`: the quiz's version after `quiz.update!`
-        let version = canvas_db::quizzes_store::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
-        let target = store::OverrideObjectTarget::Quiz {
-            id: quiz.id,
-            version: version as i32,
-            assignment_id: quiz.assignment_id,
-            assignment_version: linked_asg.as_ref().map(|a| a.version_number.unwrap_or(0)),
-        };
-        let (_, saves) = super::overrides::apply_sync_object_overrides(
-            pool,
-            Some(course.root_account_id),
-            target,
-            plan,
-            now,
-        )
-        .await?;
-        super::overrides::write_override_versions(pool, &saves, now).await?;
+    if let Some(plan) = ov_plan {
+        apply_quiz_override_batch(pool, course.id, course.root_account_id, quiz.id, &QuizOverrideBatch(plan), now)
+            .await.map_err(Fallback::after_write)?;
     }
 
     if let Some(aid) = quiz.assignment_id {

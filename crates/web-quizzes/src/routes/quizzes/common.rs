@@ -13,7 +13,6 @@ use canvas_core::yaml::{self, Value as YamlValue};
 use canvas_db::quizzes_store as qdb;
 use canvas_db::quizzes_store::{NewQuizFullRow, QuizGroupRow, QuizOverrideRow, QuizQuestionRow, QuizRow, QuizSubmissionRow};
 use canvas_db::serializer_rows::Course;
-use canvas_db::feature_flags::ContextRef;
 use canvas_policy::ids::{CourseId, UserId};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
@@ -41,23 +40,6 @@ pub fn parse_id(raw: &str) -> Result<Option<i64>, Fallback> {
         return Ok(None);
     };
     Ok(Some(gid.0))
-}
-
-/// Evaluate a feature flag on a course or account via `canvas_flags`.
-/// `AssignmentUtil.due_date_required_for_account?(course)`: SIS syncing that
-/// requires due dates, under `new_sis_integrations`.
-pub async fn due_date_required_for_account(call: &Call, account_id: i64) -> Result<bool, Fallback> {
-    if !feature_enabled(call, ContextRef::Account(account_id), "new_sis_integrations").await? {
-        return Ok(false);
-    }
-    let chain = canvas_db::page_env_store::account_chain_settings(call.ctx.app.db.default_pool(), account_id).await?;
-    Ok(crate::page::env_helpers::account_inherited_bool(&chain, "sis_syncing", false)
-        && crate::page::env_helpers::account_inherited_bool(&chain, "sis_require_assignment_due_date", false))
-}
-
-pub async fn site_admin_feature_enabled(call: &Call, flag: &str) -> Result<bool, Fallback> {
-    let id = crate::site_admin::id_at(&call.ctx.app, call.ctx.clock.now_naive()).await?;
-    feature_enabled(call, ContextRef::Account(id), flag).await
 }
 
 /// Check if the `quizzes` navigation tab is enabled for this course and user.
