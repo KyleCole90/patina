@@ -20,7 +20,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
-use super::settings_data::{CROWDSOURCED_LOCALES, LOCALES, TIME_ZONES};
+use super::settings_data::{CROWDSOURCED_LOCALES, LOCALES, zone_options};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
@@ -1233,8 +1233,8 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             <td>
               <select name="account[default_time_zone]" id="account_default_time_zone">"#,
             );
-            for &(val, label, is_sep) in TIME_ZONES {
-                if is_sep {
+            for val in zone_options() {
+                if val.is_empty() {
                     out.pop(); // separator follows the last preferred zone directly
                     out.push_str(r#"<option value="" disabled="disabled">-------------</option>"#);
                     out.push('\n');
@@ -1248,7 +1248,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                         out,
                         r#"<option{sel} value="{}">{}</option>"#,
                         html_esc(val),
-                        html_esc(label)
+                        html_esc(&crate::routes::calendar::tz::zone_label(val, now))
                     );
                 }
             }

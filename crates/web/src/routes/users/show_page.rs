@@ -2,7 +2,6 @@
 //! with `_name`, `_logins`, `_observers` and `_enrollment`.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -41,12 +40,6 @@ async fn serve_show(app: AppState, req: Request, id: String, account_id: Option<
     let headers = parts.headers.clone();
     let facts = crate::rescue::RequestFacts::new(&parts);
     crate::routes::auth::login_redirect::serve_user(app, Request::from_parts(parts, body), move |r| show_page(r, id, account_id, headers, facts)).await
-}
-
-/// `I18nTimeZone.all` as `{ name, name_with_hour_offset }` (en).
-fn timezones() -> &'static Value {
-    static TZ: OnceLock<Value> = OnceLock::new();
-    TZ.get_or_init(|| serde_json::from_str(include_str!("../courses/timezones.json")).expect("timezones.json"))
 }
 
 fn esc(s: &str) -> String {
@@ -1051,7 +1044,7 @@ async fn show_page(
     env.insert("COURSE_ROLES".into(), Value::Array(course_roles));
     env.insert("PERMISSIONS".into(), Value::Object(perms));
     env.insert("ROOT_ACCOUNT_ID".into(), json!(context_root_id));
-    env.insert("TIMEZONES".into(), timezones().clone());
+    env.insert("TIMEZONES".into(), crate::routes::accounts::settings_data::timezones(now));
     let default_tz = crate::time_parse::account_zone_name(shell.root.default_time_zone.as_deref());
     env.insert("DEFAULT_TIMEZONE_NAME".into(), json!(default_tz));
     env.insert("PV5_ENABLED".into(), json!(false));

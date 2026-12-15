@@ -175,9 +175,36 @@ impl CalTz {
 
 #[derive(Debug)]
 struct TzData {
-    transitions: Vec<(i64, i32)>,
+    transitions: Vec<(i64, i32, bool)>,
     initial_offset: i32,
     posix_footer: Option<PosixTz>,
+}
+
+/// I18nTimeZone#formatted_offset uses the current and next periods,
+/// including transitions that don't change the offset (TZif's 2038
+/// sentinel). A DST period is always displayed second.
+pub(crate) fn zone_label(name: &str, now: NaiveDateTime) -> String {
+    let Some(tz) = canvas_serializers::course::rails_zone_iana(name).and_then(load_tz_cached) else {
+        return name.to_owned();
+    };
+    let offset = |seconds: i32| {
+        let sign = if seconds < 0 { '-' } else { '+' };
+        let minutes = seconds.unsigned_abs() / 60;
+        format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+    };
+    let ts = now.and_utc().timestamp();
+    let i = tz.transitions.partition_point(|&(at, ..)| at <= ts);
+    let pair = if let Some(&(_, next, dst)) = tz.transitions.get(i) {
+        let current = tz.offset_at_utc(ts);
+        let was_dst = i > 0 && tz.transitions[i - 1].2;
+        Some(if was_dst && !dst { (next, current) } else { (current, next) })
+    } else {
+        tz.posix_footer.as_ref().and_then(|rule| rule.dst.as_ref().map(|dst| (rule.std_offset, dst.dst_offset)))
+    };
+    match pair {
+        Some((a, b)) => format!("{name} ({}/{})", offset(a), offset(b)),
+        None => format!("{name} ({})", offset(tz.offset_at_utc(ts))),
+    }
 }
 
 impl TzData {
@@ -189,14 +216,14 @@ impl TzData {
                 .map_or(self.initial_offset, |p| p.offset_at_utc(utc_secs));
         }
         // Check if past last transition and POSIX footer exists
-        if let Some(&(last_t, _)) = self.transitions.last() {
+        if let Some(&(last_t, ..)) = self.transitions.last() {
             if utc_secs >= last_t {
                 if let Some(ref posix) = self.posix_footer {
                     return posix.offset_at_utc(utc_secs);
                 }
             }
         }
-        match self.transitions.binary_search_by_key(&utc_secs, |&(t, _)| t) {
+        match self.transitions.binary_search_by_key(&utc_secs, |&(t, ..)| t) {
             Ok(idx) => self.transitions[idx].1,
             Err(0) => self.initial_offset,
             Err(idx) => self.transitions[idx - 1].1,
@@ -556,8 +583,8 @@ fn parse_tzif_block(buf: &[u8], is_64: bool) -> Option<TzData> {
 
     let mut transitions = Vec::with_capacity(timecnt);
     for (t, ti) in times.into_iter().zip(type_indices.into_iter()) {
-        let (utoff, _) = *ttinfos.get(ti as usize)?;
-        transitions.push((t, utoff));
+        let (utoff, dst) = *ttinfos.get(ti as usize)?;
+        transitions.push((t, utoff, dst != 0));
     }
 
     let tail_start = off

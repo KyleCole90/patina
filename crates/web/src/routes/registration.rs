@@ -13,7 +13,7 @@ use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::registration_rows as db;
 use serde_json::{Map, Value, json};
 
-use super::accounts::settings_data::TIME_ZONES;
+use super::accounts::settings_data::zone_options;
 use super::auth::crypto::{canvas_slug, friendly_token, random_hex, scrypt_encrypt};
 use super::auth::session_cookie::{SessionHash, SessionVal, fresh_csrf_cookie};
 use super::ported;
@@ -678,14 +678,15 @@ async fn confirm_page(req: Req, nonce: String, p: Pending) -> Result<Response, F
     }
     let uid_disabled = if p.unique_id.is_empty() { "" } else { "disabled=\"disabled\" " };
     let mut tz = String::from("<select name=\"user[time_zone]\" id=\"user_time_zone\">");
-    for (value, label, sep) in TIME_ZONES {
-        if *sep {
+    let now = req.ctx.clock.now_naive();
+    for value in zone_options() {
+        if value.is_empty() {
             if tz.ends_with('\n') { tz.pop(); }
-            tz.push_str(&format!("<option value=\"\" disabled=\"disabled\">{}</option>\n", html_escape(label)));
-        } else if zone.as_deref() == Some(*value) {
-            tz.push_str(&format!("<option selected=\"selected\" value=\"{}\">{}</option>\n", html_escape(value), html_escape(label)));
+            tz.push_str("<option value=\"\" disabled=\"disabled\">-------------</option>\n");
         } else {
-            tz.push_str(&format!("<option value=\"{}\">{}</option>\n", html_escape(value), html_escape(label)));
+            let selected = if zone.as_deref() == Some(value) { " selected=\"selected\"" } else { "" };
+            let label = crate::routes::calendar::tz::zone_label(value, now);
+            tz.push_str(&format!("<option{selected} value=\"{}\">{}</option>\n", html_escape(value), html_escape(&label)));
         }
     }
     if tz.ends_with('\n') { tz.pop(); }

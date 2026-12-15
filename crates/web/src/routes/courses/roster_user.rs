@@ -3,8 +3,6 @@
 //! `context/new_roster_user.html.erb` (profiles) with `users/_name` and
 //! `users/_logins`.
 
-use std::sync::OnceLock;
-
 use axum::response::Response;
 use canvas_db::courses_rows::{self as cdb, RosterUserEnrollment};
 use canvas_db::feature_flags::ContextRef;
@@ -38,14 +36,6 @@ pub(super) const RIGHTS: &[&str] = &[
     "use_student_view",
     "manage",
 ];
-
-/// `I18nTimeZone.all.map { |tz| { name:, name_with_hour_offset: tz.to_s } }`,
-/// dumped from Rails (en); regenerate with
-/// `rust/scripts/courses/w12-roster-user/timezones.rb`.
-fn timezones() -> &'static Value {
-    static TZ: OnceLock<Value> = OnceLock::new();
-    TZ.get_or_init(|| serde_json::from_str(include_str!("timezones.json")).expect("timezones.json"))
-}
 
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -549,7 +539,7 @@ pub(super) async fn page(
             "can_view_user_generated_access_tokens": rights.view_user_generated_access_tokens,
         }),
     );
-    env.insert("TIMEZONES".into(), timezones().clone());
+    env.insert("TIMEZONES".into(), crate::routes::accounts::settings_data::timezones(now));
     env.insert("DEFAULT_TIMEZONE_NAME".into(), json!(default_tz));
     env.insert("CONTEXT_USER_DISPLAY_NAME".into(), json!(short_name));
     // `shared/_profile_main` for the viewer's own profile

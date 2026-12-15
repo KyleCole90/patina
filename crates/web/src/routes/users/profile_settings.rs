@@ -27,7 +27,7 @@ use crate::api::Fallback;
 use crate::page::error_pages::ErrorAt;
 use crate::page::{self, Crumb, Page, Req, Shell, assets, nav};
 use crate::policy_flags::PolicyFlags;
-use crate::routes::accounts::settings_data::{CROWDSOURCED_LOCALES, LOCALES, TIME_ZONES};
+use crate::routes::accounts::settings_data::{CROWDSOURCED_LOCALES, LOCALES, zone_options};
 
 /// Resolve only static template text. A user's name, email or service
 /// description can itself contain translation delimiters.
@@ -2188,9 +2188,9 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         html_esc(&tz_display),
     );
     let mut tz_matched_first = false;
-    for (i, &(val, label, is_sep)) in TIME_ZONES.iter().enumerate() {
-        if is_sep {
-            let _ = write!(out, r#"<option value="" disabled="disabled">{label}</option>"#);
+    for (i, val) in zone_options().enumerate() {
+        if val.is_empty() {
+            let _ = write!(out, r#"<option value="" disabled="disabled">-------------</option>"#);
         } else {
             if i > 0 {
                 out.push('\n');
@@ -2201,9 +2201,10 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
             } else {
                 ""
             };
+            let label = crate::routes::calendar::tz::zone_label(val, now);
             let label = match label.strip_prefix(val) {
                 Some(offset) if l != "en" => format!("{}{offset}", tz_name(val)),
-                _ => label.to_string(),
+                _ => label,
             };
             let _ = write!(out, r#"<option{sel} value="{}">{}</option>"#, html_esc(val), html_esc(&label));
         }
