@@ -2,14 +2,9 @@
 //! `noop_id` override (`wiki_page_needs_assignment?`): `apply_assignment_parameters`
 //! builds the page's Assignment, then the date update runs against it.
 
+pub use canvas_web_core::routes::assignments::page_assignment::*;
 use canvas_db::assignments_submittable as sdb;
 use canvas_db::pages_store;
-use canvas_policy::coursework_facts::CourseworkScope;
-use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::facts::Settings;
-use canvas_policy::ids::{AccountId, CourseId};
-
-use super::CwPerm;
 use crate::api::{Call, Fallback};
 
 /// What the page's create needs, checked before anything is written.
@@ -29,21 +24,7 @@ pub(super) struct Prep {
 pub(super) async fn prepare(call: &Call, course: &canvas_db::serializer_rows::Course, wiki_id: i64, page_id: i64) -> Result<Option<Prep>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let page = pages_store::find_page_by_id(pool, wiki_id, page_id, false).await?.ok_or(Fallback::NOT_FOUND)?;
-    let gscope = GroupScope { courses: vec![CourseId(course.id)], ..GroupScope::default() };
-    let mut perm = CwPerm::load(call, &gscope, &CourseworkScope::default()).await?;
-    let (acc, locked, no_group, deprioritize) = perm
-        .ask(|p| {
-            let (acc, locked) = p.inherited_setting(AccountId(course.account_id), "conditional_release", false);
-            (
-                acc,
-                locked,
-                p.feature_enabled(p.site_admin(), "wiki_page_mastery_path_no_assignment_group"),
-                p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"),
-            )
-        })
-        .await?;
-    let cs = Settings::parse(course.settings.as_deref());
-    let conditional_release = if locked || cs.get("conditional_release").is_none() { acc } else { cs.truthy("conditional_release") };
+    let (conditional_release, no_group, deprioritize) = settings(call, course).await?;
     if !conditional_release {
         return Ok(None);
     }

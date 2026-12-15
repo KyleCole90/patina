@@ -109,14 +109,16 @@ pub const SUB_LEAD: &[&str] = &[
 /// `each_submission_type { |s| s.destroy }`: the linked item destroyed after
 /// the assignment's save, with its own `ContentTag.delete_for`.
 pub enum Submittable {
-    Topic(i64, QuizTagsDestroy),
+    Topic(i64, &'static str, QuizTagsDestroy),
+    Page(Box<canvas_db::pages_store::WikiPageRow>, bool),
     Quiz(i64, QuizTagsDestroy),
 }
 
 /// What `AbstractAssignment#destroy` will write, checked before any write.
 pub struct DestroyPlan {
-    pub checkpoints: Option<(i64, Vec<i64>)>,
-    pub submittable: Option<Submittable>,
+    pub children: Vec<i64>,
+    pub peer: Option<i64>,
+    pub linked: Vec<Submittable>,
     pub tags: QuizTagsDestroy,
     pub rubric: Option<RubricUnlink>,
     pub sub_rubrics: Vec<Option<RubricUnlink>>,
@@ -155,48 +157,48 @@ impl DestroyPlan {
         deleting_quiz: Option<i64>,
     ) -> Result<Self, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    // a checkpointed topic's parent: `before_soft_delete` destroys the sub-assignments
-    let checkpoints = match existing.has_sub_assignments {
-        true => Some(
-            canvas_db::assignments_submittable::checkpointed_topic_destroy_plan(pool, asg_id)
-                .await?
-                .ok_or(Fallback("assignment destroy cascading submissions or linked items"))?,
-        ),
-        false => None,
-    };
-    let topic = |id: i64| deleted_topic != Some(id);
-    let submittable = match &checkpoints {
-        Some((topic_id, _)) if topic(*topic_id) => {
-            Some(Submittable::Topic(*topic_id, QuizTagsDestroy::plan_for(call, course_id, "DiscussionTopic", *topic_id).await?))
+    // before_soft_delete destroys checkpoint children first, then the
+    // peer review child. Only the former clear has_sub_assignments.
+    let mut children: Vec<i64> = canvas_db::checkpoint_writes::active_checkpoints(pool, asg_id).await?
+        .into_iter().map(|(id, _)| id).collect();
+    let peer = store::peer_review_sub_for_parent(pool, asg_id).await?.map(|s| s.id);
+    children.extend(peer);
+
+    let mut linked = Vec::new();
+    if let Some(id) = canvas_db::assignments_submittable::topic_for_assignment(pool, asg_id).await?
+        && deleted_topic != Some(id)
+        && let Some(topic) = canvas_db::discussions_store::find_topic(pool, "Course", course_id, id, true).await?
+    {
+        let kind = if topic.is_announcement() { "Announcement" } else { "DiscussionTopic" };
+        linked.push(Submittable::Topic(id, kind, QuizTagsDestroy::plan_for(call, course_id, "DiscussionTopic", id).await?));
+    }
+    if let Some((id, _)) = store::find_quiz_for_assignment(pool, asg_id).await?
+        && deleting_quiz != Some(id)
+    {
+        linked.push(Submittable::Quiz(id, QuizTagsDestroy::plan_for(call, course_id, "Quizzes::Quiz", id).await?));
+    }
+    if let Some((id, _, _)) = store::find_wiki_page_for_assignment(pool, asg_id).await?
+        && let Some(row) = store::find_course_wiki_page(pool, course_id, &id.to_string()).await?
+        && let Some(page) = canvas_db::pages_store::find_page_by_id(pool, row.wiki_id, id, false).await?
+        && let Some(course) = canvas_db::serializer_rows::courses(pool, &[course_id]).await?.pop()
+    {
+        let (enabled, _, _) = super::page_assignment::settings(call, &course).await?;
+        if enabled {
+            let permanent = crate::routes::quizzes::common::site_admin_feature_enabled(call, "permanent_page_links").await?;
+            linked.push(Submittable::Page(Box::new(page), permanent));
         }
-        Some(_) => None,
-        None => match match deleted_topic {
-            Some(_) => canvas_db::discussions_store::graded_topic_assignment_submittable(pool, asg_id).await?,
-            None => store::assignment_destroy_submittable(pool, asg_id, deleting_quiz).await?,
-        } {
-            store::DestroySubmittable::None => None,
-            store::DestroySubmittable::Topic(id) => {
-                Some(Submittable::Topic(id, QuizTagsDestroy::plan_for(call, course_id, "DiscussionTopic", id).await?))
-            }
-            store::DestroySubmittable::Quiz(id) => {
-                Some(Submittable::Quiz(id, QuizTagsDestroy::plan_for(call, course_id, "Quizzes::Quiz", id).await?))
-            }
-            store::DestroySubmittable::Other => {
-                return Err(Fallback("assignment destroy cascading submissions or linked items"));
-            }
-        },
-    };
+    }
     let tags = QuizTagsDestroy::plan_for(call, course_id, "Assignment", asg_id).await?;
     let rubric = RubricUnlink::plan(pool, asg_id, existing.points_possible).await?;
     let mut sub_rubrics = Vec::new();
-    if let Some((_, subs)) = &checkpoints {
-        for sub in subs {
+    {
+        for sub in &children {
             // a `SubAssignment` row
             let points = canvas_db::submissions_grading::load_grading_assignment(pool, *sub).await?.and_then(|a| a.points_possible);
             sub_rubrics.push(RubricUnlink::plan(pool, *sub, points).await?);
         }
     }
-    Ok(Self { checkpoints, submittable, tags, rubric, sub_rubrics })
+    Ok(Self { children, peer, linked, tags, rubric, sub_rubrics })
     }
 
     /// The writes. `lead` overrides the deleted save's version lead; `wrote`
@@ -213,7 +215,7 @@ impl DestroyPlan {
         now: chrono::NaiveDateTime,
     ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let Self { checkpoints, submittable, tags, rubric, sub_rubrics } = self;
+    let Self { children, peer, linked, tags, rubric, sub_rubrics } = self;
     let guard = |wrote: bool| move |f: Fallback| if wrote { Fallback::after_write(f) } else { f };
     // `ContentTag.delete_for(self)`: the first write; a fallback after any
     // write answers Rails' 500
@@ -223,6 +225,9 @@ impl DestroyPlan {
     // save's version then leads with `updated_at`
     let lead: &[&str] = if let Some(lead) = lead {
         lead
+    } else if existing.points_possible.is_none() && existing.grading_type.as_deref() == Some("not_graded") {
+        &["context_id", "workflow_state", "id", "points_possible", "final_grader_id", "grader_count",
+          "grader_names_visible_to_final_grader", "grader_comments_visible_to_graders", "graders_anonymous_to_graders", "grading_type"]
     } else if rubric.is_some() {
         &["context_id", "workflow_state", "id", "updated_at"]
     } else {
@@ -242,8 +247,12 @@ impl DestroyPlan {
         rubric.apply(call, asg_id, course.root_account_id, now).await.map_err(guard(wrote))?;
         wrote = true;
     }
-    if let Some((_, subs)) = &checkpoints {
-        for (sub, rubric) in subs.iter().zip(sub_rubrics) {
+    {
+        for (sub, rubric) in children.iter().zip(sub_rubrics) {
+            let mut sub_lead = SUB_LEAD.to_vec();
+            if Some(*sub) == peer {
+                sub_lead.push("submission_types");
+            }
             let sub_points = rubric.as_ref().and_then(RubricUnlink::folded_points);
             if let Some(rubric) = rubric {
                 rubric.apply(call, *sub, course.root_account_id, now).await.map_err(guard(wrote))?;
@@ -256,11 +265,11 @@ impl DestroyPlan {
                 canvas_db::assignments_submittable::set_points_possible_column(pool, *sub, points)
                     .await
                     .map_err(Fallback::after_write)?;
-                super::api_crud::destroy_assignment_saves_folded(call, course.id, *sub, existing.assignment_group_id, SUB_LEAD, before, now)
+                super::api_crud::destroy_assignment_saves_folded(call, course.id, *sub, existing.assignment_group_id, &sub_lead, before, now)
                     .await
                     .map_err(Fallback::after_write)?;
             } else {
-                super::destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, SUB_LEAD, now)
+                super::destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, &sub_lead, now)
                     .await
                     .map_err(guard(wrote))?;
             }
@@ -279,7 +288,7 @@ impl DestroyPlan {
             .await
             .map_err(guard(wrote))?;
     }
-    if checkpoints.is_some() {
+    if existing.has_sub_assignments && children.iter().any(|id| Some(*id) != peer) {
         // the sub-assignments' `sync_parent_has_sub_flag` (after commit): `update!` on
         // the same record, so its version keeps the destroy's leading keys
         canvas_db::assignments_submittable::clear_has_sub_assignments(pool, asg_id, now).await.map_err(Fallback::after_write)?;
@@ -288,13 +297,14 @@ impl DestroyPlan {
         av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await.map_err(Fallback::after_write)?;
         tx.commit().await.map_err(Fallback::after_write)?;
     }
-    match submittable {
-        Some(Submittable::Topic(topic_id, topic_tags)) => {
+    for item in linked {
+        match item {
+        Submittable::Topic(topic_id, kind, topic_tags) => {
             // `DiscussionTopic#destroy`: its tags, then its deleted save; its own
             // `assignment.destroy` is skipped since the assignment is already deleted
             topic_tags.run(call, now).await.map_err(Fallback::after_write)?;
             let test_mode = call.ctx.app.test_mode;
-            canvas_db::discussions_store::soft_delete_topic(pool, topic_id, "Course", course.id, "DiscussionTopic", test_mode, now)
+            canvas_db::discussions_store::soft_delete_topic(pool, topic_id, "Course", course.id, kind, test_mode, now)
                 .await
                 .map_err(Fallback::after_write)?;
             if !test_mode {
@@ -303,14 +313,19 @@ impl DestroyPlan {
                     .map_err(Fallback::after_write)?;
             }
         }
-        Some(Submittable::Quiz(quiz_id, quiz_tags)) => {
+        Submittable::Quiz(quiz_id, quiz_tags) => {
             quiz_tags.run(call, now).await.map_err(Fallback::after_write)?;
             // loaded through the assignment's `has_one :quiz`
             canvas_db::quizzes_store::soft_delete_quiz(pool, quiz_id, now, &["assignment_id", "id", "workflow_state", "deleted_at"])
                 .await
                 .map_err(Fallback::after_write)?;
         }
-        None => {}
+        Submittable::Page(page, permanent) => {
+            let lead = ["assignment_id", "publish_at", "context_type", "title", "old_assignment_id", "body", "revised_at"];
+            crate::routes::pages::delete_page_rows(call, &page, "Course", course.id, permanent, &lead)
+                .await.map_err(Fallback::after_write)?;
+        }
+        }
     }
     Ok(())
 }

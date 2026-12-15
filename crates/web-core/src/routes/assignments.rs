@@ -12,6 +12,7 @@ pub mod grading_periods;
 pub mod groups_api;
 pub mod moderation;
 pub mod overrides;
+pub mod page_assignment;
 pub mod pages;
 pub use pages::syllabus_view;
 pub mod slm;
