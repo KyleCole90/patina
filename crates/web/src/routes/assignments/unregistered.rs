@@ -121,14 +121,16 @@ pub async fn accessibility_queue_scan(
 }
 
 pub async fn no_context_index(State(app): State<AppState>, req: Request) -> Response {
-    let headers = req.headers().clone();
-    let fullpath = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| "/assignments".into());
-    let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| no_context_index_action(call, headers, fullpath, lang)).await
+    let xhr = req.headers().get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    crate::page::serve(app, req, move |req| async move {
+        if req.ctx.login.is_none() {
+            return login_redirect_store_location(&req);
+        }
+        // @context == @current_user
+        let shell = crate::page::Shell::load_k5(&req).await?;
+        let res = crate::redirect::found(&shell.dashboard_url()?);
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+    }).await
 }
 
 pub async fn no_context_show(
@@ -139,29 +141,38 @@ pub async fn no_context_show(
     let (parts, body) = req.into_parts();
     let facts = crate::rescue::RequestFacts::new(&parts);
     let headers = parts.headers.clone();
-    let fullpath = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| format!("/assignments/{raw_id}"));
     let req = Request::from_parts(parts, body);
-    // `/assignments/:id(.:format)`: the suffix decides the format before Accept
-    let wants_html = match api::format::split(&raw_id) {
-        Ok((_, api::format::Format::Html)) => true,
-        Ok((_, api::format::Format::Other(_))) => false,
-        _ => request_wants_html(&req),
-    };
-    let lang = accept_language(&req);
-    if !wants_html {
-        return api::serve_json(app, req, move |call| {
-            no_context_show_non_html(call, raw_id, headers, fullpath, lang)
-        })
-        .await;
-    }
-    crate::page::serve(app, req, move |preq| {
-        no_context_show_action(preq, raw_id, headers, fullpath, facts, lang)
-    })
-    .await
+    let wants_html = request_wants_html(&req);
+    crate::page::serve(app, req, move |preq| async move {
+        let (id, suffix) = api::format::split(&raw_id)?;
+        let Some(login) = &preq.ctx.login else {
+            return login_redirect_store_location(&preq);
+        };
+        // The suffix decides the format before Accept.
+        let fmt = match suffix {
+            api::format::Format::Other(ext) => Some(api::format::mime_symbol(ext)),
+            api::format::Format::Html => None,
+            _ if !wants_html => Some(accept_mime_symbol(&headers)),
+            _ => None,
+        };
+        if let Some(fmt) = fmt {
+            let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+            return Ok(unsupported_format(fmt, xhr));
+        }
+        let act = crate::rescue::Action {
+            controller: "assignments",
+            action: "show",
+            path_params: &[("id", id)],
+            format_json: false,
+            context: Some(("User", login.user.id)),
+        };
+        let raised = crate::rescue::Raised {
+            class: "NoMethodError",
+            message: "undefined method 'assignments' for an instance of User",
+        };
+        let shell = crate::page::Shell::load_k5(&preq).await?;
+        crate::rescue::server_error(&preq, &shell, &facts, &act, &raised, crate::page::Page::default()).await
+    }).await
 }
 
 pub async fn rubric_data(
@@ -206,12 +217,8 @@ pub async fn tool_launch(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    let fullpath = req
-        .uri()
-        .path_and_query()
-        .map_or_else(|| req.uri().path().to_string(), |pq| pq.as_str().to_string());
-    crate::page::serve(app, req, move |preq| {
-        tool_launch_action(preq, raw_course, raw_asg, headers, fullpath)
+    crate::routes::auth::login_redirect::serve_user(app, req, move |preq| {
+        tool_launch_action(preq, raw_course, raw_asg, headers)
     })
     .await
 }
@@ -665,12 +672,6 @@ async fn retry_alignment_clone_action(
             json!({ "error": "invalid status" }),
         ));
     }
-    // If OutcomesService is configured on the root account, fall back before any write so
-    // Rails performs the outbound HTTP clone request.
-    if source.is_some() && outcomes_service_settings(pool, destination.root_account_id).await?.is_some() {
-        return Err(Fallback("assignments_api#retry_alignment_clone outcomes service enabled"));
-    }
-
     let now = call.ctx.clock.now_naive();
     let gscope = GroupScope {
         accounts: vec![AccountId(course.root_account_id)],
@@ -704,13 +705,25 @@ async fn retry_alignment_clone_action(
     tx.commit().await?;
     store::touch_assignment_group_of(pool, asg_id, now).await?;
 
+    // update_grades_if_details_changed runs after each workflow change commits.
+    super::recompute_student_scores(call.ctx.app.test_mode, pool, target.context_id, super::RecomputeFrom::Controller, now)
+        .await.map_err(Fallback::after_write)?;
+
     // Evaluating old_assignment.id raises inside the service rescue clause.
-    if source.is_none() {
+    let cloned = match source {
+        Some(ref old) => crate::routes::outcomes_rubrics::outcomes_service::batch_clone(
+            &call, destination.root_account_id, old.id, asg_id, destination.id, old.context_id,
+        ).await.map_err(Fallback::after_write)?,
+        None => false,
+    };
+    if !cloned {
         store::set_assignment_workflow_state(pool, asg_id, "failed_to_clone_outcome_alignment", now).await?;
         let attrs = av::load_attrs(pool, asg_id).await.map_err(Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, asg_id, &attrs.version_yaml(&lead), now).await?;
         tx.commit().await?;
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, target.context_id, super::RecomputeFrom::Controller, now)
+            .await.map_err(Fallback::after_write)?;
     }
     let mut result = render_single_assignment_or_quiz(&call, &destination, asg_id, use_quiz_json, now)
         .await
@@ -1301,44 +1314,6 @@ fn a11y_assignment_scan_json(
 // 8 & 9. `GET /assignments` & `GET /assignments/:id` (no-context)
 // ---------------------------------------------------------------------------
 
-async fn no_context_index_action(
-    call: Call,
-    headers: HeaderMap,
-    fullpath: String,
-    lang: Option<String>,
-) -> Outcome {
-    english(&call, lang.as_deref()).await?;
-    if call.ctx.login.is_none() {
-        return login_redirect_store_location(&call, &headers, &fullpath);
-    }
-    // `@context == @current_user` -> `redirect_to(dashboard_url)`
-    let mut res = crate::redirect::found(&format!("{}/", call.origin));
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(res)
-}
-
-async fn no_context_show_non_html(
-    call: Call,
-    raw_id: String,
-    headers: HeaderMap,
-    fullpath: String,
-    lang: Option<String>,
-) -> Outcome {
-    let suffix = api::format::split(&raw_id)?.1;
-    if call.ctx.login.is_none() {
-        english(&call, lang.as_deref()).await?;
-        return login_redirect_store_location(&call, &headers, &fullpath);
-    }
-    // `render body: "endpoint does not support #{request.format.symbol}"`
-    let fmt = match suffix {
-        api::format::Format::Other(ext) => api::format::mime_symbol(ext),
-        _ => accept_mime_symbol(&headers),
-    };
-    let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
-    Ok(unsupported_format(fmt, xhr))
-}
-
 /// Map a non-HTML `Accept` header's first media type to Rails' `Mime::Type#symbol`.
 fn accept_mime_symbol(headers: &HeaderMap) -> &'static str {
     let Some(accept) = api::format::negotiated_accept(headers) else {
@@ -1388,41 +1363,6 @@ pub(super) fn unsupported_format(symbol: &str, xhr: bool) -> Response {
     res
 }
 
-async fn no_context_show_action(
-    preq: crate::page::Req,
-    raw_id: String,
-    headers: HeaderMap,
-    fullpath: String,
-    facts: crate::rescue::RequestFacts,
-    lang: Option<String>,
-) -> Result<Response, Fallback> {
-    let id = api::format::split(&raw_id)?.0;
-    if preq.ctx.login.is_none() {
-        let call = Call {
-            ctx: preq.ctx.clone(),
-            params: preq.params.clone(),
-            enc: api::Encoding::default(),
-            origin: preq.base_url(),
-        };
-        english(&call, lang.as_deref()).await?;
-        return login_redirect_store_location(&call, &headers, &fullpath);
-    }
-    let me = preq.ctx.login.as_ref().unwrap().user.id;
-    let act = crate::rescue::Action {
-        controller: "assignments",
-        action: "show",
-        path_params: &[("id", id)],
-        format_json: false,
-        context: Some(("User", me)),
-    };
-    let raised = crate::rescue::Raised {
-        class: "NoMethodError",
-        message: "undefined method 'assignments' for an instance of User",
-    };
-    let shell = crate::page::Shell::load(&preq).await?;
-    crate::rescue::server_error(&preq, &shell, &facts, &act, &raised, crate::page::Page::default()).await
-}
-
 fn request_wants_html(req: &Request) -> bool {
     if req.uri().path().ends_with(".json") {
         return false;
@@ -1438,29 +1378,27 @@ fn request_wants_html(req: &Request) -> bool {
     false
 }
 
-fn login_redirect_store_location(call: &Call, headers: &HeaderMap, fullpath: &str) -> Outcome {
+fn login_redirect_store_location(req: &crate::page::Req) -> Outcome {
     use super::super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
-    let key = &call.ctx.app.cookie_key;
-    if call
-        .ctx
-        .session
-        .as_ref()
-        .is_some_and(|s| s.page_state_besides_flash || s.require_terms)
-    {
-        return Err(Fallback("assignments login redirect with session state"));
-    }
-    let now = call.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
-    let url = format!("{}{fullpath}", call.origin);
-    if let Some(clean) = clean_return_to(&url, &call.origin) {
+    let key = &req.ctx.app.cookie_key;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_ctx(&req.ctx);
+    let origin = req.base_url();
+    // require_context stores the location and keeps the incoming flash
+    // without adding require_user's warning or forwarding login options.
+    if let Some(clean) = clean_return_to(&req.fullpath, &origin) {
         sess.set_str("return_to", &clean);
+    } else {
+        sess.delete("return_to");
     }
-    let mut res = crate::redirect::found(&format!("{}/login", call.origin));
+    sess.flash_keep();
+    let mut res = crate::redirect::found(&format!("{origin}/login"));
     let (_, csrf_cookie) = fresh_csrf_cookie();
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.append(header::SET_COOKIE, csrf_cookie);
     h.append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
     Ok(res)
 }
 
@@ -1758,11 +1696,7 @@ async fn tool_launch_action(
     raw_course: String,
     raw_asg: String,
     headers: HeaderMap,
-    fullpath: String,
 ) -> Result<Response, Fallback> {
-    if preq.ctx.login.is_none() {
-        return login_redirect_store_location_page(&preq, &headers, &fullpath);
-    }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let pool = preq.ctx.app.db.default_pool();
@@ -1788,38 +1722,6 @@ async fn tool_launch_action(
         );
     }
     super::pages::show_assignment_borderless(preq, raw_course, raw_asg, headers).await
-}
-
-fn login_redirect_store_location_page(
-    req: &crate::page::Req,
-    headers: &HeaderMap,
-    fullpath: &str,
-) -> Result<Response, Fallback> {
-    use super::super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
-    let key = &req.ctx.app.cookie_key;
-    if req
-        .ctx
-        .session
-        .as_ref()
-        .is_some_and(|s| s.page_state_besides_flash || s.require_terms)
-    {
-        return Err(Fallback("assignments login redirect with session state"));
-    }
-    let now = req.ctx.clock.now().timestamp();
-    let origin = req.base_url();
-    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
-    let url = format!("{origin}{fullpath}");
-    if let Some(clean) = clean_return_to(&url, &origin) {
-        sess.set_str("return_to", &clean);
-    }
-    let mut res = crate::redirect::found(&format!("{origin}/login"));
-    let (_, csrf_cookie) = fresh_csrf_cookie();
-    let h = res.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.append(header::SET_COOKIE, csrf_cookie);
-    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    res.extensions_mut().insert(crate::page::FlashSwept);
-    Ok(res)
 }
 
 fn redirect_with_flash_page(

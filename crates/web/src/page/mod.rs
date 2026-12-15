@@ -510,6 +510,7 @@ fn renders_html_for_any_format(path: &str) -> bool {
 fn answers_json_itself(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     matches!(segs.as_slice(), ["media_attachments", _, "immersive_view"] | ["help_links"] | ["accounts", _, "sub_accounts" | "sub_accounts.json"])
+        || matches!(segs.as_slice(), ["assignments"] | ["assignments", _])
         || matches!(segs.as_slice(), ["courses", _, "search"])
         || matches!(segs.as_slice(), ["courses" | "groups", _, "discussion_topics", id, rest @ ..]
             if !matches!(rest, ["insights" | "edit"]) && id.split('.').next().is_some_and(|s| s.parse::<i64>().is_ok()))
@@ -529,7 +530,7 @@ fn handles_any_format(path: &str) -> bool {
         segs.as_slice(),
         ["external_content", "cancel" | "success", _]
             | ["external_content", "success", _, _]
-            | ["groups" | "accounts" | "users", _, "external_content", "success", _]
+            | ["courses" | "groups" | "accounts" | "users", _, "external_content", "success", _]
             | ["courses" | "groups" | "accounts" | "users", _, "external_content", "success", _, _]
     );
     let groups_new = matches!(segs.as_slice(), ["courses", _, "groups", "new"]);

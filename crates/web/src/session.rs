@@ -518,7 +518,15 @@ pub(crate) async fn terms_required(mut req: crate::page::Req) -> Result<axum::re
     if let Some(s) = req.ctx.session.as_mut() {
         s.require_terms = false;
     }
-    let shell = Shell::load(&req).await?;
+    // A route's JSON suffix overrides the browser's Accept header.
+    if req.path.ends_with(".json") {
+        req.html_format = false;
+    }
+    let shell = if req.ctx.login.is_some() {
+        Shell::load_k5(&req).await?
+    } else {
+        Shell::load_anonymous(&req).await?
+    };
     let pool = req.ctx.app.db.default_pool();
     // `terms_required?` creates the account's row when it has none; the
     // dummy root account gets none, so the view calls `terms_type` on nil
