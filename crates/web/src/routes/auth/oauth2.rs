@@ -23,7 +23,7 @@ use chrono::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
-use crate::api::{Fallback, Params, json as api_json};
+use crate::api::{Fallback, Param, Params, json as api_json};
 use crate::ctx::{Ctx, CtxError};
 use crate::proxy;
 use crate::redirect;
@@ -115,12 +115,8 @@ where
     let origin = format!("{scheme}://{host}");
 
     let parts_for_fallback = parts.clone();
-    match handler(ctx, parts, params, origin).await {
-        Ok(res) => res,
-        Err(Fallback(why)) => {
-            proxy::forward_parts(&app, parts_for_fallback, Body::from(bytes), why).await
-        }
-    }
+    let result = handler(ctx, parts, params, origin).await;
+    super::login::finish_web(&app, parts_for_fallback, Body::from(bytes), result).await
 }
 
 fn oauth_error_response(error: &str, description: &str, status: StatusCode) -> Response {
@@ -795,6 +791,158 @@ async fn deny_action(
 // POST /login/oauth2/token
 // ============================================================================
 
+/// ClientCredentials uses the form fields even when HTTP Basic is present.
+/// A JWT assertion selects the key by subject, but cannot authorize a grant
+/// until its signature, audience and timestamps have all been checked.
+async fn client_credentials(ctx: &Ctx, params: &Params, origin: &str) -> Outcome {
+    use crate::page::services_jwt;
+    use crate::routes::lti::crypto::{decode_jwt_unverified, sign_jwt_hs256};
+    let pool = ctx.app.db.default_pool();
+    let invalid = |message: &str| oauth_error_response("invalid_request", message, StatusCode::BAD_REQUEST);
+    let assertion = if params.get("client_assertion_type") == Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer") {
+        let raw = params.get("client_assertion")
+            .ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'count' for nil".into()))?;
+        let (header, claims) = decode_jwt_unverified(raw).map_err(|e| {
+            let (class, message) = e.rails_category_and_message();
+            Fallback::raised(class, message.into())
+        })?;
+        Some((raw, header, claims))
+    } else {
+        None
+    };
+    let subject = match &assertion {
+        Some((_, _, claims)) => claims.get("sub").cloned().unwrap_or(Value::Null),
+        None => params.value("client_id").map(Param::to_json).unwrap_or(Value::Null),
+    };
+    let raw_id = match &subject {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => String::new(),
+    };
+    // Provider#client_id_is_valid? requires a signed 64-bit integer.
+    let key = match raw_id.trim().parse::<i64>().ok() {
+        Some(id) => canvas_db::dev_keys_store::find(pool, id).await.map_err(crate::api::raised::db_err)?,
+        None => None,
+    };
+    let Some(key) = key.filter(|k| k.workflow_state == "active") else {
+        return Ok(oauth_error_response("invalid_client", "unknown client", StatusCode::UNAUTHORIZED));
+    };
+    let now = ctx.clock.now().timestamp();
+    let audience = format!("{origin}/login/oauth2/token");
+    let host = origin.split_once("://").map_or(origin, |(_, h)| h);
+    let mut service = None;
+    let mut token_audience = json!(audience);
+    if let Some((token, header, claims)) = assertion {
+        use super::oidc_jwks::{parse_set, verify, Verified};
+        let verified = if let Some(url) = key.public_jwk_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            // No cache: revoked keys must stop authorizing new tokens immediately.
+            let response = match crate::canvas_http::get(url, 3, ctx.app.test_mode).await {
+                Ok(response) => response,
+                Err(e) => {
+                    let (class, message) = crate::canvas_http::ruby_error(&e, url);
+                    if class.starts_with("CanvasHttp::") || class == "EOFError" {
+                        return Ok(invalid(&format!("JWK Error: {message}")));
+                    }
+                    return Err(Fallback::raised(class, message));
+                }
+            };
+            let Some(keys) = parse_set(&String::from_utf8_lossy(&response.body)) else {
+                return Ok(invalid("JWK Error: Invalid JSON"));
+            };
+            verify(token, &header, &keys)
+        } else if let Some(mut jwk) = key.public_jwk.as_deref().and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok()) {
+            if header.get("alg").and_then(Value::as_str) != Some("RS256") {
+                return Ok(invalid("JWS signature invalid."));
+            }
+            // A single configured key has no kid lookup.
+            let mut selected = header.clone();
+            selected["kid"] = json!("configured");
+            jwk.insert("kid".into(), json!("configured"));
+            verify(token, &selected, &[jwk])
+        } else {
+            return Ok(invalid("JWS signature invalid."));
+        };
+        if verified != Verified::Ok {
+            return Ok(invalid("JWS signature invalid."));
+        }
+        let domain = crate::security_yml::oidc_auth_domain(host);
+        token_audience = json!([audience, domain]);
+        let errors = services_jwt::validate_claims(claims.as_object().expect("JWT object"), &[&audience, &domain], now, "sub", "jti", true);
+        if !errors.is_empty() {
+            return Ok(invalid(&errors.join(" | ")));
+        }
+    } else {
+        let secret_ok = match (key.api_key.as_deref(), params.get("client_secret")) {
+            (Some(expected), Some(given)) => secure_compare(expected.as_bytes(), given.as_bytes()),
+            _ => false,
+        };
+        if !secret_ok {
+            return Ok(oauth_error_response("invalid_client", "invalid client", StatusCode::UNAUTHORIZED));
+        }
+        if key.authorized_flows.iter().any(|s| s == "service_user_client_credentials") {
+            service = db::service_user(pool, key.id).await.map_err(crate::api::raised::db_err)?;
+        }
+        if let Some((_, _, state, _)) = &service {
+            if crate::routes::lti::dev_key_test_cluster_blocked(pool, key.test_cluster_only).await? {
+                return Ok(invalid("Unknown client_id"));
+            }
+            if state == "deleted" {
+                return Ok(invalid("No active service"));
+            }
+        } else if key.client_credentials_audience.as_deref() != Some("external") {
+            return Ok(invalid("assertion method not supported for this grant_type"));
+        }
+    }
+    let scopes: Vec<_> = params.get("scope").or_else(|| params.get("scopes")).unwrap_or("").split_ascii_whitespace().collect();
+    let allowed = parse_yaml_string_array(key.scopes.as_deref());
+    let missing: Vec<_> = scopes.iter().copied().filter(|s| !allowed.iter().any(|a| a == s)).collect();
+    if !missing.is_empty() || (scopes.is_empty() && (service.is_none() || key.require_scopes)) {
+        let desc = format!(
+            "A requested scope is invalid, unknown, malformed, or exceeds the scope granted by the resource owner. The following scopes were requested, but not granted: {}",
+            to_sentence(&missing)
+        );
+        return Ok(oauth_error_response("invalid_scope", &desc, StatusCode::BAD_REQUEST));
+    }
+    let body = if let Some((user, uuid, _, internal)) = service {
+        let base = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)?;
+        let account = canvas_db::accounts::uuid(pool, ctx.domain_root_account.id).await.map_err(crate::api::raised::db_err)?.unwrap_or_default();
+        let mint = crate::inst_access::MintParams {
+            user_uuid: &uuid, account_uuid: &account, canvas_domain: host,
+            real_user_uuid: None, real_user_shard_id: None, user_global_id: base + user,
+            real_user_global_id: None, region: None, now, unencrypted: true,
+        };
+        let token = crate::inst_access::mint_for_client(Some(pool), ctx.app.test_mode, &mint, Some((base + key.id, internal)))
+            .await.map_err(|e| match e {
+                crate::inst_access::MintError::Config(msg) => Fallback::raised("InstAccess::ConfigError", msg.into()),
+                crate::inst_access::MintError::Argument(msg) => Fallback::raised("ArgumentError", msg.into()),
+            })?;
+        json!({"access_token":token, "token_type":"Bearer", "expires_in":3600})
+    } else {
+        let scope = scopes.join(" ");
+        let mut claims = json!({
+            "iss": crate::security_yml::lti_iss(), "sub": subject, "aud": token_audience, "iat": now,
+            "exp": now + 3600, "jti": services_jwt::random_uuid_v4(), "scopes": scope,
+        });
+        if let Some(id) = key.account_id {
+            let uuid = canvas_db::accounts::uuid(pool, id).await.map_err(crate::api::raised::db_err)?;
+            claims["canvas.instructure.com"] = json!({"account_uuid": uuid});
+        }
+        let token = if key.client_credentials_audience.as_deref() == Some("external")
+            && let Some((rsa, kid)) = services_jwt::load_signing_key(pool, ctx.app.test_mode, "oauth2-asymmetric").await?
+        {
+            crate::inst_access::sign_rs256_jws(&claims, &rsa, kid.as_deref())
+                .map_err(|e| Fallback::raised("OpenSSL::PKey::RSAError", e.to_string()))?
+        } else {
+            sign_jwt_hs256(&claims, crate::security_yml::jwt_encryption_key()?)
+        };
+        json!({"access_token":token, "token_type":"Bearer", "expires_in":3600, "scope":scope})
+    };
+    let mut response = api_json::Encoding::default().render(StatusCode::OK, body);
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(response)
+}
+
 async fn token_action(
     ctx: Ctx,
     parts: axum::http::request::Parts,
@@ -831,7 +979,15 @@ async fn token_action(
     };
 
     if grant_type == "client_credentials" {
-        return Err(Fallback("oauth2 client_credentials grant"));
+        let result = client_credentials(&ctx, &params, &_origin).await;
+        if result.is_err() {
+            crate::after_write::note_error_at(crate::page::error_pages::ErrorAt { before_format: true, ..Default::default() });
+        } else if ctx.session_cookie.is_none()
+            && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+        {
+            rc.forget_session_id();
+        }
+        return result;
     }
     if grant_type != "authorization_code" && grant_type != "refresh_token" {
         return Ok(oauth_error_response(

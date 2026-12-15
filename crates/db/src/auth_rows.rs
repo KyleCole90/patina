@@ -2207,3 +2207,15 @@ pub async fn update_auth_provider_settings(pool: &PgPool, id: i64, settings: &st
         .await?;
     Ok(())
 }
+
+/// DeveloperKey.service_user, preserving a deleted service for validation.
+pub async fn service_user(pool: &PgPool, key: i64) -> Result<Option<(i64, String, String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.uuid, u.workflow_state, COALESCE(k.internal_service, false)
+         FROM public.developer_keys k JOIN public.users u ON u.id = k.service_user_id
+         WHERE k.id = $1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}

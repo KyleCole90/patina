@@ -238,6 +238,16 @@ pub(crate) async fn mint_token(
     test_mode: bool,
     p: &MintParams<'_>,
 ) -> Result<String, MintError> {
+    mint_for_client(pool, test_mode, p, None).await
+}
+
+/// Service-user grants also carry the issuing key and service flag.
+pub(crate) async fn mint_for_client(
+    pool: Option<&PgPool>,
+    test_mode: bool,
+    p: &MintParams<'_>,
+    client: Option<(i64, bool)>,
+) -> Result<String, MintError> {
     if p.user_uuid.trim().is_empty() || p.account_uuid.trim().is_empty() {
         return Err(MintError::Argument("Must provide user uuid and account uuid"));
     }
@@ -267,6 +277,10 @@ pub(crate) async fn mint_token(
     }
     if let Some(region) = p.region {
         payload.insert("region".into(), json!(region));
+    }
+    if let Some((id, internal)) = client {
+        payload.insert("client_id".into(), json!(id));
+        payload.insert("instructure_service".into(), json!(internal));
     }
     let jws = sign_rs256_jws(&Value::Object(payload), priv_key, None)
         .map_err(|_| MintError::Config("Private signing key needed to produce tokens"))?;

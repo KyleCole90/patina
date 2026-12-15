@@ -54,7 +54,15 @@ pub(crate) async fn load_present_jwk(
     pool: &canvas_db::PgPool,
     test_mode: bool,
 ) -> Result<Option<(rsa::RsaPrivateKey, Option<String>)>, Fallback> {
-    let raw = crate::dynamic_settings::find(Some("services-jwt"))
+    load_signing_key(pool, test_mode, "services-jwt").await
+}
+
+pub(crate) async fn load_signing_key(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    prefix: &'static str,
+) -> Result<Option<(rsa::RsaPrivateKey, Option<String>)>, Fallback> {
+    let raw = crate::dynamic_settings::find(Some(prefix))
         .tree("store")
         .fetch(Some(pool), test_mode, "jwk-present.json", None)
         .await
@@ -488,6 +496,12 @@ pub fn jose_decode(input: &[u8], key: Option<&[u8]>) -> Result<Jose, JoseError> 
 pub(crate) fn validate_standard_claims(
     jwt: &Map<String, Value>, expected_aud: &str, now_secs: i64, subject: &str, nonce: &str,
 ) -> Vec<String> {
+    validate_claims(jwt, &[expected_aud], now_secs, subject, nonce, false)
+}
+
+pub(crate) fn validate_claims(
+    jwt: &Map<String, Value>, audiences: &[&str], now_secs: i64, subject: &str, nonce: &str, full_errors: bool,
+) -> Vec<String> {
     let mut errs = Vec::new();
     let mut missing = Vec::new();
     let has = |k: &str| jwt.contains_key(k);
@@ -514,13 +528,13 @@ pub(crate) fn validate_standard_claims(
         return errs;
     }
     let aud_ok = match jwt.get("aud") {
-        Some(Value::String(s)) => s == expected_aud,
-        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_aud)),
+        Some(Value::String(s)) => audiences.contains(&s.as_str()),
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str().is_some_and(|s| audiences.contains(&s))),
         _ => false,
     };
     if !aud_ok {
         errs.push("the 'aud' is invalid".into());
-        return errs;
+        if !full_errors { return errs; }
     }
     let Some(exp) = jwt.get("exp").and_then(Value::as_f64) else {
         errs.push("the 'exp' must be a number".into());
@@ -528,7 +542,7 @@ pub(crate) fn validate_standard_claims(
     };
     if exp < now_secs as f64 {
         errs.push("the JWT has expired".into());
-        return errs;
+        if !full_errors { return errs; }
     }
     let Some(iat) = jwt.get("iat").and_then(Value::as_f64) else {
         errs.push("the 'iat' must be a number".into());
@@ -536,7 +550,6 @@ pub(crate) fn validate_standard_claims(
     };
     if iat < (now_secs - 300) as f64 {
         errs.push("the 'iat' must be less than 300 seconds old".into());
-        return errs;
     }
     if iat > (now_secs + 30) as f64 {
         errs.push("the 'iat' must not be in the future".into());
