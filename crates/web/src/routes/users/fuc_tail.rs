@@ -124,7 +124,7 @@ pub async fn oauth(State(app): State<AppState>, req: Request) -> Response {
         };
         if super::profile_settings::service_available(&r.ctx, name).await? {
             if name == "google_drive" {
-                return Err(Fallback("users#oauth google_drive plugin enabled"));
+                return drive_start(&r, xhr).await;
             }
             // No template or explicit response for the other services.
             if !xhr && r.html_format {
@@ -158,6 +158,8 @@ pub async fn oauth_success(State(app): State<AppState>, req: Request) -> Respons
         .and_then(|v| v.to_str().ok())
         == Some("https");
     let raw_query = req.uri().query().map(str::to_string);
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve(app, req, move |call| async move {
         let pool = call.ctx.app.db.default_pool();
         let me = call.ctx.user_id();
@@ -173,7 +175,7 @@ pub async fn oauth_success(State(app): State<AppState>, req: Request) -> Respons
             && call.params.get("state").is_some()
             && call.params.get("service") == Some("google_drive")
         {
-            return Err(Fallback("users#oauth_success google_drive callback"));
+            return drive_callback(&call, &parts, xhr, &fallback_url).await;
         } else {
             None
         };
@@ -236,3 +238,135 @@ pub async fn oauth_success(State(app): State<AppState>, req: Request) -> Respons
     .await
 }
 
+use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
+
+struct DriveClient {
+    id: String,
+    secret: Option<String>,
+    redirect: String,
+}
+
+impl DriveClient {
+    async fn load(ctx: &crate::ctx::Ctx) -> Result<Self, Fallback> {
+        let plugin = canvas_db::google_drive_rows::google_drive_plugin(ctx.app.db.default_pool()).await?;
+        let settings = canvas_policy::facts::Settings::parse(plugin.as_ref().and_then(|(s, _)| s.as_deref()));
+        let secret = settings.str("client_secret_enc").zip(settings.str("client_secret_salt")).and_then(|(enc, salt)| {
+            canvas_core::security::decrypt_password(enc, salt, "instructure_plugin_setting", &ctx.app.encryption_keys)
+        });
+        Ok(Self {
+            id: settings.str("client_id").unwrap_or_default().into(),
+            secret,
+            redirect: settings.str("redirect_uri").unwrap_or_default().into(),
+        })
+    }
+}
+
+fn drive_redirect(ctx: &crate::ctx::Ctx, mut session: SessionHash, url: &str, xhr: bool) -> Response {
+    let mut res = crate::redirect::found(url);
+    res.headers_mut().append(axum::http::header::SET_COOKIE,
+        session.to_set_cookie(&ctx.app.cookie_key, ctx.clock.now().timestamp()));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    crate::routes::auth::login_redirect::cache_buster(xhr, res)
+}
+
+async fn drive_start(req: &crate::page::Req, xhr: bool) -> Outcome {
+    let client = DriveClient::load(&req.ctx).await?;
+    if client.id.is_empty() {
+        return Err(Fallback::raised("ArgumentError", "Missing required client identifier.".into()));
+    }
+    let user = req.ctx.user_id().ok_or(Fallback::LOGIN_REQUIRED)?;
+    let default = format!("{}/about/{user}", req.base_url());
+    let nonce = crate::routes::auth::crypto::random_hex(16);
+    let mut session = SessionHash::from_ctx(&req.ctx);
+    session.set_str("oauth_gdrive_nonce", &nonce);
+    session.flash_keep();
+    let claims = json!({
+        "redirect_uri": format!("{}/oauth_success?service=google_drive", req.base_url()),
+        "return_to_url": req.params.get("return_to").unwrap_or(&default),
+        "nonce": nonce,
+    });
+    let state = crate::routes::lti::crypto::sign_jwt_hs256(&claims, crate::security_yml::jwt_encryption_key()?);
+    let escape = |s: &str| api::params::cgi_escape(s).replace('+', "%20").replace("%3A", ":").replace("%2F", "/");
+    let url = format!(concat!(
+        "https://accounts.google.com/o/oauth2/auth?access_type=offline&approval_prompt=force&client_id={}",
+        "&redirect_uri={}&response_type=code&scope=https://www.googleapis.com/auth/drive.appdata",
+        "%20https://www.googleapis.com/auth/drive.file&state={}"
+    ), escape(&client.id), escape(&client.redirect), state);
+    Ok(drive_redirect(&req.ctx, session, &url, xhr))
+}
+
+async fn drive_callback(
+    call: &Call, parts: &axum::http::request::Parts, xhr: bool, fallback: &str,
+) -> Outcome {
+    let ctx = &call.ctx;
+    let locale = super::profile_api::effective_locale(call).await?;
+    let client = DriveClient::load(ctx).await?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"), ("code", call.params.get("code").unwrap_or_default()),
+        ("redirect_uri", client.redirect.as_str()), ("client_id", client.id.as_str()),
+    ];
+    if let Some(secret) = client.secret.as_deref() {
+        form.push(("client_secret", secret));
+    }
+    let token_url = "https://oauth2.googleapis.com/token";
+    let tokens = crate::canvas_http::faraday_post_form(token_url, &form).await.map_err(|error| {
+        let (class, msg) = crate::canvas_http::ruby_error(&error, token_url);
+        Fallback::raised(class, msg)
+    })?;
+    let failure = |msg: &str| crate::routes::auth::login_redirect::cache_buster(xhr,
+        crate::routes::auth::session_cookie::with_flash(ctx, crate::redirect::found(fallback), "error", msg));
+    if !(200..300).contains(&tokens.status) {
+        return Ok(failure(&crate::i18n::t(&locale, "users.google_drive_authorization_failure",
+            "Google Drive failed authorization for current user!", &[])));
+    }
+    let tokens = api::json::ruby_parse(&tokens.body).map_err(api::raised::before_write)?;
+    let access = tokens["access_token"].as_str().unwrap_or_default();
+    let refresh = tokens["refresh_token"].as_str();
+    let about_url = "https://www.googleapis.com/drive/v3/about?fields=user";
+    let auth = format!("Bearer {access}");
+    let about = crate::canvas_http::service_request("GET", about_url, &[("Authorization", &auth)], &[]).await
+        .map_err(|error| {
+            let (class, msg) = crate::canvas_http::ruby_error(&error, about_url);
+            Fallback::raised(class, msg)
+        })?;
+    let info = api::json::ruby_parse(&about.body).map_err(api::raised::before_write)?;
+    if !(200..300).contains(&about.status) {
+        return Ok(failure(info["error"]["message"].as_str().unwrap_or("Google Drive error")));
+    }
+    let mut session = SessionHash::from_ctx(ctx);
+    let state = call.params.get("state").unwrap_or_default();
+    let Ok(claims) = crate::routes::lti::crypto::decode_canvas_jwt(state, ctx.clock.now(), false) else {
+        // CanvasSecurity::InvalidToken invokes rescue_action_in_public,
+        // which renders shared/errors/500_message with status 401.
+        let mut req = crate::page::Req::from_parts(ctx.clone(), parts);
+        return crate::page::error_pages::render_unreported(
+            &mut req, None, &parts.headers, Default::default(), axum::http::StatusCode::UNAUTHORIZED,
+        ).await.map_err(Fallback::after_write);
+    };
+    let nonce = claims.get("nonce").and_then(|n| n.as_str());
+    if nonce.is_none() || nonce != session.get_str("oauth_gdrive_nonce").as_deref() {
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            no_context: true, ..Default::default()
+        }));
+    }
+    session.delete("oauth_gdrive_nonce");
+    if let Some(login) = &ctx.login {
+        use canvas_db::users_rows::{ServiceRegistration, register_service};
+        let service = ServiceRegistration {
+            service: "google_drive", domain: "drive.google.com", protocol: "oauth", kind: "DocumentService",
+            external_id: info["user"]["permissionId"].as_str().unwrap_or_default(),
+            name: info["user"]["emailAddress"].as_str().unwrap_or_default(),
+            token: refresh, secret: Some(access), password: None,
+        };
+        let user = login.real.as_ref().map_or(login.user.id, |real| real.user.id);
+        register_service(ctx.app.db.default_pool(), user, service, ctx.clock.now_naive())
+            .await.map_err(Fallback::after_write)?;
+    } else {
+        session.set_str("oauth_gdrive_access_token", access);
+        if let Some(refresh) = refresh { session.set_str("oauth_gdrive_refresh_token", refresh); }
+    }
+    session.flash_keep_set("notice", &crate::i18n::t(&locale, "users.google_drive_added",
+        "Google Drive account successfully added!", &[]));
+    let target = claims.get("return_to_url").and_then(|u| u.as_str()).and_then(|url| clean_return_to(url, &call.origin));
+    Ok(drive_redirect(ctx, session, target.as_deref().unwrap_or(fallback), xhr))
+}
