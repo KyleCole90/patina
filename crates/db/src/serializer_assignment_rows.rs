@@ -68,7 +68,7 @@ pub struct Assignment {
     pub migrate_from_id: Option<i64>,
     pub important_dates: bool,
     pub settings: Option<String>,
-    pub ab_guid: Option<Vec<String>>,
+    pub ab_guid: Option<Vec<Option<String>>>,
     pub parent_assignment_id: Option<i64>,
     #[sqlx(rename = "type")]
     pub kind: String,
@@ -1283,6 +1283,7 @@ pub fn yaml_string_array(input: Option<&str>) -> Result<Option<Vec<String>>, Str
 pub struct RubricCriterion {
     pub id: Option<String>,
     pub points: Option<f64>,
+    pub integer_points: Option<i64>,
     pub description: Option<String>,
     pub long_description: Option<String>,
     pub ignore_for_scoring: Option<bool>,
@@ -1297,6 +1298,7 @@ pub struct RubricCriterion {
 pub struct RubricRating {
     pub id: Option<String>,
     pub points: Option<f64>,
+    pub integer_points: Option<i64>,
     pub description: Option<String>,
     pub long_description: Option<String>,
     pub present_keys: Vec<String>,
@@ -1352,6 +1354,7 @@ pub fn parse_rubric_data(raw: Option<&str>) -> Result<Vec<RubricCriterion>, Stri
         let mut c = RubricCriterion {
             id: None,
             points: None,
+            integer_points: None,
             description: None,
             long_description: None,
             ignore_for_scoring: None,
@@ -1365,7 +1368,10 @@ pub fn parse_rubric_data(raw: Option<&str>) -> Result<Vec<RubricCriterion>, Stri
             c.present_keys.push(k.to_string());
             match k {
                 "id" => c.id = yaml_str(v),
-                "points" => c.points = yaml_f64(v),
+                "points" => {
+                    c.points = yaml_f64(v);
+                    c.integer_points = match v { Yaml::Int(n) => Some(*n), _ => None };
+                }
                 "description" => c.description = yaml_str(v),
                 "long_description" => c.long_description = yaml_str(v),
                 "ignore_for_scoring" => c.ignore_for_scoring = match v { Yaml::Bool(b) => Some(*b), _ => None },
@@ -1380,6 +1386,7 @@ pub fn parse_rubric_data(raw: Option<&str>) -> Result<Vec<RubricCriterion>, Stri
                             let mut rating = RubricRating {
                                 id: None,
                                 points: None,
+                                integer_points: None,
                                 description: None,
                                 long_description: None,
                                 present_keys: vec![],
@@ -1389,7 +1396,10 @@ pub fn parse_rubric_data(raw: Option<&str>) -> Result<Vec<RubricCriterion>, Stri
                                 rating.present_keys.push(rk.to_string());
                                 match rk {
                                     "id" => rating.id = yaml_str(rv),
-                                    "points" => rating.points = yaml_f64(rv),
+                                    "points" => {
+                                        rating.points = yaml_f64(rv);
+                                        rating.integer_points = match rv { Yaml::Int(n) => Some(*n), _ => None };
+                                    }
                                     "description" => rating.description = yaml_str(rv),
                                     "long_description" => rating.long_description = yaml_str(rv),
                                     _ => {}

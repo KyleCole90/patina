@@ -46,18 +46,27 @@ use canvas_policy::Policy;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
 
 use super::courses::unauthorized;
+use crate::api;
 use crate::api::{Call, Fallback, Param};
 use crate::policy_flags::PolicyFlags;
 use crate::AppState;
 use crate::routes::calendar::tz::CalTz;
 
-/// A version yaml load before any write: a shape the loader can't version
-/// hands the request to Rails. After a write, use [`Fallback::after_write`].
+/// ActiveRecord decodes serialized attributes before saving a version.
+/// After a write the caller already uses [`Fallback::after_write`].
 impl From<canvas_db::assignment_versions::VersionError> for Fallback {
     fn from(e: canvas_db::assignment_versions::VersionError) -> Fallback {
+        use canvas_db::assignment_versions::{ColumnError, VersionError};
         match e {
-            canvas_db::assignment_versions::VersionError::Unsupported(why) => Fallback(why),
-            canvas_db::assignment_versions::VersionError::Db(e) => e.into(),
+            VersionError::Unsupported(ColumnError::Yaml(error)) => api::raised::yaml_err(error),
+            VersionError::Unsupported(ColumnError::Mismatch { column, expected, value }) => Fallback::raised(
+                "ActiveRecord::SerializationTypeMismatch",
+                format!(
+                    "can't load `{column}`: was supposed to be a {expected}, but was a {}. -- {}",
+                    api::raised::yaml_class(&value), api::raised::ruby_inspect_yaml(&value),
+                ),
+            ),
+            VersionError::Db(e) => e.into(),
         }
     }
 }

@@ -34,11 +34,34 @@ const VIRTUAL_NIL_ATTRS: &[&str] = &[
     "line_item_tag",
 ];
 
-/// Why a row can't be versioned here (the caller falls back to Rails).
+/// Database or ActiveRecord column decoding failure.
 #[derive(Debug)]
 pub enum VersionError {
     Db(sqlx::Error),
-    Unsupported(&'static str),
+    Unsupported(ColumnError),
+}
+
+/// Keep the value for ActiveRecord's SerializationTypeMismatch message.
+/// Database-only callers can still use this as a protocol error string.
+#[derive(Debug)]
+pub enum ColumnError {
+    Yaml(yaml::Error),
+    Mismatch { column: &'static str, expected: &'static str, value: Yaml },
+}
+
+impl From<ColumnError> for String {
+    fn from(error: ColumnError) -> Self {
+        match error {
+            ColumnError::Yaml(e) => e.to_string(),
+            ColumnError::Mismatch { column, expected, .. } => format!("{column} is not a {expected}"),
+        }
+    }
+}
+
+impl From<yaml::Error> for VersionError {
+    fn from(error: yaml::Error) -> Self {
+        Self::Unsupported(ColumnError::Yaml(error))
+    }
 }
 
 impl From<sqlx::Error> for VersionError {
@@ -242,6 +265,19 @@ impl RowAttrs {
     }
 }
 
+/// StreamItem#generate_data dumps the row and its virtual attributes
+/// using the same TimeWithZone objects as simply_versioned.
+pub fn stream_item_yaml(
+    attrs: Vec<(String, Yaml)>, zone: &str, to_local: impl Fn(NaiveDateTime) -> NaiveDateTime,
+) -> String {
+    let mut row = RowAttrs {
+        id: 0, table: "stream_items", attrs, raw: None, associations: None,
+        same_time: None, zone: None, virtuals: vec![],
+    };
+    row.in_zone(zone, to_local);
+    row.version_yaml(&[])
+}
+
 /// Psych anchors, numbered in the order it meets repeated objects: every
 /// time shares `Time.zone`.
 struct Zones<'a> {
@@ -307,38 +343,22 @@ pub fn yaml_time(t: NaiveDateTime) -> Yaml {
 }
 
 /// A `serialize :col, type: Array|Hash` column: blank is the empty value.
-fn serialized(raw: Option<&str>, want_hash: bool) -> Result<Yaml, VersionError> {
-    let empty = if want_hash { Yaml::Hash(vec![]) } else { Yaml::Array(vec![]) };
-    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Ok(empty);
+fn serialized(column: &'static str, raw: Option<&str>, want_hash: bool) -> Result<Yaml, VersionError> {
+    let value = match raw.filter(|s| !s.trim().is_empty()) {
+        Some(s) => yaml::decode(s)?,
+        None => Yaml::Nil,
     };
-    match yaml::decode(s) {
-        Ok(Yaml::Nil) => Ok(empty),
-        Ok(v @ Yaml::Hash(_)) if want_hash => Ok(v),
-        Ok(v @ Yaml::HashWithIndifferentAccess(_)) if want_hash => Ok(v),
-        Ok(v @ Yaml::Array(_)) if !want_hash => Ok(v),
-        _ => Err(VersionError::Unsupported("assignment version serialized column")),
+    match value {
+        Yaml::Nil => Ok(if want_hash { Yaml::Hash(vec![]) } else { Yaml::Array(vec![]) }),
+        Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_) if want_hash => Ok(value),
+        Yaml::Array(_) if !want_hash => Ok(value),
+        _ => Err(VersionError::Unsupported(ColumnError::Mismatch {
+            column, expected: if want_hash { "Hash" } else { "Array" }, value,
+        })),
     }
 }
 
-/// A jsonb `settings` value as ActiveRecord reads it back: a plain
-/// string-keyed Hash. jsonb text is YAML flow syntax, so the decoder reads it;
-/// anything but plain JSON shapes falls back.
-fn json_yaml(text: &str) -> Option<Yaml> {
-    fn plain(v: &Yaml) -> bool {
-        match v {
-            Yaml::Nil | Yaml::Bool(_) | Yaml::Int(_) | Yaml::Float(_) | Yaml::Str(_) => true,
-            Yaml::Array(a) => a.iter().all(plain),
-            Yaml::Hash(h) => h.iter().all(|(k, v)| matches!(k, Yaml::Str(_)) && plain(v)),
-            _ => false,
-        }
-    }
-    yaml::decode(text).ok().filter(|v| matches!(v, Yaml::Hash(_)) && plain(v))
-}
-
-/// Load an assignment's attributes for its version yaml, with its
-/// `attachment_associations` (`versioned_associations`). Falls back on
-/// `settings` values that aren't plain JSON shapes.
+/// Load an assignment and its versioned attachment associations.
 pub async fn load_attrs(pool: &PgPool, assignment_id: i64) -> Result<AssignmentAttrs, VersionError> {
     load_row_attrs(&mut *pool.acquire().await?, "assignments", assignment_id).await
 }
@@ -371,9 +391,18 @@ pub(crate) async fn load_row_attrs(
     .fetch_all(&mut *conn)
     .await?;
     if cols.is_empty() {
-        return Err(VersionError::Unsupported("assignment version columns"));
+        return Err(sqlx::Error::Protocol(format!("no columns for {table}")).into());
     }
-    let list = cols.iter().map(|(c, _)| format!("a.\"{c}\"::text")).collect::<Vec<_>>().join(", ");
+    // PostgreSQL's array text format quotes and escapes delimiters and
+    // distinguishes NULL from "NULL". Let PostgreSQL encode those as JSON
+    // flow sequences instead of splitting a comma-delimited string.
+    let list = cols.iter().map(|(c, udt)| {
+        if udt == "_varchar" {
+            format!("array_to_json(a.\"{c}\")::text")
+        } else {
+            format!("a.\"{c}\"::text")
+        }
+    }).collect::<Vec<_>>().join(", ");
     let row: Option<(Vec<Option<String>>, bool)> = sqlx::query_as(&format!(
         "SELECT ARRAY[{list}]::text[], \
            EXISTS(SELECT 1 FROM attachment_associations aa WHERE aa.context_type = $2 AND aa.context_id = a.id) \
@@ -384,31 +413,33 @@ pub(crate) async fn load_row_attrs(
     .fetch_optional(&mut *conn)
     .await?;
     let Some((values, has_associations)) = row else {
-        return Err(VersionError::Unsupported("assignment version row"));
+        return Err(sqlx::Error::RowNotFound.into());
     };
     if values.len() != cols.len() {
-        return Err(VersionError::Unsupported("assignment version row"));
+        return Err(sqlx::Error::Protocol(format!("column count changed for {table}")).into());
     }
-    let bad = |r: &'static str| VersionError::Unsupported(r);
+    let bad = |reason: &'static str| VersionError::Db(sqlx::Error::Decode(reason.into()));
     let mut attrs = Vec::with_capacity(cols.len());
     let mut raw = None;
     for ((name, udt), v) in cols.iter().zip(values.iter()) {
         let y = match (name.as_str(), udt.as_str(), v.as_deref()) {
-            ("allowed_extensions", _, v) if is_assignment => serialized(v, false)?,
-            ("turnitin_settings" | "integration_data", _, v) if is_assignment => serialized(v, true)?,
+            ("allowed_extensions", _, v) if is_assignment => serialized("allowed_extensions", v, false)?,
+            ("turnitin_settings", _, v) if is_assignment => serialized("turnitin_settings", v, true)?,
+            ("integration_data", _, v) if is_assignment => serialized("integration_data", v, true)?,
             (_, _, None) => Yaml::Nil,
             // `Quizzes::Quiz` `serialize :quiz_data`
             ("quiz_data", _, Some(s)) if table == "quizzes" => {
-                raw = Some(raw_column(name, s).ok_or(bad("quiz version quiz_data"))?);
-                Yaml::Str(RAW_SENTINEL.into())
+                if let Some(column) = raw_column(name, s) {
+                    raw = Some(column);
+                    Yaml::Str(RAW_SENTINEL.into())
+                } else {
+                    yaml::decode(s)?
+                }
             }
-            ("settings", "jsonb", Some(s)) if is_assignment => {
-                json_yaml(s).ok_or(bad("assignment version settings"))?
-            }
-            ("settings", _, _) if is_assignment => return Err(bad("assignment version settings")),
+            (_, "jsonb" | "_varchar", Some(s)) => yaml::decode(s)?,
             // Rubric and RubricAssessment serialize :data
             ("data", _, Some(s)) if matches!(table, "rubrics" | "rubric_assessments") => {
-                yaml::decode(s).map_err(|_| bad("rubric assessment version data"))?
+                yaml::decode(s)?
             }
             (_, "timestamp", Some(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
                 .map(yaml_time)
@@ -421,14 +452,6 @@ pub(crate) async fn load_row_attrs(
             (_, "int8" | "int4", Some(s)) => Yaml::Int(s.parse().map_err(|_| bad("assignment version int"))?),
             (_, "bool", Some(s)) => Yaml::Bool(s == "true"),
             (_, "varchar" | "text", Some(s)) => Yaml::Str(s.to_string()),
-            // a text[] of plain values: `{a,b}`
-            (_, "_varchar", Some(s)) => {
-                let inner = s.strip_prefix('{').and_then(|x| x.strip_suffix('}')).ok_or(bad("assignment version array"))?;
-                if inner.contains(['"', '\\']) {
-                    return Err(bad("assignment version array"));
-                }
-                Yaml::Array(if inner.is_empty() { vec![] } else { inner.split(',').map(|x| Yaml::Str(x.to_string())).collect() })
-            }
             _ => return Err(bad("assignment version column type")),
         };
         attrs.push((name.clone(), y));

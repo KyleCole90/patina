@@ -1491,10 +1491,7 @@ impl AssignmentView<'_> {
                 hash.insert("external_tool_tag_attributes".into(), Value::Object(tool));
                 hash.insert(
                     "url".into(),
-                    Value::String(format!(
-                        "{}/api/v1/courses/{course_id}/external_tools/sessionless_launch?assignment_id={}&launch_type=assessment",
-                        self.view.origin, a.id
-                    )),
+                    Value::String(assessment_launch_url(self.view.origin, course_id, a.id)),
                 );
             }
         }
@@ -1879,9 +1876,8 @@ impl AssignmentView<'_> {
         }
 
         if args.include_ab_guid {
-            if a.ab_guid.as_ref().is_some_and(|g| !g.is_empty()) {
-                let arr: Vec<Value> = a.ab_guid.as_ref().unwrap().iter().map(|s| Value::String(s.clone())).collect();
-                hash.insert("ab_guid".into(), Value::Array(arr));
+            if let Some(guids) = a.ab_guid.as_ref().filter(|g| !g.is_empty()) {
+                hash.insert("ab_guid".into(), json!(guids));
             } else if active_ra.is_some() {
                 return Err(Unported("assignment_json ab_guid_through_rubric"));
             } else {
@@ -3494,7 +3490,7 @@ impl AssignmentView<'_> {
                 }
                 let v = match k {
                     "id" => opt(c.id.clone()),
-                    "points" => opt(c.points),
+                    "points" => c.integer_points.map_or_else(|| opt(c.points), Value::from),
                     "description" => opt(c.description.clone()),
                     "long_description" => opt(c.long_description.clone()),
                     "ignore_for_scoring" => opt(c.ignore_for_scoring),
@@ -3512,7 +3508,7 @@ impl AssignmentView<'_> {
                     }
                     let v = match rk {
                         "id" => opt(r.id.clone()),
-                        "points" => opt(r.points),
+                        "points" => r.integer_points.map_or_else(|| opt(r.points), Value::from),
                         "description" => opt(r.description.clone()),
                         "long_description" => opt(r.long_description.clone()),
                         _ => Value::Null,
@@ -3536,6 +3532,12 @@ impl AssignmentView<'_> {
         }
         out
     }
+}
+
+/// Assignment JSON builds the assessment launch in the controller's
+/// context, which can differ from the assignment course during a retry.
+pub fn assessment_launch_url(origin: &str, course_id: i64, assignment_id: i64) -> String {
+    format!("{origin}/api/v1/courses/{course_id}/external_tools/sessionless_launch?assignment_id={assignment_id}&launch_type=assessment")
 }
 
 /// `Api::V1::AvailabilityStatus#calculate_availability_status(unlock_at, lock_at)`.
