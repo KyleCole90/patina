@@ -263,6 +263,23 @@ def masked(cols, lines, table=""):
         out.append("\t".join(f))
     return sorted(out)
 
+def same_yaml(left, right):
+    """Compare tagged data, expanding the shared timezone anchors from Psych."""
+    import yaml
+    def expand(node):
+        if isinstance(node, yaml.MappingNode):
+            return node.tag, {expand(k): expand(v) for k, v in node.value}
+        if isinstance(node, yaml.SequenceNode):
+            return node.tag, [expand(v) for v in node.value]
+        return node.tag, node.value
+    def load(value):
+        return expand(yaml.compose(value.replace(r"\n", "\n"), Loader=yaml.SafeLoader))
+    try:
+        return load(left) == load(right)
+    except (yaml.YAMLError, TypeError, AttributeError):
+        return False
+
+
 def full_diff(ta, tb, original_submissions):
     probs = []
     for t in sorted(set(ta) | set(tb)):
@@ -299,7 +316,11 @@ def full_diff(ta, tb, original_submissions):
                 k = max(0, k - 30)
                 return f"{a[k:k + 120]!r}/{b[k:k + 120]!r}" if k else f"{a[:80]!r}/{b[:80]!r}"
             d = [f"{n}={show(x[i], y[i])}" for i, n in enumerate(names) if i < len(x) and i < len(y) and x[i] != y[i]]
-            probs.append(f"table {t} row {k}: " + "; ".join(d))
+            if caseset == "linked" and t in ("submissions", "versions_0"):
+                d = [diff for diff in d if not any(diff.startswith(n + "=") and same_yaml(x[i], y[i])
+                     for i, n in enumerate(names) if n in ("yaml", "turnitin_data"))]
+            if d:
+                probs.append(f"table {t} row {k}: " + "; ".join(d))
     return probs
 
 ok = total = 0

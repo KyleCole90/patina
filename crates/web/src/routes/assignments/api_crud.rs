@@ -710,7 +710,7 @@ async fn course_peer_review_enabled(call: &Call, course_id: i64) -> Result<bool,
     course_feature_enabled(call, course_id, "peer_review_allocation_and_grading").await
 }
 
-pub(super) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+pub(crate) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &str) -> Result<bool, Fallback> {
     context_feature_enabled(call, ContextRef::Course(course_id), flag).await
 }
 

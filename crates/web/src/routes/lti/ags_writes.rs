@@ -17,6 +17,7 @@ use crate::AppState;
 use crate::api::{Fallback, Param};
 
 mod assignment;
+mod wiki;
 
 const EXT_SUBMISSION_TYPE: &str = "https://canvas.instructure.com/lti/submission_type";
 
@@ -268,7 +269,7 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
         || p.end_date_time.is_some_and(|v| v.is_some());
     let saves_assignment = mapped_present && rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id);
     let mapped = if saves_assignment {
-        assignment::plan(call, &adv, li.assignment_id, &p, &after).await?
+        assignment::plan(call, &adv, li.assignment_id, &p, &after, &zone).await?
     } else {
         None
     };
@@ -281,14 +282,28 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
         if !plan.errors.is_empty() {
             return Ok(record_invalid(&plan.errors));
         }
-        plan.save(call, &adv, &zone).await.map_err(Fallback::after_write)?;
+        plan.save(call, &adv, &zone, li.id, &after).await.map_err(Fallback::after_write)?;
     } else if saves_assignment {
         store::touch_assignment_group_of(&call.pool, li.assignment_id, call.now_naive()).await.map_err(Fallback::after_write)?;
         rows::touch_course(&call.pool, adv.course.id, call.now_naive()).await.map_err(Fallback::after_write)?;
     }
-    let li = rows::active(&call.pool, li.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+    // Rails serializes the instance from line_item.update!, even if
+    // process_if_quiz subsequently saved a different score to its row.
+    let mut li = rows::active(&call.pool, li.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+    li.score_maximum = after.score_maximum;
     let body = serialize(call, &li, host, raw_course_id, false, &zone).await?;
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
+}
+
+async fn callback_call(call: &ServiceCall, adv: &Advantage) -> Result<crate::api::Call, Fallback> {
+    let root = canvas_db::accounts::find(&call.pool, call.domain_root_account_id.unwrap_or(adv.course.root_account_id))
+        .await?.ok_or(Fallback::NOT_FOUND)?;
+    Ok(crate::api::Call {
+        ctx: crate::ctx::Ctx::for_service(&call.app, call.clock, root),
+        params: call.params.clone(),
+        enc: call.enc,
+        origin: call.origin.clone(),
+    })
 }
 
 async fn destroy_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -> Result<Response, Fallback> {
@@ -309,14 +324,7 @@ async fn destroy_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -
     let now = call.clock.now().naive_utc();
     if rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id) {
         // the assignment owns its first line item: `assignment.destroy!`
-        let root = canvas_db::accounts::find(&call.pool, call.domain_root_account_id.unwrap_or(adv.course.root_account_id))
-            .await?.ok_or(Fallback::NOT_FOUND)?;
-        let inner = crate::api::Call {
-            ctx: crate::ctx::Ctx::for_service(&call.app, call.clock, root),
-            params: call.params.clone(),
-            enc: call.enc,
-            origin: call.origin.clone(),
-        };
+        let inner = callback_call(call, &adv).await?;
         crate::routes::assignments::api_crud::destroy_for_line_item(&inner, adv.course.id, li.assignment_id, now).await?;
         // `touch_context` after the save's commit
         canvas_db::lti_ags::touch_course(&call.pool, adv.course.id, now).await.map_err(crate::api::Fallback::after_write)?;

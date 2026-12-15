@@ -591,7 +591,7 @@ pub(super) async fn plan_asset_rename(
 }
 
 /// The page save hooks only synchronize the assignment when Mastery Paths is enabled.
-async fn wiki_slug(
+pub(crate) async fn wiki_slug(
     conn: &mut canvas_db::PgConnection,
     course: i64,
     page: i64,

@@ -17,14 +17,14 @@ use crate::routes::discussions::ResolvedContext;
 use crate::routes::discussions::topic_stream;
 
 /// The submittable the assignment governs.
-pub(super) enum Linked {
+pub(crate) enum Linked {
     Quiz(QuizRow),
     Topic(DiscussionTopicFullRow),
 }
 
 impl Linked {
     /// `submission_types` names one submittable and the update keeps it.
-    pub(super) async fn find(pool: &canvas_db::PgPool, assignment_id: i64, sub_types: &str) -> Result<Option<Self>, Fallback> {
+    pub(crate) async fn find(pool: &canvas_db::PgPool, assignment_id: i64, sub_types: &str) -> Result<Option<Self>, Fallback> {
         Ok(match sub_types {
             "online_quiz" => match sdb::quiz_for_assignment(pool, assignment_id).await? {
                 Some(id) => qdb::find_quiz_by_id(pool, id).await?.map(Linked::Quiz),
@@ -57,7 +57,7 @@ impl Linked {
     }
 
     /// `process_if_quiz`: an available quiz's points win over the assignment's.
-    pub(super) fn quiz_points(&self) -> Option<Option<f64>> {
+    pub(crate) fn quiz_points(&self) -> Option<Option<f64>> {
         match self {
             Linked::Quiz(q) if q.workflow_state == "available" => Some(q.points_possible),
             _ => None,
@@ -66,7 +66,7 @@ impl Linked {
 }
 
 /// The assignment as `update_submittable` reads it after the save.
-pub(super) struct Saved<'a> {
+pub(crate) struct Saved<'a> {
     pub course_id: i64,
     pub title: &'a str,
     pub description: Option<&'a str>,
@@ -80,7 +80,7 @@ pub(super) struct Saved<'a> {
     pub dates_changed: bool,
 }
 
-pub(super) enum Plan {
+pub(crate) enum Plan {
     /// `quiz.save if quiz.changed?` found nothing to change.
     Unchanged,
     Quiz {
@@ -114,7 +114,7 @@ pub(super) enum Plan {
 }
 
 /// Every check, before any write.
-pub(super) async fn plan(
+pub(crate) async fn plan(
     call: &Call, linked: &Linked, a: &Saved<'_>, now: NaiveDateTime,
     zone: &crate::routes::calendar::tz::CalTz,
 ) -> Result<Plan, Fallback> {
@@ -196,7 +196,6 @@ async fn plan_quiz(
         || q.description.as_deref() != a.description
         || (!dates_changed && dates_diff)
         || q.points_possible != points_possible
-        || q.last_assignment_id != q.assignment_id
         || q.assignment_group_id != a.assignment_group_id;
     if !dates_changed && !other_changed {
         return Ok(Plan::Unchanged);
@@ -272,7 +271,7 @@ async fn plan_topic(call: &Call, t: &DiscussionTopicFullRow, a: &Saved<'_>, now:
 }
 
 /// `process_if_quiz` (`before_save`): saves quiz dates before the assignment saves and versions.
-pub(super) async fn apply_quiz_dates(pool: &canvas_db::PgPool, plan: &Plan, now: NaiveDateTime) -> Result<(), Fallback> {
+pub(crate) async fn apply_quiz_dates(pool: &canvas_db::PgPool, plan: &Plan, now: NaiveDateTime) -> Result<(), Fallback> {
     if let Plan::Quiz {
         course_id,
         quiz_id,
@@ -342,7 +341,7 @@ pub(super) async fn apply_quiz_dates(pool: &canvas_db::PgPool, plan: &Plan, now:
 }
 
 /// `update_submittable`'s save, after the assignment's.
-pub(super) async fn apply(call: &Call, plan: &Plan, now: NaiveDateTime) -> Result<(), Fallback> {
+pub(crate) async fn apply(call: &Call, plan: &Plan, now: NaiveDateTime) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     match plan {
         Plan::Unchanged => {}

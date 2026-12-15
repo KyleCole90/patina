@@ -76,6 +76,26 @@ ags_tok = Canvas::Security.create_jwt({ iss: Canvas::Security.config["lti_iss"],
                                         aud: "http://www.example.com/login/oauth2/token", iat: now, exp: now + 36_000, jti: SecureRandom.uuid,
                                         scopes: "https://purl.imsglobal.org/spec/lti-ags/scope/score" })
 Lti::Asset.delete_all
+if ENV["CASESET"] == "linked"
+  # Replacing a tool preserves its resource link and first line item.
+  linked = {}
+  %w[online_quiz discussion_topic peer wiki_page].each do |kind|
+    assignment = c.assignments.create!(title: kind, submission_types: "external_tool", points_possible: 10, workflow_state: "published",
+                                       external_tool_tag_attributes: { url: tool.url, content: tool })
+    assignment.send(:update_line_items, tool) if assignment.line_items.empty?
+    linked[kind] = assignment.reload.line_items.first.id
+    assignment.external_tool_tag.destroy!
+    if kind == "peer"
+      assignment.reload.update!(submission_types: "online_text_entry", peer_reviews: true)
+    else
+      c.update!(conditional_release: true) if kind == "wiki_page"
+      assignment.reload.update!(submission_types: kind)
+    end
+  end
+  li_tok = Canvas::Security.create_jwt({ iss: Canvas::Security.config["lti_iss"], sub: reg.developer_key.global_id,
+                                        aud: "http://www.example.com/login/oauth2/token", iat: now, exp: now + 36_000, jti: SecureRandom.uuid,
+                                        scopes: "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem" })
+end
 # notify_h: with handlers each notice is built and signed (no key here)
 if ENV["CASESET"] == "signed"
   Setting.set("dynamic_settings:store/canvas/lti-keys/jwk-present.json", CanvasSecurity::KeyStorage.new_key)
@@ -91,6 +111,6 @@ if %w[notify_h signed].include?(ENV["CASESET"])
   end
 end
 
-puts JSON.generate(jwk:, token:, root: root.id, admin_p: admin_p.id, t_p: tp.id, s_p: sp.id, s2_p: s2p.id, c: c.id, tool: tool.id,
+puts JSON.generate(linked:, li_tok:, jwk:, token:, root: root.id, admin_p: admin_p.id, t_p: tp.id, s_p: sp.id, s2_p: s2p.id, c: c.id, tool: tool.id,
                    text: text.id, prev: prev.id, plain: plain.id, att: att.id, topic: topic.id, fresh: fresh.id,
                    e1: e1.id, e2: e2.id, gone: gone.id, line_item: ags.reload.line_items.first.id, ags_tok:, s_lti: s.reload.lti_id)

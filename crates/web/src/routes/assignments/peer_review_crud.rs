@@ -437,7 +437,7 @@ fn validate_dates_within_parent(
     Ok(())
 }
 
-pub(super) fn generate_peer_review_title(parent_title: &str, peer_review_count: Option<i32>) -> String {
+pub(crate) fn generate_peer_review_title(parent_title: &str, peer_review_count: Option<i32>) -> String {
     match peer_review_count {
         Some(c) if c > 0 => format!("{parent_title} Peer Review ({c})"),
         _ => format!("{parent_title} Peer Review"),

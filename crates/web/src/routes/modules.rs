@@ -30,6 +30,7 @@ mod overrides_and_rules;
 pub(crate) mod progression;
 mod publication;
 mod update_item;
+pub(crate) use update_item::wiki_slug;
 pub(crate) mod redirect_lock;
 mod web_actions;
 mod slm;

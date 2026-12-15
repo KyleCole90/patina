@@ -4,7 +4,8 @@ use super::{Advantage, FieldError, LiParams, LineItemAttrs, ServiceCall, assignm
 use crate::api::Fallback;
 use crate::notifications::{self, AssignmentBroadcast, AssignmentNote};
 use crate::routes::{assignments, calendar::tz::CalTz};
-use canvas_db::assignment_slm;
+use assignments::submittable;
+use canvas_db::{assignment_slm, checkpoint_writes as children};
 
 pub(super) struct Change {
     pub(super) errors: Vec<FieldError>,
@@ -19,6 +20,10 @@ pub(super) struct Change {
     has_subs: bool,
     deprioritize: bool,
     checkpoints: bool,
+    linked: Option<(crate::api::Call, submittable::Plan)>,
+    wiki: Option<canvas_db::pages_store::WikiPageRow>,
+    child_updates: Vec<(i64, children::CheckpointChanges)>,
+    changed: bool,
 }
 
 pub(super) async fn deprioritize(call: &ServiceCall, adv: &Advantage) -> Result<bool, Fallback> {
@@ -51,7 +56,7 @@ pub(super) async fn recompute(
 }
 
 pub(super) async fn plan(
-    call: &ServiceCall, adv: &Advantage, id: i64, params: &LiParams, item: &LineItemAttrs,
+    call: &ServiceCall, adv: &Advantage, id: i64, params: &LiParams, item: &LineItemAttrs, zone: &CalTz,
 ) -> Result<Option<Change>, Fallback> {
     let pool = &call.pool;
     let course = &adv.course;
@@ -80,7 +85,18 @@ pub(super) async fn plan(
     if params.label.is_none() { attrs.label.clone_from(&old.title); }
     if params.start_date_time.is_none() { attrs.start_date_time = old.unlock_at; }
     if params.end_date_time.is_none() { attrs.end_date_time = old.due_at; }
-    let points = if matches!(old.submission_types.as_deref(), Some("not_graded" | "wiki_page")) {
+    let kind = old.submission_types.as_deref().unwrap_or_default();
+    if matches!(kind, "not_graded" | "wiki_page") && params.score_maximum.is_none() {
+        // infer_grading_type clears points immediately after reading state.
+        leading.retain(|k| *k != "points_possible");
+        if let Some(i) = leading.iter().position(|k| *k == "workflow_state") {
+            leading.insert(i + 1, "points_possible");
+        }
+    }
+    let link = submittable::Linked::find(pool, id, kind).await?;
+    let points = if let Some(points) = link.as_ref().and_then(submittable::Linked::quiz_points) {
+        points
+    } else if matches!(old.submission_types.as_deref(), Some("not_graded" | "wiki_page")) {
         None
     } else if params.score_maximum.is_none() {
         old.points_possible
@@ -88,11 +104,47 @@ pub(super) async fn plan(
         Some(item.score_maximum)
     };
     let due = attrs.end_date_time;
-    if old.title == attrs.label && old.points_possible == points && old.unlock_at == attrs.start_date_time && old.due_at == due {
+    let changed = old.title != attrs.label || old.points_possible != points || old.unlock_at != attrs.start_date_time || old.due_at != due;
+    let wiki = if kind == "wiki_page" { super::wiki::plan(call, adv, id).await? } else { None };
+    if !changed && wiki.is_none() && link.is_none() {
         return Ok(None);
     }
-    if old.has_sub_assignments || old.peer_reviews || store::assignment_has_submittables(pool, id).await? {
-        return Err(Fallback("AGS assignment save needs linked quiz, discussion, wiki or peer review callbacks"));
+    let title = attrs.label.as_deref().unwrap_or_default();
+    let linked = if let Some(link) = link {
+        let inner = super::callback_call(call, adv).await?;
+        let saved = submittable::Saved {
+            course_id: course.id,
+            title,
+            description: old.description.as_deref(),
+            due_at: due,
+            unlock_at: attrs.start_date_time,
+            lock_at: old.lock_at,
+            points_possible: points,
+            assignment_group_id: old.assignment_group_id,
+            published: old.workflow_state == "published",
+            dates_changed: old.due_at != due || old.unlock_at != attrs.start_date_time,
+        };
+        let plan = submittable::plan(&inner, &link, &saved, now, zone).await?;
+        Some((inner, plan))
+    } else { None };
+    // Only the title and unlock date among AGS's mapped fields are
+    // synchronized to peer-review and checkpoint children respectively.
+    let mut child_updates = Vec::new();
+    if old.has_sub_assignments && old.unlock_at != attrs.start_date_time {
+        for (child, _) in children::active_checkpoints(pool, id).await? {
+            let changes = children::CheckpointChanges { unlock_at: Some(attrs.start_date_time), ..Default::default() };
+            child_updates.push((child, changes));
+        }
+    }
+    if old.title != attrs.label && old.peer_reviews
+        && let Some(peer) = store::find_peer_review_sub_full(pool, id).await?
+        && assignments::api_crud::course_feature_enabled(&super::callback_call(call, adv).await?, course.id, "peer_review_allocation_and_grading").await?
+    {
+        let expected = assignments::generate_peer_review_title(title, old.peer_review_count);
+        if peer.title.as_deref() != Some(&expected) {
+            let changes = children::CheckpointChanges { title: Some(Some(expected)), ..Default::default() };
+            child_updates.push((peer.id, changes));
+        }
     }
     let mut errors = assignment_validation_errors(&attrs, points.unwrap_or_default(), false);
     if let (Some(due), Some(lock)) = (due, old.lock_at)
@@ -120,11 +172,11 @@ pub(super) async fn plan(
             broadcasts.extend(notifications::plan_assignment(pool, AssignmentNote::Changed, course.id, course.root_account_id, now).await?);
         }
     }
-    Ok(Some(Change { errors, old, attrs, points, leading, broadcasts, active, has_periods, has_students, has_subs, deprioritize, checkpoints }))
+    Ok(Some(Change { errors, old, attrs, points, leading, broadcasts, active, has_periods, has_students, has_subs, deprioritize, checkpoints, linked, wiki, child_updates, changed }))
 }
 
 impl Change {
-    pub(super) async fn save(self, call: &ServiceCall, adv: &Advantage, zone: &CalTz) -> Result<(), Fallback> {
+    pub(super) async fn save(self, call: &ServiceCall, adv: &Advantage, zone: &CalTz, item_id: i64, item: &LineItemAttrs) -> Result<(), Fallback> {
         let pool = &call.pool;
         let course = &adv.course;
         let now = call.now_naive();
@@ -137,7 +189,17 @@ impl Change {
             due.map(|t| zone.utc_to_local(t)), self.old.due_at.map(|t| zone.utc_to_local(t)),
             self.old.all_day, self.old.all_day_date,
         );
-        rows::update_mapped_assignment(pool, id, &self.attrs, self.points, all_day, date, now).await?;
+        if let Some((_, plan)) = &self.linked {
+            submittable::apply_quiz_dates(pool, plan, now).await?;
+        }
+        if self.changed {
+            rows::update_mapped_assignment(pool, id, &self.attrs, self.points, all_day, date, now).await?;
+        }
+        if points_changed && let Some(points) = self.points && points != item.score_maximum {
+            let mut adjusted = item.clone();
+            adjusted.score_maximum = points;
+            rows::update_line_item(pool, item_id, &adjusted, now).await?;
+        }
         store::touch_assignment_group_of(pool, id, now).await?;
         if self.old.title != self.attrs.label || points_changed {
             let state = if self.old.workflow_state == "published" { "active" } else { "unpublished" };
@@ -149,9 +211,27 @@ impl Change {
                 canvas_db::quizzes_store::sync_due_date_smart_alert(pool, id, due, now).await?;
             }
         }
-        let mut attrs = av::load_attrs(pool, id).await.map_err(Fallback::after_write)?;
-        attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
-        av::insert_version_now(pool, id, &attrs.version_yaml(&self.leading), now).await?;
+        if self.changed {
+            let mut attrs = av::load_attrs(pool, id).await.map_err(Fallback::after_write)?;
+            attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+            av::insert_version_now(pool, id, &attrs.version_yaml(&self.leading), now).await?;
+        }
+        if let Some((inner, plan)) = &self.linked {
+            submittable::apply(inner, plan, now).await.map_err(Fallback::after_write)?;
+        }
+        if let Some(page) = self.wiki {
+            super::wiki::save(call, &page, title, self.old.workflow_state == "published", zone).await.map_err(Fallback::after_write)?;
+        }
+        for (child, changes) in self.child_updates {
+            children::update_checkpoint(pool, child, &changes, now).await?;
+            let mut attrs = av::load_attrs(pool, child).await.map_err(Fallback::after_write)?;
+            attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+            let field = if changes.title.is_some() { "title" } else { "unlock_at" };
+            av::insert_version_now(pool, child, &attrs.version_yaml(&[field]), now).await?;
+            if changes.unlock_at.is_some() {
+                recompute(call, adv, child, self.deprioritize, true, true).await.map_err(Fallback::after_write)?;
+            }
+        }
         for broadcast in self.broadcasts {
             let msg = notifications::AssignmentMsg { course_id: course.id, assignment_id: id, title: title.into(), due_at: due };
             let base = if call.app.test_mode { "http://localhost" } else { &call.origin };
@@ -173,10 +253,22 @@ impl Change {
                     .await.map_err(Fallback::after_write)?;
             }
         }
+        // A date save on the quiz runs its lifecycle manager first.
+        // Its cached dates are already current when the assignment saves.
+        let quiz_dates = matches!(self.linked, Some((_, submittable::Plan::Quiz { dates_changed: true, .. })));
         if points_changed && self.has_subs {
             if call.app.test_mode {
                 let manual = store::assignment_post_manually(pool, course.id, id).await?;
                 for sid in store::assignment_submission_ids(pool, id).await? {
+                    if quiz_dates
+                        && let Some(sub) = canvas_db::submissions_grading::load_submission_by_id(pool, sid).await?
+                        && sub.workflow_state == "unsubmitted" && sub.score.is_none()
+                    {
+                        // An unchanged save touches the student, preserving
+                        // the submission timestamp from the date recompute.
+                        canvas_db::submission_callbacks::touch_user(pool, sub.user_id, now).await?;
+                        continue;
+                    }
                     canvas_db::submissions_grading::resave_submission(pool, sid, manual, self.checkpoints, "MISSING", now)
                         .await.map_err(Fallback::after_write)?;
                 }

@@ -176,4 +176,19 @@ def signed(s):
     return cases
 
 
-SETS = {"signed": signed, "notify": notify, "notify_h": notify, "ds": ds}
+def linked(s):
+    cases = []
+    for kind, item in s["linked"].items():
+        for name, body, token in [
+            ("label", {"label": "Changed"}, s["li_tok"]),
+            ("score", {"scoreMaximum": 17}, s["li_tok"]),
+            ("dates", {"startDateTime": "2026-05-06T10:00:00Z", "endDateTime": "2026-05-09T12:00:00Z"}, s["li_tok"]),
+            ("scope", {"label": "Changed"}, s["ags_tok"]),
+            ("logged out", {"label": "Changed"}, None),
+        ]:
+            cases.append(Case(f"linked {kind} {name}", f"/api/lti/courses/{s['c']}/line_items/{item}", method="PUT",
+                              headers={"Authorization": f"Bearer {token}"} if token else {}, write=True, json_body=body))
+    return cases
+
+
+SETS = {"linked": linked, "signed": signed, "notify": notify, "notify_h": notify, "ds": ds}
