@@ -22,7 +22,7 @@ pub mod resource_links;
 pub mod rubric_views;
 pub mod submittable;
 pub mod unregistered;
-pub use unregistered::outcomes_service_settings;
+pub use unregistered::{outcomes_service_settings, queue_assignment_scan};
 pub mod web_actions;
 
 pub use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};

@@ -24,7 +24,6 @@ mod relock;
 mod peer_assign;
 pub(crate) mod rubric_views;
 mod unregistered;
-pub(crate) use unregistered::queue_assignment_scan;
 mod web_actions;
 
 use std::collections::HashMap;
