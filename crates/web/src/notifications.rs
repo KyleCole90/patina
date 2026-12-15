@@ -1859,8 +1859,6 @@ pub(crate) async fn plan_new_topic(
     message: Option<&str>,
     scope: TopicScope<'_>,
 ) -> Result<Option<TopicBroadcast>, crate::api::Fallback> {
-    use canvas_policy::Policy;
-    use canvas_policy::ids::{CourseId, UserId};
     let section_filter = |users: Vec<i64>| async move {
         match scope.sections {
             Some(sids) => canvas_db::graphql_wave10::filter_users_with_section_visibility(pool, course_id, sids, &users).await,
@@ -1876,6 +1874,21 @@ pub(crate) async fn plan_new_topic(
         }
         users
     };
+    plan_new_topic_for_participants(pool, course_id, root_account_id, message, scope.sections, users).await
+}
+
+/// The topic may already have a restricted audience (graded discussions
+/// and overrides). Rails applies the same forum and section checks last.
+pub(crate) async fn plan_new_topic_for_participants(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    message: Option<&str>,
+    sections: Option<&[i64]>,
+    users: Vec<i64>,
+) -> Result<Option<TopicBroadcast>, crate::api::Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{CourseId, UserId};
     let facts = load_course_policy_facts(pool, course_id, &users).await?;
     let users: Vec<i64> = {
         let pol = Policy::new(&facts, &NoFlags, chrono::Utc::now().naive_utc());
@@ -1885,7 +1898,10 @@ pub(crate) async fn plan_new_topic(
             .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "read_forum")))
             .collect()
     };
-    let users = section_filter(users).await?;
+    let users = match sections {
+        Some(sids) => canvas_db::graphql_wave10::filter_users_with_section_visibility(pool, course_id, sids, &users).await?,
+        None => users,
+    };
     let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? else {
         return Ok(None);
     };
