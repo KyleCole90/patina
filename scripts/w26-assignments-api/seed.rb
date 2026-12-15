@@ -212,4 +212,37 @@ if ENV["ASG_NOTIFY"] == "copies"
     out[mode] = target.id
   end
 end
+if ENV["ASG_NOTIFY"] == "children"
+  wc = root.courses.create!(name: "Path pages", workflow_state: "available")
+  wc.conditional_release = true
+  wc.save!
+  wc.enroll_teacher(users["teach"], enrollment_state: "active")
+  out[:wc] = wc.id
+  out[:path] = wc.assignments.create!(title: "Path assignment", submission_types: "none").id
+  wp = wc.wiki_pages.create!(title: "Linked page", user: users["teach"], body: "Introduction")
+  wa = wc.assignments.create!(title: wp.title, submission_types: "wiki_page", wiki_page: wp)
+  wp.update_column(:assignment_id, wa.id)
+  out[:wa] = wa.id
+  out[:wp] = wp.id
+  empty = course.quizzes.create!(title: "No questions", quiz_type: "assignment", workflow_state: "unpublished")
+  out[:empty_quiz] = empty.assignment_id
+  reply = DiscussionTopic.create_graded_topic!(course:, title: "With replies", user: users["teach"])
+  reply.discussion_entries.create!(user: users["stu"], message: "Student response")
+  out[:reply] = reply.assignment_id
+  bad = course.assignments.create!(title: "Orphan checkpoint", submission_types: "none")
+  bad.update_column(:has_sub_assignments, true)
+  out[:bad] = bad.id
+  practice = course.quizzes.create!(title: "Practice", quiz_type: "assignment", workflow_state: "unpublished")
+  practice.quiz_questions.create!(question_data: { question_type: "essay_question", question_text: "Prompt", points_possible: 5 })
+  out[:practice] = practice.reload.assignment_id
+  practice.update_column(:quiz_type, "practice_quiz")
+  root.enable_feature!(:discussion_checkpoints)
+  ct = DiscussionTopic.create_graded_topic!(course:, title: "Checkpointed", user: users["teach"])
+  ct.update!(reply_to_entry_required_count: 2)
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ct, checkpoint_label: CheckpointLabels::REPLY_TO_TOPIC, dates: [], points_possible: 5)
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ct, checkpoint_label: CheckpointLabels::REPLY_TO_ENTRY, dates: [], points_possible: 5, replies_required: 2)
+  ct.reload.unpublish!
+  out[:checkpoints] = ct.assignment_id
+  Notification.create!(name: "Checkpoints Created", category: "Due Date", delay_for: 0)
+end
 puts JSON.generate(out)

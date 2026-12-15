@@ -48,14 +48,6 @@ impl Linked {
         }
     }
 
-    /// Anything else linked to the assignment, which this port doesn't save.
-    pub async fn has_other_links(&self, pool: &canvas_db::PgPool, assignment_id: i64, checkpoints: bool) -> Result<bool, Fallback> {
-        Ok(match self {
-            Linked::Quiz(q) => sdb::links_besides_quiz(pool, assignment_id, q.id).await?,
-            Linked::Topic(t) => canvas_db::assignments_store::assignment_has_submittables_besides(pool, assignment_id, t.id, checkpoints).await?,
-        })
-    }
-
     /// `process_if_quiz`: an available quiz's points win over the assignment's.
     pub fn quiz_points(&self) -> Option<Option<f64>> {
         match self {
@@ -86,6 +78,7 @@ pub enum Plan {
     Quiz {
         course_id: i64,
         quiz_id: i64,
+        ungraded_assignment: Option<i64>,
         question_count: i32,
         unpublished_count: i32,
         publication: Option<Option<String>>,
@@ -177,9 +170,6 @@ pub async fn plan_quiz(
     zone: &crate::routes::calendar::tz::CalTz,
 ) -> Result<Plan, Fallback> {
     let ws = if a.published { "available" } else { "unpublished" };
-    if !q.is_graded() {
-        return Err(Fallback("assignment update linked quiz type"));
-    }
     let (question_count, unpublished_count, draft_points) = quiz_totals(pool, q).await?;
     let use_draft = !q.is_published() && !q.is_survey();
     let publishing = q.workflow_state != ws && a.published;
@@ -203,6 +193,7 @@ pub async fn plan_quiz(
     Ok(Plan::Quiz {
         course_id: a.course_id,
         quiz_id: q.id,
+        ungraded_assignment: q.assignment_id.filter(|_| !q.is_graded()),
         publication,
         question_count: saved_count,
         unpublished_count,
@@ -348,6 +339,7 @@ pub async fn apply(call: &Call, plan: &Plan, now: NaiveDateTime) -> Result<(), F
         Plan::Quiz {
             course_id,
             quiz_id,
+            ungraded_assignment,
             question_count,
             unpublished_count,
             other_changed,
@@ -384,6 +376,11 @@ pub async fn apply(call: &Call, plan: &Plan, now: NaiveDateTime) -> Result<(), F
                 }
                 // `update_assignment`'s `set_unpublished_question_count` runs before the version
                 sdb::set_unpublished_question_count(pool, *quiz_id, *unpublished_count).await?;
+                if let Some(id) = ungraded_assignment {
+                    // update_assignment on a practice quiz removes the stale graded link.
+                    sdb::unlink_quiz(pool, *quiz_id, false, None, *unpublished_count, now).await?;
+                    qdb::soft_delete_assignment(pool, *id, now).await?;
+                }
                 // update_submittable assigns these attributes on a fresh quiz instance.
                 let lead = [
                     "assignment_id",
@@ -441,4 +438,60 @@ pub async fn apply(call: &Call, plan: &Plan, now: NaiveDateTime) -> Result<(), F
         }
     }
     Ok(())
+}
+
+/// AbstractAssignment#delete_empty_abandoned_children. Load question data
+/// during preflight, before the parent or any other child has changed.
+#[derive(Default)]
+pub struct Abandoned {
+    pub quiz: Option<(QuizRow, i32, Option<f64>)>,
+    pub topic: Option<i64>,
+}
+
+impl Abandoned {
+    pub async fn plan(pool: &canvas_db::PgPool, id: i64, keep: &str) -> Result<Self, Fallback> {
+        let mut plan = Self::default();
+        if keep != "online_quiz"
+            && let Some(id) = sdb::quiz_for_assignment(pool, id).await?
+            && let Some(q) = qdb::find_quiz_by_id(pool, id).await?
+        {
+            let (_, count, points) = quiz_totals(pool, &q).await?;
+            plan.quiz = Some((q, count, points));
+        }
+        if keep != "discussion_topic" {
+            plan.topic = sdb::topic_for_assignment(pool, id).await?;
+        }
+        Ok(plan)
+    }
+
+    pub async fn apply(self, pool: &canvas_db::PgPool, now: NaiveDateTime) -> Result<(), Fallback> {
+        if let Some((q, count, points)) = self.quiz {
+            let before = canvas_db::quiz_versions::snapshot(pool, q.id).await?;
+            let available = q.workflow_state == "available";
+            let destroy = points.is_none() && !available;
+            let draft = (!available && !q.is_survey()).then_some(points.unwrap_or_default());
+            sdb::unlink_quiz(pool, q.id, destroy, draft, count, now).await?;
+            let mut lead = vec!["assignment_id"];
+            if destroy {
+                lead.extend(["id", "workflow_state", "deleted_at"]);
+            } else {
+                lead.push("workflow_state");
+                if available {
+                    lead.push("points_possible");
+                }
+                lead.extend(["quiz_type", "ip_filter", "time_limit", "hide_results", "show_correct_answers_at",
+                    "hide_correct_answers_at", "context_type", "title"]);
+                if !available {
+                    lead.push("points_possible");
+                }
+                lead.extend(["description", "cant_go_back", "show_correct_answers_last_attempt", "last_assignment_id",
+                    "require_lockdown_browser_for_results", "question_count", "due_at", "lock_at", "unlock_at"]);
+            }
+            canvas_db::quiz_versions::after_save_leading(pool, Some(&before), q.id, now, &lead).await?;
+        }
+        if let Some(id) = self.topic {
+            sdb::unlink_topics(pool, id, now).await?;
+        }
+        Ok(())
+    }
 }

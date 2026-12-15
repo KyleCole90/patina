@@ -868,13 +868,13 @@ pub async fn find_grading_standard_for_course(
     Ok(exists)
 }
 
-pub struct NewAssignmentRow<'a> {
+pub struct NewAssignmentRow<'a, G = i64, P = i32> {
     pub course_id: i64,
     pub root_account_id: Option<i64>,
-    pub assignment_group_id: i64,
+    pub assignment_group_id: G,
     pub title: &'a str,
     pub description: Option<&'a str>,
-    pub position: i32,
+    pub position: P,
     pub points_possible: Option<f64>,
     pub grading_type: &'a str,
     pub grading_standard_id: Option<i64>,
@@ -910,9 +910,9 @@ pub struct NewAssignmentRow<'a> {
 }
 
 /// Insert a new assignment (simple case, no submittables/external_tool/moderated/student_annotation).
-pub async fn create_assignment(
+pub async fn create_assignment<G: Into<Option<i64>> + Copy, P: Into<Option<i32>> + Copy>(
     pool: &PgPool,
-    input: &NewAssignmentRow<'_>,
+    input: &NewAssignmentRow<'_, G, P>,
 ) -> Result<i64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let id = create_assignment_in(&mut tx, input).await?;
@@ -921,9 +921,9 @@ pub async fn create_assignment(
 }
 
 /// Keep the assignment and its associated records in one transaction.
-pub async fn create_assignment_in(
+pub async fn create_assignment_in<G: Into<Option<i64>> + Copy, P: Into<Option<i32>> + Copy>(
     tx: &mut sqlx::PgConnection,
-    input: &NewAssignmentRow<'_>,
+    input: &NewAssignmentRow<'_, G, P>,
 ) -> Result<i64, sqlx::Error> {
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO assignments ( \
@@ -952,10 +952,10 @@ pub async fn create_assignment_in(
     )
     .bind(input.course_id)
     .bind(input.root_account_id)
-    .bind(input.assignment_group_id)
+    .bind(Into::<Option<i64>>::into(input.assignment_group_id))
     .bind(input.title)
     .bind(input.description)
-    .bind(input.position)
+    .bind(Into::<Option<i32>>::into(input.position))
     .bind(input.points_possible)
     .bind(input.grading_type)
     .bind(input.grading_standard_id)
@@ -993,7 +993,7 @@ pub async fn create_assignment_in(
 
     sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
         .bind(input.now)
-        .bind(input.assignment_group_id)
+        .bind(Into::<Option<i64>>::into(input.assignment_group_id))
         .execute(&mut *tx)
         .await?;
 

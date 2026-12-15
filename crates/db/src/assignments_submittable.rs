@@ -714,3 +714,65 @@ pub async fn position_assignment_copy(
         .bind(id).bind(position).bind(course).bind(group).execute(pool).await?;
     Ok(())
 }
+
+/// WikiPage retains old_assignment_id for restores.
+pub async fn unlink_page_assignment(
+    conn: &mut sqlx::PgConnection, id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.wiki_pages SET assignment_id = NULL WHERE id = $1")
+        .bind(id).execute(conn).await?;
+    Ok(())
+}
+
+pub async fn remove_module_links(
+    conn: &mut sqlx::PgConnection, kind: &str, id: i64, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let modules = crate::modules_rows::sync_content_tags_workflow_state_conn(conn, kind, id, 0, "deleted", now).await?;
+    crate::modules_rows::touch_context_modules_conn(conn, &modules, now).await
+}
+
+/// DiscussionTopic#unlink! visits group copies too. Topics with entries survive.
+pub async fn unlink_topics(
+    pool: &PgPool, root_id: i64, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let topics: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT t.id, EXISTS (SELECT 1 FROM public.discussion_entries e WHERE e.discussion_topic_id = t.id)
+         FROM public.discussion_topics t WHERE t.id = $1 OR t.root_topic_id = $1 FOR UPDATE"
+    ).bind(root_id).fetch_all(&mut *tx).await?;
+    for &(id, keep) in &topics {
+        sqlx::query(
+            "UPDATE public.discussion_topics SET assignment_id = NULL, updated_at = $2,
+             workflow_state = CASE WHEN $3 THEN workflow_state ELSE 'deleted' END,
+             deleted_at = CASE WHEN $3 THEN deleted_at ELSE $2 END WHERE id = $1"
+        ).bind(id).bind(now).bind(keep).execute(&mut *tx).await?;
+        if !keep {
+            remove_module_links(&mut tx, "DiscussionTopic", id, now).await?;
+        }
+    }
+    tx.commit().await?;
+    for (id, keep) in topics {
+        if !keep {
+            crate::discussions_store::delete_topic_stream_items(pool, id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Quizzes::Quiz#unlink! discards only empty drafts.
+pub async fn unlink_quiz(
+    pool: &PgPool, id: i64, destroy: bool, draft_points: Option<f64>, count: i32, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.quizzes SET assignment_id = NULL, updated_at = $2,
+         workflow_state = CASE WHEN $3 THEN 'deleted' ELSE workflow_state END,
+         deleted_at = CASE WHEN $3 THEN $2 ELSE deleted_at END,
+         points_possible = COALESCE($4, points_possible), unpublished_question_count = $5 WHERE id = $1"
+    ).bind(id).bind(now).bind(destroy).bind(draft_points).bind(count).execute(&mut *tx).await?;
+    if destroy {
+        remove_module_links(&mut tx, "Quizzes::Quiz", id, now).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}

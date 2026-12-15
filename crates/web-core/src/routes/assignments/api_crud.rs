@@ -3,6 +3,7 @@
 
 pub mod asset_processors;
 pub mod migrated_urls;
+pub mod wiki;
 
 use std::collections::HashMap;
 
@@ -1415,9 +1416,10 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
     }
     // update_submittable tests the entire column after convert_horizon_assignment.
     let classic_quiz = submission_types_str == "online_quiz";
-    if submission_types_str == "wiki_page" {
-        return Err(Fallback("assignment create linked wiki page"));
-    }
+    let wiki_page = submission_types_str == "wiki_page";
+    let grading_type = if wiki_page { "not_graded" } else { grading_type };
+    let skip_group = wiki_page && requested_group_id.is_none()
+        && perm.ask(|p| p.feature_enabled(p.site_admin(), "wiki_page_mastery_path_no_assignment_group")).await?;
     // `gradeable?`; `before_validation` clears points_possible for an ungradeable one
     let gradeable = !matches!(submission_types_str.as_str(), "not_graded" | "wiki_page");
     // `save!`'s validations; a failed create writes nothing
@@ -1895,35 +1897,34 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
     } else {
         false
     };
-    let group = if let Some(gid) = requested_group_id {
-        match store::find_active_assignment_group(pool, course.id, gid).await? {
+    let group = if skip_group {
+        None
+    } else if let Some(gid) = requested_group_id {
+        Some(match store::find_active_assignment_group(pool, course.id, gid).await? {
             Some(g) => g,
             None => {
                 store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
                     .await?
             }
-        }
+        })
     } else {
-        store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
-            .await?
+        Some(store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
+            .await?)
     };
-    let group_id = group.id;
+    let group_id = group.as_ref().map(|g| g.id);
     let default_title_owned: String;
     let title = if ap.contains_key("name") {
         title
     } else {
-        default_title_owned = group
-            .name
-            .as_deref()
+        default_title_owned = group.as_ref().and_then(|g| g.name.as_deref())
             .filter(|s| !s.trim().is_empty())
             .map(super::singularize_en)
             .unwrap_or_else(|| "Assignment".to_string());
         &default_title_owned
     };
-    let position = match explicit_position {
-        Some(p) => p,
-        // `acts_as_list scope: :assignment_group` on the base class: every row in the group
-        None => canvas_db::assignments_submittable::acts_as_list_bottom(pool, group_id).await? + 1,
+    let position = match (explicit_position, group_id) {
+        (None, Some(id)) => Some(canvas_db::assignments_submittable::acts_as_list_bottom(pool, id).await? + 1),
+        (position, _) => position,
     };
     let new_id = store::create_assignment(
         pool,
@@ -2071,7 +2072,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                 id: new_id,
                 course_id: course.id,
                 root_account_id: course.root_account_id,
-                assignment_group_id: Some(group_id),
+                assignment_group_id: group_id,
                 title,
                 description,
                 workflow_state,
@@ -2123,6 +2124,9 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
     virtuals.extend(precise);
     let version_zone = (!zone.is_utc()).then_some(&zone);
     write_created_assignment(pool, caller, new_id, version_zone, &virtuals, now).await.map_err(Fallback::after_write)?;
+    if wiki_page {
+        wiki::save(&call, &course, new_id, Some(title), published, &zone, now).await.map_err(Fallback::after_write)?;
+    }
     if classic_quiz {
         save_new_quiz(
             pool,
@@ -2137,7 +2141,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                 unlock_at,
                 lock_at,
                 points_possible,
-                assignment_group_id: Some(group_id),
+                assignment_group_id: group_id,
                 now,
             },
             ov_plan.is_some(),
@@ -2487,40 +2491,17 @@ pub async fn update_action_as(
         Some(v) => v,
         None => existing.integration_id.clone(),
     };
-    if existing.has_sub_assignments && !matches!(caller, UpdateCaller::Topic { checkpointed: true, .. } | UpdateCaller::Rest) {
-        return Err(Fallback("assignment update checkpointed topic without checkpoints"));
-    }
-    // a linked quiz or topic saves itself from the assignment (`update_submittable`)
-    let linked = match (caller, existing.submission_types.as_deref()) {
-        (UpdateCaller::Rest, Some(st))
-            if parsed_sub_types.as_ref().is_none_or(|v| v.len() == 1 && v[0] == st) =>
-        {
-            super::submittable::Linked::find(pool, asg_id, st).await?
-        }
-        _ => None,
+    let new_sub_types = parsed_sub_types.as_ref().map(|types| types.join(","))
+        .unwrap_or_else(|| existing.submission_types.clone().unwrap_or_else(|| "none".into()));
+    let linked = if matches!(caller, UpdateCaller::Rest) {
+        super::submittable::Linked::find(pool, asg_id, &new_sub_types).await?
+    } else {
+        None
     };
-    // a checkpointed parent from the API: only its topic and checkpoints, unsynced
-    let rest_checkpointed = matches!(caller, UpdateCaller::Rest) && existing.has_sub_assignments
+    // A topic mutation that supplies checkpoints saves its own pair.
+    let sync_checkpoints = existing.has_sub_assignments
+        && !matches!(caller, UpdateCaller::Topic { checkpointed: true, .. })
         && (entry != UpdateEntry::Calendar || linked.is_some());
-    if rest_checkpointed && !matches!(linked, Some(super::submittable::Linked::Topic(_))) {
-        return Err(Fallback("assignment update complex existing assignment"));
-    }
-    let other_submittables = match (caller, &linked) {
-        (UpdateCaller::Rest, Some(l)) => l.has_other_links(pool, asg_id, rest_checkpointed).await?,
-        // the tool tag is checked with the external tool attributes below
-        // A due-date edit may target a parent with checkpoints even
-        // when there is no associated discussion topic.
-        (UpdateCaller::Rest, None) if entry == UpdateEntry::Calendar && existing.has_sub_assignments => {
-            store::assignment_has_submittables_besides(pool, asg_id, 0, true).await?
-        }
-        (UpdateCaller::Rest, None) => store::assignment_has_submittables(pool, asg_id).await?,
-        (UpdateCaller::Topic { topic_id, checkpointed, .. }, _) => {
-            store::assignment_has_submittables_besides(pool, asg_id, topic_id, checkpointed).await?
-        }
-    };
-    if other_submittables {
-        return Err(Fallback("assignment update linked submittable or module tag"));
-    }
     // `grading_periods_allow_submittable_update?`: `update_api_assignment`'s first check
     let grading_periods = store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?;
     // `constrained_by_grading_periods?`
@@ -2664,6 +2645,8 @@ pub async fn update_action_as(
     } else {
         existing.grading_type.clone().unwrap_or_else(|| "points".into())
     };
+    let wiki_page = new_sub_types == "wiki_page";
+    let new_grading_type = if wiki_page { "not_graded".into() } else { new_grading_type };
     // `update_api_assignment`: with `:set_grading_scheme`, a blank id clears the standard and
     // an id `GradingStandard.for(context)` finds sets it; an unknown id changes nothing.
     let new_grading_standard_id = match ap.get("grading_standard_id") {
@@ -2745,15 +2728,6 @@ pub async fn update_action_as(
         .get("grade_group_students_individually")
         .map(param_to_bool)
         .unwrap_or(existing.grade_group_students_individually);
-
-    let new_sub_types: String = if let Some(st) = parsed_sub_types {
-        if st.as_slice() == ["wiki_page"] {
-            return Err(Fallback("assignment update linked wiki page"));
-        }
-        st.join(",")
-    } else {
-        existing.submission_types.clone().unwrap_or_else(|| "none".into())
-    };
 
     invalid.annotation_group(&new_sub_types, new_group_category_id);
     let new_workflow_state: String = if let Some(p) = ap.get("published") {
@@ -2880,6 +2854,14 @@ pub async fn update_action_as(
             .map(|g| g.id)
             .or(existing.assignment_group_id),
         None => existing.assignment_group_id,
+    };
+
+    let new_group_id = if new_group_id.is_none() && existing.submission_types.as_deref() == Some("wiki_page")
+        && !(wiki_page && perm.ask(|p| p.feature_enabled(p.site_admin(), "wiki_page_mastery_path_no_assignment_group")).await?)
+    {
+        Some(store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now).await?.id)
+    } else {
+        new_group_id
     };
 
     let new_peer_reviews = ap
@@ -3416,6 +3398,22 @@ pub async fn update_action_as(
         }
         None => None,
     };
+    let changed_types = new_sub_types != existing.submission_types.as_deref().unwrap_or("none");
+    let abandoned = if changed_types {
+        Some(super::submittable::Abandoned::plan(pool, asg_id, &new_sub_types).await?)
+    } else {
+        None
+    };
+    let checkpoint_topic = if sync_checkpoints && existing.workflow_state != "published" && new_workflow_state == "published" {
+        super::checkpoints::check_checkpoints_supported(pool, course.id).await?;
+        match (&linked, caller) {
+            (Some(super::submittable::Linked::Topic(topic)), _) => Some(topic.id),
+            (_, UpdateCaller::Topic { topic_id, .. }) => Some(topic_id),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let submittable_plan = match &linked {
         Some(l) => Some(
             super::submittable::plan(
@@ -3884,6 +3882,7 @@ pub async fn update_action_as(
         (!zone.is_utc()).then_some(&zone),
         &precise,
         match (api_update, ap.contains_key("due_at"), ap.contains_key("assignment_overrides")) {
+            (true, _, _) if old_sub_types == "wiki_page" => RestLead::Page,
             (true, true, _) => RestLead::ApiDueAssigned,
             (true, false, overrides) => RestLead::Api { due_at: !overrides },
             (false, _, _) if entry == UpdateEntry::Calendar => RestLead::Calendar,
@@ -3903,7 +3902,7 @@ pub async fn update_action_as(
             .map_err(Fallback::after_write)?;
     }
 
-    if rest_checkpointed {
+    if sync_checkpoints {
         super::checkpoints::sync_from_parent(
             pool,
             &existing,
@@ -3915,6 +3914,10 @@ pub async fn update_action_as(
         )
         .await
         .map_err(Fallback::after_write)?;
+    }
+    if let Some(id) = checkpoint_topic {
+        super::checkpoints::broadcast_created(&call, course.id, course.root_account_id, asg_id, id, now)
+            .await.map_err(Fallback::after_write)?;
     }
     let mut pr_slm_id: Option<i64> = None;
     // deleting the PeerReviewSubAssignment changes an assignment's workflow_state too
@@ -4011,6 +4014,23 @@ pub async fn update_action_as(
             pr_slm_id = Some(sub_id);
         }
     }
+    if let Some(plan) = abandoned {
+        plan.apply(pool, now).await.map_err(Fallback::after_write)?;
+    }
+    if wiki_page || changed_types {
+        wiki::save(&call, &course, asg_id, wiki_page.then_some(new_title.as_str()), new_workflow_state == "published", &zone, now)
+            .await.map_err(Fallback::after_write)?;
+    }
+    // A practice quiz removes the assignment during its save. The controller
+    // serializes the still-associated in-memory instance.
+    let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
+    let before_unlink = if matches!(&submittable_plan, Some(super::submittable::Plan::Quiz {
+        ungraded_assignment: Some(_), other_changed: true, ..
+    })) {
+        Some(serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await.map_err(Fallback::after_write)?)
+    } else {
+        None
+    };
     if let Some(plan) = &submittable_plan {
         // A quiz version captures the associations the save just replaced.
         if let Some((id, links)) = linked_associations {
@@ -4187,9 +4207,11 @@ pub async fn update_action_as(
         Some(url) => migrated_urls::import(&call, &course, url).await.map_err(Fallback::after_write)?,
         None => None,
     };
-    let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
     schedule_auto_peer_review(&call, course.id, asg_id, now).await?;
-    let mut body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await.map_err(Fallback::after_write)?;
+    let mut body = match before_unlink {
+        Some(body) => body,
+        None => serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await.map_err(Fallback::after_write)?,
+    };
     if let Some(id) = migration {
         body["migrated_urls_content_migration_id"] = json!(id);
     }
@@ -4389,6 +4411,7 @@ pub fn precise_times(times: &[(&'static str, Option<chrono::NaiveDateTime>)]) ->
 /// and `due_at`, in the order the update assigned them.
 #[derive(Clone, Copy)]
 pub enum RestLead {
+    Page,
     Plain { due_at: bool },
     Api { due_at: bool },
     /// the API update assigned `due_at` before `only_visible_to_overrides`
@@ -4518,6 +4541,7 @@ pub async fn write_update_versions_in(
                     RestLead::Plain { due_at: false } => &["context_id", "only_visible_to_overrides"],
                     RestLead::Api { due_at: true } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides", "due_at"],
                     RestLead::Api { due_at: false } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides"],
+                    RestLead::Page => &["context_id", "hide_in_gradebook"],
                     RestLead::ApiDueAssigned => &["context_id", "hide_in_gradebook", "due_at", "only_visible_to_overrides"],
                     RestLead::ReloadedPage => &[],
                     RestLead::DatesDueAssigned => &["context_id", "due_at", "only_visible_to_overrides"],

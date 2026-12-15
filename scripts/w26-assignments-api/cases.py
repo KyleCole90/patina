@@ -252,3 +252,29 @@ def copies(s):
 
 
 SETS["copies"] = copies
+
+
+def children(s):
+    cases = []
+    base = f"/api/v1/courses/{s['course']}/assignments"
+    wiki = f"/api/v1/courses/{s['wc']}/assignments"
+    def add(name, path, attrs, create=False, auth=False):
+        for who in ("teach", "other", None) if auth else ("teach",):
+            cases.append(Case(f"{name} {who}", path, who, "POST" if create else "PUT", JSON_H,
+                              {f"assignment[{k}]": v for k, v in attrs.items()}, True))
+    page = {"name": "Reading", "submission_types][": "wiki_page", "points_possible": "4"}
+    add("page plain", base, page, True)
+    add("page create", wiki, page, True, True)
+    add("page change", f"{wiki}/{s['path']}", page)
+    add("page rename", f"{wiki}/{s['wa']}", {"name": "New title"})
+    add("page remove", f"{wiki}/{s['wa']}", {"submission_types][": "none"})
+    for key in ("empty_quiz", "draft", "published", "disabled", "visible", "reply", "module_locked"):
+        add("remove " + key, f"{base}/{s[key]}", {"submission_types][": "none"})
+    add("publish pair", f"{base}/{s['checkpoints']}", {"published": "true"})
+    add("publish page", f"{wiki}/{s['wa']}", {"published": "true"})
+    for key in ("bad", "practice"):
+        add("rename " + key, f"{base}/{s[key]}", {"name": "Edited"}, auth=True)
+    return cases
+
+
+SETS["children"] = children
