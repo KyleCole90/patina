@@ -1742,11 +1742,10 @@ async fn unauthorized_page_body(
         let res = (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "").into_response();
         return Ok(crate::routes::auth::login_redirect::cache_buster(crate::page::error_pages::is_xhr(headers), res));
     }
-    // `unauthorized.html.erb` calls `send_broken_content!` (it reads the
-    // referer) with a context and no `@unauthorized_message`
-    if with_context && unauthorized_message.is_none() {
-        crate::page::error_pages::check_broken_link(headers)?;
-    }
+    let link = if with_context && unauthorized_message.is_none() {
+        crate::page::broken_links::prepare(req, shell, headers, true).await
+    } else { None };
+    let banner = crate::page::broken_links::banner(&link, &shell.locale);
     let key = &req.ctx.app.cookie_key;
     let l = shell.locale.as_str();
     let access_denied = esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
@@ -1782,7 +1781,7 @@ async fn unauthorized_page_body(
         String::new()
     };
     let content = format!(
-        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/{img}.svg\">\n{heading}{message}\n</div>"
+        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/{img}.svg\">\n{heading}{message}\n{banner}</div>"
     );
 
     // `store_location`; rendering sweeps the incoming flash
@@ -1829,6 +1828,7 @@ async fn unauthorized_page_body(
     }
     let set_cookie = sess.to_set_cookie(key, now);
     let mut res = page::render(req, shell, page).await?;
+    crate::page::broken_links::defer(req, &mut res, link);
     *res.status_mut() = StatusCode::UNAUTHORIZED;
     res.headers_mut().append(header::SET_COOKIE, set_cookie);
     res.extensions_mut().insert(page::FlashSwept);

@@ -316,6 +316,26 @@ fn strip_home_link_slash(url: &str) -> &str {
     }
 }
 
+/// Nokogiri's `body.css("a[href$=...]").text`, including nested text.
+pub fn anchor_text_ending_in(html: &str, path: &str) -> Result<String, Unsupported> {
+    let frag = Frag::parse(html)?;
+    let mut text = String::new();
+    let mut stack = vec![(frag.root, false)];
+    while let Some((id, inside)) = stack.pop() {
+        let node = &frag.nodes[id];
+        let inside = match &node.kind {
+            FKind::Element { name, attrs, .. } if name == "a" => get_attr(attrs, "href").is_some_and(|href| href.ends_with(path)),
+            FKind::Text(s) if inside => {
+                text.push_str(s);
+                true
+            }
+            _ => inside,
+        };
+        stack.extend(node.children.iter().rev().map(|&child| (child, inside)));
+    }
+    Ok(text)
+}
+
 /// The values of `attr` on every element that has it, in document order
 /// (`fragment.search("[attr]").pluck(attr)`).
 pub fn attribute_values(html: &str, attr: &str) -> Result<Vec<String>, Unsupported> {

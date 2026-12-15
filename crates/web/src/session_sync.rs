@@ -245,6 +245,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     if res.extensions().get::<Proxied>().is_some() || res.extensions().get::<crate::proxy::RoutingError>().is_some() {
         return res;
     }
+    crate::page::broken_links::deliver(app.db.default_pool(), &mut res).await;
     // `load_user` ran before anything answered, so its `user_id` is stored
     // whatever the status (a rescued error still commits the session); the
     // after_actions stop at a 4xx or 5xx unless the handler says what ran;

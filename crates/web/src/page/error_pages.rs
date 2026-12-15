@@ -594,21 +594,6 @@ fn error_detail(locale: &str, key: &str, message: Option<&str>) -> String {
     format!("    <p>{} {}</p>\n", esc(&label), esc(message))
 }
 
-/// `send_broken_content!` returns before looking up a notification if
-/// neither asset finder can resolve the referer. The first requires a
-/// course/group/user route param (or media_objects), the second courses#show.
-pub(crate) fn check_broken_link(headers: &axum::http::HeaderMap) -> Result<(), Fallback> {
-    let Some(uri) = headers.get(header::REFERER).and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<axum::http::Uri>().ok()) else { return Ok(()) };
-    let path = uri.path();
-    if path.split('/').any(|s| matches!(s, "courses" | "groups" | "users" | "media_objects"))
-        || matches!(crate::route_actions::find("GET", path), Some(("media_objects", _) | ("courses", "show")))
-    {
-        return Err(Fallback("broken content notification for asset referer"));
-    }
-    Ok(())
-}
-
 /// `rescue_action_in_public` for a `RecordNotFound` an HTML action raised
 /// before it had a context (`get_context` found no such course): the 404 page
 /// in the application layout. See [`render_not_found`].
@@ -665,8 +650,6 @@ pub(crate) async fn render_not_found_with_message(
             serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "404 Not Found" }),
         )
     } else {
-        // `404_message.html.erb` calls `send_broken_content!`, which reads the referer
-        check_broken_link(headers)?;
         let non_html = !req.html_format || request_format(req).is_some_and(|f| !f.is_empty() && f != "html");
         let loaded;
         let shell = match shell {
@@ -679,6 +662,8 @@ pub(crate) async fn render_not_found_with_message(
                 &loaded
             }
         };
+        let link = super::broken_links::prepare(req, shell, headers, false).await;
+        let banner = super::broken_links::banner(&link, &shell.locale);
         let l = shell.locale.as_str();
         let mut p = crate::page::Page {
             title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
@@ -687,7 +672,7 @@ pub(crate) async fn render_not_found_with_message(
             active_tab: nf.active_tab.map(Into::into),
             env: nf.env,
             content: format!(
-                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n{}</div>\n</div>\n",
+                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n{}{banner}</div>\n</div>\n",
                 crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[])),
                 message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))
             ),
@@ -708,6 +693,7 @@ pub(crate) async fn render_not_found_with_message(
         p.crumb_ids.clear();
         p.context_crumbs = 0;
         let mut res = crate::page::render(req, shell, p).await?;
+        super::broken_links::defer(req, &mut res, link);
         *res.status_mut() = StatusCode::NOT_FOUND;
         let h = res.headers_mut();
         // the rescue renders outside the action's caching headers
@@ -760,8 +746,8 @@ pub async fn render_404_message_with(
     p: crate::page::Page,
     message: Option<&str>,
 ) -> Result<Response, Fallback> {
-    // `send_broken_content!` reads the referer
-    check_broken_link(headers)?;
+    let link = super::broken_links::prepare(req, shell, headers, false).await;
+    let banner = super::broken_links::banner(&link, &shell.locale);
     let l = shell.locale.as_str();
     let heading = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
     // the view's bundles follow any the action added
@@ -772,7 +758,7 @@ pub async fn render_404_message_with(
         js_bundles,
         css_bundles,
         content: format!(
-            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n{}</div>\n</div>",
+            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n{}{banner}</div>\n</div>",
             message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))
         ),
         ..p
@@ -786,6 +772,7 @@ pub async fn render_404_message_with(
     } else {
         crate::page::render(req, shell, p).await?
     };
+    super::broken_links::defer(req, &mut res, link);
     *res.status_mut() = StatusCode::NOT_FOUND;
     Ok(res)
 }
@@ -881,7 +868,6 @@ pub(crate) async fn render_request_error(
     message: Option<&str>,
 ) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
-    not_acceptable_unported(req, headers, shell)?;
     let html = html_request(req, headers);
 
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -911,15 +897,16 @@ pub(crate) async fn render_request_error(
                 &loaded
             }
         };
-        not_acceptable_unported(req, headers, Some(shell))?;
         let l = shell.locale.as_str();
         let title_key = if status == StatusCode::BAD_REQUEST {
             "shared.errors.400_message.title"
         } else {
             "shared.errors.500_message.title"
         };
+        let mut link = None;
         let (title, content, js_bundles) = if status == StatusCode::FORBIDDEN {
-            check_broken_link(headers)?;
+            link = super::broken_links::prepare(req, shell, headers, true).await;
+            let banner = super::broken_links::banner(&link, l);
             let esc = crate::redirect::html_escape;
             let title = crate::i18n::t_inferred(l, "Access Denied", &[]);
             let text = crate::i18n::t_inferred(l, "You don't have permission to access this resource.", &[]);
@@ -928,7 +915,7 @@ pub(crate) async fn render_request_error(
   <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/401_permissions.svg">
   <h1>{}</h1>
   <p>{}</p>
-{}</div>
+{}{banner}</div>
 "#,
                 esc(&title), esc(&text), error_detail(l, "shared.errors.403_message.error", message)
             );
@@ -969,6 +956,7 @@ pub(crate) async fn render_request_error(
         p.crumb_ids.clear();
         p.context_crumbs = 0;
         let mut res = crate::page::render(req, shell, p).await?;
+        super::broken_links::defer(req, &mut res, link);
         *res.status_mut() = status;
         let h = res.headers_mut();
         // the rescue renders outside the action's caching headers
@@ -978,19 +966,6 @@ pub(crate) async fn render_request_error(
     };
     finish_error_session(&req.ctx, &mut res, None);
     Ok(res)
-}
-
-/// Check sessions before an action writes. A loaded Shell already passed
-/// the same check, including preview and microfrontend settings.
-pub fn not_acceptable_unported(
-    req: &crate::page::Req,
-    _headers: &axum::http::HeaderMap,
-    shell: Option<&crate::page::Shell>,
-) -> Result<(), Fallback> {
-    if shell.is_none() {
-        crate::page::Shell::preflight_session(req)?;
-    }
-    Ok(())
 }
 
 /// `request.format.html?` before the rescue sets it: the path's

@@ -418,7 +418,7 @@ pub const SUPPORTED_TOOL_PLACEMENTS: &[&str] = &[
 // Like the Rails controller, accumulate launch scopes from all placements
 // evaluated during this action. Keep the policy inputs request-local too:
 // page-specific helpers may have preloaded only a subset of tool rights.
-pub(super) struct DisplayTools {
+pub(crate) struct DisplayTools {
     app: crate::AppState,
     now: chrono::NaiveDateTime,
     root: i64,
@@ -427,11 +427,11 @@ pub(super) struct DisplayTools {
 }
 
 tokio::task_local! {
-    pub(super) static DISPLAY_TOOLS: DisplayTools;
+    pub(crate) static DISPLAY_TOOLS: DisplayTools;
 }
 
 impl DisplayTools {
-    pub(super) fn new(ctx: &crate::ctx::Ctx) -> Self {
+    pub(crate) fn new(ctx: &crate::ctx::Ctx) -> Self {
         Self {
             app: ctx.app.clone(),
             now: ctx.clock.now_naive(),
@@ -456,7 +456,7 @@ pub(super) fn insert_display_scopes(env: &mut Map<String, Value>) {
 
 fn policy_inputs() -> Result<(crate::AppState, chrono::NaiveDateTime, i64, Option<UserId>), Fallback> {
     DISPLAY_TOOLS.try_with(|d| (d.app.clone(), d.now, d.root, d.viewer))
-        .map_err(|_| Fallback("display tool outside a page request"))
+        .map_err(|_| Fallback::raised("RuntimeError", "Missing request context for external tools".into()))
 }
 
 async fn display_flag(pool: &PgPool, context: ContextRef, name: &str) -> Result<bool, Fallback> {

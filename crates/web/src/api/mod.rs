@@ -586,7 +586,10 @@ where
                                     res
                                 } else {
                                     // write-safety-reset: a token session returned above. A login refusal precedes action writes.
-                                    match (handler(c).await, anonymous) {
+                                    // API actions such as course settings also list LTI placements.
+                                    let tools = crate::page::rce::DisplayTools::new(&c.ctx);
+                                    let action = crate::page::rce::DISPLAY_TOOLS.scope(tools, handler(c));
+                                    match (action.await, anonymous) {
                                         (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, &parts, res).await,
                                         (Err(Fallback::LOGIN_REQUIRED), Some(ctx)) if parts.uri.path().starts_with("/api/") => {
                                             let res = ApiError::Unauthenticated.render(Encoding::from_headers(&parts.headers));

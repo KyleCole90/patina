@@ -417,7 +417,7 @@ pub(crate) async fn render_collaborations_index(
     shell: &Shell,
     info: CollabContextInfo<'_>,
 ) -> Result<Response, Fallback> {
-    shell.utc_only()?;
+    shell.configure_dates()?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -580,7 +580,7 @@ pub(crate) async fn render_collaborations_index(
             Some("EtherpadCollaboration") => "etherpad",
             _ => "",
         };
-        let dt_str = crate::i18n::datetime_string_event(l, c.created_at, now);
+        let dt_str = crate::page::dates::event(c.created_at, now);
         let author_name = c
             .user_short_name
             .as_deref()

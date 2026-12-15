@@ -9,7 +9,9 @@
 
 pub mod assets;
 pub mod brand;
+pub(crate) mod broken_links;
 pub mod context;
+pub(crate) mod dates;
 mod env;
 pub mod env_helpers;
 pub mod error_pages;
@@ -339,10 +341,8 @@ where
 {
     let outcome = match Ctx::build(&app, &parts).await {
         Ok(ctx) if pending_otp_halts(&ctx, &parts, any_format, form.is_some()) => {
-            return match crate::routes::auth::otp::pending_otp(&ctx, &parts).await {
-                Ok(res) => res,
-                Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
-            };
+            let result = crate::routes::auth::otp::pending_otp(&ctx, &parts).await;
+            return finish(app, parts, body, result).await;
         }
         Ok(ctx) => before_actions(&parts, form.is_some(), any_format).map(|()| {
             let mut r = Req::new(ctx, &parts);
@@ -354,12 +354,12 @@ where
             }
             r
         }),
-        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
+        Err(e @ CtxError::Unsupported(_)) => Err(e.into()),
         Err(e) => return e.into_response(),
     };
     let handler = |r: Req| {
         let tools = rce::DisplayTools::new(&r.ctx);
-        rce::DISPLAY_TOOLS.scope(tools, handler(r))
+        dates::DATES.scope(Default::default(), rce::DISPLAY_TOOLS.scope(tools, handler(r)))
     };
     let loaded_flash = outcome.as_ref().is_ok_and(|r| r.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()));
     let outcome = match outcome {
@@ -373,7 +373,7 @@ where
                 Err(f) => Err(f),
             }
         }
-        Ok(r) if !any_format && parts.method == axum::http::Method::GET => {
+        Ok(r) if !any_format && matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) => {
             match crate::routes::career_redirect(&r, &parts.headers).await {
                 Ok(Some(res)) => Ok(res),
                 Ok(None) => handler(r).await,
@@ -383,21 +383,30 @@ where
         Ok(r) => handler(r).await,
         Err(f) => Err(f),
     };
+    // redirect_to runs flash.keep. Otherwise commit the discard in
+    // the same cookie as the handler's writes, even on an error.
+    let mut outcome = outcome;
+    if let Ok(res) = &mut outcome
+        && loaded_flash && !res.status().is_redirection() && res.extensions().get::<FlashSwept>().is_none()
+    {
+        res.extensions_mut().insert(crate::session_sync::SweepFlash);
+    }
+    finish(app, parts, body, outcome).await
+}
+
+/// A web action or before filter can exit through the same rescue dispatch
+/// as an API action. Keep the body untouched until a rescue needs it.
+pub(crate) async fn finish(
+    app: AppState, parts: Parts, body: axum::body::Body, outcome: Result<Response, Fallback>,
+) -> Response {
     match outcome {
-        Ok(mut res) => {
-            // redirect_to runs flash.keep. Otherwise commit the discard in
-            // the same cookie as the handler's writes, even on an error.
-            if loaded_flash && !res.status().is_redirection() && res.extensions().get::<FlashSwept>().is_none() {
-                res.extensions_mut().insert(crate::session_sync::SweepFlash);
-            }
-            res
-        }
+        Ok(res) => res,
         // `InvalidAuthenticityToken` from the handler's own check: the `AUT` answer
-        Err(Fallback("CSRF token")) => match axum::body::to_bytes(body, 1 << 20).await {
+        Err(Fallback::INVALID_AUTHENTICITY) => match axum::body::to_bytes(body, 1 << 20).await {
             Ok(bytes) => Box::pin(crate::page::error_pages::invalid_authenticity(app, parts, bytes)).await,
             Err(_) => axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         },
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
+        Err(exit) => proxy::forward_parts(&app, parts, body, exit.0).await,
     }
 }
 
@@ -419,13 +428,13 @@ pub(crate) struct FlashSwept;
 /// OTP runs after CSRF verification, including on actions exempt from
 /// verification. Exception pages and the OTP controller skip it.
 fn pending_otp_halts(ctx: &Ctx, parts: &Parts, any_format: bool, csrf_exempt: bool) -> bool {
-    !any_format && (parts.method == axum::http::Method::GET || csrf_exempt)
+    !any_format && (matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) || csrf_exempt)
         && ctx.session.as_ref().is_some_and(|s| s.pending_otp)
 }
 
 fn before_actions(parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Result<(), Fallback> {
-    if parts.method != axum::http::Method::GET && !csrf_exempt_post {
-        return Err(Fallback("page method"));
+    if !matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) && !csrf_exempt_post {
+        return Err(Fallback::NO_ROUTE);
     }
 
     // a JSON or JS request to a page action renders something else, except
@@ -439,7 +448,7 @@ fn before_actions(parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Re
             && !(format_of_xhr_json(parts) && renders_html_for_any_format(parts.uri.path()))
             && !handles_any_format(parts.uri.path()))
     {
-        return Err(Fallback("non-HTML format"));
+        return Err(Fallback::UNKNOWN_FORMAT);
     }
     Ok(())
 }
@@ -511,8 +520,8 @@ fn answers_json_itself(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     matches!(segs.as_slice(), ["media_attachments", _, "immersive_view"] | ["help_links"] | ["accounts", _, "sub_accounts" | "sub_accounts.json"])
         || matches!(segs.as_slice(), ["assignments"] | ["assignments", _])
-        || matches!(segs.as_slice(), ["courses", _, "search"])
         || matches!(segs.as_slice(), ["courses", id] if matches!(id.split_once('.'), Some((cid, "json" | "xml")) if cid.parse::<i64>().is_ok()))
+        || matches!(segs.as_slice(), ["courses", _, "search" | "assignments"])
         || matches!(segs.as_slice(), ["courses" | "groups", _, "discussion_topics", id, rest @ ..]
             if !matches!(rest, ["insights" | "edit"]) && id.split('.').next().is_some_and(|s| s.parse::<i64>().is_ok()))
 }

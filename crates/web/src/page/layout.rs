@@ -235,15 +235,58 @@ pub(crate) async fn preflight(req: &Req, shell: &Shell) -> Result<(), Fallback> 
     Ok(())
 }
 
-/// `global_navigation_granted_permissions` checks a tool's
-/// `required_permissions` on the page's `@context`. The shell checked them
-/// on the domain root account, and the course, account and group shells
-/// on their own context ([`super::env::ContextEnv::global_nav_tools`]).
-fn preflight_global_nav(shell: &Shell, context_asset: &str) -> Result<(), Fallback> {
-    if shell.global_nav_needs_root_context && context_asset != format!("account_{}", shell.root.id) {
-        return Err(Fallback("global_navigation tool required_permissions in a context"));
+/// A page rendering just an asset string has no ContextEnv. Resolve
+/// required permissions against that asset, just like the context shells.
+async fn asset_nav_tools(req: &Req, shell: &Shell, asset: &str) -> Result<Vec<super::shell::GlobalNavTool>, Fallback> {
+    use canvas_policy::Model;
+    use canvas_policy::ids::{AccountId, CourseId, UserId};
+    use canvas_policy::load::{Scope, load};
+    use canvas_policy::enrollment_facts::CourseSection;
+    let Some((kind, id)) = asset.rsplit_once('_').and_then(|(k, v)| Some((k, v.parse::<i64>().ok()?))) else {
+        return Ok(shell.global_nav_for(|_| false));
+    };
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.me();
+    let mut scope = Scope {
+        users: vec![me],
+        accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+        courses: vec![],
+    };
+    let mut section = None;
+    match kind {
+        "user" => scope.users.push(UserId(id)),
+        "account" => scope.accounts.push(AccountId(id)),
+        "course" => scope.courses.push(CourseId(id)),
+        "course_section" => {
+            if let Some(s) = canvas_db::enrollments_store::section_by_id(pool, id).await? {
+                scope.courses.push(CourseId(s.course_id));
+                section = Some(CourseSection { id, course: CourseId(s.course_id), workflow_state: s.workflow_state });
+            }
+        }
+        _ => return Ok(shell.global_nav_for(|_| false)),
     }
-    Ok(())
+    let facts = load(pool, &scope).await?;
+    let env = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    Ok(crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags).settle(&env, |flags| {
+        let pol = canvas_policy::Policy::new(&facts, flags, req.ctx.clock.now_naive());
+        shell.global_nav_for(|p| match kind {
+            "user" => canvas_policy::facts::User::right(p).is_some_and(|r|
+                facts.users.get(&UserId(id)).is_some_and(|u| pol.grants(u, Some(me), r))),
+            "account" => canvas_policy::facts::Account::right(p).is_some_and(|r|
+                facts.accounts.get(&AccountId(id)).is_some_and(|a| pol.grants(a, Some(me), r))),
+            "course" => canvas_policy::facts::Course::right(p).is_some_and(|r|
+                facts.courses.get(&CourseId(id)).is_some_and(|c| pol.grants(c, Some(me), r))),
+            "course_section" => CourseSection::right(p).is_some_and(|r|
+                section.as_ref().is_some_and(|s| facts.courses.contains_key(&s.course) && pol.grants(s, Some(me), r))),
+            _ => false,
+        })
+    }).await?)
 }
 
 /// The global nav tools checked on the page's `@context`: its context
@@ -268,23 +311,6 @@ fn page_global_nav_tools<'a>(
 fn viewer_context(shell: &Shell, page: &Page) -> bool {
     page.user_current_context.is_some()
         || (page.context.is_none() && page.context_asset.as_deref() == Some(format!("user_{}", shell.user.id).as_str()))
-}
-
-/// [`preflight_global_nav`] for the contexts `page` renders in.
-pub(crate) fn preflight_page_global_nav(shell: &Shell, page: &Page) -> Result<(), Fallback> {
-    if page.context.as_ref().is_some_and(|c| c.global_nav_tools.is_some()) {
-        return Ok(());
-    }
-    if viewer_context(shell, page) {
-        if shell.global_nav_user_tools.is_none() {
-            preflight_global_nav(shell, "user")?;
-        }
-        return Ok(());
-    }
-    if let Some(asset) = page.context.as_ref().map(|c| c.asset_string.as_str()).or(page.context_asset.as_deref()) {
-        preflight_global_nav(shell, asset)?;
-    }
-    Ok(())
 }
 
 /// `ENV.CONTEXT_TIMEZONE`'s script, for a context shell that sets it.
@@ -368,8 +394,6 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let a = assets::get().map_err(Fallback)?;
     // write-safety: `preflight`
     let dashboard_env = dashboard_env(shell, super::mobile_device(req))?;
-    // write-safety: the context shells ran it at load; rescue runs it before its write
-    preflight_page_global_nav(shell, &page)?;
     let pool = req.ctx.app.db.default_pool();
     // `@context` is the page's. `set_page_view`'s page view: its id and update
     // url go in the page, and `users#user_dashboard` turns page views
@@ -468,6 +492,17 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if instui_topnav && !page.env.contains_key("breadcrumbs") {
         page.snapshot_breadcrumbs();
     }
+    let asset_tools;
+    let nav_tools = if shell.global_nav_needs_root_context
+        && !viewer_nav && page.context.is_none()
+        && let Some(asset) = page.context_asset.as_deref()
+        && asset != format!("account_{}", shell.root.id)
+    {
+        asset_tools = asset_nav_tools(req, shell, asset).await?;
+        asset_tools.as_slice()
+    } else {
+        page_global_nav_tools(shell, page.context.as_ref(), viewer_nav)
+    };
     if !dashboard_env.is_empty() {
         let after = if js_env.contains_key("use_dyslexic_font") { "use_dyslexic_font" } else { "RAILS_ENVIRONMENT" };
         let mut extra = Some(dashboard_env);
@@ -744,7 +779,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let content_only = req.params.boolean("content_only");
     // the header renders `external_tools/_global_nav_menu_items` for a user
     if !page.no_headers && !content_only && !shell.anonymous
-        && let Some(m) = page_global_nav_tools(shell, page.context.as_ref(), viewer_nav).iter().find_map(|t| t.label_raise.as_deref())
+        && let Some(m) = nav_tools.iter().find_map(|t| t.label_raise.as_deref())
     {
         return Err(Fallback::raised("ActionView::Template::Error", format!("{m} caused by {m}")));
     }
@@ -1027,7 +1062,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 }),
                 collapse_global_nav,
                 page_views_enabled,
-                global_nav_tools => page_global_nav_tools(shell, page.context.as_ref(), viewer_nav),
+                global_nav_tools => nav_tools,
                 page_view_id => pv_record.as_ref().map(|(id, _)| id.as_str()),
                 active => context! {
                     profile => active_path("/profile"),

@@ -83,8 +83,7 @@ pub struct Shell {
     pub help_link_svg: &'static str,
     /// Every active LTI tool; [`super::context`] reads their tabs.
     pub tools: Vec<canvas_db::nav_tabs::NavTool>,
-    /// `k5_user?` and `use_classic_font?` (`K5::UserService`). Only
-    /// [`Shell::load_k5`] returns a shell where `k5_user` is true.
+    /// `k5_user?` and `use_classic_font?` (`K5::UserService`).
     pub k5_user: bool,
     pub k5_classic_font: bool,
     /// `k5_disabled? && k5_user?(check_disabled: false)`.
@@ -251,7 +250,9 @@ fn layout_root_settings(
     let icon = super::ruby_yaml::to_s(&icon);
     // `svg_icon` retries without `k12/`, then the missing partial raises
     // with the deployment's view paths in its message
-    let svg = super::layout::help_icon(&icon, k12).ok_or(Fallback("help_link_icon without an svg partial"))?;
+    let svg = super::layout::help_icon(&icon, k12).ok_or_else(|| {
+        Fallback::raised("ActionView::MissingTemplate", format!("Missing partial shared/svg/_svg_icon_{icon}"))
+    })?;
     Ok(HelpLink { name: super::ruby_yaml::to_s(&name), name_json: super::ruby_yaml::as_json(&name), icon: icon_json, svg })
 }
 
@@ -345,15 +346,6 @@ impl Shell {
         })
     }
 
-    /// Flash, brand previews and microfrontend overrides are decoded once
-    /// by the session loader, including on rescue pages.
-    pub(crate) fn preflight_session(req: &Req) -> Result<(), Fallback> {
-        if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash_and_brand || s.require_terms) {
-            return Err(Fallback("session state"));
-        }
-        Ok(())
-    }
-
     /// `ApplicationHelper#dashboard_url`: the root account's `dashboard_url`
     /// setting when present (`custom_dashboard_url`, with the current user's
     /// id), else the root path.
@@ -405,23 +397,12 @@ impl Shell {
         crate::routes::calendar::tz::CalTz::resolve(Some(&self.time_zone))
     }
 
-    /// For a page that still formats its times in UTC: refuses any other
-    /// `Time.zone`.
-    pub fn utc_only(&self) -> Result<(), Fallback> {
-        if self.time_zone == "Etc/UTC" {
-            Ok(())
-        } else {
-            Err(Fallback("page formats times in UTC, Time.zone isn't"))
-        }
+    pub fn configure_dates(&self) -> Result<(), Fallback> {
+        super::dates::configure(self, None)
     }
 
-    /// Refuses K-5 users: their layout differs from the classic one.
     pub async fn load(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_k5(req).await?;
-        if shell.k5_user {
-            return Err(Fallback("k5 user"));
-        }
-        Ok(shell)
+        Self::load_k5(req).await
     }
 
     /// After the controller has handled the Canvas Career redirect. The
@@ -437,8 +418,7 @@ impl Shell {
         Self::load(req).await
     }
 
-    /// Like [`Shell::load`] but also for K-5 users; the page must render
-    /// what `k5_user?` changes.
+    /// Resolves K-5 associations for the layout and the observer picker.
     pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
         Self::load_inner(req, false, None, None).await
     }
@@ -504,9 +484,8 @@ impl Shell {
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
-        let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
+        let login = ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
         // a flash is rendered by `layout::render` and swept by `serve`
-        Self::preflight_session(req)?;
         let pool = ctx.app.db.default_pool();
         let me = login.user.id;
 
@@ -540,9 +519,6 @@ impl Shell {
             Some(users::profile(pool, locale_user).await?.ok_or(Fallback::NOT_FOUND)?)
         };
         let tz_user = tz_user.as_ref().unwrap_or(&user);
-        if user.uuid.is_none() {
-            return Err(Fallback("user without a uuid"));
-        }
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
@@ -558,12 +534,18 @@ impl Shell {
             root.default_locale.as_deref(),
         )
         .await?;
-        let locale = page_locale(req, inferred.locale)?;
-        let crumb_locale = page_locale(req, inferred.crumb_locale)?;
+        let locale = inferred.locale;
+        let crumb_locale = inferred.crumb_locale;
         if let Some(l) = inferred.save_browser_locale {
             // write-safety: Rails' rerun finds browser_locale already set
             crate::routes::users::user_save::set_browser_locale(pool, locale_user, &l, ctx.clock.now_naive()).await?;
             // the save may have renamed the user
+            user = users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
+        }
+        if user.uuid.is_none() {
+            let cols = crate::routes::users::user_save::before_save(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
+            // write-safety: conditional on NULL, so a rerun reads the same UUID.
+            users::assign_missing_uuid(pool, me, &cols, ctx.clock.now_naive()).await?;
             user = users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         }
         let mut prefs = Settings::parse(user.preferences.as_deref());
@@ -797,9 +779,8 @@ impl Shell {
     pub async fn load_anonymous(req: &Req) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         if ctx.login.is_some() {
-            return Err(Fallback("anonymous layout with a login"));
+            return Self::load_k5(req).await;
         }
-        Self::preflight_session(req)?;
         let pool = ctx.app.db.default_pool();
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
@@ -808,8 +789,8 @@ impl Shell {
         let time_zone = crate::time_parse::account_zone(root.default_time_zone.as_deref()).iana;
         // `infer_locale` without a user; nothing is saved
         let inferred = super::locale::infer(req, None, root.default_locale.as_deref()).await?;
-        let locale = page_locale(req, inferred.locale)?;
-        let crumb_locale = page_locale(req, inferred.crumb_locale)?;
+        let locale = inferred.locale;
+        let crumb_locale = inferred.crumb_locale;
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
@@ -1248,8 +1229,7 @@ async fn user_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<super::nav::Tool
             .await?
     };
     let can = |p: &str| canvas_policy::facts::Account::right(p).is_some_and(|r| granted.get(r).copied().unwrap_or(false));
-    let mut tabs = super::context::tool_tabs(&shell.tools, "user_navigation", gate, &shell.locale, false, can, in_root)
-        .map_err(super::context::raised_in_layout)?;
+    let mut tabs = super::context::tool_tabs(&shell.tools, "user_navigation", gate, &shell.locale, false, can, in_root)?;
     if tabs.iter().any(|t| t.visibility.as_deref() == Some("admins"))
         && !canvas_db::nav_tabs::admin_role(pool, shell.user.id, root, shell.site_admin).await?
     {
@@ -1290,7 +1270,7 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<(GlobalNavTool
         // ContextExternalTool#use_environment_overrides? is always false.
         let p = ts.placement_hash().cloned().unwrap_or_default();
         let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null()).cloned();
-        let label = ts.label(&shell.locale).map_err(super::context::raised_in_layout)?;
+        let label = ts.label(&shell.locale)?;
         parsed.push((t, get("visibility"), label, ts.get("windowTarget").cloned(), ts.get("icon_svg_path_64").cloned(), ts.get("icon_url").cloned(), required));
     }
     // `global_navigation_granted_permissions`: admin-only tools need a granular
@@ -1450,18 +1430,6 @@ async fn global_nav_grants(
 
 async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {
     crate::site_admin::id(&req.ctx).await
-}
-
-/// A page renders a locale other than English only when its handler put
-/// its strings through the catalogue ([`crate::ctx::Ctx::localized`]).
-fn page_locale(req: &Req, locale: String) -> Result<String, Fallback> {
-    if locale == "en" {
-        return Ok(locale);
-    }
-    if !req.ctx.localized {
-        return Err(Fallback("page in a locale"));
-    }
-    Ok(locale)
 }
 
 /// Replaces an `:external` preference entry in a user's Psych YAML hash with

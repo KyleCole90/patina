@@ -429,7 +429,7 @@ async fn editing_templates(
   <div style=\"font-size: 0.8em; color #aaa; margin-{left}: 20px;\"> {attachments}</div>
   <div class=\"clear\"></div>
 </li>\n",
-                crate::i18n::datetime_string_event(l, submitted.unwrap_or(*updated), *now),
+                crate::page::dates::event(submitted.unwrap_or(*updated), *now),
             );
         }
         t.submissions = Some(out);
@@ -440,7 +440,7 @@ async fn editing_templates(
 async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
     let session_cookie = v.session_cookie.take();
     let shell = if req.ctx.login.is_some() { Shell::load(req).await? } else { Shell::load_anonymous(req).await? };
-    shell.utc_only()?;
+    shell.configure_dates()?;
     let l = shell.locale.as_str();
     let rtl = crate::i18n::rtl(l);
     let pool = req.ctx.app.db.default_pool();
@@ -986,7 +986,7 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
                 cid.to_string(),
                 "",
                 h(name.as_deref().unwrap_or(&anon_lbl)),
-                crate::i18n::datetime_string_event(l, *at, v.now),
+                crate::page::dates::event(*at, v.now),
                 h(msg.as_deref().unwrap_or("")),
             ),
             None => ("{{ blank }}".to_string(), "display: none;", "&nbsp;".into(), "&nbsp;".into(), "&nbsp;".into()),

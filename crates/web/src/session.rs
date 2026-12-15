@@ -210,9 +210,6 @@ pub struct Session {
     /// `session[:brand_config][:type] == :default` (the theme editor started
     /// from the parent theme).
     pub brand_config_default: bool,
-    /// [`Session::page_state_besides_flash`], not counting a `brand_config`
-    /// that [`Session::brand_config`] holds.
-    pub page_state_besides_flash_and_brand: bool,
     /// `session[:microfrontend_overrides]` (app, assets URL) pairs, when
     /// it's a Hash of Strings: the layouts' override indicator.
     pub microfrontend_overrides: Vec<(String, String)>,
@@ -300,8 +297,10 @@ fn flash_pairs(v: &Value) -> Option<Vec<(String, String)>> {
         if discard.contains(&k) || matches!(k.as_str(), "delegated_message" | "logged_out") {
             continue;
         }
-        if !FLASH_KEYS.contains(&k.as_str()) {
-            return None;
+        // ApplicationController#flash_notices reads just these keys.
+        // A redirect may also carry private data for another action.
+        if !FLASH_KEYS.contains(&k.as_str()) || matches!(v, Value::Nil | Value::Bool(false)) {
+            continue;
         }
         let Value::Str(s) = v else { return None };
         out.push((k, String::from_utf8(s.bytes.clone()).ok()?));
@@ -450,9 +449,6 @@ pub fn read_with_expiry(
             .collect(),
         Some(_) => None,
     };
-    let page_state_besides_flash_and_brand = microfrontend_overrides.is_none()
-        || (get("brand_config").is_some_and(|v| *v != Value::Nil) && brand_config.is_none())
-        || (get("flash").is_some_and(|v| *v != Value::Nil) && flash.is_none());
     Some(Session {
         refreshed_at: ts,
         session_id: get("session_id").and_then(text),
@@ -474,7 +470,6 @@ pub fn read_with_expiry(
             _ => false,
         },
         brand_config,
-        page_state_besides_flash_and_brand,
         microfrontend_overrides: microfrontend_overrides.unwrap_or_default(),
         require_terms: get("require_terms").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         has_oauth2: get("oauth2").is_some_and(|v| *v != Value::Nil),

@@ -265,6 +265,24 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
     );
     let prefetches = build_prefetch_script("assignment_groups_url", &prefetch_url);
 
+    let student_view_button = (ctx.can("use_student_view")
+        && !ctx.tab_hidden(page::nav::TAB_ASSIGNMENTS))
+    .then(|| format!("/courses/{course_id}/student_view/1"));
+
+    if !req.html_format {
+        // respond_to runs after the assignment group prefetch was set.
+        let nf = page::error_pages::NotFound {
+            active_tab: Some("assignments"),
+            layout: Some(Box::new(move |mut page| {
+                page.prefetches = prefetches;
+                page.student_view_button = student_view_button;
+                ctx.page(page)
+            })),
+            ..Default::default()
+        };
+        return page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf).await;
+    }
+
     let tool_ctx = ToolContext::Course(course_id);
     let can_right = |r: &str| ctx.try_can(r);
     let assignment_menu_tools = external_tools_display_hashes(
@@ -441,10 +459,6 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
     let course_name = course_env.name.as_deref().unwrap_or("");
     let title_assignments = crate::i18n::t(l, "titles.assignments", "Assignments", &[]);
     let title = crate::i18n::join_title(l, &[&title_assignments, course_name]);
-    let student_view_button = (ctx.can("use_student_view")
-        && !ctx.tab_hidden(page::nav::TAB_ASSIGNMENTS))
-    .then(|| format!("/courses/{course_id}/student_view/1"));
-
     let k5_nick = if ctx.elementary_subject() {
         let friendly = Settings::parse(course_env.settings.as_deref())
             .str("alt_name")

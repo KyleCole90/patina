@@ -201,12 +201,14 @@ async fn services_jwt_login(
     let Some(serde_json::Value::String(user_token)) = wrapper.get("user_token") else {
         return Err(CtxError::Unsupported("services JWT user_token that isn't a string"));
     };
-    let claims = match sj::decrypt(user_token.as_bytes(), &secrets, now, false) {
+    let claims = match sj::decrypt_service(pool, app.test_mode, user_token.as_bytes(), &secrets, now, false)
+        .await.map_err(|f| CtxError::Unsupported(f.0))? {
         Ok(c) => c,
         Err(TokenError::Expired | TokenError::Invalid | TokenError::InvalidFormat) => return Ok(None),
         // an exception `load_pseudonym_from_jwt` doesn't rescue: Rails' 500
-        Err(TokenError::Raised(..)) => return Err(CtxError::Unsupported("services JWT decrypt raises")),
-        Err(TokenError::Unported(r)) => return Err(CtxError::Unsupported(r)),
+        Err(TokenError::Raised(class, message)) => {
+            return Err(CtxError::Unsupported(crate::api::Fallback::raised(class, message).0));
+        }
     };
     let user = find_global_user(pool, claims.get("sub")).await?;
     let Some(pseudonym) = pseudonyms::sis_for(pool, user.id, root.id).await? else {

@@ -51,7 +51,7 @@ use super::edit_page::{
     render_form_answer_template, render_form_question_template, render_move_handle,
 };
 use super::questions_crud::{build_question_data_pub, param_to_json_pub};
-use super::show_page::{datetime_string_utc, html_escape, masked_csrf_token};
+use super::show_page::{datetime_string_local, html_escape, masked_csrf_token};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page as ApiPage, Param};
 use crate::page::nav;
@@ -711,7 +711,7 @@ fn render_bank_item_html(
         Some(_) => format!("{q_count} Questions"),
     };
     let updated_str = b
-        .map(|x| datetime_string_utc(x.updated_at, now))
+        .map(|x| datetime_string_local(x.updated_at, now))
         .unwrap_or_else(|| "&nbsp;".to_string());
 
     let _ = write!(
@@ -762,7 +762,7 @@ async fn user_banks_index_html(req: Req, raw_id: &str, headers: &axum::http::Hea
             ).await;
         }
     }
-    shell.utc_only()?;
+    shell.configure_dates()?;
     let banks = index_banks(&bank_page_call(&req), BankCtxKind::User, me, shell.root.id, false).await?;
     let bank_ids: Vec<i64> = banks.iter().map(|b| b.id).collect();
     let counts = qdb::count_active_questions_by_bank_ids(pool, &bank_ids).await?;
@@ -896,9 +896,9 @@ async fn banks_index_html_inner(
         .await;
     }
     if let Some(ref c) = course_ctx {
-        c.utc_only(&shell)?;
+        c.configure_dates(&shell)?;
     } else {
-        shell.utc_only()?;
+        shell.configure_dates()?;
     }
 
     let banks = index_banks(&bank_page_call(&req), kind, ctx_id, shell.root.id, can_update).await?;

@@ -7,7 +7,7 @@ use axum::response::Response;
 use canvas_db::enrollments_store::{self as store, AccountRow, TermOverrideRow, TermRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -166,7 +166,6 @@ async fn load_account_for_terms_api(
     raw_account: &str,
     lang: Option<&str>,
 ) -> Result<Result<(AccountRow, bool, bool), Response>, Fallback> {
-    check_english(call, lang).await?;
     if let Some(res) = require_user(call)? {
         return Ok(Err(res));
     }
@@ -174,7 +173,9 @@ async fn load_account_for_terms_api(
         Ok(a) => a,
         Err(res) => return Ok(Err(res)),
     };
-    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
+    if crate::api::locale::settled_locale(call, None).await?.is_none() {
+        check_english(call, lang).await?;
+    }
     if !is_root_account(&account) {
         return Ok(Err(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -268,10 +269,11 @@ pub async fn api_index(call: Call, raw_account: String, lang: Option<String>) ->
         None
     };
 
+    let locale = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
     let items: Vec<Value> = shown
         .iter()
         .map(|t| {
-            term_api_json(
+            let mut item = term_api_json(
                 t,
                 read_sis,
                 manage_sis,
@@ -279,7 +281,11 @@ pub async fn api_index(call: Call, raw_account: String, lang: Option<String>) ->
                 overrides_map.get(&t.id).map(Vec::as_slice),
                 counts_map.get(&t.id).copied(),
                 filtered_terms.as_ref().map(|s| s.contains(&t.id)),
-            )
+            );
+            if t.name.as_deref() == Some("Default Term") {
+                item["name"] = json!(crate::i18n::t(&locale, "account.default_term_name", "Default Term", &[]));
+            }
+            item
         })
         .collect();
 
@@ -313,7 +319,7 @@ pub async fn api_show(call: Call, raw_account: String, raw_id: String, lang: Opt
     let counts = store::term_course_counts(pool, &[term.id]).await?;
     let count = counts.into_iter().next().map(|(_, c)| c).unwrap_or(0);
     let includes = vec!["course_count".to_string(), "overrides".to_string()];
-    Ok(call.json(term_api_json(
+    let mut item = term_api_json(
         &term,
         read_sis,
         manage_sis,
@@ -321,7 +327,12 @@ pub async fn api_show(call: Call, raw_account: String, raw_id: String, lang: Opt
         Some(&overrides),
         Some(count),
         None,
-    )))
+    );
+    if term.name.as_deref() == Some("Default Term") {
+        let locale = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
+        item["name"] = json!(crate::i18n::t(&locale, "account.default_term_name", "Default Term", &[]));
+    }
+    Ok(call.json(item))
 }
 
 async fn load_account_for_terms_write(
@@ -793,35 +804,6 @@ fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
     canvas_core::csrf::mask(token, pad)
 }
 
-fn term_datetime_string(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let mon = MONTHS[(dt.month().saturating_sub(1)) as usize];
-    let day = dt.day();
-    let date_str = if dt.year() == now.year() {
-        format!("{mon} {day}")
-    } else {
-        format!("{mon} {day}, {}", dt.year())
-    };
-    let h24 = dt.hour();
-    let (ampm, h12) = if h24 == 0 {
-        ("am", 12)
-    } else if h24 < 12 {
-        ("am", h24)
-    } else if h24 == 12 {
-        ("pm", 12)
-    } else {
-        ("pm", h24 - 12)
-    };
-    let min = dt.minute();
-    let time_str = if min == 0 {
-        format!("{h12}{ampm}")
-    } else {
-        format!("{h12}:{min:02}{ampm}")
-    };
-    format!("{date_str} at {time_str}")
-}
 
 fn render_bold_md(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
@@ -857,16 +839,16 @@ fn render_timespan(
     let term_start_lbl = crate::i18n::t(l, "terms_api.timespan.date.term_start", "term start", &[]);
     let term_end_lbl = crate::i18n::t(l, "terms_api.timespan.date.term_end", "term end", &[]);
     let start_full = start_at
-        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .map(|d| crate::page::dates::event(d, now))
         .unwrap_or_else(|| if whenever_start { unspec.clone() } else { term_start_lbl });
     let start_long = start_at
-        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .map(|d| crate::page::dates::event(d, now))
         .unwrap_or_default();
     let end_full = end_at
-        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .map(|d| crate::page::dates::event(d, now))
         .unwrap_or_else(|| if whenever_end { unspec } else { term_end_lbl });
     let end_long = end_at
-        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .map(|d| crate::page::dates::event(d, now))
         .unwrap_or_default();
     let sr_prompt = html_escape(&crate::i18n::datepicker_screenreader_prompt(l));
     let fmt_title = html_escape(&crate::i18n::t(l, "helpers.accessible_date_format", "YYYY-MM-DD hh:mm", &[]));
@@ -1247,7 +1229,7 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
         &["read_terms", "manage_account_settings", "read_sis", "manage_sis"],
     )
     .await?;
-    shell.utc_only()?;
+    shell.configure_dates()?;
 
     // `require_root_account` before_action rejects non-root accounts with 400 JSON.
     let is_root = ctx.account.root_account_id.filter(|&r| r != 0).is_none();

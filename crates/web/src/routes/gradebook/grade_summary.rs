@@ -20,7 +20,7 @@ use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::pages::{
@@ -111,38 +111,11 @@ fn replace_dash_with_minus(s: &str) -> String {
     s.replace('-', "\u{2212}")
 }
 
-/// `Utils::DatetimeRangePresenter` for English UTC (`:due_date`, `:submitted_at`, `:event`).
 fn format_datetime_string(dt: NaiveDateTime, now: NaiveDateTime, is_due_date: bool) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let mon = MONTHS[(dt.month().saturating_sub(1)) as usize];
-    let day = dt.day();
-    let date_str = if dt.year() == now.year() {
-        format!("{mon} {day}")
-    } else {
-        format!("{mon} {day}, {}", dt.year())
-    };
-    let h24 = dt.hour();
-    let (ampm, h12) = if h24 == 0 {
-        ("am", 12)
-    } else if h24 < 12 {
-        ("am", h24)
-    } else if h24 == 12 {
-        ("pm", 12)
-    } else {
-        ("pm", h24 - 12)
-    };
-    let min = dt.minute();
-    let time_str = if min == 0 {
-        format!("{h12}{ampm}")
-    } else {
-        format!("{h12}:{min:02}{ampm}")
-    };
     if is_due_date {
-        format!("{date_str} by {time_str}")
+        crate::page::dates::due(dt, now)
     } else {
-        format!("{date_str} at {time_str}")
+        crate::page::dates::event(dt, now)
     }
 }
 
@@ -590,7 +563,7 @@ async fn handle_grade_summary(
         return Ok(found(&format!("{}/courses/{course_id}/gradebook", shell.base_url)));
     }
     let ctx = CourseShell::load(&req, &shell, course_id, GRADE_SUMMARY_RIGHTS).await?;
-    ctx.utc_only(&shell)?;
+    ctx.configure_dates(&shell)?;
     let elevated = ctx.can("manage_grades") || ctx.can("view_all_grades");
 
     // Resolve target student enrollment (matching `GradeSummaryPresenter#student_enrollment`)
@@ -1857,7 +1830,7 @@ async fn handle_grade_summary(
         ));
     }
 
-    let page = ctx.page(Page {
+    let mut page = ctx.page_k5_mode(&shell, Page {
         title: Some(format!("Grades for {student_name}: {course_name}")),
         js_bundles,
         css_bundles: vec!["grade_summary"],
@@ -1869,6 +1842,8 @@ async fn handle_grade_summary(
         right_side: Some(right_side),
         ..Default::default()
     });
+    // Grades adds its styles before the html_render K5 callback.
+    page.css_bundles.rotate_right(1);
     let res = page::render(&req, &shell, page).await?;
     // `log_asset_access(["grades", @context], "grades", "other")`
     canvas_db::courses_rows::log_course_context_access(pool, me, course.id, course.root_account_id, "grades", "other", now)
@@ -2384,7 +2359,13 @@ fn render_grade_summary_body(
                     || student_is_user
                     || user_is_observer
                     || site_admin_update);
-            let link_html = if show_sub_details {
+            // Only peer review subassignments are added to this list, and
+            // only when peer_review_allocation_and_grading is enabled.
+            let link_html = if let Some(parent) = a.parent_assignment_id
+                && (student_is_user || user_is_observer)
+            {
+                format!("<a href=\"/courses/{cid}/assignments/{parent}/peer_reviews\">{title_esc}</a>")
+            } else if show_sub_details {
                 if a2_student {
                     if student_is_user || user_is_observer {
                         format!("<a href=\"/courses/{cid}/assignments/{}\">{title_esc}</a>", a.id)

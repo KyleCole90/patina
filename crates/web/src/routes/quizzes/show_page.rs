@@ -16,7 +16,7 @@ use canvas_db::page_env_store as penv;
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow, QuizRow, QuizSubmissionRow};
 use canvas_flags::{Env as FlagEnv, Target};
 use canvas_serializers::locked_for::{LockInfo, lock_explanation};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized};
@@ -232,31 +232,10 @@ pub fn render_show_responses(hr: Option<&str>) -> &'static str {
     }
 }
 
-/// Formats a UTC `NaiveDateTime` matching `Utils::DatetimeRangePresenter` (`:event`, `:no_words`) in English/UTC.
-pub fn datetime_string_utc(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    let date_part = date_string_utc(dt, now);
-    let time_part = time_string_utc(dt);
-    format!("{date_part} at {time_part}")
-}
-
-pub fn date_string_utc(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    if dt.year() == now.year() {
-        dt.format("%b %-d").to_string()
-    } else {
-        dt.format("%b %-d, %Y").to_string()
-    }
-}
-
-fn time_string_utc(dt: NaiveDateTime) -> String {
-    let raw = if dt.minute() == 0 {
-        dt.format("%-l%P").to_string()
-    } else {
-        dt.format("%-l:%M%P").to_string()
-    };
-    raw.trim().to_string()
-}
+pub(super) use crate::page::dates::{date as date_string_local, event as datetime_string_local};
 
 fn is_fancy_midnight(dt: NaiveDateTime) -> bool {
+    let dt = crate::page::dates::local(dt);
     dt.hour() == 23 && dt.minute() == 59
 }
 
@@ -313,11 +292,11 @@ fn render_show_correct_answers(quiz: &QuizRow, now: NaiveDateTime) -> String {
     match (quiz.show_correct_answers_at, quiz.hide_correct_answers_at) {
         (Some(show_at), Some(hide_at)) => format!(
             "From {} to {}",
-            datetime_string_utc(show_at, now),
-            datetime_string_utc(hide_at, now)
+            datetime_string_local(show_at, now),
+            datetime_string_local(hide_at, now)
         ),
-        (Some(show_at), None) => format!("After {}", datetime_string_utc(show_at, now)),
-        (None, Some(hide_at)) => format!("Until {}", datetime_string_utc(hide_at, now)),
+        (Some(show_at), None) => format!("After {}", datetime_string_local(show_at, now)),
+        (None, Some(hide_at)) => format!("Until {}", datetime_string_local(hide_at, now)),
         (None, None) => {
             if quiz.show_correct_answers_last_attempt {
                 "After Last Attempt".to_string()
@@ -763,17 +742,7 @@ pub(super) async fn quizzes_show_inner(
     };
     let api_description = super::common::api_description(&ureq, &quiz, course_id, viewer, cp.course_is_public).await?;
 
-    let has_any_date = quiz.due_at.is_some()
-        || quiz.unlock_at.is_some()
-        || quiz.lock_at.is_some()
-        || quiz.show_correct_answers_at.is_some()
-        || quiz.hide_correct_answers_at.is_some()
-        || all_ovs
-            .iter()
-            .any(|o| o.due_at.is_some() || o.unlock_at.is_some() || o.lock_at.is_some());
-    if has_any_date {
-        ctx.utc_only(&shell)?;
-    }
+    ctx.configure_dates(&shell)?;
 
     // Check file upload download partial for graders/reviewers.
     let has_file_upload_download =
@@ -1291,9 +1260,6 @@ pub(super) async fn quizzes_show_inner(
                 None
             };
             if sub.is_completed() {
-                if sub.finished_at.is_some() {
-                    ctx.utc_only(&shell)?;
-                }
                 let results_visible =
                     super::history_page::results_visible_for_user(&quiz, sub, rights.review_grades);
                 let show_correct = super::history_page::show_correct_answers_for_user(
@@ -1551,7 +1517,7 @@ pub(super) async fn quizzes_show_inner(
         crumbs.push(Crumb::link(display_title.clone(), quiz_url));
     }
     const NOT_COUNTING: &str = "This quiz will no longer count towards your grade.";
-    let mut page = ctx.page(Page {
+    let mut page = ctx.page_k5_mode(&shell, Page {
         flash_now: if not_counting_notice { vec![("notice", NOT_COUNTING.to_string())] } else { Vec::new() },
         title: Some(title),
         js_bundles,
@@ -1896,7 +1862,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                 } else if quiz_is_locked_now {
                     let lock_val = q
                         .lock_at
-                        .map(|dt| datetime_string_utc(dt, a.now))
+                        .map(|dt| datetime_string_local(dt, a.now))
                         .unwrap_or_default();
                     let qos_unlock = if q.is_survey() {
                         "Let Students Take this Survey Now"
@@ -2157,7 +2123,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
             out.push_str(r#"<div class="lock_explanation">Only registered, enrolled users can take graded quizzes</div>"#);
         } else if a.locked && !a.rights.update {
             if let Some(li) = a.lock_info {
-                if let Ok(expl) = lock_explanation(li, "quiz", Some(cid), a.base_url, a.now) {
+                if let Ok(expl) = crate::page::dates::with_lock_zone(|| lock_explanation(li, "quiz", Some(cid), a.base_url, a.now)) {
                     let _ = write!(
                         out,
                         "<div class=\"lock_explanation\">\n{}\n</div>\n",
@@ -2391,16 +2357,16 @@ fn render_teacher_details(out: &mut String, a: &ShowContentArgs<'_>) {
             };
 
             let due_display = match d.due_at {
-                Some(dt) if is_fancy_midnight(dt) => date_string_utc(dt, a.now),
-                Some(dt) => datetime_string_utc(dt, a.now),
+                Some(dt) if is_fancy_midnight(dt) => date_string_local(dt, a.now),
+                Some(dt) => datetime_string_local(dt, a.now),
                 None => "-".to_string(),
             };
             let unlock_display = match d.unlock_at {
-                Some(dt) => datetime_string_utc(dt, a.now),
+                Some(dt) => datetime_string_local(dt, a.now),
                 None => "-".to_string(),
             };
             let lock_display = match d.lock_at {
-                Some(dt) => datetime_string_utc(dt, a.now),
+                Some(dt) => datetime_string_local(dt, a.now),
                 None => "-".to_string(),
             };
 
@@ -2418,7 +2384,7 @@ fn render_teacher_details(out: &mut String, a: &ShowContentArgs<'_>) {
 fn render_date_td(out: &mut String, raw: Option<NaiveDateTime>, display: &str, now: NaiveDateTime) {
     match raw {
         Some(dt) => {
-            let full = datetime_string_utc(dt, now);
+            let full = datetime_string_local(dt, now);
             let _ = write!(
                 out,
                 "<td data-tooltip data-html-tooltip-title=\"{full}\">\n\
@@ -2448,10 +2414,11 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
     if a.multiple_due_dates_for_student {
         out.push_str("Multiple Due Dates");
     } else if let Some(due_at) = a.eff_due_at {
-        let ds = datetime_string_utc(due_at, a.now);
+        let ds = datetime_string_local(due_at, a.now);
+        let title = crate::page::dates::title(due_at, a.now);
         let _ = write!(
             out,
-            "<span data-tooltip data-html-tooltip-title=\"{ds}\">{ds}</span>"
+            "<span data-tooltip data-html-tooltip-title=\"{title}\"> {ds} </span>"
         );
     } else {
         out.push_str("No due date");
@@ -2486,8 +2453,8 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
                 let _ = write!(
                     out,
                     "{} - {}",
-                    datetime_string_utc(u, a.now),
-                    datetime_string_utc(l, a.now)
+                    datetime_string_local(u, a.now),
+                    datetime_string_local(l, a.now)
                 );
                 if secs <= 86_400 {
                     let _ = write!(
@@ -2498,10 +2465,10 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
                 }
             }
             (None, Some(l)) => {
-                let _ = write!(out, "until {}", datetime_string_utc(l, a.now));
+                let _ = write!(out, "until {}", datetime_string_local(l, a.now));
             }
             (Some(u), None) => {
-                let _ = write!(out, "after {}", datetime_string_utc(u, a.now));
+                let _ = write!(out, "after {}", datetime_string_local(u, a.now));
             }
             (None, None) => {}
         }
@@ -2930,7 +2897,7 @@ async fn submission_events_log_inner(
 
     // `named_context_url` crumbs render as paths; the events crumb is a full URL.
     let quiz_path = format!("/courses/{course_id}/quizzes/{}", quiz.id);
-    let page = ctx.page(Page {
+    let page = ctx.page_k5_mode(&shell, Page {
         title: Some(format!("{}: Event Log", qs.id)),
         js_bundles: vec!["quiz_log_auditing"],
         css_bundles: vec!["quizzes", "canvas_quizzes"],

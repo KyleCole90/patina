@@ -182,15 +182,19 @@ const KEY_NAMES: [&str; 3] = ["jwk-past.json", "jwk-present.json", "jwk-future.j
 /// `KeyStorage::MAX_CACHE_AGE`: 10 days.
 const MAX_CACHE_AGE: &str = "864000";
 
-/// `KeyStorage#retrieve_keys` without the nil ones: each stored private
-/// JWK, as `JSON::JWK.new(JSON.parse(value))` holds it.
-async fn private_keys(call: &Call, prefix: &str) -> Result<Vec<Value>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+/// Public components of the rotating service keys, for token verification.
+pub(crate) async fn public_keyset(
+    pool: &canvas_db::PgPool, test_mode: bool, prefix: &str,
+) -> Result<Vec<Value>, Fallback> {
+    private_keys(pool, test_mode, prefix).await?.iter().map(public_jwk).collect()
+}
+
+async fn private_keys(pool: &canvas_db::PgPool, test_mode: bool, prefix: &str) -> Result<Vec<Value>, Fallback> {
     let proxy = crate::dynamic_settings::find(Some(prefix)).tree("store");
     let mut keys = Vec::new();
     for name in KEY_NAMES {
         let raw = proxy
-            .fetch(Some(pool), call.ctx.app.test_mode, name, None)
+            .fetch(Some(pool), test_mode, name, None)
             .await
             .map_err(|e| Fallback::raised("Diplomat::UnknownStatus", e.0))?;
         // `get_key`: `JSON::JWK.new(JSON.parse(value)) if value.present?`
@@ -493,7 +497,7 @@ async fn jwks(
 ) -> Outcome {
     // SecurityController skips load_user. Parsing keys can raise before
     // render chooses a response content type.
-    let keys = private_keys(&call, prefix).await.inspect_err(|_| {
+    let keys = private_keys(call.ctx.app.db.default_pool(), call.ctx.app.test_mode, prefix).await.inspect_err(|_| {
         crate::after_write::note_who(None, call.ctx.domain_root_account.id);
         crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
             before_format: true,

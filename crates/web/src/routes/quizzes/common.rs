@@ -1531,7 +1531,9 @@ pub async fn serialize_quiz_json_parts(
         m.insert("unpublishable".into(), Value::Bool(can_unpublish));
     }
     if !opts.skip_lock_tests {
-        insert_lock_fields(&mut m, lock_info.as_ref(), "quiz", Some(course.id), origin, now);
+        crate::page::dates::with_lock_zone(|| {
+            insert_lock_fields(&mut m, lock_info.as_ref(), "quiz", Some(course.id), origin, now);
+        });
         // `LockedSerializer#lock_explanation` passes `include_js: false`
         if let Some(Value::String(e)) = m.get_mut("lock_explanation") {
             *e = e.replace(

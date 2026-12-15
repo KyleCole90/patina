@@ -35,7 +35,7 @@ use super::common::{
     load_course_perm, parse_id, quiz_visible_to_user, serialize_quiz_json_parts,
 };
 use super::show_page::{
-    course_perms_from_shell, datetime_string_utc, html_escape, masked_csrf_token,
+    course_perms_from_shell, datetime_string_local, html_escape, masked_csrf_token,
     quiz_display_title, quiz_readable_type, render_score,
 };
 use crate::AppState;
@@ -163,15 +163,6 @@ async fn rewrite_field(
     Ok(())
 }
 
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    match tz {
-        None => true,
-        Some(s) => {
-            let t = s.trim();
-            t.is_empty() || t.eq_ignore_ascii_case("utc") || t == "Etc/UTC"
-        }
-    }
-}
 
 fn random_hex_token() -> String {
     let mut b = [0u8; 32];
@@ -1400,7 +1391,7 @@ async fn quizzes_take_get_inner(
         (Some(tl), Some(started), Some(end)) if end - started < TimeDelta::minutes(i64::from(tl))
     );
 
-    ctx.utc_only(&shell)?;
+    ctx.configure_dates(&shell)?;
 
     // `user_content(..., location: "quiz_submission_#{@submission.id}")`
     let ureq = crate::user_content::Req {
@@ -1749,7 +1740,7 @@ async fn quizzes_take_get_inner(
     let readable = quiz_readable_type(&quiz);
     let page_title = format!("{readable}: {display_title}");
 
-    let mut page = ctx.page(Page {
+    let mut page = ctx.page_k5_mode(&shell, Page {
         flash_now: if short_time_notice {
             vec![(
                 "notice",
@@ -1901,7 +1892,7 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
     let started_display = a
         .sub
         .started_at
-        .map(|t| datetime_string_utc(t, a.now))
+        .map(|t| datetime_string_local(t, a.now))
         .unwrap_or_default();
     let desc = a.description_html;
     let attempt = a.sub.attempt.unwrap_or(1);
@@ -2550,7 +2541,7 @@ fn render_take_right_side(
         let _ = write!(
             out,
             "  <div style=\"font-size: 0.8em;\">Attempt due: {}</div>\n",
-            datetime_string_utc(due, now)
+            datetime_string_local(due, now)
         );
     }
     out.push_str("  <div class=\"clear\"></div>\n  <div class=\"time_running\"></div>\n</div>\n</div>\n");

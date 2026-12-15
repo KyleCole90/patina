@@ -353,7 +353,10 @@ async fn terms_web_index(State(app): State<AppState>, Path(account): Path<String
         return crate::page::serve(app, req, move |r| terms::web_index_html(r, account)).await;
     }
     let lang = accept_language(&req);
-    web_api::serve(app, req, move |call| terms::api_index(call, account, lang)).await
+    let xhr = is_xhr(&req);
+    web_api::serve(app, req, move |call| async move {
+        web_buster(xhr, terms::api_index(call, account, lang).await)
+    }).await
 }
 
 async fn terms_api_show(

@@ -165,10 +165,8 @@ async fn content_shares(call: Call, user_id: String) -> Outcome {
 /// built: only the host headers, the JWT, and one setting decide it.
 pub async fn post_message_forwarding(State(app): State<AppState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    match forwarding(&app, &parts).await {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
-    }
+    let result = forwarding(&app, &parts).await;
+    page::finish(app, parts, body, result).await
 }
 
 async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
@@ -686,13 +684,10 @@ async fn error_reports_post(app: AppState, req: Request, is_api: bool) -> Respon
     };
     let outcome = match Ctx::build(&app, &parts).await {
         Ok(ctx) => create_error_report(ctx, &parts, &bytes, is_api).await,
-        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
+        Err(e @ CtxError::Unsupported(_)) => Err(e.into()),
         Err(e) => return e.into_response(),
     };
-    match outcome {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-    }
+    page::finish(app, parts, Body::from(bytes), outcome).await
 }
 
 /// `GET /error_reports` (`ErrorsController#index`).
@@ -1793,7 +1788,7 @@ pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response
                     format_json: true,
                     context: None,
                 };
-                crate::rescue::api_error(&call, &facts, &act, &crate::rescue::Raised { class, message }).await
+                crate::rescue::api_error(&call, &facts, &act, &crate::rescue::Raised { class, message: &message }).await
             }
         }
     })
@@ -1807,7 +1802,7 @@ enum Refreshed {
     InvalidToken,
     /// `payload[:context_type].constantize.find(...)` missed.
     NotFound,
-    Raised(&'static str, &'static str),
+    Raised(&'static str, String),
 }
 
 /// The `user` and `real_user` a refresh is for.
@@ -1825,17 +1820,16 @@ async fn refresh_for_another_user(call: &Call, login: &Login, jwt: &str, who: &m
     let pool = ctx.app.db.default_pool();
     let secrets = sj::Secrets::load(ctx.app.test_mode, ctx.rcs_host.is_some());
     // `decrypted_jwt`: `ServicesJwt.decrypt(..., ignore_expiration: true)`
-    let payload = match sj::decrypt(&sj::ruby_base64_decode(jwt), &secrets, ctx.clock.now().timestamp(), true) {
+    let payload = match sj::decrypt_service(pool, ctx.app.test_mode, &sj::ruby_base64_decode(jwt), &secrets, ctx.clock.now().timestamp(), true).await? {
         Ok(p) => p,
         Err(TokenError::InvalidFormat) => return Ok(Some(Refreshed::Invalid)),
         Err(TokenError::Invalid | TokenError::Expired) => return Ok(Some(Refreshed::InvalidToken)),
         Err(TokenError::Raised(c, m)) => return Ok(Some(Refreshed::Raised(c, m))),
-        Err(TokenError::Unported(r)) => return Err(Fallback(r)),
     };
     let base = crate::session_sync::global_base(pool).await.map_err(api::raised::db_err)?;
     let sub = match ruby_to_i(payload.get("sub")) {
         Ok(v) => v,
-        Err(m) => return Ok(Some(Refreshed::Raised("NoMethodError", m))),
+        Err(m) => return Ok(Some(Refreshed::Raised("NoMethodError", m.into()))),
     };
     if base + login.user.id == sub {
         return Ok(None);
@@ -1846,7 +1840,7 @@ async fn refresh_for_another_user(call: &Call, login: &Login, jwt: &str, who: &m
         return Ok(Some(Refreshed::Invalid));
     }
     let crate::auth::Source::Token(token) = &login.source else {
-        return Ok(Some(Refreshed::Raised("NoMethodError", "undefined method 'developer_key' for nil")));
+        return Ok(Some(Refreshed::Raised("NoMethodError", "undefined method 'developer_key' for nil".into())));
     };
     if !canvas_db::lti_rows::developer_key_is_internal_service(pool, token.developer_key_id).await.map_err(api::raised::db_err)? {
         return Ok(Some(Refreshed::Invalid));
@@ -1928,12 +1922,11 @@ async fn refresh_for_user(
     let secrets = sj::Secrets::load(ctx.app.test_mode, ctx.rcs_host.is_some());
     let now = ctx.clock.now().timestamp();
     // `new(jwt, wrapped: false).original_token(ignore_expiration: true)`
-    let payload = match sj::decrypt(&sj::ruby_base64_decode(jwt), &secrets, now, true) {
+    let payload = match sj::decrypt_service(pool, ctx.app.test_mode, &sj::ruby_base64_decode(jwt), &secrets, now, true).await? {
         Ok(p) => p,
         Err(TokenError::InvalidFormat) => return Ok(Refreshed::Invalid),
         Err(TokenError::Invalid | TokenError::Expired) => return Ok(Refreshed::InvalidToken),
         Err(TokenError::Raised(c, m)) => return Ok(Refreshed::Raised(c, m)),
-        Err(TokenError::Unported(r)) => return Err(Fallback(r)),
     };
     // `refresh_invalid_for_user?`
     let base = crate::session_sync::global_base(pool).await.map_err(api::raised::db_err)?;

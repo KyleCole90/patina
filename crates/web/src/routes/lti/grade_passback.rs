@@ -313,8 +313,7 @@ fn encrypted_source(call: &ServiceCall, raw: &str) -> Result<Result<[i64; 4], In
         Err(TokenError::InvalidFormat) if bytes.iter().filter(|&&x| x == b'.').count() != 4 => {
             return Ok(Err(Invalid::Source("sourcedid_invalid", "Invalid sourcedid")));
         }
-        Err(TokenError::Raised(class, msg)) => return Err(Fallback::raised(class, msg.into())),
-        Err(TokenError::Unported(reason)) => return Err(Fallback(reason)),
+        Err(TokenError::Raised(class, msg)) => return Err(Fallback::raised(class, msg)),
         _ => return Ok(Err(Invalid::Token)),
     };
     Ok(Ok(["tool_id", "course_id", "assignment_id", "user_id"].map(|key|

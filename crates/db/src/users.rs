@@ -138,23 +138,29 @@ pub async fn set_browser_locale(
 ) -> Result<(), sqlx::Error> {
     // `serialize :preferences`: a NULL column loads as `{}`, which the save
     // writes back as YAML
-    save_column(pool, id, "browser_locale = $2, preferences = COALESCE(preferences, E'--- {}\\n')", locale, cols, now).await
+    save_column(pool, id, "browser_locale = $2, preferences = COALESCE(preferences, E'--- {}\\n')", locale, cols, now, false).await
 }
 
 /// `user.save!` after a change to `preferences` (the YAML given), with the
 /// columns `before_save` left (`cols`).
 pub async fn set_preferences(pool: &PgPool, id: i64, yaml: &str, cols: &SaveRow, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    save_column(pool, id, "preferences = $2", yaml, cols, now).await
+    save_column(pool, id, "preferences = $2", yaml, cols, now, false).await
+}
+
+/// `User#uuid` calls update_attribute, including the normal before-save
+/// defaults. A concurrent reader may already have assigned the UUID.
+pub async fn assign_missing_uuid(pool: &PgPool, id: i64, cols: &SaveRow, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    save_column(pool, id, "preferences = COALESCE(preferences, $2)", "--- {}\n", cols, now, true).await
 }
 
 /// `User#save` setting `assign` (with `$2` bound to `value`) and the
 /// `before_save` columns.
-async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, cols: &SaveRow, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, cols: &SaveRow, now: NaiveDateTime, only_missing_uuid: bool) -> Result<(), sqlx::Error> {
     sqlx::query(&format!(
         "UPDATE public.users SET {assign}, updated_at = $3, name = $4, short_name = $5, sortable_name = $6,
                 lti_id = $7, uuid = $8, reminder_time_for_due_dates = $9, reminder_time_for_grading = $10,
                 initial_enrollment_type = $11, stuck_sis_fields = $12
-         WHERE id = $1"
+         WHERE id = $1 AND (NOT $13 OR uuid IS NULL)"
     ))
     .bind(id)
     .bind(value)
@@ -168,6 +174,7 @@ async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, cols: &S
     .bind(cols.reminder_time_for_grading)
     .bind(&cols.initial_enrollment_type)
     .bind(&cols.stuck_sis_fields)
+    .bind(only_missing_uuid)
     .execute(pool)
     .await
     .map(drop)

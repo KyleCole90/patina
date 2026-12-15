@@ -43,7 +43,7 @@ pub(crate) mod users;
 mod quizzes;
 pub(crate) mod respondus;
 mod registration;
-mod security;
+pub(crate) mod security;
 mod release_notes;
 mod migrations;
 pub(crate) mod lti;

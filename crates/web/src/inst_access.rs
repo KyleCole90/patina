@@ -429,7 +429,7 @@ fn verify_hmac(alg: &str, secret: &[u8], signing_input: &[u8], sig: &[u8]) -> bo
     }
 }
 
-fn verify_rsa(alg: &str, key: &RsaPublicKey, signing_input: &[u8], sig: &[u8]) -> bool {
+pub(crate) fn verify_rsa(alg: &str, key: &RsaPublicKey, signing_input: &[u8], sig: &[u8]) -> bool {
     match alg {
         "RS256" => {
             let digest = Sha256::digest(signing_input);

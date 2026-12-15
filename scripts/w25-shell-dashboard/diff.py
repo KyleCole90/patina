@@ -104,6 +104,22 @@ def rows(sql):
     if not sql: return ""
     return norm(subprocess.check_output(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-At", "-c", sql], text=True))
 
+def appended_jobs():
+    """gate_db restores public only. Compare each side's new jobs on shard 126."""
+    global last_id
+    if last_id is None:
+        return []
+    sql = f"SELECT row_to_json(j) FROM canvas_test_shard_1.delayed_jobs j WHERE id>{last_id} ORDER BY id"
+    remote = subprocess.check_output(["docker", "exec", "canvas-lms-postgres-1", "psql",
+                                      "-U", "postgres", "-d", DB, "-At", "-c", sql], text=True)
+    jobs = []
+    for row in remote.splitlines():
+        item = json.loads(row)
+        last_id = item.pop("id")
+        jobs.append(json.dumps(item, sort_keys=True))
+    return jobs
+
+
 def full_rows():
     """Every row of every table, as COPY lines, with masked columns:
     timestamps written at request time and ErrorReport's backtrace/env."""
@@ -129,13 +145,20 @@ def full_rows():
         # random per create: lti_context_id and other uuids
         # (Psych quotes a uuid that reads as a number)
         line = UUID_RE.sub("UUID", line).replace("'UUID'", "UUID")
+        if caseset == "merges" and table in ("public.users", "public.pseudonyms") and "\t" in line:
+            parts = line.split("\t")
+            if table == "public.users" and parts[0] == "26452" and re.fullmatch("[a-zA-Z0-9]{40}", parts[5]):
+                parts[5] = "UUID40"
+            if table == "public.pseudonyms" and parts[0] == "6" and re.fullmatch("[a-zA-Z0-9_-]{20}", parts[9]):
+                parts[9] = "PERISHABLE20"
+            line = "\t".join(parts)
         if table == "public.submissions" and "\t" in line:
             # Rails stamps the submissions a create builds with the real clock and a
             # random anonymous_id; Rust with the request clock (not zone related)
             line = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?", "TS", line)
             line = re.sub(r"\t[A-Za-z0-9]{5}\t", "\tANON\t", line)
         out.append(f"{(table or '').replace('versions_0', 'versions')}|{line}" if "\t" in line and table else line)
-    return sorted(out)
+    return sorted(out + appended_jobs())
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -162,6 +185,7 @@ cases = C.SETS[caseset](s)
 # ONLY=a,b: just the cases whose name contains one of them
 if os.environ.get("ONLY"):
     cases = [c for c in cases if any(w in c.name for w in os.environ["ONLY"].split(","))]
+last_id = int(rows("SELECT coalesce(max(id),0) FROM canvas_test_shard_1.delayed_jobs")) if caseset == "merges" else None
 snap = dump_db() if any(c.write for c in cases) else None
 dirty = False
 for c in cases:

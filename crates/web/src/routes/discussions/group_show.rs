@@ -93,10 +93,6 @@ pub(crate) async fn group_topic_show_inner(
     req.ctx.localized = true;
     let shell = if is_mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load(&req).await? };
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
-    if non_html {
-        // the 406 comes after the read-state writes: nothing it can't render may follow them
-        crate::page::error_pages::not_acceptable_unported(&req, &headers, Some(&shell))?;
-    }
     if !ctx.can("read") {
         return super::pages::render_group_unauthorized(
             &req,

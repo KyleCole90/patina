@@ -55,3 +55,79 @@ def writes(s):
 
 
 SETS = {"writes": writes, "dashboard": dashboard, "pv4": pv4}
+
+def pages(s):
+    cases = []
+    for who, path in [
+        ("admin","/accounts/1/terms"),("teacher","/courses/1/sections/1"),
+        ("teacher","/courses/1/collaborations"),("teacher","/courses/1/question_banks"),
+        ("s1","/courses/3/quizzes/1"),("s1","/courses/1/grades"),("s1","/courses/1/assignments/1"),
+        ("s2","/courses/2/assignments"),("s2","/courses/2/grades"),
+        ("teacher","/courses/1/settings"),("s1","/groups/1"),("admin","/accounts/1"),
+        ("teacher","/calendar"),("s1","/courses/1/users"),(None,"/courses/1/assignments/1"),
+    ]:
+        cases.append(Case(f"{path} {who}", path, who))
+    for path in ("/accounts/1/terms","/courses/1/sections/1","/courses/1/assignments"):
+        cases += [Case(f"{path} json",path,"admin",{"Accept":"application/json"}), Case(f"{path} HEAD",path,"admin",method="HEAD")]
+    return cases
+
+def jose(s):
+    import json, os
+    out = []
+    for key, token in json.load(open(os.environ["TOKENS"])).items():
+        c = Case(key, "/api/v1/jwts/refresh", "s1", {"X-Canvas-Test-Rcs-Host":"rcs.example.com","Accept":"application/json","X-Canvas-Test-Forgery":"0"}, method="POST")
+        c.form = {"jwt":token}
+        out.append(c)
+    return out
+SETS.update(pages=pages,jose=jose)
+
+
+def chrome(s):
+    cases = []
+    for who in ("s1", None):
+        for query in ("", "?token=invalid"):
+            cases.append(Case(f"forward {who} {query}", "/post_message_forwarding" + query, who))
+        for path in ("/error_reports", "/api/v1/jwts/refresh"):
+            case = Case(f"{path} {who}", path, who,
+                        {"Accept": "application/json", "X-Canvas-Test-Forgery": "0"}, method="POST")
+            case.form = {"jwt": "bad"}
+            case.write = path == "/error_reports"
+            cases.append(case)
+    return cases
+
+
+SETS.update(chrome=chrome)
+
+
+def broken(s):
+    cases = []
+    for who in ("teacher", "s1", None):
+        for path in ("/courses/1/assignments/987654", "/courses/1/settings"):
+            cases.append(Case(f"broken {who} {path}", path, who,
+                              {"Referer": "http://www.example.com/courses/1/assignments/1"}))
+    return cases
+
+
+SETS.update(broken=broken)
+
+
+def shards(s):
+    out = []
+    for who in ("admin", "s1", None):
+        for url in ("clusters?per_page=5", "stuck/strands?job_shard=126", "stuck/singletons?job_shard=126"):
+            out.append(Case(f"{who} {url}", "/api/v1/jobs2/" + url, who, {"Accept": "application/json"}))
+    return out
+
+
+def merges(s):
+    out = []
+    for who in ("admin", "s1", None):
+        for url, method in (("26452/merge_into/26453", "PUT"), ("26453/split", "POST")):
+            case = Case(f"{who} {url}", "/api/v1/users/" + url, who,
+                        {"Accept": "application/json", "X-Canvas-Test-Forgery": "0"}, method=method, write=True)
+            case.form = {}
+            out.append(case)
+    return out
+
+
+SETS.update(shards=shards, merges=merges)

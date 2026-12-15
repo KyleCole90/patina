@@ -2570,6 +2570,7 @@ pub async fn grade_summary_assignment_groups(
 
 #[derive(Clone, Debug, FromRow)]
 pub struct GradeSummaryAssignmentRow {
+    pub parent_assignment_id: Option<i64>,
     pub id: i64,
     pub title: Option<String>,
     pub assignment_group_id: Option<i64>,
@@ -2601,7 +2602,7 @@ pub async fn grade_summary_assignments(
     hide_zero_point_quizzes: bool,
 ) -> Result<Vec<GradeSummaryAssignmentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT a.id, a.title, a.assignment_group_id, a.position, a.due_at,
+        "SELECT a.id, a.parent_assignment_id, a.title, a.assignment_group_id, a.position, a.due_at,
                 a.points_possible::float8 AS points_possible,
                 a.grading_type, a.grading_standard_id, a.submission_types,
                 a.omit_from_final_grade, a.muted,
@@ -3524,7 +3525,7 @@ pub async fn grade_summary_peer_review_sub_assignments(
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT a.id, a.title, a.assignment_group_id, a.position, a.due_at,
+        "SELECT a.id, a.parent_assignment_id, a.title, a.assignment_group_id, a.position, a.due_at,
                 a.points_possible::float8 AS points_possible,
                 a.grading_type, a.grading_standard_id, a.submission_types,
                 a.omit_from_final_grade, a.muted,

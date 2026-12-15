@@ -186,10 +186,9 @@ impl Tab {
             };
             return Ok(Tab { label, ..self.clone() });
         }
-        let Some(key) = builtin_label_key(&self.href, &self.css_class, &self.label) else {
-            tracing::info!(label = %self.label, css = %self.css_class, href = %self.href, "tab label without a key");
-            return Err(Fallback("tab label in a locale"));
-        };
+        // A built-in without an explicit scope uses the inferred catalogue
+        // key. Untranslated names are returned verbatim by I18n.
+        let key = builtin_label_key(&self.href, &self.css_class, &self.label).unwrap_or("");
         let label = match key {
             "" => crate::i18n::t_inferred(locale, &self.label, &[]),
             k => crate::i18n::t(locale, k, &self.label, &[]),

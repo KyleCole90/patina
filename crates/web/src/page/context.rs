@@ -51,7 +51,8 @@ pub struct CourseShell {
     config_opt: Vec<(TabId, Option<bool>)>,
 }
 
-/// Course kinds a [`CourseShell::load_opts`] caller has ported.
+/// Layout options. Older callers also declare course kinds, but course
+/// settings and policy facts now determine the shell for every caller.
 #[derive(Clone, Copy, Default)]
 pub struct LoadOpts {
     /// A course under another root account (see [`CourseShell::load_any_root`]).
@@ -86,11 +87,8 @@ impl CourseShell {
         self.course_facts.content.smart_search
     }
 
-    /// For a course page that still formats its times in UTC: refuses a
-    /// non-UTC `Time.zone` or course zone (`datetime_string`'s course tooltip).
-    pub fn utc_only(&self, shell: &Shell) -> Result<(), Fallback> {
-        shell.utc_only()?;
-        if self.env.time_zone == "Etc/UTC" { Ok(()) } else { Err(Fallback("course page formats times in UTC, the course zone isn't")) }
+    pub fn configure_dates(&self, shell: &Shell) -> Result<(), Fallback> {
+        super::dates::configure(shell, Some(&self.env.time_zone))
     }
 
     /// `badge_counts.submissions` the layout adds (`set_badge_counts_for`),
@@ -315,7 +313,7 @@ impl CourseShell {
         opts: LoadOpts,
         invitation_preview: bool,
     ) -> Result<CourseShell, Fallback> {
-        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, defer_badge } = opts;
+        let LoadOpts { borderless, defer_badge, .. } = opts;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -323,16 +321,6 @@ impl CourseShell {
         let token = matches!(req.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Token(_)));
         if course.workflow_state == "deleted" && !token {
             return Err(Fallback::NOT_FOUND);
-        }
-        // other root accounts only for handlers that opt in
-        if course.workflow_state == "deleted" || (!any_root && course.root_account_id != shell.root.id) {
-            return Err(Fallback("course state or root"));
-        }
-        if !allow_k5 && canvas_db::unported::k5_course(pool, id).await? {
-            return Err(Fallback("k5 course"));
-        }
-        if course.homeroom_course && !allow_k5 {
-            return Err(Fallback("horizon or homeroom course"));
         }
         let course_zone = course_time_zone(pool, shell, course.time_zone.as_deref(), course.root_account_id).await?;
         super::layout::preflight_zone(&course_zone)?;
@@ -352,9 +340,6 @@ impl CourseShell {
         let root = ContextRef::Account(shell.root.id);
         // `horizon_course?`: the column and the account's `horizon_course_setting`
         let horizon = course.horizon_course && flags.get(account, "horizon_course_setting").await?;
-        if horizon && !allow_horizon {
-            return Err(Fallback("horizon or homeroom course"));
-        }
         let k6_theme = flags.get(ctx, "canvas_k6_theme").await?;
         let config_opt = if k6_theme && course.tab_configuration.is_none() {
             nav::canvas_k6_tab_configuration()
@@ -407,8 +392,7 @@ impl CourseShell {
         };
         let analytics_2 = gate.analytics;
         let granted = |p: &str| canvas_policy::facts::Course::right(p).is_some_and(|r| rights[r]);
-        let mut tools = tool_tabs(&shell.tools, "course_navigation", gate.clone(), &shell.locale, false, granted, in_chain)
-            .map_err(raised_in_layout)?;
+        let mut tools = tool_tabs(&shell.tools, "course_navigation", gate.clone(), &shell.locale, false, granted, in_chain)?;
         if !borderless {
             tools.extend(lti2_tabs(pool, "Course", id, &account_chain, "course_navigation").await?);
         }
@@ -443,7 +427,7 @@ impl CourseShell {
             content,
             tools,
         };
-        let (k5_enabled, use_classic_font_in_k5) = if allow_k5 {
+        let (k5_enabled, use_classic_font_in_k5) = {
             let k5_policy = Policy::new(&facts, &flags.policy, req.ctx.clock.now_naive());
             (
                 k5_policy
@@ -453,8 +437,6 @@ impl CourseShell {
                     .inherited_setting(AccountId(course.account_id), "use_classic_font_in_k5", false)
                     .0,
             )
-        } else {
-            (false, false)
         };
         let k5_homeroom = k5_enabled && course.homeroom_course;
         let k5_subject = k5_enabled && !course.homeroom_course;
@@ -795,8 +777,8 @@ impl AccountShell {
         shell: &Shell,
         id: i64,
         extra: &[&'static str],
-        any_root: bool,
-        site_admin: bool,
+        _any_root: bool,
+        _site_admin: bool,
         borderless: bool,
     ) -> Result<AccountShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
@@ -807,9 +789,7 @@ impl AccountShell {
             return Err(Fallback::NOT_FOUND);
         }
         let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
-        if (!any_root && root != shell.root.id) || (id == shell.site_admin) != site_admin {
-            return Err(Fallback("account outside the domain root"));
-        }
+        let site_admin = id == shell.site_admin;
         let is_root = root == id;
         let time_zone = account_time_zone(pool, shell, account.default_time_zone.as_deref(), is_root, root).await?;
         super::layout::preflight_zone(&time_zone)?;
@@ -854,8 +834,7 @@ impl AccountShell {
             analytics: flags.get(ctx, "admin_analytics").await?,
         };
         let granted = |p: &str| canvas_policy::facts::Account::right(p).is_some_and(|r| rights[r]);
-        let mut tools = tool_tabs(&shell.tools, "account_navigation", gate.clone(), &shell.locale, !is_root, granted, in_chain)
-            .map_err(raised_in_layout)?;
+        let mut tools = tool_tabs(&shell.tools, "account_navigation", gate.clone(), &shell.locale, !is_root, granted, in_chain)?;
         if !borderless {
             tools.extend(lti2_tabs(pool, "Account", id, &account_chain, "account_navigation").await?);
         }
@@ -1120,7 +1099,7 @@ impl GroupShell {
         shell: &Shell,
         id: i64,
         extra: &[&'static str],
-        any_root: bool,
+        _any_root: bool,
     ) -> Result<GroupShell, Fallback> {
         // `Group#time_zone` (`delegate :time_zone, to: :context`) with no context row
         let context_nil = || {
@@ -1130,9 +1109,6 @@ impl GroupShell {
         let me = shell.user.id;
         // `get_context`'s `Group.active`
         let group = db::group(pool, id).await?.filter(|g| g.workflow_state != "deleted").ok_or(Fallback::NOT_FOUND)?;
-        if !any_root && group.root_account_id != shell.root.id {
-            return Err(Fallback("group outside the domain root"));
-        }
         // `Group#time_zone` delegates to the group's context
         let time_zone;
         let (parent_course, parent_account, account_id, parent_ctx_ref, parent_crumb) =
@@ -1700,12 +1676,7 @@ impl ToolScope<'_> {
     }
 }
 
-/// A tool whose settings raise while its tab is listed. Rails lists the
-/// tabs as the layout renders, after the action's writes; a page shell
-/// lists them before the action runs, so Rails answers the request.
-pub(super) fn raised_in_layout(f: Fallback) -> Fallback {
-    if f.0 == Fallback::RAISED.0 { Fallback("tool tab settings that raise in the layout") } else { f }
-}
+
 
 /// The rights `required_permissions` names on the scope's `placement`
 /// tools, for a caller outside the page shell (the tabs API).

@@ -2595,7 +2595,9 @@ async fn show_assignment_inner(
         Shell::load_borderless(&req).await?
     } else if req.ctx.login.is_some() {
         Shell::load_k5(&req).await?
-    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await? {
+    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await?
+        || store::find_assignment_for_page(req.ctx.app.db.default_pool(), course_id, asg_id).await?.is_none()
+    {
         Shell::load_anonymous(&req).await?
     } else {
         let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());

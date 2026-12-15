@@ -26,7 +26,7 @@ use super::common::{
     quiz_submission_grants_right, quiz_visible_to_user, submission_needs_grading_full,
 };
 use super::show_page::{
-    course_perms_from_shell, datetime_string_utc, duration_in_minutes, html_escape,
+    course_perms_from_shell, datetime_string_local, duration_in_minutes, html_escape,
     link_to_take_quiz, masked_csrf_token, quiz_display_title, render_score,
 };
 use crate::AppState;
@@ -175,23 +175,23 @@ fn render_correct_answer_protection(
             if now > show_at {
                 format!(
                     "Correct answers are available until {}.",
-                    datetime_string_utc(hide_at, now)
+                    datetime_string_local(hide_at, now)
                 )
             } else {
                 format!(
                     "Correct answers will be available {} - {}.",
-                    datetime_string_utc(show_at, now),
-                    datetime_string_utc(hide_at, now)
+                    datetime_string_local(show_at, now),
+                    datetime_string_local(hide_at, now)
                 )
             }
         }
         (Some(show_at), None) => format!(
             "Correct answers will be available on {}.",
-            datetime_string_utc(show_at, now)
+            datetime_string_local(show_at, now)
         ),
         (None, Some(hide_at)) => format!(
             "Correct answers are available until {}.",
-            datetime_string_utc(hide_at, now)
+            datetime_string_local(hide_at, now)
         ),
         (None, None) => String::new(),
     }
@@ -882,7 +882,7 @@ pub(super) async fn render_quiz_submission_results_html(
         out.push_str("</div>");
     }
     if let Some(fin) = sub.finished_at {
-        let _ = write!(out, "<div>Submitted {}</div>", datetime_string_utc(fin, now));
+        let _ = write!(out, "<div>Submitted {}</div>", datetime_string_local(fin, now));
     }
     let _ = write!(
         out,
@@ -1743,7 +1743,7 @@ async fn quizzes_history_page_inner(
         false
     };
 
-    ctx.utc_only(&shell)?;
+    ctx.configure_dates(&shell)?;
 
     let mut versions = load_submitted_attempts(pool, &current_sub).await?;
     versions.sort_by_key(|(v, _)| *v);
@@ -2121,7 +2121,7 @@ async fn quizzes_history_page_inner(
     };
 
     let quiz_crumb_name = quiz.title.as_deref().unwrap_or(&display_title).to_string();
-    let page = ctx.page(Page {
+    let page = ctx.page_k5_mode(&shell, Page {
         flash_now: if not_visible_notice {
             vec![("notice", "This quiz will no longer count towards your grade.".to_string())]
         } else {

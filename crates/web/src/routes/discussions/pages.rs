@@ -259,8 +259,6 @@ pub(crate) async fn render_course_unauthorized(
             login_redirect::cache_buster(headers.contains_key("x-requested-with"), res)
         });
     }
-    // `unauthorized.html.erb`'s `send_broken_content!` reads the referer
-    crate::page::error_pages::check_broken_link(headers)?;
     let key = &req.ctx.app.cookie_key;
     let pool = req.ctx.app.db.default_pool();
     let course_id = ctx.course.id;
@@ -286,6 +284,10 @@ pub(crate) async fn render_course_unauthorized(
     } else {
         None
     };
+    let link = if unavailable.is_none() {
+        crate::page::broken_links::prepare(req, shell, headers, true).await
+    } else { None };
+    let banner = crate::page::broken_links::banner(&link, &shell.locale);
     let content = if let Some(msg) = unavailable {
         let heading = crate::i18n::t(l, "shared.unauthorized.headings.unpublished", "Not Yet Available", &[]);
         format!(
@@ -319,7 +321,7 @@ pub(crate) async fn render_course_unauthorized(
             &[],
         ));
         format!(
-            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        {no_access}\n      </p>\n</div>"
+            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        {no_access}\n      </p>\n{banner}</div>"
         )
     };
 
@@ -361,6 +363,7 @@ pub(crate) async fn render_course_unauthorized(
     page.k5_subject_header = None;
 
     let mut res = page::render(req, shell, page).await?;
+    crate::page::broken_links::defer(req, &mut res, link);
     *res.status_mut() = StatusCode::UNAUTHORIZED;
     if opts.halted_before_action {
         res.headers_mut()
@@ -1981,10 +1984,6 @@ async fn course_topic_show_inner(
     };
     let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, EXTRA_RIGHTS, opts).await?;
-    if non_html {
-        // the 406 comes after the read-state writes: nothing it can't render may follow them
-        crate::page::error_pages::not_acceptable_unported(&req, &headers, Some(&shell))?;
-    }
     if !ctx.can("read") {
         return course_denied(
             &req,

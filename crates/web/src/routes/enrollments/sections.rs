@@ -260,7 +260,6 @@ pub async fn index(call: Call, raw: String, lang: Option<String>) -> Outcome {
 
 /// `GET /api/v1/courses/:course_id/sections/:id(.json)` and `GET /api/v1/sections/:id(.json)`.
 pub async fn api_show(call: Call, raw_course: Option<String>, raw_id: String, lang: Option<String>) -> Outcome {
-    check_english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -269,7 +268,11 @@ pub async fn api_show(call: Call, raw_course: Option<String>, raw_id: String, la
         Ok(pair) => pair,
         Err(res) => return Ok(res),
     };
-    check_english_course(&call, &course).await?;
+    // This payload has no translated fields. Preserve the browser locale
+    // save when no account or user preference already settled the locale.
+    if crate::api::locale::settled_locale(&call, Some((course.locale.as_deref(), course.account_id))).await?.is_none() {
+        check_english(&call, lang.as_deref()).await?;
+    }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -1969,9 +1972,10 @@ fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
     canvas_core::csrf::mask(token, pad)
 }
 
-fn friendly_datetime_html(locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    let text = html_escape(&crate::i18n::datetime_string_event(locale, dt, now));
-    format!("<time data-html-tooltip-title=\"{text}\" data-tooltip=\"top\">{text}</time>")
+fn friendly_datetime_html(_locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    let text = html_escape(&crate::page::dates::event(dt, now));
+    let title = crate::page::dates::title(dt, now);
+    format!("<time data-html-tooltip-title=\"{title}\" data-tooltip=\"top\">{text}</time>")
 }
 
 /// `t('<kind>_enrollment', {one: '1 <Kind> Enrollment', other: '%{count} <Kind> Enrollments'}, count:)`.
@@ -2002,7 +2006,7 @@ pub async fn web_show_html(
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     };
     let ctx = CourseShell::load(&req, &shell, course_id, SECTION_SHOW_RIGHTS).await?;
-    ctx.utc_only(&shell)?;
+    ctx.configure_dates(&shell)?;
     // `sections/show` in the page's locale (scope `sections.show`)
     let l = shell.locale.as_str();
     let t = |key: &str, default: &str| html_escape(&crate::i18n::t(l, &format!("sections.show.{key}"), default, &[]));

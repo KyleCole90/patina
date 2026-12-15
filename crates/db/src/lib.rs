@@ -47,6 +47,7 @@ pub mod lti_gates_rows;
 pub mod lti_reg_rows;
 pub mod courses_self_enroll;
 pub mod courses_settings_rows;
+pub mod broken_links;
 pub mod dashboard_rows;
 pub mod conference_join_rows;
 pub mod canvadoc_rows;

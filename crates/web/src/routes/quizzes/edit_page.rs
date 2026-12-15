@@ -582,6 +582,7 @@ async fn quizzes_edit_inner(
         .assignment_id
         .is_none_or(|aid| !subs_asg_ids.contains(&aid));
     let now = req.ctx.clock.now_naive();
+    shell.configure_dates()?;
     let mut quiz_json_val = serialize_quiz_json_parts(
         &req.ctx,
         &shell.base_url,
@@ -645,10 +646,6 @@ async fn quizzes_edit_inner(
         "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
         json!(due_date_required),
     );
-    // `lock_explanation` formats its dates in UTC
-    if quiz_json_val.get("lock_explanation").is_some() {
-        shell.utc_only()?;
-    }
     env.insert("QUIZ".into(), quiz_json_val);
     env.insert(
         "QUIZZES_URL".into(),
@@ -783,7 +780,7 @@ async fn quizzes_edit_inner(
         "New Quiz".to_string()
     };
 
-    let page = ctx.page(Page {
+    let page = ctx.page_k5_mode(&shell, Page {
         legacy_math: true,
         flash_now: if has_student_submissions {
             vec![(

@@ -462,7 +462,6 @@ async fn login_form(
     if let Some(sess) = req.ctx.session.as_mut() {
         sess.flash = None;
         sess.page_state_besides_flash = false;
-        sess.page_state_besides_flash_and_brand = false;
     }
     let shell = if req.ctx.login.is_some() { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
     let translated = error.map(|message| crate::i18n::t_inferred(&shell.locale, message, &[]));
