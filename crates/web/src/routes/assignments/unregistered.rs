@@ -963,6 +963,80 @@ fn param_to_ruby_value(p: &Param) -> Option<canvas_jobs::ruby::RubyValue> {
 // 6 & 7. `assignments_api#accessibility_scan` & `#accessibility_queue_scan`
 // ---------------------------------------------------------------------------
 
+/// Queue the same assignment scan from the API and Scannable's after_commit.
+pub(crate) async fn queue_assignment_scan(
+    pool: &canvas_db::PgPool,
+    asg: &store::AssignmentWriteMeta,
+    account_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+    local: bool,
+) -> Result<store::AssignmentA11yScanRow, Fallback> {
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let published = asg.workflow_state == "published";
+    let asg_updated_at = store::assignment_updated_at(pool, asg.id).await?;
+
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    if let Some(existing) = store::find_pending_assignment_a11y_scan(&mut tx, asg.id).await? {
+        tx.commit().await?;
+        return Ok(existing);
+    }
+    let scan = store::upsert_assignment_a11y_scan(
+        &mut tx,
+        asg.context_id,
+        root_account_id,
+        asg.id,
+        asg.title.as_deref(),
+        published,
+        asg_updated_at,
+        "queued",
+        now,
+    )
+    .await?;
+    let ivars = vec![(
+        canvas_jobs::ruby::RubyValue::Str("resource".into()),
+        canvas_jobs::ruby::RubyValue::ActiveRecord {
+            class: "Assignment".into(),
+            id: asg.id,
+        },
+    )];
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_object(
+            "Accessibility::ResourceScannerService",
+            ivars,
+            "scan_resource",
+        )
+        .sender(if local { canvas_jobs::ruby::Sender::SelfObject } else { canvas_jobs::ruby::Sender::Bypass })
+        .kwarg(
+            "scan",
+            canvas_jobs::ruby::RubyValue::ActiveRecord {
+                class: "AccessibilityResourceScan".into(),
+                id: scan.id,
+            },
+        ),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        priority: canvas_jobs::queue::priority::LOW,
+        strand: canvas_jobs::queue::Strand::N(
+            "resource_accessibility_scan".into(),
+            Some(to_gid(account_id).to_string()),
+        ),
+        singleton: Some(format!(
+            "resource_accessibility_scan_{}_assignment",
+            to_gid(asg.id)
+        )),
+        shard_id: shard_opt,
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    tx.commit().await?;
+    Ok(scan)
+}
+
 async fn accessibility_scan_action(
     call: Call,
     raw_course: String,
@@ -1026,73 +1100,21 @@ async fn accessibility_scan_action(
     };
 
     let now = call.ctx.clock.now_naive();
-    let default_shard = canvas_db::default_shard_id(pool).await?;
-    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
-    let published = asg.workflow_state == "published";
-    let asg_updated_at = store::assignment_updated_at(pool, asg.id).await?;
-
     if queued {
-        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-        if let Some(existing) = store::find_pending_assignment_a11y_scan(&mut tx, asg.id).await? {
-            tx.commit().await?;
-            return Ok(call.json(a11y_assignment_scan_json(&existing, asg.id, &[])?));
-        }
-        let scan = store::upsert_assignment_a11y_scan(
-            &mut tx,
-            course.id,
-            course.root_account_id,
-            asg.id,
-            asg.title.as_deref(),
-            published,
-            asg_updated_at,
-            "queued",
-            now,
-        )
-        .await?;
-        let ivars = vec![(
-            canvas_jobs::ruby::RubyValue::Str("resource".into()),
-            canvas_jobs::ruby::RubyValue::ActiveRecord {
-                class: "Assignment".into(),
-                id: asg.id,
-            },
-        )];
-        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-            canvas_jobs::ruby::PerformableMethod::on_object(
-                "Accessibility::ResourceScannerService",
-                ivars,
-                "scan_resource",
-            )
-            .kwarg(
-                "scan",
-                canvas_jobs::ruby::RubyValue::ActiveRecord {
-                    class: "AccessibilityResourceScan".into(),
-                    id: scan.id,
-                },
-            ),
-        );
-        let opts = canvas_jobs::ruby::RubyOptions {
-            priority: canvas_jobs::queue::priority::LOW,
-            strand: canvas_jobs::queue::Strand::N(
-                "resource_accessibility_scan".into(),
-                Some(to_gid(course.account_id).to_string()),
-            ),
-            singleton: Some(format!(
-                "resource_accessibility_scan_{}_assignment",
-                to_gid(asg.id)
-            )),
-            shard_id: shard_opt,
-            ..canvas_jobs::ruby::RubyOptions::default()
-        };
-        canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
-            .await
-            .map_err(Fallback::after_write)?;
-        tx.commit().await?;
+        let scan = queue_assignment_scan(
+            pool, &asg, course.account_id, course.root_account_id, now, call.ctx.app.test_mode,
+        ).await?;
         return Ok(call.json(
             a11y_assignment_scan_json(&scan, asg.id, &[])
                 .map_err(crate::api::Fallback::after_write)?,
         ));
     }
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let published = asg.workflow_state == "published";
+    let asg_updated_at = store::assignment_updated_at(pool, asg.id).await?;
 
     let site_admin_id = env
         .site_admin_id
