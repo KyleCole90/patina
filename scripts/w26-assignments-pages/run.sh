@@ -12,6 +12,45 @@ export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true"
 : "${CANVAS_RUST_BIN:?set CANVAS_RUST_BIN}"
 rust/scripts/rails-test-server.sh >/dev/null
 rust/scripts/rust-test-server.sh >/dev/null
-ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-seed="(sed '/^puts out.to_json/d' $script_dir/../w25-assignments/seed.rb; cat $script_dir/seed.rb) | docker exec -i -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - 2>'${SEED_LOG:-/dev/null}'"
-CASES_DIR="$script_dir" python3 "$PWD/rust/scripts/timeparse/diff.py" "$1" "http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000" "http://$(ip "$CANVAS_RUST_SERVER_NAME"):3000" "$seed" "canvas_test_$SLOT" "$CANVAS_TEST_SERVER_NAME"
+ip() { docker inspect -f '{{(index .NetworkSettings.Networks "canvas-lms_default").IPAddress}}' "$1"; }
+driver="$PWD/rust/scripts/timeparse/diff.py"
+case "$1" in
+  pages|access) extra="; cat $script_dir/seed.rb" ;;
+  checkpoints) extra="; cat $script_dir/checkpoints.rb" ;;
+  settings)
+    extra="; sed '/^puts out.to_json/d' $script_dir/seed.rb; cat $script_dir/similarity.rb"
+    # Rails includes the address of the anonymous view class in its
+    # syllabus template exception. Keep the exception and its metadata.
+    driver=$(mktemp)
+    trap 'rm -f "$driver"' EXIT
+    sed '/^            cols = line.split/i\            line = re.sub(r"#<Class:0x[0-9a-f]+>", "#<Class:ADDR>", line)' \
+      rust/scripts/timeparse/diff.py > "$driver"
+    export PYTHONPATH="$PWD/rust/scripts"
+    ;;
+  retry)
+    extra="; cat $script_dir/clone.rb"
+    fake=w26-assign-clone-$SLOT
+    driver=$(mktemp)
+    docker network create --subnet "198.18.$((200 + SLOT)).0/24" "$fake" >/dev/null
+    cleanup() {
+      rm -f "$driver"
+      for server in "$CANVAS_TEST_SERVER_NAME" "$CANVAS_RUST_SERVER_NAME"; do
+        docker network disconnect "$fake" "$server" 2>/dev/null || true
+      done
+      docker logs "$fake" >&2 || true
+      docker rm -f "$fake" >/dev/null || true
+      docker network rm "$fake" >/dev/null
+    }
+    trap cleanup EXIT
+    docker run --rm -d --name "$fake" --network "$fake" --network-alias clone.fake.test \
+      -v "$script_dir/clone_fake.py:/fake.py:ro" python:3-alpine python3 -u /fake.py >/dev/null
+    for server in "$CANVAS_TEST_SERVER_NAME" "$CANVAS_RUST_SERVER_NAME"; do docker network connect "$fake" "$server"; done
+    # The stock driver joins the addresses of both networks after a restart.
+    sed 's@{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}@{{(index .NetworkSettings.Networks `canvas-lms_default`).IPAddress}}@' \
+      rust/scripts/timeparse/diff.py > "$driver"
+    export PYTHONPATH="$PWD/rust/scripts"
+    ;;
+  *) exit 2 ;;
+esac
+seed="(sed '/^puts out.to_json/d' $script_dir/../w25-assignments/seed.rb$extra) | docker exec -i -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - 2>'${SEED_LOG:-/dev/null}'"
+CASES_DIR="$script_dir" python3 -B "$driver" "$1" "http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000" "http://$(ip "$CANVAS_RUST_SERVER_NAME"):3000" "$seed" "canvas_test_$SLOT" "$CANVAS_TEST_SERVER_NAME"

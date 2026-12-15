@@ -36,4 +36,11 @@ Account.site_admin.enable_feature!(:new_quizzes_navigation_updates)
   out[c == course ? :quiz : :native] = tool_asg(c, quiz, "Quiz assignment").id
 end
 enh.enable_feature!(:new_quizzes_native_experience)
+store = EnhancedCookieStore.new(Rails.application, Rails.application.config.session_options.merge(secret: ENV.fetch("CANVAS_SESSION_SECRET")))
+session = { "session_id" => SecureRandom.hex(16), "return_to" => "/courses", "require_terms" => true,
+            "flash" => { "flashes" => { "notice" => "Prior notice" }, "discard" => [] } }
+out[:terms_cookie] = "_normandy_session=#{Rack::Utils.escape(store.send(:marshal, session, expire_after: 1.day))}"
+session.delete("require_terms")
+session["microfrontend_overrides"] = { "editor" => "https://example.com/assets" }
+out[:cookie] = "_normandy_session=#{Rack::Utils.escape(store.send(:marshal, session, expire_after: 1.day))}"
 puts out.to_json
