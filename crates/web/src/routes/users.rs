@@ -21,7 +21,7 @@ mod pages;
 pub(crate) mod pg_error;
 pub(crate) mod prefs;
 pub(crate) mod profile_api;
-mod profile_settings;
+pub(crate) mod profile_settings;
 pub(crate) use profile_settings::{other_profile_form, own_profile_main, readable_enrollment_type};
 pub(crate) use extra_actions::{become_user_redirect, become_user_redirect_at};
 mod profile_update;

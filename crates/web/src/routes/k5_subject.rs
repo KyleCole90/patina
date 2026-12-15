@@ -82,13 +82,13 @@ fn cookie_value<'a>(cookie_header: Option<&'a str>, name: &str) -> Option<&'a st
     None
 }
 
-struct ObservedUsersState {
-    users_json: Vec<Value>,
-    selected_id: Option<i64>,
+pub(crate) struct ObservedUsersState {
+    pub(crate) users_json: Vec<Value>,
+    pub(crate) selected_id: Option<i64>,
     clear_cookie_name: Option<String>,
 }
 
-fn apply_clear_observer_cookie(res: &mut Response, obs: &ObservedUsersState) {
+pub(crate) fn apply_clear_observer_cookie(res: &mut Response, obs: &ObservedUsersState) {
     if let Some(ref name) = obs.clear_cookie_name {
         let val = format!("{name}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT");
         if let Ok(hv) = HeaderValue::from_str(&val) {
@@ -98,7 +98,7 @@ fn apply_clear_observer_cookie(res: &mut Response, obs: &ObservedUsersState) {
 }
 
 /// `ObserverEnrollmentsHelper#observed_users(@current_user, session, @context.id)`.
-async fn load_course_observed_users(
+pub(crate) async fn load_course_observed_users(
     pool: &canvas_db::PgPool,
     req: &Req,
     shell: &Shell,

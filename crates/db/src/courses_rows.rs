@@ -338,7 +338,22 @@ pub async fn user_all_course_enrollments(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Vec<UserCourseEnrollment>, sqlx::Error> {
-    sqlx::query_as(
+    user_course_enrollments(pool, user_id, false).await
+}
+
+/// User#cached_currentish_enrollments appends invited enrollments for
+/// temporary users on the viewer's verified email channels.
+pub async fn user_course_enrollments(
+    pool: &PgPool,
+    user_id: i64,
+    temporary: bool,
+) -> Result<Vec<UserCourseEnrollment>, sqlx::Error> {
+    let predicate = if temporary {
+        format!("e.id IN (SELECT id FROM ({}) invitations)", crate::dashboard_rows::TEMPORARY_INVITATIONS)
+    } else {
+        "e.user_id = $1".to_owned()
+    };
+    sqlx::query_as(&format!(
         "SELECT e.id, e.course_id, e.user_id, e.root_account_id, e.course_section_id,
                 e.role_id, r.name AS role_name, e.type AS kind, e.workflow_state,
                 e.associated_user_id,
@@ -350,9 +365,9 @@ pub async fn user_all_course_enrollments(
          JOIN public.courses c ON c.id = e.course_id
          JOIN public.roles r ON r.id = e.role_id
          LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         WHERE e.user_id = $1
-         ORDER BY e.id ASC",
-    )
+         WHERE {predicate}
+         ORDER BY e.id ASC"
+    ))
     .bind(user_id)
     .fetch_all(pool)
     .await
@@ -2695,6 +2710,31 @@ pub async fn course_prior_users_count(pool: &PgPool, course_id: i64) -> Result<i
     )
     .bind(course_id)
     .fetch_one(pool)
+    .await
+}
+
+#[derive(FromRow)]
+pub struct RosterService {
+    pub user_id: i64,
+    pub name: String,
+    #[sqlx(flatten)]
+    pub service: crate::users_rows::UserServiceRow,
+}
+
+/// ContextController#roster_user_services orders opted-in users by sortable name.
+pub async fn roster_services(pool: &PgPool, course_id: i64) -> Result<Vec<RosterService>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT u.id AS user_id, COALESCE(u.name, '') AS name,
+                  s.id, s.service, s.type, s.service_user_id, s.service_user_url, s.service_user_name, s.visible
+           FROM public.users u JOIN public.user_services s ON s.user_id = u.id
+           WHERE u.show_user_services AND EXISTS (
+             SELECT 1 FROM public.enrollments e WHERE e.user_id = u.id
+               AND e.course_id = $1 AND e.workflow_state <> 'deleted'
+           )
+           ORDER BY u.sortable_name COLLATE "public"."und-u-kn-true", u.id, s.id"#,
+    )
+    .bind(course_id)
+    .fetch_all(pool)
     .await
 }
 

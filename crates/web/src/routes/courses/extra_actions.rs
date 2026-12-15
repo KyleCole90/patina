@@ -2547,6 +2547,10 @@ async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum
 }
 
 pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
+    services_page(l, prefix, "", None, "")
+}
+
+pub(super) fn services_page(l: &str, prefix: &str, types: &str, help: Option<String>, list: &str) -> Page {
     let left = crate::i18n::direction(l, "left");
     let right = crate::i18n::direction(l, "right");
     let back_lbl = escape_html(&crate::i18n::t(
@@ -2562,7 +2566,7 @@ pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
         &[],
     ));
     let right_html = format!(
-        "<div class=\"rs-margin-bottom\">\n  <a class=\"btn button-sidebar-wide\" href=\"{prefix}/users\"><i class=\"icon-arrow-left\"></i> {back_lbl}</a>\n</div>\n<h2>{svc_types_h}</h2>\n<div>\n  <ul class=\"service_types\">\n  </ul>\n</div>"
+        "<div class=\"rs-margin-bottom\">\n  <a class=\"btn button-sidebar-wide\" href=\"{prefix}/users\"><i class=\"icon-arrow-left\"></i> {back_lbl}</a>\n</div>\n<h2>{svc_types_h}</h2>\n<div>\n  <ul class=\"service_types\">\n{types}  </ul>\n</div>"
     );
     let h1 = escape_html(&crate::i18n::t(
         l,
@@ -2588,6 +2592,10 @@ pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
         "Link web services to my account",
         &[],
     ));
+    let help = help.unwrap_or_else(|| format!(
+        "  <p>\n    {p2}\n  </p>\n\
+  <p>\n    <a href=\"/profile/settings#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_btn}</a>\n  </p>\n"
+    ));
     let content = format!(
         "<style>\n\
 .service_types {{ font-size: 1.2em; font-weight: bold; }}\n\
@@ -2604,8 +2612,7 @@ pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
 <h1>{h1}</h1>\n\
 <a href=\"/profile/settings\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n\
 <p>\n  {p1}\n</p>\n\
-  <p>\n    {p2}\n  </p>\n\
-  <p>\n    <a href=\"/profile/settings#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_btn}</a>\n  </p>\n"
+{help}{list}"
     );
     Page {
         title: Some(crate::i18n::t(

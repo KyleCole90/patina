@@ -2395,6 +2395,15 @@ pub async fn find_mcc_account_id(
     root_account_id: i64,
     from_settings: Option<i64>,
 ) -> Result<Option<i64>, sqlx::Error> {
+    find_mcc_account_id_named(pool, root_account_id, from_settings, "Manually-Created Courses").await
+}
+
+pub async fn find_mcc_account_id_named(
+    pool: &PgPool,
+    root_account_id: i64,
+    from_settings: Option<i64>,
+    name: &str,
+) -> Result<Option<i64>, sqlx::Error> {
     if let Some(id) = from_settings {
         let found: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM public.accounts
@@ -2410,10 +2419,11 @@ pub async fn find_mcc_account_id(
     }
     sqlx::query_scalar(
         "SELECT id FROM public.accounts
-         WHERE parent_account_id = $1 AND name = 'Manually-Created Courses' AND workflow_state <> 'deleted'
+         WHERE parent_account_id = $1 AND name = $2 AND workflow_state <> 'deleted'
          ORDER BY id LIMIT 1",
     )
     .bind(root_account_id)
+    .bind(name)
     .fetch_optional(pool)
     .await
 }
@@ -2426,11 +2436,22 @@ pub async fn create_mcc_account(
     lti_guid: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    create_mcc_account_named(pool, root_account_id, uuid, lti_guid, now, "Manually-Created Courses").await
+}
+
+pub async fn create_mcc_account_named(
+    pool: &PgPool,
+    root_account_id: i64,
+    uuid: &str,
+    lti_guid: &str,
+    now: NaiveDateTime,
+    name: &str,
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO public.accounts
            (name, workflow_state, parent_account_id, root_account_id, external_status,
             uuid, lti_guid, stuck_sis_fields, created_at, updated_at)
-         VALUES ('Manually-Created Courses', 'active', $1, $1, 'active', $2, $3,
+         VALUES ($5, 'active', $1, $1, 'active', $2, $3,
                  'name,parent_account_id', $4, $4)
          RETURNING id",
     )
@@ -2438,6 +2459,7 @@ pub async fn create_mcc_account(
     .bind(uuid)
     .bind(lti_guid)
     .bind(now)
+    .bind(name)
     .fetch_one(pool)
     .await
 }

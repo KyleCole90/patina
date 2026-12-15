@@ -1278,6 +1278,18 @@ async fn index_build<'a>(
 
     let sections = pedb::active_course_sections(pool, cid).await?;
     env.insert("HAS_GRADING_PERIODS".into(), json!(!gp_rows.is_empty()));
+    env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
+    env.insert("POST_TO_SIS".into(), json!(post_to_sis));
+    env.insert("SECTION_LIST".into(), section_list_json(&sections, false));
+    env.insert(
+        "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
+        json!(due_date_required),
+    );
+    env.insert(
+        "DISCUSSION_CHECKPOINTS_ENABLED".into(),
+        json!(discussion_checkpoints),
+    );
+
     // `GradingPeriod.json_for(@context, @current_user)` (`set_js_module_data`)
     if !gp_rows.is_empty() {
         let fenv = FlagEnv {
@@ -1293,18 +1305,6 @@ async fn index_build<'a>(
         .await?;
         env.insert("active_grading_periods".into(), Value::Array(periods));
     }
-    env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
-    env.insert("POST_TO_SIS".into(), json!(post_to_sis));
-    env.insert("SECTION_LIST".into(), section_list_json(&sections, false));
-    env.insert(
-        "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
-        json!(due_date_required),
-    );
-    env.insert(
-        "DISCUSSION_CHECKPOINTS_ENABLED".into(),
-        json!(discussion_checkpoints),
-    );
-
     let can_read_or_manage_assignments = ctx.can("read")
         || ctx.can("manage_assignments_add")
         || ctx.can("manage_assignments_edit")

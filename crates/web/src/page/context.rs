@@ -120,8 +120,8 @@ impl CourseShell {
         self.tabs.iter().any(|t| t.id == TabId::Builtin(id))
     }
 
-    /// `tabs_available(for_reordering: true)` for a course that is neither
-    /// K-5 nor horizon; `None` otherwise.
+    /// `tabs_available(for_reordering: true)`, including hidden external
+    /// tools for subject settings. Homeroom does not offer reordering.
     pub fn reorder_tabs(&self) -> Option<&[Tab]> {
         self.reorder_tabs.as_deref()
     }
@@ -264,6 +264,14 @@ impl CourseShell {
         if let Some(c) = self.env.course.as_mut() {
             c.badge = badge;
             c.badge_write = badge_write;
+        }
+        Ok(())
+    }
+
+    /// A streamed layout can fail after set_badge_counts_for has run.
+    pub(crate) async fn write_badge(&self, pool: &canvas_db::PgPool) -> Result<(), Fallback> {
+        if let Some(write) = self.env.course.as_ref().and_then(|c| c.badge_write.as_ref()) {
+            write.apply(pool).await.map_err(Fallback::after_write)?;
         }
         Ok(())
     }
@@ -446,7 +454,7 @@ impl CourseShell {
             nav::course_tabs_full(&cf, &can, horizon, false, false, links.clone())
         };
         // Reordering shows hidden tabs, including disabled links.
-        let mut reorder_tabs = (!k5_enabled).then(|| nav::course_tabs_full(&cf, &can, horizon, false, true, links));
+        let mut reorder_tabs = (!k5_homeroom).then(|| nav::course_tabs_full(&cf, &can, horizon, false, true, links));
         if !quiz_tools.is_empty()
             && (!flags.get(sa, "new_quizzes_account_course_level_item_banks").await? || !flags.get(ctx, "quizzes_next").await?)
         {

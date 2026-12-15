@@ -809,13 +809,13 @@ pub(super) async fn service_available(ctx: &crate::ctx::Ctx, name: &str) -> Resu
 }
 
 /// `feature_and_service_enabled?` for a user's registered services.
-struct ServiceSettings {
+pub(crate) struct ServiceSettings {
     google_drive: bool,
     diigo: bool,
 }
 
 impl ServiceSettings {
-    async fn load(ctx: &crate::ctx::Ctx, allowed: Option<&str>) -> Result<Self, Fallback> {
+    pub(crate) async fn load(ctx: &crate::ctx::Ctx, allowed: Option<&str>) -> Result<Self, Fallback> {
         let pool = ctx.app.db.default_pool();
         let mut services = Self { google_drive: false, diigo: false };
         for name in ["google_drive", "diigo"] {
@@ -846,7 +846,7 @@ impl ServiceSettings {
         Ok(services)
     }
 
-    fn enabled(&self, allowed: Option<&str>, name: &str) -> bool {
+    pub(crate) fn enabled(&self, allowed: Option<&str>, name: &str) -> bool {
         match name {
             "google_drive" => self.google_drive,
             "diigo" => self.diigo,
@@ -856,7 +856,7 @@ impl ServiceSettings {
     }
 }
 
-fn service_link(s: &db::UserServiceRow) -> String {
+pub(crate) fn service_link(s: &db::UserServiceRow) -> String {
     match s.service.as_str() {
         "google_drive" => "https://myaccount.google.com/?pli=1".into(),
         "diigo" => format!("http://www.diigo.com/user/{}", s.service_user_name.as_deref().unwrap_or("")),
@@ -864,14 +864,19 @@ fn service_link(s: &db::UserServiceRow) -> String {
     }
 }
 
-fn service_title(name: &str) -> String {
+pub(crate) fn service_icon(name: &str) -> String {
+    let path = format!("images/{name}_icon.png");
+    assets::get().ok().and_then(|a| a.url_for(&path)).unwrap_or_else(|| format!("/{path}"))
+}
+
+pub(crate) fn service_title(name: &str) -> String {
     name.split('_').map(|s| {
         let mut chars = s.chars();
         chars.next().map_or(String::new(), |first| first.to_ascii_uppercase().to_string() + chars.as_str())
     }).collect::<Vec<_>>().join(" ")
 }
 
-pub(super) async fn profile_services(
+pub(crate) async fn profile_services(
     ctx: &crate::ctx::Ctx,
     user_id: i64,
     visible_only: bool,
