@@ -14,7 +14,7 @@ use canvas_core::yaml::Value as Yaml;
 use canvas_db::users_rows as db;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{
     Perm, decode_prefs_hash, extra_actions, param_to_bool, pref_hash_get, pref_hash_set, yaml_truthy,
@@ -217,14 +217,13 @@ pub async fn bookmark_search(State(app): State<AppState>, req: Request) -> Respo
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
+            if call.ctx.session_cookie.is_none() && let Some(rc) = &call.ctx.request_context {
+                rc.forget_session_id();
+            }
             return crate::routes::files::web_refuse(&call, wants_json, Default::default());
         };
-        let pool = call.ctx.app.db.default_pool();
         let service_type = call.params.get("service_type").unwrap_or("");
-        if db::user_has_bookmark_service(pool, me, service_type).await? {
-            return Err(Fallback("users#bookmark_search external service"));
-        }
-        let mut res = call.json(Value::Null);
+        let mut res = call.json(super::diigo::search(&call, me, service_type).await?);
         apply_cache_buster(&mut res, xhr);
         Ok(res)
     })

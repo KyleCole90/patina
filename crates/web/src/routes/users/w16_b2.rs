@@ -151,6 +151,8 @@ pub async fn delete_user_service(
 pub async fn create_user_service(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve_json(app, req, move |call| async move {
         let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, Default::default());
@@ -172,16 +174,20 @@ pub async fn create_user_service(State(app): State<AppState>, req: Request) -> R
             Some(Param::Hash(h)) => h.get("service").and_then(Param::text),
             _ => None,
         };
-        if service_name == Some("diigo") {
-            return Err(Fallback("users#create_user_service diigo external HTTP"));
-        }
-        let mut res = call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": true }));
+        let service = match service_name {
+            Some("diigo") => super::diigo::register(&call, me, &parts).await?,
+            _ => None,
+        };
+        let mut res = match service {
+            Some(value) => call.json(value),
+            None => call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": true })),
+        };
         if !xhr {
             res.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             res.headers_mut()
                 .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-        } else {
+        } else if !res.status().is_success() {
             res.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         }

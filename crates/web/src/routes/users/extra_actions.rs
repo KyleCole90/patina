@@ -315,11 +315,66 @@ pub(super) async fn media_download_for(
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
+    let xhr = crate::page::error_pages::is_xhr(&parts.headers);
     let facts = crate::rescue::RequestFacts::new(&parts);
     crate::page::serve(app, Request::from_parts(parts, body), move |r| async move {
-        let pool = r.ctx.app.db.default_pool();
-        if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
-            return Err(Fallback("users#media_download Kaltura client"));
+        use crate::routes::files::{kaltura, kaltura_config};
+        use axum::response::IntoResponse;
+
+        // The action never calls get_context, even on the course route.
+        r.ctx.skip_context_enrollment();
+        let finish = |res| {
+            if r.ctx.login.is_none() && r.ctx.session_cookie.is_none()
+                && let Some(rc) = &r.ctx.request_context
+            {
+                rc.forget_session_id();
+            }
+            crate::routes::auth::login_redirect::cache_buster(xhr, res)
+        };
+        // ClientV3.new runs before MediaSourceFetcher validates its options.
+        let mut raised = crate::rescue::Raised {
+            class: "NoMethodError",
+            message: "undefined method '[]' for nil",
+        };
+        if let Some(cfg) = kaltura_config(r.ctx.app.db.default_pool()).await? {
+            let mut client = kaltura::Client::new(&r.ctx, &cfg)?;
+            let media_type = r.params.get("media_type");
+            let extension = r.params.get("type").or_else(|| {
+                if media_type.is_some() {
+                    None
+                } else if r.path.ends_with(".mp4") {
+                    Some("mp4")
+                } else {
+                    r.params.get("format")
+                }
+            });
+            if extension.is_some() && media_type.is_some() {
+                raised = crate::rescue::Raised {
+                    class: "ArgumentError",
+                    message: "file_extension and media_type should not both be present. file_extension is only here to support legacy behavior.",
+                };
+            } else {
+                let sources = client.media_sources(r.params.get("entryId")).await?;
+                if sources.is_empty() {
+                    let locale = api::locale::infer(&r.ctx, api::locale::Context::None).await?;
+                    let text = crate::i18n::t(&locale, "users.could_not_find_url", "Could not find download URL", &[]);
+                    return Ok(finish((StatusCode::NOT_FOUND, text).into_response()));
+                }
+                let find = |ext| sources.iter().find(|s| kaltura::get(s, "fileExt") == ext);
+                let source = match media_type {
+                    Some("video") => find(Some("mp4")),
+                    Some("audio") => find(Some("mp3")).or_else(|| find(Some("mp4"))),
+                    _ => find(extension),
+                };
+                // An unmatched extension raises on source[:url], just like
+                // constructing the client with a nil configuration.
+                if let Some(url) = source.and_then(|s| kaltura::get(s, "url")) {
+                    if r.params.get("redirect") == Some("1") {
+                        return Ok(finish(crate::redirect::found(url)));
+                    }
+                    return Ok(finish(api::json::Encoding::default().render(StatusCode::OK, json!({"url": url}))));
+                }
+            }
         }
         let shell = match r.ctx.login {
             Some(_) => crate::page::Shell::load(&r).await?,
@@ -331,10 +386,6 @@ pub(super) async fn media_download_for(
             path_params: &[(param_name, &param_val)],
             format_json: false,
             context: None,
-        };
-        let raised = crate::rescue::Raised {
-            class: "NoMethodError",
-            message: "undefined method '[]' for nil",
         };
         crate::rescue::server_error(&r, &shell, &facts, &act, &raised, crate::page::Page::default()).await
     })

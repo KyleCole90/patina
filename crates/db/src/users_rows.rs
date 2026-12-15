@@ -5659,15 +5659,74 @@ pub async fn user_has_pseudonym_in_account(pool: &PgPool, root_account_id: i64, 
     .await
 }
 
-/// `@current_user.user_services.where(type: "BookmarkService", service: ...).first` check.
-pub async fn user_has_bookmark_service(pool: &PgPool, user_id: i64, service: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.user_services WHERE user_id = $1 AND type = 'BookmarkService' AND service = $2)",
+/// BookmarkService credentials are encrypted with the Canvas user service key.
+pub async fn bookmark_credentials(
+    pool: &PgPool, user_id: i64, service: &str,
+) -> Result<Option<(Option<String>, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT service_user_name, crypted_password, password_salt FROM public.user_services
+         WHERE user_id = $1 AND type = 'BookmarkService' AND service = $2 ORDER BY id LIMIT 1",
     )
     .bind(user_id)
     .bind(service)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
+}
+
+pub struct ServiceRegistration<'a> {
+    pub service: &'static str,
+    pub protocol: &'static str,
+    pub domain: &'static str,
+    pub kind: &'static str,
+    pub external_id: &'a str,
+    pub name: &'a str,
+    pub token: Option<&'a str>,
+    pub secret: Option<&'a str>,
+    pub password: Option<(String, String)>,
+}
+
+/// UserService.register, including assert_relations and the after-commit
+/// touch. Return only the attributes allowed by serialization_excludes.
+pub async fn register_service(
+    pool: &PgPool, user: i64, s: ServiceRegistration<'_>, now: NaiveDateTime,
+) -> Result<String, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.user_services WHERE user_id=$1 AND service=$2 AND protocol=$3 ORDER BY id LIMIT 1",
+    ).bind(user).bind(s.service).bind(s.protocol).fetch_optional(&mut *tx).await?;
+    let (password, salt) = s.password.unzip();
+    let id = match existing {
+        Some(id) => {
+            sqlx::query(
+                "UPDATE public.user_services SET service_domain=$2, service_user_id=$3, service_user_name=$4,
+                   type=$5, token=$6, secret=$7, crypted_password=COALESCE($8,crypted_password),
+                   password_salt=COALESCE($9,password_salt), refresh_at=COALESCE(refresh_at,$10), updated_at=$10
+                 WHERE id=$1",
+            ).bind(id).bind(s.domain).bind(s.external_id).bind(s.name).bind(s.kind)
+                .bind(s.token).bind(s.secret).bind(password).bind(salt).bind(now).execute(&mut *tx).await?;
+            id
+        }
+        None => sqlx::query_scalar(
+            "INSERT INTO public.user_services (user_id,service,protocol,service_domain,service_user_id,
+               service_user_name,type,token,secret,crypted_password,password_salt,workflow_state,refresh_at,created_at,updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'active',$12,$12,$12) RETURNING id",
+        ).bind(user).bind(s.service).bind(s.protocol).bind(s.domain).bind(s.external_id).bind(s.name)
+            .bind(s.kind).bind(s.token).bind(s.secret).bind(password).bind(salt).bind(now).fetch_one(&mut *tx).await?,
+    };
+    sqlx::query("DELETE FROM public.user_services WHERE user_id=$1 AND service=$2 AND id<>$3")
+        .bind(user).bind(s.service).bind(id).execute(&mut *tx).await?;
+    let attrs = sqlx::query_scalar(
+        r#"SELECT row_to_json(v)::text FROM (
+             SELECT id,user_id,protocol,service,to_char(created_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+               to_char(updated_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at,service_user_url,service_user_id,
+               service_user_name,service_domain,workflow_state,last_result_id,
+               to_char(refresh_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS refresh_at,visible
+             FROM public.user_services WHERE id=$1
+           ) v"#,
+    ).bind(id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    touch_user(pool, user, now).await?;
+    Ok(attrs)
 }
 
 /// `AccountNotification.find(id)` existence check (`users#close_notification`).

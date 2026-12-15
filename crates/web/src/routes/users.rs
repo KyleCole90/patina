@@ -32,6 +32,7 @@ pub(crate) mod user_list_v1;
 pub(crate) mod recaptcha;
 pub(crate) mod user_save;
 pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_preferred;
+mod diigo;
 mod w16_routes;
 mod w16_b2;
 mod fuc_tail;

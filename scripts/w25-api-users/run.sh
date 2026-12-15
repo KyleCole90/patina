@@ -12,6 +12,8 @@ export CANVAS_TEST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/
 export CANVAS_RUST_SERVER_NAME="canvas-rust-test-server-$SLOT"
 export CANVAS_RUST_UPSTREAM="http://canvas-test-server-$SLOT:3000"
 export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro"
+export CANVAS_TEST_SERVER_ARGS="$CANVAS_TEST_SERVER_ARGS ${SERVICE_ARGS:-}"
+export CANVAS_RUST_SERVER_ARGS="$CANVAS_RUST_SERVER_ARGS ${SERVICE_ARGS:-}"
 export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w25-api-users/x86_64-unknown-linux-musl/gate/canvas-server}
 seed_file=$(mktemp)
 cleanup() {
@@ -42,6 +44,14 @@ fi
 rust/scripts/rails-test-server.sh >/dev/null
 if [[ "${RAILS_ONLY:-0}" != "1" ]]; then
   rust/scripts/rust-test-server.sh >/dev/null
+fi
+if [[ -n "${FAKE_HOST:-}" ]]; then
+  for c in "$CANVAS_TEST_SERVER_NAME" $([[ "${RAILS_ONLY:-0}" != "1" ]] && echo "$CANVAS_RUST_SERVER_NAME"); do
+    docker exec "$c" ruby -rsocket -e '
+      ips = Addrinfo.getaddrinfo(ARGV[0], 443).map(&:ip_address).uniq
+      abort "unexpected fake address: #{ips}" unless ips.include?(ARGV[1]) && (ips - [ARGV[1], "fd00::1"]).empty?
+    ' "$FAKE_HOST" "$FAKE_IP"
+  done
 fi
 if [[ -n "${captcha_config:-}" ]]; then
   for c in "$CANVAS_TEST_SERVER_NAME" $([[ "${RAILS_ONLY:-0}" != "1" ]] && echo "$CANVAS_RUST_SERVER_NAME"); do

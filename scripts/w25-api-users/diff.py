@@ -171,6 +171,10 @@ def norm(b):
     if b is None:
         return None
     b = norm_files_contexts(b)
+    if caseset == "zones" and '<form id="course_reload_form"' in b:
+        # ERB adds whitespace around text and at the end of class lists.
+        b = re.sub(r'\s*([<>])\s*', r'', b)
+        b = re.sub(r'class="([^"]*)"', lambda m: 'class="' + m[1].strip() + '"', b)
     if caseset == "token_scopes":
         b = re.sub(r'("visible_token":")[A-Za-z0-9._~-]{60,}(")', r'\1TOKEN\2', b)
     b = re.sub(r'sf_verifier=([A-Za-z0-9._~+/-]+)', norm_jwt_match, b)

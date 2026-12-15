@@ -119,6 +119,8 @@ def ojbody(s):
         ("nul after document", b'{"hexcode":"#abcdef"}\x00junk'),
         ("nested 300", deep(300)),
         ("nested 1000", deep(1000)),
+        ("nested 1028", deep(1028)),
+        ("nested 1029", deep(1029)),
         ("nested 1030", deep(1030)),
         ("nested 5000", deep(5000)),
         ("trailing junk", b'{"hexcode":"#abcdef"} x'),
@@ -133,6 +135,11 @@ def ojbody(s):
         ("lone surrogate", b'{"hexcode":"#abcdef","x":"\\ud800"}'),
         ("infinity", b'{"hexcode":"#abcdef","n":1e400}'),
         ("nan", b'{"hexcode":"#abcdef","n":nan}'),
+        ("wide integer", b'{"hexcode":"#abcdef","n":18446744073709551617}'),
+        ("wide hexcode", b'{"hexcode":18446744073709551617}'),
+        ("infinite hexcode", b'{"hexcode":1e400}'),
+        ("NaN hexcode", b'{"hexcode":nan}'),
+        ("bool hexcode", b'{"hexcode":true}'),
         ("invalid float", b'{"hexcode":"#abcdef","n":1.5e}'),
         ("leading zeros", b'{"hexcode":"#abcdef","n":00}'),
         ("top-level array", b"[1,2]"),
@@ -140,10 +147,7 @@ def ojbody(s):
         # a message past Oj's 126-byte cut
         ("long path", ('{"hexcode":"#abcdef","' + "k" * 110 + '":x}').encode()),
     ]
-    # Ruby's stack limit and non-finite floats stay with Rails
-    proxied = ("nested 1030", "nested 5000", "infinity", "nan")
-    out = [Case(f"color {name}", color, who="admin", method="PUT", accept=JSON, headers=ct, raw_body=body,
-                served="proxy" if name in proxied else "rust")
+    out = [Case(f"color {name}", color, who="admin", method="PUT", accept=JSON, headers=ct, raw_body=body)
            for name, body in bodies]
     out += [Case(f"color logged out {name}", color, method="PUT", accept=JSON, headers=ct, raw_body=body)
             for name, body in bodies if name in ("valid", "trailing junk", "nested 300", "invalid utf8")]
@@ -152,8 +156,7 @@ def ojbody(s):
                        ("nested strings", b'{"include":["avatar_url"],"x":{"y":["a",null]}}'),
                        ("number", b'{"include":["avatar_url"],"x":1}'),
                        ("boolean", b'{"include":["avatar_url"],"x":true}')]:
-        out.append(Case(f"form handler {name}", "/api/v1/users/self", who="admin", accept=JSON, headers=ct, raw_body=body,
-                        served="proxy" if name in ("number", "boolean") else "rust"))
+        out.append(Case(f"form handler {name}", "/api/v1/users/self", who="admin", accept=JSON, headers=ct, raw_body=body))
     out.append(Case("form handler page views strings", lambda s: f"/api/v1/users/{s['admin']}/page_views", who="admin",
                     accept=JSON, headers=ct, raw_body=b'{"start_time":"2026-01-01T00:00:00Z","per_page":"5"}'))
     return out
@@ -212,3 +215,91 @@ def ucreate(s):
 
 
 SETS["ucreate"] = ucreate
+
+
+def downloads(s):
+    path = f"/users/{s['user']}/media_download"
+    cases = [
+        Case(f"download {entry} {query}", f"{path}?entryId={entry}&{query}", who=who)
+        for entry, query, who in [
+            ("e_ready", "media_type=video", "user"),
+            ("e_ready", "media_type=audio", "other"),
+            ("e_ready", "type=flv&redirect=1", None),
+            ("e_ready", "type=ogg", "user"),
+            ("e_ready", "type=mp3&media_type=video", "user"),
+            ("e_none", "type=mp4", "user"),
+            ("e_dl", "media_type=audio", "user"),
+            ("e_err", "type=mp4", None),
+        ]
+    ]
+    cases.append(Case("legacy mp4", f"/courses/{s['course']}/media_download.mp4?entryId=e_ready", who="user"))
+    return cases
+
+
+SETS["downloads"] = downloads
+
+
+def multipart(s):
+    ct = {"Content-Type": "multipart/form-data; boundary=xyz"}
+    head = b'--xyz\r\nContent-Disposition: form-data; name='
+    tail = b'\r\n\r\n#abcdef\r\n--xyz--\r\n'
+    bodies = [
+        ("typed", head + b'"hexcode"\r\nContent-Type: text/plain' + tail),
+        ("bare", head + b'hexcode' + tail),
+        ("percent", head + b'"he%78code"' + tail),
+        ("file", head + b'"extra"; filename="x"\r\n\r\n\xff\r\n' + head + b'"hexcode"' + tail),
+        ("empty filename", head + b'"hexcode"; filename=""' + tail),
+        ("truncated", head + b'"hexcode"' + tail[:-10]),
+        ("missing boundary", b"bad"),
+    ]
+    return [Case(f"multipart {name}", f"/api/v1/users/self/colors/course_{s['course']}",
+                 who="admin", method="PUT", accept=JSON, headers=ct, raw_body=body) for name, body in bodies]
+
+
+def zones(s):
+    dates = ["2026-02-23", "2026-12-10", "2027-02-15"]
+    paths = [
+        ("/profile/settings", "user"),
+        (f"/users/{s['user']}", "admin"),
+        (f"/courses/{s['course']}/users/{s['user']}", "other"),
+        (f"/courses/{s['course']}/settings", "other"),
+        (f"/accounts/{s['root']}/settings", "admin"),
+        (f"/accounts/{s['root']}/settings", "user"),
+        ("/profile/settings", None),
+    ]
+    return [Case(f"zones {date} {path} {who}", path, who=who,
+                 headers={"X-Canvas-Test-Now": date + "T12:00:00.000000Z"})
+            for date in dates for path, who in paths]
+
+
+SETS["multipart"] = multipart
+SETS["zones"] = zones
+
+
+def bookmarks(s):
+    path = "/search/bookmarks?service_type=diigo"
+    out = [Case(f"search {who}", path, who=who, accept=JSON, headers=XHR) for who in ["user", "other", None]]
+    for who, name in [("user", "replaced"), ("other", "new"), ("other", "denied"), (None, "anonymous")]:
+        out.append(Case(f"register {name}", "/profile/user_services", who=who, method="POST", accept=JSON,
+                        pre=[Case("csrf", "/profile/settings", who=who)],
+                        headers={**XHR, "X-CSRF-Token": "@jar"},
+                        form={"user_service[service]": "diigo", "user_service[user_name]": name,
+                              "user_service[password]": "synthetic"}))
+    return out
+
+
+SETS["bookmarks"] = bookmarks
+
+
+def contexts(s):
+    course = f"/courses/{s['course']}"
+    account = f"/accounts/{s['root']}"
+    api = [course + sub for sub in ["", "/assignments", "/users", "/settings", "/sections", "/modules",
+                                     "/discussion_topics", "/pages", "/groups", "/quizzes", "/enrollments",
+                                     "/files", "/tabs", "/features", "/grading_standards"]]
+    api += [account + sub for sub in ["", "/users", "/courses", "/admins", "/reports", "/features"]]
+    api += ["/users/self", "/users/self/profile", "/courses/sis_course_id:sis-course/assignments"]
+    return [Case(f"context {path}", "/api/v1" + path, accept=JSON) for path in api]
+
+
+SETS["contexts"] = contexts
