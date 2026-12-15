@@ -4492,7 +4492,7 @@ async fn update_action_as(
 
 /// Check every possible recipient before writing. The final participant
 /// list depends on overrides and module visibility committed by this save.
-async fn preflight_note(
+pub(super) async fn preflight_note(
     pool: &canvas_db::PgPool, course: &canvas_db::serializer_rows::Course,
     note: crate::notifications::AssignmentNote, now: chrono::NaiveDateTime,
 ) -> Result<bool, Fallback> {
@@ -4503,7 +4503,7 @@ async fn preflight_note(
     Ok(crate::notifications::plan_assignment_override(pool, note, course.id, course.root_account_id, &users, now).await?.is_some())
 }
 
-async fn send_note(
+pub(super) async fn send_note(
     call: &Call, root: i64, note: crate::notifications::AssignmentNote,
     msg: &crate::notifications::AssignmentMsg, deprioritize: bool,
 ) -> Result<(), Fallback> {
