@@ -46,6 +46,9 @@ fn describe(v: &Value, seen: &mut HashMap<*const (), usize>) -> Json {
         Value::Bignum(n) => {
             remember(Rc::as_ptr(n).cast(), seen).unwrap_or_else(|| json!(["int", n.to_string()]))
         }
+        Value::Float(n) => {
+            remember(Rc::as_ptr(n).cast(), seen).unwrap_or_else(|| json!(["float", n.to_string()]))
+        }
         Value::Symbol(s) => json!(["sym", s]),
         Value::Str(s) => remember(Rc::as_ptr(s).cast(), seen).unwrap_or_else(|| {
             let enc = match s.encoding {

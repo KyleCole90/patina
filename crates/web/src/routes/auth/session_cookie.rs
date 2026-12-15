@@ -24,11 +24,38 @@ pub enum SessionVal {
     Nil,
     Bool(bool),
     Int(i64),
+    Float(f64),
     Str(Vec<u8>, Encoding),
     Symbol(String),
     Array(Vec<SessionVal>),
     Hash(Vec<(SessionVal, SessionVal)>, Option<Box<SessionVal>>),
     Time([u8; 8], Vec<(String, SessionVal)>),
+}
+
+pub(crate) fn session_val_to_json(v: &SessionVal) -> Option<serde_json::Value> {
+    use serde_json::{Map, Value, json};
+    match v {
+        SessionVal::Nil => Some(Value::Null),
+        SessionVal::Bool(b) => Some(Value::Bool(*b)),
+        SessionVal::Int(n) => Some(json!(n)),
+        SessionVal::Float(n) => Some(json!(n)),
+        SessionVal::Array(items) => items.iter().map(session_val_to_json).collect::<Option<_>>().map(Value::Array),
+        SessionVal::Str(b, _) => Some(Value::String(String::from_utf8(b.clone()).ok()?)),
+        SessionVal::Symbol(s) => Some(Value::String(s.clone())),
+        SessionVal::Hash(entries, _) => {
+            let mut m = Map::new();
+            for (k, val) in entries {
+                let ks = match k {
+                    SessionVal::Symbol(s) => s.clone(),
+                    SessionVal::Str(b, _) => String::from_utf8(b.clone()).ok()?,
+                    _ => return None,
+                };
+                m.insert(ks, session_val_to_json(val)?);
+            }
+            Some(Value::Object(m))
+        }
+        _ => None,
+    }
 }
 
 impl SessionVal {
@@ -37,6 +64,7 @@ impl SessionVal {
             Value::Nil => SessionVal::Nil,
             Value::Bool(b) => SessionVal::Bool(*b),
             Value::Int(n) => SessionVal::Int(*n),
+            Value::Float(n) => SessionVal::Float(**n),
             Value::Bignum(n) => SessionVal::Int(**n),
             Value::Str(s) => SessionVal::Str(s.bytes.clone(), s.encoding),
             Value::Symbol(s) => SessionVal::Symbol(s.clone()),
@@ -63,6 +91,7 @@ impl SessionVal {
             SessionVal::Nil => Value::Nil,
             SessionVal::Bool(b) => Value::Bool(*b),
             SessionVal::Int(n) => Value::int(*n),
+            SessionVal::Float(n) => Value::Float(Rc::new(*n)),
             SessionVal::Str(bytes, encoding) => Value::Str(Rc::new(RString {
                 bytes: bytes.clone(),
                 encoding: *encoding,

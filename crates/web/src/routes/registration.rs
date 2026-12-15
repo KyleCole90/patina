@@ -358,6 +358,7 @@ async fn confirmation_login(
 fn invalid_return_to(value: &SessionVal) -> Fallback {
     let receiver = match value {
         SessionVal::Int(_) => "an instance of Integer",
+        SessionVal::Float(_) => "an instance of Float",
         SessionVal::Symbol(_) => "an instance of Symbol",
         SessionVal::Time(..) => "an instance of Time",
         SessionVal::Bool(true) => "true",

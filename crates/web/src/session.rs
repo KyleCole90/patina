@@ -296,9 +296,8 @@ fn flash_pairs(v: &Value) -> Option<Vec<(String, String)>> {
     let mut out = vec![];
     for (k, v) in &flashes.entries {
         let k = text(k)?;
-        // `LoginController#new` alone reads `delegated_message`; the layout
-        // ignores it and the request's sweep discards it
-        if discard.contains(&k) || k == "delegated_message" {
+        // Only the login actions read these flags. The layout ignores them.
+        if discard.contains(&k) || matches!(k.as_str(), "delegated_message" | "logged_out") {
             continue;
         }
         if !FLASH_KEYS.contains(&k.as_str()) {
@@ -825,6 +824,7 @@ fn session_receiver(v: &crate::routes::auth::session_cookie::SessionVal) -> &'st
         SessionVal::Bool(true) => "true",
         SessionVal::Bool(false) => "false",
         SessionVal::Int(_) => "an instance of Integer",
+        SessionVal::Float(_) => "an instance of Float",
         SessionVal::Str(..) => "an instance of String",
         SessionVal::Symbol(_) => "an instance of Symbol",
         SessionVal::Array(_) => "an instance of Array",
@@ -1026,16 +1026,36 @@ mod tests {
     }
 }
 
+/// `ActiveSupport::Cache.expand_cache_key(v)` (and `to_s`) for a JSON claim:
+/// nil is empty, a hash or an array its `to_param`.
+pub(crate) fn cache_param(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => crate::api::params::ruby_num_to_s(&n.to_string()),
+        Value::Array(a) => a.iter().map(cache_param).collect::<Vec<_>>().join("/"),
+        Value::Object(o) => o.iter().map(|(k, v)| format!("{k}/{}", cache_param(v))).collect::<Vec<_>>().join("/"),
+    }
+}
+
+pub(crate) fn oidc_session_key(iss: &str, kind: &str, value: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha512::digest(format!("{iss}/{kind}/{value}").as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("oidc_session_slo/{hex}")
+}
+
 /// `session[:cas_session]`'s `cas_session_slo:<ticket>` and the OIDC
 /// `oidc_session_slo/<sha512>` keys for `iss` with `sub` and `sid`.
 fn slo_keys<'a>(get: &dyn Fn(&str) -> Option<&'a Value>) -> Option<Vec<String>> {
-    use sha2::Digest;
-    // `to_param` of a String or Integer; anything else isn't read here
+    use crate::routes::auth::session_cookie::{SessionVal, session_val_to_json};
     let param = |name: &str| -> Option<Option<String>> {
         match get(name) {
             None | Some(Value::Nil) | Some(Value::Bool(false)) => Some(None),
             Some(Value::Str(s)) => String::from_utf8(s.bytes.clone()).ok().map(Some),
-            Some(v) => v.as_i64().map(|n| Some(n.to_string())),
+            Some(v) => session_val_to_json(&SessionVal::from_marshal(v)).map(|v| Some(cache_param(&v))),
         }
     };
     let mut keys = Vec::new();
@@ -1043,16 +1063,11 @@ fn slo_keys<'a>(get: &dyn Fn(&str) -> Option<&'a Value>) -> Option<Vec<String>> 
         keys.push(format!("cas_session_slo:{ticket}"));
     }
     if let Some(iss) = param("oidc_id_token_iss")? {
-        let key = |kind: &str, v: &str| {
-            let digest = sha2::Sha512::digest(format!("{iss}/{kind}/{v}").as_bytes());
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            format!("oidc_session_slo/{hex}")
-        };
         if let Some(sub) = param("oidc_id_token_sub")? {
-            keys.push(key("sub", &sub));
+            keys.push(oidc_session_key(&iss, "sub", &sub));
         }
         if let Some(sid) = param("oidc_id_token_sid")? {
-            keys.push(key("sid", &sid));
+            keys.push(oidc_session_key(&iss, "sid", &sid));
         }
     }
     Some(keys)

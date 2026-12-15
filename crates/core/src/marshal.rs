@@ -17,6 +17,7 @@ pub enum Value {
     Int(i64),
     /// An integer outside the Fixnum range. Ruby links these by identity.
     Bignum(Rc<i64>),
+    Float(Rc<f64>),
     Str(Rc<RString>),
     Symbol(String),
     Array(Rc<Vec<Value>>),
@@ -243,6 +244,15 @@ impl Reader<'_> {
             b'T' => Ok(Value::Bool(true)),
             b'F' => Ok(Value::Bool(false)),
             b'i' => Ok(Value::Int(self.long()?)),
+            b'f' => {
+                let slot = self.reserve();
+                let bytes = self.bytes()?;
+                let number = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(Error::Malformed("float"))?;
+                Ok(self.fill(slot, Value::Float(Rc::new(number))))
+            }
             b'l' => {
                 let slot = self.reserve();
                 let v = self.bignum()?;
@@ -490,6 +500,19 @@ impl Writer {
                 self.count += 1;
                 self.bignum(*n);
             }
+            Value::Float(n) => {
+                if !self.link(Rc::as_ptr(n).cast(), true) {
+                    self.out.push(b'f');
+                    let text = if n.is_nan() {
+                        "nan".to_owned()
+                    } else if n.is_finite() && (**n != 0.0 && (n.to_string().ends_with('0') || n.abs() < 1e-4)) {
+                        format!("{:e}", **n)
+                    } else {
+                        n.to_string()
+                    };
+                    self.bytes(text.as_bytes());
+                }
+            }
             Value::Bignum(n) => {
                 if !self.link(Rc::as_ptr(n).cast(), true) {
                     self.bignum(**n);
@@ -571,5 +594,18 @@ impl Writer {
         let shorts = used.div_ceil(2);
         self.long(shorts as i64);
         self.out.extend_from_slice(&mag[..shorts * 2]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruby_float_references_survive_session_round_trip() {
+        // Ruby 3.4 Marshal.dump([1.25, 1.25, -0.0, 1e-8, 1e22])
+        let bytes = b"\x04\x08[\nf\t1.25@\x06f\x07-0f\t1e-8f\t1e22";
+        assert_eq!(encode(&decode(bytes).unwrap()), bytes);
+        assert!(decode(b"\x04\x08f\x08bad").is_err());
     }
 }
