@@ -2898,7 +2898,7 @@ pub(super) async fn destroy_quiz_assignment(
 
 /// Quiz#check_if_submissions_need_review compares the published quiz with
 /// each distinct completed attempt version, once per version.
-pub(super) async fn review_after_publish(
+pub(crate) async fn review_after_publish(
     pool: &canvas_db::PgPool, course_id: i64, quiz_id: i64, now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else { return Ok(()) };

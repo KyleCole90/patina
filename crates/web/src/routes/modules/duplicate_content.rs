@@ -165,8 +165,7 @@ async fn check_assignment_copy(pool: &canvas_db::PgPool, id: i64, topic: bool) -
     match canvas_db::assignments_store::duplicate_unsupported_except_rubric(pool, id).await? {
         None | Some("assignment duplicate estimated duration") => Ok(false),
         Some("assignment duplicate discussion topic") if topic => Ok(false),
-        Some("assignment duplicate sub-assignments" | "assignment duplicate checkpoints") if topic => Ok(true),
-        Some("assignment duplicate sub-assignments") if !mdb::peer_review_duplicate_blocked(pool, id).await? => Ok(false),
+        Some("assignment duplicate sub-assignments" | "assignment duplicate checkpoints") => Ok(topic),
         Some(why) => Err(Fallback(why)),
     }
 }

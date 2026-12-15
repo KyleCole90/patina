@@ -2032,7 +2032,7 @@ pub(crate) enum StreamTimes<'a> {
     Loaded,
     /// An assignment saved its linked topic and touched different fields
     /// before serialization. Timestamps use the loaded record's zone.
-    Assignment,
+    Assignment { edited: bool },
     Fresh(&'a crate::routes::calendar::tz::CalTz),
 }
 
@@ -2183,7 +2183,8 @@ pub(crate) fn build_topic_stream_item_yaml_keyed(
         "old_assignment_id", "lock_at", "delayed_post_at", "unlock_at", "edited_at",
     ];
     let leading = match (times, update) {
-        (StreamTimes::Assignment, _) => ASSIGNMENT.to_vec(),
+        (StreamTimes::Assignment { edited: true }, _) => ASSIGNMENT.to_vec(),
+        (StreamTimes::Assignment { edited: false }, _) => ASSIGNMENT[..6].to_vec(),
         (_, Some(params)) => update_leading(topic.is_announcement(), params),
         _ => Vec::new(),
     };

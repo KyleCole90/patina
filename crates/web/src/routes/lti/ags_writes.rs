@@ -309,7 +309,15 @@ async fn destroy_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -
     let now = call.clock.now().naive_utc();
     if rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id) {
         // the assignment owns its first line item: `assignment.destroy!`
-        crate::routes::assignments::api_crud::destroy_unlinked(&call.pool, call.app.test_mode, adv.course.id, li.assignment_id, now).await?;
+        let root = canvas_db::accounts::find(&call.pool, call.domain_root_account_id.unwrap_or(adv.course.root_account_id))
+            .await?.ok_or(Fallback::NOT_FOUND)?;
+        let inner = crate::api::Call {
+            ctx: crate::ctx::Ctx::for_service(&call.app, call.clock, root),
+            params: call.params.clone(),
+            enc: call.enc,
+            origin: call.origin.clone(),
+        };
+        crate::routes::assignments::api_crud::destroy_for_line_item(&inner, adv.course.id, li.assignment_id, now).await?;
         // `touch_context` after the save's commit
         canvas_db::lti_ags::touch_course(&call.pool, adv.course.id, now).await.map_err(crate::api::Fallback::after_write)?;
     } else {

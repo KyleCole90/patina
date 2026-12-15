@@ -20,7 +20,7 @@ pub(crate) mod pages;
 mod state;
 mod w16_b2;
 mod topics;
-pub(crate) use topics::{clear_topic_stream_items, duplicate_topic_rows, enqueue_observer_alerts, schedule_copy_delayed_post};
+pub(crate) use topics::{plan_subtopics, unlocked_stream_users, clear_topic_stream_items, duplicate_topic_rows, enqueue_observer_alerts, schedule_copy_delayed_post};
 
 
 use axum::Router;

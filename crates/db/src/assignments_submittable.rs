@@ -86,6 +86,25 @@ pub async fn update_quiz_from_assignment(pool: &PgPool, q: &QuizFromAssignment<'
     .map(drop)
 }
 
+/// Quiz#generate_quiz_data_on_publish runs only on a transition to
+/// available. Unpublishing preserves the previous snapshot and timestamp.
+pub async fn set_quiz_publication(
+    pool: &PgPool, quiz_id: i64, data: Option<&str>, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quizzes SET workflow_state = CASE WHEN $2::text IS NULL THEN 'unpublished' ELSE 'available' END,
+           quiz_data = COALESCE($2, quiz_data),
+           published_at = CASE WHEN $2 IS NULL THEN published_at ELSE $3 END
+         WHERE id = $1",
+    )
+    .bind(quiz_id)
+    .bind(data)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
 /// `set_unpublished_question_count`'s `update_all`.
 pub async fn set_unpublished_question_count(pool: &PgPool, quiz_id: i64, count: i32) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.quizzes SET unpublished_question_count = $2 WHERE id = $1")
@@ -104,11 +123,15 @@ pub async fn update_topic_from_assignment(
     title: &str,
     message: Option<&str>,
     edited: bool,
+    workflow_state: &str,
+    discussion_type: &str,
+    lock_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.discussion_topics SET title = $2, message = $3, updated_at = $4, \
-           edited_at = CASE WHEN $5 THEN $4 ELSE edited_at END \
+           edited_at = CASE WHEN $5 THEN $4 ELSE edited_at END,
+           workflow_state = $6, discussion_type = $7, lock_at = $8 \
          WHERE id = $1",
     )
     .bind(topic_id)
@@ -116,36 +139,12 @@ pub async fn update_topic_from_assignment(
     .bind(message)
     .bind(now)
     .bind(edited)
+    .bind(workflow_state)
+    .bind(discussion_type)
+    .bind(lock_at)
     .execute(pool)
     .await
     .map(drop)
-}
-
-/// `assignment.students_with_visibility` for an assignment differentiated
-/// assignments doesn't apply to: the course's students whose enrollment isn't
-/// inactive or rejected.
-pub async fn course_student_ids_not_inactive(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
-         WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
-           AND workflow_state NOT IN ('deleted', 'inactive', 'rejected')",
-    )
-    .bind(course_id)
-    .fetch_all(pool)
-    .await
-}
-
-/// Whether the topic or its assignment is a module item (`locked_by_module?`,
-/// `in_unpublished_module?`).
-pub async fn topic_in_module(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.content_tags WHERE tag_type = 'context_module' AND workflow_state <> 'deleted' \
-           AND ((content_type = 'DiscussionTopic' AND content_id = $1) OR (content_type = 'Assignment' AND content_id = $2)))",
-    )
-    .bind(topic_id)
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await
 }
 
 /// `course.participating_admins`: active instructor enrollments, any date.
@@ -198,6 +197,7 @@ pub async fn insert_wiki_page_assignment(
 
 /// The quiz `update_submittable` builds for a new `online_quiz` assignment.
 pub struct NewQuiz<'a> {
+    pub published: bool,
     pub course_id: i64,
     pub root_account_id: i64,
     pub assignment_id: i64,
@@ -207,11 +207,11 @@ pub struct NewQuiz<'a> {
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
     pub points_possible: Option<f64>,
-    pub assignment_group_id: i64,
+    pub assignment_group_id: Option<i64>,
     pub now: NaiveDateTime,
 }
 
-/// `context.quizzes.build` saved unpublished (`set_defaults`: one attempt,
+/// `context.quizzes.build` saved (`set_defaults`: one attempt,
 /// `keep_highest`, no questions), then `set_unpublished_question_count`.
 pub async fn insert_quiz_for_assignment(pool: &PgPool, q: &NewQuiz<'_>) -> Result<i64, sqlx::Error> {
     let id: i64 = sqlx::query_scalar(
@@ -223,7 +223,8 @@ pub async fn insert_quiz_for_assignment(pool: &PgPool, q: &NewQuiz<'_>) -> Resul
     )
     .bind(q.title)
     .bind(q.description)
-    .bind(q.points_possible)
+    // generate_quiz_data counts the empty set of questions on first publish.
+    .bind(if q.published { Some(0.0) } else { q.points_possible })
     .bind(q.course_id)
     .bind(q.assignment_id)
     .bind(q.due_at)
@@ -234,6 +235,10 @@ pub async fn insert_quiz_for_assignment(pool: &PgPool, q: &NewQuiz<'_>) -> Resul
     .bind(q.root_account_id)
     .fetch_one(pool)
     .await?;
+    if q.published {
+        let data = canvas_core::yaml::encode(&canvas_core::yaml::Value::Array(Vec::new()));
+        set_quiz_publication(pool, id, Some(&data), q.now).await?;
+    }
     set_unpublished_question_count(pool, id, 0).await?;
     Ok(id)
 }
@@ -286,6 +291,31 @@ pub async fn is_participating_instructor(pool: &PgPool, course_id: i64, user_id:
     .await
 }
 
+/// `AbstractAssignment#graded_submissions_exist?` when changing moderation.
+pub async fn moderation_grades_exist(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.submissions s WHERE s.assignment_id = $1
+         AND ((s.workflow_state = 'graded' AND (s.score IS NOT NULL OR s.excused))
+         OR (s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL AND EXISTS (
+             SELECT 1 FROM public.moderated_grading_provisional_grades p
+             WHERE p.submission_id = s.id AND p.score IS NOT NULL))))",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `clear_moderated_grading_attributes`. Disabling does not unmute or change the posting policy.
+pub async fn clear_moderation(pool: &PgPool, assignment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET moderated_grading = FALSE, grader_count = 0, final_grader_id = NULL,
+                 graders_anonymous_to_graders = FALSE, grader_comments_visible_to_graders = TRUE,
+                 grader_names_visible_to_final_grader = TRUE WHERE id = $1")
+        .bind(assignment_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
 /// The moderation columns a save turning moderated grading on writes.
 pub async fn enable_moderated_grading(
     pool: &PgPool,
@@ -297,7 +327,7 @@ pub async fn enable_moderated_grading(
     grader_names_visible_to_final_grader: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.assignments SET moderated_grading = TRUE, muted = TRUE, grader_count = $2, final_grader_id = $3, \
+        "UPDATE public.assignments SET moderated_grading = TRUE, muted = CASE WHEN moderated_grading THEN muted ELSE TRUE END, grader_count = $2, final_grader_id = $3, \
            graders_anonymous_to_graders = $4, grader_comments_visible_to_graders = $5, grader_names_visible_to_final_grader = $6 \
          WHERE id = $1",
     )
@@ -565,4 +595,15 @@ pub async fn soft_delete_assignment_row(pool: &PgPool, assignment_id: i64, assig
             .await?;
     }
     Ok(())
+}
+
+/// AbstractAssignment stores the normalized settings of both providers in the same column.
+pub async fn set_plagiarism(
+    pool: &PgPool, id: i64, turnitin: Option<bool>, vericite: Option<bool>, settings: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET turnitin_enabled = COALESCE($2, turnitin_enabled),
+                 vericite_enabled = COALESCE($3, vericite_enabled), turnitin_settings = COALESCE($4, turnitin_settings)
+                 WHERE id = $1")
+        .bind(id).bind(turnitin).bind(vericite).bind(settings)
+        .execute(pool).await.map(drop)
 }

@@ -6842,27 +6842,6 @@ pub async fn discussion_topic_poster_ids(pool: &PgPool, topic_id: i64) -> Result
     .await
 }
 
-/// What `AbstractAssignment#duplicate` would copy beside a peer review sub
-/// assignment that the Rust copy doesn't: other children, checkpoints, a
-/// topic, an estimated duration, and the side tables `duplicate_unsupported`
-/// names before sub-assignments.
-pub async fn peer_review_duplicate_blocked(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT
-           (SELECT count(*) FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') <> 1
-           OR NOT EXISTS (SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1
-                          AND workflow_state <> 'deleted' AND type = 'PeerReviewSubAssignment')
-           OR COALESCE((SELECT has_sub_assignments FROM public.assignments WHERE id = $1), false)
-           OR EXISTS (SELECT 1 FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.estimated_durations WHERE assignment_id = $1)
-           OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE assignment_id IN
-                        (SELECT id FROM public.assignments WHERE parent_assignment_id = $1) AND workflow_state = 'active')",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// The parent columns `PeerReviewSubAssignment` copies.
 #[derive(Debug, sqlx::FromRow)]
 pub struct PrParentFields {

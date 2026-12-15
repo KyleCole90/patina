@@ -115,7 +115,7 @@ pub(super) async fn child_topic(
     crate::routes::modules::redirect_302(&location, !api).map_err(Fallback::after_write)
 }
 
-async fn plan_subtopics(
+pub(crate) async fn plan_subtopics(
     pool: &canvas_db::PgPool,
     root_id: i64,
     title: Option<&str>,
@@ -123,6 +123,44 @@ async fn plan_subtopics(
 ) -> Result<Vec<(i64, String)>, canvas_db::Error> {
     let groups = ddb::subtopic_titles(pool, root_id, title, category).await?;
     Ok(groups.into_iter().map(|(id, title)| (id, truncate_text(&title, 250))).collect())
+}
+
+/// Users whose stream items survive a module lock on the topic.
+pub(crate) async fn unlocked_stream_users(
+    call: &Call, ctx: &ResolvedContext, topic_id: i64, persist_progressions: bool,
+) -> Result<Vec<i64>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let users = ddb::topic_stream_instance_users(pool, topic_id).await?;
+    let mut lscope = context_base_scope(ctx, call.ctx.user_id());
+    lscope.users.extend(users.iter().map(|&u| UserId(u)));
+    let lcw = CourseworkScope { discussion_topics: vec![topic_id], ..CourseworkScope::default() };
+    let mut lperm = DiscPerm::load(call, &lscope, &lcw, &FilesScope::default()).await?;
+    let locked: Vec<bool> = lperm
+        .ask(|p| {
+            users
+                .iter()
+                // without `deep_check_if_needed` a missing or stale progression is a lock,
+                // so the outcome is never `NeedsEvaluation`
+                .map(|&u| {
+                    p.item_locked_by_module(&p.facts.wiki.module_locks, "DiscussionTopic", topic_id, Some(UserId(u)), false)
+                        != canvas_policy::module_lock::ModuleLockOutcome::Unlocked
+                })
+                .collect::<Vec<bool>>()
+        })
+        .await?;
+    if persist_progressions {
+        // locked_by_module_item? creates missing progressions even without
+        // deep evaluation. An assignment invokes it after saving the topic.
+        for (&user, &locked) in users.iter().zip(&locked) {
+            if locked {
+                crate::routes::modules::progression::item_locked(
+                    &call.ctx, &lperm.facts.wiki.module_locks, "DiscussionTopic", topic_id, user, false,
+                ).await.map_err(Fallback::after_write)?;
+            }
+        }
+    }
+    let keep: Vec<i64> = users.iter().zip(&locked).filter(|(_, l)| !**l).map(|(u, _)| *u).collect();
+    Ok(keep)
 }
 
 pub(super) struct IndexFilters {
@@ -2217,25 +2255,7 @@ pub(crate) async fn update(
         // area's lock evaluation
         let module_locked = ddb::topic_locked_by_module(pool, topic.id, now).await?;
         if module_locked {
-            let users = ddb::topic_stream_instance_users(pool, topic.id).await?;
-            let mut lscope = context_base_scope(&ctx, Some(me));
-            lscope.users.extend(users.iter().map(|&u| UserId(u)));
-            let lcw = CourseworkScope { discussion_topics: vec![topic.id], ..CourseworkScope::default() };
-            let mut lperm = DiscPerm::load(&call, &lscope, &lcw, &FilesScope::default()).await?;
-            let locked: Vec<bool> = lperm
-                .ask(|p| {
-                    users
-                        .iter()
-                        // without `deep_check_if_needed` a missing or stale progression is a lock,
-                        // so the outcome is never `NeedsEvaluation`
-                        .map(|&u| {
-                            p.item_locked_by_module(&p.facts.wiki.module_locks, "DiscussionTopic", topic.id, Some(UserId(u)), false)
-                                != canvas_policy::module_lock::ModuleLockOutcome::Unlocked
-                        })
-                        .collect::<Vec<bool>>()
-                })
-                .await?;
-            let keep: Vec<i64> = users.iter().zip(&locked).filter(|(_, l)| !**l).map(|(u, _)| *u).collect();
+            let keep = unlocked_stream_users(&call, &ctx, topic.id, false).await?;
             partial_clear_keep = Some(keep);
         }
         if sections_changed {

@@ -66,23 +66,20 @@ async fn copy_assignment(
     // `should_duplicate_peer_review_sub`: the copy gets its own
     // `PeerReviewSubAssignment` when the course has the feature; without it the
     // copy has none (and `peer_review_count` 0)
-    let mut pr_sub = None;
-    match canvas_db::assignments_store::duplicate_unsupported_except_rubric(pool, src_id).await? {
+    // Only DiscussionTopic#duplicate supplies discussion_topic_for_checkpoints.
+    // A page or direct module assignment copies just the peer review child's
+    // points, grading type and everyone dates, never its overrides.
+    let pr_sub = match canvas_db::assignments_store::duplicate_unsupported_except_rubric(pool, src_id).await? {
         Some("assignment duplicate sub-assignments") => {
-            if canvas_db::modules_rows::peer_review_duplicate_blocked(pool, src_id).await? {
-                return Err(Fallback("assignment duplicate sub-assignments"));
-            }
-            let sub = canvas_db::assignments_store::find_peer_review_sub_full(pool, src_id)
-                .await?
-                .ok_or(Fallback("assignment duplicate sub-assignments"))?;
             if super::api_crud::course_feature_enabled(call, course_id, "peer_review_allocation_and_grading").await? {
-                pr_sub = Some(sub);
+                canvas_db::assignments_store::find_peer_review_sub_full(pool, src_id).await?
+            } else {
+                None
             }
         }
-        Some("assignment duplicate estimated duration") => {}
+        None | Some("assignment duplicate estimated duration" | "assignment duplicate checkpoints") => None,
         Some(why) => return Err(Fallback(why)),
-        None => {}
-    }
+    };
     let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
         let gscope = canvas_policy::enrollment_facts::GroupScope {
@@ -204,6 +201,11 @@ async fn copy_assignment(
         // the caller's `save!` of the unpublished copy
         av::insert_version(&mut tx, new_id, &attrs.version_yaml(&[]), now).await?;
         tx.commit().await?;
+        if sub.due_at.is_some() && canvas_db::quizzes_store::course_active_now(pool, course_id, now).await? {
+            canvas_db::assignments_store::sync_due_date_smart_alert_for_type(
+                pool, "PeerReviewSubAssignment", sub_id, root_account_id, sub.due_at, now,
+            ).await?;
+        }
         recompute.push(sub_id);
     }
     // `update_cached_due_dates` on a new record

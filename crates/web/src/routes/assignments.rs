@@ -56,7 +56,6 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use canvas_core::id::GlobalId;
 use canvas_db::serializer_assignment_rows as adb;
 use canvas_flags::Env;
 use canvas_policy::coursework_facts::{self, CourseworkScope};
@@ -603,10 +602,10 @@ pub(super) fn strip_json(raw: &str) -> &str {
     raw.strip_suffix(".json").unwrap_or(raw)
 }
 
-/// Parse a local-shard numeric global ID; non-numeric or cross-shard IDs fall back to Rails.
+/// Switchman `find` on a numeric association. API lookups that accept SIS
+/// keys use `api::find` with the owning course instead.
 pub(super) fn parse_id(raw: &str, _what: &'static str) -> Result<i64, Fallback> {
-    let id = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw));
-    id.ok_or(Fallback("non-numeric id"))
+    Ok(crate::api::find::find_id(raw)?.unwrap_or(crate::api::find::NO_ROW))
 }
 
 pub(super) fn param_to_bool(p: &Param) -> bool {

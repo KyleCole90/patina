@@ -98,15 +98,16 @@ pub(super) async fn plan(
 
     let mut model_errs: Vec<(&'static str, &'static str, &'static str, &'static str)> = Vec::new();
     // `moderation_setting_ok?`
-    if !graded {
+    let enabling = !existing.is_some_and(|a| a.moderated_grading);
+    if enabling && !graded {
         let msg = "Moderated grading setting cannot be enabled for ungraded assignments";
         model_errs.push(("moderated_grading", "Moderated grading", msg, msg));
     }
-    if has_group_category {
+    if enabling && has_group_category {
         let msg = "Moderated grading setting cannot be enabled for group assignments";
         model_errs.push(("moderated_grading", "Moderated grading", msg, msg));
     }
-    if peer_reviews {
+    if enabling && peer_reviews {
         let msg = "Moderated grading setting cannot be enabled for peer reviewed assignments";
         model_errs.push(("moderated_grading", "Moderated grading", msg, msg));
     }

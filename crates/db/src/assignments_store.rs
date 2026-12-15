@@ -569,6 +569,16 @@ pub async fn find_active_assignment_meta(
     course_id: i64,
     assignment_id: i64,
 ) -> Result<Option<AssignmentWriteMeta>, sqlx::Error> {
+    assignment_meta(pool, course_id, assignment_id, false).await
+}
+
+/// An AGS line item's belongs_to association can still point at a deleted assignment.
+pub async fn assignment_meta(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    include_deleted: bool,
+) -> Result<Option<AssignmentWriteMeta>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, context_id, root_account_id, title, description, assignment_group_id, \
            points_possible, grading_type, grading_standard_id, submission_types, workflow_state, \
@@ -587,10 +597,11 @@ pub async fn find_active_assignment_meta(
            muted, created_at, migration_id \
          FROM assignments \
          WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
-           AND type = 'Assignment' AND workflow_state <> 'deleted'",
+           AND type = 'Assignment' AND ($3 OR workflow_state <> 'deleted')",
     )
     .bind(assignment_id)
     .bind(course_id)
+    .bind(include_deleted)
     .fetch_optional(pool)
     .await
 }

@@ -424,7 +424,7 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
         tx.commit().await?;
         store::touch_assignment_group_of(pool, parent_id, now).await?;
         if let Some(plan) = parent_submittable {
-            super::submittable::apply(pool, plan, now).await?;
+            super::submittable::apply(call, plan, now).await.map_err(Fallback::after_write)?;
         }
         store::mark_course_progressions_outdated(pool, course_id).await?;
         recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[parent_id], true, true, now).await.map_err(Fallback::after_write)?;

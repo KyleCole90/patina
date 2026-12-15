@@ -64,13 +64,12 @@ pub(super) async fn update_checkpointed_topic(
     cp::check_lod_checkpoint_overrides(pool, course.id, parent_id, effective_gc, diff_tags, &inputs).await?;
     // the reply_to_entry save's `sync_with_parent` (the first is `saved_by: :transaction`)
     let entry_was = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_ENTRY).await?.ok_or(Fallback("checkpoint update creates a checkpoint"))?;
-    let parent_submittable = if let Some(first) = inputs.first().filter(|i| parent.only_visible_to_overrides != i.only_visible) {
+    let parent_submittable = if inputs.first().is_some_and(|i| parent.only_visible_to_overrides != i.only_visible) {
         let Some(linked) = super::submittable::Linked::find(pool, parent_id, "discussion_topic").await? else {
             return Err(Fallback("learning_object_dates checkpoint parent topic"));
         };
         let saved = super::submittable::Saved {
             course_id: course.id,
-            assignment_id: parent_id,
             title: parent.title.as_deref().unwrap_or(""),
             description: parent.description.as_deref(),
             due_at: parent.due_at,
@@ -79,10 +78,9 @@ pub(super) async fn update_checkpointed_topic(
             points_possible: parent.points_possible,
             assignment_group_id: parent.assignment_group_id,
             published: parent.workflow_state == "published",
-            only_visible_to_overrides: first.only_visible,
             dates_changed: false,
         };
-        Some(super::submittable::plan(pool, &linked, &saved, now).await?)
+        Some(super::submittable::plan(call, &linked, &saved, now, &zone).await?)
     } else {
         None
     };

@@ -652,7 +652,7 @@ pub(crate) async fn build_quiz_data_for_publish(
     build_quiz_data_for_publish_in(pool, quiz, now, &crate::routes::calendar::tz::CalTz::utc()).await
 }
 
-pub(super) async fn build_quiz_data_for_publish_in(
+pub(crate) async fn build_quiz_data_for_publish_in(
     pool: &canvas_db::PgPool,
     quiz: &QuizRow,
     now: NaiveDateTime,

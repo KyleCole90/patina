@@ -5,7 +5,7 @@
 mod ams_page;
 mod answer_serializers;
 mod classic_writes;
-pub(crate) use classic_writes::build_quiz_data_for_publish;
+pub(crate) use classic_writes::{build_quiz_data_for_publish, build_quiz_data_for_publish_in};
 pub mod common;
 mod edit_page;
 mod extra_pages;

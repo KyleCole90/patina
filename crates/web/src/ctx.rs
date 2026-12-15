@@ -282,6 +282,37 @@ impl Ctx {
         Ok(())
     }
 
+    /// Model callbacks from an authenticated service have a domain and
+    /// request clock, but no browser session or acting Canvas user.
+    pub(crate) fn for_service(app: &AppState, clock: Clock, domain_root_account: Account) -> Self {
+        Self {
+            app: app.clone(),
+            clock,
+            api: true,
+            domain_root_account,
+            login: None,
+            session: None,
+            session_expire_after: 0,
+            csrf: Csrf { token: csrf::fresh(random()), checked: false, protect: false },
+            context_enrollment: None,
+            activity: None,
+            rcs_host: None,
+            test_host: None,
+            page_view_request: false,
+            native_app: false,
+            page_view: None,
+            session_writes: None,
+            unsupported_browser_dismissed: false,
+            observed_user_cookie: false,
+            observed_user_cookie_header: None,
+            localized: false,
+            voided_session: false,
+            accept_language: None,
+            session_cookie: None,
+            request_context: None,
+        }
+    }
+
     pub fn user_id(&self) -> Option<i64> {
         self.login.as_ref().map(|l| l.user.id)
     }
