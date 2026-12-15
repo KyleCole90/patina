@@ -125,7 +125,7 @@ async fn handle_search(e: &Env<'_>, course_id_raw: &str) -> Outcome {
 
 async fn available(e: &Env<'_>, course: i64) -> Result<bool, Fallback> {
     Ok(e.course_feature_enabled(course, "smart_search").await?
-        && !crate::routes::discussions::llm_summary::bedrock_creds_missing()?)
+        && !crate::routes::discussions::llm_summary::bedrock_creds_missing(e.call.ctx.app.test_mode).await?)
 }
 
 async fn embedding_version(e: &Env<'_>, course: i64) -> Result<Option<i64>, Fallback> {

@@ -166,69 +166,54 @@ struct BedrockCreds {
     secret_access_key: String,
     session_token: Option<String>,
     region: String,
+    /// `Canvas::AwsCredentialProvider#set?`
+    set: bool,
 }
 
 enum CredsLookup {
+    /// `Rails.application.credentials.bedrock_creds` is nil (no Vault path)
     Missing,
     Present(BedrockCreds),
 }
 
-/// `false` where `SmartSearch.bedrock_client` is nil: no `bedrock_creds`
-/// in the Rails credentials. Present credentials are left to Rails.
-pub(crate) fn bedrock_creds_missing() -> Result<bool, Fallback> {
-    Ok(matches!(load_bedrock_creds()?, CredsLookup::Missing))
+/// `false` where `SmartSearch.bedrock_client` is nil: the credentials
+/// aren't `set?`.
+pub(crate) async fn bedrock_creds_missing(test_mode: bool) -> Result<bool, Fallback> {
+    Ok(match load_bedrock_creds(test_mode).await? {
+        CredsLookup::Missing => true,
+        CredsLookup::Present(c) => !c.set,
+    })
 }
 
 /// Read `bedrock.yml` dynamic setting and `Rails.application.credentials.bedrock_creds`
-/// the way `InstLLMHelper.client` + `Canvas::AwsCredentialProvider` read them.
-fn load_bedrock_creds() -> Result<CredsLookup, Fallback> {
-    let root = canvas_root();
-    let read = |name: &str| std::fs::read_to_string(format!("{root}/config/{name}")).ok();
-    let mut region = "us-west-2".to_string();
-    if let Some(ds) = read("dynamic_settings.yml") {
-        if ds.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("bedrock.yml")) {
-            // Parse dynamic_settings.yml to inspect bedrock.yml if present
-            if let Ok(docs) = yaml_rust2::YamlLoader::load_from_str(&ds) {
-                let env_name = std::env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
-                let raw_bedrock = docs
-                    .first()
-                    .and_then(|d| d[env_name.as_str()]["tree"]["private"]["bedrock.yml"].as_str())
-                    .or_else(|| docs.first().and_then(|d| d["development"]["tree"]["private"]["bedrock.yml"].as_str()));
-                if let Some(rb) = raw_bedrock {
-                    if let Ok(bdocs) = yaml_rust2::YamlLoader::load_from_str(rb) {
-                        if let Some(bd) = bdocs.first() {
-                            if !bd["vault_credential_path"].is_badvalue() && !bd["vault_credential_path"].is_null() {
-                                return Err(Fallback("discussion summary Vault credentials"));
-                            }
-                            if let Some(r) = bd["bedrock_region"].as_str() {
-                                region = r.to_string();
-                            }
-                        }
-                    }
-                }
-            }
-        }
+/// the way `InstLLMHelper.client` + `Canvas::AwsCredentialProvider` read them:
+/// Vault's AWS secret when `bedrock.yml` names a `vault_credential_path`.
+async fn load_bedrock_creds(test_mode: bool) -> Result<CredsLookup, Fallback> {
+    let raw = crate::dynamic_settings::find(None).tree("private")
+        .fetch(None, test_mode, "bedrock.yml", None).await
+        .map_err(crate::dynamic_settings::ConsulError::raised)?;
+    let settings = raised::yaml_json(&raised::yaml(raw.as_deref().unwrap_or("{}"))?)?;
+    let region = settings["bedrock_region"].as_str().unwrap_or("us-west-2").to_string();
+    if let Some(path) = settings["vault_credential_path"].as_str() {
+        let (key, secret, token) = crate::vault::aws_credentials(path, test_mode)?;
+        let set = key.as_deref().is_some_and(|k| !k.is_empty()) && secret.as_deref().is_some_and(|s| !s.is_empty());
+        return Ok(CredsLookup::Present(BedrockCreds {
+            access_key_id: key.unwrap_or_default(),
+            secret_access_key: secret.unwrap_or_default(),
+            session_token: token,
+            region,
+            set,
+        }));
     }
-    if std::path::Path::new(&format!("{root}/config/credentials.yml.enc")).exists() {
-        return Err(Fallback("discussion summary encrypted credentials"));
-    }
-    let creds_file = if std::env::var("RAILS_ENV").as_deref() == Ok("test") {
-        "credentials.test.yml"
-    } else {
-        "credentials.yml"
-    };
-    let Some(raw) = read(creds_file) else {
+    let Some(bc) = crate::vault::credential("bedrock_creds", test_mode)? else {
         return Ok(CredsLookup::Missing);
     };
-    let doc = raised::yaml_json(&raised::yaml(&raw)?)?;
-    let bc = &doc["bedrock_creds"];
-    if bc.is_null() {
-        return Ok(CredsLookup::Missing);
-    }
+    let has = |k: &str| bc.as_hash().is_some_and(|h| h.contains_key(&yaml_rust2::Yaml::String(k.into())));
+    let set = has("aws_access_key_id") && has("aws_secret_access_key");
     let access_key_id = bc["aws_access_key_id"].as_str().unwrap_or("").to_string();
     let secret_access_key = bc["aws_secret_access_key"].as_str().unwrap_or("").to_string();
     let session_token = bc["aws_security_token"].as_str().map(str::to_string);
-    Ok(CredsLookup::Present(BedrockCreds { access_key_id, secret_access_key, session_token, region }))
+    Ok(CredsLookup::Present(BedrockCreds { access_key_id, secret_access_key, session_token, region, set }))
 }
 
 // ============================================================================
@@ -601,8 +586,8 @@ async fn post_model(
     canvas_http::post_with_headers(&url, &req_headers, body_bytes).await
 }
 
-pub(crate) async fn embed_search_query(input: &str) -> Result<Value, Fallback> {
-    let CredsLookup::Present(creds) = load_bedrock_creds()? else {
+pub(crate) async fn embed_search_query(input: &str, test_mode: bool) -> Result<Value, Fallback> {
+    let CredsLookup::Present(creds) = load_bedrock_creds(test_mode).await? else {
         return Err(Fallback::UNAUTHORIZED);
     };
     let body = json!({"texts":[input], "input_type":"search_query"}).to_string();
@@ -808,7 +793,7 @@ async fn run_llm_step(
         // Resolve credentials before INCR. A credential provider the
         // server cannot use must not consume a limit twice on a retry.
         if !use_cedar {
-            creds = Some(load_bedrock_creds()?);
+            creds = Some(load_bedrock_creds(call.ctx.app.test_mode).await?);
         }
         for args in [&["INCR", key.as_str()][..], &["EXPIRE", key.as_str(), "86400"][..]] {
             if let Ok(Resp::Error(message)) | Err(message) = redis.cmd(args) {
@@ -833,7 +818,7 @@ async fn run_llm_step(
         return Ok(GenOutcome::Response(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE)));
     }
 
-    let creds = match if let Some(c) = creds { c } else { load_bedrock_creds()? } {
+    let creds = match if let Some(c) = creds { c } else { load_bedrock_creds(call.ctx.app.test_mode).await? } {
         CredsLookup::Missing => {
             decr(&mut redis_opt, &redis_key);
             capture_summary_error(call, "undefined method '[]' for nil").await?;
@@ -958,7 +943,7 @@ pub(super) async fn generate(call: &Call, topic_id: i64, course_id: i64, root_ac
     .await?;
     // Pre-check credentials readability before any write (when Cedar is off)
     if !use_cedar {
-        let _ = load_bedrock_creds()?;
+        let _ = load_bedrock_creds(call.ctx.app.test_mode).await?;
     }
 
     let user_input = call.params.get("userInput").map(str::to_string);
@@ -1048,6 +1033,11 @@ pub(super) async fn generate(call: &Call, topic_id: i64, course_id: i64, root_ac
     if !topic.summary_enabled.unwrap_or(false) {
         let now = call.ctx.clock.now_naive();
         ldb::enable_topic_summary(pool, topic_id, now).await?;
+        // The graded topic's sync save touches its assignment group and course.
+        if let Some(id) = canvas_db::graphql_discussions::find_topic(pool, topic_id).await?.and_then(|t| t.assignment_id) {
+            canvas_db::assignments_store::touch_assignment_group_of(pool, id, now).await?;
+            canvas_db::assignments_store::touch_course(pool, course_id, now).await?;
+        }
     }
 
     let current_count = summary_usage(call, &user_uuid, &raw_cfg).map_err(Fallback::after_write)?;

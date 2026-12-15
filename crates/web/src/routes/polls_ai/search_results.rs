@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 async fn embedding(e: &Env<'_>, version: i64, query: &str) -> Result<Value, Fallback> {
     match version {
-        2 => discussions::llm_summary::embed_search_query(query).await,
+        2 => discussions::llm_summary::embed_search_query(query, e.call.ctx.app.test_mode).await,
         1 => {
             let creds =
                 crate::inst_access::credentials_section("smart_search", e.call.ctx.app.test_mode);
