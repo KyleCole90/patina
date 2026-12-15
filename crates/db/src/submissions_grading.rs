@@ -3732,6 +3732,30 @@ pub async fn quiz_grade_guards(
     Ok(())
 }
 
+/// A new empty submission shares one TimeWithZone between created_at and updated_at.
+pub async fn version_empty_submission(
+    pool: &PgPool, before: &SubmissionFullRow, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    use canvas_core::yaml::RubyValue as R;
+    let mut attrs = before.loaded_ruby_entries(&[]);
+    for (key, value) in &mut attrs {
+        match key {
+            R::Str(k) if k == "created_at" => {
+                if let R::Object { ivars, .. } = value {
+                    for (_, field) in ivars {
+                        if let R::Anchor(_, inner) = field { *field = (**inner).clone(); }
+                    }
+                }
+                *value = R::Anchor(1, Box::new(value.clone()));
+            }
+            R::Str(k) if k == "updated_at" => *value = R::Alias(1),
+            _ => {}
+        }
+    }
+    insert_submission_version_and_index(pool, before, yaml::encode_ruby(&R::Hash(attrs)), now).await?;
+    Ok(())
+}
+
 /// The assignment submission save a classic quiz completion triggers
 /// (`update_assignment_submission`, `grade_submission!`, `update_if_pending`),
 /// through the same `Submission` callbacks as `grade_student`.
@@ -3757,26 +3781,7 @@ pub async fn save_quiz_submission_grade(
 
     let created = matches!(f.instance, QuizSubmissionInstance::Relink { created: true });
     if created {
-        // find_or_create_submission saved an empty submission before
-        // update_assignment_submission assigned the score. Only created_at
-        // and updated_at are times, and they share one TimeWithZone.
-        use canvas_core::yaml::RubyValue as R;
-        let mut attrs = before.loaded_ruby_entries(&[]);
-        for (key, value) in &mut attrs {
-            match key {
-                R::Str(k) if k == "created_at" => {
-                    if let R::Object { ivars, .. } = value {
-                        for (_, field) in ivars {
-                            if let R::Anchor(_, inner) = field { *field = (**inner).clone(); }
-                        }
-                    }
-                    *value = R::Anchor(1, Box::new(value.clone()));
-                }
-                R::Str(k) if k == "updated_at" => *value = R::Alias(1),
-                _ => {}
-            }
-        }
-        insert_submission_version_and_index(pool, &before, yaml::encode_ruby(&R::Hash(attrs)), now).await?;
+        version_empty_submission(pool, &before, now).await?;
     }
     let mut sub = before.clone();
     if f.kept_score.is_some() {

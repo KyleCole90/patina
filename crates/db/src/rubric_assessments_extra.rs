@@ -436,25 +436,24 @@ pub async fn upsert_assessment_request_stream_item(
         .fetch_one(pool)
         .await?
     };
-    let inst_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = $2)",
+    // StreamItem.generate replaces the recipient's instance on every send.
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = $2")
+        .bind(item_id)
+        .bind(assessor_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
+         VALUES ($1, $2, FALSE, NULL, $3, $4)",
     )
     .bind(item_id)
     .bind(assessor_id)
-    .fetch_one(pool)
+    .bind(ctx_type)
+    .bind(course_id)
+    .execute(&mut *tx)
     .await?;
-    if !inst_exists {
-        sqlx::query(
-            "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
-             VALUES ($1, $2, FALSE, NULL, $3, $4)",
-        )
-        .bind(item_id)
-        .bind(assessor_id)
-        .bind(ctx_type)
-        .bind(course_id)
-        .execute(pool)
-        .await?;
-    }
+    tx.commit().await?;
     sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
         .bind(assessor_id)
         .bind(now)

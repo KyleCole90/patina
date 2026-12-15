@@ -1007,7 +1007,7 @@ pub fn rubric_assessment_submission_reminder(
         "\nYou've been reminded to assess: {assignment_title}, {course_name}:\n\nYou can review the assessment and submit your entry here:\n{link}\n"
     );
     let sentence = format!("You've been reminded to assess {assignment_title}, {course_name}:");
-    let inner = format!("\n<p>{}</p>\n", html_escape(&sentence));
+    let inner = format!("\n<p>{}</p>\n\n", html_escape(&sentence));
     let footer = format!(
         "<a href=\"{}\">\n    Click here to review the assessment and submit your entry\n  </a>",
         html_escape(&link)
@@ -1052,7 +1052,7 @@ pub fn peer_review_invitation(
         "\nYou've been invited to peer review {reviewee}. Follow this link to review them: {link}.\n"
     );
     let inner = format!(
-        "\n<p>You've been invited to peer review {}. Follow the link below to review them!</p>\n",
+        "\nYou&#39;ve been invited to peer review {}. Follow the link below to review them!\n",
         html_escape(reviewee)
     );
     let footer = format!(
