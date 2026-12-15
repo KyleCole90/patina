@@ -35,8 +35,6 @@ pub enum GradeError {
     NotFound,
     /// A missing quiz attempt or completed score aborts Submission#save.
     NilMethod(&'static str),
-    /// Unported edge case -> caller maps to `Fallback(reason)`
-    Fallback(&'static str),
     Db(sqlx::Error),
 }
 
@@ -3427,8 +3425,7 @@ fn category_suppressed(settings_yaml: Option<&str>, category: &str) -> bool {
 }
 
 /// Pre-plans `Submission Graded` and `Submission Grade Changed` broadcasts for
-/// `grade_student_full` before any write, falling back only if a non-plain grade
-/// path, unsupported delivery channel, or course locale is hit.
+/// `grade_student_full` before any write, including course-specific policies.
 #[allow(clippy::too_many_arguments)]
 async fn plan_grade_notifications(
     pool: &PgPool,
@@ -3605,14 +3602,9 @@ async fn plan_grade_notifications(
             (GradeNotificationKind::GradeChanged, want_changed.then(|| notif_changed.as_ref()).flatten()),
         ] {
             let Some(notif) = maybe_notif else { continue };
-            let plan = match ns::plan_full(pool, notif, &recipients, true, false, true, false)
-            .await?
-            {
-                Ok(p) => p,
-                Err(why) => return Err(GradeError::Fallback(why)),
-            };
+            let plan = ns::plan_for(pool, notif, &recipients, &[course.id], Some(course.root_account_id), None, Some(now)).await?;
             let any = !(plan.deliveries.is_empty() && plan.summaries.is_empty());
-            if !plan.policies.is_empty() || any {
+            if !plan.channel_roots.is_empty() || !plan.policies.is_empty() || any {
                 planned_for_user.push(PlannedGradeNotif {
                     kind,
                     notification: notif.clone(),
@@ -4190,10 +4182,8 @@ pub async fn plan_posted_notifications(
                 recipients.push(obs);
             }
         }
-        let plan = ns::plan_full(pool, &notif, &recipients, true, false, true, false)
-            .await?
-            .map_err(GradeError::Fallback)?;
-        if plan.deliveries.is_empty() && plan.summaries.is_empty() && plan.policies.is_empty() {
+        let plan = ns::plan_for(pool, &notif, &recipients, &[course_id], Some(course.root_account_id), None, Some(now)).await?;
+        if plan.channel_roots.is_empty() && plan.deliveries.is_empty() && plan.summaries.is_empty() && plan.policies.is_empty() {
             continue;
         }
         out.push(GradeNotificationEvent {

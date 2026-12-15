@@ -9,7 +9,7 @@ pub(crate) mod home_html;
 mod html;
 mod invitation;
 mod misc;
-pub(crate) use misc::course_progress_evaluated;
+pub(crate) use misc::{course_progress_evaluated, save_fixed_syllabus};
 pub(super) mod roster_user;
 mod self_enroll;
 mod settings;

@@ -724,8 +724,6 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
                 data.insert("updateSubmissionGrade".into(), body);
                 return Ok(req.call.json(data_response(data)));
             }
-            // write-safety: `update_submission_score` returns `GradeError::Fallback` before committing any write
-            sgrading::GradeError::Fallback(reason) => return Err(Fallback::after_write(Fallback(reason))),
         }
     }
     crate::routes::submissions::enqueue_submission_save_jobs(pool, t.course_id, &[sid], now).await?;

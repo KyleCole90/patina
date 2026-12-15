@@ -48,7 +48,17 @@ pub(super) struct Run {
     id: i64,
     versions: Vec<(i64, String)>,
     pub current: Option<Attempt>,
-    broadcast: Option<(notify::Notification, notify::Plan, Vec<notify::Rendered>)>,
+    broadcast: Option<Broadcast>,
+}
+
+struct Broadcast {
+    notification: notify::Notification,
+    plan: notify::Plan,
+    rendered: Vec<notify::Rendered>,
+    course_id: i64,
+    course: String,
+    title: String,
+    link: String,
 }
 
 impl Question {
@@ -206,7 +216,8 @@ impl Run {
             && let Some(n) = notify::notification_by_name(pool, "Quiz Regrade Finished").await?
         {
             let teachers = db::regrade_teacher_ids(pool, quiz.context_id).await?;
-            let plan = notify::plan(pool, &n, &teachers).await?.map_err(Fallback)?;
+            let root = notify::course_root_account_id(pool, quiz.context_id).await?;
+            let plan = notify::plan_for(pool, &n, &teachers, &[quiz.context_id], Some(root), None, None).await?;
             let course = canvas_db::submissions_rows::course_name(pool, quiz.context_id)
                 .await?
                 .unwrap_or_default();
@@ -218,7 +229,9 @@ impl Run {
                 html_body: format!("<p>A regrade has finished for the quiz {}</p>", super::show_page::html_escape(title)),
                 url: Some(link.clone()), from_name: None, reply_to_name: None,
             }).collect();
-            Some((n, plan, rendered))
+            Some(Broadcast {
+                notification: n, plan, rendered, course_id: quiz.context_id, course, title: title.to_owned(), link,
+            })
         } else {
             None
         };
@@ -253,18 +266,22 @@ impl Run {
         now: NaiveDateTime,
     ) -> Result<(), Fallback> {
         db::finish_regrade_run(pool, run, now).await?;
-        if let Some((n, plan, rendered)) = self.broadcast {
-            notify::write(
-                pool,
-                &n,
-                &plan,
-                "Quizzes::QuizRegradeRun",
-                run,
-                Some(root),
-                &rendered,
-                now,
-            )
-            .await?;
+        if let Some(Broadcast { notification, plan, rendered, course_id, course, title, link }) = self.broadcast {
+            let shard = canvas_db::default_shard_id(pool).await?;
+            let mut summaries = Vec::with_capacity(plan.summaries.len());
+            for summary in &plan.summaries {
+                summaries.push(notify::SummaryText {
+                    subject: format!("Quiz Regraded: {title}, {course}"),
+                    url: Some(link.clone()),
+                    body: format!("\nA regrade has finished for your quiz {title}.\n"),
+                    send_at: crate::notifications::summary_send_at(summary, shard, now).map_err(Fallback::after_write)?,
+                });
+            }
+            let stream = notify::StreamCtx { context_type: "Course", context_id: course_id, short_name: &course };
+            notify::write_full(
+                pool, &notification, &plan, "Quizzes::QuizRegradeRun", run, Some(root), &rendered,
+                &summaries, &[], &stream, now,
+            ).await?;
         }
         Ok(())
     }

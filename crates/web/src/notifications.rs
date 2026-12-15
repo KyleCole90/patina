@@ -309,51 +309,6 @@ async fn load_topic_policy_facts(
     Ok(load_groups(pool, &scope).await?)
 }
 
-/// `String#titleize` for words that are lowercase, Capitalized or digits
-/// (where `underscore` and `humanize` change nothing but case).
-pub(crate) fn titleize(s: &str) -> Result<String, &'static str> {
-    let mut out = String::with_capacity(s.len());
-    for (i, word) in s.split(' ').enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        let mut cs = word.chars();
-        let ok = word.chars().all(|c| c.is_ascii_alphanumeric())
-            && cs.next().is_none_or(|_| cs.all(|c| !c.is_ascii_uppercase()));
-        if !ok {
-            return Err("notification: titleize");
-        }
-        let mut cs = word.chars();
-        if let Some(f) = cs.next() {
-            out.push(f.to_ascii_uppercase());
-            out.extend(cs.map(|c| c.to_ascii_lowercase()));
-        }
-    }
-    if s.ends_with(" id") || s == "id" {
-        return Err("notification: titleize");
-    }
-    Ok(out)
-}
-
-/// `html_to_text(html, base_url: ...)`: only for markup without links or
-/// images (where `base_url` changes nothing).
-fn html_text(html: &str) -> Result<String, &'static str> {
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("<a") || lower.contains("<img") || lower.contains("<iframe") {
-        return Err("notification: html_to_text links");
-    }
-    canvas_a11y::html_text::html_to_text(html).map_err(|_| "notification: html_to_text")
-}
-
-/// Which `create_message` branches a caller renders (see `notify_store::plan_full`).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PlanKinds {
-    pub summaries: bool,
-    pub dashboard: bool,
-    pub locales: bool,
-    pub registration: bool,
-}
-
 /// The plan for `name` to `users`, or `None` when Rails has no such notification
 /// (`by_name` finds nothing and the broadcast is a no-op).
 /// A root account under `suppress_notifications` (`create_message` returns early) is
@@ -364,27 +319,19 @@ pub(crate) async fn plan(
     users: &[i64],
     root_account_id: i64,
 ) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
-    plan_kinds(pool, name, users, root_account_id, PlanKinds::default()).await
+    let item = plan_context(pool, name, users, root_account_id, &[]).await?;
+    if item.as_ref().is_some_and(|(_, p)| !p.summaries.is_empty()) {
+        return Err(Fallback("notification: summary message"));
+    }
+    Ok(item)
 }
 
-/// [`plan`] for a caller that writes the summaries and dashboard items too.
-pub(crate) async fn plan_feed(
+pub(crate) async fn plan_context(
     pool: &canvas_db::PgPool,
     name: &str,
     users: &[i64],
     root_account_id: i64,
-) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
-    let kinds = PlanKinds { summaries: true, dashboard: true, ..PlanKinds::default() };
-    plan_kinds(pool, name, users, root_account_id, kinds).await
-}
-
-/// [`plan`] for a caller that renders the given `kinds` of message.
-pub(crate) async fn plan_kinds(
-    pool: &canvas_db::PgPool,
-    name: &str,
-    users: &[i64],
-    root_account_id: i64,
-    kinds: PlanKinds,
+    courses: &[i64],
 ) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
     let Some(n) = ns::notification_by_name(pool, name).await? else {
         return Ok(None);
@@ -392,11 +339,8 @@ pub(crate) async fn plan_kinds(
     if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
         return Ok(None);
     }
-    let PlanKinds { summaries, dashboard, locales, registration } = kinds;
-    match ns::plan_full(pool, &n, users, summaries, dashboard, locales, registration).await? {
-        Ok(p) => Ok(Some((n, p))),
-        Err(why) => Err(crate::api::Fallback(why)),
-    }
+    let p = ns::plan_for(pool, &n, users, courses, Some(root_account_id), None, None).await?;
+    Ok(Some((n, p)))
 }
 
 /// Whether `flag` is on for root account `root_account_id`.
@@ -458,42 +402,6 @@ pub(crate) async fn outgoing_email_default_name(
         }
     }
     Ok("Instructure Canvas".to_string())
-}
-
-/// The page a wiki page message is about.
-pub(crate) struct WikiPageMsg<'a> {
-    pub course_id: i64,
-    pub course_name: &'a str,
-    pub url: &'a str,
-    pub title: &'a str,
-    pub body: Option<&'a str>,
-}
-
-/// `updated_wiki_page.email.erb` and `.email.html.erb` for a recipient the page
-/// is available to (`available_for?`; the caller checks).
-pub(crate) fn updated_wiki_page(base: &str, p: &WikiPageMsg) -> Result<Rendered, &'static str> {
-    let link = format!("{base}/courses/{}/pages/{}", p.course_id, p.url);
-    let title = titleize(p.title)?;
-    let text = html_text(p.body.unwrap_or(""))?;
-    let body = format!(
-        "\nThe page {name} has been updated.\n\n{title}\n\n  {text}\n\nYou can review it here: {link}\n",
-        name = p.course_name
-    );
-    let inner = format!(
-        "\n<p>The page {name} has been updated.</p>\n\n<p><strong>{title}</strong></p>\n\n  <p>{text}</p>\n",
-        name = html_escape(p.course_name),
-        title = html_escape(&title),
-        text = html_escape(&text),
-    );
-    let footer = format!("<a href=\"{}\">\n    Click here to review it\n  </a>", html_escape(&link));
-    Ok(Rendered {
-        subject: format!("Updated Page: {title}, {}", p.course_name),
-        body: with_footer(base, &body),
-        html_body: layout(base, &inner, Some(&footer)),
-        url: Some(link),
-        from_name: Some(p.course_name.to_string()),
-        reply_to_name: None,
-    })
 }
 
 /// ActiveSupport's `Array#to_sentence` in English.
@@ -848,13 +756,12 @@ pub(crate) async fn plan_context_announcement(
     }))
 }
 
-/// Validates before writes that `html_to_simple_html` and `html_to_text` can render `html`
-/// without diverging from Ruby (no relative links/images that `html_to_text` needs `base_url` for,
-/// and markup supported by `canvas_a11y`).
+/// Reject an over-depth template before committing its source content.
 fn validate_simple_html(html: &str, announcement_tags: bool) -> Result<(), crate::api::Fallback> {
-    html_text(html).map_err(crate::api::Fallback)?;
+    canvas_a11y::html_text::message_text(html, "http://localhost")
+        .map_err(|_| Fallback::raised("SystemStackError", "stack level too deep".into()))?;
     canvas_a11y::sanitize::html_to_simple_html(html, announcement_tags, "http://localhost")
-        .map_err(|_| crate::api::Fallback("notification: html_to_simple_html"))?;
+        .map_err(crate::user_content::gumbo_limit)?;
     Ok(())
 }
 
@@ -900,7 +807,7 @@ fn new_announcement(
     replyable: bool,
 ) -> Rendered {
     let link = format!("{base}/{context_path}/announcements/{topic_id}");
-    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let text = canvas_a11y::html_text::message_text(message, base).unwrap_or_default();
     let simple = canvas_a11y::sanitize::html_to_simple_html(message, true, base).unwrap_or_default();
     let body = format!("{text}\n\n\n{link}\n");
     let inner = if replyable {
@@ -932,7 +839,7 @@ fn announcement_created_by_you(
     message: &str,
 ) -> Rendered {
     let link = format!("{base}/{context_path}/announcements/{topic_id}");
-    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let text = canvas_a11y::html_text::message_text(message, base).unwrap_or_default();
     let simple = canvas_a11y::sanitize::html_to_simple_html(message, true, base).unwrap_or_default();
     let body = format!("\nYou created this Announcement:\n\n{text}\n\n\n{link}\n");
     let inner = format!("\nYou created this Announcement:\n\n{simple}\n\n");
@@ -1418,11 +1325,12 @@ pub(crate) async fn plan_entry_mentioning(
         }
     }
     let mut items = Vec::new();
-    if let Some(p) = plan_feed(pool, ENTRY_NOTIFICATIONS[0], &subscribers, f.root_account_id).await? {
+    let course = (f.context_type == "Course").then_some(f.context_id);
+    if let Some(p) = plan_context(pool, ENTRY_NOTIFICATIONS[0], &subscribers, f.root_account_id, course.as_slice()).await? {
         items.push(p);
     }
     if let Some(owner) = f.topic_user_id.filter(|_| f.is_announcement) {
-        if let Some(p) = plan_feed(pool, ENTRY_NOTIFICATIONS[1], &[owner], f.root_account_id).await? {
+        if let Some(p) = plan_context(pool, ENTRY_NOTIFICATIONS[1], &[owner], f.root_account_id, course.as_slice()).await? {
             items.push(p);
         }
     }
@@ -1518,7 +1426,7 @@ impl EntryBroadcast {
             };
             let body = format!(
                 "\n{}\n",
-                truncate_text(&canvas_a11y::html_text::html_to_text(&self.message).unwrap_or_default(), 200)
+                truncate_text(&canvas_a11y::html_text::message_text(&self.message, base).unwrap_or_default(), 200)
             );
             let mut summaries = Vec::with_capacity(p.summaries.len());
             for s in &p.summaries {
@@ -1601,10 +1509,9 @@ pub(crate) async fn plan_mentions(
     }
     let mut plans = Vec::new();
     for &uid in m.mentioned.iter().filter(|u| **u != f.author) {
-        match ns::plan_full(pool, &n, &[uid], true, true, false, false).await? {
-            Ok(p) => plans.push((uid, p)),
-            Err(why) => return Err(crate::api::Fallback(why)),
-        }
+        let course = (f.context_type == "Course").then_some(f.context_id);
+        let plan = ns::plan_for(pool, &n, &[uid], course.as_slice(), Some(f.root_account_id), None, None).await?;
+        plans.push((uid, plan));
     }
     let sends = plans.iter().any(|(_, p)| !p.deliveries.is_empty() || !p.summaries.is_empty() || !p.dashboard.is_empty());
     let mut avatar_enabled = false;
@@ -1681,7 +1588,7 @@ impl MentionBroadcast {
             short_name: &self.context_short_name,
         };
         for (uid, p) in &self.plans {
-            if p.policies.is_empty() && p.deliveries.is_empty() && p.summaries.is_empty() && p.dashboard.is_empty() {
+            if p.channel_roots.is_empty() && p.policies.is_empty() && p.deliveries.is_empty() && p.summaries.is_empty() && p.dashboard.is_empty() {
                 continue;
             }
             let Some(&(mention_id, _)) = mentions.iter().find(|(_, u)| u == uid) else {
@@ -1701,7 +1608,7 @@ impl MentionBroadcast {
                     url: r.url.clone(),
                     body: format!(
                         "\n{}\n",
-                        truncate_text(&canvas_a11y::html_text::html_to_text(&message).unwrap_or_default(), 200)
+                        truncate_text(&canvas_a11y::html_text::message_text(&message, base).unwrap_or_default(), 200)
                     ),
                     send_at: summary_send_at(s, shard_id, now)?,
                 });
@@ -1733,7 +1640,7 @@ impl MentionBroadcast {
 /// block shows the recipient.
 fn discussion_mention(base: &str, link: &str, m: &MentionBroadcast, recipient: i64, message: &str) -> Rendered {
     let intro = format!("{} mentioned you in {}, {}", m.author_short_name, m.title, m.context_name);
-    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let text = canvas_a11y::html_text::message_text(message, base).unwrap_or_default();
     let simple = canvas_a11y::sanitize::html_to_simple_html(message, false, base).unwrap_or_default();
     let body = format!(
         "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}. When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.\n"
@@ -1789,7 +1696,7 @@ fn author_block(base: &str, avatar_enabled: bool, author_name: &str, avatar_url:
 /// (`reply_to_disabled` unset in `outgoing_mail.yml`).
 fn new_discussion_entry(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
     let intro = format!("{} replied to {}, {}", e.author_name, e.title, e.context_name);
-    let text = canvas_a11y::html_text::html_to_text(&e.message).unwrap_or_default();
+    let text = canvas_a11y::html_text::message_text(&e.message, base).unwrap_or_default();
     let simple = canvas_a11y::sanitize::html_to_simple_html(&e.message, false, base).unwrap_or_default();
     let body = format!(
         "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}. When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.\n\n"
@@ -1823,7 +1730,7 @@ fn announcement_reply(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
         "{} posted a new comment on the announcement: {} for {}",
         e.author_name, e.title, e.context_name
     );
-    let text = canvas_a11y::html_text::html_to_text(&e.message).unwrap_or_default();
+    let text = canvas_a11y::html_text::message_text(&e.message, base).unwrap_or_default();
     let simple = canvas_a11y::sanitize::html_to_simple_html(&e.message, false, base).unwrap_or_default();
     let body = format!(
         "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}.When allowed, if you need to include an attachment, please log in to Canvas and reply to the announcement.\n"
@@ -2089,7 +1996,7 @@ impl TopicBroadcast {
 /// without an attachment.
 fn new_discussion_topic(base: &str, context_path: &str, course_name: &str, topic_id: i64, title: &str, message: &str) -> Rendered {
     let link = format!("{base}/{context_path}/discussion_topics/{topic_id}");
-    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let text = canvas_a11y::html_text::message_text(message, base).unwrap_or_default();
     let simple = canvas_a11y::sanitize::html_to_simple_html(message, false, base).unwrap_or_default();
     let body = format!(
         "\nA new discussion has been started that may be interesting to you:\n\n{title}\n\n  {text}\n\n\nJoin the conversation here:\n{link}\n"
@@ -2268,11 +2175,7 @@ async fn plan_assignment_to(
     root_account_id: i64,
     users: &[i64],
 ) -> Result<AssignmentBroadcast, crate::api::Fallback> {
-    use crate::api::Fallback;
-    let plan = match ns::plan_full(pool, &n, users, true, true, true, false).await? {
-        Ok(p) => p,
-        Err(why) => return Err(Fallback(why)),
-    };
+    let plan = ns::plan_for(pool, &n, users, &[course_id], Some(root_account_id), None, None).await?;
     let (course_locale, acct_locale) = ns::course_default_locale(pool, course_id).await?;
     let (course_name, course_code) = ns::course_names(pool, course_id).await?;
     Ok(AssignmentBroadcast {
@@ -2337,7 +2240,7 @@ impl AssignmentBroadcast {
         now: chrono::NaiveDateTime,
     ) -> Result<(), crate::api::Fallback> {
         let p = &self.plan;
-        if p.policies.is_empty() && p.deliveries.is_empty() && p.summaries.is_empty() && p.dashboard.is_empty() {
+        if p.channel_roots.is_empty() && p.policies.is_empty() && p.deliveries.is_empty() && p.summaries.is_empty() && p.dashboard.is_empty() {
             return Ok(());
         }
         let mut users: Vec<i64> = p.deliveries.iter().map(|d| d.user_id).chain(p.summaries.iter().map(|s| s.user_id)).collect();
@@ -2345,7 +2248,7 @@ impl AssignmentBroadcast {
         users.sort_unstable();
         users.dedup();
         let zones = Zones::load(pool, &users, self.root_account_id).await?;
-        type RenderKey = (String, String, Option<chrono::NaiveDateTime>, bool);
+        type RenderKey = (String, String, String, Option<chrono::NaiveDateTime>, bool);
         let mut renders: std::collections::HashMap<RenderKey, (Rendered, String, String)> = std::collections::HashMap::new();
         let override_title = self.override_asset.as_ref().map(|o| o.1.as_str());
         // without an asset `context`, `from_name` is the account's default
@@ -2362,11 +2265,12 @@ impl AssignmentBroadcast {
             );
             let due_at = self.due_by_user.get(&user_id).copied().unwrap_or(a.due_at);
             let multiple = self.multiple_dates.contains(&user_id);
+            let course_name = p.nicknames.get(&user_id).unwrap_or(&self.course_name);
             renders
-                .entry((zone.iana.clone(), locale.to_string(), due_at, multiple))
+                .entry((course_name.clone(), zone.iana.clone(), locale.to_string(), due_at, multiple))
                 .or_insert_with(|| {
                     let a = AssignmentMsg { course_id: a.course_id, assignment_id: a.assignment_id, title: a.title.clone(), due_at };
-                    let mut out = assignment_message(base, self.note, &self.course_name, &a, multiple, override_title, zone, locale, now);
+                    let mut out = assignment_message(base, self.note, course_name, &a, multiple, override_title, zone, locale, now);
                     if let Some(name) = &default_from {
                         out.0.from_name = Some(name.clone());
                     }
@@ -2771,7 +2675,7 @@ pub(crate) async fn send_grade_notification(
     now: chrono::NaiveDateTime,
 ) -> Result<(), crate::api::Fallback> {
     let pool = app.db.default_pool();
-    if ev.plan.policies.is_empty() && ev.plan.deliveries.is_empty() && ev.plan.summaries.is_empty() {
+    if ev.plan.channel_roots.is_empty() && ev.plan.policies.is_empty() && ev.plan.deliveries.is_empty() && ev.plan.summaries.is_empty() {
         return Ok(());
     }
     // Rails passes `[submission.user] + observers` as `User` records (no `User.where(id:)` heap
@@ -2888,7 +2792,7 @@ pub(crate) async fn send_grade_notification(
     }
 
     let (course_locale, account_locale) = ns::course_default_locale(pool, ev.course_id).await?;
-    let render_for = |uid: i64| {
+    let render_for = |uid: i64, slack: bool| {
         let locale = infer_course_locale(
             course_locale.as_deref(),
             p.user_locales.get(&uid).map(String::as_str),
@@ -2905,12 +2809,22 @@ pub(crate) async fn send_grade_notification(
             zones.of(uid),
             now,
             locale,
+            slack,
         )
     };
-    let email: Vec<Rendered> = p.deliveries.iter().map(|d| render_for(d.user_id).0).collect();
+    let email: Vec<Rendered> = p.deliveries.iter().map(|d| {
+        let slack = p.paths.get(&d.channel_id).is_some_and(|v| v == "slack");
+        let mut message = render_for(d.user_id, slack).0;
+        // Message#infer_from_name uses the recipient's nickname. The
+        // submission template reads the assignment's original course name.
+        if let Some(name) = p.nicknames.get(&d.user_id) {
+            message.from_name = Some(name.clone());
+        }
+        message
+    }).collect();
     let mut summaries = Vec::with_capacity(p.summaries.len());
     for s in &p.summaries {
-        let (_, subject, body, url) = render_for(s.user_id);
+        let (_, subject, body, url) = render_for(s.user_id, false);
         summaries.push(ns::SummaryText {
             subject,
             url: Some(url),
@@ -2951,6 +2865,7 @@ fn render_grade_notification_message(
     zone: &CalTz,
     now: chrono::NaiveDateTime,
     locale: &str,
+    slack: bool,
 ) -> (Rendered, String, String, String) {
     use canvas_db::module_events::GradeNotificationKind::{Graded, GradeChanged, Posted};
 
@@ -3118,6 +3033,37 @@ fn render_grade_notification_message(
             ev.course_id, ev.assignment_id, ev.student_id
         )
     };
+    if slack {
+        let mut body = match ev.kind {
+            Graded if send_name => intro("sms"),
+            Graded => translate("sms", "sms_body", "%{assignment} has been graded."),
+            GradeChanged => format!("  {}\n\n{}", translate("sms", "body_sms", "Your grade for %{title} in %{context} just changed."), graded("sms")),
+            Posted => translate("sms", "body", "Your instructor has released grade changes and new comments for %{title}, %{course}."),
+        };
+        body.push('\n');
+        if ev.kind == Posted && ev.graded_at.is_some() {
+            body.push_str(&format!("\n  {}\n", graded("sms")));
+        }
+        if ev.score.is_some() {
+            if let Some(score) = score_line("sms") {
+                body.push_str(&format!("    {score}\n"));
+            }
+        }
+        match ev.kind {
+            Graded => body.push('\n'),
+            GradeChanged => body.push_str(&format!("{}\n\nMore info at {}\n", pending("sms"), base.split_once("://").map_or(base, |(_, host)| host))),
+            Posted => body.push_str(&format!("\nMore info at {summary_url}.\n")),
+        }
+        let r = Rendered {
+            subject: crate::i18n::t(locale, "message.default_subject", "Canvas Alert", &[]),
+            body,
+            html_body: String::new(),
+            url: (ev.kind == Posted).then(|| summary_url.clone()),
+            from_name: Some(ev.course_name.clone()),
+            reply_to_name: None,
+        };
+        return (r, subject("summary"), summary, summary_url);
+    }
     let r = Rendered {
         subject: subject("email.html"),
         body: with_footer_loc(base, locale, &body),
@@ -3476,8 +3422,7 @@ pub(crate) async fn send_instructor_notice(
         None=>canvas_db::courses_rows::course_by_id(pool,asg.context_id).await?.ok_or(Fallback::AFTER_WRITE)?.root_account_id,
     };
     if suppressed(pool,root,notice.category.as_deref().unwrap_or("")).await? { return Ok(()); }
-    let plan=ns::plan_full(pool,notice,recipients,true,true,true,false).await?
-        .map_err(Fallback::after_write)?;
+    let plan = ns::plan_for(pool, notice, recipients, &[asg.context_id], Some(root), None, Some(now)).await?;
     let course_id = asg.context_id;
     let (course_name, course_code) = ns::course_names(pool, course_id).await?;
     let anonymous = crate::routes::speedgrader::common::anonymize_students(pool, &asg).await?;

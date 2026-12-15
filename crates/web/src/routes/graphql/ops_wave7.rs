@@ -2033,6 +2033,7 @@ pub(crate) enum StreamTimes<'a> {
     /// An assignment saved its linked topic and touched different fields
     /// before serialization. Timestamps use the loaded record's zone.
     Assignment { edited: bool },
+    Accessibility(&'a crate::routes::calendar::tz::CalTz),
     Fresh(&'a crate::routes::calendar::tz::CalTz),
 }
 
@@ -2052,7 +2053,7 @@ impl TimeWriter<'_> {
             let _ = writeln!(out, "{indent}{key}: ");
             return;
         };
-        if let StreamTimes::Fresh(zone) = self.style {
+        if let StreamTimes::Fresh(zone) | StreamTimes::Accessibility(zone) = self.style {
             let utc = dt.format("%Y-%m-%d %H:%M:%S%.9f Z");
             let _ = writeln!(out, "{indent}{key}: !ruby/object:ActiveSupport::TimeWithZone");
             match (indent, key, self.shared_stamp) {
@@ -2183,6 +2184,11 @@ pub(crate) fn build_topic_stream_item_yaml_keyed(
         "old_assignment_id", "lock_at", "delayed_post_at", "unlock_at", "edited_at",
     ];
     let leading = match (times, update) {
+        (StreamTimes::Accessibility(_), _) => vec![
+            "message", "workflow_state", "reply_to_entry_required_count", "context_type", "title",
+            "context_code", "discussion_type", "assignment_id", "old_assignment_id", "lock_at",
+            "delayed_post_at", "unlock_at", "edited_at",
+        ],
         (StreamTimes::Assignment { edited: true }, _) => ASSIGNMENT.to_vec(),
         (StreamTimes::Assignment { edited: false }, _) => ASSIGNMENT[..6].to_vec(),
         (_, Some(params)) if !topic.is_announcement() && topic.assignment_id.is_some()

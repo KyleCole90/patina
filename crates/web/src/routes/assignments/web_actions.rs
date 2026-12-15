@@ -346,7 +346,6 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "assignment": Value::Object(json) })));
     }
     let notifications = canvas_db::submissions_grading::plan_posted_notifications(pool, asg_id, course_id, now).await.map_err(|e| match e {
-        canvas_db::submissions_grading::GradeError::Fallback(r) => Fallback(r),
         canvas_db::submissions_grading::GradeError::NilMethod(method) => Fallback::nil_method(method),
         canvas_db::submissions_grading::GradeError::Db(e) => crate::api::raised::db_err(e),
         canvas_db::submissions_grading::GradeError::NotFound => Fallback::NOT_FOUND,

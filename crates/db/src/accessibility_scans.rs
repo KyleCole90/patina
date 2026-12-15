@@ -533,20 +533,23 @@ pub async fn update_discussion_topic_message(
     Ok(())
 }
 
-pub async fn update_course_syllabus(
+/// A graded discussion save syncs the description and touches the assignment group.
+pub async fn sync_graded_topic(
     tx: &mut sqlx::Transaction<'_, Postgres>,
-    course_id: i64,
-    syllabus_body: &str,
+    assignment_id: i64,
+    html: &str,
+    yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE public.courses SET syllabus_body = $1, syllabus_updated_at = $2, updated_at = $2 WHERE id = $3",
-    )
-    .bind(syllabus_body)
-    .bind(now)
-    .bind(course_id)
-    .execute(&mut **tx)
-    .await?;
+    let group_id = sqlx::query_scalar::<_, Option<i64>>(
+        "UPDATE public.assignments SET description = $1, updated_at = $2
+         WHERE id = $3 AND description IS DISTINCT FROM $1 RETURNING assignment_group_id",
+    ).bind(html).bind(now).bind(assignment_id).fetch_optional(&mut **tx).await?;
+    if let Some(group) = group_id {
+        sqlx::query("UPDATE public.assignment_groups SET updated_at = $1 WHERE id = $2")
+            .bind(now).bind(group).execute(&mut **tx).await?;
+        crate::assignment_versions::insert_version(tx, assignment_id, yaml, now).await?;
+    }
     Ok(())
 }
 

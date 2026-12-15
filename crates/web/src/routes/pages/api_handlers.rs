@@ -1549,8 +1549,7 @@ struct WikiAudience {
 impl WikiAudience {
     fn render(self, planned_title: &str, planned_url: &str, new_body: Option<&str>) -> Result<WikiBroadcast, Fallback> {
         let Self { n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students } = self;
-        // Render once for each audience. A renderer refusal goes back to
-        // Rails before commit, never after committing the page.
+        // Render once for each audience before committing the page.
         let mut cache = [None, None];
         let mut rendered = Vec::with_capacity(plan.deliveries.len());
         for delivery in &plan.deliveries {
@@ -1559,7 +1558,7 @@ impl WikiAudience {
             if slot.is_none() {
                 *slot = Some(crate::notifications_w21::updated_wiki_page_for_ctx(
                     &base, ctx_type, ctx_id, &ctx_name, planned_url, planned_title, new_body, available,
-                ).map_err(|reason| Fallback(reason))?);
+                )?);
             }
             rendered.push(slot.as_ref().expect("rendered for audience").clone());
         }
@@ -2372,7 +2371,7 @@ pub(crate) async fn accessibility_scan(
     let checked = if body_html.len() > MAX_A11Y_HTML_SIZE {
         Vec::new()
     } else {
-        match crate::routes::accessibility::check_scan_content(body_html)? {
+        match canvas_a11y::check_content(body_html) {
             Ok(c) => c,
             Err(u) => {
                 let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
@@ -2413,6 +2412,19 @@ pub(crate) async fn accessibility_scan(
                 tx.commit().await?;
                 return Ok(call.json(a11y_scan_json(&s, &page, &[]).map_err(Fallback::after_write)?));
             }
+        }
+        if let Some(report) = crate::routes::accessibility::path_error(pool, course.id, scan.id, &checked, now).await? {
+            let s = db::finish_page_a11y_scan(
+                &mut tx,
+                scan.id,
+                "failed",
+                0,
+                Some(&report),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(call.json(a11y_scan_json(&s, &page, &[]).map_err(Fallback::after_write)?));
         }
         for iss in &checked {
             let meta = json!({ "element": iss.element, "form": iss.form }).to_string();

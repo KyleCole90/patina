@@ -10,7 +10,7 @@ use canvas_policy::ids::{AccountId, RoleId};
 use chrono::NaiveDateTime;
 
 use crate::api::Fallback;
-use crate::notifications::{base_url, layout, outgoing_email_default_name, summary_send_at, suppressed, with_footer};
+use crate::notifications::{base_url, layout, outgoing_email_default_name, summary_send_at, with_footer};
 use crate::redirect::html_escape;
 
 /// The new admin, as the templates read it.
@@ -64,25 +64,6 @@ async fn membership_managers(
     Ok(users)
 }
 
-async fn plan_one(
-    pool: &canvas_db::PgPool,
-    root_account_id: i64,
-    name: &str,
-    users: &[i64],
-    registration: bool,
-) -> Result<Option<(Notification, Plan)>, Fallback> {
-    let Some(n) = ns::notification_by_name(pool, name).await? else {
-        return Ok(None);
-    };
-    if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
-        return Ok(None);
-    }
-    match ns::plan_full(pool, &n, users, !registration, false, false, registration).await? {
-        Ok(p) => Ok(Some((n, p))),
-        Err(why) => Err(Fallback(why)),
-    }
-}
-
 /// Plans what saving the row sends: `created` when it's a new row, `confirm`
 /// when the action then calls `account_user_notification!` or `_registration!`.
 #[allow(clippy::too_many_arguments)]
@@ -101,13 +82,13 @@ pub(super) async fn plan(
     let user = rdb::admin_notice_user(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let new_admin = if created {
         let to = membership_managers(perm, pool, account_id, Some((user_id, role.0))).await?;
-        plan_one(pool, root_account_id, "New Account User", &to, false).await?
+        crate::notifications::plan_context(pool, "New Account User", &to, root_account_id, &[]).await?
     } else {
         None
     };
     let confirm = if confirm {
         let name = if user.workflow_state == "registered" { "Account User Notification" } else { "Account User Registration" };
-        plan_one(pool, root_account_id, name, &[user_id], true).await?
+        crate::notifications::plan_context(pool, name, &[user_id], root_account_id, &[]).await?
     } else {
         None
     };

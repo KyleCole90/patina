@@ -149,7 +149,8 @@ pub(crate) async fn check_checkpoints_supported(pool: &canvas_db::PgPool, course
         && ns::course_available(pool, course_id).await?
     {
         let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
-        ns::plan_full(pool, &note, &users, true, true, true, false).await?.map_err(Fallback)?;
+        let root = ns::course_root_account_id(pool, course_id).await?;
+        ns::plan_for(pool, &note, &users, &[course_id], Some(root), None, None).await?;
     }
     Ok(())
 }

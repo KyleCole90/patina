@@ -118,17 +118,10 @@ impl EnrollmentBroadcast {
                     if crate::notifications::suppressed(pool, save.root_account_id, n.category.as_deref().unwrap_or("")).await? {
                         continue;
                     }
-                    // outside the Registration category the channel goes through
-                    // its notification policies (`immediate_policy?` is false for an
-                    // unregistered user), which this path doesn't model
-                    if n.category.as_deref() != Some("Registration") {
-                        return Err(Fallback("Enrollment Registration outside the Registration category"));
-                    }
                     let Some(cc) = rows::default_channel(pool, save.user_id).await? else { continue };
-                    let plan = Plan {
-                        deliveries: vec![ns::Delivery { user_id: save.user_id, channel_id: cc.id, to: cc.path }],
-                        ..Plan::default()
-                    };
+                    let plan = ns::plan_for(
+                        pool, &n, &[save.user_id], &[], None, Some(cc.id), Some(ctx.clock.now_naive()),
+                    ).await?;
                     self.items.push((note, n, plan));
                     continue;
                 }
@@ -136,8 +129,7 @@ impl EnrollmentBroadcast {
             if users.is_empty() {
                 continue;
             }
-            let opts = crate::notifications::PlanKinds { summaries: true, dashboard: false, locales: true, registration: true };
-            if let Some((n, plan)) = crate::notifications::plan_kinds(pool, note.name(), &users, save.root_account_id, opts).await? {
+            if let Some((n, plan)) = crate::notifications::plan_context(pool, note.name(), &users, save.root_account_id, &[]).await? {
                 self.items.push((note, n, plan));
             }
         }

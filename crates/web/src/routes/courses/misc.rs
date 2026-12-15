@@ -1287,6 +1287,43 @@ async fn user_progress_action(
     Ok(call.json(prog_json))
 }
 
+fn syllabus_settings(raw: Option<&str>, now: chrono::NaiveDateTime) -> Result<String, Fallback> {
+    // `update_syllabus_timestamp`: a `Time#to_s` string setting
+    let mut entries = super::settings::decode_settings_yaml(raw)?;
+    let stamp = YamlVal::Str(now.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+    match entries.iter_mut().find(|(k, _)| matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "syllabus_updated_at")) {
+        Some(e) => e.1 = stamp,
+        None => entries.push((YamlVal::Symbol("syllabus_updated_at".into()), stamp)),
+    }
+    Ok(yaml::encode(&YamlVal::Hash(entries)))
+}
+
+/// The accessibility fixer saves a Course through SyllabusResource. Its
+/// attribute order is the same as a syllabus restore.
+pub(crate) async fn save_fixed_syllabus(
+    conn: &mut canvas_db::PgConnection,
+    course_id: i64,
+    body: &str,
+    call: &Call,
+    versioning: bool,
+) -> Result<(), Fallback> {
+    let course = cdb::course_version_row(conn, course_id).await?;
+    if course.syllabus_body.as_deref() == Some(body) {
+        return Ok(());
+    }
+    let now = call.ctx.clock.now_naive();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let settings = syllabus_settings(course.settings.as_deref(), now)?;
+    let me = call.ctx.login.as_ref().expect("checked login").user.id;
+    cdb::update_course_syllabus_and_settings(conn, course_id, Some(body), &settings, now).await?;
+    if versioning {
+        super::writes::save_syllabus_versions_in(
+            conn, course_id, course.syllabus_body.as_deref(), me, super::writes::RESTORE_VERSION_LEADING, now, &zone,
+        ).await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
+
 /// `@context.save` after `restore_version` set `syllabus_body`: the
 /// `syllabus_updated_at` stamp, a new simply_versioned version, and the
 /// syllabus attachment associations.
@@ -1302,14 +1339,7 @@ async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Opt
     };
     let assoc = crate::user_content::plan_associations(&crate::user_content::Req::from(call), body, &owner, Some(me)).await?;
     let now = call.ctx.clock.now_naive();
-    // `update_syllabus_timestamp`: a `Time#to_s` string setting
-    let mut entries = super::settings::decode_settings_yaml(course.settings.as_deref())?;
-    let stamp = YamlVal::Str(now.format("%Y-%m-%d %H:%M:%S UTC").to_string());
-    match entries.iter_mut().find(|(k, _)| matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "syllabus_updated_at")) {
-        Some(e) => e.1 = stamp,
-        None => entries.push((YamlVal::Symbol("syllabus_updated_at".into()), stamp)),
-    }
-    let settings = yaml::encode(&YamlVal::Hash(entries));
+    let settings = syllabus_settings(course.settings.as_deref(), now)?;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     cdb::update_course_syllabus_and_settings(&mut tx, course.id, body, &settings, now).await?;
     super::writes::save_syllabus_versions_in(
@@ -1985,7 +2015,7 @@ async fn syllabus_a11y_scan_action(
     let checked = if body_html.len() > MAX_A11Y_HTML_SIZE {
         Ok(Vec::new())
     } else {
-        crate::routes::accessibility::check_scan_content(body_html)?
+        canvas_a11y::check_content(body_html)
     };
 
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
@@ -2033,6 +2063,21 @@ async fn syllabus_a11y_scan_action(
                     syllabus_a11y_scan_json(&s, &[]).map_err(crate::api::Fallback::after_write)?,
                 ));
             }
+        }
+        if let Some(report) = crate::routes::accessibility::path_error(pool, course.id, scan.id, &checked, now).await? {
+            let s = cdb::finish_syllabus_a11y_scan(
+                &mut tx,
+                scan.id,
+                "failed",
+                0,
+                Some(&report),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(call.json(
+                syllabus_a11y_scan_json(&s, &[]).map_err(crate::api::Fallback::after_write)?,
+            ));
         }
         for iss in &checked {
             let meta = json!({ "element": iss.element, "form": iss.form }).to_string();

@@ -800,7 +800,10 @@ async fn issues_update_action(call: Call, x: Extra) -> Outcome {
         "Page" => db::update_wiki_page_body(&mut tx, id, res.extra_id, c.course, &fixed_html, now).await?,
         "Assignment" => db::update_assignment_description(&mut tx, id, c.course, &fixed_html, now).await?,
         "DiscussionTopic" | "Announcement" => db::update_discussion_topic_message(&mut tx, id, c.course, &fixed_html, now).await?,
-        "Syllabus" => db::update_course_syllabus(&mut tx, c.course, &fixed_html, now).await?,
+        "Syllabus" => {
+            let versioning = c.env.feature_enabled(&c.account, "syllabus_versioning").await?;
+            crate::routes::courses::save_fixed_syllabus(&mut tx, c.course, &fixed_html, &call, versioning).await?;
+        }
         _ => {}
     }
     tx.commit().await?;

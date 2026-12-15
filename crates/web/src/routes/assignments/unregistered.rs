@@ -1110,7 +1110,7 @@ async fn accessibility_scan_action(
 
     let body_html = asg.description.as_deref().unwrap_or("");
     let checked = if body_html.len() <= MAX_A11Y_HTML_SIZE {
-        Some(crate::routes::accessibility::check_scan_content(body_html)?)
+        Some(canvas_a11y::check_content(body_html))
     } else {
         None
     };
@@ -1166,6 +1166,22 @@ async fn accessibility_scan_action(
                             .map_err(crate::api::Fallback::after_write)?,
                     ));
                 }
+            }
+            if let Some(report) = crate::routes::accessibility::path_error(pool, course.id, scan.id, &checked, now).await? {
+                let s = store::finish_assignment_a11y_scan(
+                    &mut tx,
+                    scan.id,
+                    "failed",
+                    0,
+                    Some(&report),
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(call.json(
+                    a11y_assignment_scan_json(&s, asg.id, &[])
+                        .map_err(crate::api::Fallback::after_write)?,
+                ));
             }
             for iss in &checked {
                 let meta = json!({ "element": iss.element, "form": iss.form }).to_string();

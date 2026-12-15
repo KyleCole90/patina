@@ -6,7 +6,8 @@ use canvas_db::notify_w21_rows as w21db;
 use chrono::NaiveDateTime;
 
 use crate::api::Fallback;
-use crate::notifications::{base_url, layout, plan, titleize};
+use crate::notifications::{base_url, layout, plan};
+use crate::inflector::titleize;
 
 fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -29,14 +30,6 @@ fn with_footer(base: &str, body: &str) -> String {
     )
 }
 
-fn html_text(html: &str) -> Result<String, &'static str> {
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("<a") || lower.contains("<img") || lower.contains("<iframe") {
-        return Err("notification: html_to_text links");
-    }
-    canvas_a11y::html_text::html_to_text(html).map_err(|_| "notification: html_to_text")
-}
-
 // ============================================================================
 // Updated Wiki Page (Course & Group, locks, modules, selective release)
 // ============================================================================
@@ -50,14 +43,15 @@ pub(crate) fn updated_wiki_page_for_ctx(
     title: &str,
     body: Option<&str>,
     available_for: bool,
-) -> Result<Rendered, &'static str> {
+) -> Result<Rendered, Fallback> {
     let seg = if context_type == "Group" { "groups" } else { "courses" };
     let link = format!("{base}/{seg}/{context_id}/pages/{url}");
-    let titled = titleize(title)?;
-    let title_plain = html_text(title)?;
-    let title_html = titleize(&title_plain)?;
+    let too_deep = |_| Fallback::raised("SystemStackError", "stack level too deep".into());
+    let titled = titleize(title);
+    let title_plain = canvas_a11y::html_text::calendar_text(title).map_err(too_deep)?;
+    let title_html = titleize(&title_plain);
     let content_text = if available_for {
-        html_text(body.unwrap_or(""))?
+        canvas_a11y::html_text::message_text(body.unwrap_or(""), base).map_err(too_deep)?
     } else {
         "Wiki page content is locked or not yet available".to_string()
     };

@@ -420,7 +420,7 @@ pub(crate) async fn accessibility_scan(
         && (acct_a11y || ga2);
 
     let body_html = topic.message.as_deref().unwrap_or("");
-    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE { None } else { Some(crate::routes::accessibility::check_scan_content(body_html)?) };
+    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE { None } else { Some(canvas_a11y::check_content(body_html)) };
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = ddb::upsert_announcement_a11y_scan(
         &mut tx,
@@ -466,6 +466,19 @@ pub(crate) async fn accessibility_scan(
                 tx.commit().await?;
                 return Ok(call.json(a11y_scan_json(&s, topic.id, &[]).map_err(Fallback::after_write)?));
             }
+        }
+        if let Some(report) = crate::routes::accessibility::path_error(pool, ctx.id(), scan.id, &checked, now).await? {
+            let s = ddb::finish_announcement_a11y_scan(
+                &mut tx,
+                scan.id,
+                "failed",
+                0,
+                Some(&report),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(call.json(a11y_scan_json(&s, topic.id, &[]).map_err(Fallback::after_write)?));
         }
         for iss in &checked {
             let meta = json!({ "element": iss.element, "form": iss.form }).to_string();
@@ -779,7 +792,7 @@ pub(crate) async fn topic_accessibility_scan(
         && (acct_a11y || ga2);
 
     let body_html = topic.message.as_deref().unwrap_or("");
-    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE { None } else { Some(crate::routes::accessibility::check_scan_content(body_html)?) };
+    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE { None } else { Some(canvas_a11y::check_content(body_html)) };
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = ddb::upsert_topic_a11y_scan(&mut tx, course_id, root_account_id, &topic, "in_progress", now).await?;
 
@@ -819,6 +832,22 @@ pub(crate) async fn topic_accessibility_scan(
                         .map_err(crate::api::Fallback::after_write)?,
                 ));
             }
+        }
+        if let Some(report) = crate::routes::accessibility::path_error(pool, course_id, scan.id, &checked, now).await? {
+            let s = ddb::finish_topic_a11y_scan(
+                &mut tx,
+                scan.id,
+                "failed",
+                0,
+                Some(&report),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(call.json(
+                a11y_scan_json_for(&s, topic.id, is_ann, &[])
+                    .map_err(crate::api::Fallback::after_write)?,
+            ));
         }
         for iss in &checked {
             let meta = json!({ "element": iss.element, "form": iss.form }).to_string();

@@ -1155,7 +1155,6 @@ pub(super) async fn enqueue_submission_save_jobs(
 
 pub(super) fn grade_fallback(e: GradeError) -> Fallback {
     match e {
-        GradeError::Fallback(reason) => Fallback(reason),
         GradeError::Db(e) => Fallback::from(e),
         GradeError::NotFound => Fallback::NOT_FOUND,
         GradeError::NilMethod(method) => Fallback::nil_method(method),

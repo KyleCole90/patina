@@ -38,20 +38,52 @@ pub fn html_to_text(html: &str) -> Result<String, Unsupported> {
     }
     let dom = Dom::parse_bounded(html)?;
     check(&dom, dom.body, false)?;
-    Ok(render(&dom))
+    Ok(render(&dom, None))
 }
 
 /// Calendar feeds also accept tables, forms and foreign markup. Walk the
 /// parsed fragment with the same HTML4 block and whitespace rules.
 pub fn calendar_text(html: &str) -> Result<String, Unsupported> {
     let dom = Dom::parse_bounded(&format!("<body>{html}"))?;
-    Ok(render(&dom))
+    Ok(render(&dom, None))
 }
 
-fn render(dom: &Dom) -> String {
+/// Message templates pass the dashboard URL to HtmlTextHelper so relative
+/// links survive outside the browser. Resolve attributes before rendering;
+/// the link text can itself be an absolute URL.
+pub fn message_text(html: &str, base: &str) -> Result<String, Unsupported> {
+    let dom = Dom::parse_bounded(&format!("<body>{html}"))?;
+    Ok(render(&dom, Some(base)))
+}
+
+fn message_url(base: Option<&str>, value: &str) -> String {
+    let Some(base) = base else { return value.to_owned() };
+    let scheme = value.split_once(':').is_some_and(|(s, _)| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    });
+    if scheme || !value.is_ascii() || value.bytes().any(|b| b.is_ascii_whitespace()) {
+        return value.to_owned();
+    }
+    if value.starts_with("//") {
+        return format!("{}:{value}", base.split(':').next().unwrap_or("https"));
+    }
+    let end = value.find(['?', '#']).unwrap_or(value.len());
+    let mut path = Vec::new();
+    for segment in value[..end].strip_prefix('/').unwrap_or(&value[..end]).split('/') {
+        match segment {
+            "." => (),
+            ".." => { path.pop(); }
+            _ => path.push(segment),
+        }
+    }
+    format!("{}/{}{}", base.trim_end_matches('/'), path.join("/"), &value[end..])
+}
+
+fn render(dom: &Dom, base: Option<&str>) -> String {
     let mut text = String::new();
     for &kid in &dom.node(dom.body).children {
-        text.push_str(&node_text(dom, kid, false));
+        text.push_str(&node_text(dom, kid, false, base));
     }
     normalize(&text)
 }
@@ -78,7 +110,7 @@ fn check(dom: &Dom, id: Id, in_inline_or_p: bool) -> Result<(), Unsupported> {
     Ok(())
 }
 
-fn node_text(dom: &Dom, id: Id, pre: bool) -> String {
+fn node_text(dom: &Dom, id: Id, pre: bool, base: Option<&str>) -> String {
     let el = match &dom.node(id).kind {
         Kind::Text(t) => return if pre { t.clone() } else { squash_space(t) },
         Kind::Comment(_) => return String::new(),
@@ -86,12 +118,12 @@ fn node_text(dom: &Dom, id: Id, pre: bool) -> String {
     };
     let name = el.name.as_str();
     let children = |pre: bool| -> String {
-        dom.node(id).children.iter().map(|&c| node_text(dom, c, pre)).collect()
+        dom.node(id).children.iter().map(|&c| node_text(dom, c, pre, base)).collect()
     };
     let text = match name {
         "link" | "script" => String::new(),
         "pre" => children(true),
-        "img" => match dom.attr(id, "src") {
+        "img" => match dom.attr(id, "src").map(|src| message_url(base, src)) {
             Some(src) => match dom.attr(id, "alt") {
                 Some(alt) => format!("[{alt}] ({src})"),
                 None => src.to_string(),
@@ -102,8 +134,8 @@ fn node_text(dom: &Dom, id: Id, pre: bool) -> String {
         _ => {
             let sub = children(pre);
             match name {
-                "a" => match dom.attr(id, "href") {
-                    Some(href) if href == sub => sub,
+                "a" => match dom.attr(id, "href").map(|href| message_url(base, href)) {
+                    Some(href) if base.is_none() && href == sub => sub,
                     Some(href) => format!("[{sub}] ({href})"),
                     None => sub,
                 },

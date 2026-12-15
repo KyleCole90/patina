@@ -10,18 +10,35 @@ pub(crate) fn check_raised(u: canvas_a11y::Unsupported) -> Fallback {
     Fallback::raised("SystemStackError", u.0.to_string())
 }
 
-/// `Accessibility::Issue#check_content` for a resource scan, before the
-/// scan is written. An issue whose node path overflows
-/// `accessibility_issues.node_path` (1024 chars) is refused: Rails rescues
-/// that insert into a failed scan with an error report and its backtrace.
-pub(crate) fn check_scan_content(
-    html: &str,
-) -> Result<Result<Vec<canvas_a11y::Issue>, canvas_a11y::Unsupported>, Fallback> {
-    let checked = canvas_a11y::check_content(html);
-    if checked.as_ref().is_ok_and(|c| c.iter().any(|i| i.path.chars().count() > 1024)) {
-        return Err(Fallback("a11y issue node_path over 1024 chars"));
+/// `ResourceScannerService#scan_resource` rescues the insert of a path
+/// exceeding the varchar limit. It has already removed rescannable issues
+/// and checked the course limit, but the bulk create rolls back as a unit.
+pub(crate) async fn path_error(
+    pool: &canvas_db::PgPool,
+    course: i64,
+    scan: i64,
+    issues: &[canvas_a11y::Issue],
+    now: NaiveDateTime,
+) -> Result<Option<String>, Fallback> {
+    use canvas_core::yaml::{self, Value as Y};
+    if !issues.iter().any(|i| i.path.chars().count() > 1024) {
+        return Ok(None);
     }
-    Ok(checked)
+    let (name, _) = canvas_db::notify_store::course_names(pool, course).await?;
+    let cause = "ERROR:  value too long for type character varying(1024)\n";
+    let message = format!("PG::StringDataRightTruncation: {cause} caused by {cause}");
+    let data = yaml::encode(&Y::Hash(vec![
+        (Y::Str("progress_id".into()), Y::Int(scan)),
+        (Y::Str("course_id".into()), Y::Int(course)),
+        (Y::Str("course_name".into()), Y::Str(name)),
+        (Y::Str("exception_message".into()), Y::Str(message.clone())),
+        (Y::Str("hostname".into()), Y::Str(api::error_report::hostname())),
+        (Y::Str("pid".into()), Y::Int(std::process::id().into())),
+    ]));
+    let id = canvas_db::auth_error_reports::insert_captured(
+        pool, "resource_accessibility_scan", &message, &api::error_report::unknown_email(), None, &data, now,
+    ).await?;
+    Ok(Some(id.to_string()))
 }
 
 /// What `ContentLoader` or `HtmlFixer` raises out of the action.
@@ -1038,20 +1055,14 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
         };
 
         let target = issue_resource(&issue)?;
-        if matches!(target, IssueResource::Syllabus(_))
-            && c.env.feature_enabled(&c.account, "syllabus_versioning").await?
-        {
-            return Err(Fallback("syllabus versioning"));
-        }
+        let version_syllabus = matches!(target, IssueResource::Syllabus(_))
+            && c.env.feature_enabled(&c.account, "syllabus_versioning").await?;
         let Some(res) = load_issue_resource(c.env.pool, target).await? else {
             return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
                 page_no_cache: true,
                 ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
             }));
         };
-        if matches!(target, IssueResource::DiscussionTopic(_)) && res.extra_id.is_some() {
-            return Err(Fallback("graded discussion topic fix"));
-        }
         if canvas_a11y::fix::fix_parse_overflows(res.html.as_deref().unwrap_or("")) {
             return Err(check_raised(canvas_a11y::STACK_TOO_DEEP));
         }
@@ -1080,6 +1091,32 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
         }
         let fixed_html = outcome.content.unwrap_or_default();
 
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
+        let graded = if let (IssueResource::DiscussionTopic(id), Some(aid)) = (target, res.extra_id) {
+            use crate::routes::discussions::{ResolvedContext, topic_stream};
+            let pool = c.env.pool;
+            let topic = canvas_db::graphql_discussions::find_topic(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+            let course = canvas_db::serializer_rows::courses(pool, &[c.course]).await?.pop().ok_or(Fallback::NOT_FOUND)?;
+            let ctx = ResolvedContext::Course(course);
+            let users = if topic.published() && topic.group_category_id.is_none() {
+                topic_stream::participants_with_visibility(pool, &ctx, &topic, now).await?
+            } else {
+                Vec::new()
+            };
+            let mut attrs = canvas_db::assignment_versions::load_attrs(pool, aid).await?;
+            attrs.set("description", canvas_core::yaml::Value::Str(fixed_html.clone()));
+            attrs.set("updated_at", canvas_db::assignment_versions::yaml_time(now));
+            let yaml = attrs.version_yaml(&[
+                "title", "submission_types", "workflow_state", "description", "final_grader_id",
+                "grader_count", "grader_names_visible_to_final_grader", "grader_comments_visible_to_graders",
+                "graders_anonymous_to_graders", "group_category_id", "turnitin_enabled", "vericite_enabled",
+                "anonymous_grading", "moderated_grading", "lti_context_id", "peer_review_count", "peer_reviews",
+                "context_type", "points_possible",
+            ]);
+            Some((id, aid, ctx, users, yaml))
+        } else {
+            None
+        };
         let mut tx = c.env.pool.begin().await.map_err(crate::api::raised::db_err)?;
         match target {
             IssueResource::WikiPage(id) => {
@@ -1090,14 +1127,22 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
             }
             IssueResource::DiscussionTopic(id) => {
                 db::update_discussion_topic_message(&mut tx, id, c.course, &fixed_html, now).await?;
+                if let Some((_, aid, _, _, yaml)) = &graded {
+                    db::sync_graded_topic(&mut tx, *aid, &fixed_html, yaml, now).await?;
+                }
             }
             IssueResource::Syllabus(course_id) => {
-                db::update_course_syllabus(&mut tx, course_id, &fixed_html, now).await?;
+                super::courses::save_fixed_syllabus(&mut tx, course_id, &fixed_html, &call, version_syllabus).await?;
             }
         }
         db::update_issue_and_scan_count(&mut tx, issue.id, issue.accessibility_resource_scan_id, state, me, now)
             .await?;
         tx.commit().await?;
+        if let Some((id, _, ctx, users, _)) = graded {
+            super::discussions::topic_stream::upsert_topic_stream_item_as(
+                c.env.pool, &ctx, id, &users, now, super::graphql::StreamTimes::Accessibility(&zone), None,
+            ).await.map_err(Fallback::after_write)?;
+        }
     } else {
         let mut tx = c.env.pool.begin().await.map_err(crate::api::Fallback::after_write)?;
         db::update_issue_and_scan_count(&mut tx, issue.id, issue.accessibility_resource_scan_id, state, me, now)

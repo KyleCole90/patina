@@ -242,7 +242,6 @@ fn grade_error_to_outcome(call: &Call, err: GradeError) -> Outcome {
             json!({ "error": msg }),
         ))),
         GradeError::NotFound => Ok(call.error(ApiError::NotFound)),
-        GradeError::Fallback(r) => Err(Fallback(r)),
         GradeError::NilMethod(method) => {
             crate::after_write::note_team("quizzes");
             Err(Fallback::nil_method(method))
