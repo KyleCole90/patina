@@ -586,16 +586,12 @@ async fn clusters_action(call: Call) -> Outcome {
     };
     let slice = page.slice(&shards);
     let now = call.ctx.clock.now_naive();
-    let default_shard = canvas_db::default_shard_id(pool).await?;
-
     let mut out = Vec::with_capacity(slice.len());
     for s in slice {
-        if default_shard != 0 && s.id != default_shard {
-            return Err(Fallback("jobs2 clusters non-default shard"));
-        }
         let block_stranded = canvas_db::auth_admin_rows::shard_ids_block_stranded(pool, s.id).await?;
         let jobs_held = canvas_db::auth_admin_rows::shard_ids_jobs_held(pool, s.id).await?;
-        let domain = canvas_db::auth_admin_rows::first_active_account_domain(pool).await;
+        let mut tx = canvas_db::shards::read_on(pool, Some(s.id)).await.map_err(api::raised::db_err)?;
+        let domain = canvas_db::auth_admin_rows::first_active_account_domain(&mut tx).await;
         let host = domain.unwrap_or_else(|| {
             call.origin
                 .trim_start_matches("http://")
@@ -603,8 +599,9 @@ async fn clusters_action(call: Call) -> Outcome {
                 .to_string()
         });
         let counts =
-            canvas_db::auth_admin_rows::delayed_job_cluster_counts(pool, now, db::ON_HOLD_LOCKED_BY)
-                .await?;
+            canvas_db::auth_admin_rows::delayed_job_cluster_counts(&mut tx, now, db::ON_HOLD_LOCKED_BY)
+                .await.map_err(api::raised::db_err)?;
+        tx.commit().await.map_err(api::raised::db_err)?;
 
         out.push(json!({
             "id": s.id,
@@ -625,36 +622,35 @@ async fn clusters_action(call: Call) -> Outcome {
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
-async fn check_job_shard(call: &Call) -> Result<Option<Response>, Fallback> {
+async fn check_job_shard(call: &Call) -> Result<Result<Option<i64>, Response>, Fallback> {
     let Some(raw) = call.params.get("job_shard").filter(|s| !s.trim().is_empty()) else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let id = api::paginate::ruby_to_i(raw);
     let pool = call.ctx.app.db.default_pool();
     let Some(jobs) = db::job_shard(pool, id).await? else {
-        return Ok(Some(call.error(ApiError::NotFound)));
+        return Ok(Err(call.error(ApiError::NotFound)));
     };
     if jobs.is_some_and(|j| j != id) {
-        return Ok(Some(call.error(ApiError::Json(
+        return Ok(Err(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({ "message": "not a job shard" }),
         ))));
     }
-    if id != canvas_db::default_shard_id(pool).await? {
-        return Err(Fallback("jobs2 non-default job shard"));
-    }
-    Ok(None)
+    Ok(Ok(Some(id)))
 }
 
 async fn stuck_strands_action(call: Call) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
-    if let Some(res) = check_job_shard(&call).await? {
-        return Ok(res);
-    }
-    let pool = call.ctx.app.db.default_pool();
-    let rows = canvas_db::auth_admin_rows::stuck_strands(pool).await?;
+    let shard = match check_job_shard(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let mut tx = canvas_db::shards::read_on(call.ctx.app.db.default_pool(), shard).await.map_err(api::raised::db_err)?;
+    let rows = canvas_db::auth_admin_rows::stuck_strands(&mut tx).await.map_err(api::raised::db_err)?;
+    tx.commit().await.map_err(api::raised::db_err)?;
     let Some(page) = Page::from_params(&call.params, rows.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
@@ -671,11 +667,13 @@ async fn stuck_singletons_action(call: Call) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
-    if let Some(res) = check_job_shard(&call).await? {
-        return Ok(res);
-    }
-    let pool = call.ctx.app.db.default_pool();
-    let rows = canvas_db::auth_admin_rows::stuck_singletons(pool).await?;
+    let shard = match check_job_shard(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let mut tx = canvas_db::shards::read_on(call.ctx.app.db.default_pool(), shard).await.map_err(api::raised::db_err)?;
+    let rows = canvas_db::auth_admin_rows::stuck_singletons(&mut tx).await.map_err(api::raised::db_err)?;
+    tx.commit().await.map_err(api::raised::db_err)?;
     let Some(page) = Page::from_params(&call.params, rows.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };

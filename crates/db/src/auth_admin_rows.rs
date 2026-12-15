@@ -61,16 +61,14 @@ pub struct DjShardRow {
 
 pub async fn list_delayed_job_shards(pool: &PgPool) -> Result<Vec<DjShardRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, database_server_id
-         FROM switchman_shards
-         WHERE id IN (
-           SELECT DISTINCT COALESCE(
-             delayed_jobs_shard_id,
-             (SELECT id FROM switchman_shards WHERE \"default\" = true LIMIT 1)
+        r#"WITH configured AS (
+             SELECT DISTINCT delayed_jobs_shard_id AS id FROM public.switchman_shards
+             WHERE delayed_jobs_shard_id IS NOT NULL
            )
-           FROM switchman_shards
-         )
-         ORDER BY id ASC",
+           SELECT id, database_server_id FROM public.switchman_shards
+           WHERE id IN (SELECT id FROM configured)
+              OR ("default" AND NOT EXISTS (SELECT 1 FROM configured))
+           ORDER BY id"#,
     )
     .fetch_all(pool)
     .await
@@ -94,14 +92,19 @@ pub async fn shard_ids_jobs_held(pool: &PgPool, dj_shard_id: i64) -> Result<Vec<
     .await
 }
 
-pub async fn first_active_account_domain(pool: &PgPool) -> Option<String> {
+pub async fn first_active_account_domain(conn: &mut sqlx::PgConnection) -> Option<String> {
+    // Account domains are supplied by the hosted Canvas plugin.
+    if !sqlx::query_scalar::<_, bool>("SELECT to_regclass('account_domains') IS NOT NULL")
+        .fetch_one(&mut *conn).await.ok()? {
+        return None;
+    }
     sqlx::query_scalar(
         "SELECT ad.host FROM accounts a
          JOIN account_domains ad ON ad.account_id = a.id AND ad.workflow_state = 'active'
          WHERE a.parent_account_id IS NULL AND a.workflow_state = 'active'
          ORDER BY a.id ASC, ad.id ASC LIMIT 1",
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .ok()
     .flatten()
@@ -115,28 +118,27 @@ pub struct DjClusterCounts {
 }
 
 pub async fn delayed_job_cluster_counts(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     now: NaiveDateTime,
     on_hold_locked_by: &str,
 ) -> Result<DjClusterCounts, sqlx::Error> {
     let queued: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM delayed_jobs WHERE run_at <= $1 AND (locked_by IS NULL OR locked_by = $2)",
+        "SELECT COUNT(*) FROM delayed_jobs WHERE run_at <= now() AND (locked_by IS NULL OR locked_by = $1)",
     )
-    .bind(now)
     .bind(on_hold_locked_by)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     let running: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM delayed_jobs WHERE locked_at IS NOT NULL AND locked_by IS NOT NULL AND locked_by <> $1",
     )
     .bind(on_hold_locked_by)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     let future: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM delayed_jobs WHERE run_at > $1 AND locked_by IS NULL",
     )
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     let blocked: i64 = sqlx::query_scalar(
         "SELECT
@@ -144,12 +146,12 @@ pub async fn delayed_job_cluster_counts(
          + COALESCE((SELECT SUM(cnt) FROM (SELECT COUNT(id) AS cnt FROM delayed_jobs WHERE strand IS NULL AND singleton IS NOT NULL GROUP BY singleton HAVING NOT BOOL_OR(next_in_strand)) g), 0)::bigint
          + (SELECT COUNT(*) FROM delayed_jobs WHERE strand IS NULL AND singleton IS NULL AND next_in_strand = false)::bigint",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(DjClusterCounts { queued, running, future, blocked })
 }
 
-pub async fn stuck_strands(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
+pub async fn stuck_strands(conn: &mut sqlx::PgConnection) -> Result<Vec<(String, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT strand, COUNT(*)::bigint AS count
          FROM delayed_jobs
@@ -158,11 +160,11 @@ pub async fn stuck_strands(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Er
          HAVING NOT BOOL_OR(next_in_strand)
          ORDER BY strand ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
 }
 
-pub async fn stuck_singletons(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
+pub async fn stuck_singletons(conn: &mut sqlx::PgConnection) -> Result<Vec<(String, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT singleton, COUNT(*)::bigint AS count
          FROM delayed_jobs
@@ -171,7 +173,7 @@ pub async fn stuck_singletons(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx:
          HAVING NOT BOOL_OR(next_in_strand)
          ORDER BY singleton ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
 }
 

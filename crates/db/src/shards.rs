@@ -133,3 +133,38 @@ pub async fn default_shard_row(pool: &PgPool) -> Result<Option<ShardRow>, sqlx::
     .fetch_optional(pool)
     .await
 }
+
+/// Activate a schema for a read-only group of unqualified queries. Never
+/// inherit public tables on a missing shard, or leave search_path on a
+/// pooled connection after the request.
+pub async fn read_on(pool: &PgPool, id: Option<i64>) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
+    activate(&mut tx, id).await?;
+    Ok(tx)
+}
+
+/// SwitchmanInstJobs resolves the default shard's explicit destination
+/// first, then the first configured job shard, then the default itself.
+pub async fn job_transaction(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let id: Option<i64> = sqlx::query_scalar(
+        r#"SELECT delayed_jobs_shard_id FROM public.switchman_shards
+           WHERE delayed_jobs_shard_id IS NOT NULL
+           ORDER BY "default" DESC, delayed_jobs_shard_id LIMIT 1"#,
+    ).fetch_optional(&mut *tx).await?;
+    activate(&mut tx, id).await?;
+    Ok(tx)
+}
+
+async fn activate(conn: &mut sqlx::PgConnection, id: Option<i64>) -> Result<(), sqlx::Error> {
+    if let Some(id) = id {
+        let schema: String = sqlx::query_scalar(
+            r#"SELECT quote_ident(n.nspname) FROM public.switchman_shards s
+               JOIN pg_namespace n ON n.nspname = CASE WHEN s."default" THEN 'public' ELSE s.name END
+               WHERE s.id=$1"#,
+        ).bind(id).fetch_one(&mut *conn).await?;
+        sqlx::query("SELECT set_config('search_path', $1, true)").bind(schema).execute(&mut *conn).await?;
+    }
+    Ok(())
+}

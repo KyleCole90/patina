@@ -41,10 +41,11 @@ pub(super) async fn enqueue_at(pool: &canvas_db::PgPool, now: chrono::NaiveDateT
         shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
         ..RubyOptions::default()
     };
-    let mut conn = pool.acquire().await?;
+    let mut conn = canvas_db::shards::job_transaction(pool).await.map_err(Fallback::after_write)?;
     canvas_jobs::ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &opts, now)
         .await
         .map_err(Fallback::after_write)?;
+    conn.commit().await.map_err(Fallback::after_write)?;
     Ok(())
 }
 
