@@ -403,20 +403,7 @@ async fn viewer(
 ) -> Result<Response, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let client = Client {
-        url: config
-            .get("base_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("https://view-api.box.com/1")
-            .into(),
-        authorization: format!(
-            "Token {}",
-            config
-                .get("api_key")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-        ),
-    };
+    let client = client_for(&config);
     let mut perm = super::FilePerm::load(call, Default::default()).await?;
     let site = AccountId(crate::site_admin::id(&call.ctx).await?);
     let launch = perm
@@ -569,4 +556,73 @@ async fn viewer(
         "{}/sessions/{id}/view?theme=dark",
         client.url
     )))
+}
+
+
+fn client_for(config: &canvas_core::yaml::Value) -> Client {
+    Client {
+        url: config
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://view-api.box.com/1")
+            .into(),
+        authorization: format!(
+            "Token {}",
+            config
+                .get("api_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+        ),
+    }
+}
+
+/// AbstractAssignment#start_canvadocs_render runs after saving a changed
+/// annotatable_attachment_id. Failed conversions are retried by Attachment.
+pub(crate) async fn render_annotation(call: &Call, id: i64) -> Result<(), Fallback> {
+    use canvas_jobs::{queue, ruby::{self, PerformableMethod, RubyJob, RubyValue, Sender}};
+    let pool = call.ctx.app.db.default_pool();
+    let Some(config) = enabled(call, id).await? else { return Ok(()) };
+    let now = call.ctx.clock.now_naive();
+    let doc = match docs::document(pool, id).await? {
+        Some(d) if d.document_id.is_some() && d.process_state.as_deref() != Some("error") => return Ok(()),
+        Some(d) => d,
+        None => docs::create_document(pool, id, now).await?,
+    };
+    let att = canvas_db::files_store::attachment_by_id(pool, id).await?.ok_or(Fallback::AFTER_WRITE)?;
+    if doc.document_id.is_none() {
+        let mut perm = super::FilePerm::load(call, Default::default()).await?;
+        let url = super::public_download_url(call, &mut perm, &att, None).await?;
+        let annotations = config.get("annotations_supported").is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+        let mut data = json!({"url":url, "preferred_plugins":["pdfjs"]});
+        if annotations {
+            data["annotatable"] = json!(true);
+        }
+        let response = client_for(&config).post(call, "documents", data).await.unwrap_or(Value::Null);
+        let Some(remote) = response["id"].as_str() else {
+            docs::upload_failed(pool, id, now).await?;
+            let job = RubyJob::PerformableMethod(
+                PerformableMethod::on_record("Attachment", id, "submit_to_canvadocs")
+                    .sender(Sender::SelfObject)
+                    .arg(RubyValue::Int(2))
+                    .kwarg("preferred_plugins", RubyValue::Array(vec![RubyValue::Str("pdfjs".into())]))
+                    .kwarg("wants_annotation", RubyValue::Bool(true)),
+            );
+            let opts = ruby::RubyOptions {
+                priority: queue::priority::LOW,
+                strand: queue::Strand::N("canvadocs_retries".into(), None),
+                shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+                run_at: Some(now + chrono::Duration::minutes(5)),
+                ..Default::default()
+            };
+            let mut conn = pool.acquire().await?;
+            ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+            return Ok(());
+        };
+        docs::annotation_upload(pool, doc.id, remote, response["status"].as_str(), annotations, now).await?;
+    }
+    docs::processing(pool, id, now).await?;
+    if let (Some(kind), Some(cid)) = (att.context_type.as_deref(), att.context_id) {
+        canvas_db::files_store::touch_context(pool, kind, cid, now).await?;
+    }
+    Ok(())
 }

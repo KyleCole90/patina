@@ -714,7 +714,7 @@ pub(crate) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &s
     context_feature_enabled(call, ContextRef::Course(course_id), flag).await
 }
 
-async fn context_feature_enabled(call: &Call, context: ContextRef, flag: &str) -> Result<bool, Fallback> {
+pub(crate) async fn context_feature_enabled(call: &Call, context: ContextRef, flag: &str) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = FlagEnv {
@@ -1062,7 +1062,6 @@ async fn copy_workflow(
     pool: &canvas_db::PgPool,
     rows: &AssignmentRows,
     id: i64,
-    root_id: i64,
     alignments: bool,
     ap: &indexmap::IndexMap<String, Param>,
     mut state: String,
@@ -1085,9 +1084,6 @@ async fn copy_workflow(
         };
         if duplicating == Some(true) && matches!(state.as_str(), "duplicating" | "failed_to_duplicate") {
             if alignments {
-                if source.is_some() && super::unregistered::outcomes_service_settings(pool, root_id).await?.is_some() {
-                    return Err(Fallback("assignment duplication outcomes service batch clone"));
-                }
                 state = "outcome_alignment_cloning".into();
             } else {
                 state = finish(true).await?;
@@ -1341,7 +1337,6 @@ async fn plan_annotatable(
     course: &canvas_db::serializer_rows::Course,
     v: Option<&Param>,
 ) -> Result<Option<AnnotatablePlan>, Fallback> {
-    const FB: Fallback = Fallback("assignment complex param annotatable_attachment_id");
     let Some(id) = v
         .and_then(Param::text)
         .map(crate::api::find::find_id)
@@ -1362,14 +1357,6 @@ async fn plan_annotatable(
         .await?;
     if !readable {
         return Ok(None);
-    }
-    let ct = source.content_type.as_deref().unwrap_or("");
-    // `media_entry_id ||= "maybe"` and Canvadocs' render on the copy stay on Rails
-    if ct.starts_with("video") || ct.starts_with("audio") || source.display_name.as_deref().is_none_or(str::is_empty) {
-        return Err(FB);
-    }
-    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
-        return Err(FB);
     }
     // `Course#usage_rights_required?`: a locked account value, else the course's, else the nearest account's
     let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
@@ -1396,11 +1383,12 @@ async fn plan_annotatable(
 /// itself when it's already there, else a copy (`copy_to_folder!`, renamed on a
 /// duplicate name). Returns the attachment id the assignment takes.
 async fn apply_annotatable(
-    pool: &canvas_db::PgPool,
+    call: &Call,
     course: &canvas_db::serializer_rows::Course,
     plan: &AnnotatablePlan,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let folder = canvas_db::files_store::get_or_create_unique_folder(
         pool,
         "Course",
@@ -1428,9 +1416,11 @@ async fn apply_annotatable(
         now,
     )
     .await?;
+    store::set_annotation_copy_defaults(pool, copy_id).await?;
     let copy = canvas_db::files_store::attachment_by_id(pool, copy_id)
         .await?
         .ok_or(Fallback::AFTER_WRITE)?;
+    crate::routes::files::ensure_media_object(&call.ctx, &copy).await?;
     crate::file_store::handle_duplicates(pool, &copy, "rename", None, now).await?;
     store::touch_course(pool, course.id, now).await?;
     Ok(copy_id)
@@ -1966,7 +1956,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     if !invalid.is_empty() {
         // Rails copies the source during attribute assignment, before validation.
         if let Some(plan) = &annotatable {
-            apply_annotatable(pool, &course, plan, now)
+            apply_annotatable(&call, &course, plan, now)
                 .await
                 .map_err(Fallback::after_write)?;
         }
@@ -2317,8 +2307,9 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     }
     associations.apply(&crate::user_content::Req::from(&call), new_id).await?;
     if let Some(plan) = &annotatable {
-        let att = apply_annotatable(pool, &course, plan, now).await.map_err(crate::api::Fallback::after_write)?;
+        let att = apply_annotatable(&call, &course, plan, now).await.map_err(crate::api::Fallback::after_write)?;
         store::set_assignment_annotatable_attachment(pool, new_id, att).await?;
+        crate::routes::files::render_annotation(&call, att).await.map_err(Fallback::after_write)?;
     }
     if let Some(gs) = grading_standard_id {
         store::save_grading_standard_usage(pool, gs, now).await?;
@@ -3098,7 +3089,9 @@ async fn update_action_as(
     };
     let alignments = (ap.contains_key("duplicated_successfully") || ap.contains_key("alignment_cloned_successfully"))
         && perm.ask(|p| p.feature_enabled(AccountId(course.root_account_id), "course_copy_alignments")).await?;
-    let new_workflow_state = copy_workflow(pool, &rows, asg_id, course.root_account_id, alignments, ap, new_workflow_state).await?;
+    let start_clone = alignments && ap.get("duplicated_successfully").is_some_and(param_to_bool)
+        && matches!(new_workflow_state.as_str(), "duplicating" | "failed_to_duplicate");
+    let mut new_workflow_state = copy_workflow(pool, &rows, asg_id, alignments, ap, new_workflow_state).await?;
 
     let parse_opt_date_update = |key: &str, cur: Option<chrono::NaiveDateTime>| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
         if !ap.contains_key(key) {
@@ -3909,7 +3902,7 @@ async fn update_action_as(
         }
         // Rails copies the source during attribute assignment, before validation.
         if let Some(plan) = &annotatable {
-            apply_annotatable(pool, &course, plan, now)
+            apply_annotatable(&call, &course, plan, now)
                 .await
                 .map_err(Fallback::after_write)?;
         }
@@ -3981,13 +3974,37 @@ async fn update_action_as(
     } else {
         Vec::new()
     };
+    if start_clone && let Some(source) = rows.assignments.get(&asg_id).and_then(|a| a.duplicate_of_id)
+        && let Some(original) = adb::assignments(pool, &[source]).await?.first()
+    {
+        if call.ctx.app.test_mode {
+            let ok = crate::routes::outcomes_rubrics::outcomes_service::batch_clone(
+                &call, course.root_account_id, source, asg_id, course.id, original.context_id,
+            ).await.map_err(Fallback::after_write)?;
+            if !ok && !ap.contains_key("alignment_cloned_successfully") {
+                new_workflow_state = "failed_to_clone_outcome_alignment".into();
+            }
+        } else {
+            use canvas_jobs::ruby::{self, PerformableMethod, RubyJob};
+            let job = RubyJob::PerformableMethod(
+                PerformableMethod::on_record("Assignment", asg_id, "call_outcome_alignment_service_clone"),
+            );
+            let opts = ruby::RubyOptions {
+                priority: canvas_jobs::queue::priority::LOW,
+                shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+                ..Default::default()
+            };
+            let mut conn = pool.acquire().await?;
+            ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        }
+    }
     if let Some(plan) = &submittable_plan {
         // `process_if_quiz` (`before_save`) saves quiz dates before the assignment saves & versions.
         super::submittable::apply_quiz_dates(pool, plan, now).await?;
     }
     let document = match &annotatable {
         Some(plan) => Some(
-            apply_annotatable(pool, &course, plan, now)
+            apply_annotatable(&call, &course, plan, now)
                 .await
                 .map_err(Fallback::after_write)?,
         ),
@@ -4036,6 +4053,9 @@ async fn update_action_as(
         },
     )
     .await?;
+    if let Some(id) = document.filter(|_| document != existing.annotatable_attachment_id) {
+        crate::routes::files::render_annotation(&call, id).await.map_err(Fallback::after_write)?;
+    }
     if let Some(ref guids) = new_ab_guid {
         store::set_assignment_ab_guid(pool, asg_id, guids).await?;
     }
@@ -5798,7 +5818,7 @@ pub(crate) async fn schedule_auto_peer_review(call: &Call, course_id: i64, asg_i
 
 /// ContentTag#run_submission_lifecycle_manager_for_quizzes_next refreshes
 /// cached_quiz_lti even when the assignment's due dates did not change.
-async fn quiz_tag_recompute(
+pub(super) async fn quiz_tag_recompute(
     call: &Call, course_id: i64, root_account_id: i64, id: i64, deprioritize_nonactive: bool, now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     if call.ctx.app.test_mode {

@@ -229,3 +229,26 @@ SETS["exports"] = exports
 SETS["tools"] = tools
 SETS["attributes"] = attributes
 SETS["all"] = lambda s: saves(s) + line_items(s) + linked(s) + attributes(s) + tools(s) + exports(s) + processors(s) + reports(s)
+
+
+def copies(s):
+    cases = []
+    for key in ("essay","tool_asg","prior","visible","nq"):
+        cid = s['gc'] if key=='nq' else s['course']
+        for who in ("teach","other",None) if key=="essay" else ("teach",):
+            cases.append(Case(f"dup {key} {who}", f"/api/v1/courses/{cid}/modules/items/{s['dup_'+key]}/duplicate",who,"POST",JSON_H,{},True))
+    cases.append(Case("module new quiz", f"/api/v1/courses/{s['gc']}/modules/{s['nq_module']}/duplicate", "teach","POST",JSON_H,{},True))
+    base = f"/api/v1/courses/{s['course']}/assignments"
+    for ct in ("video/mp4", "audio/mpeg", "application/pdf", "text/plain"):
+        for who in ("teach", "other", None) if ct == "application/pdf" else ("teach",):
+            cases.append(Case(f"annotate {ct} {who}", base, who, "POST", JSON_H, {
+                "assignment[name]": "Mark", "assignment[submission_types][]": "student_annotation",
+                "assignment[annotatable_attachment_id]": str(s[ct])}, True))
+    for mode in ("accepted", "malformed", "unavailable"):
+        for who in ("teach", "other", None) if mode == "accepted" else ("teach",):
+            cases.append(Case(f"clone {mode} {who}", f"{base}/{s[mode]}", who, "PUT", JSON_H,
+                              {"assignment[duplicated_successfully]": "true"}, True))
+    return cases
+
+
+SETS["copies"] = copies

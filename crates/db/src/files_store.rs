@@ -822,7 +822,7 @@ pub async fn get_or_create_unique_folder(
         "INSERT INTO public.folders
             (name, full_name, context_type, context_id, parent_folder_id,
              workflow_state, locked, position, unique_type, root_account_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'hidden', false, $6, $7, $8, $9, $9)
+         VALUES ($1, $2, $3, $4, $5, 'hidden', CASE WHEN $7 = 'student annotation documents' THEN NULL ELSE false END, $6, $7, $8, $9, $9)
          ON CONFLICT DO NOTHING
          RETURNING {FOLDER_COLS}"
     ))

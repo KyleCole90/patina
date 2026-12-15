@@ -1654,7 +1654,10 @@ async fn duplicate_action(
             Err(Fallback::nil_method("duplicate"))
         };
     };
-    if tag.content_type_str() == "Assignment" && !mdb::assignment_can_duplicate(pool, src_id).await? {
+    if tag.content_type_str() == "Assignment"
+        && (!mdb::assignment_can_duplicate(pool, src_id).await?
+            || canvas_db::assignments_store::assignment_quiz_tool(pool, src_id).await?.is_some())
+    {
         return Ok(super::bad_request_msg(&call, "Item cannot be duplicated"));
     }
     let plan = super::duplicate_content::plan(&call, &course, &mut perm, tag.content_type_str(), src_id, me, lang.as_deref())

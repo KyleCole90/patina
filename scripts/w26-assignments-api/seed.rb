@@ -182,4 +182,34 @@ if ENV["ASG_NOTIFY"] == "notify"
   Notification.create!(name: "Assignment Changed", category: "Course Content")
   Notification.create!(name: "Assignment Created", category: "Due Date")
 end
+
+if ENV["ASG_NOTIFY"] == "copies"
+  folder = course.context_modules.create!(name: "Tools")
+  prior.assignment_configuration_tool_lookups.create!(tool: reg.deployments.first, context_type: "Course", tool_product_code: "Fixture", tool_vendor_code: "Vendor", tool_resource_type_code: "Resource")
+  %w[essay tool_asg prior visible].each do |key|
+    out["dup_#{key}"] = folder.add_item(type: "assignment", id: out[key.to_sym] || out.fetch(key)).id
+  end
+  quiz_tool = quiz_reg.deployments.first
+  nq = gc.assignments.create!(submission_types: "external_tool", title: "New quiz", points_possible: 12, external_tool_tag_attributes: {"content_type" => "ContextExternalTool", "content_id" => quiz_tool.id, "url" => quiz_tool.url})
+  out[:dup_nq] = gc.context_modules.create!(name: "Quizzes").add_item(type: "assignment", id: nq.id).id
+  out[:nq_module] = ContentTag.find(out[:dup_nq]).context_module_id
+
+  %w[video/mp4 audio/mpeg application/pdf text/plain].each do |ct|
+    fn = "Document.#{ct.split('/').last}"
+    doc = course.attachments.create!(uploaded_data: StringIO.new(ct), filename: fn, display_name: fn, content_type: ct, folder: Folder.root_folders(course).first)
+    doc.update_columns(display_name: "") if ct == "application/pdf"
+    out[ct] = doc.id
+  end
+  PluginSetting.where(name: "canvadocs").delete_all
+  PluginSetting.create!(name: "canvadocs", settings: {"api_key" => "gate1", "base_url" => "http://fake-canvadocs-1:8080/1", "annotations_supported" => true})
+  root.enable_feature!(:course_copy_alignments)
+  root.settings[:provision] = { "outcomes" => { consumer_key: "gate", jwt_secret: "gate-secret", domain: "clone.fake.test" } }
+  root.save!
+  original = course.assignments.create!(title: "Copy from", submission_types: "online_text_entry")
+  %w[accepted malformed unavailable].each do |mode|
+    target = course.assignments.create!(title: mode, points_possible: 5, submission_types: "online_text_entry")
+    target.update_columns(workflow_state: "duplicating", duplicate_of_id: original.id)
+    out[mode] = target.id
+  end
+end
 puts JSON.generate(out)

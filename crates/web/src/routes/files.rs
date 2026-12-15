@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use super::ported;
 
 mod canvadoc_session;
+pub(crate) use canvadoc_session::render_annotation;
 mod file_session;
 mod inline_view;
 pub(crate) mod thumbnail;

@@ -9118,3 +9118,83 @@ pub async fn sync_assignment_processors(
     .await
     .map(drop)
 }
+
+/// AbstractAssignment#duplicate saves only the first plagiarism lookup.
+/// Asset processors are linked by an import history, never by copied reports.
+pub async fn copy_assignment_integrations(
+    pool: &PgPool, src: i64, dst: i64, processors: bool, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO public.assignment_configuration_tool_lookups
+            (assignment_id, tool_id, tool_type, subscription_id, tool_product_code,
+             tool_vendor_code, tool_resource_type_code, context_type)
+         SELECT $2, tool_id, tool_type, subscription_id, tool_product_code,
+                tool_vendor_code, tool_resource_type_code, context_type
+         FROM public.assignment_configuration_tool_lookups WHERE assignment_id = $1 ORDER BY id LIMIT 1",
+    ).bind(src).bind(dst).execute(&mut *tx).await?;
+    if processors {
+        sqlx::query(
+            "INSERT INTO public.lti_import_histories
+                (source_lti_id, target_lti_id, root_account_id, created_at, updated_at)
+             SELECT a.lti_context_id, b.lti_context_id, a.root_account_id, $3, $3
+             FROM public.assignments a, public.assignments b WHERE a.id = $1 AND b.id = $2",
+        ).bind(src).bind(dst).bind(now).execute(&mut *tx).await?;
+        sqlx::query(
+            r#"INSERT INTO public.lti_asset_processors
+                (assignment_id, url, title, text, custom, icon, "window", iframe, report,
+                 context_external_tool_id, workflow_state, root_account_id, migration_id, created_at, updated_at)
+               SELECT $2, url, title, text, custom, icon, "window", iframe, report,
+                      context_external_tool_id, workflow_state, root_account_id, migration_id, $3, $3
+               FROM public.lti_asset_processors WHERE assignment_id = $1 AND workflow_state = 'active' ORDER BY id"#,
+        ).bind(src).bind(dst).bind(now).execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
+/// Attachment#infer_defaults on an annotation copy, including legacy rows
+/// without a display name or a media id.
+pub async fn set_annotation_copy_defaults(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.attachments SET display_name = COALESCE(NULLIF(display_name, ''), filename),
+            media_entry_id = CASE WHEN content_type ~ '^(audio|video)' OR content_type='application/x-flash-video'
+                THEN COALESCE(media_entry_id, 'maybe') ELSE media_entry_id END WHERE id = $1",
+    ).bind(id).execute(pool).await.map(drop)
+}
+
+/// ContentTag#content_type_class identifies New Quizzes as lti-quiz.
+/// The single-item API rejects this class even though a whole module
+/// can still copy the assignment through Assignment#duplicate.
+pub async fn assignment_quiz_tool(pool: &PgPool, id: i64) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT tool.id, tool.lti_version
+         FROM public.assignments a JOIN public.content_tags t
+            ON t.context_type='Assignment' AND t.context_id=a.id AND t.content_type='ContextExternalTool'
+         JOIN public.context_external_tools tool ON tool.id=t.content_id
+         WHERE a.id=$1 AND a.submission_types='external_tool' AND tool.tool_id='Quizzes 2'
+         ORDER BY t.id LIMIT 1",
+    ).bind(id).fetch_optional(pool).await
+}
+
+/// Whole-module copies of New Quizzes wait for the provider's duplication
+/// callback. The cloned tag belongs to the new context, including its code.
+pub async fn duplicate_quiz_tag(pool: &PgPool, src: i64, dst: i64, now: NaiveDateTime) -> Result<String, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let context = sqlx::query_scalar(
+        "UPDATE public.assignments SET workflow_state='duplicating', duplication_started_at=$2
+         WHERE id=$1 RETURNING lti_context_id",
+    ).bind(dst).bind(now).fetch_one(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO public.content_tags
+            (content_id, content_type, context_id, context_type, title, tag, url, created_at, updated_at,
+             comments, tag_type, position, indent, migration_id, context_code, workflow_state, new_tab,
+             link_settings, root_account_id, external_data)
+         SELECT content_id, content_type, $2, 'Assignment', title, tag, url, $3, $3, comments, tag_type,
+                position, indent, migration_id, 'assignment_' || $2::bigint::text, workflow_state, new_tab,
+                link_settings, root_account_id, external_data
+         FROM public.content_tags WHERE context_type='Assignment' AND context_id=$1
+            AND content_type='ContextExternalTool' ORDER BY id LIMIT 1",
+    ).bind(src).bind(dst).bind(now).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(context)
+}

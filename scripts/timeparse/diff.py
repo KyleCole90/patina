@@ -132,6 +132,12 @@ def full_rows():
         # random per create: lti_context_id and other uuids
         # (Psych quotes a uuid that reads as a number)
         line = UUID_RE.sub("UUID", line).replace("'UUID'", "UUID")
+        if table == "public.attachments" and "\t" in line:
+            # An attachment copy generates a fresh, 40-character verifier.
+            cols = line.split("\t")
+            if re.fullmatch(r"[A-Za-z0-9]{40}", cols[7]):
+                cols[7] = "VERIFIER"
+            line = "\t".join(cols)
         if table == "public.submissions" and "\t" in line:
             # Rails stamps the submissions a create builds with the real clock and a
             # random anonymous_id; Rust with the request clock (not zone related)

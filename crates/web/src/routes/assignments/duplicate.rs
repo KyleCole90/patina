@@ -2,7 +2,7 @@
 //! with what it belongs to (a wiki page's `duplicate`). The clone keeps every
 //! column but the ones `duplicate` resets; the new row then gets what its first
 //! save does: a default post policy, version 1, submissions and the participation
-//! count refresh. Cases with side tables `duplicate` also copies stay on Rails.
+//! count refresh. The caller handles the linked page or topic.
 
 use chrono::NaiveDateTime;
 
@@ -24,7 +24,7 @@ pub(crate) async fn duplicate_assignment(
 
 /// [`duplicate_assignment`] for a caller that knows `context.horizon_course?`:
 /// a horizon course's copy gets the original's estimated duration; elsewhere
-/// it has none. With `None`, an estimated duration falls back.
+/// it has none. With `None`, load the feature here.
 pub(crate) async fn duplicate_assignment_in(
     call: &Call,
     course_id: i64,
@@ -69,17 +69,15 @@ async fn copy_assignment(
     // Only DiscussionTopic#duplicate supplies discussion_topic_for_checkpoints.
     // A page or direct module assignment copies just the peer review child's
     // points, grading type and everyone dates, never its overrides.
-    let pr_sub = match canvas_db::assignments_store::duplicate_unsupported_except_rubric(pool, src_id).await? {
-        Some("assignment duplicate sub-assignments") => {
-            if super::api_crud::course_feature_enabled(call, course_id, "peer_review_allocation_and_grading").await? {
-                canvas_db::assignments_store::find_peer_review_sub_full(pool, src_id).await?
-            } else {
-                None
-            }
-        }
-        None | Some("assignment duplicate estimated duration" | "assignment duplicate checkpoints") => None,
-        Some(why) => return Err(Fallback(why)),
+    let pr_sub = if super::api_crud::course_feature_enabled(call, course_id, "peer_review_allocation_and_grading").await? {
+        canvas_db::assignments_store::find_peer_review_sub_full(pool, src_id).await?
+    } else {
+        None
     };
+    let processors = canvas_db::assignments_store::assignment_has_active_asset_processors(pool, src_id).await?
+        && super::api_crud::context_feature_enabled(call, canvas_db::feature_flags::ContextRef::Account(root_account_id), "lti_asset_processor").await?;
+    let quiz_tool = canvas_db::assignments_store::assignment_quiz_tool(pool, src_id).await?;
+    let saved_early = pr_sub.is_some() || processors;
     let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
         let gscope = canvas_policy::enrollment_facts::GroupScope {
@@ -102,6 +100,23 @@ async fn copy_assignment(
         super::api_crud::plan_description_associations(call, description.as_deref(), None, course_id, root_account_id).await?;
 
     let new_id = canvas_db::assignments_store::insert_duplicate_assignment(pool, src_id, copy_title, now).await?;
+    if let Some((tool, ref version)) = quiz_tool {
+        let context = canvas_db::assignments_store::duplicate_quiz_tag(pool, src_id, new_id, now).await?;
+        if version.as_deref() == Some("1.3") {
+            super::api_crud::create_primary_link(pool, new_id, root_account_id, tool, &context, None, now)
+                .await.map_err(Fallback::after_write)?;
+        }
+        if has_students {
+            super::api_crud::quiz_tag_recompute(call, course_id, root_account_id, new_id, deprioritize, now).await?;
+            if call.ctx.app.test_mode && !matches!(av::load_attrs(pool, new_id).await?.get("points_possible"), None | Some(canvas_core::yaml::Value::Nil)) {
+                let manual = canvas_db::assignments_store::assignment_post_manually(pool, course_id, new_id).await?;
+                for sid in canvas_db::assignments_store::assignment_submission_ids(pool, new_id).await? {
+                    canvas_db::submissions_grading::resave_submission(pool, sid, manual, false, "MISSING", now)
+                        .await.map_err(Fallback::after_write)?;
+                }
+            }
+        }
+    }
     canvas_db::outcomes_rubrics_writes::duplicate_assignment_rubric(pool, src_id, new_id, now).await?;
     // `Assignment#touch_assignment_group` after the copy's save
     canvas_db::assignments_store::touch_assignment_group_of(pool, new_id, now).await?;
@@ -125,7 +140,7 @@ async fn copy_assignment(
     // unpublished state, `duplicate_of` and `post_to_sis`; the caller's save
     // writes version 2.
     let attrs = av::load_attrs(pool, new_id).await.map_err(crate::api::Fallback::after_write)?;
-    let first = if pr_sub.is_some() {
+    let first = if saved_early {
         let src = av::load_attrs(pool, src_id).await.map_err(crate::api::Fallback::after_write)?;
         let mut early = attrs.clone();
         for col in ["workflow_state", "post_to_sis"] {
@@ -138,7 +153,7 @@ async fn copy_assignment(
     };
     // WikiPage#duplicate saves both records together. Its version precedes
     // the assignment's unless the peer review service saved the parent early.
-    let deferred = if wiki_page && pr_sub.is_none() {
+    let deferred = if wiki_page && !saved_early {
         Some(first.new_record_version_yaml())
     } else {
         av::insert_version_now(pool, new_id, &first.new_record_version_yaml(), now).await?;
@@ -208,6 +223,10 @@ async fn copy_assignment(
         }
         recompute.push(sub_id);
     }
+    canvas_db::assignments_store::copy_assignment_integrations(pool, src_id, new_id, processors, now).await?;
+    if processors && pr_sub.is_none() {
+        av::insert_version_now(pool, new_id, &attrs.version_yaml(&[]), now).await?;
+    }
     // `update_cached_due_dates` on a new record
     if has_students && call.ctx.app.test_mode {
         for aid in &recompute {
@@ -231,6 +250,8 @@ async fn copy_assignment(
         super::enqueue_slm_recompute(pool, course_id, recompute, false, call.ctx.login.as_ref().map(|l| l.user.id), "rust:assignment#duplicate", now).await?;
     }
     // the copy is unpublished: `workflow_change_refresh_content_partication_counts`
-    super::refresh_participation_counts(pool, course_id, 1, now).await?;
+    if quiz_tool.is_none() {
+        super::refresh_participation_counts(pool, course_id, 1, now).await?;
+    }
     Ok((new_id, deferred))
 }

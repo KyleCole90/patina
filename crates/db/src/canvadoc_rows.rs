@@ -108,3 +108,17 @@ pub async fn link_submission(
     ).bind(doc).bind(submission).execute(pool).await?;
     Ok(())
 }
+
+pub async fn annotation_upload(
+    pool: &PgPool, id: i64, remote: &str, status: Option<&str>, annotations: bool, now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.canvadocs SET document_id=$2, process_state=$3, has_annotations=$4, updated_at=$5 WHERE id=$1")
+        .bind(id).bind(remote).bind(status).bind(annotations.then_some(true)).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn upload_failed(pool: &PgPool, id: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.attachments SET workflow_state='errored', updated_at=$2 WHERE id=$1")
+        .bind(id).bind(now).execute(pool).await?;
+    Ok(())
+}

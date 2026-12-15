@@ -21,6 +21,7 @@ pub(super) enum DupPlan {
         initial_pos: Option<i32>,
         links: Associations,
         checkpoints: Option<Vec<mdb::PlainCheckpoint>>,
+        processors: bool,
         deprioritize_nonactive: bool,
         source_title: Option<String>,
         hold: bool,
@@ -77,7 +78,6 @@ pub(super) async fn plan(
     };
     match content_type {
         "Assignment" => {
-            check_assignment_copy(pool, content_id, false).await?;
             Ok(DupPlan::Assignment {
                 src_id: content_id,
                 src_title: source_title.unwrap_or_default(),
@@ -93,9 +93,6 @@ pub(super) async fn plan(
             let page = crate::routes::pages::find_wiki_page(pool, wiki.id, &format!("page_id:{content_id}"), false)
                 .await?
                 .ok_or_else(|| Fallback::nil_method("duplicate"))?;
-            if let Some(aid) = page.assignment_id {
-                check_assignment_copy(pool, aid, false).await?;
-            }
             let links = plan_links(call, course, "WikiPage", page.body.as_deref(), me).await?;
             Ok(DupPlan::Page {
                 horizon,
@@ -114,7 +111,6 @@ pub(super) async fn plan(
                 !perm.ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "moderate_forum")).await?);
             let mut checkpoints = None;
             if let Some(aid) = topic.assignment_id
-                && check_assignment_copy(pool, aid, true).await?
                 && source_title.is_none()
                 && perm
                     .account_feature_enabled(course.account_id, "discussion_checkpoints")
@@ -143,12 +139,19 @@ pub(super) async fn plan(
             let links = plan_links(call, course, "DiscussionTopic", topic.message.as_deref(), me).await?;
             let deprioritize_nonactive = topic.assignment_id.is_some() && call.ctx.app.test_mode
                 && perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments")).await?;
+            let processors = if let Some(aid) = topic.assignment_id {
+                canvas_db::assignments_store::assignment_has_active_asset_processors(pool, aid).await?
+                    && perm.account_feature_enabled(course.root_account_id, "lti_asset_processor").await?
+            } else {
+                false
+            };
             Ok(DupPlan::Topic {
                 ctx: ResolvedContext::Course(c),
                 topic,
                 initial_pos,
                 links,
                 checkpoints,
+                processors,
                 deprioritize_nonactive,
                 hold,
                 source_title,
@@ -156,17 +159,6 @@ pub(super) async fn plan(
             })
         }
         _ => Err(Fallback::nil_method("duplicate")),
-    }
-}
-
-// Preflight the assignment owner's side tables before any module copy
-// writes. A graded topic recreates its discussion checkpoints itself.
-async fn check_assignment_copy(pool: &canvas_db::PgPool, id: i64, topic: bool) -> Result<bool, Fallback> {
-    match canvas_db::assignments_store::duplicate_unsupported_except_rubric(pool, id).await? {
-        None | Some("assignment duplicate estimated duration") => Ok(false),
-        Some("assignment duplicate discussion topic") if topic => Ok(false),
-        Some("assignment duplicate sub-assignments" | "assignment duplicate checkpoints") => Ok(topic),
-        Some(why) => Err(Fallback(why)),
     }
 }
 
@@ -237,6 +229,7 @@ impl DupPlan {
                 initial_pos,
                 links,
                 checkpoints,
+                processors,
                 deprioritize_nonactive,
                 hold,
                 source_title,
@@ -257,6 +250,7 @@ impl DupPlan {
                     canvas_db::outcomes_rubrics_writes::duplicate_assignment_rubric(pool, aid, new_aid, now).await?;
                     canvas_db::assignments_store::create_default_post_policy(pool, course.id, new_aid, course.root_account_id, now)
                         .await?;
+                    canvas_db::assignments_store::copy_assignment_integrations(pool, aid, new_aid, processors, now).await?;
                     mdb::link_topic_assignment(pool, id, new_aid).await?;
                     canvas_db::assignments_store::touch_assignment_group_of(pool, new_aid, now).await?;
                     new_assignment = Some(new_aid);
