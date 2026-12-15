@@ -118,7 +118,7 @@ pub struct OrderedOutcomeLinkRow {
     pub user_position: Option<i32>,
 }
 
-#[derive(Clone, Debug, FromRow)]
+#[derive(Clone, Debug, Default, FromRow)]
 pub struct LearningOutcomeResultRow {
     pub id: i64,
     pub context_id: Option<i64>,
@@ -1302,8 +1302,36 @@ pub async fn find_course_section(
     .await
 }
 
-pub async fn course_has_quiz_lti_assignments(pool: &PgPool, course_id: i64) -> Result<bool, Error> {
-    Ok(!quiz_lti_assignments(pool, course_id, None).await?.is_empty())
+/// Assignment.exclude_muted_associations_for_user for New Quizzes.
+pub async fn unmuted_quiz_ids(pool: &PgPool, ids: &[i64], user: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT a.id FROM public.assignments a
+         LEFT JOIN public.submissions s ON s.user_id = $2 AND s.assignment_id = a.id
+         LEFT JOIN public.post_policies p ON p.assignment_id = a.id
+         WHERE a.id = ANY($1) AND (s.posted_at IS NOT NULL OR a.grading_type = 'not_graded'
+                                   OR p.id IS NULL OR p.post_manually = false)",
+    )
+    .bind(ids)
+    .bind(user)
+    .fetch_all(pool)
+    .await
+}
+
+/// OutcomeResultResolverHelper#rubric_result? uses all active rubric
+/// results, including results hidden from the current gradebook.
+pub async fn rubric_result_keys(pool: &PgPool, course: i64) -> Result<Vec<(String, i64, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT r.user_uuid, r.learning_outcome_id, ra.association_id
+         FROM public.learning_outcome_results r
+         JOIN public.rubric_assessments a ON r.artifact_type = 'RubricAssessment' AND a.id = r.artifact_id
+         JOIN public.rubric_associations ra ON ra.id = a.rubric_association_id
+         WHERE r.context_type = 'Course' AND r.context_id = $1 AND r.workflow_state <> 'deleted'
+           AND r.association_type = 'RubricAssociation' AND r.user_uuid IS NOT NULL
+           AND r.learning_outcome_id IS NOT NULL AND ra.association_id IS NOT NULL",
+    )
+    .bind(course)
+    .fetch_all(pool)
+    .await
 }
 
 /// Polymorphic page URLs use WikiPage#to_param, the page slug.

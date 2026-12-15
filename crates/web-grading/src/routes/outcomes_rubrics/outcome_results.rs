@@ -244,6 +244,8 @@ struct Setup {
     scale_opts: Option<MasteryScaleOpts>,
     new_decaying_ff: bool,
     rollup_read_ff: bool,
+    service_assignments: Vec<db::QuizLtiAssignment>,
+    service_results: tokio::sync::OnceCell<Vec<LearningOutcomeResultRow>>,
 }
 
 fn validate_rollups_params(call: &Call) -> Option<Response> {
@@ -510,15 +512,6 @@ async fn setup_outcome_results(
         return Ok(Err(res));
     }
 
-    // Check if Outcomes Service quiz_lti assignments exist
-    if perm
-        .account_feature_enabled(course.root_account_id, "outcome_service_results_to_canvas")
-        .await?
-        && db::course_has_quiz_lti_assignments(pool, course.id).await?
-    {
-        return Err(Fallback("outcomes_service outcome results"));
-    }
-
     // require_outcomes
     if call.params.has("outcome_ids") && call.params.has("outcome_group_id") {
         return Ok(Err(reject(
@@ -735,10 +728,16 @@ async fn setup_outcome_results(
             )
             .await?;
 
+    let service_assignments = if perm.course_feature_enabled(course.id, "outcome_service_results_to_canvas").await? {
+        db::quiz_lti_assignments(pool, course.id, None).await?
+    } else {
+        vec![]
+    };
+
     // Resolving an inherited scale can persist defaults on the root account.
     let needs_method = action == ResultsAction::Rollups
         || (action == ResultsAction::Results && call.params.array("include").iter().any(|i| i == "outcomes"));
-    let scale_opts = if mastery_scales_enabled && (needs_method || action == ResultsAction::Distribution) {
+    let scale_opts = if mastery_scales_enabled && (needs_method || action == ResultsAction::Distribution || !service_assignments.is_empty()) {
         let m = if needs_method {
             resolved_outcome_calculation_method(call, &perm, &ctx).await?
         } else {
@@ -778,6 +777,8 @@ async fn setup_outcome_results(
         scale_opts,
         new_decaying_ff,
         rollup_read_ff,
+        service_assignments,
+        service_results: tokio::sync::OnceCell::new(),
     }))
 }
 
@@ -816,6 +817,109 @@ struct ComputedRollup {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// OutcomeResultsController#fetch_and_convert_os_results. Distribution
+/// and rollup calculations in one request share the unfiltered results.
+async fn service_results(
+    call: &Call,
+    setup: &Setup,
+    users: &[i64],
+) -> Result<Vec<LearningOutcomeResultRow>, Fallback> {
+    if setup.service_assignments.is_empty() || users.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows = setup.service_results.get_or_try_init(|| fetch_service_results(call, setup)).await?;
+    let selected: HashSet<_> = users.iter().copied().collect();
+    Ok(rows.iter().filter(|r| r.user_id.is_some_and(|u| selected.contains(&u))).cloned().collect())
+}
+
+async fn fetch_service_results(call: &Call, setup: &Setup) -> Result<Vec<LearningOutcomeResultRow>, Fallback> {
+    use super::outcomes_service as os;
+    let pool = call.ctx.app.db.default_pool();
+    let course = setup.course.id;
+    let mut assignments = setup.service_assignments.clone();
+    if !setup.can_view_all_grades {
+        let [user] = setup.users.as_slice() else { return Ok(vec![]) };
+        let ids: Vec<_> = assignments.iter().map(|a| a.id).collect();
+        let visible = db::unmuted_quiz_ids(pool, &ids, user.id).await?;
+        assignments.retain(|a| visible.contains(&a.id));
+    }
+    if assignments.is_empty() {
+        return Ok(vec![]);
+    }
+    let Some(provision) = os::Provision::for_account(pool, setup.course.root_account_id).await? else {
+        return Ok(vec![]);
+    };
+    let client = os::Client {
+        provision: &provision,
+        context_id: course,
+        now: call.ctx.clock.now_naive(),
+        test_mode: call.ctx.app.test_mode,
+    };
+    let aids = assignments.iter().map(|a| a.id.to_string()).collect::<Vec<_>>().join(",");
+    let oids = setup.outcomes.iter().map(|o| o.id.to_string()).collect::<Vec<_>>().join(",");
+    let uuids = setup.all_users.iter().filter_map(|u| u.uuid.as_deref()).collect::<Vec<_>>().join(",");
+    let Some(results) = os::lmgb_results(&client, &aids, &oids, &uuids).await? else {
+        return Ok(vec![]);
+    };
+    if results.is_empty() {
+        return Ok(vec![]);
+    }
+    let duplicates: HashSet<_> = db::rubric_result_keys(pool, course).await?.into_iter().collect();
+    let users: HashMap<_, _> = setup.all_users.iter().filter_map(|u| Some((u.uuid.as_deref()?, u))).collect();
+    let outcomes: HashMap<_, _> = setup.outcomes.iter().map(|o| (o.id, o)).collect();
+    let assignments: HashMap<_, _> = assignments.iter().map(|a| (a.id, a)).collect();
+
+    // OutcomesServiceAuthoritativeResultsHelper computes percent and mastery
+    // from the current scale, ignoring the service's mastery flag.
+    let id = |v: &Value| v.as_i64().unwrap_or_else(|| api::paginate::ruby_to_i(v.as_str().unwrap_or_default()));
+    let number = |v: &Value| v.as_f64().unwrap_or_else(|| api::format::ruby_to_f(v.as_str().unwrap_or_default()));
+    let percent = |score: f64, possible: f64| {
+        if possible > 0.0 { (score / possible * 10000.0).round() / 10000.0 } else { 0.0 }
+    };
+    let mut rows = Vec::new();
+    for result in results {
+        let aid = id(&result["associated_asset_id"]);
+        let oid = id(&result["external_outcome_id"]);
+        let Some(uuid) = result["user_uuid"].as_str() else { continue };
+        let (Some(user), Some(outcome), Some(assignment)) = (users.get(uuid), outcomes.get(&oid), assignments.get(&aid)) else {
+            continue;
+        };
+        if duplicates.contains(&(uuid.to_owned(), oid, aid)) {
+            continue;
+        }
+        let (points, mastery) = if let Some(prof) = setup.scale_opts.as_ref().and_then(|s| s.proficiency.as_ref()) {
+            (prof.points_possible(), prof.mastery_points())
+        } else {
+            let criterion = OutcomeCriterion::from_yaml(outcome.data.as_deref())?;
+            (criterion.points_possible, criterion.mastery_points)
+        };
+        let possible = number(&result["points_possible"]);
+        let score = result.get("points").filter(|p| !p.is_null()).map(number);
+        let fraction = percent(score.unwrap_or_default(), possible);
+        let stamp = result["submitted_at"].as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.naive_utc());
+        rows.push(LearningOutcomeResultRow {
+            context_type: Some("Course".into()),
+            context_id: Some(course),
+            learning_outcome_id: Some(oid),
+            user_id: Some(user.id),
+            title: Some(format!("{}, {}", user.name.as_deref().unwrap_or_default(), assignment.title.as_deref().unwrap_or_default())),
+            submitted_at: stamp,
+            assessed_at: stamp,
+            associated_asset_type: Some("Assignment".into()),
+            associated_asset_id: Some(aid),
+            possible: Some(possible),
+            score,
+            percent: Some(fraction),
+            mastery: Some(fraction >= percent(mastery.unwrap_or_default(), points.unwrap_or_default())),
+            hide_points: Some(false),
+            hidden: Some(false),
+            ..Default::default()
+        });
+    }
+    Ok(rows)
 }
 
 fn result_time_secs(r: &LearningOutcomeResultRow) -> i64 {
@@ -1089,7 +1193,8 @@ async fn compute_user_rollups(
 
     let includes_alignments = call.params.array("include").iter().any(|i| i == "alignments");
     let results = if !setup.rollup_read_ff || includes_alignments {
-        db::find_outcome_results_for_course(
+        let mut rows = service_results(call, setup, &user_ids).await?;
+        rows.extend(db::find_outcome_results_for_course(
             pool,
             setup.course.id,
             &user_ids,
@@ -1097,7 +1202,8 @@ async fn compute_user_rollups(
             false,
             !setup.can_view_all_grades,
         )
-        .await?
+        .await?);
+        rows
     } else {
         vec![]
     };
@@ -1913,6 +2019,9 @@ async fn serialize_result_assignments(
                 None
             };
         if let Some(asset) = resolved.or_else(|| {
+            if r.content_tag_id.is_none() {
+                return r.associated_asset_type.clone().zip(r.associated_asset_id);
+            }
             let t = tags.get(&r.content_tag_id?)?;
             t.content_type.clone().zip(t.content_id)
         }) {
@@ -1985,7 +2094,8 @@ async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
         filter_enrollment_status(&call, &mut setup).await?;
         let user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
         let outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
-        let results = db::find_outcome_results_for_course(
+        let mut results = service_results(&call, &setup, &user_ids).await?;
+        results.extend(db::find_outcome_results_for_course(
             pool,
             setup.course.id,
             &user_ids,
@@ -1993,7 +2103,7 @@ async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
             false,
             !setup.can_view_all_grades,
         )
-        .await?;
+        .await?);
         // Compute per-user rollups, then aggregate per outcome (mean or median)
         let (user_rollups, _) = compute_user_rollups(&call, &mut setup, false).await?;
         let stat = call.params.get("aggregate_stat").unwrap_or("mean");
@@ -2061,7 +2171,7 @@ async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
             .unwrap_or(0);
         let all_user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
         let all_outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
-        let all_canvas_results = db::find_outcome_results_for_course(
+        let mut all_results = db::find_outcome_results_for_course(
             pool,
             setup.course.id,
             &all_user_ids,
@@ -2070,8 +2180,9 @@ async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
             !setup.can_view_all_grades,
         )
         .await?;
+        all_results.extend(service_results(&call, &setup, &all_user_ids).await?);
         let mut score_by_user: HashMap<i64, Option<f64>> = HashMap::new();
-        for r in &all_canvas_results {
+        for r in &all_results {
             if r.content_tag_id == Some(content_tag_id) {
                 if let Some(uid) = r.user_id {
                     score_by_user.insert(uid, r.score);
@@ -2099,7 +2210,7 @@ async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
         }
         let excludes = call.params.array("exclude");
         if excludes.iter().any(|e| *e == "missing_user_rollups") {
-            let with_res: HashSet<i64> = all_canvas_results.iter().filter_map(|r| r.user_id).collect();
+            let with_res: HashSet<i64> = all_results.iter().filter_map(|r| r.user_id).collect();
             sorted_users.retain(|u| with_res.contains(&u.id));
         }
         let Some(page) = Page::from_params(&call.params, sorted_users.len()) else {
@@ -2206,7 +2317,8 @@ async fn index_action(call: Call, raw_course_id: String) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
     let outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
-    let results = db::find_outcome_results_for_course(
+    let mut results = service_results(&call, &setup, &user_ids).await?;
+    results.extend(db::find_outcome_results_for_course(
         pool,
         setup.course.id,
         &user_ids,
@@ -2214,7 +2326,7 @@ async fn index_action(call: Call, raw_course_id: String) -> Outcome {
         include_hidden,
         !setup.can_view_all_grades,
     )
-    .await?;
+    .await?);
 
     let Some(page) = Page::from_params(&call.params, results.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
@@ -2252,10 +2364,13 @@ async fn index_action(call: Call, raw_course_id: String) -> Outcome {
 
     let mut out = Vec::with_capacity(slice.len());
     for r in slice {
+        // Persisted results join content_tags. The service builds both
+        // the tag and result in memory, so neither has a database id.
         let alignment_str = r
             .content_tag_id
             .and_then(|tid| tags.get(&tid))
             .and_then(|t| Some(asset_string(t.content_type.as_deref()?, t.content_id?)))
+            .or_else(|| Some(asset_string(r.associated_asset_type.as_deref()?, r.associated_asset_id?)))
             .unwrap_or_default();
         let assignment_str: Option<String> = if r.association_type.as_deref() == Some("Assignment") {
             r.association_id.map(|id| format!("assignment_{id}"))
@@ -2272,7 +2387,7 @@ async fn index_action(call: Call, raw_course_id: String) -> Outcome {
             None
         };
         let mut m = Map::new();
-        m.insert("id".into(), json!(r.id));
+        m.insert("id".into(), json!(r.content_tag_id.map(|_| r.id)));
         m.insert(
             "score".into(),
             r.score.map(json_number_f64).unwrap_or(Value::Null),
@@ -2650,7 +2765,7 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
             .collect();
 
         let all_user_ids: Vec<i64> = setup.all_users.iter().map(|u| u.id).collect();
-        let all_results = db::find_outcome_results_for_course(
+        let mut all_results = db::find_outcome_results_for_course(
             pool,
             setup.course.id,
             &all_user_ids,
@@ -2659,6 +2774,7 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
             false,
         )
         .await?;
+        all_results.extend(service_results(&call, &setup, &all_user_ids).await?);
         let quiz_ids: Vec<i64> = all_results
             .iter()
             .filter(|r| r.associated_asset_type.as_deref() == Some("Quizzes::Quiz"))
@@ -2782,7 +2898,9 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
                     if r.learning_outcome_id != Some(outcome.id) {
                         continue;
                     }
-                    let matched = (al.tag_id.is_some() && r.content_tag_id == al.tag_id)
+                    // matches_alignment_for_result? compares ids directly.
+                    // Both tags are unsaved for external alignments.
+                    let matched = r.content_tag_id == al.tag_id
                         || (al.content_type == "Assignment"
                             && r.associated_asset_type.as_deref() == Some("Assignment")
                             && r.associated_asset_id == Some(al.content_id))
@@ -3022,7 +3140,7 @@ async fn contributing_scores_action(
     }
 
     let user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
-    let results = db::find_outcome_results_for_course(
+    let mut results = db::find_outcome_results_for_course(
         pool,
         setup.course.id,
         &user_ids,
@@ -3031,6 +3149,7 @@ async fn contributing_scores_action(
         false,
     )
     .await?;
+    results.extend(service_results(&call, &setup, &user_ids).await?);
     let quiz_ids: Vec<i64> = results
         .iter()
         .filter(|r| r.associated_asset_type.as_deref() == Some("Quizzes::Quiz"))
