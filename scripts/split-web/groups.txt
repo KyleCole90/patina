@@ -1,0 +1,56 @@
+# area (module under canvas-web's src/routes/) -> crate (rust/crates/web-<crate>,
+# package canvas-web-<crate>). Every area must be listed. Areas in different
+# crates never call each other: whatever one area uses from another moves
+# into canvas-web-core, so area crates build in parallel and an edit in one
+# rebuilds only that crate, then canvas-web (the router).
+graphql: graphql
+lti: lti
+quizzes: quizzes
+respondus: quizzes
+assignments: assignments
+grading_config: assignments
+grading_content: assignments
+courses: courses
+k5_subject: courses
+block_editor_templates: courses
+context_pages: courses
+audit: courses
+enrollments: courses
+auth: auth
+registration: auth
+security: auth
+microfrontends: auth
+info: auth
+health: auth
+jobs: auth
+gated: auth
+misc: auth
+chrome: auth
+action_not_found: auth
+bookmarks: auth
+release_notes: auth
+feature_flags: auth
+raw_request: auth
+modules: modules
+pages: modules
+accessibility: modules
+pacing: modules
+accounts: accounts
+sis_jobs: accounts
+dev_keys: accounts
+migrations: accounts
+submissions: submissions
+speedgrader: submissions
+eportfolios: submissions
+polls_ai: submissions
+outcomes_rubrics: grading
+gradebook: grading
+users: users
+profile: users
+page_views: users
+inbox: users
+dashboard: users
+groups_collab: groups
+calendar: groups
+discussions: discussions
+files: files
