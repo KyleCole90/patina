@@ -71,6 +71,15 @@ pub async fn duplicate_page_rows(
     title: Option<String>,
     now: chrono::NaiveDateTime,
 ) -> Result<WikiPageRow, Fallback> {
+    duplicate_page_with_assignment(call, ctx, wiki, page, title, None, now).await
+}
+
+/// When Assignment#duplicate is the caller, the assignment already exists
+/// when WikiPage#default_submission_values and the page version run.
+pub async fn duplicate_page_with_assignment(
+    call: &Call, ctx: &PageContext, wiki: &WikiRow, page: &WikiPageRow, title: Option<String>,
+    saved_assignment: Option<i64>, now: chrono::NaiveDateTime,
+) -> Result<WikiPageRow, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let orig_title = page.title.as_deref().unwrap_or("");
     let copy_title = match title {
@@ -82,7 +91,7 @@ pub async fn duplicate_page_rows(
     // `result.assignment = assignment.duplicate(duplicate_wiki_page: false, copy_title:)`,
     // before the page is written so a fallback there leaves nothing behind
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let new_assignment = match page.assignment_id {
+    let new_assignment = match page.assignment_id.filter(|_| saved_assignment.is_none()) {
         Some(aid) => Some(
             crate::routes::assignments::duplicate_assignment(&call, ctx.id(), ctx.root_account_id(), aid, &copy_title, now).await?,
         ),
@@ -137,7 +146,11 @@ pub async fn duplicate_page_rows(
     )
     .await?;
     dup.current_lookup_id = Some(lid);
-    if let Some((aid, _)) = &new_assignment {
+    if let Some(aid) = saved_assignment {
+        canvas_db::assignments_submittable::link_page_assignment_in(&mut tx, dup.id, aid, now).await?;
+        dup.assignment_id = Some(aid);
+        dup.old_assignment_id = Some(aid);
+    } else if let Some((aid, _)) = &new_assignment {
         db::set_wiki_page_assignment(&mut tx, dup.id, *aid).await?;
         dup.assignment_id = Some(*aid);
     }

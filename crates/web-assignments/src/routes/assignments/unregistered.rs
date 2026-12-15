@@ -489,22 +489,34 @@ async fn duplicate_action(
     let _ = encryption_key(&call)?;
     let _ = jwt_encryption_key()?;
 
-    // Check `can_duplicate?` / unsupported side tables / blueprint retry / horizon / notifications
-    if target
-        .migration_id
-        .as_deref()
-        .is_some_and(|m| m.starts_with("mastercourse_"))
-        && target.workflow_state == "failed_to_duplicate"
-    {
-        return Err(Fallback("assignments_api#duplicate blueprint retry"));
+    if !canvas_db::modules_rows::assignment_can_duplicate(pool, asg_id).await? {
+        return Err(Fallback::raised("RuntimeError", "This assignment can't be duplicated".into()));
     }
+    let position = target.position.ok_or_else(|| Fallback::nil_method("+"))? + 1;
+    let blueprint = target.migration_id.as_deref().filter(|m|
+        m.starts_with("mastercourse_") && target.workflow_state == "failed_to_duplicate"
+    );
     let is_horizon = super::api_crud::course_feature_enabled(&call, destination.id, "horizon_course").await?;
-    if !matches!(
-        store::duplicate_unsupported(pool, asg_id).await?,
-        None | Some("assignment duplicate estimated duration")
-    ) {
-        return Err(Fallback("assignments_api#duplicate unsupported side tables"));
-    }
+    let processors = store::assignment_has_active_asset_processors(pool, asg_id).await?
+        && super::api_crud::context_feature_enabled(&call, ContextRef::Account(course.root_account_id), "lti_asset_processor").await?;
+    let peer = store::find_peer_review_sub_full(pool, asg_id).await?.is_some()
+        && super::api_crud::course_feature_enabled(&call, course.id, "peer_review_allocation_and_grading").await?;
+    let quiz_tool = store::assignment_quiz_tool(pool, asg_id).await?;
+    let topic = if let Some(id) = canvas_db::assignments_submittable::topic_for_assignment(pool, asg_id).await? {
+        ddb::find_topic(pool, "Course", course.id, id, false).await?
+    } else {
+        None
+    };
+    let page = if let Some((id, _, _)) = store::find_wiki_page_for_assignment(pool, asg_id).await?
+        && let Some(ctx) = canvas_db::pages_store::find_course(pool, course.id).await?
+        && let Some(wiki_id) = ctx.wiki_id
+        && let Some(wiki) = canvas_db::pages_store::find_wiki(pool, wiki_id).await?
+        && let Some(page) = canvas_db::pages_store::find_page_by_id(pool, wiki_id, id, false).await?
+    {
+        Some((crate::routes::pages::PageContext::Course(ctx), wiki, page))
+    } else {
+        None
+    };
     let has_students = store::course_has_student_enrollments(pool, destination.id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
         let gscope2 = GroupScope {
@@ -543,88 +555,154 @@ async fn duplicate_action(
         Some(title) => title,
         None => assignment_copy_title(pool, course.id, old.title.as_deref().unwrap_or("")).await?,
     };
-    let target_pos = target.position.map(|p| p + 1);
+    let target_pos = Some(position);
     let group_id = if destination.id == course.id {
         old.assignment_group_id
     } else {
         target.assignment_group_id
     };
-    if let (Some(gid), Some(pos)) = (group_id, target_pos) {
-        store::shift_group_positions_for_insert(pool, gid, pos).await?;
-    }
-    let new_id =
-        store::insert_duplicate_assignment_at(pool, asg_id, &copy_title, target_pos, destination.id, group_id, now)
-            .await?;
-    associations
-        .apply(&crate::user_content::Req::from(&call), new_id)
-        .await
-        .map_err(|_| crate::api::Fallback::AFTER_WRITE)?;
-    if is_horizon {
-        canvas_db::modules_rows::copy_estimated_duration(
-            pool,
-            "assignment_id",
-            asg_id,
-            new_id,
-            destination.root_account_id,
-            now,
-        )
-        .await?;
-    }
-    if old.moderated_grading || old.anonymous_grading {
-        // `updating_user` is set: `create_assignment_created_audit_event!`, then
-        // `ensure_manual_posting_if_anonymous` / `_if_moderated`
-        super::moderation::apply_audit_and_policy(pool, destination.id, new_id, me, None, now)
-            .await
-            .map_err(Fallback::after_write)?;
+    let mut restored_module = false;
+    let new_id = if processors || peer {
+        super::duplicate::copy_at(&call, &destination, asg_id, &copy_title, position, group_id, is_horizon, now).await?
     } else {
-        store::create_default_post_policy(pool, destination.id, new_id, destination.root_account_id, now).await?;
+        let linked = topic.is_some() || quiz_tool.is_some() || page.is_some();
+        let topic_copy = if let Some(topic) = &topic {
+            let initial = if topic.pinned { Some(ddb::max_any_topic_position(pool, "Course", course.id).await? + 1) } else { None };
+            Some(crate::routes::discussions::duplicate_topic_rows(
+                pool, &crate::routes::discussions::ResolvedContext::Course(course.clone()), topic, me.expect("authenticated"),
+                "unpublished", initial, None, topic.group_category_id.is_some(), Some(copy_title.clone()), now,
+            ).await?)
+        } else {
+            None
+        };
+        if let Some(gid) = group_id {
+            store::shift_group_positions_for_insert(pool, gid, position).await?;
+        }
+        let new_id = store::insert_duplicate_assignment_at(pool, asg_id, &copy_title, target_pos, destination.id, group_id, now).await?;
+        if linked {
+            store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
+        }
+        if let Some((ctx, wiki, page)) = page {
+            crate::routes::pages::api_handlers::duplicate_page_with_assignment(
+                &call, &ctx, &wiki, &page, Some(copy_title.clone()), Some(new_id), now,
+            ).await.map_err(Fallback::after_write)?;
+        }
+        if let Some(topic_id) = topic_copy {
+            canvas_db::modules_rows::link_topic_assignment(pool, topic_id, new_id).await?;
+            let message = topic.as_ref().and_then(|t| t.message.as_deref());
+            canvas_db::graphql_w12_writes::sync_removed_topic_assignment(pool, new_id, &copy_title, message, now).await?;
+        }
+        if let Some((tool, ref version)) = quiz_tool {
+            let context = store::duplicate_quiz_tag(pool, asg_id, new_id, now).await?;
+            if version.as_deref() == Some("1.3") {
+                super::api_crud::create_primary_link(pool, new_id, destination.root_account_id, tool, &context, None, now)
+                    .await.map_err(Fallback::after_write)?;
+            }
+            if has_students {
+                super::duplicate::sync_quiz_tag(&call, destination.id, destination.root_account_id, new_id, deprioritize, now)
+                    .await.map_err(Fallback::after_write)?;
+            }
+        }
+        canvas_db::outcomes_rubrics_writes::duplicate_assignment_rubric(pool, asg_id, new_id, now).await?;
+        store::copy_assignment_integrations(pool, asg_id, new_id, false, now).await?;
+        associations
+            .apply(&crate::user_content::Req::from(&call), new_id)
+            .await
+            .map_err(|_| crate::api::Fallback::AFTER_WRITE)?;
+        if is_horizon {
+            canvas_db::modules_rows::copy_estimated_duration(
+                pool,
+                "assignment_id",
+                asg_id,
+                new_id,
+                destination.root_account_id,
+                now,
+            )
+            .await?;
+        }
+        if old.moderated_grading || old.anonymous_grading {
+            // `updating_user` is set: `create_assignment_created_audit_event!`, then
+            // `ensure_manual_posting_if_anonymous` / `_if_moderated`
+            super::moderation::apply_audit_and_policy(pool, destination.id, new_id, me, None, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        } else {
+            store::create_default_post_policy(pool, destination.id, new_id, destination.root_account_id, now).await?;
+        }
+        // insert_at saves the clone before the controller's second save
+        // initializes lti_context_id. Each save gets its own version.
+        let mut attrs1 = av::load_attrs(pool, new_id)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+        // The tool tag already needs the context UUID, but insert_at
+        // saved the original attributes before the controller assigned it.
+        if quiz_tool.is_some() {
+            attrs1.set("lti_context_id", Y::Nil);
+        }
+        let first = if topic.is_some() { attrs1.version_yaml(&[]) } else { attrs1.new_record_version_yaml() };
+        av::insert_version_now(pool, new_id, &first, now).await?;
+        if !linked {
+            store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
+        }
+        if !linked || quiz_tool.is_some() || blueprint.is_some() {
+            if let Some(migration) = blueprint {
+                restored_module = canvas_db::assignments_submittable::retry_blueprint_copy(pool, target.id, new_id, migration, now).await?;
+            }
+            let attrs = av::load_attrs(pool, new_id).await.map_err(Fallback::after_write)?;
+            av::insert_version_now(pool, new_id, &attrs.version_yaml(&[]), now).await?;
+        }
+        store::touch_assignment_group_of(pool, new_id, now).await?;
+        if topic.is_none() && has_students && call.ctx.app.test_mode {
+            // `update_cached_due_dates` on the new record
+            super::slm::recompute(
+                pool,
+                &super::slm::SlmRun {
+                    course_id: destination.id,
+                    root_account_id: destination.root_account_id,
+                    assignment_ids: &[new_id],
+                    update_grades: true,
+                    deprioritize_nonactive: deprioritize,
+                    checkpoints: false,
+                    executing_user: None,
+                    late_policy: true,
+                },
+                now,
+            )
+            .await?;
+        } else if topic.is_none() && has_students {
+            super::enqueue_slm_recompute(
+                pool,
+                destination.id,
+                vec![new_id],
+                false,
+                me,
+                "rust:assignments_api#duplicate",
+                now,
+            )
+            .await?;
+        }
+        if topic.is_none() && quiz_tool.is_none() {
+            super::refresh_participation_counts(pool, destination.id, 1, now).await?;
+        }
+        new_id
+    };
+    if let Some(migration) = blueprint {
+        if processors || peer {
+            restored_module = canvas_db::assignments_submittable::retry_blueprint_copy(pool, target.id, new_id, migration, now).await?;
+            let saved = av::load_attrs(pool, new_id).await.map_err(Fallback::after_write)?;
+            av::insert_version_now(pool, new_id, &saved.version_yaml(&[]), now).await?;
+        }
+        let lead = ["context_id", "migration_id", "workflow_state", "final_grader_id", "grader_count",
+            "grader_names_visible_to_final_grader", "grader_comments_visible_to_graders", "graders_anonymous_to_graders",
+            "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading", "moderated_grading",
+            "lti_context_id", "title", "peer_review_count", "peer_reviews", "context_type", "points_possible"];
+        let failed = av::load_attrs(pool, target.id).await.map_err(Fallback::after_write)?;
+        av::insert_version_now(pool, target.id, &failed.version_yaml(&lead), now).await?;
+        if restored_module {
+            // restore_module_content_tags_to runs after both assignments save.
+            canvas_db::modules_rows::mark_could_be_locked(pool, "assignments", &[new_id]).await?;
+        }
     }
-    // insert_at saves the clone before the controller's second save
-    // initializes lti_context_id. Each save gets its own version.
-    let attrs1 = av::load_attrs(pool, new_id)
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, new_id, &attrs1.new_record_version_yaml(), now).await?;
-    tx.commit().await?;
-    store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
-    let attrs2 = av::load_attrs(pool, new_id)
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, new_id, &attrs2.version_yaml(&[]), now).await?;
-    tx.commit().await?;
-    store::touch_assignment_group_of(pool, new_id, now).await?;
-    if has_students && call.ctx.app.test_mode {
-        // `update_cached_due_dates` on the new record
-        super::slm::recompute(
-            pool,
-            &super::slm::SlmRun {
-                course_id: destination.id,
-                root_account_id: destination.root_account_id,
-                assignment_ids: &[new_id],
-                update_grades: true,
-                deprioritize_nonactive: deprioritize,
-                checkpoints: false,
-                executing_user: None,
-                late_policy: true,
-            },
-            now,
-        )
-        .await?;
-    } else if has_students {
-        super::enqueue_slm_recompute(
-            pool,
-            destination.id,
-            vec![new_id],
-            false,
-            me,
-            "rust:assignments_api#duplicate",
-            now,
-        )
-        .await?;
-    }
-    super::refresh_participation_counts(pool, destination.id, 1, now).await?;
 
     let mut positions = Map::new();
     if let Some(gid) = target.assignment_group_id {
@@ -637,6 +715,9 @@ async fn duplicate_action(
         .await
         .map_err(crate::api::Fallback::after_write)?;
     if let Some(obj) = result.as_object_mut() {
+        if course.id != destination.id && !use_quiz_json && obj.contains_key("external_tool_tag_attributes") {
+            obj.insert("url".into(), Value::String(canvas_serializers::assignment::assessment_launch_url(&call.origin, course.id, new_id)));
+        }
         obj.insert("new_positions".into(), Value::Object(positions));
     }
     Ok(call.json(result))

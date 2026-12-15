@@ -1,8 +1,5 @@
-//! `AbstractAssignment#duplicate`, for the callers that copy an assignment along
-//! with what it belongs to (a wiki page's `duplicate`). The clone keeps every
-//! column but the ones `duplicate` resets; the new row then gets what its first
-//! save does: a default post policy, version 1, submissions and the participation
-//! count refresh. The caller handles the linked page or topic.
+//! The part of `routes::assignments::duplicate` other areas use; the rest is in
+//! rust/crates/web-assignments/src/routes/assignments/duplicate.rs.
 
 use chrono::NaiveDateTime;
 
@@ -19,7 +16,7 @@ pub async fn duplicate_assignment(
     copy_title: &str,
     now: NaiveDateTime,
 ) -> Result<(i64, Option<String>), Fallback> {
-    copy_assignment(call, course_id, root_account_id, src_id, copy_title, None, true, now).await
+    copy_assignment(call, course_id, root_account_id, src_id, copy_title, None, true, None, now).await
 }
 
 /// [`duplicate_assignment`] for a caller that knows `context.horizon_course?`:
@@ -42,6 +39,7 @@ pub async fn duplicate_assignment_in(
         copy_title,
         horizon,
         false,
+        None,
         now,
     )
     .await?;
@@ -56,6 +54,7 @@ pub async fn copy_assignment(
     copy_title: &str,
     horizon: Option<bool>,
     wiki_page: bool,
+    insert: Option<(i32, Option<i64>)>,
     now: NaiveDateTime,
 ) -> Result<(i64, Option<String>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -107,14 +106,7 @@ pub async fn copy_assignment(
                 .await.map_err(Fallback::after_write)?;
         }
         if has_students {
-            super::api_crud::quiz_tag_recompute(call, course_id, root_account_id, new_id, deprioritize, now).await?;
-            if call.ctx.app.test_mode && !matches!(av::load_attrs(pool, new_id).await?.get("points_possible"), None | Some(canvas_core::yaml::Value::Nil)) {
-                let manual = canvas_db::assignments_store::assignment_post_manually(pool, course_id, new_id).await?;
-                for sid in canvas_db::assignments_store::assignment_submission_ids(pool, new_id).await? {
-                    canvas_db::submissions_grading::resave_submission(pool, sid, manual, false, "MISSING", now)
-                        .await.map_err(Fallback::after_write)?;
-                }
-            }
+            sync_quiz_tag(call, course_id, root_account_id, new_id, deprioritize, now).await?;
         }
     }
     canvas_db::outcomes_rubrics_writes::duplicate_assignment_rubric(pool, src_id, new_id, now).await?;
@@ -139,7 +131,7 @@ pub async fn copy_assignment(
     // With a peer review sub, `duplicate` saves the copy before it sets the
     // unpublished state, `duplicate_of` and `post_to_sis`; the caller's save
     // writes version 2.
-    let attrs = av::load_attrs(pool, new_id).await.map_err(crate::api::Fallback::after_write)?;
+    let mut attrs = av::load_attrs(pool, new_id).await.map_err(crate::api::Fallback::after_write)?;
     let first = if saved_early {
         let src = av::load_attrs(pool, src_id).await.map_err(crate::api::Fallback::after_write)?;
         let mut early = attrs.clone();
@@ -159,6 +151,10 @@ pub async fn copy_assignment(
         av::insert_version_now(pool, new_id, &first.new_record_version_yaml(), now).await?;
         None
     };
+    if let Some((pos, group)) = insert {
+        canvas_db::assignments_submittable::position_assignment_copy(pool, new_id, pos, course_id, group).await?;
+        attrs = av::load_attrs(pool, new_id).await.map_err(Fallback::after_write)?;
+    }
     // `PeerReview::PeerReviewCreatorService.call(parent_assignment: result, ...)`
     // with the original's points, grading type and dates, then `duplicate_of`
     let mut recompute = vec![new_id];
@@ -254,4 +250,21 @@ pub async fn copy_assignment(
         super::refresh_participation_counts(pool, course_id, 1, now).await?;
     }
     Ok((new_id, deferred))
+}
+
+/// Saving the quiz tag recomputes dues and resaves the submissions
+/// created for a pointed assignment.
+pub async fn sync_quiz_tag(
+    call: &Call, course_id: i64, root_account_id: i64, new_id: i64, deprioritize: bool, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    super::api_crud::quiz_tag_recompute(call, course_id, root_account_id, new_id, deprioritize, now).await?;
+    if call.ctx.app.test_mode && !matches!(av::load_attrs(pool, new_id).await?.get("points_possible"), None | Some(canvas_core::yaml::Value::Nil)) {
+        let manual = canvas_db::assignments_store::assignment_post_manually(pool, course_id, new_id).await?;
+        for sid in canvas_db::assignments_store::assignment_submission_ids(pool, new_id).await? {
+            canvas_db::submissions_grading::resave_submission(pool, sid, manual, false, "MISSING", now)
+                .await.map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(())
 }

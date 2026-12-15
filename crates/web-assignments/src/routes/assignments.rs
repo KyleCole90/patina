@@ -13,6 +13,7 @@ mod blueprint;
 pub(crate) mod checkpoints;
 mod date_details;
 mod destroy;
+mod duplicate;
 pub(crate) mod grading_periods;
 mod group_web;
 mod groups_api;

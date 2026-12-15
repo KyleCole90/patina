@@ -162,11 +162,18 @@ pub async fn course_participating_admin_ids(pool: &PgPool, course_id: i64) -> Re
 /// `submittable.assignment = @assignment` saved: the page points at its new
 /// assignment (`old_assignment_id` follows, `WikiPage#default_submission_values`).
 pub async fn link_page_assignment(pool: &PgPool, page_id: i64, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    link_page_assignment_in(&mut *pool.acquire().await?, page_id, assignment_id, now).await
+}
+
+/// Link before versioning when the caller already has the wiki page transaction.
+pub async fn link_page_assignment_in(
+    conn: &mut sqlx::PgConnection, page_id: i64, assignment_id: i64, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.wiki_pages SET assignment_id = $2, old_assignment_id = $2, updated_at = $3 WHERE id = $1")
         .bind(page_id)
         .bind(assignment_id)
         .bind(now)
-        .execute(pool)
+        .execute(conn)
         .await
         .map(drop)
 }
@@ -647,4 +654,63 @@ pub async fn set_plagiarism(
                  WHERE id = $1")
         .bind(id).bind(turnitin).bind(vericite).bind(settings)
         .execute(pool).await.map(drop)
+}
+
+/// AssignmentsApiController#duplicate reuses the failed blueprint copy's
+/// migration IDs and child subscriptions. The failed assignment remains
+/// available as history, with its migration ID cleared.
+pub async fn retry_blueprint_copy(
+    pool: &PgPool, failed: i64, copy: i64, migration: &str, now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE assignments SET migration_id = CASE WHEN id = $1 THEN NULL ELSE $3 END,
+                 updated_at = $4 WHERE id IN ($1, $2)")
+        .bind(failed).bind(copy).bind(migration).bind(now).execute(&mut *tx).await?;
+    let tag = |id| sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 ORDER BY id LIMIT 1"
+    ).bind(id);
+    let old = tag(failed).fetch_optional(&mut *tx).await?;
+    let new = tag(copy).fetch_optional(&mut *tx).await?;
+    if let Some(id) = old {
+        sqlx::query("UPDATE content_tags SET migration_id = NULL, updated_at = $2 WHERE id = $1 AND migration_id IS NOT NULL")
+            .bind(id).bind(now).execute(&mut *tx).await?;
+    }
+    if let Some(id) = new {
+        sqlx::query("UPDATE content_tags SET migration_id = $2, workflow_state = 'active', updated_at = $3 WHERE id = $1")
+            .bind(id).bind(migration).bind(now).execute(&mut *tx).await?;
+    }
+    for (kind, src, dst) in [("ContentTag", old, new), ("Assignment", Some(failed), Some(copy))] {
+        if let (Some(src), Some(dst)) = (src, dst) {
+            sqlx::query(
+                "INSERT INTO master_courses_child_content_tags
+                 (child_subscription_id, content_type, content_id, downstream_changes, migration_id, root_account_id, created_at, updated_at)
+                 SELECT child_subscription_id, content_type, $3, downstream_changes, migration_id, root_account_id, $4, $4
+                 FROM master_courses_child_content_tags WHERE content_type = $1 AND content_id = $2 ORDER BY id LIMIT 1"
+            ).bind(kind).bind(src).bind(dst).bind(now).execute(&mut *tx).await?;
+        }
+    }
+    let moved = sqlx::query(
+        "UPDATE content_tags t SET content_id = c.id, updated_at = $3,
+           workflow_state = CASE WHEN src.workflow_state = 'published' THEN 'active' ELSE 'unpublished' END
+         FROM assignments f JOIN assignments src ON src.id = f.duplicate_of_id
+         JOIN assignments c ON c.duplicate_of_id = src.id
+         WHERE f.id = $1 AND c.id = $2 AND t.context_type = 'Course' AND t.context_id = f.context_id
+           AND t.content_type = 'Assignment' AND t.content_id = f.id AND t.tag_type = 'context_module'"
+    ).bind(failed).bind(copy).bind(now).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(moved.rows_affected() > 0)
+}
+
+/// An early save for an asset processor or graded peer review put the copy
+/// last. The controller moves it after the target before saving it again.
+pub async fn position_assignment_copy(
+    pool: &PgPool, id: i64, position: i32, course: i64, group: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    if let Some(group) = group {
+        sqlx::query("UPDATE assignments SET position = position + 1 WHERE assignment_group_id = $1 AND position >= $2 AND id <> $3")
+            .bind(group).bind(position).bind(id).execute(pool).await?;
+    }
+    sqlx::query("UPDATE assignments SET position = $2, context_id = $3, assignment_group_id = $4 WHERE id = $1")
+        .bind(id).bind(position).bind(course).bind(group).execute(pool).await?;
+    Ok(())
 }
