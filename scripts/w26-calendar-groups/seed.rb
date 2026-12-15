@@ -56,4 +56,10 @@ if ENV["W25CG_SET"] == "calendar"
   WebConference.where(id: conf.id).update_all(context_type: "Account", context_id: root.id)
   CalendarEvent.find(s["g1_ev"]).update_column(:web_conference_id, conf.id)
 end
+if ENV["W25CG_SET"] == "locale"
+  user = User.find(s["s1"])
+  user.update_column(:locale, "es")
+  topic = Group.find(s["g1"]).discussion_topics.create!(title: "Group stream", message: "Group news", user:, workflow_state: "active")
+  StreamItem.generate_all(topic, [user.id])
+end
 puts s.to_json

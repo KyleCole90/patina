@@ -2539,6 +2539,19 @@ pub(crate) async fn recent_activity_list(
     context: Option<(&str, i64)>,
     heading: Option<&str>,
 ) -> Result<(String, usize), Fallback> {
+    recent_activity_list_in("en", call, me, target_user, obs_course_ids, context, heading).await
+}
+
+pub(crate) async fn recent_activity_list_in(
+    locale: &str,
+    call: &Call,
+    me: i64,
+    target_user: i64,
+    obs_course_ids: Option<&[i64]>,
+    context: Option<(&str, i64)>,
+    heading: Option<&str>,
+) -> Result<(String, usize), Fallback> {
+    use crate::i18n::{t, t_count_wrapped, t_inferred};
     let pool = call.ctx.app.db.default_pool();
     let is_observing = target_user != me;
     let root_id = call.ctx.domain_root_account.id;
@@ -2776,7 +2789,7 @@ pub(crate) async fn recent_activity_list(
                 (
                     format!("/{ctx_plural}/{ctx_id}/discussion_topics/{topic}?entry_id={entry}"),
                     Some(format!("/{ctx_plural}/{ctx_id}/discussion_entries")),
-                    format!("{user} mentioned you in {title}."),
+                    t_inferred(locale, "%{user_name} mentioned you in %{title}.", &[("user_name", &user), ("title", title)]),
                 )
             }
             "Assignment" => {
@@ -2836,26 +2849,25 @@ pub(crate) async fn recent_activity_list(
         };
         total_items += items.len();
         let count = items.len();
-        let cat_title = match (cat, count) {
-            ("Announcement", 1) => "<b class=\"count\">1</b> Announcement".to_string(),
-            ("Announcement", n) => format!("<b class=\"count\">{n}</b> Announcements"),
-            ("Conversation", 1) => "<b class=\"count\">1</b> Conversation Message".to_string(),
-            ("Conversation", n) => format!("<b class=\"count\">{n}</b> Conversation Messages"),
-            ("Assignment", 1) => "<b class=\"count\">1</b> Assignment Notification".to_string(),
-            ("Assignment", n) => format!("<b class=\"count\">{n}</b> Assignment Notifications"),
-            ("DiscussionTopic", 1) => "<b class=\"count\">1</b> Discussion".to_string(),
-            ("DiscussionTopic", n) => format!("<b class=\"count\">{n}</b> Discussions"),
-            ("AssessmentRequest", 1) => "<b class=\"count\">1</b> Peer Review".to_string(),
-            ("AssessmentRequest", n) => format!("<b class=\"count\">{n}</b> Peer Reviews"),
-            _ => String::new(),
+        let (key, one, other) = match cat {
+            "Announcement" => ("announcement", "*1* Announcement", "*%{count}* Announcements"),
+            "Conversation" => ("conversation", "*1* Conversation Message", "*%{count}* Conversation Messages"),
+            "Assignment" => ("assignment", "*1* Assignment Notification", "*%{count}* Assignment Notifications"),
+            "DiscussionTopic" => ("discussion", "*1* Discussion", "*%{count}* Discussions"),
+            _ => ("peer_review", "*1* Peer Review", "*%{count}* Peer Reviews"),
         };
+        let cat_title = t_count_wrapped(locale, &format!("helpers.dashboard_helper.x_new_in_{key}s"),
+            one, other, count as i64, &[], &[r#"<b class="count">\1</b>"#]);
+        let details_label = erb_escape(&t(locale, &format!("helpers.dashboard_helper.{key}_details"), details_label, &[]));
+        let a11y_label = erb_escape(&t(locale, &format!("helpers.dashboard_helper.{key}_label"), a11y_label, &[]));
+        let unread_column = erb_escape(&t(locale, "shared.recent_activity.unread_column", "Unread", &[]));
+        let message_column = erb_escape(&t(locale, "shared.recent_activity.message_column", "Message", &[]));
+        let date_column = erb_escape(&t(locale, "shared.recent_activity.date_column", "Date", &[]));
+        let unread = erb_escape(&t(locale, "shared.recent_activity_item.unread", "Unread", &[]));
         let unread_count = items.iter().filter(|i| i.unread).count();
         let unread_html = if unread_count > 0 {
-            let sr = if unread_count == 1 {
-                "1 <span>unread item</span>".to_string()
-            } else {
-                format!("{unread_count} <span>unread items</span>")
-            };
+            let sr = t_count_wrapped(locale, "shared.recent_activity.unread_count_badge", "1 *unread item*",
+                "%{count} *unread items*", unread_count as i64, &[], &[r"<span>\1</span>"]);
             format!(
                 "\n              <strong class=\"unread-count\">\n                <span aria-hidden=\"true\">{unread_count}</span>\n                <span class=\"screenreader-only\">{sr}\n                </span>\n              </strong>"
             )
@@ -2891,18 +2903,18 @@ pub(crate) async fn recent_activity_list(
         let links_sentence = to_sentence(&link_parts);
 
         html.push_str(&format!(
-            "    <li class=\"stream-category stream-{cat_class}\" data-category=\"{cat}\">\n      <div class=\"stream_header\">\n        <div class=\"image-block\">\n          <div class=image-block-image>\n            <i class=\"{icon_class}\"></i>\n          </div>\n          <div class=image-block-content>\n            <div class=title>\n              {cat_title}\n            </div>{unread_html}\n            <div class=\"links\">\n              {links_sentence}\n            </div>\n          </div>\n        </div>\n        <div class=header-right-side>\n          <a href=\"#\" role=\"button\" class=\"toggle-details\" aria-controls=\"details_container\"></a>\n        </div>\n      </div>\n\n      <div class='details_container'>\n        <table id=\"{cat_class}-details\" class=\"stream-details\">\n          <caption class=\"screenreader-only\">{details_label}</caption>\n          <thead class=\"screenreader-only\">\n            <tr>\n              <th scope=\"col\">Unread</th>\n              <th scope=\"col\">Message</th>\n              <th scope=\"col\">Date</th>\n              <th scope=\"col\"></th>\n            </tr>\n          </thead>\n          <tbody>\n"
+            "    <li class=\"stream-category stream-{cat_class}\" data-category=\"{cat}\">\n      <div class=\"stream_header\">\n        <div class=\"image-block\">\n          <div class=image-block-image>\n            <i class=\"{icon_class}\"></i>\n          </div>\n          <div class=image-block-content>\n            <div class=title>\n              {cat_title}\n            </div>{unread_html}\n            <div class=\"links\">\n              {links_sentence}\n            </div>\n          </div>\n        </div>\n        <div class=header-right-side>\n          <a href=\"#\" role=\"button\" class=\"toggle-details\" aria-controls=\"details_container\"></a>\n        </div>\n      </div>\n\n      <div class='details_container'>\n        <table id=\"{cat_class}-details\" class=\"stream-details\">\n          <caption class=\"screenreader-only\">{details_label}</caption>\n          <thead class=\"screenreader-only\">\n            <tr>\n              <th scope=\"col\">{unread_column}</th>\n              <th scope=\"col\">{message_column}</th>\n              <th scope=\"col\">{date_column}</th>\n              <th scope=\"col\"></th>\n            </tr>\n          </thead>\n          <tbody>\n"
         ));
 
         for it in items {
             let unread_td = if it.unread {
-                "\n      <div class=\"unread\">\n        <span class=\"screenreader-only\">Unread</span>\n      </div>\n    "
+                format!("\n      <div class=\"unread\">\n        <span class=\"screenreader-only\">{unread}</span>\n      </div>\n    ")
             } else {
-                "\n  "
+                "\n  ".to_owned()
             };
             let format_time = |zone| {
                 canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), || {
-                    canvas_serializers::locked_for::datetime_string_event(it.updated_at, now)
+                    crate::i18n::datetime_string_event(locale, it.updated_at, now)
                 })
             };
             let dt_str = format_time(&user_zone);
@@ -2910,7 +2922,7 @@ pub(crate) async fn recent_activity_list(
                 .map(format_time).filter(|course| *course != dt_str)
                 .map(|course| format!("Local: {}<br>Course: {}", erb_escape(&dt_str), erb_escape(&course)))
                 .unwrap_or_else(|| erb_escape(&dt_str));
-            let close_label = format!("Ignore {}", it.summary);
+            let close_label = t_inferred(locale, "Ignore %{item}", &[("item", &it.summary)]);
             let ignore_url = format!("{}/dashboard/ignore_stream_item/{}", call.origin, it.stream_item_id);
             html.push_str(&format!(
                 "<tr>\n  <td>{unread_td}</td>\n  <td>\n    <a href=\"{}\" class=\"content_summary\">\n      <span class=\"fake-link\">{}</span>\n      <strong></strong>\n      {}\n    </a>\n  </td>\n  <td class=\"date\">\n    <span data-html-tooltip-title=\"{}\" data-tooltip=\"top\">{}</span>\n  </td>\n  <td class=\"remove\">\n    <a class=\"close ignore-item\" href=\"#\" data-url=\"{}\" data-remove='tr' title=\"{}\" aria-label=\"{}\" role=\"button\">\n      <i class=\"icon-x\" aria-hidden=\"true\"></i>\n    </a>\n  </td>\n</tr>\n",

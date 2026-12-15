@@ -21,7 +21,11 @@ def tags(s):
     return cases + [Case(f"conference notice {who}", f"/groups/{s['g1']}", who, headers=H) for who in ("s1", "s2", None)]
 
 
-SETS = {"tags": tags}
+def locale(s):
+    return [Case(f"group stream {who}", f"/groups/{s['g1']}", who, headers=H) for who in ("s1", "s2", None)]
+
+
+SETS = {"tags": tags, "locale": locale}
 
 
 def calendar(s):

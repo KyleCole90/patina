@@ -1011,16 +1011,13 @@ async fn group_show_page(
             origin: req.base_url(),
         };
         let (html, count) =
-            crate::routes::dashboard::page_views::recent_activity_list(&call, me, me, None, Some(("Group", gid)), None).await?;
+            crate::routes::dashboard::page_views::recent_activity_list_in(&shell.locale, &call, me, me, None, Some(("Group", gid)), None).await?;
         (count > 0).then_some(html)
     } else {
         None
     };
 
     let l = shell.locale.as_str();
-    if l != "en" && stream_html.is_some() {
-        return Err(Fallback("groups#show dashboard stream items in non-English locale"));
-    }
     let info_lbl = esc(&crate::i18n::t(l, "global_message_icons.information", "information", &[]));
     let recent_in = esc(&crate::i18n::t(
         l,
@@ -1140,13 +1137,19 @@ async fn group_show_page(
         None => None,
     };
     let feed_title = esc(&crate::i18n::t(l, "groups.group_atom_feed", "Group Atom Feed", &[]));
-    let head_extra = feed.map_or(String::new(), |code| {
+    let mut head_extra = feed.map_or(String::new(), |code| {
         format!(
             "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"{feed_title}\" href=\"{}/feeds/groups/{code}.atom\" />",
             shell.base_url
         )
     });
 
+    // The view calls js_env after adding the Atom link to content_for_head.
+    if !instui_nav && l != "en" {
+        let locale = &crate::i18n::js_locales(l)[0];
+        let file = crate::page::assets::get().map_err(Fallback)?.path_to_asset(&format!("javascripts/translations/{locale}.json"));
+        head_extra.push_str(&format!(r#" <link rel="preload" href="{file}" as="fetch" type="application/json" crossorigin="anonymous">"#));
+    }
     let mut env = Map::new();
     env.insert("student_mode".into(), json!(true));
     env.insert("group".into(), group_as_json_for_show(&grow, ctx.group.wiki_id.is_none()));
@@ -2025,7 +2028,6 @@ pub(crate) struct NoticeContext {
 /// Rails). The plugins register a `scheduled_date` user setting, but
 /// none overrides `WebConference#scheduled_date`, which returns nil.
 pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &NoticeContext) -> Result<String, Fallback> {
-    use chrono::Timelike;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -2067,19 +2069,9 @@ pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &Notic
     let mut out = String::new();
     for c in current {
         let raw_title = c.title.as_deref().unwrap_or("");
-        let title = if raw_title.is_empty() {
-            String::new()
-        } else {
-            crate::i18n::mt_value(raw_title).ok_or(Fallback("conference notice markdown title"))?
-        };
         let started_str = match c.started_at {
             Some(started) => {
-                let local = zone.utc_to_local(started);
-                if local.minute() == 0 {
-                    local.format("%-l%P").to_string()
-                } else {
-                    local.format("%-l:%M%P").to_string()
-                }
+                crate::i18n::time_string(l, zone.utc_to_local(started))
             }
             None => String::new(),
         };
@@ -2096,25 +2088,36 @@ pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &Notic
             &[],
         );
         let url = format!("{prefix}/conferences/{}", c.id);
-        let msg = if l == "en" {
-            format!(
-                "You have been invited to join <strong><a href=\"{url}\">{title}</a></strong>. It started at {} and has {}.",
-                started_str.trim(),
-                esc(&count_str),
-            )
-        } else {
-            crate::i18n::mt(
-                l,
-                "users.current_conference.current_conference_text",
-                "You have been invited to join **[%{conference}](%{link_to_conference})**. It started at %{started_at} and has %{participant_count}.",
-                &[
-                    ("conference", raw_title),
-                    ("link_to_conference", &url),
-                    ("started_at", started_str.trim()),
-                    ("participant_count", &count_str),
-                ],
-            )
+        // TextHelper#mt escapes interpolations before translating, then
+        // HTML-escapes the whole Markdown string. A trailing backslash
+        // can change how Redcarpet parses the link's closing bracket.
+        let literal = |value: &str| {
+            let mut out = String::new();
+            for c in value.split_ascii_whitespace().collect::<Vec<_>>().join(" ").chars() {
+                if r"\`*_{}[]()#+-.!".contains(c) {
+                    out.push('\\');
+                }
+                if c == '*' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out
         };
+        let text = crate::i18n::t(
+            l,
+            "users.current_conference.current_conference_text",
+            "You have been invited to join **[%{conference}](%{link_to_conference})**. It started at %{started_at} and has %{participant_count}.",
+            &[
+                ("conference", &literal(raw_title)),
+                ("link_to_conference", &literal(&url)),
+                ("started_at", &literal(&started_str)),
+                ("participant_count", &literal(&count_str)),
+            ],
+        );
+        let rendered = redcarpet::render_html(&esc(&text), "");
+        let msg = rendered.trim();
+        let msg = msg.strip_prefix("<p>").and_then(|s| s.strip_suffix("</p>")).unwrap_or(msg);
         // `can :close`: the initiator, or anyone who may delete, with `create_conferences`
         let close = if at.create && (c.user_id == me || at.delete) {
             format!(
