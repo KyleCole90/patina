@@ -27,7 +27,7 @@ use super::{ContextKind, Env, Outcome, path_id, require_user};
 
 mod content_item;
 mod deep_linking;
-mod eula;
+pub(super) mod eula;
 pub(super) mod jwt_token;
 pub(crate) use jwt_token::course_jwt_token;
 mod report_review;
@@ -5298,4 +5298,32 @@ pub(crate) fn submission_history_attempt_for_attachment(
         }
     }
     fallback
+}
+
+/// PNS has a user and a course but no controller or current login.
+pub(super) async fn notice_fields(
+    pool: &canvas_db::PgPool, tool: &ExternalToolRow, course: &db::CourseRow,
+    user_id: i64, shard: i64, host: &str, extra: Option<&str>,
+    claims: &mut Map<String, Value>,
+) -> Result<(), Fallback> {
+    let user = canvas_db::lti13_launch::user(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let vars = variables::Vars13::launch(
+        user_id, user.name.as_deref(), user.sortable_name.as_deref(),
+        Some((course.id, &course.name, course.course_code.as_deref())),
+        &course.name, course.account_id, course.root_account_id, shard, host,
+    );
+    let settings = parse_settings(tool.settings.as_deref())?;
+    let mut custom = deep_linking::custom_claim(&settings, None, &vars)?;
+    if let Some(extra) = extra.and_then(|s| serde_json::from_str::<Map<String,Value>>(s).ok()) {
+        for (k, v) in extra { custom.insert(k, vars.expand(&v)?); }
+    }
+    claims.insert(format!("{}custom", eula::CLAIM), Value::Object(custom));
+    if let Some(key) = tool.developer_key_id {
+        let scopes = canvas_db::lti13_launch::developer_key_scopes(pool, key).await?;
+        let services = resource_link::service_scopes(scopes.as_deref())?;
+        let mut fields = Map::new();
+        services.service_claims(&mut fields, host, course.id);
+        claims.extend(fields.into_iter().filter(|(k, _)| k.ends_with("/endpoint")));
+    }
+    Ok(())
 }

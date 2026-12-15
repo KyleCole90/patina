@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::{Env, crypto, notice_handlers, service_gates};
 use canvas_db::PgPool;
+use notice_handlers::delivery::{Contribution, Delivery};
 use canvas_flags::{Env as FlagEnv, Target};
 use chrono::NaiveDateTime;
 use crate::AppState;
@@ -67,11 +68,10 @@ struct Only {
     tool: Option<i64>,
 }
 
-/// `None` without an active processor; else the tool of the first one (by
-/// id, as `assignment.lti_asset_processors.each` runs) with an active
-/// handler for the notice. That notice is signed before delivery:
-/// [`notice_handlers::notice_signing`].
-async fn active_processors(env: &Notifier<'_>, assignment: i64, only: Only, notice: &str) -> Result<Option<Option<i64>>, Fallback> {
+/// An active processor always creates assets, even without a subscribed handler.
+type Handlers = Vec<(i64, rows::SupportNoticeHandler)>;
+
+async fn active_processors(env: &Notifier<'_>, assignment: i64, only: Only, notice: &str) -> Result<Option<Handlers>, Fallback> {
     let mut aps: Vec<_> = rows::list_support_processors(env.pool, assignment).await?.into_iter()
         .filter(|ap| ap.workflow_state == "active" && only.processor.is_none_or(|id| id == ap.id)
             && only.tool.is_none_or(|id| id == ap.context_external_tool_id))
@@ -82,10 +82,13 @@ async fn active_processors(env: &Notifier<'_>, assignment: i64, only: Only, noti
     aps.sort_by_key(|ap| ap.id);
     let ids: Vec<_> = aps.iter().map(|ap| ap.context_external_tool_id).collect();
     let handlers = rows::list_support_notice_handlers(env.pool, &ids).await?;
-    let handled = ids.into_iter().find(|tool| handlers.iter()
-        .any(|h| h.context_external_tool_id == *tool && h.workflow_state == "active" && h.notice_type == notice));
-    if handled.is_some() {
-        notice_handlers::notice_signing(env.pool, env.test_mode).await?;
+    let mut handled = Vec::new();
+    for ap in aps {
+        for h in &handlers {
+            if h.context_external_tool_id == ap.context_external_tool_id && h.workflow_state == "active" && h.notice_type == notice {
+                handled.push((ap.id, h.clone()));
+            }
+        }
     }
     Ok(Some(handled))
 }
@@ -117,6 +120,8 @@ pub(crate) struct Notifier<'a> {
     pub test_mode: bool,
     pub now: NaiveDateTime,
     app: &'a AppState,
+    request_id: String,
+    host: String,
     flags: FlagEnv<'a>,
 }
 
@@ -130,6 +135,8 @@ impl<'a> Notifier<'a> {
             test_mode: app.test_mode,
             now,
             app,
+            request_id: "MISSING".into(),
+            host: crate::routes::files::default_canvas_host(),
             flags: FlagEnv {
                 pool,
                 registry: &app.flags,
@@ -141,11 +148,16 @@ impl<'a> Notifier<'a> {
     }
 
     pub(crate) async fn for_ctx(ctx: &'a crate::ctx::Ctx) -> Result<Self, Fallback> {
-        Self::new(&ctx.app, Some(ctx.domain_root_account.id), ctx.clock.now().naive_utc()).await
+        let mut n = Self::new(&ctx.app, Some(ctx.domain_root_account.id), ctx.clock.now().naive_utc()).await?;
+        n.request_id = ctx.request_id();
+        if let Some(host) = &ctx.test_host { n.host.clone_from(host); }
+        Ok(n)
     }
 
     pub(crate) async fn for_service(call: &'a super::super::ims_services::ServiceCall, root_account_id: i64) -> Result<Self, Fallback> {
-        Self::new(&call.app, call.domain_root_account_id.or(Some(root_account_id)), call.clock.now().naive_utc()).await
+        let mut n = Self::new(&call.app, call.domain_root_account_id.or(Some(root_account_id)), call.clock.now().naive_utc()).await?;
+        if let Some(id) = &call.request_id { n.request_id.clone_from(id); }
+        Ok(n)
     }
 
     /// `root_account.feature_enabled?(flag)`
@@ -171,15 +183,14 @@ fn record(class: &str, id: i64) -> canvas_jobs::ruby::RubyValue {
     canvas_jobs::ruby::RubyValue::ActiveRecord { class: class.into(), id }
 }
 
-/// The one check a notifier makes that Rust can't serve: a notice whose
-/// tool has a handler, signed with a configured key. Callers run it
-/// before their first write.
+/// Parse a configured JWK before the caller starts writing. With no
+/// key, Rails raises only when building a notice after saving its assets.
 pub(crate) async fn delivery_precheck(n: &Notifier<'_>, assignment: i64) -> Result<(), Fallback> {
-    let ids: Vec<_> = rows::list_support_processors(n.pool, assignment).await?.into_iter()
-        .filter(|ap| ap.workflow_state == "active").map(|ap| ap.context_external_tool_id).collect();
-    let notices = ["LtiAssetProcessorSubmissionNotice", "LtiAssetProcessorContributionNotice"];
-    if rows::list_support_notice_handlers(n.pool, &ids).await?.iter().any(|h| h.workflow_state == "active" && notices.contains(&h.notice_type.as_str())) {
-        notice_handlers::notice_signing(n.pool, n.test_mode).await?;
+    let handlers = active_processors(n, assignment, Only::default(), "LtiAssetProcessorSubmissionNotice").await?;
+    if handlers.is_some_and(|h| !h.is_empty())
+        && let Some(raw) = super::super::authorize::present_key_raw(n.pool, n.test_mode).await
+    {
+        serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?;
     }
     Ok(())
 }
@@ -234,7 +245,8 @@ pub(crate) async fn entry_precheck_ctx(
         return Ok(());
     }
     match active_processors(&n, asg.id, Only::default(), "LtiAssetProcessorContributionNotice").await? {
-        Some(Some(_)) => Err(notice_handlers::unsigned_notice()),
+        Some(h) if !h.is_empty() && super::super::authorize::present_key_raw(n.pool, n.test_mode).await.is_none() =>
+            Err(notice_handlers::unsigned_notice()),
         _ => Ok(()),
     }
 }
@@ -249,11 +261,12 @@ async fn notify(n: &Notifier<'_>, asg: &ApAssignmentCtx, only: Only, sub: ApSubm
     let Some(handled) = active_processors(n, asg.id, only, "LtiAssetProcessorSubmissionNotice").await? else { return Ok(()) };
     let mut assets = Vec::new();
     // `return if lti_assets.empty?`: the found or created assets
+    let mut visible_files = Vec::new();
     let mut any = kind == Some("online_text_entry");
     if kind == Some("online_text_entry") {
         let locator = AssetLocator::Text(sub.attempt.unwrap_or_default());
         if !rows::asset_has_checksum(n.pool, sub.id, locator).await? {
-            let body = sub.body.ok_or_else(|| Fallback::raised("TypeError", "no implicit conversion of nil into String".into()))?;
+            let body = sub.body.as_ref().ok_or_else(|| Fallback::raised("TypeError", "no implicit conversion of nil into String".into()))?;
             assets.push(Asset(locator, STANDARD.encode(Sha256::digest(body.as_bytes()))));
         }
     } else {
@@ -265,12 +278,13 @@ async fn notify(n: &Notifier<'_>, asg: &ApAssignmentCtx, only: Only, sub: ApSubm
                 _ => false,
             };
             any |= visible;
+            if visible { visible_files.push(att.id); }
             if visible && let Some(asset) = file_asset(n, sub.id, &att).await? { assets.push(asset); }
         }
     }
     save(n, asg, sub.id, assets).await?;
     if !any { return Ok(()) }
-    unsigned(n, asg, handled).await
+    deliver(n, asg, handled, Some(&sub), &[], &visible_files).await
 }
 
 /// A notifier's error after the caller's write. A Ruby exception it
@@ -279,21 +293,17 @@ pub(crate) fn after_notify(f: Fallback) -> Fallback {
     if f.0 == Fallback::RAISED.0 || f.0 == Fallback::AFTER_WRITE.0 { f } else { Fallback::after_write(f) }
 }
 
-/// `Lti::PlatformNotificationService.notify_tools` once the assets are
-/// saved: building the handled tool's notice saves the missing opaque ids
-/// of `tool.deployment_id` and the course's context claim, then raises
-/// without a signing key ([`notice_handlers::notice_signing`] refused the
-/// configured one).
-async fn unsigned(n: &Notifier<'_>, asg: &ApAssignmentCtx, tool: Option<i64>) -> Result<(), Fallback> {
-    let Some(tool) = tool else { return Ok(()) };
-    let key = n.app.encryption_keys.current();
-    if let Some(t) = canvas_db::lti_rows::find_external_tool(n.pool, tool).await.map_err(Fallback::after_write)?
-        && let (Some(kind), Some(id)) = (t.context_type.as_deref(), t.context_id)
-    {
-        notice_handlers::save_opaque_id(n.pool, key, n.shard, kind, id, n.now).await.map_err(Fallback::after_write)?;
+async fn deliver(
+    n: &Notifier<'_>, asg: &ApAssignmentCtx, handlers: Handlers, sub: Option<&ApSubmissionRow>,
+    entries: &[Contribution], files: &[i64],
+) -> Result<(), Fallback> {
+    let delivery = Delivery {
+        app: n.app, pool: n.pool, now: n.now, shard: n.shard, request_id: &n.request_id, host: &n.host,
+    };
+    for (processor, handler) in handlers {
+        delivery.assets(processor, &handler, asg, sub, entries, files).await.map_err(Fallback::after_write)?;
     }
-    notice_handlers::save_opaque_id(n.pool, key, n.shard, &asg.context_type, asg.context_id, n.now).await.map_err(Fallback::after_write)?;
-    Err(notice_handlers::unsigned_notice_after_write())
+    Ok(())
 }
 
 /// `assignment.discussion_topic?`
@@ -363,7 +373,7 @@ async fn notify_entry(n: &Notifier<'_>, save_: EntrySave) -> Result<(), Fallback
     let Some(asg) = rows::find_ap_assignment(n.pool, assignment).await? else {
         return Err(Fallback::raised("NoMethodError", "undefined method 'discussion_topic?' for nil".into()));
     };
-    notify_versions(n, &asg, sub, version, None).await
+    notify_versions(n, &asg, sub, version, None, status, Some(current_user)).await
 }
 
 /// `SupportHelpers::AssetProcessorNoticeResubmission#fix` for an assignment
@@ -403,7 +413,7 @@ pub(crate) async fn bulk_resubmit_discussions(n: &Notifier<'_>, topic: Option<i6
         }
         for (version, user) in rows::topic_latest_versions(n.pool, topic).await? {
             let sub = rows::find_ap_active_submission(n.pool, asg.id, user).await?;
-            notify_versions(n, &asg, sub, version, tool).await.map_err(after_notify)?;
+            notify_versions(n, &asg, sub, version, tool, "Submitted", Some(user)).await.map_err(after_notify)?;
         }
     }
     Ok(())
@@ -413,6 +423,7 @@ pub(crate) async fn bulk_resubmit_discussions(n: &Notifier<'_>, topic: Option<i6
 /// production branch.
 async fn notify_versions(
     n: &Notifier<'_>, asg: &ApAssignmentCtx, sub: Option<ApSubmissionRow>, version: (i64, String, Option<i64>), tool: Option<i64>,
+    status: &'static str, actor: Option<i64>,
 ) -> Result<(), Fallback> {
     if !is_discussion(n, asg).await?
         || !n.flag(asg.root_account_id, "lti_asset_processor_discussions").await?
@@ -425,11 +436,12 @@ async fn notify_versions(
         return Ok(());
     };
     // teacher comments have no submission and no assets
-    if let Some(sub) = sub {
+    let entry = Contribution { version: version.0, status, actor };
+    if let Some(sub) = &sub {
         let assets = entry_assets(n, sub.id, [version]).await?;
         save(n, asg, sub.id, assets).await?;
     }
-    unsigned(n, asg, handled).await
+    deliver(n, asg, handled, sub.as_ref(), &[entry], &[]).await
 }
 
 async fn entry_assets(n: &Notifier<'_>, submission: i64, versions: impl IntoIterator<Item = (i64, String, Option<i64>)>) -> Result<Vec<Asset>, Fallback> {
@@ -475,8 +487,9 @@ pub(super) async fn discussion(
     let Some(handled) = active_processors(&n, asg.id, Only::default(), "LtiAssetProcessorContributionNotice").await? else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
+    let notices: Vec<_> = entries.iter().map(|v| Contribution { version: v.0, status: "Submitted", actor: Some(sub.user_id) }).collect();
     let assets = entry_assets(&n, sub.id, entries).await?;
     save(&n, asg, sub.id, assets).await?;
-    unsigned(&n, asg, handled).await?;
+    deliver(&n, asg, handled, Some(sub), &notices, &[]).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

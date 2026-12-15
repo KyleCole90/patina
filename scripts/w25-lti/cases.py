@@ -155,4 +155,25 @@ def ds(s):
     return out
 
 
-SETS = {"notify": notify, "notify_h": notify, "ds": ds}
+def signed(s):
+    cases = notify(s)
+    from copy import deepcopy
+    template = next(c for c in cases if c.name == "ags score only")
+    for year in ["+262143", "+300000", "-300000"]:
+        for field in ["timestamp", "submittedAt"]:
+            case = deepcopy(template)
+            case.name = f"ags extended {field} {year}"
+            date = year + "-01-01T00:00:00Z"
+            if field == "timestamp":
+                case.json_body[field] = date
+            else:
+                case.json_body["submission"] = {field: date}
+            cases.append(case)
+    for name, token in [("hello", s["token"]), ("unauthorized", s["ags_tok"]), ("logged out", None)]:
+        cases.append(Case("pns " + name, f"/api/lti/notice-handlers/{s['tool']}", method="PUT", write=True,
+                          headers={"Authorization": f"Bearer {token}"} if token else {},
+                          json_body={"notice_type": "LtiHelloWorldNotice", "handler": "https://ap.example/hello"}))
+    return cases
+
+
+SETS = {"signed": signed, "notify": notify, "notify_h": notify, "ds": ds}

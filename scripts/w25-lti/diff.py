@@ -6,6 +6,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
 import cases as C
+import pns
 try:
     from served import served_by
 except Exception:
@@ -255,6 +256,10 @@ def masked(cols, lines, table=""):
             i = names.index("data")
             if i < len(f):
                 f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash|lti_id): [^\\]*', r'\1: M', f[i])
+        # PostgreSQL prints the SQL source and caret for Rails literals only.
+        # Keep the exception class, cause and offending timestamp on both sides.
+        if table == "error_reports" and "timestamp out of range" in l:
+            f = [re.sub(r"\\n *LINE 1: [^\\]*\\n *\^", "", x) for x in f]
         out.append("\t".join(f))
     return sorted(out)
 
@@ -340,7 +345,12 @@ for idx in write_idxs:
     pick = c.pick(s) if getattr(c, "pick", None) else None
     restore_db(snap)
     ea = first_of(*pick[:2]) if pick else None
+    if caseset == "signed":
+        pos = len(pns.messages())
     ra = send(RAILS, s, c); da = rows(sql); fa = dump_tables()
+    if caseset == "signed":
+        expected = pns.notices(pos, s["jwk"])
+        pos = len(pns.messages())
     pa = picked(pick[2]) if pick else None
     restore_db(snap)
     eb = first_of(*pick[:2]) if pick else None
@@ -350,6 +360,11 @@ for idx in write_idxs:
         open(f"{os.environ['DUMP']}.{idx}.rails", "w").write(ra[2]); open(f"{os.environ['DUMP']}.{idx}.rust", "w").write(rb[2])
     same = compare(c.name, ra, rb)
     probs = full_diff(fa, fb, original_submissions)
+    if caseset == "signed":
+        actual = pns.notices(pos, s["jwk"])
+        print(f"   SQS batches: {len(expected)}/{len(actual)}")
+        if actual != expected:
+            probs.append(f"SQS differs: {expected} vs {actual}")
     if pick:
         # Rails leaves ORDER BY ties to PostgreSQL, whose order changes
         # with each restore: each side must pick the first tool of Rails'

@@ -323,7 +323,7 @@ pub fn date_cast(s: &str) -> Result<Option<NaiveDate>, Invalid> {
 
 /// `ActiveSupport::TimeZone#parts_to_time` (without `:seconds`, which only
 /// `strptime` produces).
-fn parts_to_time(zone: &CalTz, p: &Parts, now_utc: NaiveDateTime) -> Result<NaiveDateTime, Invalid> {
+pub(crate) fn parts_to_time(zone: &CalTz, p: &Parts, now_utc: NaiveDateTime) -> Result<NaiveDateTime, Invalid> {
     let now = zone.utc_to_local(now_utc);
     let year = p.year.unwrap_or(now.year() as i64);
     let mon = p.mon.unwrap_or(now.month() as i64);

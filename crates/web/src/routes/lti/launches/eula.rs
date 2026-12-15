@@ -16,9 +16,9 @@ pub(super) const ID_TOKEN_PREFIX: &str = "external_tool:id_token:";
 pub(super) const CACHE_TTL: i64 = 300;
 pub(super) const HINT_LIFESPAN: i64 = 300;
 
-pub(super) const EULA_USER_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/user";
-pub(super) const EULA_DEPLOYMENT_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/deployment";
-pub(super) const CLAIM: &str = "https://purl.imsglobal.org/spec/lti/claim/";
+pub(in crate::routes::lti) const EULA_USER_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/user";
+pub(in crate::routes::lti) const EULA_DEPLOYMENT_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/deployment";
+pub(in crate::routes::lti) const CLAIM: &str = "https://purl.imsglobal.org/spec/lti/claim/";
 
 pub async fn course_eula_launch(
     State(app): State<AppState>,
@@ -37,7 +37,7 @@ pub async fn account_eula_launch(
 }
 
 /// The launch context (`Course` or `Account`).
-pub(super) struct LaunchCtx {
+pub(in crate::routes::lti) struct LaunchCtx {
     pub kind: &'static str,
     pub id: i64,
     pub name: String,
@@ -48,7 +48,7 @@ pub(super) struct LaunchCtx {
 }
 
 impl LaunchCtx {
-    pub(super) fn course(course: &db::CourseRow) -> Self {
+    pub(in crate::routes::lti) fn course(course: &db::CourseRow) -> Self {
         LaunchCtx {
             kind: "Course",
             id: course.id,
@@ -60,7 +60,7 @@ impl LaunchCtx {
         }
     }
 
-    pub(super) fn claim(&self, opaque_id: &str) -> Value {
+    pub(in crate::routes::lti) fn claim(&self, opaque_id: &str) -> Value {
         let mut claim = json!({"id": opaque_id, "title": self.name, "type": ["Account"]});
         if self.kind == "Course" {
             claim["label"] = json!(self.label);
@@ -175,7 +175,7 @@ pub(super) fn launch_url_13(tool: &ExternalToolRow, settings: &Map<String, Value
 }
 
 /// `Lti::SubstitutionsHelper#all_roles("lti1_3")`.
-pub(super) async fn all_roles_lti13(
+pub(in crate::routes::lti) async fn all_roles_lti13(
     pool: &canvas_db::PgPool,
     user_id: i64,
     course_id: Option<i64>,

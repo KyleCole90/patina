@@ -1,8 +1,9 @@
 //! `Lti::IMS::NoticeHandlersController` (LTI Platform Notification
 //! Service): `index` lists a tool's handlers, `update` subscribes or
 //! unsubscribes one notice type. The context is the tool's own. A
-//! subscription that would send a notice (hello world), or whose URL needs
-//! `matches_tool_domain?`'s looser matching, falls back before any write.
+//! Hello World subscription sends a signed notice after saving the handler.
+
+pub(super) mod delivery;
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -180,9 +181,6 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         return Ok(call.json(StatusCode::OK, empty_json(&notice_type)));
     }
     // write-safety-reset: the delete branch above returns
-    if notice_type == HELLO_WORLD {
-        notice_signing(&call.pool, call.app.test_mode).await?;
-    }
     let mut errs: Vec<&'static str> = Vec::new();
     let max_batch_size = match call.params.value("max_batch_size") {
         None | Some(Param::Null) => None,
@@ -241,20 +239,14 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
     rows::insert_notice_handler(&call.pool, c.tool.id, c.account_id, c.root_account_id, &notice_type, &handler, max_batch_size, now).await.map_err(Fallback::after_write)?;
     // `send_notices` with the hello world builder
     if notice_type == HELLO_WORLD {
-        return Err(unsigned_notice_after_write());
+        let delivery = delivery::Delivery {
+            app: &call.app, pool: &call.pool, now,
+            shard: canvas_db::default_shard_id(&call.pool).await.map_err(Fallback::after_write)?,
+            request_id: call.request_id.as_deref().unwrap_or("MISSING"), host: &call.host,
+        };
+        delivery.hello(&c.tool, &handler).await.map_err(Fallback::after_write)?;
     }
     Ok(call.json(StatusCode::OK, handler_json(&notice_type, &handler, max_batch_size)))
-}
-
-/// `NoticeBuilder#build` signs each notice with `Lti::KeyStorage.present_key`
-/// before `Services::NotificationService.process`. Without a key (the test
-/// stack) the signing raises, as [`unsigned_notice`] does. A configured key
-/// needs the notice JWT and its SQS delivery, which aren't ported.
-pub(super) async fn notice_signing(pool: &canvas_db::PgPool, test_mode: bool) -> Result<(), Fallback> {
-    if super::authorize::present_key_raw(pool, test_mode).await.is_some() {
-        return Err(Fallback("PNS notice JWT and its delivery"));
-    }
-    Ok(())
 }
 
 const UNSIGNED: &str = "undefined method 'sign' for nil";
@@ -262,11 +254,6 @@ const UNSIGNED: &str = "undefined method 'sign' for nil";
 /// `private_key.sign` on the nil present key.
 pub(super) fn unsigned_notice() -> Fallback {
     Fallback::raised("NoMethodError", UNSIGNED.into())
-}
-
-/// [`unsigned_notice`] once the notice's records are saved.
-pub(super) fn unsigned_notice_after_write() -> Fallback {
-    Fallback::after_write(crate::after_write::RubyError { class: "NoMethodError", message: UNSIGNED.into() })
 }
 
 /// `Lti::V1p1::Asset.opaque_identifier_for(context)` for a course or an

@@ -77,12 +77,20 @@ ags_tok = Canvas::Security.create_jwt({ iss: Canvas::Security.config["lti_iss"],
                                         scopes: "https://purl.imsglobal.org/spec/lti-ags/scope/score" })
 Lti::Asset.delete_all
 # notify_h: with handlers each notice is built and signed (no key here)
-if ENV["CASESET"] == "notify_h"
+if ENV["CASESET"] == "signed"
+  Setting.set("dynamic_settings:store/canvas/lti-keys/jwk-present.json", CanvasSecurity::KeyStorage.new_key)
+  DynamicSettings.reset_cache!
+  jwk = Lti::KeyStorage.present_key.slice("n", "e", "kid")
+  token = Canvas::Security.create_jwt({ iss: Canvas::Security.config["lti_iss"], sub: reg.developer_key.global_id,
+                                        aud: "http://www.example.com/login/oauth2/token", iat: now, exp: now + 36_000,
+                                        jti: SecureRandom.uuid, scopes: scopes.first })
+end
+if %w[notify_h signed].include?(ENV["CASESET"])
   %w[LtiAssetProcessorSubmissionNotice LtiAssetProcessorContributionNotice].each do |n|
     Lti::NoticeHandler.create!(context_external_tool: tool, notice_type: n, url: "https://ap.example/notice/#{n}", account: root)
   end
 end
 
-puts JSON.generate(root: root.id, admin_p: admin_p.id, t_p: tp.id, s_p: sp.id, s2_p: s2p.id, c: c.id, tool: tool.id,
+puts JSON.generate(jwk:, token:, root: root.id, admin_p: admin_p.id, t_p: tp.id, s_p: sp.id, s2_p: s2p.id, c: c.id, tool: tool.id,
                    text: text.id, prev: prev.id, plain: plain.id, att: att.id, topic: topic.id, fresh: fresh.id,
                    e1: e1.id, e2: e2.id, gone: gone.id, line_item: ags.reload.line_items.first.id, ags_tok:, s_lti: s.reload.lti_id)

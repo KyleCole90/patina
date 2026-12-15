@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::lti_ags::{self as rows, ResultAttrs};
 use canvas_db::submissions_grading as sg;
-use chrono::{Duration, NaiveDateTime};
+use chrono::{Datelike, Duration, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use super::advantage::{self, all_of, not_found, render_error};
@@ -80,6 +80,31 @@ fn to_f(p: &Param) -> f64 {
     cut.replace('_', "").parse().unwrap_or(0.0)
 }
 
+/// PostgreSQL can store years beyond chrono's upper bound. Keep the
+/// actual year separately and use an equivalent Gregorian cycle for
+/// time zone conversion, leap days and offsets across New Year.
+#[derive(Clone, Copy)]
+struct ScoreTime {
+    year: i64,
+    at: NaiveDateTime,
+}
+
+impl ScoreTime {
+    fn from_date(at: NaiveDateTime) -> Self {
+        Self { year: at.year().into(), at }
+    }
+
+    fn sql(self) -> String {
+        let (year, era) = if self.year > 0 { (i128::from(self.year), "") } else { (1 - i128::from(self.year), " BC") };
+        let fmt = if self.at.and_utc().timestamp_subsec_micros() == 0 {
+            "%m-%d %H:%M:%S"
+        } else {
+            "%m-%d %H:%M:%S%.6f"
+        };
+        format!("{year:04}-{}{era}", self.at.format(fmt))
+    }
+}
+
 /// `parse_timestamp`: `Time.zone.iso8601` (its `ArgumentError` rescued),
 /// then `Time.zone.parse` unless `enforce_iso8601_for_lti_scores` isn't
 /// "false"; `Time.zone.parse`'s own `ArgumentError` isn't rescued.
@@ -88,18 +113,25 @@ fn parse_timestamp(
     zone: &crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
     enforce_iso8601: bool,
-) -> Result<Option<NaiveDateTime>, Fallback> {
+) -> Result<Option<ScoreTime>, Fallback> {
     let Some(t) = raw.filter(|t| !t.trim().is_empty()) else { return Ok(None) };
     if let Some(at) = crate::time_parse::zone_iso8601(zone, t) {
-        return Ok(Some(at));
+        return Ok(Some(ScoreTime::from_date(at)));
     }
     if enforce_iso8601 {
         return Ok(None);
     }
     match crate::time_parse::zone_parse(zone, t, now) {
-        Ok(at) => Ok(at),
+        Ok(at) => Ok(at.map(ScoreTime::from_date)),
         Err(crate::time_parse::Invalid::Raised(m)) => Err(Fallback::raised("ArgumentError", m)),
-        Err(crate::time_parse::Invalid::Unmodeled) => Err(Fallback("AGS timestamp outside chrono's range")),
+        Err(crate::time_parse::Invalid::Unmodeled) => {
+            let mut parts = crate::time_parse::date_parse(t)?;
+            let Some(year) = parts.year else { return Ok(None) };
+            let equivalent = 2000 + year.rem_euclid(400);
+            parts.year = Some(equivalent);
+            let at = crate::time_parse::parts_to_time(zone, &parts, now)?;
+            Ok(Some(ScoreTime { year: year.saturating_add(i64::from(at.year()) - equivalent), at }))
+        }
     }
 }
 
@@ -305,11 +337,12 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     let all_results = rows::results_for_user(pool, li.id, user).await?;
     let result = all_results.iter().find(|r| r.workflow_state == "active").cloned();
     if let Some(r) = &result
-        && r.updated_at > timestamp
+        && (i64::from(r.updated_year), r.updated_at.ordinal(), r.updated_at.time())
+            > (timestamp.year, timestamp.at.ordinal(), timestamp.at.time())
     {
         // `result.updated_at` interpolated: `TimeWithZone#iso8601(3)` in `Time.zone`
         let iso = crate::page::env_helpers::iso8601_in(&zone, r.updated_at);
-        let shown_at = format!("{}{}{}", &iso[..19], r.updated_at.format("%.3f"), &iso[19..]);
+        let shown_at = format!("{:04}{}{}{}", r.updated_year, &iso[4..19], r.updated_at.format("%.3f"), &iso[19..]);
         return Ok(bad(
             StatusCode::BAD_REQUEST,
             &format!("Provided timestamp of {ts_raw} before last updated timestamp of {shown_at}"),
@@ -358,10 +391,12 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         }
     }
     if let (Some(raw), Some(at)) = (&submitted_raw, submitted_at)
-        && at > now + Duration::minutes(1)
+        && (at.year > i64::from(now.year()) + 1 || (at.year == i64::from(at.at.year()) && at.at > now + Duration::minutes(1)))
     {
         return Ok(bad(StatusCode::BAD_REQUEST, &format!("Provided submitted_at timestamp of {raw} in the future")));
     }
+    let submitted_time = submitted_at;
+    let submitted_at = submitted_time.map(|t| t.at);
     // `submission_type`; `verify_valid_content_item_submission_type`
     let submission_type = if !file_items.is_empty() {
         "online_upload".to_string()
@@ -482,6 +517,9 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         clock: &call.clock,
         domain_root_account_id: call.domain_root_account_id.unwrap_or(adv.course.root_account_id),
     };
+    if let Some(t) = submitted_time.filter(|t| t.year != i64::from(t.at.year())) {
+        rows::validate_score_time(pool, &t.sql()).await?;
+    }
     let mut wrote = false;
     // Metrics are best effort. Keep all proxy-capable prechecks before
     // the outbound request, so Rails cannot report the same event again.
@@ -722,13 +760,17 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         result_score,
         result_maximum,
     };
+    let timestamp_sql = timestamp.sql();
+    if timestamp.year != i64::from(timestamp.at.year()) {
+        rows::validate_score_time(pool, &timestamp_sql).await.map_err(Fallback::after_write)?;
+    }
     if result.is_none() && !all_results.is_empty() {
         // A soft-deleted result still owns the unique key. Rails rolls
         // back scoring and the insert together, keeping submit_homework.
         // Let PostgreSQL produce the actual constraint error before grading.
         let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         let sub_id = existing_sub.as_ref().map(|s| s.id);
-        let result = rows::insert_result(&mut *tx, li.id, user, sub_id, adv.course.root_account_id, &attrs, timestamp).await;
+        let result = rows::insert_result(&mut *tx, li.id, user, sub_id, adv.course.root_account_id, &attrs, &timestamp_sql).await;
         tx.rollback().await.map_err(Fallback::after_write)?;
         result.map_err(Fallback::after_write)?;
     }
@@ -821,12 +863,12 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
                 None => None,
             };
             let root = sub_root.unwrap_or(adv.course.root_account_id);
-            rows::insert_result(pool, li.id, user, submission_id, root, &attrs, timestamp)
+            rows::insert_result(pool, li.id, user, submission_id, root, &attrs, &timestamp_sql)
                 .await
                 .map_err(|e| if wrote { Fallback::after_write(e) } else { Fallback::from(e) })?
         }
         Some(r) => {
-            rows::update_result(pool, r.id, &attrs, call.params.value("comment").is_none(), timestamp)
+            rows::update_result(pool, r.id, &attrs, call.params.value("comment").is_none(), &timestamp_sql)
                 .await
                 .map_err(|e| if wrote { Fallback::after_write(e) } else { Fallback::from(e) })?;
             r.id

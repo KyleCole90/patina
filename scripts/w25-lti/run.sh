@@ -15,7 +15,9 @@ export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w25-lti/x86_64-unknown-
 # in its own container on the compose network (the host doesn't take
 # connections from containers)
 les="canvas-les-$SLOT"
-ds_yml=/scratch/wave25/lti/dynamic_settings.yml
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+ds_yml=$tmp/dynamic_settings.yml
 { cat config/dynamic_settings.yml
   printf 'test:\n  config:\n    canvas:\n      live-events-subscription-service:\n        app-host: "http://%s:8080"\n' "$les"
 } >"$ds_yml"
@@ -25,7 +27,26 @@ if [[ $1 == ds ]]; then
   docker rm -f "$les" >/dev/null 2>&1 || true
   docker run -d --rm --name "$les" --network canvas-lms_default -v "$d/fake_les.py:/fake_les.py:ro" \
     python:3-alpine python -B /fake_les.py 0.0.0.0 8080 >/dev/null
-  trap 'docker rm -f "$les" >/dev/null 2>&1' EXIT
+  trap 'docker rm -f "$les" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
+elif [[ $1 == signed ]]; then
+  export PNS_SQS="canvas-pns-$SLOT"
+  docker run -d --rm --name "$PNS_SQS" --network canvas-lms_default \
+    -v "$d/../fakes/pns_sqs.py:/pns.py:ro" python:3-alpine python -B /pns.py >/dev/null
+  trap 'docker rm -f "$PNS_SQS" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
+  cat >"$tmp/notification_service.yml" <<EOF
+test:
+  region: us-east-1
+  endpoint: http://$PNS_SQS:8080
+  vault_credential_path: sts/pns
+  notification_service_queue_name: pns
+EOF
+  printf 'test:\n  sts/pns:\n    access_key: example\n    secret_key: example\n' >"$tmp/vault_contents.yml"
+  for file in notification_service.yml vault_contents.yml; do
+    CANVAS_TEST_SERVER_ARGS+=" -v $tmp/$file:/usr/src/app/config/$file:ro"
+    CANVAS_RUST_SERVER_ARGS+=" -v $tmp/$file:/usr/src/app/config/$file:ro"
+  done
+  CANVAS_TEST_SERVER_ARGS+=" -e AWS_EC2_METADATA_DISABLED=true"
+  CANVAS_RUST_SERVER_ARGS+=" -e AWS_EC2_METADATA_DISABLED=true"
 fi
 extra="-e CASESET=$1"
 rust/scripts/rails-test-server.sh >/dev/null

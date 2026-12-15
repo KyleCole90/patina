@@ -315,11 +315,15 @@ pub struct ScoreResult {
     pub id: i64,
     pub workflow_state: String,
     pub updated_at: NaiveDateTime,
+    pub updated_year: i32,
 }
 
 /// `Lti::Result.where(line_item:, user:)` (any state), lowest id first.
 pub async fn results_for_user(pool: &PgPool, line_item_id: i64, user_id: i64) -> Result<Vec<ScoreResult>, sqlx::Error> {
-    sqlx::query_as("SELECT id, workflow_state, updated_at FROM public.lti_results WHERE lti_line_item_id = $1 AND user_id = $2 ORDER BY id")
+    sqlx::query_as("SELECT id, workflow_state, extract(year from updated_at)::int AS updated_year,
+        CASE WHEN updated_at >= TIMESTAMP '262143-01-01' THEN updated_at -
+             make_interval(years => (extract(year from updated_at)::int / 400 - 5) * 400)
+             ELSE updated_at END AS updated_at FROM public.lti_results WHERE lti_line_item_id = $1 AND user_id = $2 ORDER BY id")
         .bind(line_item_id)
         .bind(user_id)
         .fetch_all(pool)
@@ -345,12 +349,12 @@ pub async fn insert_result(
     submission_id: Option<i64>,
     root_account_id: i64,
     a: &ResultAttrs<'_>,
-    at: NaiveDateTime,
+    at: &str,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO public.lti_results (lti_line_item_id, user_id, submission_id, root_account_id, activity_progress,
            grading_progress, comment, extensions, result_score, result_maximum, created_at, updated_at, workflow_state)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $11, 'active') RETURNING id",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11::text::timestamp, $11::text::timestamp, 'active') RETURNING id",
     )
     .bind(line_item_id)
     .bind(user_id)
@@ -369,11 +373,11 @@ pub async fn insert_result(
 
 /// `result.update!(scores_params.merge(updated_at: timestamp))`; a key
 /// `scores_params` doesn't have keeps its value.
-pub async fn update_result(pool: &PgPool, id: i64, a: &ResultAttrs<'_>, keep_comment: bool, at: NaiveDateTime) -> Result<(), sqlx::Error> {
+pub async fn update_result(pool: &PgPool, id: i64, a: &ResultAttrs<'_>, keep_comment: bool, at: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.lti_results SET activity_progress = $2, grading_progress = $3,
            comment = CASE WHEN $8 THEN comment ELSE $4 END, extensions = $5::jsonb,
-           result_score = $6, result_maximum = $7, updated_at = $9 WHERE id = $1",
+           result_score = $6, result_maximum = $7, updated_at = $9::text::timestamp WHERE id = $1",
     )
     .bind(id)
     .bind(a.activity_progress)
@@ -387,6 +391,12 @@ pub async fn update_result(pool: &PgPool, id: i64, a: &ResultAttrs<'_>, keep_com
     .execute(pool)
     .await
     .map(drop)
+}
+
+/// Check out-of-range dates before committing a grade. Rails rolls back
+/// the grade with a failed Lti::Result insert.
+pub async fn validate_score_time(pool: &PgPool, at: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT $1::text::timestamp").bind(at).execute(pool).await.map(drop)
 }
 
 /// What the scores service reads off the submission and assignment.
@@ -1640,4 +1650,59 @@ pub async fn update_mapped_assignment(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Metadata needed after a platform notice has persisted its assets.
+#[derive(FromRow)]
+pub struct NoticeAsset {
+    pub uuid: String,
+    pub digest: String,
+    pub title: Option<String>,
+    pub size: Option<i64>,
+    pub content_type: Option<String>,
+    pub timestamp: Option<NaiveDateTime>,
+}
+
+pub async fn notice_asset(pool: &PgPool, submission: i64, locator: AssetLocator) -> Result<Option<NoticeAsset>, sqlx::Error> {
+    let (attempt, file, entry) = locator.columns();
+    sqlx::query_as(
+        "SELECT a.uuid::text, a.sha256_checksum AS digest, f.display_name AS title,
+                COALESCE(f.size, octet_length(v.message), octet_length(s.body))::bigint AS size,
+                COALESCE(f.content_type, 'text/html') AS content_type,
+                COALESCE(f.modified_at, v.created_at, s.submitted_at) AS timestamp
+         FROM public.lti_assets a JOIN public.submissions s ON s.id=a.submission_id
+         LEFT JOIN public.attachments f ON f.id=a.attachment_id
+         LEFT JOIN public.discussion_entry_versions v ON v.id=a.discussion_entry_version_id
+         WHERE a.submission_id=$1 AND (a.submission_attempt=$2 OR a.attachment_id=$3 OR a.discussion_entry_version_id=$4)"
+    ).bind(submission).bind(attempt).bind(file).bind(entry).fetch_optional(pool).await
+}
+
+#[derive(FromRow)]
+pub struct NoticeContribution {
+    pub lti_id: Option<String>,
+    pub parent: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub attachment_id: Option<i64>,
+    pub user_id: i64,
+}
+
+pub async fn notice_contribution(pool: &PgPool, version: i64) -> Result<NoticeContribution, sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_entries SET lti_id = gen_random_uuid()::text WHERE lti_id IS NULL
+         AND id IN (SELECT unnest(ARRAY[e.id, e.parent_id]) FROM public.discussion_entries e
+                    JOIN public.discussion_entry_versions v ON v.discussion_entry_id=e.id WHERE v.id=$1)"
+    ).bind(version).execute(pool).await?;
+    sqlx::query_as(
+        "SELECT e.lti_id, p.lti_id AS parent, e.created_at, e.updated_at, e.attachment_id, v.user_id
+         FROM public.discussion_entry_versions v JOIN public.discussion_entries e ON e.id=v.discussion_entry_id
+         LEFT JOIN public.discussion_entries p ON p.id=e.parent_id WHERE v.id=$1"
+    ).bind(version).fetch_one(pool).await
+}
+
+pub async fn notice_activity(pool: &PgPool, processor: i64) -> Result<(String, String, Option<String>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.lti_context_id, a.title, ap.custom::text FROM public.lti_asset_processors ap
+         JOIN public.assignments a ON a.id=ap.assignment_id WHERE ap.id=$1"
+    ).bind(processor).fetch_one(pool).await
 }
