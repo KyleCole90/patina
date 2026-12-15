@@ -333,7 +333,12 @@ async fn render_raised_page(
         || parts2.uri.path().ends_with(".txt");
     let request_parameters =
         crate::api::error_report::inspect_body(h("content-type").as_deref(), body).unwrap_or_else(|| "{}".into());
-    let before_format = error_at.is_some_and(|a| a.before_format);
+    // ExceptionsApp starts a fresh HTML response at /500, but the
+    // original route defaults still determine the request format.
+    let before_format = error_at.is_some_and(|a| a.before_format) || !path_parameters.is_empty();
+    if path_parameters.contains(&("format", "json")) {
+        req.html_format = false;
+    }
     // a registered path extension (`.atom`) decides the format before Accept
     let json_request = parts2.extensions.get::<crate::api::error_report::OriginalRoute>().is_some()
         || !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");

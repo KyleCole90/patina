@@ -172,7 +172,9 @@ async fn serve_jwks(app: AppState, mut req: Request, prefix: &'static str) -> Re
     let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     let has_sess = super::misc::has_session_cookie(req.headers());
     req.extensions_mut().remove::<crate::session_sync::UserIdSlot>();
-    let res = api::serve(app, req, move |call| jwks(call, prefix, xhr)).await;
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    let res = api::serve(app, req, move |call| jwks(call, prefix, xhr, parts)).await;
     public_response(res, rc, has_sess)
 }
 
@@ -193,9 +195,9 @@ async fn private_keys(call: &Call, prefix: &str) -> Result<Vec<Value>, Fallback>
             .map_err(|e| Fallback::raised("Diplomat::UnknownStatus", e.0))?;
         // `get_key`: `JSON::JWK.new(JSON.parse(value)) if value.present?`
         let Some(raw) = raw.filter(|v| !v.trim().is_empty()) else { continue };
-        // Oj's message for bad JSON is its parser's own; Rust doesn't model it
-        let jwk = serde_json::from_str::<Value>(&raw).map_err(|_| Fallback("stored JWK that isn't JSON"))?;
-        keys.push(jwk);
+        let jwk = crate::api::oj::parse(raw.as_bytes())
+            .map_err(|error| Fallback::raised(error.class, error.message))?;
+        keys.push(jwk.value.to_json());
     }
     Ok(keys)
 }
@@ -384,9 +386,8 @@ impl Curve {
 
 /// `response.set_header("Cache-Control", value)` as
 /// `ActionDispatch::Http::Cache::Response#merge_and_normalize_cache_control!`
-/// rewrites it when the response commits. `None` where that raises: Rails
-/// then renders through `ExceptionsApp`, which Rust doesn't model.
-fn normalized_cache_control(value: &str) -> Option<String> {
+/// rewrites it when the response commits. Propagate exceptions raised by malformed directives.
+fn normalized_cache_control(value: &str) -> Result<String, (&'static str, &'static str)> {
     const SPECIAL: [&str; 6] = ["no-store", "no-cache", "max-age", "public", "private", "must-revalidate"];
     /// `cache_control[:extras]`: the list, or what an `extras` directive put there.
     enum Extras<'a> {
@@ -416,17 +417,17 @@ fn normalized_cache_control(value: &str) -> Option<String> {
                 Extras::List(list) => list.push(segment),
                 Extras::Text(text) => text.push_str(segment),
                 // NoMethodError: undefined method '<<' for true
-                Extras::True => return None,
+                Extras::True => return Err(("NoMethodError", "undefined method '<<' for true")),
             }
         }
     }
     let extras = |options: &mut Vec<String>| match &extras {
         Extras::List(list) => {
             options.extend(list.iter().map(|s| s.to_string()));
-            Some(())
+            Ok(())
         }
-        // TypeError: no implicit conversion of String (or true) into Array
-        Extras::Text(_) | Extras::True => None,
+        Extras::Text(_) => Err(("TypeError", "no implicit conversion of String into Array")),
+        Extras::True => Err(("TypeError", "no implicit conversion of true into Array")),
     };
     let mut options: Vec<String> = Vec::new();
     if control.contains_key("no-store") {
@@ -443,7 +444,7 @@ fn normalized_cache_control(value: &str) -> Option<String> {
     } else {
         if let Some(max_age) = control.get("max-age") {
             // NoMethodError: undefined method 'to_i' for true
-            let max_age = (*max_age)?;
+            let max_age = max_age.ok_or_else(|| ("NoMethodError", "undefined method 'to_i' for true"))?;
             options.push(format!("max-age={}", ruby_to_i(max_age)));
         }
         options.push(if control.contains_key("public") { "public" } else { "private" }.into());
@@ -452,7 +453,7 @@ fn normalized_cache_control(value: &str) -> Option<String> {
         }
         extras(&mut options)?;
     }
-    Some(options.join(", "))
+    Ok(options.join(", "))
 }
 
 /// Ruby's `String#to_i`, digits kept as text (a Bignum prints in full).
@@ -484,8 +485,21 @@ fn ruby_to_i(s: &str) -> String {
     }
 }
 
-async fn jwks(call: Call, prefix: &'static str, xhr: bool) -> Outcome {
-    let keys = private_keys(&call, prefix).await?;
+async fn jwks(
+    call: Call,
+    prefix: &'static str,
+    xhr: bool,
+    mut parts: axum::http::request::Parts,
+) -> Outcome {
+    // SecurityController skips load_user. Parsing keys can raise before
+    // render chooses a response content type.
+    let keys = private_keys(&call, prefix).await.inspect_err(|_| {
+        crate::after_write::note_who(None, call.ctx.domain_root_account.id);
+        crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
+            before_format: true,
+            ..Default::default()
+        });
+    })?;
     let public: Vec<Value> = keys.iter().map(public_jwk).collect::<Result<_, _>>()?;
     if call.params.has("rotation_check") {
         let now = call.ctx.clock.now_naive();
@@ -523,8 +537,28 @@ async fn jwks(call: Call, prefix: &'static str, xhr: bool) -> Outcome {
     let mut res = call.json(json!({ "keys": public }));
     // `cache_buster` replaces the header outside the API unless it's an XHR
     if call.ctx.api || xhr {
-        let value = normalized_cache_control(&format!("max-age={age}"))
-            .ok_or(Fallback("Cache-Control the response commit raises on"))?;
+        let value = match normalized_cache_control(&format!("max-age={age}")) {
+            Ok(value) => value,
+            Err((class, message)) => {
+                // ShowExceptions re-enters the controller stack after the
+                // response commit failed, outside Rack::ETag.
+                parts.extensions.insert(crate::api::error_report::OriginalRequestPath(parts.uri.path().into()));
+                parts.method = axum::http::Method::GET;
+                parts.uri = parts.uri.query().and_then(|q| format!("/500?{q}").parse().ok())
+                    .unwrap_or_else(|| axum::http::Uri::from_static("/500"));
+                let params: &'static [(&str, &str)] = if call.ctx.api {
+                    &[("format", "json"), ("controller", "security"), ("action", "jwks")]
+                } else {
+                    &[("controller", "security"), ("action", "jwks")]
+                };
+                let mut error = crate::page::error_pages::exception_page(
+                    call.ctx.app.clone(), parts, axum::body::Bytes::new(), class, message.into(),
+                    "o=security;n=jwks;o=security;n=jwks;", params,
+                ).await;
+                error.extensions_mut().insert(crate::conditional::OutsideEtag);
+                return Ok(error);
+            }
+        };
         // Rack refuses a header value with a newline before it reaches the client
         let value = HeaderValue::from_str(&value)
             .map_err(|_| Fallback::raised("ArgumentError", format!("invalid header value: {value:?}")))?;
