@@ -1770,18 +1770,22 @@ pub async fn update_participants_after_message(
     if has_attachments {
         sqlx::query(
             "UPDATE public.conversation_participants SET has_attachments = true \
-             WHERE conversation_id = $1 AND has_attachments = false",
+             WHERE conversation_id = $1 AND has_attachments = false \
+             AND ($2::bigint[] IS NULL OR user_id = ANY($2))",
         )
         .bind(conversation_id)
+        .bind(only_user_ids)
         .execute(pool)
         .await?;
     }
     if has_media_objects {
         sqlx::query(
             "UPDATE public.conversation_participants SET has_media_objects = true \
-             WHERE conversation_id = $1 AND has_media_objects = false",
+             WHERE conversation_id = $1 AND has_media_objects = false \
+             AND ($2::bigint[] IS NULL OR user_id = ANY($2))",
         )
         .bind(conversation_id)
+        .bind(only_user_ids)
         .execute(pool)
         .await?;
     }
