@@ -105,7 +105,12 @@ def one(base, s, c, jar):
 def send(base, s, c):
     jar = {}
     for step in c.pre:
-        one(base, s, step, jar)
+        _, hd, _ = one(base, s, step, jar)
+        if isinstance(c.path, str) and "@state" in c.path:
+            from copy import copy
+            c = copy(c)
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(hd["location"]).query)["state"][0]
+            c.path = c.path.replace("@state", urllib.parse.quote(state))
     if getattr(c, "sql", None):
         sql = c.sql(s) if callable(c.sql) else c.sql
         subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-c", sql], check=True)
@@ -171,9 +176,11 @@ def norm(b):
     if b is None:
         return None
     b = norm_files_contexts(b)
+    if caseset == "mapped_ids" and "<html" in b:
+        b = re.sub(r">\s+<", "><", b)
     if caseset == "zones" and '<form id="course_reload_form"' in b:
         # ERB adds whitespace around text and at the end of class lists.
-        b = re.sub(r'\s*([<>])\s*', r'', b)
+        b = re.sub(r'\s*([<>])\s*', r'\1', b)
         b = re.sub(r'class="([^"]*)"', lambda m: 'class="' + m[1].strip() + '"', b)
     if caseset == "token_scopes":
         b = re.sub(r'("visible_token":")[A-Za-z0-9._~-]{60,}(")', r'\1TOKEN\2', b)
@@ -267,6 +274,10 @@ MASK_TABLE = {("user_account_associations", "updated_at"),
               # `SubmissionLifecycleManager` inserts with the database's now()
               ("submissions", "created_at"), ("submissions", "updated_at")}
 
+if caseset == "merges":
+    # UserMerge moves pseudonyms with updated_at=NOW().
+    MASK_TABLE.add(("pseudonyms", "updated_at"))
+
 if caseset == "token_scopes":
     MASK_TABLE.update(("access_tokens", c) for c in ("crypted_token", "crypted_refresh_token", "token_hint"))
 
@@ -283,6 +294,9 @@ def masked(cols, lines, table=""):
             i = names.index("data")
             if i < len(f):
                 f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash|lti_id): [^\\]*', r'\1: M', f[i])
+                if caseset == "observe" and table == "error_reports":
+                    # The cookie middleware logs request profiling before the exception.
+                    f[i] = re.sub(r'(?<=;)(?:b|m|u|y|d|rlr)=[0-9.]+;', '', f[i])
         out.append(re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'UUID', "\t".join(f)))
     return sorted(out)
 

@@ -291,6 +291,20 @@ def bookmarks(s):
 SETS["bookmarks"] = bookmarks
 
 
+def drive(s):
+    start = Case("start", "/oauth?service=google_drive&return_to=%2Fprofile%2Fsettings", who="user")
+    return [start, Case("anonymous start", "/oauth?service=google_drive"),
+            *[Case(f"drive {name}", "/oauth_success?service=google_drive&code=" + code + "&state=@state",
+                   who=who, pre=[start], drop=drop)
+              for name, who, code, drop in [("ok", "user", "good", []), ("bad", "user", "bad", []),
+                                            ("wrong nonce", "user", "good", ["_normandy_session"])]],
+            Case("logged out", "/oauth_success?service=google_drive&code=bad&state=invalid"),
+            Case("invalid", "/oauth_success?service=google_drive&code=good&state=invalid", who="user")]
+
+
+SETS["drive"] = drive
+
+
 def contexts(s):
     course = f"/courses/{s['course']}"
     account = f"/accounts/{s['root']}"
@@ -303,3 +317,126 @@ def contexts(s):
 
 
 SETS["contexts"] = contexts
+
+
+def observe(s):
+    path = "/api/v1/users/self/observees"
+    saml = f"UPDATE authentication_providers SET parent_registration=TRUE WHERE id={s['ap']}"
+    out = [Case(f"observe {name}", path, who=who, accept=JSON, method="POST", sql=sql,
+                form={"observee[unique_id]": uid, "observee[password]": pwd}) for name, who, uid, pwd, sql in [
+                    ("ok", "other", "ldapuser1", "secret1", None),
+                    ("unknown", "other", "unknown", "secret1", None),
+                    ("bad", "other", "ldapuser1", "incorrect", None),
+                    ("local", "other", "named.later@example.com", "password123", None),
+                    ("saml", "other", "ldapuser1", "not-used", saml),
+                    ("logged out", None, "ldapuser1", "secret1", None),
+                ]]
+    for old in ["secret1", "incorrect"]:
+        out.append(Case(f"pw {old}", "/profile", method="PUT", who="user", accept=JSON, headers={**XHR, "X-CSRF-Token": "@jar"},
+                        pre=[Case("csrf", "/profile/settings", who="user")],
+                        form={"user[name]": "Plain User", "pseudonym[password_id]": s["user_p"],
+                              "pseudonym[change_password]": "1", "pseudonym[old_password]": old,
+                              "pseudonym[password]": "new-password-123", "pseudonym[password_confirmation]": "new-password-123"}))
+    return out
+
+
+SETS["observe"] = observe
+
+
+def update_session(s):
+    flash = Case("flash", "/oauth?service=unavailable", who="user")
+    return [Case(f"update {who} redirect={back}", "/api/v1/users/self", method="PUT", accept=JSON, who=who,
+                 pre=[flash] if who else [],
+                 form={"user[name]": "Session User", **({"redirect_to_previous": "1"} if back else {})})
+            for who in ["user", None] for back in [False, True]]
+
+
+SETS["update_session"] = update_session
+
+
+def merges(s):
+    # The fixture references only local users. A non-default shard row
+    # must not divert a local request to the other shard.
+    shard = """INSERT INTO switchman_shards(id,name,created_at,updated_at)
+               VALUES(427,'unused',TIMESTAMP '2026-12-10',TIMESTAMP '2026-12-10') ON CONFLICT DO NOTHING"""
+    path = f"/api/v1/users/{s['ext']}/merge_into/{s['shorty']}"
+    merge = Case("merge local", path, method="PUT", accept=JSON, who="admin", sql=shard)
+    return [merge, Case("split local", f"/api/v1/users/{s['shorty']}/split", method="POST",
+                        accept=JSON, who="admin", pre=[merge], sql=shard),
+            Case("merge denied", path, method="PUT", accept=JSON, who="user"),
+            Case("merge logged out", path, method="PUT", accept=JSON)]
+
+
+SETS["merges"] = merges
+
+
+def grades(s):
+    bad = f"UPDATE grading_standards SET data = NULL WHERE id = {s['gs']}"
+    return [Case(f"grades {kind}", "/grades", who=who, sql=query) for kind, who, query in [
+        ("default", "user", None), ("nil", "user", bad), ("empty", "user", bad.replace("NULL", "'--- []'")),
+        ("teacher", "other", bad), ("logged out", None, bad)]]
+
+
+SETS["grades"] = grades
+
+
+def deleted(s):
+    prefix = f"/api/v1/courses/{s['course']}"
+    paths = ["modules", "users", "discussion_topics", "pages", "groups", "features", "grading_standards",
+             "rubrics", "course_paces", "smartsearch", "ai_experiences", "brand_variables", "sections"]
+    return [Case(f"deleted {sub} {tok or who}", prefix + "/" + sub, who=who, token=tok, accept=JSON)
+            for sub in paths for who, tok in [(None, "inst"), ("admin", None), (None, None)]]
+
+
+SETS["deleted"] = deleted
+
+
+def stored_yaml(s):
+    path = f"/api/v1/courses/{s['course']}/rubrics/{s['rubric']}"
+    disallowed = f"UPDATE rubrics SET data = '--- !ruby/object:NotPermitted {{}}' WHERE id = {s['rubric']}"
+    return [Case("rubric zone", path, who="other", accept=JSON),
+            Case("rubric rejected tag", path, who="other", accept=JSON, sql=disallowed),
+            Case("rubric logged out", path, accept=JSON, sql=disallowed),
+            Case("rubric student", path, who="user", accept=JSON, sql=disallowed)]
+
+
+SETS["stored_yaml"] = stored_yaml
+
+
+def mapped_ids(s):
+    course = f"/api/v1/courses/{s['course']}"
+    paths = [
+        "/api/v1/users/sis_user_id:seed-user/communication_channels",
+        "/api/v1/users/hex:sis_user_id:736565642d75736572/communication_channels",
+        "/api/v1/users/sis_user_id:missing/communication_channels",
+        f"/api/v1/users/uuid:{s['user_uuid']}/logins",
+        "/api/v1/accounts/hex:sis_account_id:736565642d6163636f756e74",
+        f"/api/v1/accounts/uuid:{s['account_uuid']}",
+        "/accounts/sis_account_id:seed-account/files",
+        course + "/sections/sis_section_id:seed-section/pace",
+        course + "/sections/sis_integration_id:seed-integration/pace",
+        f"/courses/{s['course']}/sections/sis_section_id:seed-section",
+        f"/api/v1/accounts/{s['root']}/accessibility_issue_summary?enrollment_term_id=sis_term_id:seed-term",
+    ]
+    cases = [Case(f"mapped {path}", path, who="admin", accept=JSON) for path in paths]
+    cases.extend(Case(f"mapped {who}", paths[0], who=who, accept=JSON) for who in ["other", None])
+    cases.append(Case("mapped term update", course, who="admin", method="PUT", accept=JSON,
+                      form={"course[enrollment_term_id]": "sis_term_id:seed-term"}))
+    return cases
+
+
+SETS["mapped_ids"] = mapped_ids
+
+
+def module_yaml(s):
+    path = f"/api/v1/courses/{s['course']}/modules/{s['mod']}"
+    cases = [Case("module list invalid prerequisites", path.rsplit("/", 1)[0], who="other", accept=JSON,
+                  sql=f"UPDATE context_modules SET prerequisites='--- foo' WHERE id={s['mod']}")]
+    return cases + [
+            Case(f"module {col} {data}", path + suffix, who="other", accept=JSON,
+                 sql=f"UPDATE context_modules SET {col}='--- {data}' WHERE id={s['mod']}")
+            for col, suffix in [("prerequisites", ""), ("completion_requirements", "/items")]
+            for data in ["{}", "foo", "[text]", "[null]", "[1]", "{key: 1}"]]
+
+
+SETS["module_yaml"] = module_yaml

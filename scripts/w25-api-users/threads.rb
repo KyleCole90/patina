@@ -1,0 +1,6 @@
+private_thread = Conversation.initiate([ext, other], true)
+private_thread.add_message(ext, "A private message")
+private_thread.add_message(other, "Unread response")
+thread = Conversation.initiate([ext, user, other], false)
+thread.add_message(user, "A group message")
+thread.add_message(ext, "Reply to the group")

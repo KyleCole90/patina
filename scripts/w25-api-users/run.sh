@@ -47,10 +47,12 @@ if [[ "${RAILS_ONLY:-0}" != "1" ]]; then
 fi
 if [[ -n "${FAKE_HOST:-}" ]]; then
   for c in "$CANVAS_TEST_SERVER_NAME" $([[ "${RAILS_ONLY:-0}" != "1" ]] && echo "$CANVAS_RUST_SERVER_NAME"); do
-    docker exec "$c" ruby -rsocket -e '
-      ips = Addrinfo.getaddrinfo(ARGV[0], 443).map(&:ip_address).uniq
-      abort "unexpected fake address: #{ips}" unless ips.include?(ARGV[1]) && (ips - [ARGV[1], "fd00::1"]).empty?
-    ' "$FAKE_HOST" "$FAKE_IP"
+    for fake_host in $FAKE_HOST; do
+      docker exec "$c" ruby -rsocket -e '
+        ips = Addrinfo.getaddrinfo(ARGV[0], 443).map(&:ip_address).uniq
+        abort "unexpected fake address: #{ips}" unless ips.include?(ARGV[1]) && (ips - [ARGV[1], "fd00::1"]).empty?
+      ' "$fake_host" "$FAKE_IP"
+    done
   done
 fi
 if [[ -n "${captcha_config:-}" ]]; then
@@ -69,7 +71,7 @@ if [[ -n "${EXTRA_SEED:-}" ]]; then
 else
   cp "$d/${2:-seed.rb}" "$seed_file"
 fi
-seed="docker exec -i -e AUTH_BRAND=${AUTH_BRAND:-0} -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < '$seed_file'"
+seed="docker exec -i -e LDAP_HOST=w25-ldap-$SLOT -e AUTH_BRAND=${AUTH_BRAND:-0} -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < '$seed_file'"
 rails_url="http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000"
 rust_url="$rails_url"
 if [[ "${RAILS_ONLY:-0}" != "1" ]]; then

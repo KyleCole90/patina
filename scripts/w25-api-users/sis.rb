@@ -1,0 +1,7 @@
+user_p.update!(sis_user_id: "seed-user")
+course.update!(sis_source_id: "seed-course")
+course.default_section.update!(sis_source_id: "seed-section", integration_id: "seed-integration")
+course.enrollment_term.update!(sis_source_id: "seed-term")
+sub = root.sub_accounts.create!(name: "Sub")
+sub.update_column(:sis_source_id, "seed-account")
+ids.merge!(sub: sub.id, account_uuid: sub.uuid, user_uuid: user.uuid)
