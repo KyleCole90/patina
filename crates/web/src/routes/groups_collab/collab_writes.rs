@@ -10,6 +10,7 @@ use canvas_policy::ids::UserId;
 use serde_json::{Map, Value, json};
 
 use super::collab_conf::check_collaborations_configured;
+use super::{content_item, drive::Drive};
 use super::collab_conf_html::yaml_get_str_pub;
 use super::{ContextObj, Outcome, api_prologue, find_course, find_group, local_id, viewer_id};
 use crate::AppState;
@@ -34,7 +35,7 @@ fn wants_json(req: &Request) -> bool {
             .is_some_and(|a| a.contains("application/json"))
 }
 
-/// `CollaborationsController#create`: creates an EtherPad collaboration
+/// `CollaborationsController#create`: creates a document or tool collaboration
 /// (including author collaborator, `StreamItem`, `update_members`, and
 /// `Collaboration Invitation` notifications).
 pub async fn create(State(app): State<AppState>, Path(raw_ctx): Path<String>, req: Request) -> Response {
@@ -43,6 +44,7 @@ pub async fn create(State(app): State<AppState>, Path(raw_ctx): Path<String>, re
     } else {
         Kind::Course
     };
+    let path = req.uri().path().to_owned();
     let html = !wants_json(&req);
     let headers = req.headers().clone();
     let xhr = headers
@@ -50,6 +52,7 @@ pub async fn create(State(app): State<AppState>, Path(raw_ctx): Path<String>, re
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     api::serve_json(app, req, move |call| async move {
+        if let Some(res) = crate::routes::users::become_user_redirect(&call, &headers, &path).await? { return Ok(res); }
         let logged_in = call.ctx.login.is_some();
         let res = create_action(call, kind, raw_ctx, html, xhr, headers).await?;
         if logged_in {
@@ -105,7 +108,10 @@ fn collab_param_ids(call: &Call, key: &str) -> Result<Vec<i64>, Fallback> {
 
 fn collab_stream_yaml(
     id: i64,
-    collab_type: &str,
+    collab_type: Option<&str>,
+    url: Option<&str>,
+    data: &Value,
+    lookup: Option<&str>,
     class_name: &str,
     user_id: i64,
     context_id: i64,
@@ -144,14 +150,14 @@ fn collab_stream_yaml(
     };
     let entries = vec![
         ("id", RubyValue::Int(id)),
-        ("collaboration_type", s(collab_type)),
+        ("collaboration_type", opt(collab_type)),
         ("document_id", RubyValue::Nil),
         ("user_id", RubyValue::Int(user_id)),
         ("context_id", RubyValue::Int(context_id)),
         ("context_type", s(context_type)),
-        ("url", RubyValue::Nil),
+        ("url", opt(url)),
         ("uuid", s(uuid)),
-        ("data", RubyValue::Nil),
+        ("data", crate::routes::speedgrader::common::json_to_ruby_yaml(data)),
         ("created_at", created),
         ("updated_at", updated),
         ("description", opt(description)),
@@ -160,7 +166,7 @@ fn collab_stream_yaml(
         ("deleted_at", RubyValue::Nil),
         ("context_code", s(context_code)),
         ("type", s(class_name)),
-        ("resource_link_lookup_uuid", RubyValue::Nil),
+        ("resource_link_lookup_uuid", opt(lookup)),
         ("root_account_id", RubyValue::Int(root_account_id)),
         ("users", RubyValue::Array(vec![])),
         ("context_short_name", s(context_short_name)),
@@ -177,9 +183,6 @@ async fn create_action(
     xhr: bool,
     headers: axum::http::HeaderMap,
 ) -> Outcome {
-    if call.params.has("contentItems") || call.params.has("become_user_id") {
-        return Err(Fallback("collaborations create contentItems"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call);
 
@@ -309,25 +312,30 @@ pub(super) async fn save_document(
     let pool = call.ctx.app.db.default_pool();
     let ctx_type = match kind { Kind::Course => "Course", Kind::Group => "Group" };
     let ctx_path = format!("/{}s/{ctx_id}", ctx_type.to_ascii_lowercase());
-    if call.params.has("contentItems") {
-        return Err(Fallback("LTI collaboration content item callback"));
-    }
-    let author = match old {
-        Some(row) => row.user_id,
-        None => Some(me),
+    let item = call.params.get("contentItems").map(serde_json::from_str::<Value>).transpose()
+        .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?
+        .and_then(|items| items.get(0).cloned()).filter(|v| !matches!(v, Value::Null | Value::Bool(false)));
+    let creator = call.ctx.login.as_ref().and_then(|l| l.real.as_ref()).map_or(me, |real| real.user.id);
+    let author = if item.is_some() || old.is_none() { Some(creator) } else { old.and_then(|c| c.user_id) };
+    let mut data = match &item {
+        Some(v) => v.clone(),
+        None => data_json(old.and_then(|c| c.data.as_deref()))?,
     };
-    let data = data_json(old.and_then(|c| c.data.as_deref()))?;
     // 5. `params.require(:collaboration)`
     let has_collab = matches!(call.params.value("collaboration"), Some(crate::api::Param::Hash(m)) if !m.is_empty())
         || call.params.value("collaboration[collaboration_type]").is_some()
         || call.params.value("collaboration[title]").is_some()
         || call.params.value("collaboration[description]").is_some()
         || call.params.value("collaboration[url]").is_some();
-    if !has_collab {
+    if !has_collab && item.is_none() {
         return Err(Fallback::parameter_missing_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
     }
     // Strong parameters silently drop unpermitted nested fields.
     let field = |name: &str, previous: Option<&str>| -> Option<String> {
+        if let Some(item) = &item {
+            let key = if name == "description" { "text" } else { name };
+            return item[key].as_str().map(str::to_owned);
+        }
         match call.params.value(&format!("collaboration[{name}]")) {
             Some(crate::api::Param::Null) => None,
             p => p.and_then(crate::api::Param::text).or(previous).map(str::to_string),
@@ -337,13 +345,25 @@ pub(super) async fn save_document(
         Some(c) if c.kind.as_deref() == Some("EtherpadCollaboration") => "EtherPad".to_string(),
         Some(c) if c.kind.as_deref() == Some("ExternalToolCollaboration") => "ExternalTool".to_string(),
         Some(c) if c.kind.as_deref() == Some("GoogleDocsCollaboration") => "Google Docs".to_string(),
-        Some(_) => return Err(Fallback("external collaboration document update")),
+        Some(c) => c.collaboration_type.clone().unwrap_or_default(),
+        None if item.is_some() => "ExternalTool".to_owned(),
         None => field("collaboration_type", None).unwrap_or_default(),
     };
     let title = field("title", old.map(|c| c.title.as_str())).unwrap_or_default();
     let description = field("description", old.and_then(|c| c.description.as_deref()));
-    let url = old.and_then(|c| field("url", c.url.as_deref()));
-    let external = old.is_some() && collab_type == "ExternalTool";
+    let external = (old.is_some() || item.is_some()) && collab_type == "ExternalTool";
+    let url = if item.is_some() || old.is_some() { field("url", old.and_then(|c| c.url.as_deref())) } else { None };
+    let mut lookup = old.and_then(|c| c.resource_link_lookup_uuid.clone());
+    let mut selected = None;
+    if item.is_some() && let Some(id) = call.params.get("tool_id").filter(|s| !s.trim().is_empty()) {
+        let controls = crate::routes::lti::Env::new(call).await?.account_flag(root_account_id, "lti_registrations_next").await?;
+        let tool = content_item::tool(pool, ctx_type, ctx_id, controls, url.as_deref().unwrap_or_default(), Some(id.parse().unwrap_or(0))).await?;
+        let Some(tool) = tool else {
+            let mime = if html { "text/html" } else { "application/json" };
+            return Ok((StatusCode::BAD_REQUEST, [(axum::http::header::CONTENT_TYPE, mime)]).into_response());
+        };
+        selected = Some(tool.id);
+    }
 
     // 6. `Collaboration.typed_collaboration_instance`
     let plugins = gdb::enabled_collab_plugins(pool).await?;
@@ -356,15 +376,16 @@ pub(super) async fn save_document(
             matched_gdocs = true;
         }
     }
-    if matched_gdocs {
-        let Some(id) = author else { return Err(Fallback("Google Drive document without author")) };
-        if matches!(canvas_db::google_drive_rows::google_drive_tokens(pool, id).await?, Some((Some(_), Some(_)))) {
-            return Err(Fallback("Google Drive document API"));
-        }
-        if old.is_some_and(|c| c.document_id.is_none()) {
-            let error = missing_drive_token(ctx_type, ctx_id);
-            return Err(Fallback::raised(error.class, error.message));
-        }
+    let refresh = match author {
+        Some(uid) if matched_gdocs => match canvas_db::google_drive_rows::google_drive_tokens(pool, uid).await? {
+            Some((Some(refresh), Some(_))) => Some(refresh),
+            _ => None,
+        },
+        _ => None,
+    };
+    if matched_gdocs && author.is_some() && refresh.is_none() && old.is_some_and(|c| c.document_id.is_none()) {
+        let error = missing_drive_token(ctx_type, ctx_id);
+        return Err(Fallback::raised(error.class, error.message));
     }
     let Some(domain) = matched_etherpad.or_else(|| (matched_gdocs || external || url.is_some()).then(String::new)) else {
         let mut res = StatusCode::BAD_REQUEST.into_response();
@@ -381,9 +402,12 @@ pub(super) async fn save_document(
         errs.push(("url", "can't be blank", "blank"));
     }
     if !errs.is_empty() {
-        if old.is_some() {
-            return invalid_update(ErrorAt::new(ctx_type, ctx_id, Some("collaborations")), html);
+        let invalid = old.map(|_| invalid_update(ErrorAt::new(ctx_type, ctx_id, Some("collaborations")), html));
+        if let Some(id) = selected {
+            content_item::link(call, ctx_type, ctx_id, root_account_id, id, url.as_deref(), item.as_ref(), lookup.as_deref()).await?;
         }
+        content_item::callback(call, item.as_ref(), false).await?;
+        if let Some(response) = invalid { return response; }
         if html {
             let loc = format!("{}{ctx_path}/collaborations", call.origin);
             return super::before::flash_redirect_with(
@@ -394,15 +418,18 @@ pub(super) async fn save_document(
                 "error",
                 "Collaboration creation failed",
                 false,
-            );
+            ).map_err(Fallback::after_write);
         }
         let body = crate::api::error::record_errors(&errs);
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
     }
 
     // 8. Members & notification check before writing
-    let raw_user_ids = collab_param_ids(&call, "user")?;
-    let raw_group_ids = collab_param_ids(&call, "group")?;
+    let (mut raw_user_ids, raw_group_ids) = match &item {
+        Some(item) => content_item::visibility(pool, item).await?,
+        None => (collab_param_ids(call, "user")?, collab_param_ids(call, "group")?),
+    };
+    if old.is_none() && creator != me { raw_user_ids.push(me); }
     let mut invited_users = match kind {
         Kind::Course => gdb::course_potential_collaborator_ids_in(pool, ctx_id, &raw_user_ids).await?,
         Kind::Group => gdb::group_potential_collaborator_ids_in(pool, ctx_id, &raw_user_ids).await?,
@@ -461,7 +488,8 @@ pub(super) async fn save_document(
     };
     let mut invited_gmails = Vec::with_capacity(invited_users.len());
     for uid in &invited_users {
-        invited_gmails.push((*uid, gdb::user_gmail(pool, *uid).await?));
+        let service = if matched_gdocs { gdb::drive_service_id(pool, *uid).await? } else { gdb::user_gmail(pool, *uid).await? };
+        invited_gmails.push((*uid, service));
     }
     let context_short = gdb::context_short_name(pool, ctx_type, ctx_id).await?;
     let user_short = match author {
@@ -472,38 +500,51 @@ pub(super) async fn save_document(
     let now = call.ctx.clock.now_naive();
     let uuid = old.and_then(|c| c.uuid.clone()).unwrap_or_else(super::conf_writes::securish_uuid);
     let drive_url = url.clone();
-    let doc_url = url.unwrap_or_else(|| format!("http://{domain}/i-{uuid}"));
-    let service = if external { "External Tool" } else { "EtherPad" };
+    let mut doc_url = url.unwrap_or_else(|| format!("http://{domain}/i-{uuid}"));
+    let service = if matched_gdocs { "Google Docs" } else if external { "Collaboration" } else { "EtherPad" };
     let context_code = format!("{}_{ctx_id}", ctx_type.to_ascii_lowercase());
 
+    let mut remove = Vec::new();
+    let mut add = Vec::new();
+    if matched_gdocs && refresh.is_some() {
+        let previous: Vec<_> = current.iter().filter_map(|r| r.1).collect();
+        let groups: Vec<_> = current.iter().filter_map(|r| r.2).collect();
+        for uid in gdb::drive_members(pool, &previous, &groups).await? {
+            if Some(uid) != author && let Some(id) = gdb::drive_service_id(pool, uid).await? {
+                remove.push(id);
+            }
+        }
+        let mut users = raw_user_ids.clone();
+        users.extend(author);
+        add = gdb::drive_emails(pool, &users, &raw_group_ids).await?;
+    }
+
+    if let Some(id) = selected {
+        lookup = Some(content_item::link(call, ctx_type, ctx_id, root_account_id, id, Some(&doc_url), item.as_ref(), lookup.as_deref()).await?);
+    }
     let mut tx = pool.begin().await?;
     let collab_id = if let Some(c) = old {
         let updated_url = if matched_gdocs { drive_url.as_deref() } else { Some(doc_url.as_str()) };
         let add_author = author.filter(|_| !current.iter().any(|r| r.1 == author))
             .map(|id| (id, author_gmail.as_deref()));
         gdb::edit_collaboration(&mut tx, c, &title, description.as_deref(), &uuid, updated_url, add_author, now).await?;
-        if matched_gdocs {
-            // `generate_document` saved the changes. The first ACL
-            // operation raises before the membership rows are replaced.
-            gdb::touch_context(&mut tx, ctx_type, ctx_id, now).await?;
-            tx.commit().await?;
-            return Ok(api::committed_exception(missing_drive_token(ctx_type, ctx_id), None));
+        if !matched_gdocs {
+            let mut keep_users = raw_user_ids.clone();
+            keep_users.extend(author);
+            gdb::retain_collaborators(&mut tx, c.id, &keep_users, &raw_group_ids, ctx_type, ctx_id, now).await?;
         }
-        let mut keep_users = raw_user_ids;
-        keep_users.extend(author);
-        gdb::retain_collaborators(&mut tx, c.id, &keep_users, &raw_group_ids, ctx_type, ctx_id, now).await?;
         c.id
     } else {
-        let class_name = if matched_gdocs { "GoogleDocsCollaboration" } else { "EtherpadCollaboration" };
+        let class_name = if external { "ExternalToolCollaboration" } else if matched_gdocs { "GoogleDocsCollaboration" } else { "EtherpadCollaboration" };
         let collab_id = gdb::insert_collaboration(
             &mut *tx,
             &gdb::NewCollaboration {
                 title: &title,
                 description: description.as_deref(),
-                url: None,
+                url: external.then_some(doc_url.as_str()),
                 collaboration_type: &collab_type,
                 class_name,
-                user_id: me,
+                user_id: creator,
                 context_type: ctx_type,
                 context_id: ctx_id,
                 context_code: &context_code,
@@ -513,12 +554,15 @@ pub(super) async fn save_document(
             },
         )
         .await?;
-        gdb::insert_collaborator_user(&mut *tx, collab_id, me, author_gmail.as_deref(), now).await?;
+        gdb::insert_collaborator_user(&mut *tx, collab_id, creator, author_gmail.as_deref(), now).await?;
         let stream_data = collab_stream_yaml(
             collab_id,
-            &collab_type,
+            (!external).then_some(collab_type.as_str()),
+            external.then_some(doc_url.as_str()),
+            &data,
+            lookup.as_deref(),
             class_name,
-            me,
+            creator,
             ctx_id,
             ctx_type,
             &uuid,
@@ -530,15 +574,69 @@ pub(super) async fn save_document(
             user_short.as_deref(),
             now,
         );
-        gdb::insert_collaboration_stream_item(&mut *tx, collab_id, ctx_type, ctx_id, &stream_data, me, now).await?;
-        if matched_gdocs {
-            // `after_commit :generate_document` requires Drive credentials.
-            tx.commit().await?;
-            return Ok(api::committed_exception(missing_drive_token(ctx_type, ctx_id), None));
+        gdb::insert_collaboration_stream_item(&mut *tx, collab_id, ctx_type, ctx_id, &stream_data, creator, now).await?;
+        if !matched_gdocs {
+            gdb::update_collaboration_url(&mut *tx, collab_id, &doc_url, ctx_type, ctx_id, now).await?;
         }
-        gdb::update_collaboration_url(&mut *tx, collab_id, &doc_url, ctx_type, ctx_id, now).await?;
         collab_id
     };
+    if let Some(item) = &item {
+        let raw = yaml::encode_ruby(&crate::routes::speedgrader::common::json_to_ruby_yaml(item));
+        gdb::set_content_item(&mut tx, collab_id, creator, &raw, lookup.as_deref()).await?;
+    }
+    let mut drive_doc = None;
+    if matched_gdocs && author.is_some() {
+        // A create is committed before initialize_document runs. On an
+        // update with no document the remote create precedes save!.
+        let existing_doc = old.and_then(|c| c.document_id.as_deref());
+        let saved = old.is_none() || existing_doc.is_some();
+        if saved {
+            if old.is_some() { gdb::touch_context(&mut tx, ctx_type, ctx_id, now).await?; }
+            tx.commit().await?;
+            tx = pool.begin().await?;
+        }
+        let Some(token) = refresh else {
+            return Ok(api::committed_exception(missing_drive_token(ctx_type, ctx_id), None));
+        };
+        crate::after_write::note_context(ctx_type, ctx_id);
+        crate::after_write::note_error_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations")));
+        let drive = match Drive::connect(call, &token).await {
+            Ok(drive) => drive,
+            Err(e) => return Ok(api::committed_exception(e, None)),
+        };
+        let doc = match existing_doc {
+            Some(id) => id.to_owned(),
+            None => {
+                let name = if title.is_empty() { "Instructure Doc" } else { &title };
+                let (id, link, raw) = match drive.create(name).await {
+                    Ok(created) => created,
+                    Err(e) => return Ok(api::committed_exception(e, None)),
+                };
+                let encoded = yaml::encode_ruby(&RubyValue::Str(raw.clone()));
+                gdb::set_drive_document(&mut tx, collab_id, &id, &link, &encoded, now).await?;
+                gdb::touch_context(&mut tx, ctx_type, ctx_id, now).await?;
+                tx.commit().await?;
+                tx = pool.begin().await?;
+                doc_url = link;
+                data = Value::String(raw);
+                id
+            }
+        };
+        for id in remove {
+            if let Err(e) = drive.remove(&doc, &id).await {
+                return Ok(api::committed_exception(e, None));
+            }
+        }
+        if old.is_some() {
+            let mut keep = raw_user_ids;
+            keep.extend(author);
+            gdb::retain_collaborators(&mut tx, collab_id, &keep, &raw_group_ids, ctx_type, ctx_id, now).await?;
+        }
+        drive_doc = Some((drive, doc));
+    } else if matched_gdocs && !current.is_empty() {
+        tx.commit().await?;
+        return Err(Fallback::after_write(Fallback::nil_method("id")));
+    }
     for (uid, gmail) in &invited_gmails {
         gdb::insert_collaborator_user(&mut *tx, collab_id, *uid, gmail.as_deref(), now).await?;
     }
@@ -547,6 +645,7 @@ pub(super) async fn save_document(
     }
     tx.commit().await?;
 
+    content_item::callback(call, item.as_ref(), true).await.map_err(Fallback::after_write)?;
     if let Some(ctx_name) = collab_ctx_name {
         let base = crate::notifications::base_url(&call.ctx);
         let collab_rows = canvas_db::notify_w21_rows::collaborator_rows_for_collab(pool, collab_id).await?;
@@ -597,6 +696,20 @@ pub(super) async fn save_document(
         }
     }
 
+    if let Some((drive, doc)) = drive_doc {
+        for email in add {
+            if let Err(e) = drive.add(&doc, &email).await {
+                if old.is_some() && e.message.contains("File not found") {
+                    return super::before::flash_redirect_with(
+                        &call.ctx.app.cookie_key, call.ctx.clock.now().timestamp(), headers,
+                        &format!("{}{ctx_path}/collaborations", call.origin), "error", "Collaboration file not found", true,
+                    ).map_err(Fallback::after_write);
+                }
+                return Ok(api::committed_exception(e, None));
+            }
+        }
+    }
+
     if html {
         return Ok(if old.is_some() {
             crate::redirect::found(&format!("{}{ctx_path}/collaborations", call.origin))
@@ -610,6 +723,9 @@ pub(super) async fn save_document(
     let member_ids: Vec<String> = gdb::collaborator_user_ids(pool, collab_id)
         .await?
         .into_iter()
+        // After create the loaded association contains only invitees. The
+        // author was inserted by the save callback on a separate instance.
+        .filter(|uid| old.is_some() || *uid != author)
         .map(|o| o.map_or_else(String::new, |id| id.to_string()))
         .collect();
     let mut obj = collaboration_saved_json(&collab, &member_ids.join(","), data, can_create, can_delete);
@@ -617,6 +733,12 @@ pub(super) async fn save_document(
         // Loaded ActiveRecord instances enumerate assigned columns first.
         let mut ordered = Map::new();
         ordered.insert("context_id".into(), json!(ctx_id));
+        if item.is_some() {
+            for key in ["title", "description", "user_id", "data", "url"] {
+                ordered.insert(key.into(), obj[key].clone());
+            }
+            if selected.is_some() { ordered.insert("resource_link_lookup_uuid".into(), json!(lookup)); }
+        }
         for key in ["title", "description", "url"] {
             if call.params.value(&format!("collaboration[{key}]")).is_some_and(|p| p.text().is_some() || matches!(p, api::Param::Null)) {
                 ordered.insert(key.into(), obj[key].clone());
@@ -724,7 +846,7 @@ pub(super) async fn serve(app: AppState, req: Request, kind: Kind, ctx: String, 
         if html && res.status().is_server_error() {
             return Ok(res);
         }
-        let res = if html { crate::routes::auth::login_redirect::cache_buster(xhr, res) } else { res };
+        let res = if html || res.status().is_success() { crate::routes::auth::login_redirect::cache_buster(xhr, res) } else { res };
         with_user_id(res, &pool, me).await
     })
     .await
@@ -843,12 +965,13 @@ async fn edit_action(
     if collab.kind.as_deref() == Some("GoogleDocsCollaboration")
         && crate::routes::submissions::value_to_boolean(call.params.get("delete_doc"))
     {
-        if let (Some(_), Some(id)) = (&collab.document_id, collab.user_id) {
-            if matches!(canvas_db::google_drive_rows::google_drive_tokens(pool, id).await?, Some((Some(_), Some(_)))) {
-                return Err(Fallback("collaboration delete_doc Google Drive call"));
-            }
-            let error = missing_drive_token(ctx_type, ctx_id);
-            return Err(Fallback::raised(error.class, error.message));
+        if let (Some(doc), Some(id)) = (&collab.document_id, collab.user_id) {
+            let Some((Some(token), Some(_))) = canvas_db::google_drive_rows::google_drive_tokens(pool, id).await? else {
+                let error = missing_drive_token(ctx_type, ctx_id);
+                return Err(Fallback::raised(error.class, error.message));
+            };
+            let drive = Drive::connect(&call, &token).await.map_err(|e| Fallback::raised(e.class, e.message))?;
+            drive.delete(doc).await.map_err(|e| Fallback::raised(e.class, e.message))?;
         }
     }
     let author = match collab.user_id {
@@ -1040,19 +1163,44 @@ async fn show_action(
         return masquerade_flash_redirect(&call, &headers, &context_path);
     }
     // `valid_user?`: Google Docs needs the viewer's google_drive service
-    match collab.kind.as_deref() {
-        Some("EtherpadCollaboration") => {
+    let google = collab.kind.as_deref() == Some("GoogleDocsCollaboration");
+    if !google || (collab.user_id.is_some() && gdb::user_has_any_google_drive_service(pool, me).await?) {
             let membership = match kind {
                 Kind::Course => gdb::user_course_membership_type(pool, ctx_id, me).await?,
                 Kind::Group if gdb::user_has_group_membership(pool, ctx_id, me).await? => Some("GroupMembership".to_string()),
                 Kind::Group => None,
             };
-            let target = collab.url.as_deref().map(|url| crate::redirect::location(&call.origin, url));
+            let mut target = collab.url.as_deref().map(|url| crate::redirect::location(&call.origin, url));
+            let external = collab.kind.as_deref() == Some("ExternalToolCollaboration");
+            let tool = if external {
+                let controls = crate::routes::lti::Env::new(&call).await?.account_flag(collab.root_account_id, "lti_registrations_next").await?;
+                content_item::tool(pool, ctx_type, ctx_id, controls, collab.url.as_deref().unwrap_or_default(), None).await?
+            } else { None };
             gdb::touch_collaboration(pool, collab.id, call.ctx.clock.now_naive()).await?;
+            if google {
+                super::drive::authorize(&call, &collab, me).await.map_err(Fallback::after_write)?;
+            }
             canvas_db::discussions_store::log_asset_participate(
                 pool, me, ctx_type, ctx_id, collab.root_account_id, &format!("collaboration_{}", collab.id),
                 "collaborations", "other", Some(&collab.title), membership.as_deref(), call.ctx.clock.now_naive(),
             ).await.map_err(Fallback::after_write)?;
+            if external {
+                let Some(tool) = tool else { return Err(Fallback::after_write(Fallback::nil_method("use_1_3?"))) };
+                let mut lookup = collab.resource_link_lookup_uuid;
+                if tool.lti_version == "1.3" && tool.developer_key_id.is_some() && lookup.is_none() {
+                    let uuid = content_item::link(&call, ctx_type, ctx_id, collab.root_account_id, tool.id, collab.url.as_deref(), None, None)
+                        .await.map_err(Fallback::after_write)?;
+                    gdb::migrate_collaboration(pool, collab.id, &uuid, call.ctx.clock.now_naive()).await?;
+                    lookup = Some(uuid);
+                }
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                query.append_pair("display", "borderless");
+                if tool.lti_version == "1.3" && let Some(uuid) = lookup {
+                    query.append_pair("resource_link_lookup_id", &uuid);
+                }
+                if let Some(url) = collab.url { query.append_pair("url", &url); }
+                target = Some(format!("{}{context_path}/external_tools/retrieve?{}", call.origin, query.finish()));
+            }
             let Some(location) = target else {
                 let error = crate::after_write::RubyError {
                     class: "ActionController::ActionControllerError",
@@ -1061,12 +1209,6 @@ async fn show_action(
                 return Err(Fallback::after_write(error));
             };
             return Ok(crate::redirect::found(&location));
-        }
-        Some("GoogleDocsCollaboration") => {}
-        _ => return Err(Fallback("external collaboration tool launch")),
-    }
-    if collab.user_id.is_some() && gdb::user_has_any_google_drive_service(pool, me).await? {
-        return Err(Fallback("authorize Google Drive collaboration"));
     }
     gdb::touch_collaboration(pool, collab.id, call.ctx.clock.now_naive()).await?;
     let return_to: String =

@@ -9,6 +9,8 @@ mod categories;
 pub(crate) mod collab_conf;
 pub(crate) mod collab_conf_html;
 mod collab_update;
+mod drive;
+mod content_item;
 mod collab_writes;
 mod conf_extra;
 mod conf_join;

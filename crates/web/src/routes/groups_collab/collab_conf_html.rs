@@ -482,14 +482,6 @@ pub(crate) async fn render_collaborations_index(
         })
         .collect();
 
-    // ExternalToolCollaboration with resource_link_lookup_uuid needs Lti::ResourceLink lookup
-    if visible_collabs
-        .iter()
-        .any(|c| c.kind.as_deref() == Some("ExternalToolCollaboration"))
-    {
-        return Err(Fallback("external tool collaboration HTML item"));
-    }
-
     // `user_has_google_drive`: true if logged-in user has an active google_drive user_service with token
     let user_has_google_drive: bool = if google_drive_plugin.is_some() {
         gdb::user_has_google_drive_service(pool, me).await?
@@ -636,13 +628,37 @@ pub(crate) async fn render_collaborations_index(
                 auth_href = esc(&auth_href),
             ));
         } else {
+            let mut launch = String::new();
+            let mut editable = true;
+            if c.kind.as_deref() == Some("ExternalToolCollaboration") {
+                let update = yaml_get_str(c.data.as_deref(), "updateUrl");
+                editable = update.is_some();
+                let mut client_id = None;
+                if let Some(uuid) = &c.resource_link_lookup_uuid
+                    && let Some(link) = canvas_db::lti_rows::find_resource_link_by_lookup_uuid(pool, info.context_type, info.context_id, uuid).await?
+                    && let Some(original) = canvas_db::lti_rows::find_external_tool(pool, link.context_external_tool_id).await?
+                {
+                    let controls = account_flag_enabled(req, shell, info.root_account_id, "lti_registrations_next").await?;
+                    let url = original.url.as_deref().or(original.domain.as_deref()).unwrap_or_default();
+                    let tool = super::content_item::tool(pool, info.context_type, info.context_id, controls, url, Some(original.id)).await?;
+                    if let Some(key) = tool.and_then(|t| t.developer_key_id) {
+                        client_id = Some(canvas_db::default_shard_id(pool).await? * 10_000_000_000_000 + key);
+                    }
+                }
+                let mut params = form_urlencoded::Serializer::new(String::new());
+                if let Some(key) = client_id { params.append_pair("client_id", &key.to_string()); }
+                params.append_pair("content_item_id", &c.id.to_string()).append_pair("display", "borderless").append_pair("placement", "collaboration");
+                if let Some(url) = update { params.append_pair("url", &url); }
+                let href = format!("{}{}/external_tools/retrieve?{}", shell.base_url, info.path_prefix, params.finish());
+                launch = format!(" data-update-launch-url=\"{}\"", esc(&href));
+            }
             let collab_href = format!("{}/collaborations/{}", info.path_prefix, c.id);
             let is_owner = c.user_id == Some(me);
             let can_update = info.can_manage_content_edit || (is_owner && info.can_create);
             let can_delete = info.can_manage_content_delete || (is_owner && info.can_create);
             let links_html = if can_update || can_delete {
                 let mut l_html = String::from("<div class=\"links\">\n");
-                if can_update {
+                if can_update && editable {
                     l_html.push_str(&format!(
                         " <a class=\"edit_collaboration_link no-hover\" role=\"button\" href=\"{href}\" title=\"{edit_title}\"><img alt=\"{edit_alt}\" src=\"{img}\" /></a>\n",
                         href = esc(&collab_href),
@@ -662,7 +678,7 @@ pub(crate) async fn render_collaborations_index(
                 String::new()
             };
             html.push_str(&format!(
-                "<div class=\"collaboration {style_class} collaboration_{id}\" data-id=\"{id}\">\n\
+                "<div class=\"collaboration {style_class} collaboration_{id}\" data-id=\"{id}\"{launch}>\n\
                   <div class=\"collaboration-header clearfix\">\n\
                     <h2>\n\
                       <a class=\"title\" href=\"{href}\" target=\"_blank\">{title}</a>\n\
