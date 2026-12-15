@@ -3670,7 +3670,8 @@ async fn launch_fields(
         out.insert("launch_presentation_width".into(), dim_param("selection_width", "800"));
         out.insert("launch_presentation_height".into(), dim_param("selection_height", "400"));
     }
-    out.insert("launch_presentation_locale".into(), "en".into());
+    let locale = req.shell.map_or("en", |s| s.locale.as_str());
+    out.insert("launch_presentation_locale".into(), locale.into());
     out.insert("launch_presentation_document_target".into(), "iframe".into());
     out.insert("launch_presentation_return_url".into(), return_url.to_string());
     if let Some(guid) = root.lti_guid {
@@ -3722,7 +3723,7 @@ async fn launch_fields(
         api_domain,
         base_url: &base_url,
         scheme: req.scheme,
-        locale: "en",
+        locale,
         allow_logout_service: true,
         encryption_key: key,
         now_ts: req.ctx.clock.now().timestamp(),
@@ -3847,7 +3848,16 @@ async fn assignment_launch_inner(
         content_id: tag.content_id,
         new_tab,
         title: a.title,
-        tab: "assignments",
+        tab: if req.params.get("module_item_id").is_some_and(|id| !id.trim().is_empty()) { "modules" } else { "assignments" },
+    };
+    let frame = match frame {
+        TagFrame::Framed => {
+            let display = req.params.get("display").filter(|d| !d.trim().is_empty());
+            let quiz_module = a.quiz_lti && display.is_none()
+                && (tag.tab == "modules" || canvas_db::lti13_launch::assignment_first_module_tag_id(pool, a.assignment_id).await?.is_some());
+            TagFrame::Display(if quiz_module { Some("in_nav_context") } else { display })
+        }
+        other => other,
     };
     tag_launch_inner(req, shell, &tag, Some(a), frame).await
 }
@@ -4130,6 +4140,7 @@ async fn tag_form<'a>(
         "100%",
         "100%",
         display_type != "in_rce",
+        &shell.locale,
     );
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?.filter(|s| !s.is_empty());
@@ -4481,6 +4492,7 @@ fn render_launch_iframe_html<K: AsRef<str>, V: AsRef<str>>(
         selection_width,
         selection_height,
         true,
+        "en",
     )
 }
 
@@ -4512,6 +4524,7 @@ fn render_launch_iframe_body_only<K: AsRef<str>, V: AsRef<str>>(
         selection_width,
         selection_height,
         false,
+        "en",
     )
 }
 
@@ -4529,6 +4542,7 @@ fn render_launch_iframe_inner<K: AsRef<str>, V: AsRef<str>>(
     selection_width: &str,
     selection_height: &str,
     include_insecure_notice: bool,
+    locale: &str,
 ) -> String {
     // Lti::Launch#analytics_message_type uses the actual form field
     // when the adapter has not supplied an explicit analytics type.
@@ -4542,13 +4556,15 @@ fn render_launch_iframe_inner<K: AsRef<str>, V: AsRef<str>>(
     };
     let mut html = String::with_capacity(4096);
     if include_insecure_notice && resource_url.starts_with("http://") {
-        html.push_str(
+        html.push_str(&format!(
             r#"<div class="alert alert-error" id="insecure_content_msg">
-    <p>You are trying to launch insecure content from within a secure site (canvas).  Some web browsers may prevent this content from loading.</p>
-    <p id="load_failure" class="hide">It looks like your content might not load.  You can use this button to try launching it in a new tab.</p>
+    <p>{insecure}</p>
+    <p id="load_failure" class="hide">{failure}</p>
 </div>
 "#,
-        );
+            insecure = esc(&crate::i18n::t_inferred(locale, "You are trying to launch insecure content from within a secure site (canvas).  Some web browsers may prevent this content from loading.", &[])),
+            failure = esc(&crate::i18n::t_inferred(locale, "It looks like your content might not load.  You can use this button to try launching it in a new tab.", &[])),
+        ));
     }
     let full_height = selection_height == "100%";
     let custom_cls = if full_height { "" } else { "custom_height" };
@@ -4588,20 +4604,23 @@ fn render_launch_iframe_inner<K: AsRef<str>, V: AsRef<str>>(
     html.push_str(&format!(
         r#"  <div style="margin-bottom: 20px;">
       <div class="load_tab">
-          This tool needs to be loaded in a new browser window
+          {new_tab}
           <div style="margin: 10px 0;">
-              <button class="btn" type="submit" data-expired_message="The session for this tool has expired. Please reload the page to access the tool again">
-                  Load {tool_label} in a new window
+              <button class="btn" type="submit" data-expired_message="{new_tab_expired}">
+                  {load_tool_new_tab_button}
               </button>
           </div>
       </div>
       <div class="tab_loaded" style="display: none;">
-          This tool was successfully loaded in a new browser window. Reload the page to access the tool again.
+          {new_tab_loaded}
       </div>
   </div>
   </form>
 "#,
-        tool_label = esc(label),
+        new_tab = esc(&crate::i18n::t(locale, "lti.launch_iframe.new_tab", "This tool needs to be loaded in a new browser window", &[])),
+        new_tab_expired = esc(&crate::i18n::t(locale, "lti.launch_iframe.new_tab_expired", "The session for this tool has expired. Please reload the page to access the tool again", &[])),
+        load_tool_new_tab_button = esc(&crate::i18n::t(locale, "lti.launch_iframe.load_tool_new_tab_button", "Load %{tool} in a new window", &[("tool", label)])),
+        new_tab_loaded = esc(&crate::i18n::t(locale, "lti.launch_iframe.new_tab_loaded", "This tool was successfully loaded in a new browser window. Reload the page to access the tool again.", &[])),
     ));
     if launch_type_attr != "window" {
         html.push_str(&format!(
