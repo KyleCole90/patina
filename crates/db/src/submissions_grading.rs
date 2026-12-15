@@ -4754,7 +4754,7 @@ pub async fn lookup_submission_attachments(
     Ok(out)
 }
 
-async fn attachment_used_in_submission_history(
+pub async fn attachment_used_in_submission_history(
     pool: &PgPool,
     course_id: i64,
     att: &SubmitAttachmentRow,
@@ -4826,6 +4826,7 @@ pub async fn get_or_create_submissions_folder(
     course_name: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let root_account_id = crate::files_store::folder_root_account_id(context_type, root_account_id);
     let root = crate::files_store::get_or_create_root_folder(
         pool,
         context_type,
@@ -4920,128 +4921,6 @@ pub async fn get_or_create_submissions_folder(
     .bind(now)
     .fetch_one(pool)
     .await
-}
-
-async fn deduplicate_attachment_display_name(
-    pool: &PgPool,
-    folder_id: i64,
-    desired: &str,
-) -> Result<String, sqlx::Error> {
-    let existing: Vec<String> = sqlx::query_scalar(
-        "SELECT display_name FROM public.attachments
-         WHERE folder_id = $1 AND file_state <> 'deleted' AND display_name IS NOT NULL",
-    )
-    .bind(folder_id)
-    .fetch_all(pool)
-    .await?;
-    let existing_lower: HashSet<String> = existing.into_iter().map(|s| s.to_lowercase()).collect();
-    if !existing_lower.contains(&desired.to_lowercase()) {
-        return Ok(desired.to_string());
-    }
-    let (stem, ext) = match desired.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (desired, String::new()),
-    };
-    for n in 1..10_000 {
-        let candidate = format!("{stem}-{n}{ext}");
-        if !existing_lower.contains(&candidate.to_lowercase()) {
-            return Ok(candidate);
-        }
-    }
-    Ok(format!("{stem}-{}{ext}", generate_uuid_v4()))
-}
-
-/// Port of `Attachment.copy_attachments_to_submissions_folder(course, attachments)`.
-pub async fn copy_attachments_to_submissions_folder(
-    pool: &PgPool,
-    course_id: i64,
-    course_name: &str,
-    fallback_root_account_id: i64,
-    attachments: &[SubmitAttachmentRow],
-    now: NaiveDateTime,
-) -> Result<Vec<i64>, sqlx::Error> {
-    let mut out = Vec::with_capacity(attachments.len());
-    for att in attachments {
-        let in_subs_folder = att
-            .folder_submission_context_code
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        if in_subs_folder && !attachment_used_in_submission_history(pool, course_id, att).await? {
-            out.push(att.id);
-            continue;
-        }
-        let Some(ctx_type) = att.context_type.as_deref() else {
-            out.push(att.id);
-            continue;
-        };
-        let Some(ctx_id) = att.context_id else {
-            out.push(att.id);
-            continue;
-        };
-        if ctx_type != "User" && ctx_type != "Group" {
-            out.push(att.id);
-            continue;
-        }
-        let target_folder_id = get_or_create_submissions_folder(
-            pool,
-            ctx_type,
-            ctx_id,
-            att.root_account_id.unwrap_or(fallback_root_account_id),
-            course_id,
-            course_name,
-            now,
-        )
-        .await?;
-        let base_name = att
-            .display_name
-            .as_deref()
-            .or(att.filename.as_deref())
-            .unwrap_or("file");
-        let display_name = deduplicate_attachment_display_name(pool, target_folder_id, base_name).await?;
-        let pos = crate::files_store::next_attachment_position(pool, target_folder_id).await?;
-        let root_att_id = att.root_attachment_id.or(Some(att.id));
-        let new_uuid = {
-            let b = random_bytes::<20>();
-            let mut s = String::with_capacity(40);
-            for byte in b {
-                s.push_str(&format!("{byte:02x}"));
-            }
-            s
-        };
-        let new_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.attachments
-                (context_type, context_id, content_type, display_name, filename, size, md5,
-                 namespace, encoding, media_entry_id, root_account_id, user_id, folder_id,
-                 root_attachment_id, uuid, position, file_state, workflow_state, locked,
-                 category, visibility_level, only_visible_to_overrides,
-                 modified_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                     'available', 'available', FALSE, 'uncategorized', 'inherit', FALSE,
-                     $17, $17, $17)
-             RETURNING id",
-        )
-        .bind(ctx_type)
-        .bind(ctx_id)
-        .bind(&att.content_type)
-        .bind(&display_name)
-        .bind(&att.filename)
-        .bind(att.size)
-        .bind(&att.md5)
-        .bind(&att.namespace)
-        .bind(&att.encoding)
-        .bind(&att.media_entry_id)
-        .bind(att.root_account_id)
-        .bind(att.user_id)
-        .bind(target_folder_id)
-        .bind(root_att_id)
-        .bind(&new_uuid)
-        .bind(pos)
-        .bind(now)
-        .fetch_one(pool)
-        .await?;
-        out.push(new_id);
-    }
-    Ok(out)
 }
 
 /// Port of `Lti::V1p1::Asset.opaque_identifier_for(student)` for a `User`.

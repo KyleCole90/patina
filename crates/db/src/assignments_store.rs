@@ -6459,6 +6459,27 @@ pub async fn copy_attachment_to_course_folder(
     uuid: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    copy_attachment_to_folder(
+        pool, source_id, "Course", course_id, folder_id, root_account_id,
+        usage_rights_required, migration_key, uuid, now,
+    )
+    .await
+}
+
+/// Shared `Attachment#clone_for` insert for annotation and submission folders.
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_attachment_to_folder(
+    pool: &PgPool,
+    source_id: i64,
+    context_type: &str,
+    context_id: i64,
+    folder_id: i64,
+    root_account_id: i64,
+    usage_rights_required: bool,
+    migration_key: &str,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
     let cloned: Option<i64> = sqlx::query_scalar("SELECT cloned_item_id FROM public.attachments WHERE id = $1")
         .bind(source_id)
         .fetch_one(pool)
@@ -6490,7 +6511,7 @@ pub async fn copy_attachment_to_course_folder(
             namespace, media_entry_id, md5, encoding, need_notify, upload_error_message, \
             replacement_attachment_id, usage_rights_id, modified_at, viewed_at, instfs_uuid, \
             root_account_id, category, word_count, visibility_level, only_visible_to_overrides) \
-         SELECT $2, 'Course', r.size, $3, r.content_type, r.filename, $4, s.display_name, \
+         SELECT $2, $10, r.size, $3, r.content_type, r.filename, $4, s.display_name, \
             $5, $5, 'processed', NULL, \
             COALESCE(s.locked, FALSE) OR ($6 AND s.usage_rights_id IS NULL), \
             s.file_state, s.deleted_at, s.position, \
@@ -6503,7 +6524,7 @@ pub async fn copy_attachment_to_course_folder(
          RETURNING id",
     )
     .bind(source_id)
-    .bind(course_id)
+    .bind(context_id)
     .bind(folder_id)
     .bind(uuid)
     .bind(now)
@@ -6511,6 +6532,7 @@ pub async fn copy_attachment_to_course_folder(
     .bind(cloned_item_id)
     .bind(migration_key)
     .bind(root_account_id)
+    .bind(context_type)
     .fetch_one(pool)
     .await
 }
