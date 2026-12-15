@@ -2557,9 +2557,7 @@ pub(crate) async fn recent_activity_list(
         .await?
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(100);
-    if db::has_cross_shard_stream_items(pool, target_user, context, obs_course_ids).await? {
-        return Err(Fallback("dashboard_stream_items cross-shard"));
-    }
+
     let (_, raw_rows) = db::visible_stream_items_page(
         pool,
         target_user,
@@ -2944,6 +2942,9 @@ async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::h
     if call.ctx.login.is_none() {
         // redirect_to_login uses its plain-text response for the stream XHR.
         if crate::page::error_pages::is_xhr(&parts.headers) {
+            if call.ctx.session.is_none() && let Some(rc) = &call.ctx.request_context {
+                rc.forget_session_id();
+            }
             return Ok((StatusCode::UNAUTHORIZED, "Unauthenticated").into_response());
         }
         return Err(Fallback::LOGIN_REQUIRED);
@@ -3028,13 +3029,12 @@ pub async fn dashboard_view(State(app): State<AppState>, req: Request) -> Respon
 }
 
 async fn dashboard_view_action(call: Call) -> Outcome {
-    // Non-API web route: requires a session user (not Bearer token); if unauthenticated,
-    // fall back to Rails so it redirects to login.
+    // Non-API web route: only a session satisfies require_user.
     let Some(login) = call.ctx.login.as_ref() else {
         return Err(Fallback::LOGIN_REQUIRED);
     };
     if !matches!(login.source, crate::auth::Source::Session) {
-        return Err(Fallback("dashboard_view non-api bearer auth"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
@@ -3460,7 +3460,6 @@ pub(crate) async fn teacher_todo_and_coming_up(
     let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
 
-    // Guard unported todo/upcoming item types (moderated grading, peer reviews, ungraded quizzes, checkpoints)
     let show_context = matches!(scope, TodoScope::Dashboard { .. });
     // `contexts: [@context]` narrows every list to the course
     let (uc_cids, uc_gids) = match scope {
@@ -3471,11 +3470,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
     if let TodoScope::Course(cid) = scope {
         student_cids.retain(|&c| c == cid);
     }
-    if db::ungraded_quizzes_needing_submitting_count(pool, me, &student_cids, now - Duration::days(28), end_at, now).await? > 0 {
-        return Err(Fallback("dashboard_sidebar ungraded quizzes"));
-    }
-    // Peer review sub-assignments (`peer_review_allocation_and_grading` courses): the
-    // coming-up list shows them; the to-do lists, which aren't ported, must be empty.
+    let quizzes = db::ungraded_quiz_todos(pool, me, &student_cids, now, now + Duration::days(7), now, 100).await?;
     let mut pr_cids: Vec<i64> = Vec::new();
     if db::has_active_peer_review_sub_assignments(pool, &cids).await?
         || db::has_active_peer_review_sub_assignments(pool, &uc_cids).await?
@@ -3504,27 +3499,15 @@ pub(crate) async fn teacher_todo_and_coming_up(
         now + Duration::days(14),
     )
     .await?;
-    if reviews.len() > 1 {
-        return Err(Fallback("dashboard_sidebar peer reviews without ORDER BY"));
-    }
-    let prsa_submitting = db::todo_peer_review_sub_assignments_needing_submitting(
+    let prsa_submitting = db::peer_review_submission_todos(
         pool,
         me,
         &in_pr(&student_cids),
         now - Duration::days(14),
         now + Duration::days(14),
+        100,
     )
     .await?;
-    if prsa_submitting.len() > 1 {
-        // `ORDER BY due_at` alone leaves ties unordered
-        if prsa_submitting.windows(2).any(|w| w[0].due_at == w[1].due_at) {
-            return Err(Fallback("dashboard_sidebar peer review sub assignments tie"));
-        }
-    }
-    if db::peer_review_sub_assignments_may_need_grading(pool, &in_pr(&cids)).await? {
-        return Err(Fallback("dashboard_sidebar peer review sub assignments"));
-    }
-
     // Compute manage_grades course IDs for To Do list
     let mg_scope = GroupScope {
         users: vec![UserId(me)],
@@ -3610,6 +3593,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
 
     let mut grading_rows = db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, false).await?;
     grading_rows.extend(sub_g);
+    grading_rows.extend(db::peer_review_grading_todos(pool, me, &in_pr(&grading_cids)).await?);
     let mut submitting_rows = db::todo_assignments_needing_submitting(
         pool,
         me,
@@ -3672,10 +3656,6 @@ pub(crate) async fn teacher_todo_and_coming_up(
 
     // Load AssignmentRows for all referenced assignments (grading, submitting, upcoming)
     let moderation_rows = db::todo_assignments_needing_moderation(pool, me, &moderate_cids, &cp_cids).await?;
-    if moderation_rows.len() > 1 {
-        // the moderation scope has no ORDER BY
-        return Err(Fallback("dashboard_sidebar moderation items without ORDER BY"));
-    }
     let mut all_asg_ids: Vec<i64> = Vec::new();
     for r in grading_rows.iter().chain(&moderation_rows) {
         all_asg_ids.push(r.id);
@@ -3723,15 +3703,15 @@ pub(crate) async fn teacher_todo_and_coming_up(
         }
         match a.sub_assignment_tag.as_deref() {
             Some("reply_to_topic") => Ok(Some(" Reply to Topic".to_string())),
-            Some("reply_to_entry") => {
+            tag if default_one || tag == Some("reply_to_entry") => {
                 let n = a
                     .parent_assignment_id
                     .and_then(|p| required_replies.get(&p).copied().flatten())
                     .or(default_one.then_some(1))
-                    .ok_or(Fallback("checkpoint without reply_to_entry_required_count"))?;
+                    .ok_or_else(|| Fallback::nil_method("reply_to_entry_required_count"))?;
                 Ok(Some(format!(" Required Replies ({n})")))
             }
-            _ => Err(Fallback("checkpoint with unknown sub_assignment_tag")),
+            _ => Ok(None),
         }
     };
 
@@ -3752,6 +3732,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
     let mut course_short_names: HashMap<i64, String> = HashMap::new();
     let mut all_sn_cids: Vec<i64> = cids.to_vec();
     all_sn_cids.extend(uc_cids.iter().copied());
+    all_sn_cids.extend(quizzes.iter().map(|q| q.context_id));
     all_sn_cids.extend(reviews.iter().map(|r| r.course_id));
     all_sn_cids.sort_unstable();
     all_sn_cids.dedup();
@@ -3862,13 +3843,28 @@ pub(crate) async fn teacher_todo_and_coming_up(
     }
 
     // Sort grading & submitting matching `ToDoListPresenter`
-    grading_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
-    submitting_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
+    grading_rows.sort_by_key(|r| r.due_at.or(r.updated_at));
+    // The presenter inserts quizzes between assignments and checkpoints. Keep
+    // the two id spaces separate even when an assignment has the same id.
+    #[derive(Clone, Copy)]
+    enum Submitting<'a> {
+        Assignment(&'a db::TodoAssignmentRow),
+        Quiz(&'a db::UngradedQuizTodoRow),
+    }
+    let mut submitting: Vec<_> = submitting_rows.iter()
+        .filter(|r| r.kind == "Assignment").map(Submitting::Assignment)
+        .chain(quizzes.iter().map(Submitting::Quiz))
+        .chain(submitting_rows.iter().filter(|r| r.kind != "Assignment").map(Submitting::Assignment))
+        .collect();
+    submitting.sort_by_key(|item| match item {
+        Submitting::Assignment(r) => r.cached_due_date.or(r.due_at).or(r.updated_at),
+        Submitting::Quiz(q) => Some(q.user_due_date),
+    });
 
     // Render `courses/_to_do_list.html.erb`
     let mut out = String::new();
     let visible_limit = 5usize;
-    if !grading_rows.is_empty() || !moderation_rows.is_empty() || !submitting_rows.is_empty() || !reviews.is_empty() {
+    if !grading_rows.is_empty() || !moderation_rows.is_empty() || !submitting.is_empty() || !reviews.is_empty() {
         let heading = if matches!(scope, TodoScope::Dashboard { render_both: true, has_student_enrollment: true }) {
             "Teacher To Do"
         } else {
@@ -3926,8 +3922,9 @@ pub(crate) async fn teacher_todo_and_coming_up(
                 None => None,
             };
             let (grade_aid, asset) = match (&suffix, r.parent_assignment_id) {
+                _ if r.kind == "PeerReviewSubAssignment" => (r.id, format!("peer_review_sub_assignment_{}", r.id)),
                 (Some(_), Some(pid)) => (pid, format!("sub_assignment_{}", r.id)),
-                (Some(_), None) => return Err(Fallback("sub_assignment missing parent_assignment_id")),
+                (Some(_), None) => return Err(Fallback::nil_method("id")),
                 (None, _) => (r.id, format!("assignment_{}", r.id)),
             };
             let href = format!("/courses/{}/gradebook/speed_grader?assignment_id={grade_aid}", r.context_id);
@@ -3980,17 +3977,20 @@ pub(crate) async fn teacher_todo_and_coming_up(
                 erb_escape(&sr_ignore),
             ));
         }
-        for (i, r) in submitting_rows.iter().enumerate() {
+        for (i, item) in submitting.iter().copied().enumerate() {
+            let (a_opt, quiz) = match item {
+                Submitting::Quiz(q) => (None, Some(q)),
+                Submitting::Assignment(r) => (arows_opt.as_ref().and_then(|rows| rows.assignments.get(&r.id)), None),
+            };
             let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
-            let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
-            let st = a_opt.and_then(|a| a.submission_types.as_deref()).unwrap_or("");
+            let st = if quiz.is_some() { "online_quiz" } else { a_opt.and_then(|a| a.submission_types.as_deref()).unwrap_or("") };
             let (icon_aria, icon_class) = match st {
                 "online_quiz" => ("Quiz", "icon-quiz"),
                 "discussion_topic" => ("Discussion", "icon-discussion"),
                 "peer_review" => ("Peer Review", "icon-peer-review"),
                 _ => ("Assignment", "icon-assignment"),
             };
-            let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
+            let title = quiz.and_then(|q| q.title.as_deref()).or_else(|| a_opt.and_then(|a| a.title.as_deref())).unwrap_or("");
             let action_str = if st == "online_quiz" {
                 format!("Take {title}")
             } else if a_opt.is_some_and(|a| a.grading_type.as_deref() != Some("not_graded"))
@@ -4000,14 +4000,35 @@ pub(crate) async fn teacher_todo_and_coming_up(
             } else {
                 format!("Complete {title}")
             };
-            let ctx_sn = nicks
-                .get(&r.context_id)
-                .map(String::as_str)
-                .or(r.course_short_name.as_deref())
-                .or(r.course_name.as_deref())
-                .unwrap_or("");
-            let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
-            let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
+            let (ctx_sn, due_lbl, href, asset) = match item {
+                Submitting::Quiz(q) =>
+                (
+                    course_short_names.get(&q.context_id).map(String::as_str).unwrap_or(""),
+                    event_string(q.user_due_date),
+                    format!("/courses/{}/quizzes/{}#submit", q.context_id, q.id),
+                    format!("quizzes:quiz_{}", q.id),
+                ),
+                Submitting::Assignment(r) => {
+                let (page_path, asset) = match r.kind.as_str() {
+                    "PeerReviewSubAssignment" => (
+                        format!("{}/peer_reviews", r.parent_assignment_id.ok_or_else(|| Fallback::nil_method("id"))?),
+                        format!("peer_review_sub_assignment_{}", r.id),
+                    ),
+                    "SubAssignment" => (
+                        format!("{}#submit", r.parent_assignment_id.ok_or_else(|| Fallback::nil_method("id"))?),
+                        format!("sub_assignment_{}", r.id),
+                    ),
+                    _ => (format!("{}#submit", r.id), format!("assignment_{}", r.id)),
+                };
+                (
+                    nicks.get(&r.context_id).map(String::as_str).or(r.course_short_name.as_deref()).or(r.course_name.as_deref()).unwrap_or(""),
+                    asg_due_label.get(&r.id).cloned().unwrap_or_else(|| "No Due Date".into()),
+                    format!("/courses/{}/assignments/{page_path}", r.context_id),
+                    asset,
+                )
+                }
+            };
+            let pts_html = if let Some(pp) = quiz.and_then(|q| q.points_possible).or_else(|| a_opt.and_then(|a| a.points_possible)) {
                 let pts_txt = if (pp - 1.0).abs() < 1e-9 {
                     "1 point".to_string()
                 } else {
@@ -4021,35 +4042,21 @@ pub(crate) async fn teacher_todo_and_coming_up(
                 Some(a) => checkpoint_suffix(a, false)?,
                 None => None,
             };
-            let (page_path, asset) = match (&suffix, r.parent_assignment_id) {
-                _ if r.kind == "PeerReviewSubAssignment" => (
-                    format!(
-                        "{}/peer_reviews",
-                        r.parent_assignment_id
-                            .ok_or(Fallback("peer review sub_assignment missing parent_assignment_id"))?
-                    ),
-                    format!("peer_review_sub_assignment_{}", r.id),
-                ),
-                (Some(_), Some(pid)) => (format!("{pid}#submit"), format!("sub_assignment_{}", r.id)),
-                (Some(_), None) => return Err(Fallback("sub_assignment missing parent_assignment_id")),
-                (None, _) => (format!("{}#submit", r.id), format!("assignment_{}", r.id)),
-            };
             let action_str = format!("{action_str}{}", suffix.as_deref().unwrap_or(""));
-            let href = format!("/courses/{}/assignments/{page_path}", r.context_id);
             let ignore_href = format!("{}/api/v1/users/self/todo/{asset}/submitting?permanent=1", call.origin);
             let sr_ignore = format!("Ignore {title}");
             out.push_str(&format!(
                 "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs submitting\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                  <b  class=\"todo-details__title\">{}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore this assignment\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
                 erb_escape(&action_str),
                 ctx_arg(show_context, ctx_sn),
-                erb_escape(due_lbl),
+                erb_escape(&due_lbl),
                 erb_escape(&sr_ignore),
             ));
         }
         out.push_str(&render_reviews(&call, me, root_id, &reviews, &course_short_names, show_context, &event_string).await?);
         let hidden_count = grading_rows.len().saturating_sub(visible_limit)
             + moderation_rows.len().saturating_sub(visible_limit)
-            + submitting_rows.len().saturating_sub(visible_limit)
+            + submitting.len().saturating_sub(visible_limit)
             + reviews.len().saturating_sub(visible_limit);
         if hidden_count > 0 {
             out.push_str(&format!(
@@ -4103,14 +4110,24 @@ pub(crate) async fn teacher_todo_and_coming_up(
     }
     for ev in &cal_events {
         let Some(sa) = ev.start_at else { continue };
+        // _recent_event uses effective_context for appointment and section
+        // events, whose owner need not be the course shown on the calendar.
+        let course = ev.effective_context_code.as_deref()
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.strip_prefix("course_"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|id| course_short_names.get(&id));
         let cname = match ev.context_type.as_str() {
+            _ if course.is_some() => course.cloned().unwrap_or_default(),
             "Course" => course_short_names.get(&ev.context_id).cloned().unwrap_or_default(),
             "User" => canvas_db::users::profile(pool, me)
                 .await?
                 .map(|p| p.short_name().to_string())
                 .unwrap_or_default(),
             "Group" => group_names_cache.get(&ev.context_id).cloned().unwrap_or_default(),
-            _ => return Err(Fallback("dashboard_sidebar coming_up context")),
+            "CourseSection" => canvas_db::calendar_rows::sections_by_ids(pool, &[ev.context_id]).await?
+                .into_iter().next().ok_or_else(|| Fallback::nil_method("short_name"))?.name,
+            _ => return Err(Fallback::nil_method("short_name")),
         };
         up_items.push(UpcomingItem::Cal {
             id: ev.id,
@@ -4126,13 +4143,13 @@ pub(crate) async fn teacher_todo_and_coming_up(
             // `recent_event_url` links a peer review sub-assignment to its parent
             Some(a) if a.kind == "PeerReviewSubAssignment" => (
                 a.parent_assignment_id
-                    .ok_or(Fallback("peer review sub_assignment missing parent_assignment_id"))?,
+                    .ok_or_else(|| Fallback::nil_method("id"))?,
                 title,
             ),
             Some(a) => match checkpoint_suffix(a, true)? {
                 Some(sfx) => (
                     a.parent_assignment_id
-                        .ok_or(Fallback("sub_assignment missing parent_assignment_id"))?,
+                        .ok_or_else(|| Fallback::nil_method("id"))?,
                     format!("{title}{sfx}"),
                 ),
                 None => (aid, title),

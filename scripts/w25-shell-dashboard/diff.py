@@ -21,6 +21,10 @@ REDIS_DB = str(int(DB.rsplit("_", 1)[-1]) + 1) if DB.rsplit("_", 1)[-1].isdigit(
 def seed():
     out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
     s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
+    # A fixture already installed before both servers started (including
+    # servers with a second network for a fake service).
+    if os.environ.get("PRESEEDED"):
+        return s
     # the seed wipes the DB; Rails caches the default developer key and accounts
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
     # a restarted container can come back on another address
@@ -139,6 +143,8 @@ NOW_MASK = re.compile(time.strftime("%Y-%m-%d", time.gmtime()) + "|error_reports
 
 def compare(name, a, b, a2=None):
     probs = []
+    if os.environ.get("REQUIRE_RUST") and served_by(b[1]) != "rust":
+        probs.append("not served by Rust")
     if a[0] != b[0]: probs.append(f"status {a[0]} vs {b[0]}")
     probs += [f"{h}: {a[1].get(h)!r} vs {b[1].get(h)!r}" for h in HEADERS if a[1].get(h) != b[1].get(h)]
     x, y = norm_body(a[1].get("content-type"), a[2]), norm_body(b[1].get("content-type"), b[2])
@@ -178,3 +184,5 @@ for c in cases:
         ra, ra2, rb = send(RAILS, s, c), send(RAILS, s, c), send(RUST, s, c)
         ok += compare(c.name, ra, rb, ra2)
 print(f"{ok} of {total} identical")
+if os.environ.get("REQUIRE_RUST"):
+    sys.exit(ok != total)

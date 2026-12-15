@@ -1778,49 +1778,47 @@ pub struct StreamItemPageRow {
     pub updated_at: Option<NaiveDateTime>,
 }
 
-pub async fn has_cross_shard_stream_items(
-    pool: &PgPool,
-    user_id: i64,
-    context: Option<(&str, i64)>,
-    only_active_courses: Option<&[i64]>,
-) -> Result<bool, sqlx::Error> {
-    const IDS_PER_SHARD: i64 = 10_000_000_000_000;
-    if let Some((ct, cid)) = context {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.stream_item_instances
-             WHERE user_id = $1 AND hidden = false AND stream_item_id > $2
-               AND context_type = $3 AND context_id = $4)",
-        )
-        .bind(user_id)
-        .bind(IDS_PER_SHARD)
-        .bind(ct)
-        .bind(cid)
-        .fetch_one(pool)
-        .await
-    } else if let Some(cids) = only_active_courses {
-        if cids.is_empty() {
-            return Ok(false);
-        }
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.stream_item_instances
-             WHERE user_id = $1 AND hidden = false AND stream_item_id > $2
-               AND context_type = 'Course' AND context_id = ANY($3))",
-        )
-        .bind(user_id)
-        .bind(IDS_PER_SHARD)
-        .bind(cids)
-        .fetch_one(pool)
-        .await
-    } else {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.stream_item_instances
-             WHERE user_id = $1 AND hidden = false AND stream_item_id > $2)",
-        )
-        .bind(user_id)
-        .bind(IDS_PER_SHARD)
-        .fetch_one(pool)
-        .await
+/// Preload stream items from the shards named by the viewer's instances.
+/// The instance lives on the viewer's shard. Local foreign keys on a remote
+/// item have to be qualified before they can be used on the viewer's shard.
+/// Schema names come from pg_namespace and are quoted by PostgreSQL.
+async fn stream_source(
+    pool: &PgPool, user: i64, context: Option<(&str, i64)>, active: Option<&[i64]>,
+) -> Result<String, sqlx::Error> {
+    use canvas_core::id::IDS_PER_SHARD;
+    let shards: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT sh.id, quote_ident(n.nspname) FROM public.switchman_shards sh
+         JOIN pg_namespace n ON n.nspname = sh.name
+         WHERE NOT sh.\"default\" AND EXISTS (
+           SELECT 1 FROM public.stream_item_instances i
+           WHERE i.user_id = $1 AND NOT i.hidden AND i.stream_item_id / $2 = sh.id
+             AND ($3::text IS NULL OR (i.context_type = $3 AND i.context_id = $4))
+             AND ($5::bigint[] IS NULL OR (i.context_type = 'Course' AND i.context_id = ANY($5))))
+         AND EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid AND c.relname = 'stream_items')",
+    ).bind(user).bind(IDS_PER_SHARD)
+        .bind(context.map(|c| c.0)).bind(context.map(|c| c.1))
+        .bind(if context.is_none() { active } else { None })
+        .fetch_all(pool).await?;
+    if shards.is_empty() {
+        return Ok("public.stream_items".into());
     }
+    let home = crate::shards::default_shard_id(pool).await?;
+    let mut source = String::from("(SELECT id, asset_type, asset_id, context_type, context_id, notification_category, data, created_at, updated_at FROM public.stream_items");
+    for (id, schema) in shards {
+        let base = id * IDS_PER_SHARD;
+        let relative = |col: &str| format!(
+            "CASE WHEN {col} < {IDS_PER_SHARD} THEN {base} + {col}
+                  WHEN {col} / {IDS_PER_SHARD} = {home} THEN {col} % {IDS_PER_SHARD}
+                  ELSE {col} END"
+        );
+        source.push_str(&format!(
+            " UNION ALL SELECT {base} + id, asset_type, {}, context_type, {}, notification_category,
+              data, created_at, updated_at FROM {schema}.stream_items",
+            relative("asset_id"), relative("context_id")
+        ));
+    }
+    source.push(')');
+    Ok(source)
 }
 
 /// The activity stream's `submissions.user_id = ?` filter.
@@ -1871,12 +1869,24 @@ pub async fn visible_stream_items_page(
     {
         return Ok((0, vec![]));
     }
+    // notification_categories explicitly eager-loads on the current shard.
+    let source = if notif_categories.is_some() {
+        "public.stream_items".into()
+    } else {
+        stream_source(pool, user_id, context, only_active_courses).await?
+    };
+    // filtered_stream_item_ids only appends for a scalar Submission.
+    if source != "public.stream_items" && asset_types.is_some()
+        && !matches!(asset_types, Some([kind]) if kind == "Submission" && submission_filter.is_some())
+    {
+        return Ok((0, vec![]));
+    }
     let inner_join = asset_types.is_some() || notif_categories.is_some();
     let join_kw = if inner_join { "INNER JOIN" } else { "LEFT JOIN" };
 
     let mut qb_count = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
         "SELECT count(*)::bigint FROM public.stream_item_instances sii \
-         {join_kw} public.stream_items si ON si.id = sii.stream_item_id \
+         {join_kw} {source} si ON si.id = sii.stream_item_id \
          WHERE sii.user_id = "
     ));
     qb_count.push_bind(user_id);
@@ -1887,7 +1897,7 @@ pub async fn visible_stream_items_page(
          si.id AS stream_item_id, si.asset_type, si.asset_id, si.context_type, si.context_id, \
          si.notification_category, si.data, si.created_at, si.updated_at \
          FROM public.stream_item_instances sii \
-         {join_kw} public.stream_items si ON si.id = sii.stream_item_id \
+         {join_kw} {source} si ON si.id = sii.stream_item_id \
          WHERE sii.user_id = "
     ));
     qb_rows.push_bind(user_id);
@@ -2198,6 +2208,73 @@ pub struct AssetUserAccessRow {
     pub context_id: Option<i64>,
     pub asset_category: Option<String>,
     pub display_name: Option<String>,
+}
+
+/// AssetUserAccess#asset_display_name for a stale name equal to its asset
+/// code. Context.find_asset_by_asset_string checks both polymorphic columns
+/// where present. Missing records clear the label, untitled ones keep it.
+pub async fn history_asset_name(pool: &PgPool, access: &AssetUserAccessRow) -> Result<Option<String>, sqlx::Error> {
+    let code = access.asset_code.as_deref().unwrap_or_default();
+    let Some((kind, raw)) = code.rsplit(':').next().and_then(|s| s.rsplit_once('_')) else { return Ok(None) };
+    let Ok(id) = raw.parse::<i64>() else { return Ok(None) };
+    if kind == "enrollment" {
+        return sqlx::query_scalar("SELECT u.name FROM public.enrollments e JOIN public.users u ON u.id=e.user_id WHERE e.id=$1")
+            .bind(id).fetch_optional(pool).await;
+    }
+    let (table, column, scoped) = match kind {
+        "announcement" | "discussion_topic" => ("discussion_topics", "title", true),
+        "assessment_question" => ("assessment_questions", "name", true),
+        "assessment_question_bank" => ("assessment_question_banks", "title", true),
+        "assignment" => ("assignments", "title", true),
+        "assignment_group" => ("assignment_groups", "name", true),
+        "attachment" => ("attachments", "display_name", true),
+        "calendar_event" => ("calendar_events", "title", true),
+        "collaboration" => ("collaborations", "title", true),
+        "content_tag" => ("content_tags", "title", true),
+        "context_external_tool" => ("context_external_tools", "name", true),
+        "context_module" => ("context_modules", "name", true),
+        "discussion_entry" => ("discussion_entries", "NULL::text", false),
+        "folder" => ("folders", "name", true),
+        "learning_outcome" => ("learning_outcomes", "short_description", true),
+        "learning_outcome_group" => ("learning_outcome_groups", "title", true),
+        "media_object" => ("media_objects", "title", true),
+        "progress" => ("progresses", "NULL::text", true),
+        "quiz" => ("quizzes", "title", true),
+        "quiz_group" => ("quiz_groups", "name", false),
+        "quiz_question" => ("quiz_questions", "NULL::text", false),
+        "quiz_submission" => ("quiz_submissions", "NULL::text", false),
+        "rubric" => ("rubrics", "title", true),
+        "rubric_association" => ("rubric_associations", "title", true),
+        "submission" => ("submissions", "NULL::text", false),
+        "web_conference" => ("web_conferences", "title", true),
+        "wiki" => ("wikis", "title", false),
+        "wiki_page" => ("wiki_pages", "title", true),
+        "eportfolio" => ("eportfolios", "name", false),
+        _ => return Ok(None),
+    };
+    let mut sql = format!("SELECT COALESCE({column}, $2) FROM public.{table} WHERE id=$1");
+    if kind == "announcement" {
+        sql.push_str(" AND type = 'Announcement'");
+    }
+    if scoped && access.context_id.is_some() {
+        sql.push_str(" AND context_id=$3 AND context_type=$4");
+    }
+    let mut query = sqlx::query_scalar(&sql).bind(id).bind(code);
+    if scoped && access.context_id.is_some() {
+        query = query.bind(access.context_id).bind(&access.context_type);
+    }
+    query.fetch_optional(pool).await
+}
+
+pub async fn repair_history_labels(
+    pool: &PgPool, repairs: &[(i64, Option<String>)], now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let (ids, labels): (Vec<_>, Vec<_>) = repairs.iter().cloned().unzip();
+    sqlx::query(
+        "UPDATE public.asset_user_accesses a SET display_name = r.label, updated_at = $3
+         FROM unnest($1::bigint[], $2::text[]) r(id, label)
+         WHERE a.id = r.id AND a.display_name = a.asset_code",
+    ).bind(ids).bind(labels).bind(now).execute(pool).await.map(drop)
 }
 
 pub async fn asset_user_accesses_by_ids(
@@ -2953,6 +3030,7 @@ pub struct TodoAssignmentRow {
     pub due_at: Option<NaiveDateTime>,
     pub cached_due_date: Option<NaiveDateTime>,
     pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
     #[sqlx(rename = "type")]
     pub kind: String,
     pub sub_assignment_tag: Option<String>,
@@ -2967,18 +3045,33 @@ pub async fn todo_assignments_needing_grading(
     checkpoint_enabled_courses: &[i64],
     is_sub_assignment: bool,
 ) -> Result<Vec<TodoAssignmentRow>, sqlx::Error> {
+    let kind = if is_sub_assignment { "SubAssignment" } else { "Assignment" };
+    grading_todos(pool, user_id, course_ids, checkpoint_enabled_courses, kind).await
+}
+
+pub async fn peer_review_grading_todos(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+) -> Result<Vec<TodoAssignmentRow>, sqlx::Error> {
+    grading_todos(pool, user_id, course_ids, &[], "PeerReviewSubAssignment").await
+}
+
+async fn grading_todos(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    checkpoint_enabled_courses: &[i64],
+    asset_type: &str,
+) -> Result<Vec<TodoAssignmentRow>, sqlx::Error> {
     if course_ids.is_empty() {
         return Ok(vec![]);
     }
+    let is_sub_assignment = asset_type != "Assignment";
     let type_filter = if is_sub_assignment {
-        "a.type = 'SubAssignment'"
+        "a.type = $3"
     } else {
         "(a.type IS NULL OR a.type = 'Assignment')"
-    };
-    let asset_type = if is_sub_assignment {
-        "SubAssignment"
-    } else {
-        "Assignment"
     };
     let checkpoint_clause = if is_sub_assignment {
         ""
@@ -2989,7 +3082,7 @@ pub async fn todo_assignments_needing_grading(
     };
     let sql = format!(
         "SELECT a.id, a.context_id, c.name AS course_name, c.course_code AS course_short_name,
-                a.due_at, NULL::timestamp AS cached_due_date, a.created_at,
+                a.due_at, NULL::timestamp AS cached_due_date, a.created_at, a.updated_at,
                 COALESCE(a.type, 'Assignment') AS type, a.sub_assignment_tag, a.parent_assignment_id
          FROM public.assignments a
          JOIN public.courses c ON c.id = a.context_id
@@ -3072,7 +3165,7 @@ pub async fn todo_assignments_needing_submitting(
     };
     let sql = format!(
         "SELECT a.id, a.context_id, c.name AS course_name, c.course_code AS course_short_name,
-                a.due_at, s.cached_due_date, a.created_at,
+                a.due_at, s.cached_due_date, a.created_at, a.updated_at,
                 COALESCE(a.type, 'Assignment') AS type, a.sub_assignment_tag, a.parent_assignment_id
          FROM public.assignments a
          JOIN public.courses c ON c.id = a.context_id
@@ -5163,6 +5256,9 @@ pub struct UngradedQuizTodoRow {
     pub context_id: i64,
     pub due_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
+    pub title: Option<String>,
+    pub points_possible: Option<f64>,
+    pub user_due_date: NaiveDateTime,
 }
 
 /// `Quizzes::Quiz.not_ignored_by(user, "viewing").for_course(course_ids).available.not_locked
@@ -5175,6 +5271,18 @@ pub async fn ungraded_quizzes_needing_submitting(
     due_after: NaiveDateTime,
     due_before: NaiveDateTime,
     now: NaiveDateTime,
+) -> Result<Vec<UngradedQuizTodoRow>, sqlx::Error> {
+    ungraded_quiz_todos(pool, user_id, course_ids, due_after, due_before, now, 15).await
+}
+
+pub async fn ungraded_quiz_todos(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    due_after: NaiveDateTime,
+    due_before: NaiveDateTime,
+    now: NaiveDateTime,
+    limit: i64,
 ) -> Result<Vec<UngradedQuizTodoRow>, sqlx::Error> {
     if course_ids.is_empty() {
         return Ok(vec![]);
@@ -5204,7 +5312,8 @@ pub async fn ungraded_quizzes_needing_submitting(
            ) o
            ORDER BY o.user_id ASC, o.quiz_id ASC, priority ASC, o.due_at_overridden DESC, o.due_at DESC NULLS FIRST
          )
-         SELECT quizzes.id, quizzes.context_id, quizzes.due_at, quizzes.created_at
+         SELECT quizzes.id, quizzes.context_id, quizzes.due_at, quizzes.created_at,
+                quizzes.title, quizzes.points_possible, quizzes.user_due_date
          FROM (
            SELECT CASE WHEN overrides.due_at_overridden THEN overrides.due_at ELSE q.due_at END AS user_due_date, q.*
            FROM public.quizzes q INNER JOIN overrides ON overrides.quiz_id = q.id
@@ -5222,13 +5331,14 @@ pub async fn ungraded_quizzes_needing_submitting(
            AND (SELECT COUNT(id) FROM public.quiz_submissions
                 WHERE quiz_id = quizzes.id AND workflow_state = 'complete' AND user_id = $1) = 0
          ORDER BY quizzes.due_at, quizzes.id
-         LIMIT 15",
+         LIMIT $6",
     )
     .bind(user_id)
     .bind(course_ids)
     .bind(due_after)
     .bind(due_before)
     .bind(now)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }
@@ -5255,30 +5365,6 @@ pub async fn user_submission_grades(
     .await
 }
 
-/// Whether any published peer review sub-assignment in `course_ids` has a
-/// submission that could need grading (a superset of `needs_grading_conditions`).
-pub async fn peer_review_sub_assignments_may_need_grading(
-    pool: &PgPool,
-    course_ids: &[i64],
-) -> Result<bool, sqlx::Error> {
-    if course_ids.is_empty() {
-        return Ok(false);
-    }
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.assignments a JOIN public.submissions s ON s.assignment_id = a.id
-            WHERE a.context_type = 'Course' AND a.context_id = ANY($1)
-              AND a.type = 'PeerReviewSubAssignment' AND a.workflow_state <> 'deleted'
-              AND s.submission_type IS NOT NULL
-              AND (s.workflow_state IN ('submitted', 'pending_review')
-                   OR (s.workflow_state = 'graded' AND s.grade_matches_current_submission = FALSE))
-        )",
-    )
-    .bind(course_ids)
-    .fetch_one(pool)
-    .await
-}
-
 /// `UserLearningObjectScopes#assignments_needing_moderation`: unpublished moderated
 /// assignments `user` is the final grader of, with a provisional grade on a
 /// submission that needs grading. Rails doesn't order these.
@@ -5293,7 +5379,7 @@ pub async fn todo_assignments_needing_moderation(
     }
     sqlx::query_as(
         "SELECT a.id, a.context_id, c.name AS course_name, c.course_code AS course_short_name,
-                a.due_at, NULL::timestamp AS cached_due_date, a.created_at,
+                a.due_at, NULL::timestamp AS cached_due_date, a.created_at, a.updated_at,
                 COALESCE(a.type, 'Assignment') AS type, a.sub_assignment_tag, a.parent_assignment_id
          FROM public.assignments a
          JOIN public.courses c ON c.id = a.context_id
@@ -5321,7 +5407,7 @@ pub async fn todo_assignments_needing_moderation(
                AND (s.workflow_state = 'pending_review'
                     OR (s.workflow_state IN ('submitted', 'graded')
                         AND (s.score IS NULL OR s.grade_matches_current_submission = false))))
-         ORDER BY a.id",
+         LIMIT 100",
     )
     .bind(user_id)
     .bind(course_ids)
@@ -5338,12 +5424,23 @@ pub async fn todo_peer_review_sub_assignments_needing_submitting(
     due_after: NaiveDateTime,
     due_before: NaiveDateTime,
 ) -> Result<Vec<TodoAssignmentRow>, sqlx::Error> {
+    peer_review_submission_todos(pool, user_id, course_ids, due_after, due_before, 15).await
+}
+
+pub async fn peer_review_submission_todos(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    due_after: NaiveDateTime,
+    due_before: NaiveDateTime,
+    limit: i64,
+) -> Result<Vec<TodoAssignmentRow>, sqlx::Error> {
     if course_ids.is_empty() {
         return Ok(vec![]);
     }
     sqlx::query_as(
         "SELECT a.id, a.context_id, c.name AS course_name, c.course_code AS course_short_name,
-                a.due_at, NULL::timestamp AS cached_due_date, a.created_at,
+                a.due_at, NULL::timestamp AS cached_due_date, a.created_at, a.updated_at,
                 a.type, a.sub_assignment_tag, a.parent_assignment_id
          FROM public.assignments a
          JOIN public.courses c ON c.id = a.context_id
@@ -5364,12 +5461,13 @@ pub async fn todo_peer_review_sub_assignments_needing_submitting(
            AND (a.due_at IS NULL OR a.due_at > $3)
            AND (a.due_at IS NULL OR a.due_at <= $4)
          ORDER BY a.due_at
-         LIMIT 15",
+         LIMIT $5",
     )
     .bind(user_id)
     .bind(course_ids)
     .bind(due_after)
     .bind(due_before)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }
@@ -5647,7 +5745,19 @@ pub async fn context_row_exists(pool: &PgPool, table: &str, id: i64) -> Result<b
         "courses" | "groups" | "accounts" | "users" | "assignments" | "assignment_overrides" => table,
         _ => return Ok(false),
     };
-    sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM public.{table} WHERE id = $1)"))
+    let gid = canvas_core::id::GlobalId(id);
+    let (schema, id) = if gid.shard() == 0 {
+        ("public".to_owned(), id)
+    } else {
+        let schema: Option<String> = sqlx::query_scalar(
+            r#"SELECT CASE WHEN sh."default" THEN 'public' ELSE quote_ident(n.nspname) END
+               FROM public.switchman_shards sh LEFT JOIN pg_namespace n ON n.nspname = sh.name
+               WHERE sh.id = $1"#,
+        ).bind(gid.shard()).fetch_optional(pool).await?.flatten();
+        let Some(schema) = schema else { return Ok(false) };
+        (schema, gid.local())
+    };
+    sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM {schema}.{table} WHERE id = $1)"))
         .bind(id)
         .fetch_one(pool)
         .await

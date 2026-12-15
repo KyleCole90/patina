@@ -95,31 +95,35 @@ fn planner_note_json(note: &PlannerNoteRow, origin: &str, req_id: Option<&str>) 
     m.insert("updated_at".into(), json!(fmt_time(note.updated_at)));
     if let (Some(ltype), Some(lid)) = (note.linked_object_type.as_deref(), note.linked_object_id) {
         // `note.linked_object_type.constantize`
-        let Some((api_type, _)) = linked_object_api_type(ltype) else {
-            return Err(unknown_linked_type(ltype));
+        let api_type = linked_object_api_type(ltype).map(|(kind, _)| kind);
+        // linked_object_urls derives the helper from the model's table.
+        // The inverse API type can be nil even when both routes exist.
+        let segment = match ltype {
+            "Assignment" | "SubAssignment" | "PeerReviewSubAssignment" => "assignments",
+            "DiscussionTopic" | "Announcement" => "discussion_topics",
+            "WikiPage" => "pages",
+            "Quizzes::Quiz" => "quizzes",
+            "User" => "users",
+            "AssignmentGroup" => "assignment_groups",
+            "ContextModule" => "modules",
+            _ => {
+                check_linked_class(ltype, false)?;
+                let helper = if ltype == "Attachment" {
+                    "course_attachment_url".to_string()
+                } else {
+                    format!("api_v1_course_{}_url", crate::inflector::underscore(ltype))
+                };
+                return Err(Fallback::raised("NoMethodError",
+                    format!("undefined method '{helper}' for an instance of PlannerNotesController")));
+            }
         };
         let Some(cid) = note.course_id else {
             return Err(linked_route_error(ltype, lid, req_id));
         };
-        let (api_url, html_url) = match ltype {
-            "Assignment" => (
-                format!("{origin}/api/v1/courses/{cid}/assignments/{lid}"),
-                format!("{origin}/courses/{cid}/assignments/{lid}"),
-            ),
-            "DiscussionTopic" | "Announcement" => (
-                format!("{origin}/api/v1/courses/{cid}/discussion_topics/{lid}"),
-                format!("{origin}/courses/{cid}/discussion_topics/{lid}"),
-            ),
-            "WikiPage" => (
-                format!("{origin}/api/v1/courses/{cid}/pages/page_id:{lid}"),
-                format!("{origin}/courses/{cid}/pages/page_id:{lid}"),
-            ),
-            "Quizzes::Quiz" => (
-                format!("{origin}/api/v1/courses/{cid}/quizzes/{lid}"),
-                format!("{origin}/courses/{cid}/quizzes/{lid}"),
-            ),
-            _ => unreachable!("linked_object_api_type knows only these"),
-        };
+        let id = if ltype == "WikiPage" { format!("page_id:{lid}") } else { lid.to_string() };
+        let path = format!("/courses/{cid}/{segment}/{id}");
+        let api_url = format!("{origin}/api/v1{path}");
+        let html_url = format!("{origin}{path}");
         m.insert("linked_object_id".into(), json!(lid));
         m.insert("linked_object_type".into(), json!(api_type));
         m.insert("linked_object_url".into(), json!(api_url));
@@ -128,17 +132,23 @@ fn planner_note_json(note: &PlannerNoteRow, origin: &str, req_id: Option<&str>) 
     Ok(Value::Object(m))
 }
 
-/// `constantize` of a type no planner note links to: a name that can't be
-/// a constant raises; a class name links whatever model it names, by its
-/// table name and route helpers, which stays with Rails.
-fn unknown_linked_type(name: &str) -> Fallback {
-    let constant = name.strip_prefix("::").unwrap_or(name).split("::").all(|part| {
-        part.starts_with(|c: char| c.is_ascii_uppercase()) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
-    });
-    if constant {
-        Fallback("unknown planner_note linked_object_type")
-    } else {
-        Fallback::raised("NameError", format!("wrong constant name {name}"))
+/// Planner items preload the association through PlannerNote, whereas
+/// the note serializer calls constantize on the stored string directly.
+fn check_linked_class(name: &str, preload: bool) -> Result<(), Fallback> {
+    match name {
+        "User" | "Account" | "Course" | "Group" | "CalendarEvent" | "Submission"
+        | "AssignmentGroup" | "ContextModule" | "Attachment" | "SubAssignment"
+        | "PeerReviewSubAssignment" | "PlannerNote" | "Enrollment" | "DiscussionEntry"
+        | "AssignmentOverride" | "AssessmentRequest" | "Rubric" | "Folder" => Ok(()),
+        "Module" | "Class" | "String" | "Object" | "Array" | "Hash" => {
+            if preload { return Ok(()); }
+            Err(Fallback::raised("NoMethodError", format!("undefined method 'table_name' for class {name}")))
+        }
+        _ if super::activity::is_constant_path(name) => {
+            let scope = if preload && !name.starts_with("::") { "PlannerNote::" } else { "" };
+            Err(Fallback::raised("NameError", format!("uninitialized constant {scope}{name}")))
+        }
+        _ => Err(Fallback::raised("NameError", format!("wrong constant name {name}"))),
     }
 }
 
@@ -1761,7 +1771,7 @@ async fn planner_items_action(
                 if let (Some(ltype), Some(_)) = (n.linked_object_type.as_deref(), n.linked_object_id)
                     && linked_object_api_type(ltype).is_none()
                 {
-                    return Err(unknown_linked_type(ltype));
+                    check_linked_class(ltype, true)?;
                 }
                 let mut item = Map::new();
                 item.insert("plannable_id".into(), json!(n.id));

@@ -260,7 +260,7 @@ pub(super) fn context_table(ct_name: &str) -> Result<Option<&'static str>, Fallb
 
 /// `String#constantize` reads `Foo` or `Foo::Bar`; anything else is a
 /// "wrong constant name".
-fn is_constant_path(name: &str) -> bool {
+pub(super) fn is_constant_path(name: &str) -> bool {
     name.strip_prefix("::").unwrap_or(name).split("::").all(|part| {
         part.starts_with(|c: char| c.is_ascii_uppercase()) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
     })
@@ -372,9 +372,7 @@ pub(crate) async fn render_activity_stream(
         None
     };
 
-    if db::has_cross_shard_stream_items(pool, me, eff_context, active_courses.as_deref()).await? {
-        return Err(Fallback("activity_stream cross-shard"));
-    }
+
 
     let per_page = call
         .params
@@ -496,7 +494,7 @@ pub(crate) async fn render_activity_stream(
     if !sub_ids.is_empty() {
         let found = db::stream_submission_assignments(pool, &sub_ids).await?;
         if found.len() != sub_ids.iter().collect::<std::collections::HashSet<_>>().len() {
-            return Err(Fallback("activity_stream checkpoint or non-course submission"));
+            return Err(Fallback::nil_method("assignment"));
         }
         let includes: Vec<String> =
             ["submission_comments", "assignment", "course", "html_url", "user"].iter().map(|s| s.to_string()).collect();
@@ -513,24 +511,29 @@ pub(crate) async fn render_activity_stream(
                 e.2.push((*sid, shown));
             }
         }
-        // The nested topic's `can_group` (`can_unpublish?`, computed live) and
-        // the discussion serializer's preloaded set disagree when a submission
-        // has a grade but no `submission_type`: stay on Rails then.
+        // stream_item_json calls can_unpublish? live, including for a
+        // submission graded without a submission_type.
         let shown: Vec<i64> = by_course.values().flat_map(|(_, aids, _)| aids.iter().copied()).collect();
         let shown = db::assignment_ids_with_topic(pool, &shown).await?;
         let live: std::collections::HashSet<i64> =
             db::assignment_ids_having_student_submission(pool, &shown).await?.into_iter().collect();
-        let preloaded: std::collections::HashSet<i64> =
-            canvas_db::discussions_store::assignment_ids_with_submissions(pool, &shown).await?.into_iter().collect();
-        if shown.iter().any(|a| live.contains(a) != preloaded.contains(a)) {
-            return Err(Fallback("activity_stream topic can_unpublish without submission_type"));
-        }
         for (cid, (sids, aids, as_parent)) in by_course {
             let rendered = crate::routes::submissions::render_submissions_batch_as(
                 call, cid, &sids, &aids, &[], &includes, None, &[], false, &as_parent,
             )
             .await?;
-            sub_json.extend(rendered);
+            for (sid, mut submission) in rendered {
+                if let Some(topic) = submission.pointer_mut("/assignment/discussion_topic").and_then(Value::as_object_mut)
+                    && let Some(id) = topic.get("assignment_id").and_then(Value::as_i64)
+                {
+                    let can_group = !live.contains(&id);
+                    topic.insert("can_group".into(), json!(can_group));
+                    if topic.get("permissions").and_then(|p| p.get("moderate")).and_then(Value::as_bool) == Some(true) {
+                        topic.insert("can_unpublish".into(), json!(can_group));
+                    }
+                }
+                sub_json.insert(sid, submission);
+            }
         }
     }
 
@@ -676,7 +679,7 @@ pub(crate) async fn render_activity_stream(
             "Submission" => {
                 let sid = r.asset_id.ok_or_else(|| Fallback::nil_method("assignment"))?;
                 let Some(Value::Object(mut json)) = sub_json.get(&sid).cloned() else {
-                    return Err(Fallback("activity_stream submission not rendered"));
+                    return Err(Fallback::nil_method("assignment"));
                 };
                 json.remove("id");
                 for (k, v) in json {
@@ -1500,7 +1503,7 @@ async fn render_todo_items_with(
             if *todo_type != "grading" {
                 continue;
             }
-            let a = rows.assignments.get(&item.id).ok_or(Fallback("todo grading assignment row"))?;
+            let Some(a) = rows.assignments.get(&item.id) else { continue };
             let vis = db::user_course_section_visibilities(pool, me, item.context_id).await?;
             // `visibility_limited_to_course_sections?`: every visibility is limited
             let sections: Option<Vec<i64>> = (!vis.is_empty() && vis.iter().all(|v| v.1))
@@ -1671,7 +1674,7 @@ async fn ungraded_quiz_todo_json(
         .ok_or(Fallback::NOT_FOUND)?;
     let quiz = qdb::find_course_quiz(pool, course.id, q.id)
         .await?
-        .ok_or(Fallback("todo quiz row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let mut perm = load_course_perm(call, course.id, &[]).await?;
     let mut cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
     load_observer_context(pool, course.id, Some(me), &mut cp).await?;
@@ -2262,14 +2265,6 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    // If PV4/unsupported page views mode is enabled, fallback to Rails.
-    if canvas_db::page_views::mode(pool).await? == canvas_db::page_views::PageViewMode::Unsupported
-        || canvas_db::settings::get(pool, "pv4_base_url")
-            .await?
-            .is_some_and(|v| !v.trim().is_empty())
-    {
-        return Err(Fallback("pv4 page views service"));
-    }
     let target_id = super::api_find_user(&call, &raw_uid).await?;
     if db::user_prefs(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -2286,22 +2281,62 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
         return Ok(unauthorized(&call));
     }
 
-    let current_page = match call.params.get("page") {
-        None | Some("") => 1_i64,
-        Some(p) => {
-            let n = crate::api::paginate::ruby_to_i(p);
-            if n < 1 {
-                return Ok(call.error(ApiError::NotFound));
-            }
-            n
-        }
-    };
     let per_page = 100_i64;
-    let offset = (current_page - 1).saturating_mul(per_page);
     let oldest = call.ctx.clock.now_naive() - Duration::days(21);
-    let mut pvs = db::history_page_views(pool, target_id, oldest, per_page + 1, offset).await?;
-    let has_next = pvs.len() > per_page as usize;
-    pvs.truncate(per_page as usize);
+    let base = format!("{}/api/v1/users/{target_id}/history", call.origin);
+    let (pvs, link) = if canvas_db::audit_rows::page_views_pv4(pool).await? {
+        let result = crate::routes::page_views::pv4::fetch(
+            &call, target_id, None, Some(oldest), None, per_page, call.params.get("page"),
+        ).await?;
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(res) => return Ok(res),
+        };
+        let link = batch.links(&call, &base, per_page);
+        let views = batch.rows.into_iter().map(|r| db::HistoryPageViewRow {
+            url: r.url, created_at: r.created_at, interaction_seconds: r.interaction_seconds,
+            asset_user_access_id: r.asset_user_access_id, real_user_id: r.real_user_id,
+        }).collect();
+        (views, link)
+    } else {
+        let current_page = match call.params.get("page") {
+            None | Some("") => 1_i64,
+            Some(p) => {
+                let n = crate::api::paginate::ruby_to_i(p);
+                if n < 1 {
+                    return Ok(call.error(ApiError::NotFound));
+                }
+                n
+            }
+        };
+        let offset = (current_page - 1).saturating_mul(per_page);
+        let mut pvs = db::history_page_views(pool, target_id, oldest, per_page + 1, offset).await?;
+        let has_next = pvs.len() > per_page as usize;
+        pvs.truncate(per_page as usize);
+
+        let query = call
+            .params
+            .to_query(&["page", "per_page", "access_token", "api_key"]);
+        let prefix = if query.is_empty() {
+            format!("{base}?")
+        } else {
+            format!("{base}?{query}&")
+        };
+        let mut links = vec![format!("<{prefix}page={current_page}&per_page={per_page}>; rel=\"current\"")];
+        if has_next {
+            links.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"next\"", current_page + 1));
+        }
+        if current_page > 1 {
+            links.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"prev\"", current_page - 1));
+        }
+        links.push(format!("<{prefix}page=1&per_page={per_page}>; rel=\"first\""));
+        if !has_next {
+            links.push(format!("<{prefix}page={current_page}&per_page={per_page}>; rel=\"last\""));
+        }
+        let link = links.join(",");
+
+        (pvs, link)
+    };
 
     let filtered: Vec<_> = pvs
         .into_iter()
@@ -2328,10 +2363,6 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
     let mut aids = Vec::new();
     let mut uids = Vec::new();
     for aua in auas.values() {
-        // If display_name == asset_code, Rails tries to repair it by loading the asset.
-        if aua.display_name.is_some() && aua.display_name == aua.asset_code {
-            return Err(Fallback("AssetUserAccess display_name repair"));
-        }
         match (aua.context_type.as_deref(), aua.context_id) {
             (Some("Course"), Some(id)) => cids.push(id),
             (Some("Group"), Some(id)) => gids.push(id),
@@ -2349,6 +2380,7 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
     let viewer_prefs = decode_prefs_hash(viewer_row.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, me, &viewer_prefs).await?;
 
+    let mut repairs = Vec::new();
     let mut out = Vec::new();
     for pv in &filtered {
         let Some(aua_id) = pv.asset_user_access_id else { continue };
@@ -2362,7 +2394,7 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
         };
 
         let (icon, readable_cat) = aua_icon_and_category(aua.asset_category.as_deref());
-        let readable_name = aua_readable_name(aua, pool).await?;
+        let readable_name = aua_readable_name(aua, pool, &mut repairs).await?;
         let context_name = match (aua.context_type.as_deref(), aua.context_id) {
             (Some("Course"), Some(cid)) => nicks
                 .get(&cid)
@@ -2388,29 +2420,9 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
         out.push(Value::Object(m));
     }
 
-    // Build Link header with total_entries: nil (no `last` rel).
-    let base = format!("{}/api/v1/users/{target_id}/history", call.origin);
-    let query = call
-        .params
-        .to_query(&["page", "per_page", "access_token", "api_key"]);
-    let prefix = if query.is_empty() {
-        format!("{base}?")
-    } else {
-        format!("{base}?{query}&")
-    };
-    let mut links = vec![format!("<{prefix}page={current_page}&per_page={per_page}>; rel=\"current\"")];
-    if has_next {
-        links.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"next\"", current_page + 1));
+    if !repairs.is_empty() {
+        db::repair_history_labels(pool, &repairs, call.ctx.clock.now_naive()).await.map_err(api::raised::db_err)?;
     }
-    if current_page > 1 {
-        links.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"prev\"", current_page - 1));
-    }
-    links.push(format!("<{prefix}page=1&per_page={per_page}>; rel=\"first\""));
-    if !has_next {
-        links.push(format!("<{prefix}page={current_page}&per_page={per_page}>; rel=\"last\""));
-    }
-    let link = links.join(",");
-
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
@@ -2496,7 +2508,9 @@ fn aua_icon_and_category(cat: Option<&str>) -> (&'static str, &'static str) {
     }
 }
 
-async fn aua_readable_name(aua: &AssetUserAccessRow, pool: &canvas_db::PgPool) -> Result<String, Fallback> {
+async fn aua_readable_name(
+    aua: &AssetUserAccessRow, pool: &canvas_db::PgPool, repairs: &mut Vec<(i64, Option<String>)>,
+) -> Result<String, Fallback> {
     let code = aua.asset_code.as_deref().unwrap_or("");
     if let Some((prefix, rest)) = code.split_once(':') {
         if rest.starts_with("course_") && rest[7..].bytes().all(|b| b.is_ascii_digit()) && rest.len() > 7 {
@@ -2545,9 +2559,15 @@ async fn aua_readable_name(aua: &AssetUserAccessRow, pool: &canvas_db::PgPool) -
                 return Ok("User Files".into());
             }
         }
-        return Ok(aua.display_name.clone().unwrap_or_default());
     }
-    let dn = aua.display_name.as_deref().unwrap_or("");
+    let mut label = aua.display_name.clone();
+    if label.is_some() && label == aua.asset_code {
+        label = db::history_asset_name(pool, aua).await?;
+        if label != aua.asset_code {
+            repairs.push((aua.id, label.clone()));
+        }
+    }
+    let dn = label.as_deref().unwrap_or("");
     let prefix = format!("{code} - ");
     Ok(dn.replace(&prefix, ""))
 }
