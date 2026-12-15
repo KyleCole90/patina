@@ -2843,23 +2843,18 @@ async fn create_discussion_entry_as(
                             }
                             // `ensure_particular_submission`: the first entry submits.
                             _ => {
-                                if let Some(meta) = sg::load_assignment_submit_meta(pool, aid)
-                                    .await
-                                    .map_err(db_err)?
-                                {
-                                    if meta.turnitin_enabled || meta.has_tool_lookup {
-                                        return Err(Fallback("graphql: CreateDiscussionEntry graded topic plagiarism"));
-                                    }
-                                    let eff_due = if differentiated {
-                                        gw7::submission_cached_due_date(pool, aid, req.user_id)
-                                            .await
-                                            .map_err(db_err)?
-                                            .flatten()
-                                    } else {
-                                        None
-                                    };
-                                    first_submission_assignment = Some((aid, eff_due));
-                                }
+                                // submit_homework resolves the tool webhook. A
+                                // discussion entry is neither an upload nor a
+                                // text submission eligible for Turnitin.
+                                let eff_due = if differentiated {
+                                    gw7::submission_cached_due_date(pool, aid, req.user_id)
+                                        .await
+                                        .map_err(db_err)?
+                                        .flatten()
+                                } else {
+                                    None
+                                };
+                                first_submission_assignment = Some((aid, eff_due));
                             }
                         }
                     }
