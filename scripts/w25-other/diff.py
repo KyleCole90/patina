@@ -254,6 +254,9 @@ def masked(cols, lines, table=""):
         for i in idx:
             if i < len(f):
                 f[i] = "M"
+        if table == "attachments" and caseset == "tii_attachment":
+            i = names.index("filename")
+            f[i] = re.sub(r"^(\d+)_\d+__", r"\1_M__", f[i])
         if "yaml" in names:
             i = names.index("yaml")
             if i < len(f):

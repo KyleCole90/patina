@@ -123,3 +123,57 @@ def a11y(s):
 
 
 SETS["a11y"] = a11y
+
+
+def quiz_destroy(s):
+    return [
+        Case(f"{route} delete {kind} {who}", f"{prefix}/courses/{s['course']}/quizzes/{qid}",
+             who, method="DELETE", write=True)
+        for route, prefix in (("api", "/api/v1"), ("web", ""))
+        for kind, qid in s["quizzes"].items()
+        for who in (["teacher", "student", None] if kind == "plain" else ["teacher"])
+    ]
+
+
+SETS["quiz_destroy"] = quiz_destroy
+
+
+def vericite(s):
+    path = f"/courses/{s['course']}/assignments/{s['assignment']}/submissions/{s['student']}"
+    return [Case(f"VeriCite {who}", path, who, accept=HTML, write=True)
+            for who in ["teacher", "student", "plain", None]]
+
+
+SETS["vericite"] = vericite
+
+
+def turnitin(s):
+    base = "/api/v1/support_helpers/turnitin/"
+    out = [Case("repair " + k, base + k, "sa", write=True) for k in ["pending", "md5", "error2305", "shard"]]
+    out.extend(Case("repair " + k, base + f"assignment?id={s['repairs'][k]}", "sa", write=True)
+               for k in ["course", "create", "update"])
+    out.extend(Case(f"repair {who}", base + "md5", who, write=True) for who in ["teacher", None])
+    return out
+
+
+SETS["turnitin"] = turnitin
+
+
+def tii_attachment(s):
+    base = f"/api/v1/support_helpers/turnitin/refresh_lti_attachment?submission_id={s['submission']}"
+    return [Case(f"attachment {kind} {who}", base + f"&attachment_id={aid}", who, write=True)
+            for kind, aid in s["attachments"].items() for who in (["sa", "teacher", None] if kind == "file" else ["sa"])]
+
+
+SETS["tii_attachment"] = tii_attachment
+
+
+def jwks(s):
+    return [Case(f"{path} {mode}", path, who, accept=accept, headers=headers, write=True)
+            for path in ("/api/lti/security/jwks", "/internal/services/jwks", "/login/oauth2/jwks")
+            for mode, who, accept, headers in [("anon", None, "application/json", {}),
+                                              ("html", "teacher", HTML, {}),
+                                              ("xhr", "teacher", "application/json", {"X-Requested-With": "XMLHttpRequest"})]]
+
+
+SETS["jwks"] = jwks

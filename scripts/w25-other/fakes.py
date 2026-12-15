@@ -69,6 +69,32 @@ class H(http.server.BaseHTTPRequestHandler):
                                 "headers": dict(self.headers), "body": body.decode("utf-8", "replace")}) + "\n")
         u = urllib.parse.urlsplit(self.path)
         q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
+        if host == "vericite.fake.test":
+            global VC
+            if u.path == "/__state":
+                VC = json.loads(body)
+                return self.reply(200, {})
+            if self.headers.get("consumer") != "gate" or self.headers.get("consumerSecret") != "gate-key":
+                return self.reply(403, {})
+            if not u.path.startswith("/lms/v1/reports/scores/") or q.get("assignmentID") != str(VC["assignment"]):
+                return self.reply(404, {})
+            if VC["variant"] == "vericite_down":
+                return self.reply(503, {})
+            return self.reply(200, [{"user": VC["user"], "externalContentId": "essay", "score": 65,
+                                     "preliminary": VC["variant"] == "vericite_prelim"}])
+        if host == "api.turnitin.fake.test" and u.path == "/api.asp":
+            return self.reply(200, b"<returndata><rcode>1</rcode><assignmentid>8</assignmentid>"
+                              b"<originalityscore>43</originalityscore><web_overlap>13</web_overlap>"
+                              b"<publication_overlap>20</publication_overlap><student_paper_overlap>10</student_paper_overlap>"
+                              b"</returndata>", "application/xml")
+        if host == "api.turnitin.fake.test" and u.path.startswith("/placement/"):
+            kind = u.path.rsplit("/", 1)[1]
+            if kind == "broken":
+                return self.reply(503, b"offline", "text/plain")
+            return self.reply(200, {"outcome_originalfile": {"launch_url": f"https://{host}/download/{kind}"}})
+        if host == "api.turnitin.fake.test" and u.path.startswith("/download/"):
+            headers = [] if u.path.endswith("/missing") else [("Content-Disposition", 'attachment; filename="new.txt"')]
+            return self.reply(200, b"changed", "text/plain", headers)
         if host == "api.abconnect.certicaconnect.com":
             return self.ab(u.path, q)
         if host == "outcomes.fake.test":

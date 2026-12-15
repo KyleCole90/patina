@@ -147,5 +147,108 @@ if variant.start_with?("a11y")
   end
 end
 
+if variant == "quiz_destroy"
+  course = Course.create!(account: root, name: "Quiz deletion", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  student, student_p = make_user(root, "Student One")
+  course.enroll_student(student, enrollment_state: "active")
+  quizzes = %w[plain points duplicate topic].to_h do |kind|
+    quiz = course.quizzes.create!(title: kind, quiz_type: "assignment")
+    quiz.quiz_questions.create!(position: 1, saving_user: teacher,
+                                question_data: { question_type: "essay_question", question_text: "Essay", points_possible: 2 })
+    quiz.generate_quiz_data
+    quiz.publish!
+    assignment = quiz.assignment
+    if kind == "topic"
+      course.discussion_topics.create!(title: "Linked topic", message: "Topic").update_column(:assignment_id, assignment.id)
+    elsif kind != "plain"
+      rubric = course.rubrics.create!(title: kind, points_possible: 10)
+      link = RubricAssociation.create!(context: course, rubric:, association_object: assignment, purpose: "grading")
+      if kind == "duplicate"
+        other = course.rubrics.create!(title: "Other", points_possible: 2)
+        RubricAssociation.insert_all!([link.attributes.except("id").merge("rubric_id" => other.id)])
+      else
+        rubric.update_column(:points_possible, 10)
+        link.update_column(:use_for_grading, true)
+      end
+    end
+    [kind, quiz.id]
+  end
+  os = { course: course.id, student_p: student_p.id, quizzes: }
+end
+
+if variant.start_with?("vericite")
+  plugin = PluginSetting.new(name: "vericite")
+  plugin.posted_settings = { host: "vericite.fake.test", account_id: "gate", shared_secret: "gate-key",
+                             show_preliminary_score: false }
+  plugin.save!
+  course = Course.create!(account: root, name: "VeriCite", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  student, student_p = make_user(root, "Student One")
+  course.enroll_student(student, enrollment_state: "active")
+  a = course.assignments.create!(title: "Essay", submission_types: "online_text_entry", points_possible: 10)
+  sub = a.submit_homework(student, body: "Example", submission_type: "online_text_entry")
+  asset = { object_id: "essay", similarity_score_time: 123, similarity_score: 15, state: "acceptable", status: "scored" }
+  sub.update_columns(posted_at: Time.now.utc, turnitin_data: { provider: :vericite, sub.asset_string => asset })
+  require "net/http"
+  Net::HTTP.post(URI("http://vericite.fake.test/__state"),
+                 { user: student.id.to_s, assignment: a.id, variant: }.to_json)
+  os = { course: course.id, student: student.id, student_p: student_p.id, assignment: a.id, plain_p: plain.pseudonyms.first.id }
+end
+
+if variant == "turnitin"
+  root.settings[:enable_turnitin] = true
+  root.turnitin_account_id = "gate"
+  root.turnitin_shared_secret = "gate-key"
+  root.turnitin_host = "api.turnitin.fake.test"
+  root.save!
+  course = Course.create!(account: root, name: "TII Course", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  student, = make_user(root, "Student One")
+  course.enroll_student(student, enrollment_state: "active")
+  repairs = %w[md5 error2305 course create update pending].to_h do |kind|
+    a = course.assignments.create!(title: kind, submission_types: "online_text_entry", points_possible: 10)
+    s = a.submit_homework(student, body: "Example", submission_type: "online_text_entry")
+    settings = Turnitin::Client.default_assignment_turnitin_settings
+    settings[:error] = "MD5 not authenticated" if kind == "md5"
+    settings[:error] = "2305" if kind == "error2305"
+    a.update_columns(turnitin_settings: settings, turnitin_enabled: true)
+    error = { "course" => 204, "create" => 206, "update" => 419 }[kind]
+    data = { status: "error", (kind == "course" ? :student_error : :assignment_error) => { error_code: error } }
+    s.update_columns(updated_at: Time.utc(2026, 5, 1), turnitin_data: data)
+    if kind == "pending"
+      text = "--- \n:last_processed_attempt: 1\nattachment_12345678: \n  :status: pending\n  :object_id: \"123456789\"\n"
+      conn.execute("UPDATE public.submissions SET turnitin_data = #{conn.quote(text)} WHERE id = #{s.id}")
+    end
+    [kind, a.id]
+  end
+  os = { repairs: }
+end
+
+if variant == "tii_attachment"
+  course = Course.create!(account: root, name: "TII Course", workflow_state: "available")
+  student, = make_user(root, "Student One")
+  course.enroll_student(student, enrollment_state: "active")
+  tool = course.context_external_tools.create!(name: "TII", consumer_key: "test", shared_secret: "secret",
+                                               url: "https://api.turnitin.fake.test/launch")
+  a = course.assignments.create!(title: "Tool", submission_types: "external_tool", points_possible: 10)
+  a.create_external_tool_tag!(content: tool, url: tool.url)
+  sub = a.submissions.find_or_create_by!(user: student)
+  data = {}
+  attachments = %w[file missing broken].to_h do |name|
+    att = course.attachments.create!(uploaded_data: StringIO.new("before"), filename: "#{name}.txt", display_name: "#{name}.txt")
+    data[att.asset_string] = { outcome_response: { "outcomes_tool_placement_url" => "https://api.turnitin.fake.test/placement/#{name}" } }
+    [name, att.id]
+  end
+  sub.update_column(:turnitin_data, data)
+  os = { submission: sub.id, attachments: }
+end
+
+if variant.start_with?("jwks")
+  Setting.set("dynamic_settings:store/canvas/lti-keys/jwk-present.json", '{"kty":bad}')
+  Setting.set("dynamic_settings:store/canvas/services-jwt/jwk-present.json", '{"n":')
+  Setting.set("public_jwk_cache_age_in_seconds", variant.delete_prefix("jwks_"))
+end
+
 puts({ root: root.id, site_admin: site_admin.id, sa: sa.id, sa_p: sa_p.id, admin_p: admin_p.id,
        teacher_p: teacher_p.id, importer: importer.id, old_cm: old_cm.id, a11y:, **os }.to_json)
