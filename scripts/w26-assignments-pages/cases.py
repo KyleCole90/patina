@@ -48,6 +48,9 @@ def settings(s):
         yield Case(f"{key} edit", f"{base}/{s[key]}/edit", "teach", write=True)
         yield Case(f"{key} A2", f"/courses/{s['a2c']}/assignments/{s['a2_'+key]}", "a2en", write=True)
     for who in ("teach", "outsider", None):
+        yield Case(f"quiz create {who}", f"/courses/{s['quizcourse']}/assignments", who, "POST",
+                   {"Accept": "application/json", "X-Canvas-Test-Forgery": "0"},
+                   {"assignment[title]": "Chapter Quiz", "assignment[points_possible]": "7", "quiz_lti": "1"}, True)
         yield Case(f"quiz new {who}", f"{base}/new?quiz_lti=1", who, write=True)
         yield Case(f"quiz edit {who}", f"{base}/{s['quiz']}/edit", who, write=True)
         yield Case(f"similarity {who}", f"{base}/{s['handler']}", who, write=True)
@@ -116,3 +119,43 @@ def checkpoints(s):
 
 
 SETS["checkpoints"] = lambda s: list(checkpoints(s))
+
+
+def quizzes(s):
+    base = f"/courses/{s['quiet']}"
+    headers = {"Accept": "application/json", "X-Canvas-Test-Forgery": "0"}
+    for action, keys in [("publish", ["published", "unpublished", "linked"]), ("unpublish", ["sent", "published"])]:
+        for key in keys:
+            for who in (["teach", "outsider", None] if key == "published" else ["teach"]):
+                yield Case(f"{action} {key} {who}", f"{base}/assignments/{action}/quiz", who,
+                           "POST", headers, {"quizzes[]": s[key]}, True)
+    for verb, path, kind in [("POST", "", "practice_quiz"), ("POST", "", "assignment"),
+                             ("PUT", f"/{s['classic']}", "practice_quiz")]:
+        for attr, value in [("course_section_id", "999999"), ("student_ids][", "999999"), ("title", "Bad")]:
+            form = {"quiz[title]": "Review", "quiz[quiz_type]": kind,
+                    f"quiz[assignment_overrides][0][{attr}]": value}
+            for who in (["teach", "outsider", None] if attr == "title" else ["teach"]):
+                yield Case(f"{verb} {kind} {attr} {who}", base + "/quizzes" + path, who,
+                           verb, headers, form, True)
+
+
+SETS["quizzes"] = lambda s: list(quizzes(s))
+
+
+def wiki(s):
+    import json
+
+    for key in ("enabled_page", "disabled_page", "draft", "restore", "mixed"):
+        cid = s["disabled" if key == "disabled_page" else "enabled"]
+        page = s["enabled_page" if key == "mixed" else key]
+        payload = {"only_visible_to_overrides": key != "disabled_page", "assignment_overrides": [{"noop_id": 1}]}
+        if key == "mixed":
+            payload["unlock_at"] = "2026-05-13T11:00:00Z"
+            payload["assignment_overrides"].append({"course_section_id": s["section"]})
+        for who in (["teach", "outsider", None] if key == "enabled_page" else ["teach"]):
+            yield Case(f"wiki dates {key} {who}", f"/api/v1/courses/{cid}/pages/{page}/date_details",
+                       who, "PUT", {"Accept": "application/json", "Content-Type": "application/json"},
+                       write=True, raw_body=json.dumps(payload))
+
+
+SETS["wiki"] = lambda s: list(wiki(s))

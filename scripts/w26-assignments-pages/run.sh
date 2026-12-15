@@ -17,6 +17,8 @@ driver="$PWD/rust/scripts/timeparse/diff.py"
 case "$1" in
   pages|access) extra="; cat $script_dir/seed.rb" ;;
   checkpoints) extra="; cat $script_dir/checkpoints.rb" ;;
+  quizzes) extra="; cat $script_dir/quizzes.rb" ;;
+  wiki) extra="; cat $script_dir/wiki.rb" ;;
   settings)
     extra="; sed '/^puts out.to_json/d' $script_dir/seed.rb; cat $script_dir/similarity.rb"
     # Rails includes the address of the anonymous view class in its

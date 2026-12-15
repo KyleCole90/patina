@@ -45,6 +45,10 @@ dk = DeveloperKey.create!(name: "Quiz", account: root, is_lti_key: true, workflo
 deployment = root.context_external_tools.create!(name: "New quiz", consumer_key: "quiz13", shared_secret: "gate",
   tool_id: "Quizzes 2", url: "https://quiz.example.com/launch", developer_key: dk, lti_version: "1.3")
 Lti::ContextControl.create!(registration: reg, deployment:, account: root, path: "a#{root.id}.", available: true, workflow_state: "active")
+quiz_course = root.courses.create!(name: "New quiz creation", workflow_state: "available")
+quiz_course.enroll_teacher(users["teach"], enrollment_state: "active")
+quiz_course.assignment_groups.create!(name: "Quizzes")
+out[:quizcourse] = quiz_course.id
 category = course.group_categories.create!(name: "Tags", non_collaborative: true)
 tag = course.groups.create!(name: "Tag A", group_category: category, non_collaborative: true)
 unit = course.context_modules.create!(name: "Module with tag")
