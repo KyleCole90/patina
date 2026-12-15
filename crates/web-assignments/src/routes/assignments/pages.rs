@@ -6223,19 +6223,28 @@ async fn render_classic_edit_or_new(
     // `ConditionalRelease::Service.assignment_attributes` (the editor can update, so unlocked)
     // the row is there: `rows.assignments.get(&aid)` was checked above
     let cr_row = asg_id.and_then(|aid| rows.assignments.get(&aid).map(|a| (aid, a)));
-    if let (Some((aid, a)), Some(Value::Object(cyoe))) = (cr_row, env.get("CONDITIONAL_RELEASE_ENV")) {
+    if let Some(Value::Object(cyoe)) = env.get("CONDITIONAL_RELEASE_ENV") {
         let acct_ids: Vec<i64> = account_chain.iter().map(|ac| ac.id).collect();
         let scheme = assignment_grading_scheme_map(
             pool,
             course_id,
             index_meta.grading_standard_id,
-            a.grading_standard_id,
+            cr_row.and_then(|(_, a)| a.grading_standard_id),
             &acct_ids,
             now,
         )
         .await?;
         let mut m = Map::new();
-        m.insert("assignment".into(), cr_assignment_attributes(aid, a, scheme));
+        let attrs = if let Some((aid, a)) = cr_row {
+            cr_assignment_attributes(aid, a, scheme)
+        } else {
+            json!({
+                "id": null, "title": null, "description": null, "points_possible": null, "grading_type": null,
+                "submission_types": quiz_tool.as_ref().map(|_| "external_tool"),
+                "grading_scheme": scheme,
+            })
+        };
+        m.insert("assignment".into(), attrs);
         m.extend(cyoe.clone());
         env.insert("CONDITIONAL_RELEASE_ENV".into(), Value::Object(m));
     }

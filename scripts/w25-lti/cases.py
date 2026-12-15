@@ -179,6 +179,8 @@ def signed(s):
 def linked(s):
     from copy import deepcopy
     cases = []
+    for who in ["t", "s", None]:
+        cases.append(Case(f"new quiz 1.3 {who}", f"/courses/{s['c']}/assignments/new?quiz_lti=1", who, accept=HTML, write=True))
     entry = next(c for c in notify(s) if c.name == "gql create")
     for kind in ["fresh", "checkpoint"]:
         for who in ["s", "t", None]:

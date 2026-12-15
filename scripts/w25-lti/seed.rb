@@ -112,6 +112,9 @@ if %w[notify_h signed].include?(ENV["CASESET"])
 end
 
 if ENV["CASESET"] == "linked"
+  root.enable_feature!(:quizzes_next)
+  c.enable_feature!(:quizzes_next)
+  tool.update_columns(tool_id: "Quizzes 2")
   # Discussion submissions keep the tool's webhook metadata, but neither
   # Turnitin nor VeriCite accepts discussion_topic as a submission type.
   Account.site_admin.enable_feature!(:discussion_checkpoints)
