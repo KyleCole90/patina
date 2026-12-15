@@ -15,6 +15,7 @@ fi
 hosts=(oauth2.googleapis.com www.googleapis.com accounts.google.com)
 mkdir -p -m 700 "$dir"
 openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=*.googleapis.com \
+  -addext "basicConstraints=critical,CA:FALSE" \
   -addext 'subjectAltName=DNS:*.googleapis.com,DNS:accounts.google.com' \
   -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
 docker run --rm -d --name "$name" --network canvas-lms_default -u 0 \
