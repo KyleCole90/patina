@@ -42,9 +42,10 @@ pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
         .get(axum::http::header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     crate::routes::auth::login_redirect::serve_user(app, req, move |r| {
-        grades_page(r, cookie, headers, None)
+        grades_page(r, cookie, parts, None)
     })
     .await
 }
@@ -59,9 +60,10 @@ pub async fn user_grades(
         .get(axum::http::header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     crate::routes::auth::login_redirect::serve_user(app, req, move |r| {
-        grades_page(r, cookie, headers, Some(user_id))
+        grades_page(r, cookie, parts, Some(user_id))
     })
     .await
 }
@@ -386,7 +388,7 @@ fn gp_dropdown(locale: &str, gp: &CourseGradingPeriods, enrollment_gid: i64) -> 
 async fn grades_page(
     mut req: Req,
     cookie: Option<String>,
-    headers: axum::http::HeaderMap,
+    parts: axum::http::request::Parts,
     path_user: Option<String>,
 ) -> Result<Response, Fallback> {
     let raw_user = path_user.or_else(|| req.params.get("user_id").map(str::to_string));
@@ -444,7 +446,7 @@ async fn grades_page(
             .await?;
         if !allowed {
             return crate::routes::groups_collab::pages::render_unauthorized_no_context(
-                &req, &shell, &headers,
+                &req, &shell, &parts.headers,
             )
             .await;
         }
@@ -575,7 +577,7 @@ async fn grades_page(
     let mut root_flags = HashMap::new();
     // `Course#restrict_quantitative_data?(@current_user)` and, where it holds,
     // `Course#score_to_grade` with `grading_standard_or_default`.
-    let mut rqd_standard: HashMap<i64, canvas_db::submissions_grading::GradingStandardData> = HashMap::new();
+    let mut rqd_standard: HashMap<i64, Result<canvas_db::submissions_grading::GradingStandardData, &'static str>> = HashMap::new();
     for e in student_by_course.iter().copied().chain(teacher_by_course.iter().copied()).chain(observed.iter()) {
         if rqd_standard.contains_key(&e.course_id) {
             continue;
@@ -595,9 +597,7 @@ async fn grades_page(
         };
         let rqd = enabled && !account_manages(pool, &fenv, &req.ctx.app.flags, e.course_account_id, me, now).await?;
         if rqd {
-            let gs = db::course_grading_standard_or_default(pool, e, now)
-                .await?
-                .ok_or(Fallback("grades restrict_quantitative_data unparsable grading standard"))?;
+            let gs = db::course_grading_standard_or_default(pool, e, now).await?;
             rqd_standard.insert(e.course_id, gs);
         }
     }
@@ -635,6 +635,27 @@ async fn grades_page(
         })
         .await?;
 
+    // A hidden or missing score never calls GradingStandard#score_to_grade.
+    macro_rules! grade {
+        ($scheme:expr, $score:expr) => {
+            match $scheme {
+                Ok(gs) => gs.score_to_grade($score),
+                Err(method) => {
+                    let error = format!("undefined method '{method}' for nil");
+                    let message = format!("{error} caused by {error}");
+                    crate::after_write::note_team("evaluate");
+                    let failure = Fallback::raised("ActionView::Template::Error", message.clone());
+                    if crate::page::error_pages::is_xhr(&parts.headers) {
+                        return Err(failure);
+                    }
+                    let layout = r#"call add_body_class for ["full-width"] in the controller when using streaming templates"#;
+                    return crate::page::error_pages::streaming_failure(
+                        &req.ctx, parts, &format!("{layout} caused by {layout} caused by {message}"),
+                    ).await;
+                }
+            }
+        };
+    }
     let email_img = assets::get()
         .map_err(Fallback)?
         .url_for("images/email.png")
@@ -685,7 +706,7 @@ async fn grades_page(
                 "--".to_string()
             } else if let (Some(s), Some(gs)) = (score, rqd_standard.get(&e.course_id)) {
                 // `replace_dash_with_minus(course.score_to_grade(...))`
-                let g = gs.score_to_grade(s);
+                let g = grade!(gs, s);
                 let g = match g.strip_suffix('-') {
                     Some(head) if !head.is_empty() => format!("{head}\u{2212}"),
                     _ => g,
@@ -730,7 +751,7 @@ async fn grades_page(
             };
             let grade_str = match (hidden, score, rqd_standard.get(&e.course_id)) {
                 (true, _, _) => "--".to_string(),
-                (false, Some(s), Some(gs)) => html_escape(&gs.score_to_grade(s)),
+                (false, Some(s), Some(gs)) => html_escape(&grade!(gs, s)),
                 (false, Some(s), None) => format!("{}%", ruby_float(s)),
                 (false, None, _) => no_grade_lbl.clone(),
             };
@@ -788,7 +809,7 @@ async fn grades_page(
                     &[],
                 ));
                 let shown = match rqd_standard.get(&e.course_id) {
-                    Some(gs) => html_escape(&gs.score_to_grade(a)),
+                    Some(gs) => html_escape(&grade!(gs, a)),
                     None if l == "en" => format!("{a:.2}%"),
                     None => pct_fmt.replace("%n", &format!("{a:.2}").replace('.', &sep)),
                 };

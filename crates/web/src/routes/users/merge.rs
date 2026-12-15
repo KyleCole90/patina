@@ -63,22 +63,34 @@ fn recompute_job(user: i64) -> PerformableMethod {
         .sender(Sender::Other)
 }
 
+/// UserMerge stores participant ids under "conversation_ids". SplitUsers
+/// looks them up by participant id, even if a conversation id differs.
+async fn participant_moves(
+    pool: &canvas_db::PgPool, items: &[(&str, Vec<i64>)], target: i64,
+) -> Result<Option<Vec<db::ParticipantMove>>, Fallback> {
+    let ids = items.iter().find(|(key, _)| *key == "conversation_ids").map_or(&[][..], |(_, ids)| ids.as_slice());
+    Ok(db::participant_moves(pool, ids, target, crate::routes::inbox::private_hash_for).await?)
+}
+
 /// `UserMerge.from(from).into(target, merger: me)` then the `user_json`
 /// `users#merge_into` renders.
 pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i64, from_id: i64, target_id: i64, dest_account: i64) -> Result<Value, Fallback> {
     if from_id == target_id {
         return render(call, me, target_id, dest_account).await?.ok_or(Fallback::NOT_FOUND);
     }
-    merge_users(call, Some(parts), me, from_id, target_id, None).await?;
+    merge_users(call, parts, me, from_id, target_id, None).await?;
     // the target was read before the writes; only a concurrent delete misses it
     render(call, me, target_id, dest_account).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)
 }
 
 /// The merge itself, shared with CommunicationChannelsController#confirm.
-/// Without the request `parts` a test student's merge stays on Rails.
+/// Open-source User#associated_shards returns only Shard.default for
+/// strong associations and [] otherwise. The shard middleware handles
+/// foreign IDs before either merge or split, regardless of the number
+/// of rows in switchman_shards.
 pub(crate) async fn merge_users(
     call: &Call,
-    parts: Option<&axum::http::request::Parts>,
+    parts: &axum::http::request::Parts,
     me: i64,
     from_id: i64,
     target_id: i64,
@@ -88,9 +100,6 @@ pub(crate) async fn merge_users(
     let now = call.ctx.clock.now_naive();
     let from = db::merge_user(pool, from_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let target = db::merge_user(pool, target_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    if db::any_switchman_shard(pool).await? {
-        return Err(Fallback("user merge across shards"));
-    }
     for u in [&from, &target] {
         if prefs_hash(u.preferences.as_deref())?.iter().any(|(k, v)| {
             matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "fake_student")
@@ -99,9 +108,6 @@ pub(crate) async fn merge_users(
             // UserMerge captures the failed merge, then re-raises for
             // rescue_action_in_api to record its own error report.
             let message = "cannot merge a test student";
-            let Some(parts) = parts else {
-                return Err(Fallback("user merge of a test student"));
-            };
             crate::api::error_report::capture(
                 &call.ctx, parts, "RuntimeError", message,
                 vec![
@@ -117,15 +123,17 @@ pub(crate) async fn merge_users(
             }));
         }
     }
-    if let Some(table) = db::merge_blocker(pool, from_id, target_id).await? {
-        tracing::info!(table, "user merge needs additional model callbacks");
+    let id_items = db::merge_id_items(pool, from_id).await?;
+    let blocker = db::merge_blocker(pool, from_id, target_id).await?;
+    let participants = participant_moves(pool, &id_items, target_id).await?;
+    let (None, Some(participants)) = (&blocker, participants) else {
+        tracing::info!(?blocker, "user merge needs additional model callbacks");
         return Err(Fallback("user merge dependent model callbacks"));
-    }
+    };
     let has_avatar = |u: &db::MergeUserRow| {
         matches!(u.avatar_state.as_deref(), Some("submitted" | "approved" | "locked" | "reported" | "re_reported"))
     };
     let move_avatar = !has_avatar(&target) && has_avatar(&from);
-    let id_items = db::merge_id_items(pool, from_id).await?;
     let move_lti = !target.lti_context_id.as_deref().is_some_and(|c| !c.is_empty())
         && !target.has_enrollment && !target.has_account_user
         && !id_items.iter().any(|(key, _)| *key == "user_past_lti_id_ids");
@@ -177,13 +185,22 @@ pub(crate) async fn merge_users(
     }
     let target_preferences = (merged != before || target.preferences.is_none()).then(|| yaml::encode(&Yaml::Hash(merged)));
 
+    // User#infer_defaults runs on the destination save. Preserve the
+    // original name in the merge data above for a subsequent split.
+    let inferred_name = if matches!(target.name.as_deref(), None | Some("User")) {
+        super::user_save::before_save(pool, target_id).await?.and_then(|row| row.name.zip(row.sortable_name))
+    } else {
+        None
+    };
     let gained = db::perform_merge(
         pool,
         &db::MergeWrite {
+            participants,
             confirmation,
             from: &from,
             target: &target,
             items,
+            inferred_name,
             target_preferences,
             move_avatar,
             move_lti: move_lti.then(|| (canvas_slug(None, 40), canvas_db::submissions_grading::generate_uuid_v4())),
@@ -267,9 +284,6 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
     let now = call.ctx.clock.now_naive();
     let days = canvas_db::settings::get(pool, "user_merge_to_split_time").await?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(180);
     let datas = db::splitable_merge_data(pool, uid, now - chrono::Duration::days(days)).await?;
-    if db::any_switchman_shard(pool).await? {
-        return Err(Fallback("users#split across shards"));
-    }
     // UserMergeData.active.splitable.order(created_at: :desc).uniq(&:from_user_id).
     // Check every record type before the first commit. A later failure must
     // leave earlier splits intact without replaying them through Rails.
@@ -282,18 +296,8 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
         let items = db::merge_items(pool, md.id).await?;
         let records = db::merge_records(pool, md.id).await?;
         let changes = canvas_db::users_merge_enrollments::changed_states(pool, md.id).await?;
-        if records.iter().any(|(t, _, _, _)| !matches!(t.as_str(), "CommunicationChannel" | "Pseudonym" | "AccountUser" | "Enrollment" | "UserObservationLink" | "UserObserver"))
-            || (!changes.is_empty() && (canvas_db::users_merge_enrollments::blocker(pool, uid, md.from_user_id).await?.is_some()
-                || canvas_db::users_merge_enrollments::blocker(pool, md.from_user_id, uid).await?.is_some()))
-            || canvas_db::users_merge_enrollments::split_needs_callbacks(pool, md.id, uid, md.from_user_id).await?
-        {
-            return Err(Fallback("users#split dependent model callbacks"));
-        }
         let mut id_items = Vec::new();
         for (_, ty, data) in &items {
-            if ty == "conversation_ids" {
-                return Err(Fallback("users#split conversation participants"));
-            }
             if let Some(&(key, _, _)) = db::ID_ITEMS.iter().find(|(item, _, _)| *item == ty.as_str()) {
                 // UserMerge records conversation_messages_ids (plural).
                 // SplitUsers looks for conversation_message_ids (singular).
@@ -307,17 +311,25 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
                 }
             }
         }
+        let participants = participant_moves(pool, &id_items, md.from_user_id).await?;
+        if participants.is_none() || records.iter().any(|(t, _, _, _)| !matches!(t.as_str(), "CommunicationChannel" | "Pseudonym" | "AccountUser" | "Enrollment" | "UserObservationLink" | "UserObserver"))
+            || (!changes.is_empty() && (canvas_db::users_merge_enrollments::blocker(pool, uid, md.from_user_id).await?.is_some()
+                || canvas_db::users_merge_enrollments::blocker(pool, md.from_user_id, uid).await?.is_some()))
+            || canvas_db::users_merge_enrollments::split_needs_callbacks(pool, md.id, uid, md.from_user_id).await?
+        {
+            return Err(Fallback("users#split dependent model callbacks"));
+        }
         let mut states = Vec::with_capacity(changes.len());
         for (course, id, workflow) in changes {
             let state = enrollment_state(call, course, id, &workflow).await?;
             states.push((workflow, state));
         }
-        plans.push((md, items, id_items, states));
+        plans.push((md, items, id_items, states, participants.unwrap_or_default()));
     }
     let mut ids = Vec::new();
-    for (md, items, id_items, states) in plans {
+    for (md, items, id_items, states, participants) in plans {
         let restored = md.from_user_id;
-        let result = split_one(call, uid, md, items, id_items, states).await;
+        let result = split_one(call, uid, md, items, id_items, states, participants).await;
         if ids.is_empty() {
             result?;
         } else {
@@ -354,6 +366,7 @@ async fn split_one(
     items: Vec<(i64, String, Option<String>)>,
     id_items: Vec<(&'static str, Vec<i64>)>,
     enrollment_states: Vec<(String, canvas_db::users_merge_enrollments::Recalc)>,
+    participants: Vec<db::ParticipantMove>,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -408,7 +421,11 @@ async fn split_one(
         prefs = vec![];
     }
     let source_preferences = (prefs != current).then(|| Some(yaml::encode(&Yaml::Hash(prefs))));
-    let source_name = source_name.filter(|n| Some(n) != source.name.as_ref());
+    let source_name = if source_name.as_deref() == Some("User") {
+        super::user_save::before_save_with_name(pool, uid, source_name.as_deref()).await?.and_then(|u| u.name)
+    } else {
+        source_name
+    }.filter(|n| Some(n) != source.name.as_ref());
 
     // `restore_users`
     let restored_name = match decode_str(item(false, "user_name"))? {
@@ -423,6 +440,7 @@ async fn split_one(
     let gained = db::perform_split(
         pool,
         &db::SplitWrite {
+            participants,
             enrollment_states,
             md: md.id,
             duplicate_channels,

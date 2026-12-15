@@ -4055,11 +4055,6 @@ pub async fn user_list_pseudonyms(pool: &PgPool, user_id: i64) -> Result<Vec<Use
     .await
 }
 
-/// Whether `switchman_shards` has any row (else Rails runs on the default shard).
-pub async fn any_switchman_shard(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.switchman_shards)").fetch_one(pool).await
-}
-
 /// `UserList#users` for an address with no user: a `creation_pending` user
 /// named after the address with an unconfirmed email channel.
 #[allow(clippy::too_many_arguments)]
@@ -4553,7 +4548,6 @@ pub async fn merge_blocker(pool: &PgPool, from: i64, target: i64) -> Result<Opti
         // enrollments: `users_merge_enrollments`
         ("submissions", "user_id = $1"),
         ("quiz_submissions", "user_id = $1"),
-        ("conversation_participants", "user_id = $1"),
         ("attachments", "user_id = $1 OR (context_type = 'User' AND context_id = $1)"),
         ("rubric_assessments", "user_id = $1"),
         ("wiki_pages", "user_id = $1"),
@@ -4752,7 +4746,92 @@ pub async fn users_by_sis_id(pool: &PgPool, root_id: i64, sis: &str) -> Result<V
     .await
 }
 
+/// A ConversationParticipant#move_to_user that leaves both the conversation
+/// and the participant in place. Consolidating two participants or two
+/// private threads also needs Inbox's deletion and stream-item callbacks.
+pub struct ParticipantMove {
+    id: i64,
+    conversation: i64,
+    old_user: i64,
+    new_hash: Option<String>,
+}
+
+pub async fn participant_moves(
+    pool: &PgPool,
+    ids: &[i64],
+    target: i64,
+    private_hash: fn(&[i64], Option<&str>) -> String,
+) -> Result<Option<Vec<ParticipantMove>>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let rows: Vec<(i64, i64, i64, Option<String>, Vec<i64>)> = sqlx::query_as(
+        "SELECT p.id, p.conversation_id, p.user_id, c.private_hash,
+                ARRAY(SELECT user_id FROM public.conversation_participants
+                      WHERE conversation_id = c.id AND id <> p.id)
+         FROM public.conversation_participants p JOIN public.conversations c ON c.id = p.conversation_id
+         WHERE p.id = ANY($1) ORDER BY p.id",
+    ).bind(ids).fetch_all(pool).await?;
+    let mut moves = Vec::new();
+    let mut hashes = std::collections::HashSet::new();
+    for (id, conversation, old_user, old_hash, mut members) in rows {
+        if members.contains(&target) || old_user == target {
+            return Ok(None);
+        }
+        let new_hash = if old_hash.is_some_and(|h| !h.is_empty()) {
+            members.push(target);
+            let hash = private_hash(&members, None);
+            let collision: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM public.conversation_participants
+                                WHERE private_hash = $1 AND conversation_id <> $2)",
+            ).bind(&hash).bind(conversation).fetch_one(pool).await?;
+            if collision || !hashes.insert(hash.clone()) {
+                return Ok(None);
+            }
+            Some(hash)
+        } else {
+            None
+        };
+        moves.push(ParticipantMove { id, conversation, old_user, new_hash });
+    }
+    Ok(Some(moves))
+}
+
+async fn move_participants(
+    conn: &mut sqlx::PgConnection,
+    moves: &[ParticipantMove],
+    target: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    for m in moves {
+        let unread: bool = sqlx::query_scalar(
+            "UPDATE public.conversation_participants SET user_id = $1, updated_at = $2
+             WHERE id = $3 AND user_id = $4 AND conversation_id = $5 RETURNING workflow_state = 'unread'",
+        ).bind(target).bind(now).bind(m.id).bind(m.old_user).bind(m.conversation).fetch_one(&mut *conn).await?;
+        if unread {
+            crate::inbox_store::bump_unread_count_on(&mut *conn, target, 1, now).await?;
+            crate::inbox_store::bump_unread_count_on(&mut *conn, m.old_user, -1, now).await?;
+        }
+        sqlx::query(
+            "UPDATE public.conversation_messages SET author_id = $1 WHERE conversation_id = $2 AND author_id = $3",
+        ).bind(target).bind(m.conversation).bind(m.old_user).execute(&mut *conn).await?;
+        sqlx::query(
+            "UPDATE public.conversation_message_participants p SET user_id = $1
+             FROM public.conversation_messages m WHERE p.conversation_message_id = m.id
+             AND m.conversation_id = $2 AND p.user_id = $3",
+        ).bind(target).bind(m.conversation).bind(m.old_user).execute(&mut *conn).await?;
+        if let Some(hash) = &m.new_hash {
+            sqlx::query("UPDATE public.conversations SET private_hash = $1, updated_at = $2 WHERE id = $3")
+                .bind(hash).bind(now).bind(m.conversation).execute(&mut *conn).await?;
+            sqlx::query("UPDATE public.conversation_participants SET private_hash = $1 WHERE conversation_id = $2")
+                .bind(hash).bind(m.conversation).execute(&mut *conn).await?;
+        }
+    }
+    Ok(())
+}
+
 pub struct MergeWrite<'a> {
+    pub participants: Vec<ParticipantMove>,
     /// A channel confirmed in the same transaction as the merge.
     pub confirmation: Option<&'a crate::registration_rows::MergeConfirmation>,
     pub from: &'a MergeUserRow,
@@ -4760,6 +4839,7 @@ pub struct MergeWrite<'a> {
     /// YAML items in `UserMerge#into` order: `(user_id, item_type, item)`.
     pub items: Vec<(i64, &'a str, String)>,
     /// The target's merged preferences, when they changed.
+    pub inferred_name: Option<(String, String)>,
     pub target_preferences: Option<String>,
     pub move_avatar: bool,
     /// `Some((from's new uuid, from's new lti_id))` when the LTI ids move.
@@ -4774,6 +4854,7 @@ pub struct MergeWrite<'a> {
 pub const ID_ITEMS: &[(&str, &str, &str)] = &[
     ("access_token_ids", "access_tokens", "user_id"),
     ("conversation_messages_ids", "conversation_messages", "author_id"),
+    ("conversation_ids", "conversation_participants", "user_id"),
     ("ignore_ids", "ignores", "user_id"),
     ("user_past_lti_id_ids", "user_past_lti_ids", "user_id"),
     ("Polling::Poll_ids", "polling_polls", "user_id"),
@@ -4914,6 +4995,10 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<usize, s
         .execute(&mut *tx)
         .await?;
     }
+    if let Some((name, sortable)) = &w.inferred_name {
+        sqlx::query("UPDATE public.users SET name = $2, sortable_name = $3 WHERE id = $1")
+            .bind(target).bind(name).bind(sortable).execute(&mut *tx).await?;
+    }
     if let Some(p) = &w.target_preferences {
         sqlx::query("UPDATE public.users SET preferences = $2, updated_at = $3 WHERE id = $1")
             .bind(target)
@@ -5035,6 +5120,7 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<usize, s
         .bind(ps_max as i32)
         .execute(&mut *tx)
         .await?;
+    move_participants(&mut tx, &w.participants, target, now).await?;
     sqlx::query(
         "UPDATE public.discussion_topics SET updated_at = $2 WHERE id IN
          (SELECT discussion_topic_id FROM public.discussion_entries WHERE user_id = $1)",
@@ -5135,6 +5221,7 @@ pub async fn merge_records(pool: &PgPool, md: i64) -> Result<Vec<(String, i64, i
 }
 
 pub struct SplitWrite<'a> {
+    pub participants: Vec<ParticipantMove>,
     pub enrollment_states: Vec<(String, crate::users_merge_enrollments::Recalc)>,
     pub duplicate_channels: Vec<i64>,
     pub id_items: Vec<(&'static str, Vec<i64>)>,
@@ -5194,7 +5281,9 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<usize, s
         "DELETE FROM public.user_past_lti_ids WHERE user_id = $1 AND user_lti_id =
          (SELECT lti_id FROM public.users WHERE id = $2)",
     ).bind(source).bind(restored).execute(&mut *tx).await?;
+    move_participants(&mut tx, &w.participants, restored, now).await?;
     for &(ty, table, column) in ID_ITEMS {
+        if ty == "conversation_ids" { continue; }
         if let Some((_, ids)) = w.id_items.iter().find(|(item, _)| *item == ty) {
             sqlx::query(&format!("UPDATE public.{table} SET {column} = $2 WHERE id = ANY($1)"))
                 .bind(ids).bind(restored).execute(&mut *tx).await?;
@@ -5315,12 +5404,12 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<usize, s
 /// `Course#grading_standard_or_default` for the global grades page: the
 /// course's standard when `grading_standard_id` is set (id 0 or a missing
 /// row is the default), else the first account in the chain with one,
-/// unless the course is concluded. `None` when a stored scheme won't parse.
+/// unless the course is concluded. Return the failed Ruby operation for an invalid stored scheme.
 pub async fn course_grading_standard_or_default(
     pool: &PgPool,
     e: &GlobalGradeEnrollmentRow,
     now: NaiveDateTime,
-) -> Result<Option<crate::submissions_grading::GradingStandardData>, sqlx::Error> {
+) -> Result<Result<crate::submissions_grading::GradingStandardData, &'static str>, sqlx::Error> {
     use crate::submissions_grading::GradingStandardData;
     let concluded = e.course_workflow_state == "completed"
         || if e.restrict_enrollments_to_course_dates.unwrap_or(false) {
@@ -5367,8 +5456,13 @@ pub async fn course_grading_standard_or_default(
     Ok(match row {
         Some((data, version, points_based, sf)) => {
             GradingStandardData::from_yaml(data.as_deref(), version, points_based, sf)
+                .ok_or(if data.as_deref().is_none_or(|s| s.trim().is_empty() || s.trim() == "---") {
+                    "sort_by"
+                } else {
+                    "[]"
+                })
         }
-        None => Some(GradingStandardData::default_scheme()),
+        None => Ok(GradingStandardData::default_scheme()),
     })
 }
 

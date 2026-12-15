@@ -84,9 +84,10 @@ async fn confirmation(
     req: &Req,
     nonce: &str,
     params: &api::Params,
-    headers: &HeaderMap,
+    parts: &axum::http::request::Parts,
     peer: Option<std::net::IpAddr>,
 ) -> Result<Confirmation, Fallback> {
+    let headers = &parts.headers;
     let ctx = &req.ctx;
     let pool = ctx.app.db.default_pool();
     let Some(cc) = db::channel_by_code(pool, nonce).await? else {
@@ -163,7 +164,7 @@ async fn confirmation(
                     acceptance: plan_registration_invite(pool, invitation.as_ref(), now).await?,
                 };
                 super::users::merge::merge_users(
-                    &api_call(req), None, login.user.id, user.id, login.user.id, Some(&confirmation),
+                    &api_call(req), parts, login.user.id, user.id, login.user.id, Some(&confirmation),
                 ).await?;
                 if let Some(plan) = &confirmation.acceptance {
                     super::enrollments::api::finish_invitation(pool, plan, now).await.map_err(Fallback::after_write)?;
@@ -324,14 +325,15 @@ fn notifications_disabled(user: &canvas_db::auth_rows::AuthUserRow) -> bool {
 }
 
 async fn confirm_get(State(app): State<AppState>, Path(nonce): Path<String>, req: Request) -> Response {
-    let headers = req.headers().clone();
     let peer = crate::remote_ip::peer(&req);
-    page::serve(app, req, move |req| confirm_get_page(req, nonce, headers, peer)).await
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    page::serve(app, req, move |req| confirm_get_page(req, nonce, parts, peer)).await
 }
 
 /// `confirm` for a logged-in user, else the registration form.
-async fn confirm_get_page(req: Req, nonce: String, headers: HeaderMap, peer: Option<std::net::IpAddr>) -> Result<Response, Fallback> {
-    match confirmation(&req, &nonce, &req.params, &headers, peer).await? {
+async fn confirm_get_page(req: Req, nonce: String, parts: axum::http::request::Parts, peer: Option<std::net::IpAddr>) -> Result<Response, Fallback> {
+    match confirmation(&req, &nonce, &req.params, &parts, peer).await? {
         Confirmation::Failed => confirm_failed(&req).await,
         Confirmation::Redirect(res) => Ok(res),
         Confirmation::Register(p) => confirm_page(req, nonce, p).await,
@@ -411,9 +413,10 @@ async fn confirm_pseudonym_get(
     Path((_id, nonce)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let headers = req.headers().clone();
     let peer = crate::remote_ip::peer(&req);
-    page::serve(app, req, move |req| confirm_get_page(req, nonce, headers, peer)).await
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    page::serve(app, req, move |req| confirm_get_page(req, nonce, parts, peer)).await
 }
 
 async fn login_to_confirm(
@@ -756,7 +759,7 @@ async fn confirm_post(State(app): State<AppState>, Path(nonce): Path<String>, re
         let page_req = Req::from_parts(call.ctx.clone(), &parts);
         let accepts_json = crate::api::format::negotiated_accept(&parts.headers)
             .is_some_and(|a| a.starts_with("application/json"));
-        match confirmation(&page_req, &nonce, &call.params, &parts.headers, peer).await? {
+        match confirmation(&page_req, &nonce, &call.params, &parts, peer).await? {
             Confirmation::Failed if accepts_json => {
                 let mut res = call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({})));
                 let h = res.headers_mut();

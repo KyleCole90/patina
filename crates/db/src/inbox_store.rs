@@ -344,6 +344,15 @@ pub async fn bump_unread_count(
     delta: i32,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    bump_unread_count_on(pool, user_id, delta, now).await
+}
+
+pub(crate) async fn bump_unread_count_on<'a>(
+    pool: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    user_id: i64,
+    delta: i32,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
     sqlx::query(
         "UPDATE public.users \
          SET unread_conversations_count = GREATEST(COALESCE(unread_conversations_count, 0) + $2, 0), \

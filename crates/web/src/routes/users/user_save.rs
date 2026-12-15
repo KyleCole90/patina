@@ -10,9 +10,18 @@ use canvas_serializers::user::{last_name_first, name_parts};
 
 /// The user's columns once `before_save` ran; `None` for a missing user.
 pub(crate) async fn before_save(pool: &PgPool, id: i64) -> Result<Option<SaveRow>, canvas_db::Error> {
+    before_save_with_name(pool, id, None).await
+}
+
+pub(super) async fn before_save_with_name(
+    pool: &PgPool, id: i64, name: Option<&str>,
+) -> Result<Option<SaveRow>, canvas_db::Error> {
     let Some(mut u) = canvas_db::users::save_row(pool, id).await? else { return Ok(None) };
     let was = u.clone();
     let name_was = u.name.clone();
+    if let Some(name) = name {
+        u.name = Some(name.to_owned());
+    }
     if u.name.as_deref() == Some("User") {
         u.name = None;
     }
