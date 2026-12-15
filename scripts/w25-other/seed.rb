@@ -161,7 +161,7 @@ elsif variant.start_with?("a11y")
   end
 end
 
-if variant == "wiki_notice"
+if %w[wiki_notice summary].include?(variant)
   course = Course.create!(account: root, name: "Notifications", workflow_state: "available")
   course.enroll_teacher(teacher, enrollment_state: "active")
   student, = make_user(root, "Student One")
@@ -169,8 +169,19 @@ if variant == "wiki_notice"
   page = course.wiki_pages.create!(title: "HTML and Course_ID", body: "Original", workflow_state: "active")
   page.update_column(:created_at, Time.utc(2026, 1, 1))
   notice = Notification.create!(name: "Updated Wiki Page", category: "Course Content", delay_for: 120)
-  student.email_channel.notification_policies.find_or_initialize_by(notification: notice).update!(frequency: "immediately")
-  os = { course: course.id, page: page.url, plain_p: plain.pseudonyms.first.id }
+  if variant == "summary"
+    student.email_channel.notification_policies.find_or_initialize_by(notification: notice).update!(frequency: "daily")
+    group = course.groups.create!(name: "Readers", workflow_state: "available")
+    ["New Context Group Membership", "New Context Group Membership Invitation", "New Announcement", "Announcement Created By You", "New Discussion Topic", "New Event Created", "Event Date Changed"].each do |name|
+      notice = Notification.create!(name:, category: "Course Content", delay_for: 120)
+      [student, teacher].each do |user|
+        user.email_channel.notification_policies.find_or_initialize_by(notification: notice).update!(frequency: "daily")
+      end
+    end
+  else
+    student.email_channel.notification_policies.find_or_initialize_by(notification: notice).update!(frequency: "immediately")
+  end
+  os = { course: course.id, page: page.url, group: group&.id, student: student.id, plain_p: plain.pseudonyms.first.id }
 end
 
 if variant.start_with?("notify_grade")
@@ -300,6 +311,59 @@ if variant == "tii_attachment"
   end
   sub.update_column(:turnitin_data, data)
   os = { submission: sub.id, attachments: }
+end
+
+if variant.start_with?("module_publish")
+  course = Course.create!(account: root, name: "Completion", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  student, student_p = make_user(root, "Student One")
+  other, = make_user(root, "Student Two")
+  course.enroll_student(student, enrollment_state: "active")
+  course.enroll_student(other, enrollment_state: "active")
+  if variant == "module_publish_graded"
+    assignment = course.assignments.create!(title: "Work", points_possible: 10, workflow_state: "published")
+    assignment.grade_student(student, grade: "8", grader: teacher)
+    assignment.grade_student(other, grade: "9", grader: teacher)
+  end
+  page = course.wiki_pages.create!(title: "End", body: "End", workflow_state: "active")
+  mod = course.context_modules.create!(name: "Last module", position: 1, workflow_state: "active")
+  tag = mod.add_item(type: "wiki_page", id: page.id)
+  mod.update!(completion_requirements: [{ id: tag.id, type: "must_mark_done" }], publish_final_grade: true)
+  plugin = PluginSetting.find_or_initialize_by(name: "grade_export")
+  plugin.disabled = false
+  plugin.settings = Canvas::Plugin.find!("grade_export").default_settings.merge(
+    format_type: "instructure_csv", publish_endpoint: (variant == "module_publish_bad" ? "" : "http://outcomes.fake.test/grade_export"),
+    wait_for_success: "yes", success_timeout: "600"
+  )
+  plugin.save!
+  Rails.cache.clear
+  MultiCache.reset
+  os = { course: course.id, student_p: student_p.id, item: tag.id, mod: mod.id, plain_p: plain.pseudonyms.first.id }
+end
+
+if variant == "comments_pdf"
+  course = Course.create!(account: root, name: "Writing", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  student, student_p = make_user(root, "Student One")
+  course.enroll_student(student, enrollment_state: "active")
+  pdf = { ascii: "Good work", latin: "Café – résumé", cjk: "Hello 世界 こんにちは", other: "Δοκιμή שלום مرحبا", emoji: "Great 😀" }.transform_values do |body|
+    assignment = course.assignments.create!(title: "Essay", workflow_state: "published", submission_types: "online_text_entry")
+    submission = assignment.submit_homework(student, submission_type: "online_text_entry", body: "Writing")
+    submission.add_comment(author: teacher, comment: body)
+    submission.id
+  end
+  os = { pdf:, student_p: student_p.id }
+end
+
+if variant == "rescue_body"
+  course = Course.create!(account: root, name: "Reports", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  os = { course: course.id }
+end
+
+if variant == "bad_zone"
+  root.update_column(:default_time_zone, "Pacific Time (US & Canada)")
+  conn.execute("UPDATE public.users SET time_zone = 'Nowhere/Unknown' WHERE id = #{teacher.id}")
 end
 
 if variant.start_with?("jwks")

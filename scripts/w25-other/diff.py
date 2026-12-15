@@ -85,7 +85,16 @@ def send(base, s, c):
         r = opener.open(urllib.request.Request(base + c.path, data=data, headers=h, method=c.method), timeout=120)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode("utf-8", "replace")
+    data = r.read()
+    if data.startswith(b"%PDF-"):
+        # Subset font object numbers and compressed streams vary. Compare
+        # all pages of the document as laid out by a PDF reader.
+        if os.environ.get("DUMP"):
+            side = "rails" if base == RAILS else "rust"
+            with open(f"{os.environ['DUMP']}.{c.name}.{side}.pdf", "wb") as pdf:
+                pdf.write(data)
+        data = subprocess.check_output(["pdftotext", "-layout", "-", "-"], input=data)
+    return r.status, {k.lower(): v for k, v in r.headers.items()}, data.decode("utf-8", "replace")
 
 def norm_jwt_match(m):
     tok = m.group(1)

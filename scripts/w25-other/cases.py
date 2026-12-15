@@ -82,6 +82,13 @@ def os_cases(s):
     out.append(Case("contributing", f"{base}/outcomes/{o1}/contributing_scores", "teacher"))
     out.append(Case("contributing unpublished", f"{base}/outcomes/{o1}/contributing_scores?show_unpublished_assignments=true", "teacher"))
     out.append(Case("contributing o2", f"{base}/outcomes/{s['o2']}/contributing_scores?only_assignment_alignments=true", "teacher"))
+    for who in ["student", None]:
+        out.append(Case(f"results no filter {who}", f"{base}/outcome_results", who))
+    out.append(Case("results own", f"{base}/outcome_results?user_ids[]={st}", "student"))
+    out.append(Case("results paginated", f"{base}/outcome_results?per_page=1&page=2", "teacher"))
+    out.append(Case("results alignments", f"{base}/outcome_results?include[]=alignments&include[]=assignments", "teacher"))
+    out.append(Case("rollups alignments", f"{base}/outcome_rollups?include[]=alignments", "teacher"))
+    out.append(Case("rollups aggregate", f"{base}/outcome_rollups?aggregate=course", "teacher"))
     return out
 
 
@@ -209,3 +216,63 @@ def wiki_notice(s):
 
 
 SETS["wiki_notice"] = wiki_notice
+
+def module_publish(s):
+    path = f"/api/v1/courses/{s['course']}/modules/{s['mod']}/items/{s['item']}/done"
+    return [Case(f"complete {who}", path, who, method="PUT", write=True)
+            for who in ("student", "plain", None)]
+
+
+SETS["module_publish"] = module_publish
+SETS["module_publish_graded"] = module_publish
+SETS["module_publish_bad"] = module_publish
+
+
+def bad_zone(s):
+    out = [Case(f"profile {who}", "/api/v1/users/self/profile", who) for who in ("teacher", "admin", None)]
+    for who in ("admin", "teacher", None):
+        out.append(Case(f"create user {who}", f"/api/v1/accounts/{s['root']}/users", who, method="POST",
+                        form={"user[name]": "Unknown Zone", "user[time_zone]": "Nowhere/Unknown",
+                              "pseudonym[unique_id]": "unknown.zone@example.com"}, write=True))
+    return out
+
+
+SETS["bad_zone"] = bad_zone
+
+
+def rescue_body(s):
+    path = f"/api/v1/courses/{s['course']}/reports/grade_export_csv"
+    fields = {"a": "grade", "password": "hidden"}
+    return [Case("last form", path, "teacher", form=fields, write=True),
+            Case("last json", path, "teacher", json_body=fields, write=True),
+            Case("last anon", path, json_body=fields, write=True)]
+
+
+SETS["rescue_body"] = rescue_body
+
+
+def summary(s):
+    out = wiki_notice(s)
+    out.append(Case("group join", f"/api/v1/groups/{s['group']}/memberships", "teacher", method="POST",
+                    form={"user_id": str(s["student"])}, write=True))
+    for announcement in ("true", "false"):
+        out.append(Case(f"topic {announcement}", f"/api/v1/courses/{s['course']}/discussion_topics", "teacher", method="POST", write=True,
+                        form={"title": "Reading", "message": "A <b>new</b> topic.", "is_announcement": announcement, "published": "true"}))
+    out.append(Case("event new", "/api/v1/calendar_events", "teacher", method="POST", write=True,
+                    form={"calendar_event[context_code]": f"course_{s['course']}", "calendar_event[title]": "Meeting",
+                          "calendar_event[start_at]": "2026-05-18T15:00:00Z", "calendar_event[end_at]": "2026-05-18T16:00:00Z"}))
+    return out
+
+
+SETS["summary"] = summary
+
+
+def comments_pdf(s):
+    cases = [Case(f"pdf {label}", f"/submissions/{sub}/comments", "teacher", accept="application/pdf")
+             for label, sub in s["pdf"].items()]
+    for who in ["student", None]:
+        cases.append(Case(f"pdf denied {who}", f"/submissions/{s['pdf']['cjk']}/comments", who, accept="application/pdf"))
+    return cases
+
+
+SETS["comments_pdf"] = comments_pdf
