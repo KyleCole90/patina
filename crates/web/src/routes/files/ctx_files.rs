@@ -118,7 +118,7 @@ fn require_user(call: &Call, wants_json: bool) -> Option<Outcome> {
 }
 
 /// `api_find(AssessmentQuestion, params[:assessment_question_id])`.
-async fn question(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> {
+pub(super) async fn question(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> {
     let Some(id) = crate::api::find::plain_id(raw)? else {
         return Ok(None);
     };
@@ -317,7 +317,10 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
     });
     // `@context` nil: the inline ping and JSON preview, as on `/files/:id`
     // but with no implicit viewer context
-    if question_id.is_none() && !download && (mode == Show::Inline || super::inline_view::handles(&req)) {
+    if !download && (mode == Show::Inline || super::inline_view::handles(&req)) {
+        if let Some(raw) = question_id {
+            return super::inline_view::dispatch(app, req, Some(("AssessmentQuestion", raw)), raw_file).await;
+        }
         return super::inline_view::dispatch_nil(app, req, raw_file).await;
     }
     let fullpath = full_path_of(&req);
@@ -328,15 +331,11 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
     let mut res = api::serve(app.clone(), Request::from_parts(parts, body), move |call| async move {
         let mut ctx_spec: Option<(&'static str, String)> = None;
         if let Some(raw) = question_id {
-            if question(&call, &raw).await?.is_none() {
-                return Err(not_found_in_tab());
+            let aq = question(&call, &raw).await?.ok_or_else(not_found_in_tab)?;
+            if !download {
+                return super::show_html::contextless_page(call, &again_parts, &raw_file, &fullpath, Some(aq)).await;
             }
-            if mode == Show::Inline || !download {
-                return Err(Fallback("files#show in an assessment question"));
-            }
-            if call.ctx.login.is_some() {
-                ctx_spec = Some(("AssessmentQuestion", raw));
-            }
+            ctx_spec = Some(("AssessmentQuestion", raw));
         } else if mode == Show::Inline || !download {
             return super::show_html::no_context_show(call, &again_parts, &raw_file, &fullpath).await;
         }

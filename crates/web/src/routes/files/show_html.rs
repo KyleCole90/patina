@@ -116,6 +116,19 @@ enum Locked {
     Item(AttachmentLock),
 }
 
+pub(super) async fn locked_download(
+    req: Req,
+    context: Option<(&'static str, i64)>,
+    id: i64,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    match context {
+        Some(("Course", cid)) => show_page_in(req, Owner::Course, cid.to_string(), id.to_string(), headers).await,
+        Some(("User", uid)) => show_page_in(req, Owner::User, uid.to_string(), id.to_string(), headers).await,
+        _ => bare_file_show_html(req, id.to_string(), headers).await,
+    }
+}
+
 async fn show_page(req: Req, raw_cid: String, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     show_page_in(req, Owner::Course, raw_cid, raw_id, headers).await
 }
@@ -254,15 +267,31 @@ async fn show_page_in_opts(
 /// `get_context` finds nothing): `Attachment.find`, the deleted-file
 /// answers, `access_allowed`, then [`no_context_view`].
 pub(super) async fn no_context_show(call: Call, parts: &axum::http::request::Parts, raw_id: &str, fullpath: &str) -> Result<Response, Fallback> {
-    let at = crate::page::error_pages::ErrorAt { no_context: true, tab: Some("files"), robots_noindex: true, ..Default::default() };
-    let id = crate::api::find::find_id(raw_id)?.ok_or_else(|| Fallback::not_found_at(at.clone()))?;
+    contextless_page(call, parts, raw_id, fullpath, None).await
+}
+
+pub(super) async fn contextless_page(
+    call: Call,
+    parts: &axum::http::request::Parts,
+    raw_id: &str,
+    fullpath: &str,
+    question: Option<i64>,
+) -> Result<Response, Fallback> {
+    let at = crate::page::error_pages::ErrorAt {
+        ctx: question.map(|id| ("AssessmentQuestion", id)),
+        no_context: question.is_none(), tab: Some("files"), robots_noindex: true, ..Default::default()
+    };
+    let id = crate::api::find::find_id(raw_id)?.ok_or_else(|| Fallback::not_found_at(at))?;
     let pool = call.ctx.app.db.default_pool();
-    let att = fdb::attachment_by_id(pool, id).await?.ok_or_else(|| Fallback::not_found_at(at.clone()))?;
+    let att = match question.filter(|_| call.ctx.login.is_some()) {
+        Some(aq) => fdb::attachment_or_replacement(pool, "AssessmentQuestion", aq, id).await?,
+        None => fdb::attachment_by_id(pool, id).await?,
+    }.ok_or_else(|| Fallback::not_found_at(at))?;
     if att.file_state.as_deref() == Some("deleted") {
         let image_preview = call.params.get("preview").is_some_and(|v| !v.is_empty())
             && canvas_serializers::attachment::mime_class(att.content_type.as_deref()) == "image";
         let mut req = Req::from_parts(call.ctx, parts);
-        return deleted_file_as(&mut req, &parts.headers, DeletedIn::Nothing, &att, false, image_preview).await;
+        return deleted_file_as(&mut req, &parts.headers, question.map_or(DeletedIn::Nothing, DeletedIn::Question), &att, false, image_preview).await;
     }
     let viewer = viewer_id(&call);
     let domain_root = AccountId(call.ctx.domain_root_account.id);
@@ -1054,6 +1083,22 @@ async fn user_context(req: &Req, shell: &Shell, uid: i64) -> Result<UserContext,
     })
 }
 
+pub(super) async fn user_error_page(req: &Req, shell: &Shell, uid: i64, mut p: Page) -> Result<Page, Fallback> {
+    let user = user_context(req, shell, uid).await?;
+    let crumb = match user.crumb_url {
+        Some(url) => Crumb::link(user.short_name, url),
+        None => Crumb::text(user.short_name),
+    };
+    p.crumbs.insert(0, crumb);
+    p.user_current_context = user.current_context;
+    p.context_asset = Some(format!("user_{uid}"));
+    p.context_in_env = true;
+    if let Some(zone) = user.zone {
+        p.env.insert("CONTEXT_TIMEZONE".into(), serde_json::json!(zone));
+    }
+    Ok(p)
+}
+
 /// A user context's `CONTEXT_TIMEZONE`, when its time zone is one Rust renders.
 fn context_zone(tz: Option<&str>) -> Result<Option<String>, Fallback> {
     let Some(z) = tz.and_then(crate::time_parse::known_zone) else { return Ok(None) };
@@ -1145,11 +1190,6 @@ pub(super) async fn bare_file_show_html(
     raw_id: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    for p in ["replacement_chain_context_type"] {
-        if req.params.has(p) {
-            return Err(Fallback("files#show bare HTML special param"));
-        }
-    }
     let id = parse_numeric_id(&raw_id)?;
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
@@ -1164,6 +1204,19 @@ pub(super) async fn bare_file_show_html(
             ..Default::default()
         }));
     };
+    let att = if call.params.get("replacement_chain_context_type") == Some("course")
+        && let Some(raw) = call.params.get("replacement_chain_context_id").filter(|s| !s.trim().is_empty())
+    {
+        let cid = crate::api::find::course_id_in(&call.ctx, raw).await?.ok_or(Fallback::NOT_FOUND)?;
+        if att.file_state.as_deref() == Some("deleted") {
+            fdb::attachment_or_replacement(pool, "Course", cid, id).await?.ok_or(Fallback::NOT_FOUND)?
+        } else {
+            att
+        }
+    } else {
+        att
+    };
+    let raw_id = att.id.to_string();
     if att.file_state.as_deref() == Some("deleted") {
         let Call { ctx, params, .. } = call;
         let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
@@ -1210,6 +1263,7 @@ pub(super) async fn bare_file_show_html(
 /// The context of a deleted file's `files#show`.
 #[derive(Clone, Copy)]
 pub(super) enum DeletedIn {
+    Question(i64),
     Course(i64),
     Group(i64),
     Account(i64),
@@ -1253,6 +1307,7 @@ pub(super) async fn deleted_file_as(
     };
     // `named_context_url(@context, :context_files_url)`
     let files_path = match ctx {
+        DeletedIn::Question(id) => Some(format!("/assessment_questions/{id}/files")),
         DeletedIn::Course(cid) => Some(format!("/courses/{cid}/files")),
         DeletedIn::Group(gid) => Some(format!("/groups/{gid}/files")),
         DeletedIn::Account(aid) => Some(format!("/accounts/{aid}/files")),
@@ -1360,6 +1415,13 @@ pub(super) async fn deleted_file_as(
                 ..Page::default()
             }
         }
+        DeletedIn::Question(id) => Page {
+            context_in_env: true,
+            context_asset: Some(format!("assessment_question_{id}")),
+            active_tab: Some("files".into()),
+            js_env_from_view: true,
+            ..Default::default()
+        },
         DeletedIn::Group(id) | DeletedIn::Account(id) => {
             let kind = if matches!(ctx, DeletedIn::Group(_)) { "Group" } else { "Account" };
             let p = Page {
@@ -1374,7 +1436,12 @@ pub(super) async fn deleted_file_as(
                 None => p,
             }
         }
-        DeletedIn::User(_) => return Err(Fallback("files#show deleted file in another user's files")),
+        DeletedIn::User(uid) => user_error_page(req, &shell, uid, Page {
+            crumbs: vec![files_crumb(&format!("/users/{uid}/files"))],
+            active_tab: Some("files".into()),
+            js_env_from_view: true,
+            ..Default::default()
+        }).await?,
         // no `@context`: `@skip_crumb`
         DeletedIn::Nothing => {
             // `get_context`'s `add_crumb(@context.short_name, nil) if request.format.html?`

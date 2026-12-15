@@ -1198,10 +1198,17 @@ fn ruby_underscore(class: &str) -> String {
     out
 }
 
-/// A serializer bail [`attachment_json_raises`] and the module retry leave:
-/// blueprint restrictions the port's parser doesn't read.
+/// File actions load the user, encryption key and Canvadocs status, check
+/// preview URL contexts and retry module locks above. A non-Hash stored
+/// in MasterContentTag#restrictions fails Rails' typed deserialization.
 pub(crate) fn attachment_json_unported(u: canvas_serializers::Unported) -> Fallback {
-    Fallback(u.0)
+    match u.0 {
+        "attachment blueprint course restrictions" => Fallback::raised(
+            "ActiveRecord::SerializationTypeMismatch",
+            "can't load `restrictions`: was supposed to be a Hash".into(),
+        ),
+        reason => Fallback::raised("RuntimeError", format!("attachment serialization failed: {reason}")),
+    }
 }
 
 /// [`attachment_gated_tag_locks`] for any viewer: with no user each gated
@@ -1661,8 +1668,8 @@ async fn render_combined_folders_and_files(
     // Decode `BookmarkedCollection::ConcatCollection` page param (`["folders", [val, id]]` or `["files", [val, id]]`).
     enum CombinedPage {
         First,
-        AfterFolder(i64, String),
-        AfterFile(i64, String),
+        AfterFolder(Value, i64, String),
+        AfterFile(Value, i64, String),
     }
     let parsed_page = match call.params.get("page").filter(|s| !s.is_empty()) {
         None | Some("first") | Some("1") => CombinedPage::First,
@@ -1679,14 +1686,14 @@ async fn render_combined_folders_and_files(
                     match (label, sub) {
                         (Some("folders"), Some(pair)) if pair.len() == 2 => {
                             if let Some(id) = pair[1].as_i64() {
-                                CombinedPage::AfterFolder(id, raw.to_string())
+                                CombinedPage::AfterFolder(pair[0].clone(), id, raw.to_string())
                             } else {
                                 CombinedPage::First
                             }
                         }
                         (Some("files"), Some(pair)) if pair.len() == 2 => {
                             if let Some(id) = pair[1].as_i64() {
-                                CombinedPage::AfterFile(id, raw.to_string())
+                                CombinedPage::AfterFile(pair[0].clone(), id, raw.to_string())
                             } else {
                                 CombinedPage::First
                             }
@@ -1714,17 +1721,21 @@ async fn render_combined_folders_and_files(
 
     let (folder_start, file_start, current_page_tok) = match &parsed_page {
         CombinedPage::First => (0usize, 0usize, "first".to_string()),
-        CombinedPage::AfterFolder(bm_id, raw) => {
-            let Some(pos) = folders.iter().position(|f| f.id == *bm_id) else {
-                return Err(Fallback("bookmarked pagination missing folder anchor"));
-            };
-            (pos + 1, 0usize, raw.clone())
+        CombinedPage::AfterFolder(value, bm_id, raw) => {
+            let start = folders.iter().position(|f| {
+                after_bookmark(folder_bookmark_sort_value(f, sort), f.id, value, *bm_id, folder_desc)
+            }).unwrap_or(folders.len());
+            (start, 0usize, raw.clone())
         }
-        CombinedPage::AfterFile(bm_id, raw) => {
-            let Some(pos) = files.iter().position(|f| f.id == *bm_id) else {
-                return Err(Fallback("bookmarked pagination missing file anchor"));
-            };
-            (folders.len(), pos + 1, raw.clone())
+        CombinedPage::AfterFile(value, bm_id, raw) => {
+            let mut start = files.len();
+            for (i, file) in files.iter().enumerate() {
+                if after_bookmark(file_bookmark_sort_value(pool, file, sort).await?, file.id, value, *bm_id, desc) {
+                    start = i;
+                    break;
+                }
+            }
+            (folders.len(), start, raw.clone())
         }
     };
 
@@ -1801,6 +1812,20 @@ async fn render_combined_folders_and_files(
         next_page_tok.as_deref(),
     );
     Ok(api::with_link(resp, &link))
+}
+
+/// Plannable::Bookmarker compares the sort column and id even when
+/// the row which supplied the bookmark has since been removed.
+fn after_bookmark(value: Value, id: i64, anchor: &Value, anchor_id: i64, desc: bool) -> bool {
+    use canvas_core::icu_collation::sort_key;
+    let cmp = match (&value, anchor) {
+        (Value::Null, Value::Null) => id.cmp(&anchor_id),
+        (Value::Null, _) => return true,
+        (_, Value::Null) => return false,
+        (Value::String(a), Value::String(b)) => sort_key(a).cmp(&sort_key(b)),
+        _ => value.as_i64().cmp(&anchor.as_i64()),
+    }.then_with(|| id.cmp(&anchor_id));
+    if desc { cmp.is_lt() } else { cmp.is_gt() }
 }
 
 fn format_bookmark_ts(ts: Option<NaiveDateTime>) -> Value {
@@ -2196,6 +2221,24 @@ async fn account_folder_create(
     api::serve_json(app, req, |call| folder_create_action(call, None, Some(("Account", aid)))).await
 }
 
+/// FoldersController#create silently ignores missing and unreadable sources.
+async fn clone_source_folder(call: &Call, source: Option<&str>, parent: &FolderRow) -> Result<Option<FolderRow>, Fallback> {
+    let Some(id) = source.and_then(api::find::where_id) else { return Ok(None) };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(folder) = fdb::folder_by_id(pool, id).await? else { return Ok(None) };
+    let mut perm = FilePerm::load(call, FilesScope { folders: vec![id], ..Default::default() }).await?;
+    if !perm.ask(|p| p.grants(&p.facts.files.folders[&id], viewer_id(call).map(UserId), "read")).await? {
+        return Ok(None);
+    }
+    let now = call.ctx.clock.now_naive();
+    let touch_source = !perm.ask(|p| p.feature_enabled(p.site_admin(), "fix_bp_folder_unsynced_issue")).await?;
+    let cloned = fdb::clone_folder(pool, &folder, parent, now, false, touch_source).await.map_err(Fallback::after_write)?;
+    if cloned.id != folder.id || touch_source && cloned.updated_at == Some(now) {
+        fdb::touch_context(pool, &parent.context_type, parent.context_id, now).await.map_err(Fallback::after_write)?;
+    }
+    Ok(Some(cloned))
+}
+
 async fn folder_create_action(
     call: Call,
     route_folder_id: Option<String>,
@@ -2203,9 +2246,6 @@ async fn folder_create_action(
 ) -> Outcome {
     if let Some(r) = require_user(&call)? {
         return Ok(r);
-    }
-    if call.params.get("source_folder_id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("folder create with source_folder_id"));
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -2346,6 +2386,9 @@ async fn folder_create_action(
         }
     };
 
+    if let Some(folder) = clone_source_folder(&call, call.params.get("source_folder_id"), &parent).await? {
+        return render_single_folder(&call, folder.id, None).await.map_err(Fallback::after_write);
+    }
     let raw_name = call.params.get("name").unwrap_or("").trim();
     if raw_name.chars().count() > 255 {
         return Ok(call.error(ApiError::Json(
@@ -3843,7 +3886,7 @@ pub(crate) async fn destroy_content_and_replace(call: &Call, att: &fdb::Attachme
         // `@context.context` for contexts that aren't a course, account, group or user
         let via_course = match (att.context_type.as_deref(), att.context_id) {
             (Some(t @ ("Assignment" | "Submission" | "Quizzes::QuizSubmission")), Some(id)) => {
-                Some(fdb::context_course_id(pool, t, id).await?.ok_or(Fallback("file destroy with replace=true"))?)
+                fdb::context_course_id(pool, t, id).await?
             }
             _ => None,
         };
@@ -3883,7 +3926,7 @@ pub(crate) async fn destroy_content_and_replace(call: &Call, att: &fdb::Attachme
                     })
                     .await?
                 }
-                _ => return Err(Fallback("file destroy with replace=true")),
+                _ => false,
             };
             if !can_replace {
                 return Ok(None);
@@ -4795,7 +4838,8 @@ fn files_raise(f: Fallback) -> Fallback {
 
 async fn files_create_pending(State(app): State<AppState>, req: Request) -> Response {
     api::serve_json(app, req, |call| async move {
-        if let Some(r) = require_user(&call)? {
+        if let Some(mut r) = require_user(&call)? {
+            r.headers_mut().remove(header::WWW_AUTHENTICATE);
             return Ok(r);
         }
         let store = LocalStore::from_env(call.ctx.app.test_mode)?;
@@ -4849,10 +4893,21 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
             },
             _ => None,
         };
+        // A nil context leaves the assignment lookup unscoped. For comments
+        // and non-discussion submissions Rails then replaces that context.
+        let assignment_course;
+        let found = if found.is_none()
+            && matches!(intent, Some("comment" | "submit"))
+            && let Some(raw) = asset_string
+            && let Some(a) = super::submissions::pending_assignment(&call, raw).await?
+            && (intent == Some("comment") || a.submission_types.as_deref() != Some("discussion_topic"))
+        {
+            assignment_course = a.context_id.to_string();
+            Some(("Course", assignment_course.as_str()))
+        } else {
+            found
+        };
         let Some((kind, raw_cid)) = found else {
-            if asset_string.is_some() {
-                return Err(Fallback("create_pending asset without a context"));
-            }
             // `authorized_upload?(nil, nil, intent)`
             return Err(files_raise(Fallback::nil_method(match intent {
                 Some("attach_discussion_file") => "discussion_topics",
@@ -5082,6 +5137,7 @@ async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, att: &Attachm
         (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
         (Some("User"), Some(uid)) => format!("/users/{uid}"),
         (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
+        (Some("AssessmentQuestion"), Some(id)) => format!("/assessment_questions/{id}"),
         _ => String::new(),
     };
     let scheme = if call.origin.starts_with("https://") { "https" } else { "http" };
@@ -5353,6 +5409,12 @@ pub(crate) async fn render_unauthorized_marker(
     again: axum::http::request::Parts,
     res: Response,
 ) -> Response {
+    if let Some(LockedDownload(ctx, id)) = res.extensions().get::<LockedDownload>().copied() {
+        let headers = again.headers.clone();
+        return crate::page::serve_error_page(app, again, axum::body::Bytes::new(), move |req| async move {
+            show_html::locked_download(req, ctx, id, headers).await
+        }).await;
+    }
     if let Some(missing) = res.extensions().get::<MissingDownload>().cloned() {
         return missing_download_html(app, again, missing).await;
     }
@@ -5380,6 +5442,9 @@ pub(crate) async fn render_unauthorized_marker(
     }
     page
 }
+
+#[derive(Clone, Copy)]
+struct LockedDownload(Option<(&'static str, i64)>, i64);
 
 #[derive(Clone)]
 struct MissingDownload {
@@ -5706,7 +5771,12 @@ async fn file_download_action(
             let qid = parse_numeric_id(&cid)?;
             ctx_spec_parsed = Some(("AssessmentQuestion", qid));
             let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback::NOT_FOUND)?)?;
-            match fdb::attachment_or_replacement(pool, "AssessmentQuestion", qid, id).await? {
+            let file = if call.ctx.login.is_none() {
+                fdb::attachment_by_id(pool, id).await?
+            } else {
+                fdb::attachment_or_replacement(pool, "AssessmentQuestion", qid, id).await?
+            };
+            match file {
                 Some(a) => a,
                 None => {
                     return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
@@ -5743,8 +5813,15 @@ async fn file_download_action(
                         _ => false,
                     };
                     if merged {
-                        return Err(Fallback("files download in a merged user's files"));
-                    }
+                        let uid = parse_numeric_id(&cid)?;
+                        let owner = match raw_id.as_deref().and_then(api::find::where_id) {
+                            Some(id) => fdb::user_after_merge_for_file(pool, uid, id).await?.unwrap_or(uid),
+                            None => uid,
+                        };
+                        ResolvedContext {
+                            context_type: "User", context_id: owner, root_account_id: 0, usage_rights_required: false,
+                        }
+                    } else {
                     // `RecordNotFound` with `@context` nil, after the robots header
                     return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
                         no_context: true,
@@ -5752,6 +5829,7 @@ async fn file_download_action(
                         robots_noindex: true,
                         ..Default::default()
                     }));
+                    }
                 }
             };
             ctx_spec_parsed = Some((kind, rctx.context_id));
@@ -5896,7 +5974,7 @@ async fn file_download_action(
             Some(("Group", id)) => DeletedIn::Group(id),
             Some(("Account", id)) => DeletedIn::Account(id),
             Some(("User", id)) => DeletedIn::User(id),
-            Some(_) => return Err(Fallback("files#show deleted file in an assessment question")),
+            Some((_, id)) => DeletedIn::Question(id),
             None if ctx_kind == Some("Nil") => DeletedIn::Nothing,
             // bare `/files/:id`: `get_context` makes the viewer the context
             None => me.map_or(DeletedIn::Nothing, DeletedIn::User),
@@ -5947,7 +6025,9 @@ async fn file_download_action(
     )
     .await?;
     if !can_download {
-        return Err(Fallback("download locked HTML render"));
+        let mut res = Response::new(Body::empty());
+        res.extensions_mut().insert(LockedDownload(ctx_spec_parsed, att.id));
+        return Ok(res);
     }
 
     // `FilesController#send_attachment` inline vs attachment logic
@@ -6136,12 +6216,8 @@ async fn preview_checks<'a>(
     raw_cid: &str,
     raw_id: &str,
 ) -> Result<Result<(AttachmentRow, ResolvedContext, Option<i64>, FilePerm<'a>), Preview>, Fallback> {
-    if call.params.has("sf_verifier") || call.params.has("access_token") {
-        return Err(Fallback("file_preview token or sf_verifier"));
-    }
-    if call.ctx.login.as_ref().is_some_and(|l| l.pseudonym.is_none()) {
-        return Err(Fallback("file_preview login without a pseudonym"));
-    }
+    // FilePreviews allows JWT and OAuth login in load_user. Only
+    // FilesController sets @access_verifier from sf_verifier.
     let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let id = parse_numeric_id(raw_id)?;
@@ -6200,9 +6276,6 @@ async fn preview_checks<'a>(
             let lock = perm
                 .ask(|p| p.facts.files.attachments.get(&att.id).and_then(|pa| p.attachment_locked_for(pa, me, false)))
                 .await?;
-            if matches!(lock, Some(canvas_policy::files_facts::AttachmentLock::ContextModule { complex: true, .. })) {
-                return Err(Fallback("file_preview locked by module prerequisites"));
-            }
             PreviewLock::Item(lock)
         };
         return Ok(Err(Preview::Locked { att, rctx, msg }));
@@ -6391,24 +6464,9 @@ async fn preview_context_page(
         let cshell = crate::page::CourseShell::load(req, shell, rctx.context_id, &[]).await?;
         return Ok(cshell.page(crate::page::Page { context_in_env: true, ..p }));
     }
-    let me = req.ctx.login.as_ref().map(|l| l.user.id);
-    if me != Some(rctx.context_id) {
-        return Err(Fallback("file_preview 404 in another user's files"));
-    }
-    let current = json!({
-        "id": rctx.context_id.to_string(),
-        "name": shell.user.name.clone(),
-        "type": "User",
-        "url": format!("{}/about/{}", shell.base_url, rctx.context_id),
-    });
-    Ok(crate::page::Page {
-        // `add_crumb(@context.short_name, user_url)`
-        crumbs: vec![crate::page::Crumb::link(shell.user.short_name().to_string(), format!("{}/about/{}", shell.base_url, rctx.context_id))],
-        user_current_context: Some(current),
-        context_asset: Some(format!("user_{}", rctx.context_id)),
-        context_in_env: true,
-        ..p
-    })
+    show_html::user_error_page(req, shell, rctx.context_id, crate::page::Page {
+        context_features: Some([false, false]), ..p
+    }).await
 }
 
 /// A `layout: false` page's `@context`: its ENV and time zone, no menu.
@@ -7027,12 +7085,6 @@ async fn check_attachment_access(
     }
     if att.context_type.as_deref() == Some("Assignment") {
         load_assignment_access(pool, &mut perm.facts, att.id, viewer.map(UserId)).await?;
-    }
-    if !matches!(
-        att.context_type.as_deref(),
-        Some("Course" | "Group" | "User" | "Account" | "Assignment" | "Submission")
-    ) {
-        return Err(Fallback("unported attachment context_type"));
     }
     let ok = perm
         .ask(|p| {

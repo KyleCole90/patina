@@ -96,6 +96,12 @@ async fn action(
     let viewer = viewer_id(&call);
     let pool = call.ctx.app.db.default_pool();
     let context = match route {
+        Some(("AssessmentQuestion", raw)) => {
+            let id = super::ctx_files::question(&call, &raw).await?.ok_or_else(|| {
+                Fallback::not_found_at(ErrorAt { tab: Some("files"), robots_noindex: true, ..Default::default() })
+            })?;
+            Some(("AssessmentQuestion", id))
+        }
         Some((kind, raw)) => {
             let Ok(c) = super::resolve_context(&call, kind, &raw).await? else {
                 return Err(Fallback::not_found_at(ErrorAt {
@@ -135,6 +141,7 @@ async fn action(
             Some(("Course", id)) => show_html::DeletedIn::Course(id),
             Some(("Group", id)) => show_html::DeletedIn::Group(id),
             Some(("User", id)) => show_html::DeletedIn::User(id),
+            Some(("AssessmentQuestion", id)) => show_html::DeletedIn::Question(id),
             None => show_html::DeletedIn::Nothing,
             // the route's contexts are course, group, user and account
             Some((_, id)) => show_html::DeletedIn::Account(id),

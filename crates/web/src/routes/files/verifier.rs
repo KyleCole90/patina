@@ -256,9 +256,30 @@ pub(super) async fn via_location(
         }
         return context_right(perm, "course", id, user, "read_syllabus").await;
     }
-    if root == 0 || class == "ConversationMessage" {
-        return Err(Fallback("attachment association outside root account"));
+    if class == "ConversationMessage" {
+        let Some(uid) = user else { return Ok(false) };
+        let messages = canvas_db::inbox_store::find_messages_by_ids(pool, &[id]).await?;
+        let Some(roots) = messages.first().and_then(|m| m.root_account_ids.as_deref()) else {
+            return Ok(false);
+        };
+        for account in roots.split(',').filter_map(|v| v.trim().parse::<i64>().ok()) {
+            if fdb::find_account(pool, account).await?.is_some()
+                && perm.ask(|p| p.feature_enabled(AccountId(account), "file_association_access_conversation")).await?
+            {
+                return Ok(canvas_db::inbox_store::message_participating_user_ids(pool, &[id]).await?.contains(&(id, uid.0)));
+            }
+        }
+        return Ok(false);
     }
+    // Global terms use the definition's state; global outcomes use Site Admin.
+    let root = match (root, class) {
+        (0, "TermsOfServiceContent") => {
+            return Ok(perm.env.registry.get("file_association_access").is_some_and(|d| d.state.enabled()));
+        }
+        (0, "LearningOutcome" | "LearningOutcomeGroup") => crate::site_admin::id(&perm.call.ctx).await?,
+        (0, _) => return Ok(false),
+        _ => root,
+    };
     if !perm
         .ask(|p| p.feature_enabled(AccountId(root), "file_association_access"))
         .await?
@@ -290,7 +311,60 @@ pub(super) async fn via_location(
             }
             context_right(perm, kind, id, user, "read").await
         }
-        _ => Err(Fallback("attachment association context access")),
+        "terms_of_service_content" => Ok(true),
+        "account_notification" => {
+            let Some(uid) = user else { return Err(Fallback::nil_method("enrollments")) };
+            let Some(account) = canvas_db::accounts_rows::find_account(pool, root).await? else { return Ok(false) };
+            let visible = crate::routes::accounts::notifications_for_user_and_account(&perm.call.ctx, uid.0, &account, false).await?;
+            Ok(visible.iter().any(|n| n.id == id))
+        }
+        "calendar_event" if user.is_some() => {
+            use crate::routes::calendar;
+            let Some(event) = canvas_db::calendar_rows::calendar_event_by_id(pool, id).await? else { return Ok(false) };
+            let (data, mut cal) = calendar::events_api::load_render_data(
+                perm.call, std::slice::from_ref(&event), &[], user.map(|u| u.0), &[],
+            ).await?;
+            let parent = event.parent_calendar_event_id.and_then(|pid| data.parent_events.get(&pid));
+            let owner = parent.unwrap_or(&event);
+            let rights = (owner.context_type == "AppointmentGroup").then(|| data.ag_rights.get(&owner.context_id)).flatten();
+            let children = data.child_events.get(&id).is_some_and(|v| !v.is_empty());
+            cal.ask(|p| calendar::calendar_event_grants(p, &event, parent, children, user, "read", rights)).await
+        }
+        "wiki_page" | "learning_outcome" if user.is_some() => {
+            use canvas_policy::outcomes_rubrics_facts::{self as outcomes, ContextRef};
+            use canvas_policy::wiki_page::{WikiScope, load_wiki};
+            let mut scope = scope_for_user(perm, user);
+            let facts = if kind == "wiki_page" {
+                load_wiki(pool, &WikiScope {
+                    wiki_pages: vec![id], users: scope.users, accounts: scope.accounts, ..Default::default()
+                }).await?
+            } else {
+                let mut rows = canvas_policy::facts::Facts::default();
+                outcomes::load(pool, &mut rows, &outcomes::OutcomesRubricsScope {
+                    learning_outcomes: vec![id], ..Default::default()
+                }).await?;
+                let Some(outcome) = rows.outcomes_rubrics.learning_outcomes.get(&id) else { return Ok(false) };
+                match outcome.context {
+                    ContextRef::Course(c) => scope.courses.push(c),
+                    ContextRef::Account(a) => scope.accounts.push(a),
+                    ContextRef::None => {}
+                }
+                let mut facts = load_files(pool, &scope).await?;
+                facts.outcomes_rubrics = rows.outcomes_rubrics;
+                facts
+            };
+            perm.flags.settle(&perm.env, |features| {
+                let policy = Policy::new(&facts, features, perm.now);
+                if kind == "wiki_page" {
+                    facts.wiki.wiki_pages.get(&id).is_some_and(|page| policy.grants(page, user, "read"))
+                } else {
+                    policy.grants(&facts.outcomes_rubrics.learning_outcomes[&id], user, "read")
+                }
+            }).await.map_err(crate::api::raised::db_err)
+        }
+        // LearningOutcomeGroup has no policy granting :read. The default
+        // LinkedAttachmentHandler also denies anonymous readers.
+        _ => Ok(false),
     }
 }
 

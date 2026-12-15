@@ -1404,6 +1404,14 @@ pub(crate) async fn context_layout(
         }
         // `files` under `/assessment_questions/:id`: a context with no
         // tabs, crumbs or time zone
+        Some(("AssessmentQuestion", id)) if at.robots_noindex => {
+            // FilesController#show keeps the asset but skips the context crumb.
+            Some(Box::new(move |p: crate::page::Page| crate::page::Page {
+                context_asset: Some(format!("assessment_question_{id}")),
+                context_in_env: true,
+                ..p
+            }))
+        }
         Some(("AssessmentQuestion", id)) => {
             let pool = req.ctx.app.db.default_pool();
             let name = canvas_db::files_store::assessment_question_name(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;

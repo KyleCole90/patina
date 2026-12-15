@@ -626,6 +626,7 @@ pub async fn touch_context(pool: &PgPool, context_type: &str, context_id: i64, n
         "Group" => "groups",
         "Account" => "accounts",
         "Assignment" => "assignments",
+        "AssessmentQuestion" => "assessment_questions",
         "Quizzes::Quiz" => "quizzes",
         _ => return Ok(()),
     };
@@ -2620,6 +2621,19 @@ pub fn clone_folder_recursive<'a>(
     now: NaiveDateTime,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FolderRow, sqlx::Error>> + Send + 'a>>
 {
+    clone_folder(pool, src_folder, dest_parent, now, true, false)
+}
+
+/// Folder creation with source_folder_id uses clone_for without force_copy.
+pub fn clone_folder<'a>(
+    pool: &'a PgPool,
+    src_folder: &'a FolderRow,
+    dest_parent: &'a FolderRow,
+    now: NaiveDateTime,
+    force_copy: bool,
+    touch_source: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FolderRow, sqlx::Error>> + Send + 'a>>
+{
     Box::pin(async move {
         let src_cloned_item_id: Option<i64> = sqlx::query_scalar(
             "SELECT cloned_item_id FROM public.folders WHERE id = $1",
@@ -2632,14 +2646,35 @@ pub fn clone_folder_recursive<'a>(
             Some(cid) => cid,
             None => {
                 let cid = ensure_cloned_item(pool, "Folder", src_folder.id, now).await?;
-                sqlx::query("UPDATE public.folders SET cloned_item_id = $1 WHERE id = $2")
+                sqlx::query("UPDATE public.folders SET cloned_item_id = $1,
+                             updated_at = CASE WHEN $3 THEN $4 ELSE updated_at END WHERE id = $2")
                     .bind(cid)
                     .bind(src_folder.id)
+                    .bind(touch_source)
+                    .bind(now)
                     .execute(pool)
                     .await?;
                 cid
             }
         };
+
+        if !force_copy {
+            let existing = sqlx::query_as::<_, FolderRow>(&format!(
+                "SELECT {FOLDER_COLS} FROM public.folders
+                 WHERE context_type = $1 AND context_id = $2 AND workflow_state <> 'deleted'
+                   AND (id = $3 OR cloned_item_id = $4)
+                 ORDER BY (id = $3) DESC, id LIMIT 1"
+            ))
+            .bind(&dest_parent.context_type)
+            .bind(dest_parent.context_id)
+            .bind(src_folder.id)
+            .bind(cloned_item_id)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(existing) = existing {
+                return Ok(existing);
+            }
+        }
 
         let unique_type: Option<String> = match src_folder.unique_type.as_deref() {
             Some(ut) if !ut.is_empty() => {
@@ -2706,7 +2741,7 @@ pub fn clone_folder_recursive<'a>(
         .fetch_all(pool)
         .await?;
         for sf in &sub_folders {
-            clone_folder_recursive(pool, sf, &new_folder, now).await?;
+            clone_folder(pool, sf, &new_folder, now, force_copy, touch_source).await?;
         }
 
         // Clone active attachments into new_folder

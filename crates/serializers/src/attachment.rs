@@ -290,22 +290,17 @@ pub fn attachment_json(
     if opts.includes.iter().any(|i| i == "avatar") && (opts.avatar_api_request.is_none() || opts.encryption_key.is_none()) {
         return Err(Unported("attachment avatar_json"));
     }
-    let mut blueprint = None;
-    if let Some(cid) = opts.blueprint_course_id {
-        if arows.blueprint_courses.contains_key(&cid) {
-            if a.context_type.as_deref() != Some("Course") || a.context_id != Some(cid) {
-                return Err(Unported("attachment blueprint course restrictions"));
-            }
-            blueprint = Some(
-                arows
-                    .blueprint_data
-                    .get(&a.id)
-                    .cloned()
-                    .flatten()
-                    .ok_or(Unported("attachment blueprint course restrictions"))?,
-            );
+    // Only objects preloaded by the matching course receive restrictions.
+    let blueprint = if opts.blueprint_course_id.is_some_and(|cid| {
+        a.context_type.as_deref() == Some("Course") && a.context_id == Some(cid)
+    }) {
+        match arows.blueprint_data.get(&a.id) {
+            Some(None) => return Err(Unported("attachment blueprint course restrictions")),
+            data => data.cloned().flatten(),
         }
-    }
+    } else {
+        None
+    };
 
     let mut m = Map::new();
     // 1. attachment.slice("id", "folder_id", "display_name", "filename")
@@ -648,19 +643,16 @@ async fn blueprint_data(
                 let mids: Vec<String> = atts.iter().map(|a| mid(a.id)).collect();
                 let tags = fdb::master_content_tag_restrictions(pool, Some(tid), &mids).await?;
                 for a in &atts {
-                    let rows: Vec<_> = tags.iter().filter(|(m, _)| *m == mid(a.id)).collect();
-                    let restrictions = match rows.as_slice() {
-                        [] => Some(Vec::new()),
-                        [(_, r)] => parse_restrictions(r.as_deref()),
-                        _ => None,
-                    };
+                    // The Rails preload assigns every tag in order, last one wins.
+                    let raw = tags.iter().rev().find(|(m, _)| *m == mid(a.id)).and_then(|(_, r)| r.as_deref());
+                    let restrictions = restriction_hash(raw);
                     out.insert(a.id, restrictions.map(|r| {
                         let mut m = Map::new();
                         m.insert("is_master_course_master_content".into(), Value::Bool(true));
-                        let restricted = r.iter().any(|(_, v)| *v);
+                        let restricted = r.values().any(truthy);
                         m.insert("restricted_by_master_course".into(), Value::Bool(restricted));
                         if restricted {
-                            m.insert("master_course_restrictions".into(), restrictions_json(&r));
+                            m.insert("master_course_restrictions".into(), Value::Object(r));
                         }
                         m
                     }));
@@ -678,20 +670,17 @@ async fn blueprint_data(
                         out.insert(a.id, Some(Map::new()));
                         continue;
                     };
-                    let rows: Vec<_> = tags.iter().filter(|(m, _)| m == mid).collect();
-                    let restrictions = match rows.as_slice() {
-                        [] => Some(Vec::new()),
-                        [(_, r)] => parse_restrictions(r.as_deref()),
-                        _ => None,
-                    };
+                    // The Rails preload assigns every tag in order, last one wins.
+                    let raw = tags.iter().rev().find(|(m, _)| m == mid).and_then(|(_, r)| r.as_deref());
+                    let restrictions = restriction_hash(raw);
                     out.insert(a.id, restrictions.map(|r| {
                         let mut m = Map::new();
                         m.insert("is_master_course_child_content".into(), Value::Bool(true));
                         // `editing_restricted?(:any)` over Attachment's restricted columns
-                        let restricted = r.iter().any(|(k, v)| *v && matches!(k.as_str(), "all" | "content" | "settings" | "state"));
+                        let restricted = r.iter().any(|(k, v)| truthy(v) && matches!(k.as_str(), "all" | "content" | "settings" | "state"));
                         m.insert("restricted_by_master_course".into(), Value::Bool(restricted));
                         if restricted {
-                            m.insert("master_course_restrictions".into(), restrictions_json(&r));
+                            m.insert("master_course_restrictions".into(), Value::Object(r));
                         }
                         m
                     }));
@@ -703,37 +692,24 @@ async fn blueprint_data(
     Ok(out)
 }
 
-/// A serialized `restrictions` Hash of symbol keys to booleans
-/// (`---\n:content: true\n`); `None` for any other YAML.
-pub fn parse_restrictions(yaml: Option<&str>) -> Option<Vec<(String, bool)>> {
-    let Some(y) = yaml.map(str::trim).filter(|y| !y.is_empty()) else {
-        return Some(Vec::new());
-    };
-    if y == "--- {}" {
-        return Some(Vec::new());
+/// MasterContentTag validates the keys, but stores values verbatim.
+fn restriction_hash(raw: Option<&str>) -> Option<Map<String, Value>> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else { return Some(Map::new()) };
+    let value = canvas_db::serializer_assignment_rows::parse_yaml(raw).ok()?.as_json_utc().ok()?;
+    match value {
+        Value::Object(hash) => Some(hash),
+        Value::Null => Some(Map::new()),
+        _ => None,
     }
-    let mut out = Vec::new();
-    for line in y.lines() {
-        let line = line.trim_end();
-        if line == "---" {
-            continue;
-        }
-        let (k, v) = line.strip_prefix(':')?.split_once(": ")?;
-        if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        let v = match v {
-            "true" => true,
-            "false" => false,
-            _ => return None,
-        };
-        out.push((k.to_string(), v));
-    }
-    Some(out)
 }
 
-fn restrictions_json(r: &[(String, bool)]) -> Value {
-    Value::Object(r.iter().map(|(k, v)| (k.clone(), Value::Bool(*v))).collect())
+fn truthy(v: &Value) -> bool {
+    !matches!(v, Value::Null | Value::Bool(false))
+}
+
+/// Boolean projection retained for callers that only need the lock state.
+pub fn parse_restrictions(yaml: Option<&str>) -> Option<Vec<(String, bool)>> {
+    Some(restriction_hash(yaml)?.into_iter().map(|(k, v)| (k, truthy(&v))).collect())
 }
 
 /// `Api::V1::Folders#folder_json(folder, user, session, opts)`.

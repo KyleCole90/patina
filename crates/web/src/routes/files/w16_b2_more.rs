@@ -411,8 +411,12 @@ pub(super) async fn web_file_update(
         return Err(super::files_raise(Fallback::nil_method("[]")));
     }
     // `attachment_params.delete(:uploaded_data) if @context.is_a?(User)`
-    if ct != "User" && ptext("uploaded_data").is_some_and(|v| !v.trim().is_empty()) {
-        return Err(Fallback("files#update uploaded_data"));
+    // A permitted scalar has neither a path nor the IO interface expected by attachment_fu.
+    if ct != "User"
+        && let Some(data) = aparams.and_then(|a| a.get("uploaded_data"))
+        && data.text().is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(super::files_raise(Fallback::no_method_on("rewind", data)));
     }
     // `permit(:lock_at, :unlock_at)`: a given value is cast, blank to nil
     let lock_at = match aparams.and_then(|a| a.get("lock_at")) {

@@ -209,12 +209,17 @@ async fn show_thumbnail_action(
     let allowed = old_auth
         || check_attachment_access(pool, &mut perm, &att, viewer, call.params.get("verifier"), call.params.get("location"), "download", domain_root, now).await?;
     if !allowed {
-        return Err(Fallback("files#show_thumbnail unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            tab: Some("files"), no_context: true, page_no_cache: true, js_env_from_view: true, ..Default::default()
+        }));
     }
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let bytes = store
-        .read(thumb.id, &thumb.filename)
-        .map_err(|_| Fallback("files#show_thumbnail missing file on disk"))?;
+        .read(parent_id, &thumb.filename)
+        .map_err(|_| {
+            crate::after_write::note_error_at(crate::page::error_pages::ErrorAt { tab: Some("files"), ..Default::default() });
+            Fallback::raised("Errno::ENOENT", format!("No such file or directory @ rb_file_s_size - {}", store.rails_full_filename(parent_id, &thumb.filename)))
+        })?;
     let mut res = (StatusCode::OK, bytes).into_response();
     apply_open_cors(res.headers_mut(), origin.as_ref());
     if let Ok(ct) = HeaderValue::from_str(&thumb.content_type) {

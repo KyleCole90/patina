@@ -32,7 +32,7 @@ pub(crate) enum Pending {
 
 /// `Context.find_asset_by_asset_string`, for the one asset type these intents use.
 /// `Ok(None)` is a string Rails can't resolve (the discussions UI sends "undefined").
-async fn find_assignment(call: &Call, raw: &str) -> Result<Option<sg::PendingAssetAssignment>, Fallback> {
+pub(crate) async fn find_assignment(call: &Call, raw: &str) -> Result<Option<sg::PendingAssetAssignment>, Fallback> {
     let Some((kind, id)) = raw.rsplit_once('_') else {
         return Ok(None);
     };
@@ -251,15 +251,23 @@ pub(crate) async fn create_pending_intent(
                 ("Group", gid, None)
             } else {
                 let name = sdb::course_name(pool, a.context_id).await?.unwrap_or_else(|| "Course".into());
-                let f = sdb::ensure_user_submissions_folder(pool, viewer, a.context_id, &name, a.root_account_id, now).await?;
-                ("User", viewer, f)
+                let f = sg::get_or_create_submissions_folder(pool, "User", viewer, a.root_account_id, a.context_id, &name, now)
+                    .await.map_err(Fallback::after_write)?;
+                if canvas_db::files_store::folder_by_id(pool, f).await.map_err(Fallback::after_write)?
+                    .is_some_and(|row| row.created_at == Some(now))
+                {
+                    canvas_db::files_store::touch_context(pool, "User", viewer, now).await.map_err(Fallback::after_write)?;
+                }
+                ("User", viewer, Some(f))
             };
             let opts = PreflightOpts {
                 root_account_id: a.root_account_id,
                 ..preflight(target_type, target_id, folder, false, false)
             };
-            Ok(Pending::Done(no_store(file_store::preflight(call, store, &opts, Some(params)).await?.response)))
+            let upload = file_store::preflight(call, store, &opts, Some(params)).await.map_err(Fallback::after_write)?;
+            Ok(Pending::Done(no_store(upload.response)))
         }
+        // write-safety-reset: independent match arm, no submission folder created
         (Some("attach_discussion_file"), _) => {
             // `context.discussion_topics.temp_record` `:attach`
             let (gscope, tctx) = match ctx.context_type {

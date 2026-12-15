@@ -270,9 +270,6 @@ pub(super) async fn web_folder_create(
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let ptext = |k: &str| fparams.get(k).and_then(|v| v.text()).filter(|s| !s.is_empty());
-    if ptext("source_folder_id").is_some() {
-        return Err(Fallback("folders#create source_folder_id"));
-    }
     // `folder_params[:x]` is truthy for any permitted scalar, even blank
     let given = |k: &str| fparams.get(k).and_then(|v| v.text());
     // `Folder.find(folder_params[:folder_id])` replaces `require_context`
@@ -378,15 +375,19 @@ pub(super) async fn web_folder_create(
         Some(pf) => pf,
         None => fdb::get_or_create_unfiled_folder(pool, ctx_type, cid, root_account_id, now).await?,
     };
-    let name = ptext("name").unwrap_or("unnamed folder");
-    let dedup = fdb::deduplicate_folder_name(pool, parent.id, name, None).await?;
-    let p_full = parent.full_name.as_deref().unwrap_or("");
-    let full_name = if p_full.is_empty() { dedup.clone() } else { format!("{p_full}/{dedup}") };
-    let pos = fdb::next_folder_position(pool, parent.id).await?;
-    let locked_opt = ptext("locked").map(|v| matches!(v, "1" | "true" | "t"));
-    let new_id = fdb::insert_web_folder(pool, &dedup, &full_name, ctx_type, cid, parent.id, "visible", locked_opt, None, None, pos, fdb::folder_root_account_id(ctx_type, root_account_id), now).await?;
-    canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
-    let created = fdb::folder_by_id(pool, new_id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    let created = if let Some(folder) = super::clone_source_folder(&call, ptext("source_folder_id"), &parent).await? {
+        folder
+    } else {
+        let name = ptext("name").unwrap_or("unnamed folder");
+        let dedup = fdb::deduplicate_folder_name(pool, parent.id, name, None).await?;
+        let p_full = parent.full_name.as_deref().unwrap_or("");
+        let full_name = if p_full.is_empty() { dedup.clone() } else { format!("{p_full}/{dedup}") };
+        let pos = fdb::next_folder_position(pool, parent.id).await?;
+        let locked_opt = ptext("locked").map(|v| matches!(v, "1" | "true" | "t"));
+        let new_id = fdb::insert_web_folder(pool, &dedup, &full_name, ctx_type, cid, parent.id, "visible", locked_opt, None, None, pos, fdb::folder_root_account_id(ctx_type, root_account_id), now).await?;
+        canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
+        fdb::folder_by_id(pool, new_id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?
+    };
     let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![created.id], ..FilesScope::default() }).await.map_err(Fallback::after_write)?;
     let perms = fperm.ask(|p| folder_permissions_json(p, created.id, Some(UserId(me)))).await?;
     let prefix = match ctx_type {

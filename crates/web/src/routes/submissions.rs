@@ -35,7 +35,7 @@ mod updates;
 pub(crate) use updates::ensure_provisional_grade;
 pub(crate) use files_and_comments::{ZipSource, submission_zip, zip_attachment_json};
 
-pub(crate) use pending::{Pending, PendingContext, create_pending_intent};
+pub(crate) use pending::{Pending, PendingContext, create_pending_intent, find_assignment as pending_assignment};
 pub(crate) use updates::enqueue_submission_save_jobs;
 use std::collections::{BTreeSet, HashSet};
 

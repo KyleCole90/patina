@@ -1173,63 +1173,58 @@ pub async fn complete_upload_begin(
             .get("quota_exemption")
             .is_some_and(|hmac| verify_quota_exemption_key(hmac, uuid, &call.ctx.app.encryption_keys));
 
-    // Bail before mutating DB on unknown context callbacks.
-
-    // Pre-validate callback targets before mutating attachment state.
+    // Only ContentMigration and SisBatch implement file_upload_success_callback.
+    // A dangling polymorphic association is nil: get_quota(nil) returns zero
+    // and a quota-exempt upload skips both the quota check and the callback.
     let (quota_ctx, callback) = match (att.context_type.as_deref(), att.context_id) {
-        (
-            Some("Course" | "Group" | "User" | "Account" | "Assignment" | "Submission" | "Quizzes::QuizSubmission"),
-            Some(cid),
-        ) => (
-            Some((att.context_type.clone().unwrap(), cid)),
-            ContextCallback::None,
-        ),
         (Some("ContentMigration"), Some(cid)) => {
-            let poly = canvas_db::sis_jobs_rows::content_migration_context(pool, cid)
-                .await?
-                .ok_or(Fallback("create_success content_migration missing"))?;
-            let (Some(qct), Some(qcid)) = (poly.context_type.as_deref(), poly.context_id) else {
-                return Err(Fallback("create_success content_migration no context"));
-            };
-            let cm = canvas_db::migrations_rows::find_content_migration(pool, qct, qcid, cid)
-                .await?
-                .ok_or(Fallback("create_success content_migration row missing"))?;
-            (
-                Some((qct.to_string(), qcid)),
-                ContextCallback::ContentMigration(cm),
-            )
+            match canvas_db::migrations_rows::content_migration_by_id(pool, cid).await? {
+                Some(cm) => (
+                    cm.context_type.clone().map(|kind| (kind, cm.context_id)),
+                    ContextCallback::ContentMigration(cm),
+                ),
+                None => (None, ContextCallback::None),
+            }
         }
         (Some("SisBatch"), Some(cid)) => {
-            let acc_id = canvas_db::sis_jobs_rows::sis_batch_account_id(pool, cid)
-                .await?
-                .ok_or(Fallback("create_success sis_batch missing"))?;
-            let batch = canvas_db::sis_jobs_rows::find_sis_batch(pool, acc_id, cid)
-                .await?
-                .ok_or(Fallback("create_success sis_batch row missing"))?;
-            (
-                Some(("Account".to_string(), acc_id)),
-                ContextCallback::SisBatch(batch),
-            )
+            let batch = match canvas_db::sis_jobs_rows::sis_batch_account_id(pool, cid).await? {
+                Some(account) => canvas_db::sis_jobs_rows::find_sis_batch(pool, account, cid).await?,
+                None => None,
+            };
+            match batch {
+                Some(batch) => (Some(("Account".to_string(), batch.account_id)), ContextCallback::SisBatch(batch)),
+                None => (None, ContextCallback::None),
+            }
         }
-        _ => return Err(Fallback("create_success context callback")),
+        (Some(kind), Some(cid)) => (Some((kind.to_string(), cid)), ContextCallback::None),
+        _ => (None, ContextCallback::None),
     };
 
     if !exempt {
-        if let Some((ref ct, cid)) = quota_ctx {
-            let site_admin = canvas_db::accounts::special(pool, "site_admin")
-                .await?
-                .map(|a| a.id);
-            let (quota, used) = fdb::get_quota(pool, ct, cid, site_admin).await?;
-            if quota < used.saturating_add(att.size.unwrap_or(0)) {
-                return Ok(CompleteUploadStep::Response(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "message": "file size exceeds quota limits" }),
-                ))));
+        let (quota, used) = match quota_ctx {
+            Some((ct, cid)) => {
+                let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+                fdb::get_quota(pool, &ct, cid, site_admin).await?
             }
+            None => (0, 0),
+        };
+        if quota < used.saturating_add(att.size.unwrap_or(0)) {
+            return Ok(CompleteUploadStep::Response(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "file size exceeds quota limits" }),
+            ))));
         }
     }
 
     let att = fdb::mark_attachment_available(pool, att.id, now).await?;
+    if let (Some(kind), Some(id)) = (att.context_type.as_deref(), att.context_id) {
+        fdb::touch_context(pool, kind, id, now).await.map_err(Fallback::after_write)?;
+        if kind != "SisBatch" && att.encoding.is_none() && att.content_type.as_deref().is_some_and(|s| s.contains("text")) {
+            let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+            let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+            enqueue_infer_encoding(&mut conn, att.id, shard, now).await?;
+        }
+    }
     let on_dup_mode = on_dup.unwrap_or("overwrite");
     let att = handle_duplicates(pool, &att, on_dup_mode, None, now).await?;
     Ok(CompleteUploadStep::Ready { att, callback, now })
