@@ -4,13 +4,13 @@ You port one route group from Rails to Rust. Rust sits in front of Rails: a rout
 
 ## Read first
 - `rust/docs/architecture.md`, `route-groups.md` (your group's row and "What each group owns"), `route-actions.tsv` (your actions), `policy.md`, `test-mode-contract.md`.
-- The crates: `core`, `db`, `flags`, `policy`, `web` (`api/`, `conditional.rs`, `ctx.rs`, `page/`, `routes/feature_flags.rs` is a worked example of a ported group and its fallbacks).
+- The crates: `core`, `db`, `flags`, `policy`, and the web crates (see "Where the web code lives"): `web-core` (`api/`, `conditional.rs`, `ctx.rs`, `page/`), the area crates (`web-auth`'s `routes/feature_flags.rs` is a worked example of a ported group and its fallbacks).
 
 ## What you port
 Every action in your group that the check suite hits (`route-actions.tsv`). Behavior must match Rails for every input the check suite sends: status, headers the frontend or specs read, JSON shape and values, HTML via `page/`. For an input you can't model yet, hand the request to Rails the way `api::serve` does, with a named reason. Never guess. Writes are in scope; port their side effects (rows, jobs, audit records) as Rails does them.
 
 ## Files you own
-- `crates/web/src/routes/<group>.rs` (already wired into the route table; add your routes in its `routes()`), and any `crates/web/src/routes/<group>/` submodules.
+- `crates/web-<crate>/src/routes/<group>.rs` (already wired into the route table; add your routes in its `routes()`), and any `crates/web-<crate>/src/routes/<group>/` submodules. `rust/scripts/split-web/groups.txt` names the crate of each group.
 - New db files `crates/db/src/<group>_*.rs` or new table files no one else has. New policy model files `crates/policy/src/<model>.rs` per `policy.md`. New templates under `crates/web/templates/<group>/`.
 - A `mod` line in a shared module list (`lib.rs`, `mod.rs`) or a workspace member in `rust/Cargo.toml`: commit it with `commit-paths.sh` in the same request as the file it points to, like any other shared-file line (a `use` re-export, a dispatch call). The 3-way merge keeps other workers' lines, and the guard build checks the result.
 - If you must change an existing shared function (in `api/`, `ctx.rs`, `page/`, a db file another group added), keep it backwards-compatible, make it a separate small commit containing only that change, and say so in your report.
@@ -19,12 +19,20 @@ Every action in your group that the check suite hits (`route-actions.tsv`). Beha
 - Never use `git stash`: `refs/stash` is shared by every worktree, so a stash or drop in yours changes everyone's.
 - Commit with `COMMIT_BASE=$(git -C <your worktree> rev-parse HEAD) rust/scripts/commit-paths.sh <message-file> <paths>...` (paths under `rust/` only), after copying those files from your worktree into the shared checkout. `COMMIT_BASE` is the commit your copies are based on. Where HEAD changed one of your paths since that base, your change is 3-way merged onto HEAD; on a conflict the commit is refused, and you rebase your worktree and copy again. Without it, a whole-file copy from an older base silently reverted other workers' commits twice in wave 12. Queued commits land in batches, each batch checked by `rust/scripts/commit-guard.sh` (it must compile and the route table must not collide). Never `git add` or `git commit` in the shared checkout: the shared index goes stale and a plain commit can revert another worker's work. Messages under 60 chars per line, ending with `refs none` and `flag=none` lines. Commit the files your change depends on together. A refusal exits 1, but the agent shell runs a multi-line command to the end even under `set -e` (wave 18 read a refused request as landed because a later `git log` exited 0): run each `commit-paths.sh` call as its own command, and confirm the commit with `git log` on `rust-port`.
 
+## Where the web code lives
+canvas-web was one 590k-line crate; wave 26 split it (`rust/docs/groups/w26-split-web.md`) so an edit rebuilds only its own crate:
+- `crates/web-<crate>/src/routes/<group>/`: each route group lives in one area crate (`rust/scripts/split-web/groups.txt`). Area crates depend on `canvas-web-core` only, never on each other, so they build in parallel.
+- `crates/web-core/src/`: everything outside `routes/` (`api/`, `page/`, `ctx.rs`, `session.rs`, ...), plus the route items that more than one area crate uses, at their old module paths. A route module with such items has two halves: `crates/web-core/src/routes/<group>/x.rs` holds the shared items (all `pub`), and the area crate's `x.rs` starts with `pub use canvas_web_core::routes::<group>::x::*;`, so `crate::routes::...` and `super::` paths work the same in both crates.
+- `crates/web/` (`canvas-web`): `app()` and the route table (`src/routes/mod.rs`); `templates/` and `tests/` stay there.
+- To call another group's item from your group, move that item (and whatever it uses that isn't already there) into its module's core half and make it `pub`. An area crate can't name another area crate. Edits to `web-core` rebuild every area crate, so keep it to shared code.
+- For edit feedback, `cargo check -p canvas-web-<crate>` (through `cargo-slot.sh`, same target dir and profile); gates still build `-p canvas-server`.
+
 ## Never end your turn to wait
 If you need to wait for a build, a spec run, a job or another worker, run one blocking shell command that waits (a `for` loop with `sleep` that checks the condition, or the run itself in the foreground). Ending your turn ends your task. Reply only when your report is committed or you have a named blocker.
 If the shared checkout doesn't build because of someone else's file, build from a private `git worktree add /scratch/wt/<name> HEAD` instead of waiting. New crates go into `rust/Cargo.toml` through `commit-paths.sh`, in the same request as the crate.
 
 ## Before every gate
-- Run `CARGO_PROFILE_DEV_DEBUG=0 cargo test -p canvas-web --lib table_tests` (no debug info: ~5x faster to build). It fails if your routes collide with another group's (same path registered twice). Never register a path another group already owns; grep `crates/web/src/routes` first.
+- Run `CARGO_PROFILE_DEV_DEBUG=0 cargo test -p canvas-web --lib table_tests` (no debug info: ~5x faster to build). It fails if your routes collide with another group's (same path registered twice). Never register a path another group already owns; grep `crates/web*/src/routes` first.
 - Your final gates run on a build of current HEAD plus your own commits, with every group's routes in it. A private worktree pinned to an older commit is fine while you work, but rebase it onto HEAD before the final gates, and confirm the Rust server answers `/health_check` before trusting a result.
 - A parity diff that only differs in the order of a list Rails builds without ORDER BY is not a pass by luck: normalize that one field in the diff and say so in the report.
 
