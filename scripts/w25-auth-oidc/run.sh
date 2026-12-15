@@ -51,7 +51,7 @@ if [[ -n "${AUTH_NET:-}" ]]; then
     docker network connect "$AUTH_NET" "$c" 2>/dev/null || docker network inspect "$AUTH_NET" --format '{{json .Containers}}' | grep -q "$c"
   done
 fi
-ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$1" | grep -v '^198\.18\.' | head -1; }
+ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$1" | grep -v '^198\.1[89]\.' | head -1; }
 if [[ -n "${EXTRA_SEED:-}" ]]; then
   sed "/^# EXTRA_SEED/r $d/$EXTRA_SEED" "$d/${2:-seed.rb}" > "$seed_file"
 else

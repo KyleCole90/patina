@@ -105,6 +105,7 @@ end
 def named(name_id) = base_response(name_id:)
 
 d = base_response; sign!(assertion(d)); put("assertion_signed", d)
+d = base_response; sign!(assertion(d)); sign!(d.root); put("both_signed", d)
 d = base_response; sign!(d.root); put("response_signed", d)
 d = base_response; sign!(assertion(d)); encrypt!(d); put("encrypted", d)
 d = base_response; encrypt!(d); sign!(d.root); put("encrypted_response_signed", d)

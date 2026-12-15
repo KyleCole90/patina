@@ -4,7 +4,7 @@ case's `pre` steps run first on the same server, carrying cookies."""
 import json, os
 from dataclasses import dataclass, field
 
-FX = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures.json")))
+FX = json.load(open(os.getenv("SAML_FIXTURES", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures.json"))))
 
 
 @dataclass
@@ -108,3 +108,16 @@ def w26_saml(s):
 
 
 SETS["w26_saml"] = w26_saml
+
+
+def w26_debug(s):
+    return [
+        post("debug unsigned response", "assertion_signed"),
+        post("debug both", "both_signed"),
+        post("debug invalid signature", "tampered"),
+        post("debug unknown user", "unknown_user"),
+        Case("debug logout", "/login/saml/logout?" + FX["q_lresp_ok"], write=True),
+    ]
+
+
+SETS["w26_debug"] = w26_debug

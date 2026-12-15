@@ -360,21 +360,41 @@ for idx in read_idxs:
     ok += same
 
 # Run write cases, restoring the seeded DB snapshot before each side (fast & identical IDs/UUIDs).
+def debug(s, read=False):
+    if caseset != "w26_debug":
+        return {}
+    prefix = f"auth_provider_debugging/{s['debug_gid']}/"
+
+    def redis(*args):
+        return subprocess.check_output(["docker", "exec", gate_db.REDIS, "redis-cli", "-n", _redis_db(), "--raw", *args], text=True)[:-1]
+
+    if read:
+        return {k: redis("GET", k) for k in redis("KEYS", prefix + "*").splitlines()}
+    redis("MSET", prefix + "debugging", "started", prefix + "request_id", "_req1", prefix + "logout_request_id", "_out1")
+
+
 for idx in write_idxs:
     total += 1
     c = initial_cases[idx]
     sql = c.rows(s) if callable(c.rows) else c.rows
     restore_db(snap)
+    debug(s)
     ra = send(RAILS, s, c); da = rows(sql); fa = dump_tables()
+    debug_a = debug(s, True)
     if os.environ.get("RAILS_CHANGES"):
         print(f"== Rails changes for {c.name}:", flush=True)
         for p in full_diff(dump_tables(snap), fa):
             print("   " + p.replace("rails", "before").replace("rust", "after")[:3000], flush=True)
     restore_db(snap)
+    debug(s)
     rb = send(RUST, s, c); db = rows(sql); fb = dump_tables()
+    debug_b = debug(s, True)
     if os.environ.get("DUMP"):
         open(f"{os.environ['DUMP']}.{idx}.rails", "w").write(json.dumps(ra[1], indent=1) + "\n" + ra[2]); open(f"{os.environ['DUMP']}.{idx}.rust", "w").write(json.dumps(rb[1], indent=1) + "\n" + rb[2])
     same = compare(c.name, ra, rb)
+    if debug_a != debug_b:
+        print("   Debug differences", [k for k in debug_a.keys() | debug_b.keys() if debug_a.get(k) != debug_b.get(k)])
+        same = False
     for p in full_diff(fa, fb):
         print("   " + p[:1500], flush=True)
         same = False

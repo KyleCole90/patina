@@ -30,7 +30,7 @@ def seed():
         ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}", RAILS_C],
         text=True,
     ).strip()
-    ip = next(a for a in ip.split() if not a.startswith("198.18."))
+    ip = next(a for a in ip.split() if not a.startswith(("198.18.", "198.19.")))
     RAILS = f"http://{ip}:3000"
     if same:
         RUST = RAILS
@@ -62,7 +62,7 @@ def redis_setup(s, c):
         redis(*cmd)
 
 # keys this area writes; values mask random tokens (nonces, states, JWTs)
-REDIS_KEYS = ["auth_provider_debugging*", "oidc_*", "service:timeouts:*"]
+REDIS_KEYS = ["auth_provider_refresh_*", "auth_provider_debugging*", "oidc_*", "service:timeouts:*"]
 
 def redis_dump():
     out = {}

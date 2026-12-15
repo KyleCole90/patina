@@ -309,3 +309,58 @@ def credentials(s):
 
 
 SETS["credentials"] = credentials
+
+
+def metadata(s):
+    import hashlib
+    from metadata import BASE, XML
+
+    url = f"/api/v1/accounts/{s['root']}/authentication_providers"
+    refresh = f"/accounts/{s['root']}/authentication_providers/{s['old']}/refresh_metadata"
+    uri = BASE + "/saml"
+    etag = "auth_provider_refresh_" + hashlib.md5(uri.encode()).hexdigest() + "_etag"
+
+    def create(name, kind="saml", token="meta", **kw):
+        return Case(name, url, token=token, accept=JSON, method="POST", form=dict(auth_type=kind, **kw), write=True)
+
+    return [
+        create("remote SAML", metadata_uri=uri),
+        create("manual SAML", metadata=XML),
+        create("invalid SAML", metadata_uri=BASE + "/bad"),
+        create("missing SAML", metadata_uri=BASE + "/missing"),
+        create("discovery", "openid_connect", client_id="test", discovery_url=BASE + "/discovery"),
+        create("bad discovery", "openid_connect", client_id="test", discovery_url=BASE + "/bad"),
+        create("remote JWKS", "openid_connect", client_id="test", jwks_uri=BASE + "/jwks"),
+        create("JWKS missing", "openid_connect", client_id="test", jwks_uri=BASE + "/missing"),
+        Case("update SAML", url + "/" + str(s["old"]), token="meta", accept=JSON, method="PUT",
+             form=dict(idp_entity_id="new", metadata_uri=uri), write=True),
+        Case("refresh", refresh + ".json", who="meta", accept=JSON, write=True),
+        Case("refresh unchanged", refresh + ".json", who="meta", accept=JSON, write=True, redis=[["SET", etag, '"same"']]),
+        Case("refresh web", refresh, who="meta", write=True),
+        Case("unauthorized", refresh, who="user", accept=JSON, write=True),
+        Case("logged out", refresh, accept=JSON, write=True),
+        create("logged out create", token=None, metadata_uri=uri),
+    ]
+
+
+SETS["metadata"] = metadata
+
+
+def oauth_providers(s):
+    from oauth_fake import jwt
+
+    def cb(provider, scenario):
+        def callback_path(s, body):
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(re.search(r"^Location: (\S+)", body, re.M).group(1)).query))
+            nonce = q.get("nonce", "")
+            args = dict(code=scenario + "~" + nonce, state=q["state"])
+            if provider == "apple":
+                args["id_token"] = jwt("apple", nonce, scenario)
+            return "/login/" + ("clever" if provider == "clever" else "oauth2") + "/callback?" + urllib.parse.urlencode(args)
+        return Case(provider + " " + scenario, callback_path, root="sso", write=True, pre=[Case("begin", "/login/" + provider, root="sso")])
+
+    providers = ["microsoft", "google", "clever", "facebook", "github", "linkedin", "apple"]
+    return [Case("new " + p, "/login/" + p, root="sso", write=True) for p in providers] + [cb(p, "ok") for p in providers] + [cb(p, "wrong") for p in ("microsoft", "google", "apple")] + [cb("github", "reject")]
+
+
+SETS["oauth_providers"] = oauth_providers
