@@ -240,7 +240,7 @@ impl From<CtxError> for Fallback {
     fn from(e: CtxError) -> Fallback {
         match e {
             CtxError::Db(error) => raised::db_err(error),
-            CtxError::Unauthorized { .. } | CtxError::ScopeRefused { .. } => Self::UNAUTHORIZED,
+            CtxError::Unauthorized { .. } | CtxError::ScopeRefused { .. } | CtxError::WebToken(_) => Self::UNAUTHORIZED,
             CtxError::VoidedSession => Self::LOGIN_REQUIRED,
             CtxError::Unsupported(what) => Self(what),
         }

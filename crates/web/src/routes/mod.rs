@@ -19,6 +19,7 @@ mod enrollments;
 mod eportfolios;
 mod feature_flags;
 mod files;
+pub(crate) use files::kaltura_config;
 mod grading_config;
 mod graphql;
 pub(crate) mod groups_collab;

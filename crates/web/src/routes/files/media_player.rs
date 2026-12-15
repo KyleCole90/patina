@@ -48,9 +48,6 @@ async fn action(
     raw_id: String,
     kind: Kind,
 ) -> Result<Response, Fallback> {
-    if kind == Kind::Iframe {
-        super::media_objects::check_media_token(&req.params)?;
-    }
     let id = parse_numeric_id(&raw_id)?;
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };

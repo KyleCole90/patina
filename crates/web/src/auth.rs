@@ -88,6 +88,18 @@ impl Request<'_> {
             .filter(|v| !v.is_empty())
     }
 
+    /// `token_auth_allowed?` on FilePreviews, MediaObjects and MediaTracks.
+    pub(crate) fn media_token_allowed(&self) -> bool {
+        if !matches!(self.method, "GET" | "HEAD") {
+            return false;
+        }
+        matches!(self.path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice(),
+            ["courses" | "users", _, "files", _, "file_preview"]
+            | ["media_objects_iframe"] | ["media_objects_iframe" | "media_attachments_iframe", _]
+            | ["media_objects" | "media_attachments", _, "redirect"]
+            | ["media_objects" | "media_attachments", _, "media_tracks", _])
+    }
+
     /// `AuthenticationMethods.access_token`.
     fn access_token(&self) -> Option<String> {
         match self.authorization.and_then(|a| a.split_once(' ')) {
@@ -117,7 +129,7 @@ pub async fn load_user(
     let session_token = !req.api
         && ((req.method == "GET" && req.path == "/login/session_token")
             || (req.method == "DELETE" && req.path == "/login/oauth2/token"));
-    let mut login = match req.access_token().filter(|_| req.api || session_token) {
+    let mut login = match req.access_token().filter(|_| req.api || session_token || req.media_token_allowed()) {
         Some(tok) if session_token => match token_login(app, pool, clock, root, &tok, req).await {
             Ok(l) => Some(l),
             // `AccessTokenError` outside the API
@@ -127,6 +139,9 @@ pub async fn load_user(
             Some(l) => Some(l),
             None => match services_jwt_login(app, pool, clock, root, &tok, req.rcs_host).await? {
                 Some(l) => Some(l),
+                None if !req.api && !file_api_tokens_enabled(app, root.id).await? => {
+                    session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym, req.allow_voided).await?
+                }
                 None => Some(token_login(app, pool, clock, root, &tok, req).await?),
             },
         },
@@ -499,6 +514,20 @@ async fn works_for_account(pool: &PgPool, p: &Pseudonym, root: &Account) -> Resu
     }
     let site_admin = accounts::special(pool, "site_admin").await?.map(|a| a.id);
     Ok(site_admin == Some(p.account_id) && site_admin != Some(root.id))
+}
+
+async fn file_api_tokens_enabled(app: &App, root_id: i64) -> Result<bool, CtxError> {
+    let pool = app.db.default_pool();
+    let Some(site) = accounts::special(pool, "site_admin").await? else { return Ok(false) };
+    let env = FlagEnv {
+        pool,
+        registry: &app.flags,
+        site_admin_id: Some(site.id),
+        domain_root_account_id: Some(root_id),
+        local: app.test_mode,
+    };
+    let target = Target::account(&env, site.id).await.map_err(eval_to_ctx)?;
+    env.feature_enabled(&target, "enable_file_access_with_api_tokens").await.map_err(eval_to_ctx)
 }
 
 fn eval_to_ctx(e: EvalError) -> CtxError {

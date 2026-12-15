@@ -374,6 +374,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // `@context` is the page's. `set_page_view`'s page view: its id and update
     // url go in the page, and `users#user_dashboard` turns page views
     // off for pingdom after generating one.
+    let media_context = page.context.as_ref().map(|c| c.asset_string.as_str()).or(page.context_asset.as_deref());
+    let mut media_settings = None;
+    if (media_context.is_some_and(|c| c.starts_with("course_") || c.starts_with("group_"))
+        || req.path.ends_with("/file_preview") || req.path.starts_with("/conversations"))
+        && let Some(config) = crate::routes::kaltura_config(pool).await?
+    {
+        media_settings = Some(Value::Object(config.public_settings()?));
+    }
     let page_views_enabled = canvas_db::page_views::config(pool).await?.enabled;
     if let (Some(slot), Some(asset)) = (&req.ctx.page_view, &page.context_asset) {
         slot.set_context_asset(asset);
@@ -923,6 +931,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 inst => Tpl::from_safe_string(json_for_html(&{
                     let mut inst = serde_json::Map::new();
                     inst.insert("environment".into(), json!(if req.ctx.app.test_mode { "test" } else { "production" }));
+                    if let Some(settings) = media_settings {
+                        inst.insert("allowMediaComments".into(), json!(true));
+                        inst.insert("kalturaSettings".into(), settings);
+                    }
                     // `global_inst_object` keeps only truthy values
                     if shell.google_previews_disabled {
                         inst.insert("disableGooglePreviews".into(), json!(true));

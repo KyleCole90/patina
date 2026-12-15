@@ -187,6 +187,20 @@ impl Client {
         Ok(media.and_then(|m| m.attribute("url")).map(str::to_string))
     }
 
+    pub(super) async fn create_caption_asset(&self, entry: &str, locale: &str) -> Result<Option<Node>, Fallback> {
+        let result = self.get_request("captionAsset", "add", &[
+            ("ks", self.ks.clone()), ("entryId", Some(entry.into())), ("captionAsset[languageCode]", Some(locale.into())),
+        ]).await?;
+        Ok(result.map(|xml| node_to_hash(&xml)))
+    }
+
+    pub(super) async fn caption_asset_contents(&self, id: &str) -> Result<Option<String>, Fallback> {
+        let result = self.get_request("captionAsset", "serve", &[
+            ("ks", self.ks.clone()), ("captionAssetId", Some(id.into())),
+        ]).await?;
+        Ok(result.map(|xml| crate::routes::modules::cgi_unescape_html(content(&xml).trim())))
+    }
+
     /// `captionAsset list`.
     pub(crate) async fn caption_assets(&self, entry_id: &str) -> Result<Option<Vec<Node>>, Fallback> {
         let r = self

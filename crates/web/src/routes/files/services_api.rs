@@ -69,6 +69,32 @@ pub(super) async fn comment_session(State(app): State<AppState>, req: Request) -
     .await
 }
 
+impl super::media_objects::KalturaConfig {
+    /// Public settings shared by inst_env and the upload session.
+    pub(crate) fn public_settings(&self) -> Result<Map<String, Value>, Fallback> {
+        let mut setting = Map::new();
+        for k in [
+            "domain", "resource_domain", "rtmp_domain", "protocol", "partner_id", "subpartner_id", "player_ui_conf",
+            "player_cache_st", "kcw_ui_conf", "upload_ui_conf", "max_file_size_bytes", "do_analytics", "hide_rte_button",
+            "js_uploader",
+        ] {
+            if k == "max_file_size_bytes" {
+                // `ClientV3.config` defaults it to 510 MB unless positive
+                let v = self.json(k)?;
+                let positive = match &v {
+                    Value::Number(n) => n.as_f64().is_some_and(|f| f.trunc() > 0.0),
+                    Value::String(s) => crate::api::paginate::ruby_to_i(s) > 0,
+                    _ => false,
+                };
+                setting.insert(k.into(), if positive { v } else { json!(510 * 1024 * 1024) });
+            } else if self.has_key(k) {
+                setting.insert(k.into(), self.json(k)?);
+            }
+        }
+        Ok(setting)
+    }
+}
+
 /// `start_kaltura_session` with Kaltura configured: a user session for
 /// `"#{user.id}_#{root_account.id}"`, and the upload settings on request.
 async fn session_json(call: &Call, cfg: &super::media_objects::KalturaConfig) -> Result<Response, Fallback> {
@@ -87,29 +113,11 @@ async fn session_json(call: &Call, cfg: &super::media_objects::KalturaConfig) ->
     hash.insert("uid".into(), json!(uid));
     hash.insert("serverTime".into(), json!(call.ctx.clock.now().timestamp()));
     if crate::routes::submissions::value_to_boolean(call.params.get("include_upload_config")) {
-        let mut setting = Map::new();
-        for k in [
-            "domain", "resource_domain", "rtmp_domain", "protocol", "partner_id", "subpartner_id", "player_ui_conf",
-            "player_cache_st", "kcw_ui_conf", "upload_ui_conf", "max_file_size_bytes", "do_analytics", "hide_rte_button",
-            "js_uploader",
-        ] {
-            if k == "max_file_size_bytes" {
-                // `ClientV3.config` defaults it to 510 MB unless positive
-                let v = cfg.json(k)?;
-                let positive = match &v {
-                    Value::Number(n) => n.as_f64().is_some_and(|f| f.trunc() > 0.0),
-                    Value::String(s) => crate::api::paginate::ruby_to_i(s) > 0,
-                    _ => false,
-                };
-                setting.insert(k.into(), if positive { v } else { json!(510 * 1024 * 1024) });
-            } else if cfg.has_key(k) {
-                setting.insert(k.into(), cfg.json(k)?);
-            }
-        }
+        let mut setting = cfg.public_settings()?;
         let protocol = match setting.get("protocol") {
             Some(Value::Null | Value::Bool(false)) | None => call.origin.split("://").next().unwrap_or("http").to_string(),
             Some(Value::String(s)) => s.clone(),
-            Some(_) => return Err(Fallback("Kaltura protocol of another type")),
+            Some(_) => cfg.interp("protocol")?,
         };
         let domain = cfg.interp("domain")?;
         let base = format!("{protocol}://{domain}/index.php/partnerservices2");
@@ -140,9 +148,6 @@ pub(super) async fn rce_config(State(app): State<AppState>, req: Request) -> Res
         )
     };
     api::serve(app, req, move |call| async move {
-        if cdn.is_some() {
-            return Err(Fallback("rce_config CDN host"));
-        }
         if call.ctx.login.is_none() {
             return Ok(call.error(ApiError::Unauthenticated));
         }
@@ -153,7 +158,7 @@ pub(super) async fn rce_config(State(app): State<AppState>, req: Request) -> Res
             login.source = crate::Source::Session;
         }
         let test_host = ctx.test_host.clone();
-        let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host: None, html_format: true };
+        let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host: cdn, html_format: true };
         match build(&req).await? {
             Ok(v) => Ok(enc.render(axum::http::StatusCode::OK, v)),
             Err(e) => Ok(e.render(enc)),
@@ -163,11 +168,6 @@ pub(super) async fn rce_config(State(app): State<AppState>, req: Request) -> Res
 }
 
 async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
-    for p in ["account_id", "group_id", "user_id", "context_type"] {
-        if req.params.has(p) {
-            return Err(Fallback("rce_config non-course context"));
-        }
-    }
     let pool = req.ctx.app.db.default_pool();
     let shell = Shell::load(req).await?;
     let course = match req.params.get("course_id") {
@@ -193,21 +193,52 @@ async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
         },
         _ => json!(false),
     };
-    let rce_context = match &course {
-        Some(c) => RceContext::Course {
+    let mut user_context = None;
+    let (page, rce_context) = if let Some(c) = course {
+        let rce = RceContext::Course {
             account_id: c.course.account_id,
             can_upload_files: c.can("manage_files_add"),
             can_edit_files: c.can("manage_files_edit"),
             read_as_admin: c.can("read_as_admin"),
             files_tab_enabled: c.tab_enabled(page::nav::TAB_FILES),
-        },
-        None => RceContext::None,
-    };
-    let page = match course {
-        Some(c) => c.page(Page::default()),
-        None => Page::default(),
+        };
+        (c.page(Page::default()), rce)
+    } else if let Some(raw) = req.params.get("account_id") {
+        let Some(id) = api::find::account_id(&req.ctx, raw).await? else { return Ok(Err(ApiError::NotFound)) };
+        if !canvas_db::files_store::find_account(pool, id).await?.is_some_and(|a| a.workflow_state != "deleted") {
+            return Ok(Err(ApiError::NotFound));
+        }
+        let account = page::AccountShell::load_or_site_admin(req, &shell, id, COURSE_RIGHTS).await?;
+        let rce = RceContext::Account {
+            account_id: id,
+            can_upload_files: account.can("manage_files_add"),
+            can_edit_files: account.can("manage_files_edit"),
+        };
+        (account.page(Page::default()), rce)
+    } else if let Some(raw) = req.params.get("group_id") {
+        let Some(id) = api::find::group_id(&req.ctx, raw).await? else { return Ok(Err(ApiError::NotFound)) };
+        if !canvas_db::files_store::find_group(pool, id).await?.is_some_and(|g| g.workflow_state != "deleted") {
+            return Ok(Err(ApiError::NotFound));
+        }
+        let group = page::GroupShell::load(req, &shell, id, COURSE_RIGHTS).await?;
+        let rce = group.rce_context();
+        (group.page(Page::default()), rce)
+    } else if let Some(raw) = req.params.get("user_id") {
+        let Some(id) = api::find::user_id(pool, req.ctx.domain_root_account.id, req.ctx.user_id(), raw).await? else {
+            return Ok(Err(ApiError::NotFound));
+        };
+        if !canvas_db::files_store::find_user(pool, id).await?.is_some_and(|u| u.workflow_state != "deleted") {
+            return Ok(Err(ApiError::NotFound));
+        }
+        user_context = Some(id);
+        (Page::default(), RceContext::User)
+    } else {
+        (Page::default(), RceContext::None)
     };
     let mut env: Map<String, Value> = page::json_env(req, &shell, page.context.as_ref()).await?;
+    if let Some(id) = user_context {
+        env.insert("context_asset_string".into(), json!(format!("user_{id}")));
+    }
     insert_rce_js_env(
         &mut env,
         &RceInputs {
@@ -220,6 +251,11 @@ async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
         },
     )
     .await?;
+    // User#set_policy grants both file management rights to the owner.
+    if user_context.is_some() && user_context == req.ctx.user_id() {
+        env.insert("RICH_CONTENT_CAN_UPLOAD_FILES".into(), json!(true));
+        env.insert("RICH_CONTENT_CAN_EDIT_FILES".into(), json!(true));
+    }
     apply_rcs_test_host(req, &shell, page.context.as_ref(), &mut env).await?;
 
     let base_url = format!("{}://{}", req.scheme, shell.default_host);

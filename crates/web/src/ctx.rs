@@ -116,6 +116,8 @@ impl Csrf {
 
 #[derive(Debug)]
 pub enum CtxError {
+    /// `rescue_action_in_public` for invalid credentials outside the API.
+    WebToken(Box<Response>),
     /// A 401 Rails renders as JSON.
     Unauthorized {
         body: serde_json::Value,
@@ -149,6 +151,7 @@ impl From<canvas_db::Error> for CtxError {
 impl IntoResponse for CtxError {
     fn into_response(self) -> Response {
         match self {
+            CtxError::WebToken(res) => *res,
             CtxError::Unauthorized {
                 body,
                 www_authenticate,
@@ -426,7 +429,12 @@ impl Ctx {
             }
             other => other,
         };
+        let mut invalid_media_token = false;
         let login = match login {
+            Err(CtxError::Unauthorized { .. }) if request.media_token_allowed() => {
+                invalid_media_token = true;
+                None
+            }
             Err(CtxError::ScopeRefused { user_id }) => {
                 // `rescue_action_in_public`: a 401 with its `ErrorReport`
                 let rcid = crate::api::error_report::request_context_id();
@@ -579,7 +587,7 @@ impl Ctx {
         }
 
         let activity = parts.extensions.get::<ActivitySlot>().cloned();
-        Ok(Ctx {
+        let ctx = Ctx {
             activity,
             app: app.clone(),
             clock,
@@ -630,7 +638,16 @@ impl Ctx {
             accept_language: parts.headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).map(str::to_string),
             session_cookie: raw_session_cookie.map(str::to_string),
             request_context: rc.cloned(),
-        })
+        };
+        if invalid_media_token {
+            let mut req = crate::page::Req::from_parts(ctx, parts);
+            // write-safety: terminal 401 with no report, never dispatches the action
+            let res = crate::page::error_pages::render_unreported(
+                &mut req, None, &parts.headers, Default::default(), StatusCode::UNAUTHORIZED,
+            ).await.map_err(|f| CtxError::Unsupported(f.0))?;
+            return Err(CtxError::WebToken(Box::new(res)));
+        }
+        Ok(ctx)
     }
 }
 

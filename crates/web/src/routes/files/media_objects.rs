@@ -36,16 +36,6 @@ pub(super) fn wants_json(req: &Request) -> bool {
             .is_some_and(|a| a.contains("application/json"))
 }
 
-/// AuthenticationMethods only reads a token on an API route or on
-/// token_auth_allowed? actions. The latter need the non-API JWT login.
-/// FilesController alone sets @access_verifier from sf_verifier.
-pub(super) fn check_media_token(params: &api::Params) -> Result<(), Fallback> {
-    if params.get("access_token").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("non-API media token authentication"));
-    }
-    Ok(())
-}
-
 /// `MediaObject#viewed!`: schedules `updated_viewed_at_and_retrieve_details`
 /// unless the object was last viewed more than an hour ago. Returns whether
 /// it wrote. `attachment_id` is `current_attachment`, which `load_media_object`
@@ -60,13 +50,19 @@ pub(super) async fn viewed(
     use canvas_jobs::ruby::{self as rj, RubyValue};
     if let Some(raw) = &mo.data {
         let data = api::raised::yaml_json_utc(&api::raised::yaml(raw)?)?;
-        if let Some(at) = data.get("last_viewed_at").filter(|v| !v.is_null()) {
-            let at = at
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .ok_or(Fallback("media viewed! last_viewed_at"))?;
-            if at.naive_utc() <= now - chrono::Duration::hours(1) {
-                return Ok(false);
+        if let Some(at) = data.get("last_viewed_at").filter(|v| !v.is_null() && v.as_bool() != Some(false)) {
+            if let Some(at) = at.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
+                if at.naive_utc() <= now - chrono::Duration::hours(1) {
+                    return Ok(false);
+                }
+            } else {
+                let class = match at {
+                    Value::String(_) => "String",
+                    Value::Number(n) if n.is_i64() => "Integer",
+                    Value::Number(_) => "Float",
+                    _ => return Err(Fallback::raised("NoMethodError", format!("undefined method '>' for {at}"))),
+                };
+                return Err(Fallback::raised("ArgumentError", format!("comparison of {class} with ActiveSupport::TimeWithZone failed")));
             }
         }
     }
@@ -249,7 +245,7 @@ impl KalturaConfig {
             Some(Value::Str(s)) => s.clone(),
             Some(Value::Int(i)) => i.to_string(),
             Some(Value::Bool(b)) => b.to_string(),
-            Some(_) => return Err(Fallback("Kaltura setting of another type")),
+            Some(v) => v.key_to_s().unwrap_or_else(|_| api::raised::ruby_inspect_yaml(v)),
         })
     }
 
@@ -522,7 +518,9 @@ enum IndexScope {
 
 pub(super) async fn user_index(State(app): State<AppState>, req: Request) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| index_action(call, IndexScope::User, None, lang)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    api::serve(app, Request::from_parts(parts, body), move |call| index_action(call, IndexScope::User, None, lang, facts)).await
 }
 
 pub(super) async fn course_index(
@@ -531,7 +529,9 @@ pub(super) async fn course_index(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| index_action(call, IndexScope::Course, Some(course_id), lang)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    api::serve(app, Request::from_parts(parts, body), move |call| index_action(call, IndexScope::Course, Some(course_id), lang, facts)).await
 }
 
 pub(super) async fn group_index(
@@ -540,7 +540,9 @@ pub(super) async fn group_index(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| index_action(call, IndexScope::Group, Some(group_id), lang)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    api::serve(app, Request::from_parts(parts, body), move |call| index_action(call, IndexScope::Group, Some(group_id), lang, facts)).await
 }
 
 async fn index_action(
@@ -548,6 +550,7 @@ async fn index_action(
     scope: IndexScope,
     raw_ctx: Option<String>,
     lang: Option<String>,
+    facts: crate::rescue::RequestFacts,
 ) -> Result<Response, Fallback> {
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -614,6 +617,17 @@ async fn index_action(
                 })
                 .await?;
             if !can_read {
+                // render_unauthorized_action returns its rendered string, so
+                // scope.order raises after the 403 has already been rendered.
+                let key = if ctx_type == "Course" { "course_id" } else { "group_id" };
+                let act = crate::rescue::Action {
+                    controller: "media_objects", action: "index", format_json: true, context: None,
+                    path_params: &[("format", api::error_report::NIL), (key, raw_ctx.as_deref().unwrap_or_default())],
+                };
+                let raised = crate::rescue::Raised {
+                    class: "NoMethodError", message: "undefined method 'order' for an instance of String",
+                };
+                crate::rescue::log_only(&call.ctx, &facts, &act, &raised).await.map_err(Fallback::after_write)?;
                 return Ok(unauthorized(&call));
             }
             let mut ids = Vec::new();
@@ -635,10 +649,18 @@ async fn index_action(
     // `order(sort => dir)` quotes an unknown key as a bare column, and
     // PostgreSQL's error then quotes Rails' own SQL text.
     if sort != "title" && !mdb::media_object_column(pool, sort).await? {
-        if wrote {
-            return Err(Fallback::after_write(format!("unknown media_objects sort column {sort}")));
-        }
-        return Err(Fallback("media_objects index unknown sort column"));
+        let dir = if desc { "DESC" } else { "ASC" };
+        let prefix = r#"SELECT "media_objects".* FROM "media_objects" WHERE ("media_objects"."media_id" = $1 OR "media_objects"."old_media_id" = $2 AND "media_objects"."old_media_id" IS NOT NULL) ORDER BY "#;
+        let quoted = sort.replace('"', "\"\"");
+        let sql = format!("{prefix}\"{quoted}\" {dir} LIMIT $3 OFFSET $4");
+        let message = super::super::users::pg_error::libpq_message(
+            "ERROR", &format!("column \"{sort}\" does not exist"), &sql, Some(prefix.len() + 1),
+        );
+        let error = crate::after_write::RubyError {
+            class: "ActiveRecord::StatementInvalid",
+            message: format!("PG::UndefinedColumn: {message} caused by {message}"),
+        };
+        return Err(if wrote { Fallback::after_write(error) } else { api::raised::before_write(error) });
     }
     let all = mdb::list_media_objects_by_media_ids(pool, &media_ids, search, sort, desc).await?;
     let Some(page) = ApiPage::from_params(&call.params, all.len()) else {
@@ -761,11 +783,8 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
         .map(|s| truncate_text(s, 255));
 
     let existing = mdb::find_or_check_existing_media_object(pool, media_id, media_type, ctx_type, ctx_id).await?;
-    if existing.as_ref().is_some_and(|m| m.attachment_id.is_none())
-        || (existing.is_none() && canvas_db::media_services_rows::media_object_exists(pool, media_id).await?)
-    {
-        return Err(Fallback("media_objects create duplicate media_id"));
-    }
+    let duplicate = existing.as_ref().is_some_and(|m| m.attachment_id.is_none())
+        || (existing.is_none() && canvas_db::media_services_rows::media_object_exists(pool, media_id).await?);
 
     let root_id = call.ctx.domain_root_account.id;
     let env = crate::routes::graphql::flag_env(&call).await?;
@@ -806,6 +825,21 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
         viewer_restrictions: &restrictions_json,
         now,
     };
+    // An existing attachment with the same entry id prevents create_attachment.
+    // Rails still saves the object, then media_attachment_iframe_url(nil) raises.
+    if duplicate {
+        if let Some(mo) = &existing {
+            mdb::save_context_media_object(pool, mo.id, &attrs).await.map_err(Fallback::after_write)?;
+        } else {
+            let mut conn = pool.acquire().await?;
+            let id = mdb::insert_media_object(&mut conn, &attrs, None).await.map_err(Fallback::after_write)?;
+            enqueue_details(&mut conn, id, shard, now, None).await.map_err(Fallback::after_write)?;
+        }
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "ActionController::UrlGenerationError",
+            message: r#"No route matches {action: "iframe_media_player", attachment_id: nil, controller: "media_objects"}, missing required keys: [:attachment_id]"#.into(),
+        }));
+    }
     let (id, attachment_id, updated_at) = if let Some(mo) = &existing {
         let saved = mdb::save_context_media_object(pool, mo.id, &attrs).await?;
         (mo.id, mo.attachment_id.expect("checked above"), saved.unwrap_or(mo.updated_at))
@@ -814,17 +848,8 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
         // the attachment's `touch_context`
         fdb::touch_context(pool, ctx_type, ctx_id, now).await.map_err(Fallback::after_write)?;
         // Only after_create schedules retrieve_details_later.
-        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-            canvas_jobs::ruby::PerformableMethod::on_record("MediaObject", id, "retrieve_details_ensure_codecs")
-                .sender(canvas_jobs::ruby::Sender::SelfObject),
-        );
-        let opts = canvas_jobs::ruby::RubyOptions {
-            max_attempts: 1,
-            shard_id: shard,
-            ..canvas_jobs::ruby::RubyOptions::default()
-        };
         let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
-        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        enqueue_details(&mut conn, id, shard, now, None).await.map_err(Fallback::after_write)?;
         (id, attachment_id, now)
     };
     if user_entered_title.is_some() {
@@ -1030,15 +1055,53 @@ async fn serve_media_view(
     .await
 }
 
+async fn enqueue_details(
+    conn: &mut canvas_db::PgConnection,
+    id: i64,
+    shard_id: Option<i64>,
+    now: chrono::NaiveDateTime,
+    entry: Option<&str>,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby as rj;
+    let (method, sender) = match entry {
+        Some(_) => ("retrieve_details", rj::Sender::Other),
+        None => ("retrieve_details_ensure_codecs", rj::Sender::SelfObject),
+    };
+    let job = rj::RubyJob::PerformableMethod(rj::PerformableMethod::on_record("MediaObject", id, method).sender(sender));
+    let opts = rj::RubyOptions {
+        shard_id,
+        singleton: entry.map(|mid| format!("retrieve_media_details:{mid}")),
+        ..Default::default()
+    };
+    rj::enqueue(conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(())
+}
+
+async fn discover(ctx: &crate::ctx::Ctx, cfg: &KalturaConfig, mid: &str) -> Result<MediaObjectRow, Fallback> {
+    use super::kaltura::{Client, SessionType, get};
+    let mut client = Client::new(ctx, cfg)?;
+    client.start_session(SessionType::Admin, None).await?;
+    let pool = ctx.app.db.default_pool();
+    if client.media_get(mid).await?.as_ref().and_then(|info| get(info, "id")).is_none()
+        || mdb::find_media_object_by_media_id(pool, mid).await?.is_some()
+    {
+        return Err(Fallback::not_found_at(Default::default()));
+    }
+    let now = ctx.clock.now_naive();
+    let shard = canvas_jobs::ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?);
+    let mo = mdb::create_discovered_media_object(pool, mid, now).await.map_err(Fallback::after_write)?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+    enqueue_details(&mut conn, mo.id, shard, now, None).await.map_err(Fallback::after_write)?;
+    enqueue_details(&mut conn, mo.id, shard, now, Some(mid)).await.map_err(Fallback::after_write)?;
+    Ok(mo)
+}
+
 async fn media_view_json_action(
     call: Call,
     facts: RequestFacts,
     media_object_id: Option<String>,
     kind: MediaViewKind,
 ) -> Result<Response, Fallback> {
-    if kind == MediaViewKind::Iframe {
-        check_media_token(&call.params)?;
-    }
     let pool = call.ctx.app.db.default_pool();
     let mid: Option<String> = media_object_id
         .or_else(|| call.params.get("media_object_id").map(str::to_string));
@@ -1051,16 +1114,17 @@ async fn media_view_json_action(
     }
     // Found or not, Rails reaches `CanvasKaltura::ClientV3.new` (via `media_sources`
     // or `MediaObject.create_if_id_exists`), which raises without a Kaltura config.
-    if kaltura_configured(pool).await? {
-        let Some(mo) = mo else {
-            return Err(Fallback("media view creating a media object from Kaltura"));
+    if let Some(cfg) = kaltura_config(pool).await? {
+        let mo = match mo {
+            Some(mo) => mo,
+            None => discover(&call.ctx, &cfg, mid.as_deref().unwrap_or_default()).await?,
         };
-        if kind != MediaViewKind::Info {
-            return Err(Fallback("media player page as JSON"));
-        }
         let wrote = viewed(pool, &mo, None, call.ctx.clock.now_naive()).await?;
         let body = media_object_api_json(&call, &mo, &[]).await;
         let body = if wrote { body.map_err(|f| if f.0 == Fallback::RAISED.0 { f } else { Fallback::after_write(f.0) })? } else { body? };
+        if kind != MediaViewKind::Info {
+            return Ok(axum::response::Html("<div id='player_container'>Loading...</div>").into_response());
+        }
         return Ok(call.json(body));
     }
     // `load_media_object_from_service`'s `viewed!`, before the permission check
@@ -1088,9 +1152,6 @@ async fn media_view_action(
     media_object_id: Option<String>,
     kind: MediaViewKind,
 ) -> Result<Response, Fallback> {
-    if kind == MediaViewKind::Iframe {
-        check_media_token(&req.params)?;
-    }
     let pool = req.ctx.app.db.default_pool();
     let mid: Option<String> = media_object_id
         .or_else(|| req.params.get("media_object_id").map(str::to_string));
@@ -1099,9 +1160,10 @@ async fn media_view_action(
         _ => None,
     };
     let has_mid = mid.as_deref().is_some_and(|m| !m.is_empty());
-    if (mo.is_some() || has_mid) && kaltura_configured(pool).await? {
-        let Some(mo) = mo else {
-            return Err(Fallback("media view creating a media object from Kaltura"));
+    if (mo.is_some() || has_mid) && let Some(cfg) = kaltura_config(pool).await? {
+        let mo = match mo {
+            Some(mo) => mo,
+            None => discover(&req.ctx, &cfg, mid.as_deref().unwrap_or_default()).await?,
         };
         return kaltura_media_view(req, &mo, kind).await;
     }
@@ -1306,6 +1368,30 @@ async fn serve_redirect(
     bust_cache(res, bust)
 }
 
+async fn authenticated_redirect(
+    call: &Call,
+    config: &KalturaConfig,
+    mo: Option<&MediaObjectRow>,
+) -> Result<Response, Fallback> {
+    use super::kaltura::{Client, get};
+    let mo = mo.ok_or_else(|| Fallback::nil_method("media_sources"))?;
+    let sources = Client::new(&call.ctx, config)?.media_sources(Some(&mo.media_id)).await?;
+    let bitrate = call.params.get("bitrate").unwrap_or_default();
+    let source = sources.iter().find(|s| get(s, "bitrate").unwrap_or_default() == bitrate)
+        .or_else(|| sources.iter().min_by_key(|s| get(s, "bitrate").map(api::paginate::ruby_to_i)))
+        .ok_or_else(|| Fallback::nil_method("[]"))?;
+    let url = get(source, "url").unwrap_or_default();
+    let (status, body) = match crate::canvas_http::media_location(url, call.ctx.app.test_mode).await {
+        Ok((200..=299, location)) => return Ok(crate::redirect::found(&location)),
+        Ok((status, _)) => (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            "CanvasHttp::InvalidResponseCodeError".to_owned()),
+        Err(e) => (StatusCode::BAD_REQUEST, crate::canvas_http::ruby_error(&e, url).1),
+    };
+    let mut res = (status, body).into_response();
+    super::w16_b2::apply_cache_buster(&mut res, false);
+    Ok(res)
+}
+
 async fn redirect_action(
     call: Call,
     media_object_id: Option<String>,
@@ -1313,7 +1399,6 @@ async fn redirect_action(
     headers: HeaderMap,
     json_req: bool,
 ) -> Result<Response, Fallback> {
-    check_media_token(&call.params)?;
     let pool = call.ctx.app.db.default_pool();
     let (mo, current_attachment) = if let Some(ref raw_att) = attachment_id {
         let att_id = parse_numeric_id(raw_att)?;
@@ -1343,8 +1428,10 @@ async fn redirect_action(
         Some(config) => {
             let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
             if perm.ask(|p| p.feature_enabled(p.site_admin(), "authenticated_iframe_content")).await? {
-                // the media source's URL, fetched to follow its redirect
-                return Err(Fallback("media redirect under authenticated_iframe_content"));
+                if let Some(mo) = &mo {
+                    viewed(pool, mo, current_attachment, call.ctx.clock.now_naive()).await?;
+                }
+                return authenticated_redirect(&call, config, mo.as_ref()).await.map_err(Fallback::after_write);
             }
             // `CanvasKaltura::ClientV3#assetSwfUrl(params[:id])`: the route has no `:id`
             Some(format!(
@@ -1502,6 +1589,8 @@ async fn immersive_view_action(
         Ok(v) => v,
         Err(res) => {
             if json_req {
+                let mut res = res;
+                res.headers_mut().remove(header::WWW_AUTHENTICATE);
                 return Ok(res);
             }
             if req.ctx.login.is_none() {
@@ -1564,9 +1653,6 @@ async fn immersive_view_action(
         h.remove("pragma");
         return Ok(res);
     }
-    if json_req {
-        return Err(Fallback("immersive_view page as JSON"));
-    }
     let Some(mo) = mo else { unreachable!("rolling transcripts need a media object") };
     req.ctx.localized = true;
     let shell = if req.ctx.login.is_none() { Shell::load_anonymous(&req).await? } else { Shell::load(&req).await? };
@@ -1578,6 +1664,9 @@ async fn immersive_view_action(
     let can_update = check_attachment_access(pool, &mut perm, &att, viewer, None, None, "update", domain_root, now).await?;
     drop(perm);
     let body = media_attachment_api_json(&call, &att, Some(&mo), can_update, true).await?;
+    if json_req {
+        return Ok(axum::response::Html(r#"<div id="immersive_view_container"></div>"#).into_response());
+    }
     let mut p = Page {
         deferred_js_bundles: vec!["media_immersive_view"],
         body_classes: vec!["immersive-media-view", "content-only"],

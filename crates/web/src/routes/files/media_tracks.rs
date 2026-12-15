@@ -16,7 +16,7 @@ use canvas_policy::ids::AccountId;
 use serde_json::{Map, Value, json};
 
 use super::media_objects::{
-    bust_cache, cache_buster, check_attachment_media_perm, check_media_token, media_object_api_json,
+    bust_cache, cache_buster, check_attachment_media_perm, media_object_api_json,
     media_object_grants_captions, params_str_list, wants_json,
 };
 use super::{FilePerm, check_attachment_access, parse_numeric_id, viewer_id};
@@ -293,23 +293,16 @@ pub(super) async fn show_by_attachment(
 
 async fn serve_show(app: AppState, req: Request, target: MediaTarget, raw_id: String) -> Response {
     let json_req = wants_json(&req);
-    let if_none_match = req.headers().contains_key(header::IF_NONE_MATCH);
     let bust = cache_buster(&req);
-    bust_cache(api::serve(app, req, move |call| show_action(call, target, raw_id, if_none_match, json_req)).await, bust)
+    bust_cache(api::serve(app, req, move |call| show_action(call, target, raw_id, json_req)).await, bust)
 }
 
 async fn show_action(
     call: Call,
     target: MediaTarget,
     raw_id: String,
-    if_none_match: bool,
     json_req: bool,
 ) -> Result<Response, Fallback> {
-    check_media_token(&call.params)?;
-    // `stale?(etag: @media_track)`: Rails' record ETag, which Rust doesn't compute
-    if if_none_match {
-        return Err(Fallback("media_tracks show If-None-Match"));
-    }
     let track_id = parse_numeric_id(&raw_id)?;
     let (att, mo) = match load_and_check(&call, &target, "download").await? {
         Ok(v) => v,
@@ -345,6 +338,11 @@ async fn show_action(
     let mut res = (StatusCode::OK, body).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    // `stale?(etag: @media_track)`: the middleware compares the weak
+    // validator against If-None-Match after authorization and validation.
+    let key = format!("media_tracks/{}-{}", track.id, track.updated_at.format("%Y%m%d%H%M%S%6f"));
+    let digest = crate::file_store::md5_hex(key.as_bytes());
+    h.insert(header::ETAG, HeaderValue::from_str(&format!("W/\"{digest}\"")).expect("hex"));
     let last_mod = track.updated_at.and_utc().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     if let Ok(v) = HeaderValue::from_str(&last_mod) {
         h.insert(header::LAST_MODIFIED, v);
@@ -377,7 +375,9 @@ pub(super) async fn create_by_attachment(
 }
 
 async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) -> Result<Response, Fallback> {
-    if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
+    if let Some(mut res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
+        // The web endpoint returns JSON without the API's bearer challenge.
+        res.headers_mut().remove(header::WWW_AUTHENTICATE);
         return Ok(res);
     }
     let (att, mo) = match load_and_check(&call, &target, "update").await? {
@@ -487,7 +487,9 @@ async fn destroy_action(
     raw_id: String,
     lang: Option<String>,
 ) -> Result<Response, Fallback> {
-    if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
+    if let Some(mut res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
+        // The web endpoint returns JSON without the API's bearer challenge.
+        res.headers_mut().remove(header::WWW_AUTHENTICATE);
         return Ok(res);
     }
     let track_id = parse_numeric_id(&raw_id)?;
@@ -807,15 +809,63 @@ async fn create_asr_action(call: Call, target: MediaTarget, lang: Option<String>
     } else {
         mdb::find_track_for_media_object(pool, mo.id, me, locale, mo.attachment_id).await?
     };
-    let Some(track) = existing else {
-        // Creating a new ASR track calls `CanvasKaltura::ClientV3.new`
-        return Err(Fallback("media_tracks create_asr Kaltura call"));
+    let created = existing.is_none();
+    let track = if let Some(track) = existing {
+        track
+    } else {
+        use super::kaltura::{Client, SessionType, get};
+        use canvas_jobs::ruby as rj;
+        let cfg = super::kaltura_config(pool).await?.ok_or_else(|| Fallback::nil_method("[]"))?;
+        let mut client = Client::new(&call.ctx, &cfg)?;
+        client.start_session(SessionType::Admin, None).await?;
+        let Some(asset) = client.create_caption_asset(&mo.media_id, locale).await? else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "error": "Failed to create caption asset" }),
+            )));
+        };
+        let external_id = get(&asset, "id");
+        let (state, content) = match get(&asset, "status") {
+            Some("2") => ("ready", client.caption_asset_contents(external_id.unwrap_or_default()).await?.unwrap_or_default()),
+            Some("-1") => ("failed", String::new()),
+            _ => ("processing", String::new()),
+        };
+        if (content.trim().is_empty() && (state == "ready" || external_id.is_none())) || looks_like_ttml(&content) {
+            return Err(Fallback::RECORD_INVALID);
+        }
+        let now = call.ctx.clock.now_naive();
+        let attachment_id = att.as_ref().map(|a| a.id).or(mo.attachment_id);
+        let track = mdb::save_media_track(
+            pool, None, me, mo.id, attachment_id, "subtitles", locale, &content,
+            convert_srt_to_wvtt(&content).as_deref(), now, external_id, state,
+        ).await.map_err(Fallback::after_write)?;
+        if state == "processing" {
+            let interval = canvas_db::settings::get(pool, "asr_subtitles_sync_poll_interval_minutes")
+                .await.map_err(Fallback::after_write)?;
+            let minutes = api::paginate::ruby_to_i(interval.as_deref().unwrap_or("60"));
+            let global_id = crate::routes::speedgrader::common::global_id(pool, track.id).await.map_err(Fallback::after_write)?;
+            let job = rj::RubyJob::PerformableMethod(
+                rj::PerformableMethod::on_record("MediaTrack", track.id, "sync_asr_subtitles")
+                    .kwargs(vec![("attempt".into(), rj::RubyValue::Int(1))])
+                    .sender(rj::Sender::SelfObject),
+            );
+            let opts = rj::RubyOptions {
+                strand: canvas_jobs::queue::Strand::One(format!("asr_subtitle_sync:{global_id}")),
+                run_at: Some(now + chrono::Duration::minutes(minutes as i64)),
+                shard_id: rj::shard_id_from_default(canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?),
+                ..Default::default()
+            };
+            let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+            rj::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        }
+        track
     };
     if att.is_some() {
         Ok(call.json(media_track_api_json(&track, &[])))
     } else {
         let exclude = params_str_list(&call.params, "exclude");
-        let body = media_object_api_json(&call, &mo, &exclude).await?;
+        let body = media_object_api_json(&call, &mo, &exclude).await;
+        let body = if created { body.map_err(Fallback::after_write)? } else { body? };
         Ok(call.json(body))
     }
 }
