@@ -758,10 +758,17 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
         let mut cols = line.split('\t');
         let (Some(m), Some(pat), Some(ca)) = (cols.next(), cols.next(), cols.next()) else { continue };
         let pat = pat.strip_suffix("(.:format)").unwrap_or(pat);
+        // Student view has one optional final segment. Both routes
+        // establish the course context before looking up the test role.
+        let student_view = pat.strip_suffix("(/:redirect_to_referer)");
+        let pat = student_view.unwrap_or(pat);
         if m != method || pat.contains('(') {
             continue;
         }
         let mut psegs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        if student_view.is_some() && psegs.len() + 1 == segs.len() {
+            psegs.push(":redirect_to_referer");
+        }
         let mut binds = Vec::new();
         let mut literals = 0;
         // a trailing `*glob` takes the rest of the path, extension and all
