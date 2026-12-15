@@ -21,6 +21,26 @@ use crate::{Json, Unported, opt, time};
 
 pub const MAX_INLINE_ITEMS: usize = 100;
 
+/// Keep stored data errors distinct from missing serializer inputs.
+/// The web layer needs the offending value to reproduce a Ruby exception.
+#[derive(Debug)]
+pub enum ModuleError {
+    Unported(Unported),
+    Stored(mdb::StoredYamlError),
+}
+
+impl From<Unported> for ModuleError {
+    fn from(e: Unported) -> Self {
+        Self::Unported(e)
+    }
+}
+
+impl From<mdb::StoredYamlError> for ModuleError {
+    fn from(e: mdb::StoredYamlError) -> Self {
+        Self::Stored(e)
+    }
+}
+
 /// Maps Canvas model class names to API type names (`Api::API_DATA_TYPE`).
 pub fn api_data_type(content_type: &str) -> &str {
     match content_type {
@@ -473,17 +493,15 @@ impl<'a> ModuleView<'a> {
     pub fn module_json(
         &self,
         args: &ModuleArgs<'_>,
-    ) -> Result<Option<Map<String, Value>>, Unported> {
+    ) -> Result<Option<Map<String, Value>>, ModuleError> {
         let cm = self
             .rows
             .modules
             .get(&args.module_id)
             .ok_or(Unported("context_module not loaded"))?;
 
-        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-            .map_err(|_| Unported("context_module prerequisites yaml"))?;
-        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Unported("context_module completion_requirements yaml"))?;
+        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())?;
 
         let mut h = Map::new();
         // MODULE_JSON_ATTRS = %w[id position name unlock_at] (Rails api_json preserves only: order)
@@ -599,7 +617,7 @@ impl<'a> ModuleView<'a> {
     }
 
     /// `Api::V1::ContextModule#module_item_json`.
-    pub fn module_item_json(&self, args: &ModuleItemArgs<'_>) -> Json {
+    pub fn module_item_json(&self, args: &ModuleItemArgs<'_>) -> Result<Map<String, Value>, ModuleError> {
         let tag = self
             .rows
             .tags
@@ -616,8 +634,7 @@ impl<'a> ModuleView<'a> {
             .ok_or(Unported("context_module not loaded"))?;
 
         let ct = tag.content_type_str();
-        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Unported("context_module completion_requirements yaml"))?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())?;
 
         // Check `params[:only]` early? No, Rails builds hash then slices, but only needs id, title, type.
         if let Some(only) = args.only {
@@ -671,7 +688,7 @@ impl<'a> ModuleView<'a> {
                 .get(&cid)
                 .ok_or(Unported("wiki_page not loaded"))?;
             if wp.lookup_slug.is_some() && wp.lookup_slug != wp.url {
-                return Err(Unported("wiki_page permanent_page_links lookup"));
+                return Err(Unported("wiki_page permanent_page_links lookup").into());
             }
             let url = wp.url.as_deref().unwrap_or("");
             wiki_url_opt = Some(url);
@@ -773,8 +790,7 @@ impl<'a> ModuleView<'a> {
                 );
             }
             if let Some(prog) = args.progression {
-                let met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
-                    .map_err(|_| Unported("progression requirements_met yaml"))?;
+                let met = mdb::parse_requirements_met(prog.requirements_met.as_deref())?;
                 let completed = met
                     .iter()
                     .any(|r| r.id == tag.id && r.kind == criterion.kind);
@@ -811,7 +827,7 @@ impl<'a> ModuleView<'a> {
 
         // mastery_paths
         if args.includes.iter().any(|s| s == "mastery_paths") {
-            return Err(Unported("module_item_json mastery_paths"));
+            return Err(Unported("module_item_json mastery_paths").into());
         }
 
         Ok(h)

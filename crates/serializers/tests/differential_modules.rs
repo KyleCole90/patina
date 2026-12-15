@@ -14,6 +14,7 @@ use canvas_policy::modules_facts;
 use canvas_policy::{Features, Policy};
 use canvas_serializers::assignment::AssignmentView;
 use canvas_serializers::context_module::{ModuleArgs, ModuleItemArgs, ModuleNeed, ModuleRows, ModuleView};
+use canvas_serializers::context_module::ModuleError;
 use canvas_serializers::{Unported, View};
 use canvas_web::api::Encoding;
 use serde_json::Value;
@@ -248,7 +249,7 @@ async fn modules_serializers_match_rails() {
                 origin: "http://www.example.com",
                 now: c.now,
             };
-            let out: Result<Value, Unported> = match c.kind.as_str() {
+            let out: Result<Value, ModuleError> = match c.kind.as_str() {
                 "module" => mv
                     .module_json(&ModuleArgs {
                         module_id: c.args["module_id"].as_i64().unwrap(),
@@ -320,7 +321,8 @@ async fn modules_serializers_match_rails() {
                     ));
                 }
             }
-            Err(Unported(reason)) => {
+            Err(ModuleError::Stored(e)) => panic!("unexpected module YAML error: {e}"),
+            Err(ModuleError::Unported(Unported(reason))) => {
                 *unported.entry(reason).or_default() += 1;
                 entry.2 += 1;
             }

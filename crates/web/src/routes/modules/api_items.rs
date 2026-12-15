@@ -624,6 +624,8 @@ async fn index_action(
             call.origin
         );
         let l = page.link_header(&base_url, &call.params);
+        // Rails sets Link when paginating, before serializing each item.
+        crate::after_write::note_link(&l);
         (page.slice(&tags), l)
     };
 

@@ -118,68 +118,101 @@ pub(crate) fn implicit_name(v: &serde_json::Value) -> &'static str {
 
 /// `YAML.load` of a stored column, as Canvas's `SafeYAML` loads it.
 ///
-/// `canvas-core`'s `psych_diff` corpus shows every row Rails wrote in the
-/// slot DBs decodes to the value Psych gives. Anything else goes to Rails:
-/// where Psych raises too, Rails renders its own 500 page (Rust's after-write
-/// 500 has no HTML page), and before a write proxying is exact. After a write,
-/// map with `Fallback::after_write`, which reports Psych's class.
+/// Psych failures known to the codec use the controller's own rescue.
+/// A parser limitation alone does not establish a Rails failure.
 pub fn yaml(raw: &str) -> Result<canvas_core::yaml::Value, Fallback> {
     canvas_core::yaml::decode(raw).map_err(yaml_err)
 }
 
 /// `.map_err(raised::yaml_err)` on [`canvas_core::yaml::decode`].
-pub fn yaml_err(_: canvas_core::yaml::Error) -> Fallback {
-    Fallback(YAML_FALLBACK)
+pub fn yaml_err(e: canvas_core::yaml::Error) -> Fallback {
+    if e.raised_in_rails_too() {
+        let mut message = e.ruby_message();
+        // For an unknown !ruby/object tag Psych preserves the NameError
+        // from constant resolution. ErrorReport joins the exception chain.
+        if let canvas_core::yaml::Error::Disallowed(class) = &e
+            && let Some(root) = class.split("::").next()
+            && !matches!(root, "Range" | "Regexp" | "Struct" | "Object" | "Hash" | "Array" | "String")
+        {
+            message.push_str(&format!(" caused by uninitialized constant {root}"));
+        }
+        Fallback::raised(e.ruby_class(), message)
+    } else {
+        Fallback(YAML_FALLBACK)
+    }
 }
 
-/// `value.as_json` of a value [`yaml`] loaded (`canvas_core::yaml_json`).
-///
-/// A `TimeWithZone` goes to Rails: actions render it in the stored zone or in
-/// the request's (the timetable API answers UTC), which `as_json` can't tell.
+/// Canvas prepends JsonTimeInUTC to ActiveSupport::TimeWithZone. Explicit
+/// `as_json` calls therefore follow the same rule as `render json:`.
 pub fn yaml_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
-    if has_time_with_zone(v) {
-        return Err(Fallback("stored yaml TimeWithZone as json"));
-    }
-    yaml_as_json(v)
+    yaml_json_utc(v)
 }
 
 /// `value.as_json` where the action renders the loaded value itself
 /// (`to_json` of the column or of the record): a `TimeWithZone` prints in
 /// the zone it was stored with, as Psych's `init_with` rebuilds it.
 pub fn yaml_as_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
-    v.as_json().map_err(|_| Fallback(YAML_FALLBACK))
+    v.as_json().map_err(unmodeled_yaml)
 }
 
 /// `value.as_json` where `render json:` encodes the loaded value: Canvas's
 /// `JsonTimeInUTC` prints a `TimeWithZone` in UTC.
 pub fn yaml_json_utc(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
-    v.as_json_utc().map_err(|_| Fallback(YAML_FALLBACK))
+    v.as_json_utc().map_err(unmodeled_yaml)
 }
 
 /// `key.to_s` for a loaded hash key (`stringify_keys`, `Hash#as_json`).
 pub fn yaml_key(k: &canvas_core::yaml::Value) -> Result<String, Fallback> {
-    k.key_to_s().map_err(|_| Fallback(YAML_FALLBACK))
+    k.key_to_s().map_err(unmodeled_yaml)
 }
 
-fn has_time_with_zone(v: &canvas_core::yaml::Value) -> bool {
-    use canvas_core::yaml::Value as Y;
-    match v {
-        Y::Object { class, .. } if class == "ActiveSupport::TimeWithZone" => true,
-        Y::Array(items) => items.iter().any(has_time_with_zone),
-        Y::Hash(e) | Y::HashWithIndifferentAccess(e) | Y::Object { ivars: e, .. } => {
-            e.iter().any(|(k, v)| has_time_with_zone(k) || has_time_with_zone(v))
+const YAML_FALLBACK: &str = "unmodeled stored YAML";
+
+fn unmodeled_yaml(error: canvas_core::yaml_json::Unmodeled) -> Fallback {
+    tracing::info!(shape = error.0, "unmodeled stored YAML value");
+    Fallback(YAML_FALLBACK)
+}
+
+impl From<canvas_serializers::context_module::ModuleError> for Fallback {
+    fn from(error: canvas_serializers::context_module::ModuleError) -> Self {
+        use canvas_serializers::context_module::ModuleError;
+        match error {
+            ModuleError::Unported(e) => e.into(),
+            ModuleError::Stored(e) => stored_yaml(e),
         }
-        _ => false,
     }
 }
 
-const YAML_FALLBACK: &str = "stored yaml Psych rejects or Rust doesn't model";
-
 /// `.map_err(raised::stored_yaml)` on the module YAML column parsers.
 pub fn stored_yaml(e: canvas_db::modules_rows::StoredYamlError) -> Fallback {
+    use canvas_core::yaml::Value as Y;
+    use canvas_db::modules_rows::StoredYamlError::*;
+    let receiver = |v: &Y| match v {
+        Y::Nil => "nil".into(),
+        Y::Bool(b) => b.to_string(),
+        _ => format!("an instance of {}", yaml_class(v)),
+    };
     match e {
-        canvas_db::modules_rows::StoredYamlError::Yaml(e) => yaml_err(e),
-        canvas_db::modules_rows::StoredYamlError::Shape(_) => Fallback("module yaml shape"),
+        Yaml(e) => yaml_err(e),
+        // ContextModuleProgression declares both serialized columns as Array.
+        NotArray(column @ ("requirements_met" | "incomplete_requirements"), value) => {
+            array_mismatch(column, &value)
+        }
+        // A nonempty Hash yields [key, value] to the one-argument block.
+        // Indexing that pair or another positional value with :id raises.
+        NotArray(_, Y::Hash(_) | Y::HashWithIndifferentAccess(_))
+        | NotEntry(Y::Int(_) | Y::Str(_) | Y::Symbol(_) | Y::Binary(_) | Y::Array(_)) => {
+            Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())
+        }
+        NotEntry(value) => Fallback::raised("NoMethodError", format!("undefined method '[]' for {}", receiver(&value))),
+        // ContextModule#gather_prerequisites starts with any?, whereas
+        // the module item serializer looks for a requirement with detect.
+        NotArray("prerequisites", value) => {
+            Fallback::raised("NoMethodError", format!("undefined method 'any?' for {}", receiver(&value)))
+        }
+        NotArray(_, value) => {
+            Fallback::raised("NoMethodError", format!("undefined method 'detect' for {}", receiver(&value)))
+        }
     }
 }
 
@@ -283,14 +316,18 @@ pub(crate) fn yaml_array(column: &str, raw: Option<&str>) -> Result<Vec<canvas_c
     match value {
         Y::Array(items) => Ok(items),
         Y::Nil => Ok(Vec::new()),
-        other => Err(Fallback::raised(
-            "ActiveRecord::SerializationTypeMismatch",
-            format!(
-                "can't load `{column}`: was supposed to be a Array, but was a {}. -- {}",
-                yaml_class(&other), ruby_inspect_yaml(&other),
-            ),
-        )),
+        other => Err(array_mismatch(column, &other)),
     }
+}
+
+fn array_mismatch(column: &str, value: &canvas_core::yaml::Value) -> Fallback {
+    Fallback::raised(
+        "ActiveRecord::SerializationTypeMismatch",
+        format!(
+            "can't load `{column}`: was supposed to be a Array, but was a {}. -- {}",
+            yaml_class(value), ruby_inspect_yaml(value),
+        ),
+    )
 }
 
 /// ActiveRecord::Coders::ColumnSerializer#assert_valid_value on load.

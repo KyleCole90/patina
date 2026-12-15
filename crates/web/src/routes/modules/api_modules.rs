@@ -336,6 +336,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let page_mods = page.slice(&mods);
     let base_url = format!("{}/api/v1/courses/{}/modules", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
+    crate::after_write::note_link(&link);
 
     let now = call.ctx.clock.now_naive();
     let page_mod_ids: Vec<i64> = page_mods.iter().map(|m| m.id).collect();

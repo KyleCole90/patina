@@ -49,18 +49,20 @@ pub struct IncompleteRequirement {
 
 /// Why a stored module YAML column couldn't be read: the YAML itself
 /// (`canvas_core::yaml::Error`, which says whether Psych raises too), or a
-/// shape the parser doesn't model.
+/// value that does not support the column or entry operation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StoredYamlError {
     Yaml(yaml::Error),
-    Shape(&'static str),
+    NotArray(&'static str, YamlVal),
+    NotEntry(YamlVal),
 }
 
 impl std::fmt::Display for StoredYamlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoredYamlError::Yaml(e) => e.fmt(f),
-            StoredYamlError::Shape(s) => f.write_str(s),
+            StoredYamlError::NotArray(column, _) => write!(f, "{column} not an array"),
+            StoredYamlError::NotEntry(_) => f.write_str("module requirement entry not a hash"),
         }
     }
 }
@@ -107,11 +109,13 @@ pub fn parse_prerequisites(raw: Option<&str>) -> Result<Vec<Prerequisite>, Store
     let val = yaml::decode(text).map_err(StoredYamlError::Yaml)?;
     match val {
         YamlVal::Nil => Ok(vec![]),
+        // gather_prerequisites returns before indexing if any? is false.
+        YamlVal::Array(items) if items.iter().all(|v| matches!(v, YamlVal::Nil | YamlVal::Bool(false))) => Ok(vec![]),
         YamlVal::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let Some(pairs) = yaml_hash_pairs(&item) else {
-                    return Err(StoredYamlError::Shape("prerequisite entry not a hash"));
+                    return Err(StoredYamlError::NotEntry(item));
                 };
                 let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
                 let kind = yaml_get(pairs, "type")
@@ -122,7 +126,8 @@ pub fn parse_prerequisites(raw: Option<&str>) -> Result<Vec<Prerequisite>, Store
             }
             Ok(out)
         }
-        _ => Err(StoredYamlError::Shape("prerequisites not an array")),
+        YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) if entries.is_empty() => Ok(vec![]),
+        other => Err(StoredYamlError::NotArray("prerequisites", other)),
     }
 }
 
@@ -139,7 +144,7 @@ pub fn parse_completion_requirements(
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let Some(pairs) = yaml_hash_pairs(&item) else {
-                    return Err(StoredYamlError::Shape("completion_requirement entry not a hash"));
+                    return Err(StoredYamlError::NotEntry(item));
                 };
                 let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
                 let kind = yaml_get(pairs, "type")
@@ -164,7 +169,8 @@ pub fn parse_completion_requirements(
             }
             Ok(out)
         }
-        _ => Err(StoredYamlError::Shape("completion_requirements not an array")),
+        YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) if entries.is_empty() => Ok(vec![]),
+        other => Err(StoredYamlError::NotArray("completion_requirements", other)),
     }
 }
 
@@ -179,7 +185,7 @@ pub fn parse_requirements_met(raw: Option<&str>) -> Result<Vec<RequirementMet>, 
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let Some(pairs) = yaml_hash_pairs(&item) else {
-                    return Err(StoredYamlError::Shape("requirements_met entry not a hash"));
+                    return Err(StoredYamlError::NotEntry(item));
                 };
                 let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
                 let kind = yaml_get(pairs, "type")
@@ -196,7 +202,7 @@ pub fn parse_requirements_met(raw: Option<&str>) -> Result<Vec<RequirementMet>, 
             }
             Ok(out)
         }
-        _ => Err(StoredYamlError::Shape("requirements_met not an array")),
+        other => Err(StoredYamlError::NotArray("requirements_met", other)),
     }
 }
 
@@ -213,7 +219,7 @@ pub fn parse_incomplete_requirements(
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let Some(pairs) = yaml_hash_pairs(&item) else {
-                    return Err(StoredYamlError::Shape("incomplete_requirements entry not a hash"));
+                    return Err(StoredYamlError::NotEntry(item));
                 };
                 let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
                 let kind = yaml_get(pairs, "type")
@@ -232,7 +238,7 @@ pub fn parse_incomplete_requirements(
             }
             Ok(out)
         }
-        _ => Err(StoredYamlError::Shape("incomplete_requirements not an array")),
+        other => Err(StoredYamlError::NotArray("incomplete_requirements", other)),
     }
 }
 
