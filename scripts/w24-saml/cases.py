@@ -95,3 +95,16 @@ def w24_saml(s):
 
 
 SETS = {"w24_saml": w24_saml}
+
+
+def w26_saml(s):
+    return [
+        post("JIT provisioning", "unknown_user", root="jroot"),
+        post("federated name", "assertion_signed", root="jroot"),
+        post("trusted relay", "assertion_signed", relay="http://localhost/courses"),
+        post("bad signature", "tampered", root="jroot"),
+        post("unknown login", "unknown_user"),
+    ]
+
+
+SETS["w26_saml"] = w26_saml

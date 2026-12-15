@@ -222,3 +222,90 @@ SETS = {
     "w24_cas": w24_cas,
     "oidc_edges": oidc_edges,
 }
+
+
+def claim_types(s):
+    return [
+        Case("nested query", "/login/openid_connect", root="nestedroot", write=True),
+        cb("ES512", "es512", root="ecroot"),
+        cb("ES512 invalid", "es512_bad", root="ecroot"),
+        cb("Ed25519", "ed25519", root="ecroot"),
+        cb("hash login", "subhash"),
+        cb("provision hash login", "subhash", root="jroot"),
+        cb("float sid", "sidfloat"),
+        cb("missing login", "nosub"),
+        cb("untrusted token", "badsig"),
+        Case("logged out", "/login/oauth2/callback", root="oroot", write=True),
+        *[Case(f"{sc} session", "/courses", root="oroot", write=True,
+               pre=[new("oroot"), Case("cb", callback(sc), root="oroot")])
+          for sc in ("subhash", "sidfloat")],
+    ]
+
+
+SETS["claim_types"] = claim_types
+
+
+def web_logins(s):
+    def web(name, method="PUT", who="user", accept="application/json", password=None, confirm=None,
+            path=None, redis=None):
+        data = {"pseudonym[unique_id]": "new.id@example.com"}
+        if password:
+            data = {"pseudonym[password]": password, "pseudonym[password_confirmation]": confirm or password}
+        return Case(name, path or f"/profile/pseudonyms/{s['user_p']}", who=who,
+                    method=method, form=data, accept=accept, write=True, redis=redis,
+                    pre=[Case("csrf", "/login/canvas")], headers={"X-CSRF-Token": "@jar"})
+
+    return [
+        *[Case(key, f"/courses/{s[key]}/modules/progressions", write=True)
+          for key in ("public_course", "private_course")],
+        Case("logout landing", "/logout", headers={"Cookie": s["logout"]}, write=True),
+        Case("logout confirm", "/logout", who="user", headers={"Cookie": s["other_state"]}, write=True),
+        Case("login flash", "/login/canvas", headers={"Cookie": s["notice"]}, write=True),
+        Case("login logged out", "/login/canvas", write=True),
+        *[Case(f"confirm {key}", "/login/oauth2/confirm", who="user",
+               headers={"Cookie": s[key]}, write=True) for key in ("not-an-id", "999999999")],
+        web("password", password="NewPass123$"),
+        web("mismatch", password="NewPass123$", confirm="different"),
+        web("dictionary", password="NewPass123$", redis=[["SADD", s["dict_key"], "NewPass123$"]]),
+        web("update html", who="sa_admin", accept="text/html", path=f"/users/{s['user_id']}/pseudonyms/{s['user_p']}"),
+        web("update html invalid", password="tiny", accept="text/html"),
+        web("create html invalid", "POST", "sa_admin", "text/html", path=f"/users/{s['user_id']}/pseudonyms", password="tiny"),
+        web("update logged out", who=None),
+        web("update forbidden"),
+        web("destroy logged out", "DELETE", who=None),
+        web("destroy unauthorized", "DELETE", accept="text/html"),
+        web("destroy missing", "DELETE", path="/profile/pseudonyms/999999"),
+        web("destroy only login", "DELETE", who="sa_admin", path=f"/users/{s['user_id']}/pseudonyms/{s['user_p']}"),
+    ]
+
+
+SETS["web_logins"] = web_logins
+
+
+def credentials(s):
+    from idp import jwt
+    def token(name, **fields):
+        return Case(name, "/login/oauth2/token", method="POST", write=True, accept="application/json",
+                    form={"grant_type": "client_credentials", **fields})
+    scope = "/auth/userinfo"
+    basic = {"client_id": s["external"], "client_secret": s["external_secret"]}
+    assertion = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    return [
+        token("no client"), token("bad secret", client_id=s["client"], client_secret="wrong"),
+        token("disallowed", client_id=s["client"], client_secret=s["secret"]),
+        token("external", **basic, scope=scope), token("missing scope", **basic),
+        token("invalid scope", **basic, scope="one two three"),
+        token("service", client_id=s["service"], client_secret=s["service_secret"]),
+        *[token(path, client_assertion_type=assertion, scope=scope,
+                client_assertion=jwt(s[path], None, "RS256", "k1"))
+          for path in ("client-keys", "invalid-keys", "blocked-keys")],
+        token("no assertion", client_assertion_type=assertion),
+        token("invalid assertion", client_assertion_type=assertion, client_assertion="bad"),
+        token("invalid signature", client_assertion_type=assertion,
+              client_assertion=s["valid"][:-7] + ("A" if s["valid"][-7] != "A" else "B") + s["valid"][-6:], scope=scope),
+        *[token(name, client_assertion_type=assertion, client_assertion=s[name], scope=scope)
+          for name in ("valid", "bad_aud", "expired", "missing", "future")],
+    ]
+
+
+SETS["credentials"] = credentials

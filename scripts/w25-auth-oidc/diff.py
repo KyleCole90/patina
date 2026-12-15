@@ -27,9 +27,10 @@ def seed():
     same = RAILS == RUST
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
     ip = subprocess.check_output(
-        ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", RAILS_C],
+        ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}", RAILS_C],
         text=True,
     ).strip()
+    ip = next(a for a in ip.split() if not a.startswith("198.18."))
     RAILS = f"http://{ip}:3000"
     if same:
         RUST = RAILS
@@ -194,6 +195,17 @@ def norm_files_contexts(b):
 def norm(b):
     if b is None:
         return None
+    if caseset == "credentials" and b.startswith('{"access_token":'):
+        import hashlib, hmac, uuid
+        body = json.loads(b)
+        token = body.pop("access_token")
+        h, c, signature = token.split(".")
+        decode = lambda x: base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))
+        header, claims = json.loads(decode(h)), json.loads(decode(c))
+        assert header["alg"] == "HS256"
+        assert hmac.compare_digest(decode(signature), hmac.digest(s["test_signing_key"].encode(), (h + "." + c).encode(), hashlib.sha256))
+        assert uuid.UUID(claims.pop("jti")).version == 4
+        return json.dumps([body, header, claims], sort_keys=True)
     b = norm_files_contexts(b)
     if caseset == "token_scopes":
         b = re.sub(r'("visible_token":")[A-Za-z0-9._~-]{60,}(")', r'\1TOKEN\2', b)

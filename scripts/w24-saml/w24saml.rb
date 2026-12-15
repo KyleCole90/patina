@@ -35,3 +35,13 @@ maac.save!
 muser = User.create!(name: "Meta User", workflow_state: "registered")
 muser.pseudonyms.create!(account: sroot2, unique_id: "eppn", authentication_provider: maac)
 ids.merge!(sroot: sroot.id, saac: saac.id, sroot2: sroot2.id, maac: maac.id)
+
+jroot = Account.create!(name: "SAML provisioning")
+jroot.settings[:saml_entity_id] = "http://canvas.example.com/saml2"
+jroot.save!
+jaac = jroot.authentication_providers.create!(
+  auth_type: "saml", idp_entity_id: "https://idp.example.com/idp", log_in_url: "http://idp.example.com/sso",
+  certificate_fingerprint: idp_fp, jit_provisioning: true, federated_attributes: { "display_name" => "eduPersonPrincipalName" }
+)
+suser.pseudonyms.create!(account: jroot, unique_id: "user@example.com", authentication_provider: jaac)
+ids[:jroot] = jroot.id

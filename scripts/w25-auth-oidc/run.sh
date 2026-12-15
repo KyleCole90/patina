@@ -16,15 +16,22 @@ export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w25-auth-oidc/x86_64-un
 seed_file=$(mktemp)
 cleanup() {
   rm -f "$seed_file"
-  if [[ -n "${captcha_config:-}" ]]; then
+  if [[ -n "${captcha_config:-}" || "${AUTH_IAM:-0}" == "1" ]]; then
     rust/scripts/rails-test-server.sh --stop
     if [[ "${RAILS_ONLY:-0}" != "1" ]]; then
       rust/scripts/rust-test-server.sh --stop
     fi
-    rm -f "$captcha_config"
+    rm -f "${captcha_config:-}"
   fi
 }
 trap cleanup EXIT
+if [[ "${AUTH_IAM:-0}" == "1" ]]; then
+  iam="-e VAULT_ADDR=http://w26-idp-9:8080 -e VAULT_IAM_AUTH_ENABLED=true -e VAULT_AWS_AUTH_ROLE=auth-fixture"
+  iam+=" -e VAULT_AWS_AUTH_HEADER_VALUE=auth-test -e AWS_ACCESS_KEY_ID=fake-iam -e AWS_SECRET_ACCESS_KEY=fake-secret -e AWS_SESSION_TOKEN=fake-session"
+  export CANVAS_TEST_SERVER_ARGS="$CANVAS_TEST_SERVER_ARGS $iam"
+  export CANVAS_RUST_SERVER_ARGS="$CANVAS_RUST_SERVER_ARGS $iam"
+  rust/scripts/rails-test-server.sh --stop
+fi
 if [[ "${AUTH_CAPTCHA:-0}" == "1" ]]; then
   # Bind only in this slot. Use the same synthetic public site key on both servers.
   captcha_config=$(mktemp)
@@ -38,7 +45,13 @@ rust/scripts/rails-test-server.sh >/dev/null
 if [[ "${RAILS_ONLY:-0}" != "1" ]]; then
   rust/scripts/rust-test-server.sh >/dev/null
 fi
-ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
+if [[ -n "${AUTH_NET:-}" ]]; then
+  for c in "$CANVAS_TEST_SERVER_NAME" "$CANVAS_RUST_SERVER_NAME"; do
+    if [[ "$c" == "$CANVAS_RUST_SERVER_NAME" && "${RAILS_ONLY:-0}" == 1 ]]; then continue; fi
+    docker network connect "$AUTH_NET" "$c" 2>/dev/null || docker network inspect "$AUTH_NET" --format '{{json .Containers}}' | grep -q "$c"
+  done
+fi
+ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$1" | grep -v '^198\.18\.' | head -1; }
 if [[ -n "${EXTRA_SEED:-}" ]]; then
   sed "/^# EXTRA_SEED/r $d/$EXTRA_SEED" "$d/${2:-seed.rb}" > "$seed_file"
 else

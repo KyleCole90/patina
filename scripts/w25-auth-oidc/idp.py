@@ -52,16 +52,24 @@ def sign_rs256(inp):
     return pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big")
 
 
-def sign_es256(inp):
+# Test-only P-521 key with private scalar 1. Its public point is the generator.
+P521 = ((1 << 521) - 1,
+        6864797660130609714981900799081393217269435300143305409394463459185543183397655394245057746333217197532963996371363321113864768612440380340372808892707005449,
+        (2661740802050217063228768716723360960729859168756973147706671368418802944996427808491545080627771902352094241225065558662157113545570916814161637315895999846,
+         3757180025770020463545507224491183603594455134769762486694567779615544477440556316691234405012945539562144444537289428522585666729196580810124344277578376784))
+
+
+def sign_ec(inp, curve, digest, private):
     import secrets
-    p, q, g = P256
-    z = int.from_bytes(hashlib.sha256(inp).digest(), "big")
+    p, q, g = curve
+    size = (p.bit_length() + 7) // 8
+    z = int.from_bytes(digest(inp).digest(), "big")
     while True:
         k = secrets.randbelow(q - 1) + 1
         r = ec_mul(k, g, p)[0] % q
-        s = pow(k, -1, q) * (z + r * KEYS["ec_d"]) % q
+        s = pow(k, -1, q) * (z + r * private) % q
         if r and s:
-            return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+            return r.to_bytes(size, "big") + s.to_bytes(size, "big")
 USERINFO = {}
 JWKS2 = {"keys": [{"kty": "RSA", "kid": "k2", "n": "AQAB", "e": "AQAB"}]}
 
@@ -83,7 +91,12 @@ def jwt(claims, key, alg="HS256", kid=None):
         sig = sign_rs256(inp.encode())
         return inp + "." + b64(sig if key != "bad" else sig[::-1])
     if alg == "ES256":
-        return inp + "." + b64(sign_es256(inp.encode()))
+        return inp + "." + b64(sign_ec(inp.encode(), P256, hashlib.sha256, KEYS["ec_d"]))
+    if alg == "ES512":
+        sig = sign_ec(inp.encode(), P521, hashlib.sha512, 1)
+        return inp + "." + b64(sig if key != "bad" else sig[::-1])
+    if alg == "EdDSA":
+        return inp + "." + b64(bytes(64))
     if alg == "RS256":
         return inp + "." + b64(b"not-a-signature")
     sig = hmac.new(key.encode(), inp.encode(), hashlib.sha256).digest()
@@ -100,10 +113,21 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.startswith("/v1/"):
+            if self.headers.get("X-Vault-Token") != "auth-fixture-token":
+                return self.send(403, {"errors": ["missing token"]})
+            if self.path == "/v1/app-canvas/data/secrets":
+                return self.send(200, {"data": {"data": {"recaptcha_keys": {"client_key": "auth-site-key"}}}})
+            return self.send(404, {"errors": []})
         if self.path.startswith("/cas/proxyValidate"):
             q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
             sys.stderr.write(f"cas {q}\n")
             return self.cas(q.get("ticket", "").partition("~")[0], q.get("service", ""))
+        if self.path == "/client-keys":
+            return self.send(200, {"keys": [{"kty": "RSA", "kid": "k1", "e": "AQAB",
+                                             "n": b64(KEYS["n"].to_bytes(256, "big"))}]})
+        if self.path == "/invalid-keys":
+            return self.send(200, "oops", "text/plain")
         if self.path.startswith("/jwks"):
             return self.send(200, JWKS2)
         if self.path.startswith("/userinfo"):
@@ -154,8 +178,35 @@ class H(BaseHTTPRequestHandler):
             return self.send(404, ok("cas.user"), "text/xml")
         return self.send(200, body if body is not None else ok(sc), "text/xml")
 
+    def vault_login(self, payload):
+        decode = base64.b64decode
+        assert payload["role"] == "auth-fixture"
+        assert payload["iam_http_request_method"] == "POST"
+        assert decode(payload["iam_request_url"]) == b"https://sts.amazonaws.com"
+        body = decode(payload["iam_request_body"])
+        assert body == b"Action=GetCallerIdentity&Version=2011-06-15"
+        headers = {k.lower(): v for k, v in json.loads(decode(payload["iam_request_headers"])).items()}
+        assert headers["x-vault-aws-iam-server-id"] == "auth-test"
+        assert headers["x-amz-security-token"] == "fake-session"
+        assert headers["host"] == "sts.amazonaws.com"
+        auth = dict(kv.split("=", 1) for kv in headers["authorization"].removeprefix("AWS4-HMAC-SHA256 ").split(", "))
+        access, scope = auth["Credential"].split("/", 1)
+        assert access == "fake-iam" and scope.endswith("/us-east-1/sts/aws4_request")
+        names = auth["SignedHeaders"]
+        canonical = "".join(k + ":" + headers[k].strip() + "\n" for k in names.split(";"))
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        request = "\n".join(["POST", "/", "", canonical, names, sha(body)])
+        message = "\n".join(["AWS4-HMAC-SHA256", headers["x-amz-date"], scope, sha(request.encode())])
+        key = b"AWS4fake-secret"
+        for part in scope.split("/"):
+            key = hmac.digest(key, part.encode(), "sha256")
+        assert hmac.compare_digest(auth["Signature"], hmac.digest(key, message.encode(), "sha256").hex())
+        return self.send(200, {"auth": {"client_token": "auth-fixture-token", "lease_duration": 3600}})
+
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
+        if self.path == "/aws":
+            return self.vault_login(json.loads(self.rfile.read(n)))
         form = dict(urllib.parse.parse_qsl(self.rfile.read(n).decode()))
         sys.stderr.write(f"token {self.headers.get('Authorization')} {form}\n")
         auth = self.headers.get("Authorization") or ""
@@ -182,10 +233,20 @@ class H(BaseHTTPRequestHandler):
             if sc == "rs_nokid":
                 kid = None
                 return self.send(200, {"access_token": "a", "id_token": jwt(c, key, "RS256", "")})
+        elif sc in ("es512", "es512_bad"):
+            alg, kid = "ES512", "p521"
+            if sc == "es512_bad":
+                key = "bad"
+        elif sc == "ed25519":
+            alg, kid = "EdDSA", "ed"
         elif sc == "es_ok":
             alg, kid = "ES256", "e1"
         elif sc == "rd_default":
             c["https://instructure.com/claims/post_login_redirect"] = "http://localhost/courses?a=1"
+        elif sc == "subhash":
+            c["sub"] = {"sub": "oidc.user"}
+        elif sc == "sidfloat":
+            c["sid"] = 12.5
         elif sc == "sublist":
             c["sub"] = ["oidc.user", "x"]
         elif sc == "subnum":
@@ -268,4 +329,5 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, {"accessToken": "at-" + nonce, "token_type": "Bearer", "id_token": jwt(c, key, alg, kid)})
 
 
-ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()

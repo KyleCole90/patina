@@ -132,3 +132,11 @@ ids[:o1aac] = ActiveRecord::Base.connection.select_value(
   "INSERT INTO public.authentication_providers (account_id, auth_type, workflow_state, created_at, updated_at, settings) " \
   "VALUES (#{o1.id}, 'oauth', 'active', now(), now(), '{}') RETURNING id"
 )
+
+odd_root(:nestedroot, "Nested query", ids, authorize_url: "#{IDP}/authorize?x%5Bb%5D=1&x%5Ba%5D=2&z%5B%5D=A&z%5B%5D=B")
+odd_root(:ecroot, "Extra key types", ids, jwks: { keys: [
+  { kid: "p521", kty: "EC", crv: "P-521",
+    x: "AMaFjga3BATpzZ4-y2YjlbRCnGSBOQU_tSH4KK9ga009uqFLXnfv51ko_h3BJ6L_qN4zSLPBhWpCm_l-fjHC5b1m",
+    y: "ARg5KWp4mjvABFyKX7QsfRvZmPVESVebRGgXr70XJz5mLJfucple9CZAxVC5AT-tB2E1PHCGonLCQIi-lHaf0WZQ" },
+  { kid: "ed", kty: "OKP", crv: "Ed25519", x: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+] }.to_json)
