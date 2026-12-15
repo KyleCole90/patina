@@ -23,6 +23,7 @@ pub(crate) mod html_views;
 pub(crate) use html_views::datetime_string_in;
 mod item_tail;
 mod mastery_paths;
+pub(crate) use mastery_paths::cgi_unescape_html;
 pub(crate) use mastery_paths::sequence_mastery_paths;
 pub(crate) mod module_action;
 mod overrides_and_rules;

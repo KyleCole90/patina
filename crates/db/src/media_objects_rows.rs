@@ -376,7 +376,33 @@ pub async fn create_context_media_object(
     .fetch_one(&mut *tx)
     .await?;
 
-    let mo_id: i64 = sqlx::query_scalar(
+    let mo_id = insert_media_object(&mut tx, n, Some(att_id)).await?;
+    tx.commit().await?;
+    Ok((mo_id, att_id))
+}
+
+/// A media entry first discovered in a player has no user, context or attachment.
+pub async fn create_discovered_media_object(
+    pool: &PgPool,
+    media_id: &str,
+    now: NaiveDateTime,
+) -> Result<MediaObjectRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO media_objects (media_id, workflow_state, created_at, updated_at)
+         VALUES ($1, 'active', $2, $2) RETURNING {MO_COLS}"
+    ))
+    .bind(media_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn insert_media_object(
+    conn: &mut sqlx::PgConnection,
+    n: &NewContextMediaObject<'_>,
+    att_id: Option<i64>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
         "INSERT INTO public.media_objects (user_id, context_id, context_type, workflow_state, title, \
          user_entered_title, media_id, media_type, root_account_id, created_at, updated_at, \
          attachment_id, viewer_restrictions) \
@@ -394,11 +420,9 @@ pub async fn create_context_media_object(
     .bind(n.now)
     .bind(att_id)
     .bind(n.viewer_restrictions)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_one(conn)
+    .await
 
-    tx.commit().await?;
-    Ok((mo_id, att_id))
 }
 
 pub async fn media_tracks_for_object_all(
@@ -541,6 +565,26 @@ pub async fn upsert_media_track(
     webvtt_content: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<MediaTrackRow, sqlx::Error> {
+    save_media_track(pool, existing_id, user_id, media_object_id, attachment_id, kind, locale,
+                     content, webvtt_content, now, None, "ready").await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn save_media_track(
+    pool: &PgPool,
+    existing_id: Option<i64>,
+    user_id: i64,
+    media_object_id: i64,
+    attachment_id: Option<i64>,
+    kind: &str,
+    locale: &str,
+    content: &str,
+    // `None`: `convert_srt_to_wvtt` leaves the column as it is
+    webvtt_content: Option<&str>,
+    now: NaiveDateTime,
+    external_id: Option<&str>,
+    state: &str,
+) -> Result<MediaTrackRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let row: MediaTrackRow = if let Some(id) = existing_id {
         sqlx::query_as(
@@ -563,8 +607,8 @@ pub async fn upsert_media_track(
     } else {
         sqlx::query_as(
             "INSERT INTO media_tracks (user_id, media_object_id, attachment_id, kind, locale, \
-             content, webvtt_content, workflow_state, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'ready', $8, $8) \
+             content, webvtt_content, workflow_state, created_at, updated_at, external_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $8, $9) \
              RETURNING id, user_id, media_object_id, kind, locale, content, created_at, updated_at, \
                        webvtt_content, attachment_id, external_id, workflow_state, false AS inherited",
         )
@@ -576,6 +620,8 @@ pub async fn upsert_media_track(
         .bind(content)
         .bind(webvtt_content)
         .bind(now)
+        .bind(external_id)
+        .bind(state)
         .fetch_one(&mut *tx)
         .await?
     };

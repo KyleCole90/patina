@@ -325,7 +325,7 @@ pub(crate) async fn sequence_mastery_paths(
     Ok(out)
 }
 
-fn cgi_unescape_html(s: &str) -> String {
+pub(crate) fn cgi_unescape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {

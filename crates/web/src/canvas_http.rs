@@ -152,7 +152,7 @@ pub(crate) async fn verified_get(host: &str, path: &str) -> Result<Vec<u8>, Http
         connector.connect(name, tcp).await
     }).await.map_err(|_| HttpError::OpenTimeout)?.map_err(|e| HttpError::Io(e.to_string()))?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
-    let (_, _, _, body) = exchange(stream, request.as_bytes(), TIMEOUT).await?;
+    let (_, _, _, body) = exchange(stream, request.as_bytes(), TIMEOUT, false).await?;
     Ok(body)
 }
 
@@ -271,8 +271,22 @@ pub(crate) async fn request_authorized(
 
 async fn request_body(
     method: &'static str, url: &str, redirect_limit: u32, test_mode: bool,
-    body: Option<(&'static str, &[u8])>, mut token: Option<&str>,
+    body: Option<(&'static str, &[u8])>, token: Option<&str>,
 ) -> Result<HttpFullResponse, HttpError> {
+    follow_request(method, url, redirect_limit, test_mode, body, token, false).await.map(|(res, _)| res)
+}
+
+/// CanvasHttp.get with a redirect_spy and no read_body. Use the same
+/// host checks at every hop and retain the last Location verbatim.
+pub(crate) async fn media_location(url: &str, test_mode: bool) -> Result<(u16, String), HttpError> {
+    let (res, location) = follow_request("GET", url, 3, test_mode, None, None, true).await?;
+    Ok((res.status, location))
+}
+
+async fn follow_request(
+    method: &'static str, url: &str, redirect_limit: u32, test_mode: bool,
+    body: Option<(&'static str, &[u8])>, mut token: Option<&str>, headers_only: bool,
+) -> Result<(HttpFullResponse, String), HttpError> {
     let mut url_str = url.to_string();
     let mut last: Option<Url> = None;
     let mut limit = redirect_limit;
@@ -303,7 +317,7 @@ async fn request_body(
         if last.as_ref().is_some_and(|prev| prev.https != u.https || prev.port != u.port || !prev.host.eq_ignore_ascii_case(&u.host)) {
             token = None;
         }
-        let fetched = fetch(method, &u, &addrs, token, body).await;
+        let fetched = fetch(method, &u, &addrs, token, body, headers_only).await;
         canvas_db::query_time::add_http(started.elapsed().as_secs_f64());
         let res = match fetched {
             Err(e @ (HttpError::OpenTimeout | HttpError::ReadTimeout)) => {
@@ -319,7 +333,7 @@ async fn request_body(
             limit -= 1;
             continue;
         }
-        return Ok(HttpFullResponse { status: res.0, headers: res.2, body: res.3 });
+        return Ok((HttpFullResponse { status: res.0, headers: res.2, body: res.3 }, url_str));
     }
 }
 
@@ -335,7 +349,7 @@ fn trip_if_necessary(host: &str, test_mode: bool) {
 }
 
 /// One bodyless request as `CanvasHttp` sends it: (status, Location, headers, body).
-async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr], token: Option<&str>, body: Option<(&str, &[u8])>) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
+async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr], token: Option<&str>, body: Option<(&str, &[u8])>, headers_only: bool) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     let mut head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
     if let Some(token) = token {
         if !token.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
@@ -346,7 +360,7 @@ async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr], token: Opt
     if let Some((content_type, bytes)) = body {
         head.push_str(&format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n", bytes.len()));
     }
-    send(u, addrs, head, body.map_or(&[], |(_, bytes)| bytes), OPEN_TIMEOUT, READ_TIMEOUT).await
+    send_with_tls(u, addrs, head, body.map_or(&[], |(_, bytes)| bytes), OPEN_TIMEOUT, READ_TIMEOUT, tls, headers_only).await
 }
 
 /// One request: the request line and headers in `head` (Host and Connection
@@ -359,7 +373,7 @@ async fn send(
     open_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
-    send_with_tls(u, addrs, head, body, open_timeout, read_timeout, tls).await
+    send_with_tls(u, addrs, head, body, open_timeout, read_timeout, tls, false).await
 }
 
 /// Net::HTTP requests to configured service endpoints use VERIFY_PEER.
@@ -407,13 +421,13 @@ pub(crate) async fn service_request(
     let addrs: Vec<_> = tokio::net::lookup_host((u.host.as_str(), u.port))
         .await.map_err(|_| HttpError::Unresolvable)?.collect();
     if addrs.is_empty() { return Err(HttpError::Unresolvable); }
-    let (status, _, headers, body) = send_with_tls(&u, &addrs, head, body, TIMEOUT, TIMEOUT, verified_tls).await?;
+    let (status, _, headers, body) = send_with_tls(&u, &addrs, head, body, TIMEOUT, TIMEOUT, verified_tls, false).await?;
     Ok(HttpFullResponse { status, headers, body })
 }
 
 async fn send_with_tls(
     u: &Url, addrs: &[std::net::SocketAddr], head: String, body: &[u8],
-    open_timeout: Duration, read_timeout: Duration, connector: fn() -> TlsConnector,
+    open_timeout: Duration, read_timeout: Duration, connector: fn() -> TlsConnector, headers_only: bool,
 ) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     let tcp = tokio::time::timeout(open_timeout, TcpStream::connect(addrs))
         .await
@@ -433,9 +447,9 @@ async fn send_with_tls(
             .await
             .map_err(|_| HttpError::OpenTimeout)?
             .map_err(|e| HttpError::Io(e.to_string()))?;
-        exchange(stream, &request, read_timeout).await
+        exchange(stream, &request, read_timeout, headers_only).await
     } else {
-        exchange(tcp, &request, read_timeout).await
+        exchange(tcp, &request, read_timeout, headers_only).await
     }
 }
 
@@ -584,6 +598,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut s: S,
     request: &[u8],
     read_timeout: Duration,
+    headers_only: bool,
 ) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     s.write_all(request).await.map_err(|e| HttpError::Io(e.to_string()))?;
     let mut raw = Vec::new();
@@ -599,7 +614,11 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         if n == 0 {
             break;
         }
+        let start = raw.len().saturating_sub(3);
         raw.extend_from_slice(&buf[..n]);
+        if headers_only && raw[start..].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
     }
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or(HttpError::Io("no header end".into()))?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
@@ -623,7 +642,9 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         }
         resp_headers.push((k, v.to_string()));
     }
-    if chunked {
+    if headers_only {
+        body.clear();
+    } else if chunked {
         body = dechunk(&body).ok_or(HttpError::Io("bad chunked body".into()))?;
     }
     Ok((status, location, resp_headers, body))
