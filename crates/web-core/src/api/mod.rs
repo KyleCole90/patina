@@ -589,7 +589,13 @@ where
                                     // API actions such as course settings also list LTI placements.
                                     let tools = crate::page::rce::DisplayTools::new(&c.ctx);
                                     let action = crate::page::rce::DISPLAY_TOOLS.scope(tools, handler(c));
-                                    match (action.await, anonymous) {
+                                    let body = original.as_ref().unwrap_or(&bytes);
+                                    let outcome = if body.is_empty() {
+                                        action.await
+                                    } else {
+                                        crate::rescue::with_request_body(Body::from(body.clone()), action).await.0
+                                    };
+                                    match (outcome, anonymous) {
                                         (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, &parts, res).await,
                                         (Err(Fallback::LOGIN_REQUIRED), Some(ctx)) if parts.uri.path().starts_with("/api/") => {
                                             let res = ApiError::Unauthenticated.render(Encoding::from_headers(&parts.headers));

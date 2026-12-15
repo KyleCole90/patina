@@ -362,27 +362,30 @@ where
         dates::DATES.scope(Default::default(), rce::DISPLAY_TOOLS.scope(tools, handler(r)))
     };
     let loaded_flash = outcome.as_ref().is_ok_and(|r| r.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()));
-    let outcome = match outcome {
-        // `require_reacceptance_of_terms` runs before the action's own filters
-        Ok(r) if crate::session::requires_terms(&r, &parts.method) => crate::session::terms_required(r).await,
-        // `initiate_session_from_token` runs next
-        Ok(r) if r.params.get("session_token").is_some() => {
-            match crate::session::initiate_session_from_token(&r, &parts).await {
-                Ok(Some(res)) => Ok(res),
-                Ok(None) => handler(r).await,
-                Err(f) => Err(f),
+    let action = async {
+        match outcome {
+            // `require_reacceptance_of_terms` runs before the action's own filters
+            Ok(r) if crate::session::requires_terms(&r, &parts.method) => crate::session::terms_required(r).await,
+            // `initiate_session_from_token` runs next
+            Ok(r) if r.params.get("session_token").is_some() => {
+                match crate::session::initiate_session_from_token(&r, &parts).await {
+                    Ok(Some(res)) => Ok(res),
+                    Ok(None) => handler(r).await,
+                    Err(f) => Err(f),
+                }
             }
-        }
-        Ok(r) if !any_format && matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) => {
-            match crate::routes::career_redirect(&r, &parts.headers).await {
-                Ok(Some(res)) => Ok(res),
-                Ok(None) => handler(r).await,
-                Err(f) => Err(f),
+            Ok(r) if !any_format && matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) => {
+                match crate::routes::career_redirect(&r, &parts.headers).await {
+                    Ok(Some(res)) => Ok(res),
+                    Ok(None) => handler(r).await,
+                    Err(f) => Err(f),
+                }
             }
+            Ok(r) => handler(r).await,
+            Err(f) => Err(f),
         }
-        Ok(r) => handler(r).await,
-        Err(f) => Err(f),
     };
+    let (outcome, body) = crate::rescue::with_request_body(body, action).await;
     // redirect_to runs flash.keep. Otherwise commit the discard in
     // the same cookie as the handler's writes, even on an error.
     let mut outcome = outcome;

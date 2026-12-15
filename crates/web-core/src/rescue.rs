@@ -6,6 +6,9 @@
 //! A handler that reaches the same raise as Rails calls [`server_error`]
 //! with the exception Rails raises there.
 
+use std::cell::RefCell;
+
+use axum::body::{Body, Bytes, to_bytes};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -32,6 +35,27 @@ pub struct Action<'a> {
     /// `@context` when `set_response_headers` ran (`store_context_meta`):
     /// its class name and id.
     pub context: Option<(&'a str, i64)>,
+}
+
+tokio::task_local! {
+    static REQUEST_BODY: RefCell<Body>;
+}
+
+/// A handler may have collected RequestFacts before API or page dispatch.
+/// Keep the original body available to a rescue, without reading a page's
+/// stream on successful requests. The dispatcher still owns it on return.
+pub async fn with_request_body<F: Future>(body: Body, action: F) -> (F::Output, Body) {
+    let mut scoped = std::pin::pin!(REQUEST_BODY.scope(RefCell::new(body), action));
+    let outcome = scoped.as_mut().await;
+    let body = scoped.take_value().expect("request body scope").into_inner();
+    (outcome, body)
+}
+
+async fn request_body() -> Bytes {
+    let Ok(body) = REQUEST_BODY.try_with(RefCell::take) else { return Bytes::new() };
+    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
+    REQUEST_BODY.with(|slot| *slot.borrow_mut() = Body::from(bytes.clone()));
+    bytes
 }
 
 /// The request as `Canvas::Errors::Info` reads it, kept before the handler
@@ -125,23 +149,18 @@ async fn log_exception(
     team: &str,
     html_xhr: bool,
 ) -> Result<i64, Fallback> {
-    // `request.request_parameters`: a form or JSON body's params
-    // Rails parses only form, multipart and JSON bodies; any other is `{}`
-    let ct = f.header("content-type");
-    let media = ct.unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let parsed = matches!(
-        media.as_str(),
-        "" | "application/x-www-form-urlencoded" | "multipart/related" | "multipart/form-data" | "text/x-json"
-            | "application/jsonrequest" | "application/problem+json"
-    ) || media.starts_with("application/json");
-    let request_parameters = match (&f.body, f.has_body) {
-        (_, false) => "{}".to_string(),
-        _ if !parsed => "{}".to_string(),
-        // a body the handler didn't read, or one Rails fails to parse
-        (body, true) => body
-            .as_deref()
-            .and_then(|b| crate::api::error_report::inspect_body(ct, b))
-            .ok_or(Fallback("rescue request_parameters"))?,
+    let request_parameters = if f.has_body {
+        let buffered;
+        let body = match f.body.as_deref() {
+            Some(body) => body,
+            None => {
+                buffered = request_body().await;
+                &buffered
+            }
+        };
+        crate::api::error_report::inspect_body(f.header("content-type"), body).unwrap_or_else(|| "{}".into())
+    } else {
+        "{}".into()
     };
     let mut meta = format!("{}o={};n={};", token_meta(ctx).await?, act.controller, act.action);
     if let Some((t, i)) = act.context {
