@@ -97,6 +97,20 @@ SETS["access"] = lambda s: list(access(s))
 def checkpoints(s):
     import json
 
+    for who in ("teach", "outsider", None):
+        yield Case(f"assignment dates {who}", f"/api/v1/courses/{s['course']}/assignments/{s['dated']}/date_details",
+                   who, "PUT", {"Accept": "application/json", "Content-Type": "application/json"}, write=True,
+                   raw_body=json.dumps({"due_at": "2027-04-04T12:00:00Z", "assignment_overrides": []}))
+
+    for key in ("dates", "missing", "invalid", "stale", "tagged"):
+        path = f"/api/v1/courses/{s['course']}/discussion_topics/{s[key]}/date_details"
+        form = {"reply_to_topic_due_at": "2027-04-02T12:00:00Z", "required_replies_due_at": "2027-04-06T12:00:00Z"}
+        if key == "tagged":
+            path += "/convert_tag_overrides"
+            form = {}
+        for who in (["teach", "outsider", None] if key in ("dates", "tagged") else ["teach"]):
+            yield Case(f"checkpoint {key} {who}", path, who, "PUT", {"Accept": "application/json"}, form, True)
+
     query = (Path(__file__).resolve().parents[1] / "graphql/w12/gcreate_doc.graphql").read_text()
     for published, who in [(True, "teach"), (False, "teach"), (True, "outsider"), (True, None)]:
         title = "Debate"
@@ -142,6 +156,47 @@ def quizzes(s):
 SETS["quizzes"] = lambda s: list(quizzes(s))
 
 
+def topic_overrides(s):
+    import json
+
+    docs = Path(__file__).resolve().parents[1] / "graphql/w12"
+    for action, doc in [("CreateDiscussionTopic", "gcreate_doc.graphql"), ("UpdateDiscussionTopic", "gtopic_doc.graphql")]:
+        for override in [{"courseSectionId": "999999"}, {"studentIds": ["999999"]}, {"title": "Bad"}]:
+            variables = {"title": "Topic", "message": "<p>Discussion</p>", "discussionType": "threaded"}
+            if action == "CreateDiscussionTopic":
+                variables.update(contextId=str(s["course"]), contextType="Course", ungradedDiscussionOverrides=[override])
+            else:
+                variables.update(discussionTopicId=str(s["topic"]), assignment={
+                    "assignmentGroupId": str(s["group"]), "pointsPossible": 10, "setAssignment": False,
+                    "assignmentOverrides": [override]})
+            body = json.dumps({"operationName": action, "query": (docs / doc).read_text(), "variables": variables})
+            for who in (["teach", "outsider", None] if "title" in override else ["teach"]):
+                yield Case(f"{action} {next(iter(override))} {who}", "/api/graphql", who, "POST",
+                           {"Content-Type": "application/json", "Accept": "application/json", "X-Canvas-Test-Forgery": "0"},
+                           write=True, raw_body=body)
+
+
+SETS["topics"] = lambda s: list(topic_overrides(s))
+
+
+def quizdates(s):
+    import json
+
+    for key, name, due in [("closed", "move", "2026-05-09T11:00:00Z"), ("open", "close", "2026-02-10T13:00:00Z"),
+                           ("open", "move", "2026-05-13T13:00:00Z"), ("open", "blank", None),
+                           ("open", "override", "2026-05-14T13:00:00Z"), ("open", "blocked", "2026-02-13T12:00:00Z")]:
+        payload = {"due_at": due}
+        if name in ("blank", "override", "blocked"):
+            payload = {"assignment_overrides": [{"course_section_id": s["section"], "due_at": due}]}
+        for who in (["teach", "outsider", None] if name == "move" else ["teach"]):
+            yield Case(f"quiz dates {key} {name} {who}", f"/api/v1/courses/{s['course']}/quizzes/{s[key]}/date_details",
+                       who, "PUT", {"Accept": "application/json", "Content-Type": "application/json"},
+                       write=True, raw_body=json.dumps(payload))
+
+
+SETS["quizdates"] = lambda s: list(quizdates(s))
+
+
 def wiki(s):
     import json
 
@@ -159,3 +214,55 @@ def wiki(s):
 
 
 SETS["wiki"] = lambda s: list(wiki(s))
+
+
+def peer(s):
+    import json
+
+    for key in ("plain", "rubric", "automatic", "pr_da", "pr_mod"):
+        for bulk in (False, True):
+            path = "assign_peer_reviews" if bulk else f"peer_reviews/users/{s['stu']}"
+            data = {"peer_review_count": 1} if bulk else {"reviewee_id": s["stu2"]}
+            for who in (["teach", "outsider", None] if key == "plain" else ["teach"]):
+                yield Case(f"peer {key} {bulk} {who}", f"/courses/{s['course']}/assignments/{s[key]}/{path}",
+                           who, "POST", {"Accept": "application/json", "Content-Type": "application/json"},
+                           write=True, raw_body=json.dumps(data))
+
+
+SETS["peer"] = lambda s: list(peer(s))
+
+
+def copy_cases(s):
+    import json
+
+    for key in ("source", "retry", "essay", "blueprint", "pts_bare", "detector", "tool_plain", "discussion", "pr", "quiz", "wiki", "positioned"):
+        aid = s["source" if key in ("retry", "blueprint") else key]
+        data = {"target_assignment_id": s["failed"]} if key == "retry" else {}
+        if key == "blueprint":
+            aid = s["quiz"]
+            data = {"target_assignment_id": s["failed_quiz"], "target_course_id": s["child"]}
+        for who in (["teach", "outsider", None] if key == "source" else ["teach"]):
+            yield Case(f"duplicate {key} {who}", f"/api/v1/courses/{s['course']}/assignments/{aid}/duplicate",
+                       who, "POST", {"Accept": "application/json", "Content-Type": "application/json"},
+                       write=True, raw_body=json.dumps(data))
+    for key in ("pr", "wiki", "discussion"):
+        for who in (["teach", "outsider", None] if key == "pr" else ["teach"]):
+            yield Case(f"destroy {key} {who}", f"/api/v1/courses/{s['course']}/assignments/{s[key]}",
+                       who, "DELETE", {"Accept": "application/json"}, write=True)
+
+
+SETS["copy"] = lambda s: list(copy_cases(s))
+
+
+def versions(s):
+    import json
+    yield Case("ab guid", f"/api/v1/courses/{s['course']}/assignments/{s['values']}?include[]=ab_guid", "teach", write=True)
+
+    for key in ("values", "mismatch", "array"):
+        for who in (["teach", "outsider", None] if key == "values" else ["teach"]):
+            yield Case(f"version {key} {who}", f"/api/v1/courses/{s['course']}/assignments/{s[key]}/date_details",
+                       who, "PUT", {"Accept": "application/json", "Content-Type": "application/json"},
+                       write=True, raw_body=json.dumps({"due_at": "2026-05-13T13:00:00Z"}))
+
+
+SETS["versions"] = lambda s: list(versions(s))

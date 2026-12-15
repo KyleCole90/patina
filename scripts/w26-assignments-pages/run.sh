@@ -18,7 +18,22 @@ case "$1" in
   pages|access) extra="; cat $script_dir/seed.rb" ;;
   checkpoints) extra="; cat $script_dir/checkpoints.rb" ;;
   quizzes) extra="; cat $script_dir/quizzes.rb" ;;
+  topics) extra="; cat $script_dir/topics.rb" ;;
+  quizdates) extra="; cat $script_dir/quizdates.rb" ;;
   wiki) extra="; cat $script_dir/wiki.rb" ;;
+  copy) extra="; cat $script_dir/copy.rb" ;;
+  versions) extra="; cat $script_dir/versions.rb" ;;
+  peer)
+    extra="; cat $script_dir/peer.rb"
+    # AssessmentRequest generates a 40-character slug per request.
+    # Its stream item carries the same slug in the serialized record.
+    # A new submission also stores its random anonymous_id in version 1.
+    driver=$(mktemp)
+    trap 'rm -f "$driver"' EXIT
+    sed '/^        out.append(line)/i\        if table in ("public.assessment_requests", "public.stream_items"):\n            line = re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9]{40}(?![A-Za-z0-9])", "SLUG", line)\n        if table and table.startswith("public.versions") and "\\tSubmission\\t" in line:\n            line = re.sub(r"anonymous_id: [A-Za-z0-9]{5}\\b", "anonymous_id: ANON", line)' \
+      rust/scripts/timeparse/diff.py > "$driver"
+    export PYTHONPATH="$PWD/rust/scripts"
+    ;;
   settings)
     extra="; sed '/^puts out.to_json/d' $script_dir/seed.rb; cat $script_dir/similarity.rb"
     # Rails includes the address of the anonymous view class in its
