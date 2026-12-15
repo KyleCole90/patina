@@ -4,6 +4,7 @@
 //! the GraphQL `CreateDiscussionEntry` port runs.
 
 use axum::http::StatusCode;
+use chrono::NaiveDateTime;
 use canvas_db::discussions_uploads as du;
 use canvas_db::files_store as fdb;
 use canvas_db::graphql_discussions as gdisc;
@@ -16,7 +17,7 @@ use canvas_policy::ids::UserId;
 use canvas_serializers::discussion::EntryArgs;
 
 use super::super::courses::{Outcome, unauthorized};
-use super::{DiscPerm, ResolvedContext, context_base_scope, context_can};
+use super::{DiscPerm, ResolvedContext, context_base_scope};
 use crate::api::{Call, Fallback};
 use crate::file_store::{self, LocalStore, UploadedFile};
 use crate::routes::graphql::compute_subscription_hold;
@@ -107,10 +108,9 @@ pub(crate) async fn save_entry(
                 user_id: Some(UserId(me)),
                 workflow_state: "active".into(),
             };
-            let stud = match ctx {
-                ResolvedContext::Course(_) => context_can(p, ctx, Some(UserId(me)), "participate_as_student"),
-                ResolvedContext::Group(_) => false,
-            };
+            let stud = super::module_action::context_course_id(ctx)
+                .and_then(|cid| p.facts.courses.get(&canvas_policy::ids::CourseId(cid)))
+                .is_some_and(|course| p.grants(course, Some(UserId(me)), "participate_as_student"));
             (p.grants(&draft, Some(UserId(me)), "create"), stud, p.grants(&draft, Some(UserId(me)), "attach"))
         })
         .await?;
@@ -226,41 +226,58 @@ pub(crate) async fn save_entry(
     )
     .await?;
 
-    // Only the first entry submits. Later saves synchronize attachments.
-    let mut graded_sub = None;
-    let mut first_submission: Option<i64> = None;
+    let module_course = super::module_action::context_course_id(ctx);
+    let mut submission_topic = topic.id;
+    let mut graded_subs = Vec::new();
+    let mut pending = Vec::new();
+    let mut checkpoints = false;
     if let Some(aid) = assignment_id {
         crate::routes::lti::asset_processor_entry_precheck(&call.ctx, topic.assignment_id, topic.root_account_id, Some(me)).await?;
-        let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid).await? else {
-            return Err(Fallback("discussion_entry#add_entry graded topic"));
-        };
-        if asgn.has_sub_assignments {
-            return Err(Fallback("discussion_entry#add_entry graded checkpoints"));
-        }
-        // Overrides only shape a student's submission due dates, which
-        // `SubmissionLifecycleManager` already wrote on the row a first entry submits;
-        // an instructor's entry submits nothing
-        let differentiated = asgn.only_visible_to_overrides || gw7::has_active_overrides_for_assignment(pool, aid).await?;
-        if differentiated && is_student && gw7::find_active_submission_for_user(pool, aid, me).await?.is_none() {
-            return Err(Fallback("discussion_entry#add_entry graded overrides without submission"));
-        }
-        if is_student {
-            if asgn.group_category_id.is_some() || topic.root_topic_id.is_some() {
-                return Err(Fallback("discussion_entry#add_entry graded topic"));
-            }
-            match gw7::find_active_submission_for_user(pool, aid, me).await? {
-                Some((sid, Some(st), ws, _)) if st == "discussion_topic" && ws != "unsubmitted" => {
-                    graded_sub = Some(sid);
+        // A child contributes to the course assignment, using just the student's group entries.
+        if is_student
+            && let Some(cid) = module_course
+            && let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid).await?
+            && asgn.workflow_state != "deleted"
+        {
+            let differentiated = asgn.only_visible_to_overrides
+                || gw7::has_active_overrides_for_assignment(pool, aid).await?;
+            if !differentiated || canvas_db::modules_rows::visible_assignment_ids_for_students(pool, cid, &[me])
+                .await?.contains(&aid)
+            {
+                if topic.is_root_topic() {
+                    submission_topic = gw7::child_topic_for_user(pool, topic.id, me).await?.unwrap_or(topic.id);
                 }
-                // `ensure_particular_submission`: the first entry submits.
-                _ => {
-                    canvas_db::module_events::collect(sg::submit_homework_precheck(pool, aid, me, now))
-                        .await.0.map_err(|_| Fallback("discussion_entry#add_entry graded topic submit_homework"))?;
-                    crate::routes::submissions::sub_encryption_key(call)?;
-                    first_submission = Some(aid);
+                let account = perm.facts.courses[&canvas_policy::ids::CourseId(cid)].account.0;
+                checkpoints = super::entries::checkpoints_enabled(call, account).await?;
+                if asgn.has_sub_assignments && checkpoints {
+                    let mut submits = Vec::new();
+                    let mut existing = Vec::new();
+                    plan_checkpoint_submissions(
+                        pool, me, &topic, submission_topic, cid, aid, root_entry_id.is_none(), now,
+                        &mut submits, &mut existing,
+                    ).await?;
+                    graded_subs.extend(existing.into_iter().map(|(id, _)| id));
+                    pending.extend(submits.into_iter().map(|(id, at, due)| (cid, id, Some(at), due)));
+                } else {
+                    match gw7::find_active_submission_for_user(pool, aid, me).await? {
+                        Some((sid, Some(st), ws, _)) if st == "discussion_topic" && ws != "unsubmitted" => {
+                            graded_subs.push(sid);
+                        }
+                        _ => {
+                            let due = if differentiated {
+                                gw7::submission_cached_due_date(pool, aid, me).await?.flatten()
+                            } else {
+                                None
+                            };
+                            pending.push((cid, aid, None, due));
+                        }
+                    }
                 }
             }
         }
+    }
+    if !pending.is_empty() {
+        crate::routes::submissions::sub_encryption_key(call)?;
     }
     // `context_module_action_later` (inline outside production):
     // `topic.context_module_action(user, :contributed)` on the topic's and its
@@ -275,7 +292,6 @@ pub(crate) async fn save_entry(
     let mut module_contents = vec![("DiscussionTopic", module_topic)];
     module_contents.extend(module_assignment.map(|a| ("Assignment", a)));
     let module_tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents).await?;
-    let module_course = super::module_action::context_course_id(ctx);
     // Pre-check outgoing `api_user_content` rewrite before any write so response serialization never falls back.
     super::topics::resolve_disc_api_user_content(call, ctx, me, Some(&message), "discussion_entry_0").await?;
     let entry_facts = crate::notifications::EntryFacts {
@@ -366,12 +382,13 @@ pub(crate) async fn save_entry(
     // DiscussionEntry registers its materialized view callback before
     // ensure_submission registers Submission's after-save jobs.
     enqueue_create_materialized_view(pool, topic.id, now).await?;
-    if let Some(aid) = first_submission {
-        graded_sub = Some(submit_first_entry(call, topic.id, topic.context_id, aid, me, now)
-            .await.map_err(Fallback::after_write)?);
+    for (course, aid, at, due) in pending {
+        let sid = submit_first_entry(call, submission_topic, course, aid, me, at, due, checkpoints, now)
+            .await.map_err(Fallback::after_write)?;
+        graded_subs.push(sid);
     }
-    if let Some(sid) = graded_sub {
-        sync_entry_attachments(pool, topic.id, me, sid, topic.root_account_id, now).await?;
+    for &sid in &graded_subs {
+        sync_entry_attachments(pool, submission_topic, me, sid, topic.root_account_id, now).await?;
     }
     // `send_lti_asset_processor_notification` on the entry's save
     let ap_save = || crate::routes::lti::AssetProcessorEntrySave {
@@ -499,8 +516,8 @@ pub(crate) async fn save_entry(
         attach_upload(call, plan, entry_id, &touched, me, assignment_id.and(Some(ctx)), now)
             .await.map_err(Fallback::after_write)?;
         // The second entry save sees the file the first one could not.
-        if let Some(sid) = graded_sub {
-            sync_entry_attachments(pool, topic.id, me, sid, topic.root_account_id, now).await?;
+        for &sid in &graded_subs {
+            sync_entry_attachments(pool, submission_topic, me, sid, topic.root_account_id, now).await?;
         }
         crate::routes::lti::notify_asset_processors_of_entry_ctx(&call.ctx, ap_save()).await.map_err(crate::routes::lti::after_notify)?;
     }
@@ -552,10 +569,6 @@ fn plan_upload(call: &Call, file: UploadedFile) -> Result<UploadPlan, Fallback> 
             filename.push('.');
             filename.push_str(ext);
         }
-    }
-    // thumbnails (`create_thumbnail_size`) and media objects
-    if content_type.starts_with("image") || content_type.starts_with("video") || content_type.starts_with("audio") || content_type == "application/x-flash-video" {
-        return Err(Fallback("discussion_entry#add_entry attachment image or media"));
     }
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     Ok(UploadPlan { file, store, filename, display_name, content_type })
@@ -610,7 +623,7 @@ async fn attach_upload(
         None => du::user_unfiled_folder(pool, me, now).await?.0.id,
     };
     let uuid = file_store::generate_uuid();
-    let att = fdb::insert_attachment(
+    let mut att = fdb::insert_attachment(
         pool,
         &fdb::NewAttachment {
             context_type: "User",
@@ -639,26 +652,20 @@ async fn attach_upload(
             plan.store
                 .write(att.id, &plan.filename, &plan.file.bytes)
                 .map_err(crate::api::Fallback::after_write)?;
-            // `run_after_attachment_saved`
+            crate::routes::files::thumbnail::create(&call.ctx, &plan.store, &att, now).await?;
             if plan.content_type.contains("text") {
-                let default_shard_id = canvas_db::default_shard_id(pool).await?;
-                let job = canvas_jobs::ruby::RubyJob::PerformableMethod(canvas_jobs::ruby::PerformableMethod::on_record(
-                    "Attachment",
-                    att.id,
-                    "infer_encoding",
-                )
-                // `delay.infer_encoding` from the attachment itself
-                .sender(canvas_jobs::ruby::Sender::SelfObject));
-                let opts = canvas_jobs::ruby::RubyOptions {
-                    shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
-                    ..canvas_jobs::ruby::RubyOptions::default()
-                };
+                let shard = canvas_db::default_shard_id(pool).await?;
                 let mut conn = pool.acquire().await?;
-                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-                    .await
-                    .map_err(Fallback::after_write)?;
+                file_store::enqueue_infer_encoding(&mut conn, att.id, shard, now).await?;
             }
         }
+    }
+    if plan.content_type.starts_with("video") || plan.content_type.starts_with("audio")
+        || plan.content_type == "application/x-flash-video"
+    {
+        du::mark_previewable_media(pool, att.id).await?;
+        att.media_entry_id = Some("maybe".into());
+        crate::routes::files::ensure_media_object(&call.ctx, &att).await?;
     }
     let att = file_store::handle_duplicates(pool, &att, "rename", None, now).await?;
     du::touch_user(pool, me, now).await?;
@@ -699,6 +706,79 @@ pub(super) async fn refresh_submission_version(
     Ok(())
 }
 
+/// `ensure_submission`'s checkpoint branch, before the entry is written: which
+/// checkpoints this entry makes due (`reply_to_topic` on a first top-level
+/// entry, `reply_to_entry` once there are enough replies), split into new
+/// submissions and existing ones.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_checkpoint_submissions(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    topic: &gdisc::DiscussionTopicFullRow,
+    submission_topic_id: i64,
+    course_id: i64,
+    parent_id: i64,
+    top_level: bool,
+    now: NaiveDateTime,
+    submits: &mut Vec<(i64, NaiveDateTime, Option<NaiveDateTime>)>,
+    existing: &mut Vec<(i64, Option<String>)>,
+) -> Result<(), Fallback> {
+    use crate::api::raised::db_err;
+    let (top_min, replies, reply_min) =
+        gw7::user_entry_checkpoint_stats(pool, submission_topic_id, user_id)
+            .await
+            .map_err(db_err)?;
+    // this entry, created at `now`, joins the counts when writing to submission_topic_id
+    let (top_min, replies, reply_min) = if submission_topic_id != topic.id {
+        (top_min, replies, reply_min)
+    } else if top_level {
+        (top_min.or(Some(now)), replies, reply_min)
+    } else {
+        (top_min, replies + 1, reply_min.or(Some(now)))
+    };
+    for cp in gw12::ordered_checkpoints(pool, parent_id).await.map_err(db_err)? {
+        let at = match cp.sub_assignment_tag.as_deref() {
+            Some("reply_to_topic") => top_min,
+            Some("reply_to_entry") => {
+                (replies > 0 && replies >= i64::from(topic.reply_to_entry_required_count))
+                    .then_some(reply_min)
+                    .flatten()
+            }
+            _ => continue,
+        };
+        let Some(at) = at else { continue };
+        let cp_diff = cp.only_visible_to_overrides
+            || gw7::has_active_overrides_for_assignment(pool, cp.id)
+                .await
+                .map_err(db_err)?;
+        if cp_diff
+            && !canvas_db::modules_rows::visible_assignment_ids_for_students(pool, course_id, &[user_id])
+                .await
+                .map_err(db_err)?
+                .contains(&cp.id)
+        {
+            continue;
+        }
+        match gw7::find_active_submission_for_user(pool, cp.id, user_id).await.map_err(db_err)? {
+            Some((sub_id, Some(st), ws, att_ids)) if st == "discussion_topic" && ws != "unsubmitted" => {
+                existing.push((sub_id, att_ids));
+            }
+            _ => {
+                let eff_due = if cp_diff {
+                    gw7::submission_cached_due_date(pool, cp.id, user_id)
+                        .await
+                        .map_err(db_err)?
+                        .flatten()
+                } else {
+                    None
+                };
+                submits.push((cp.id, at, eff_due));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `DiscussionTopic#ensure_particular_submission` for a student's first entry:
 /// `assignment.submit_homework(user, submission_type: "discussion_topic", submitted_at:
 /// <earliest active entry>)`, then the submission save jobs.
@@ -708,26 +788,19 @@ async fn submit_first_entry(
     course_id: i64,
     assignment_id: i64,
     user_id: i64,
+    submitted_at: Option<NaiveDateTime>,
+    override_due: Option<NaiveDateTime>,
+    checkpoints: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let (submitted_at, _) = gw12::user_entry_stats(pool, topic_id, user_id).await?;
+    let submitted_at = match submitted_at {
+        Some(at) => Some(at),
+        None => gw12::user_entry_stats(pool, topic_id, user_id).await?.0,
+    };
     let (due_at, post_manually) = gw12::assignment_due_and_post_manually(pool, assignment_id)
         .await?
-        .ok_or(Fallback("discussion_entry#add_entry graded topic"))?;
-    let course = gdisc::find_course_meta(pool, course_id)
-        .await?
-        .ok_or(Fallback("discussion_entry#add_entry graded topic"))?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    let env = canvas_flags::Env {
-        pool,
-        registry: &call.ctx.app.flags,
-        site_admin_id: site_admin,
-        domain_root_account_id: Some(call.ctx.domain_root_account.id),
-        local: call.ctx.app.test_mode,
-    };
-    let acct = canvas_flags::Target::account(&env, course.account_id).await?;
-    let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let ek = crate::routes::submissions::sub_encryption_key(call)?.to_string();
     let opts = sg::SubmitHomeworkOpts {
         submission_type: Some("discussion_topic"),
@@ -742,7 +815,7 @@ async fn submit_first_entry(
         eula_agreement_timestamp: None,
         resource_link_lookup_uuid: None,
         annotatable_attachment_id: None,
-        effective_due_date: due_at,
+        effective_due_date: override_due.or(due_at),
         post_manually,
         discussion_checkpoints_enabled: checkpoints,
         encryption_key: &ek,
@@ -750,7 +823,7 @@ async fn submit_first_entry(
     };
     let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, assignment_id, user_id, &opts, now))
         .await?
-        .map_err(|_| Fallback::after_write(Fallback("discussion_entry#add_entry submit_homework")))?;
+        .map_err(Fallback::after_write)?;
     crate::routes::lti::notify_asset_processors_ctx(&call.ctx, assignment_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
     // ensure_particular_submission saves the attachment list after
     // submit_homework. The second save also schedules the singleton jobs.

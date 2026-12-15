@@ -1466,7 +1466,7 @@ pub(super) async fn deleted_file_as(
 
 /// `Attachment#ensure_media_object`. Run after authorization and after any
 /// fallible response preparation, so handing off to Rails cannot queue twice.
-pub(super) async fn ensure_media_object(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
+pub(crate) async fn ensure_media_object(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
     use canvas_jobs::{progress, queue::priority, ruby::{self, RubyValue, Target}};
 
     const TAG: &str = "add_media_files";

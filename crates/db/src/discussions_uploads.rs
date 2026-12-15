@@ -130,3 +130,43 @@ pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Resu
         .await?;
     Ok(())
 }
+
+/// Attachment#default_values marks a newly uploaded previewable media file.
+pub async fn mark_previewable_media(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.attachments SET media_entry_id = 'maybe' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// AttachmentFu#create_or_update_thumbnail for a new local attachment.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_thumbnail(
+    pool: &PgPool,
+    att: &crate::files_store::AttachmentRow,
+    filename: &str,
+    width: i32,
+    height: i32,
+    size: i64,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.thumbnails
+         (parent_id, content_type, filename, thumbnail, size, width, height, created_at, updated_at, uuid, namespace)
+         VALUES ($1, $2, $3, 'thumb', $4, $5, $6, $7, $7, $8, $9)",
+    )
+    .bind(att.id)
+    .bind(att.content_type.as_deref())
+    .bind(filename)
+    .bind(size)
+    .bind(width)
+    .bind(height)
+    .bind(now)
+    .bind(uuid)
+    .bind(att.namespace.as_deref())
+    .execute(pool)
+    .await
+    .map(drop)
+}
