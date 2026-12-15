@@ -527,12 +527,7 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
     if html {
         return Err(Fallback::UNKNOWN_FORMAT);
     }
-    if canvas_db::settings::get(pool, "read_from_pv4")
-        .await?
-        .is_some_and(|v| v == "true")
-    {
-        return Err(Fallback("page views pv4"));
-    }
+
     let allowed_accounts: Option<Vec<i64>> = if me == target_id {
         None
     } else {
@@ -576,29 +571,59 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
         .get("per_page")
         .map_or(10, api::paginate::ruby_to_i)
         .clamp(1, PAGE_VIEWS_MAX_PER_PAGE);
-    let current: i64 = match call.params.get("page") {
-        None | Some("") => 1,
-        Some(p) => {
-            let n = api::paginate::ruby_to_i(p);
-            if n < 1 {
-                return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    // `api_v1_user_page_views_url(url_options)`: the raw start/end that
+    // parsed, which `Api.paginate` then repeats from the request's query
+    let mut base = format!("{}/api/v1/users/{target_id}/page_views", call.origin);
+    let url_opts: Vec<String> = [("end_time", end_time.is_some()), ("start_time", start_time.is_some())]
+        .into_iter()
+        .filter_map(|(k, parsed)| {
+            let raw = call.params.get(k).filter(|_| parsed)?;
+            Some(format!("{k}={}", crate::api::params::cgi_escape(raw)))
+        })
+        .collect();
+    if !url_opts.is_empty() {
+        base.push('?');
+        base.push_str(&url_opts.join("&"));
+    }
+    let (rows, link) = if canvas_db::audit_rows::page_views_pv4(pool).await? {
+        let result = crate::routes::page_views::pv4::fetch(
+            &call, target_id, allowed_accounts.is_some().then_some(me), start_time, end_time,
+            per_page, call.params.get("page"),
+        ).await?;
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(res) => return Ok(res),
+        };
+        let link = batch.links(&call, &base, per_page);
+        (batch.rows, link)
+    } else {
+        let current: i64 = match call.params.get("page") {
+            None | Some("") => 1,
+            Some(p) => {
+                let n = api::paginate::ruby_to_i(p);
+                if n < 1 {
+                    return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+                }
+                n
             }
-            n
-        }
+        };
+        let offset = (current - 1).saturating_mul(per_page);
+        let mut rows = db::list_page_views(
+            pool,
+            target_id,
+            start_time,
+            end_time,
+            allowed_accounts.as_deref(),
+            offset,
+            per_page + 1,
+        )
+        .await?;
+        let has_next = rows.len() as i64 > per_page;
+        rows.truncate(per_page as usize);
+
+        let link = link_header_no_total(&base, &call.params, current, per_page, has_next, !rows.is_empty());
+        (rows, link)
     };
-    let offset = (current - 1).saturating_mul(per_page);
-    let mut rows = db::list_page_views(
-        pool,
-        target_id,
-        start_time,
-        end_time,
-        allowed_accounts.as_deref(),
-        offset,
-        per_page + 1,
-    )
-    .await?;
-    let has_next = rows.len() as i64 > per_page;
-    rows.truncate(per_page as usize);
 
     let dk_ids: Vec<i64> = rows.iter().filter_map(|r| r.developer_key_id).collect();
     let dk_map: HashMap<i64, Option<String>> =
@@ -654,21 +679,6 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
         })
         .collect();
 
-    // `api_v1_user_page_views_url(url_options)`: the raw start/end that
-    // parsed, which `Api.paginate` then repeats from the request's query
-    let mut base = format!("{}/api/v1/users/{target_id}/page_views", call.origin);
-    let url_opts: Vec<String> = [("end_time", end_time.is_some()), ("start_time", start_time.is_some())]
-        .into_iter()
-        .filter_map(|(k, parsed)| {
-            let raw = call.params.get(k).filter(|_| parsed)?;
-            Some(format!("{k}={}", crate::api::params::cgi_escape(raw)))
-        })
-        .collect();
-    if !url_opts.is_empty() {
-        base.push('?');
-        base.push_str(&url_opts.join("&"));
-    }
-    let link = link_header_no_total(&base, &call.params, current, per_page, has_next, !out.is_empty());
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 

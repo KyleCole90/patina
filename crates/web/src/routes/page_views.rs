@@ -20,6 +20,8 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::users::Perm;
 
+pub(super) mod pv4;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -217,16 +219,14 @@ async fn page_views_csv_action(call: Call, user_id_raw: String) -> Result<Respon
         .as_ref()
         .filter(|l| matches!(l.source, crate::auth::Source::Session))
     else {
+        if call.ctx.session.is_none() && let Some(rc) = &call.ctx.request_context {
+            rc.forget_session_id();
+        }
         return Ok(plain_401("Unauthenticated"));
     };
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "read_from_pv4")
-        .await?
-        .is_some_and(|v| v == "true")
-    {
-        return Err(Fallback("page views pv4"));
-    }
+
     let found = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &user_id_raw).await?;
     let Some(target_id) = found else {
         return Ok(call.error(ApiError::NotFound));
@@ -243,7 +243,11 @@ async fn page_views_csv_action(call: Call, user_id_raw: String) -> Result<Respon
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "view_statistics"))
         .await?;
     if !allowed {
-        return Ok(plain_401("Unauthorized"));
+        // Authorization halts before the CSV action cancels the cache buster.
+        let mut res = plain_401("Unauthorized");
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        return Ok(res);
     }
 
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
@@ -304,16 +308,27 @@ async fn page_views_csv_action(call: Call, user_id_raw: String) -> Result<Respon
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(300)
         .max(0);
-    let rows = db::list_page_views(
-        pool,
-        target_id,
-        start_time,
-        end_time,
-        allowed_accounts.as_deref(),
-        0,
-        limit,
-    )
-    .await?;
+    let rows = if canvas_db::audit_rows::page_views_pv4(pool).await? {
+        let mut rows = Vec::new();
+        let mut page = None;
+        while rows.len() < limit as usize {
+            let result = pv4::fetch(&call, target_id, allowed_accounts.is_some().then_some(me),
+                start_time, end_time, limit, page.as_deref()).await?;
+            let batch = match result {
+                Ok(batch) => batch,
+                Err(res) => return Ok(res),
+            };
+            rows.extend(batch.rows);
+            if batch.next.is_none() || batch.next == page {
+                break;
+            }
+            page = batch.next;
+        }
+        rows.truncate(limit as usize);
+        rows
+    } else {
+        db::list_page_views(pool, target_id, start_time, end_time, allowed_accounts.as_deref(), 0, limit).await?
+    };
 
     let mut body = String::new();
     if !rows.is_empty() {

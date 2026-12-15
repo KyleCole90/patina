@@ -17,7 +17,7 @@ use crate::api::{self, Call, Fallback};
 use crate::{AppState, Source};
 use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
 
-mod pv5;
+pub(super) mod pv5;
 
 pub fn routes() -> Router<AppState> {
     Router::new()

@@ -14,7 +14,7 @@ use crate::canvas_http::{self, HttpError, HttpFullResponse};
 
 /// `PageViews::Configuration.configured?` and its `uri`: config/pv5.yml's
 /// section for the Rails env, read once.
-fn config(test_mode: bool) -> &'static Option<Result<String, String>> {
+pub(in crate::routes) fn config(test_mode: bool) -> &'static Option<Result<String, String>> {
     static CFG: std::sync::OnceLock<Option<Result<String, String>>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
         let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
@@ -68,8 +68,12 @@ fn error_json(call: &Call, status: StatusCode, message: impl Into<String>) -> Re
 
 /// `ServiceBase#request_headers`: a services JWT for the requesting user.
 async fn request_headers(call: &Call) -> Result<Vec<(&'static str, String)>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap_or_default();
+    headers_for_user(call, me).await
+}
+
+pub(in crate::routes) async fn headers_for_user(call: &Call, me: i64) -> Result<Vec<(&'static str, String)>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let base = crate::session_sync::global_base(pool).await.map_err(api::raised::db_err)?;
     let uuid = canvas_db::users_rows::user_uuid(pool, me).await.map_err(api::raised::db_err)?;
     let now = call.ctx.clock.now().timestamp();
@@ -90,7 +94,7 @@ async fn request_headers(call: &Call) -> Result<Vec<(&'static str, String)>, Fal
 }
 
 /// The Ruby exception `CanvasHttp.request` or `Net::HTTP` raises for `err`.
-fn http_raised(err: &HttpError, url: &str) -> (&'static str, String) {
+pub(in crate::routes) fn http_raised(err: &HttpError, url: &str) -> (&'static str, String) {
     let host = canvas_http::host(url).unwrap_or_default();
     let port = url
         .split_once("://")
