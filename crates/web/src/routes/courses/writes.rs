@@ -2323,7 +2323,7 @@ pub(super) async fn save_syllabus_versions(
     save_syllabus_versions_in(conn, course_id, old_body, user_id, leading, now, &crate::routes::calendar::tz::CalTz::utc()).await
 }
 
-async fn save_syllabus_versions_in(
+pub(super) async fn save_syllabus_versions_in(
     conn: &mut canvas_db::PgConnection,
     course_id: i64,
     old_body: Option<&str>,
@@ -4615,7 +4615,7 @@ pub(crate) async fn remove_pacing_overrides_inline(
     crate::routes::assignments::slm::recompute(pool, &run, now).await
 }
 
-async fn release_mastery_paths_inline(
+pub(super) async fn release_mastery_paths_inline(
     pool: &canvas_db::PgPool, course: i64, root: i64, zone: &crate::routes::calendar::tz::CalTz, now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_db::assignment_versions as av;
@@ -4630,7 +4630,14 @@ async fn release_mastery_paths_inline(
     for id in quizzes {
         let mut attrs = av::load_table_attrs(pool, "quizzes", id).await.map_err(Fallback::after_write)?;
         attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
-        let text = attrs.version_yaml(&["context_id", "only_visible_to_overrides", "context_type"]);
+        // The quiz save callbacks read these attributes before SimplyVersioned
+        // enumerates the remaining columns in schema order.
+        let text = attrs.version_yaml(&[
+            "context_id", "only_visible_to_overrides", "context_type", "title", "points_possible",
+            "workflow_state", "description", "cant_go_back", "show_correct_answers_last_attempt",
+            "assignment_id", "require_lockdown_browser_for_results", "question_count", "due_at",
+            "lock_at", "unlock_at",
+        ]);
         canvas_db::quizzes_store::insert_quiz_version(pool, id, &text, now).await?;
     }
     if !assignments.is_empty() {
@@ -4646,7 +4653,7 @@ async fn release_mastery_paths_inline(
 /// `disable_conditional_release`: `ConditionalRelease::Service
 /// .delay_if_production(priority: LOW, n_strand: ["conditional_release_unassignment",
 /// root]).release_mastery_paths_content_in_course(course)`.
-async fn enqueue_release_mastery_paths(
+pub(super) async fn enqueue_release_mastery_paths(
     conn: &mut canvas_db::PgConnection,
     pool: &canvas_db::PgPool,
     course_id: i64,

@@ -1292,12 +1292,7 @@ async fn user_progress_action(
 /// syllabus attachment associations.
 async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Option<&str>, me: i64) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
-    let row = cdb::course_version_row(&mut conn, course.id).await?;
-    drop(conn);
-    if row.has_attachment_associations || row.tab_configuration.is_some() || row.start_at.is_some() || row.conclude_at.is_some() {
-        return Err(Fallback("restore_version version yaml"));
-    }
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let owner = crate::user_content::Owner {
         class: "Course",
         id: Some(course.id),
@@ -1317,13 +1312,14 @@ async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Opt
     let settings = yaml::encode(&YamlVal::Hash(entries));
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     cdb::update_course_syllabus_and_settings(&mut tx, course.id, body, &settings, now).await?;
-    super::writes::save_syllabus_versions(
+    super::writes::save_syllabus_versions_in(
         &mut tx,
         course.id,
         course.syllabus_body.as_deref(),
         me,
         super::writes::RESTORE_VERSION_LEADING,
         now,
+        &zone,
     )
     .await?;
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
@@ -1699,18 +1695,16 @@ async fn restore_version_action(
         return Ok(call.error(ApiError::NotFound));
     };
     // `@version.model.syllabus_body`, then `sanitize_field` on save
-    let body = match yaml::decode(ver.yaml.as_deref().unwrap_or("")) {
-        Ok(YamlVal::Hash(entries)) => entries.into_iter().find_map(|(k, v)| match (k, v) {
-            (YamlVal::Str(k), YamlVal::Str(b)) if k == "syllabus_body" => Some(Some(b)),
-            (YamlVal::Str(k), YamlVal::Nil) if k == "syllabus_body" => Some(None),
-            _ => None,
-        }),
+    // SimplyVersioned::Version#model assigns only known columns from
+    // a string-keyed hash. An older version may lack syllabus_body.
+    let attrs = crate::api::raised::yaml(ver.yaml.as_deref().unwrap_or(""))?;
+    let fields = attrs.as_hash().ok_or_else(|| Fallback::nil_method("each"))?;
+    let body = match fields.iter().find(|(key, _)| key.as_str() == Some("syllabus_body")) {
+        Some((_, value)) if value != &YamlVal::Nil => {
+            let text = crate::api::raised::yaml_key(value)?;
+            Some(crate::user_content::sanitize(&text)?)
+        }
         _ => None,
-    }
-    .ok_or(Fallback("restore_version version yaml"))?;
-    let body = match body {
-        Some(b) => Some(crate::user_content::sanitize(&b)?),
-        None => None,
     };
     if body != course.syllabus_body {
         save_restored_syllabus(&call, &course, body.as_deref(), me).await?;

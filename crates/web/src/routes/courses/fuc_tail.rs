@@ -1,13 +1,14 @@
 //! Wave 16 fuc-tail ports for `courses`:
 //! - `POST /api/v1/courses/:course_id/youtube_migration/scan` (`courses#start_youtube_migration_scan`)
-//! - `PUT /api/v1/courses/:course_id/youtube_migration/scan/:scan_id`: refusals and a missing scan
-//! - `POST /api/v1/courses/:course_id/youtube_migration/convert`: refusals
+//! - `PUT /api/v1/courses/:course_id/youtube_migration/scan/:scan_id`: merge results and finish waiting scans
+//! - `POST /api/v1/courses/:course_id/youtube_migration/convert`: validate and schedule conversion
 //! - `GET /courses/:course_id/start_offline_web_export`: the 404 page when
 //!   web exports are off for the viewer
 //! - `GET /courses/:course_id/locks` (`courses#locks`): assignments
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
+use canvas_core::yaml::Value as Y;
 use canvas_jobs::queue::Strand;
 use serde_json::json;
 
@@ -76,25 +77,92 @@ pub async fn update_youtube_migration_scan(
     api::serve_json(app, req, move |call| update_scan_action(call, course_id, scan_id, lang)).await
 }
 
-/// `courses#update_youtube_migration_scan`. A found scan merges New
-/// Quizzes results into its YAML `results`; that write stays in Rails.
+/// YoutubeMigrationService#process_new_quizzes_scan_update and
+/// #reset_scan_status. A missing scan resets one waiting scan in this course.
 async fn update_scan_action(call: Call, raw_course: String, raw_scan: String, lang: Option<String>) -> Outcome {
+    use canvas_jobs::progress;
     let course_id = match super::w16_b2::check_youtube_migration_api(&call, &raw_course, lang.as_deref()).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if let Err(e) = call.params.require("new_quizzes_scan_status") {
-        return Ok(call.error(e));
-    }
+    let status = match call.params.require("new_quizzes_scan_status") {
+        Ok(value) => value,
+        Err(e) => return Ok(call.error(e)),
+    };
     let pool = call.ctx.app.db.default_pool();
-    let (found, stuck) = canvas_db::courses_rows::youtube_scan_state(pool, course_id, ruby_to_i(&raw_scan)).await?;
+    let scan_id = ruby_to_i(&raw_scan);
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let target = canvas_db::courses_rows::youtube_scan_for_update(&mut tx, course_id, scan_id).await?;
+    let found = target == Some(scan_id);
+    if let Some(id) = target {
+        let scan = progress::find(&mut tx, id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let mut results = super::settings::decode_settings_yaml(scan.results.as_deref())?;
+        let mut state = if found { symbolize(status) } else { Y::Str("failed".into()) };
+        set_entry(&mut results, Y::Symbol("new_quizzes_scan_status".into()), state.clone());
+        if state.as_str() == Some("completed") {
+            let data = call.params.value("new_quizzes_scan_results").map(symbolize).unwrap_or(Y::Nil);
+            if !merge_scan_resources(&mut results, &data) {
+                state = Y::Str("failed".into());
+                set_entry(&mut results, Y::Symbol("new_quizzes_scan_status".into()), state);
+            }
+        }
+        set_entry(&mut results, Y::Symbol("completed_at".into()), canvas_db::assignment_versions::yaml_time(now));
+        progress::set_results(&mut tx, id, &canvas_core::yaml::encode(&Y::Hash(results)), now).await?;
+        if scan.workflow_state == "waiting_for_external_tool" {
+            progress::fire(&mut tx, id, progress::Event::Complete, now).await.map_err(Fallback::after_write)?;
+        }
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
     if found {
-        return Err(Fallback("youtube scan update results YAML"));
+        Ok(call.json(json!({ "success": true })))
+    } else {
+        Ok(call.enc.render(axum::http::StatusCode::NOT_FOUND, json!({ "error": "Youtube Scan not found" })))
     }
-    if stuck {
-        return Err(Fallback("youtube scan update resets a stuck scan"));
+}
+
+fn symbolize(value: &api::Param) -> Y {
+    match value {
+        api::Param::List(items) => Y::Array(items.iter().map(symbolize).collect()),
+        api::Param::Hash(map) => Y::Hash(map.iter().map(|(k, v)| (Y::Symbol(k.clone()), symbolize(v))).collect()),
+        _ => super::settings::scalar_param_to_yaml(value).unwrap_or(Y::Nil),
     }
-    Ok(call.enc.render(axum::http::StatusCode::NOT_FOUND, json!({ "error": "Youtube Scan not found" })))
+}
+
+fn set_entry(entries: &mut Vec<(Y, Y)>, key: Y, value: Y) {
+    if let Some((_, old)) = entries.iter_mut().find(|(k, _)| *k == key) {
+        *old = value;
+    } else {
+        entries.push((key, value));
+    }
+}
+
+fn merge_scan_resources(results: &mut Vec<(Y, Y)>, data: &Y) -> bool {
+    use super::settings::get_yaml_val;
+    let mut resources = match get_yaml_val(results, "resources") {
+        Some(Y::Hash(items)) => items.clone(),
+        None | Some(Y::Nil) => vec![],
+        _ => return false,
+    };
+    match data.get("resources") {
+        Some(Y::Array(items)) => {
+            for item in items {
+                if item.as_hash().is_none() {
+                    return false;
+                }
+                let part = |key: &str| item.get(key).and_then(|v| v.key_to_s().ok()).unwrap_or_default();
+                let key = format!("{}|{}", part("type"), part("id"));
+                set_entry(&mut resources, Y::Str(key), item.clone());
+            }
+        }
+        None | Some(Y::Nil) => {}
+        _ => return false,
+    }
+    let count = |v: Option<&Y>| v.and_then(|v| v.as_i64().or_else(|| v.as_str().map(ruby_to_i))).unwrap_or(0);
+    let total = count(get_yaml_val(results, "total_count")) + count(data.get("total_count"));
+    set_entry(results, Y::Symbol("resources".into()), Y::Hash(resources));
+    set_entry(results, Y::Symbol("total_count".into()), Y::Int(total));
+    true
 }
 
 pub async fn start_youtube_migration_convert(
@@ -105,11 +173,129 @@ pub async fn start_youtube_migration_convert(
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
         match super::w16_b2::check_youtube_migration_api(&call, &course_id, lang.as_deref()).await? {
-            Ok(_) => Err(Fallback("youtube convert embed")),
+            Ok(id) => convert_embed(call, id).await,
             Err(res) => Ok(res),
         }
     })
     .await
+}
+
+/// YoutubeMigrationService#convert_embed. Only the permitted scalar
+/// attributes go into both the progress record and the worker arguments.
+async fn convert_embed(call: Call, course_id: i64) -> Outcome {
+    use canvas_jobs::{progress, ruby::{self, RubyValue}};
+    use canvas_db::feature_flags::ContextRef;
+    use api::Param;
+    const UNSUPPORTED: &str = "YoutubeMigrationService::UnsupportedResourceTypeError";
+    const MISSING: &str = "YoutubeMigrationService::EmbedNotFoundError";
+    const RESOURCE: &str = "YoutubeMigrationService::ResourceNotFoundError";
+
+    let fields = match call.params.require("embed") {
+        Ok(Param::Hash(map)) => map,
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
+        Err(e) => return Ok(call.error(e)),
+    };
+    let mut embed = vec![];
+    for key in ["width", "height", "field", "id", "content_id", "path", "resource_type", "src", "resource_group_key"] {
+        if let Some(value) = fields.get(key).and_then(super::settings::scalar_param_to_yaml) {
+            embed.push((Y::Str(key.into()), value));
+        }
+    }
+    let id = fields.get("id").and_then(Param::text).map_or(0, ruby_to_i);
+    set_entry(&mut embed, Y::Str("id".into()), Y::Int(id));
+    let field = match fields.get("field") {
+        Some(Param::Str(s)) => s,
+        Some(other) => return Err(Fallback::no_method_on("to_sym", other)),
+        None => return Err(Fallback::nil_method("to_sym")),
+    };
+    set_entry(&mut embed, Y::Str("field".into()), Y::Symbol(field.clone()));
+    let embed = Y::HashWithIndifferentAccess(embed);
+    let scan = match call.params.require("scan_id") {
+        Ok(value) => value,
+        Err(e) => return Ok(call.error(e)),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let mut conn = pool.acquire().await?;
+    let found = progress::find(&mut conn, ruby_to_i(&scan.ruby_to_s())).await?;
+    drop(conn);
+    let scan_row = found.filter(|r| r.tag == SCAN_TAG && r.context_type == "Course" && r.context_id == course_id)
+        .ok_or_else(|| Fallback::raised(MISSING, format!(
+            r#"Scan not found for id: {} caused by Couldn't find Progress with [WHERE "progresses"."tag" = $1 AND "progresses"."context_type" = $2 AND "progresses"."context_id" = $3 AND "progresses"."id" = $4]"#,
+            scan.ruby_to_s()
+        )))?;
+    let kind = embed.get("resource_type").and_then(Y::as_str).unwrap_or("");
+    let remote = matches!(kind, "QuizzesNext::Quiz" | "QuizzesNext::Quiz:Item" | "QuizzesNext::Quiz:Stimulus"
+        | "QuizzesNext::Bank" | "QuizzesNext::Bank:Item" | "QuizzesNext::Bank:Stimulus");
+    if !remote && !matches!(kind, "Assignment" | "WikiPage" | "Quizzes::Quiz" | "Quizzes::QuizQuestion"
+        | "AssessmentQuestion" | "DiscussionTopic" | "Announcement" | "DiscussionEntry" | "CalendarEvent" | "Course" | "CourseSyllabus")
+    {
+        return Err(Fallback::raised(UNSUPPORTED, format!("Unsupported resource type: {kind}")));
+    }
+    let message = format!("{kind}|{id}");
+    let key = embed.get("resource_group_key").and_then(Y::as_str).unwrap_or(&message);
+    let parts: Vec<_> = key.trim_end_matches('|').split('|').collect();
+    if parts.len() != 2 || parts.iter().any(|s| s.trim().is_empty()) {
+        return Err(Fallback::raised(UNSUPPORTED, format!("Invalid resource group key: {key}")));
+    }
+    if let Some(raw) = scan_row.results.as_deref()
+        && let Some(resources) = api::raised::yaml(raw)?.get("resources")
+        && resources.as_hash().is_some_and(|entries| !entries.is_empty())
+    {
+        let lookup = if remote {
+            format!("{}|{id}", kind.trim_end_matches(":Item").trim_end_matches(":Stimulus"))
+        } else {
+            key.to_owned()
+        };
+        let resource = resources.get(&lookup).ok_or_else(|| {
+            Fallback::raised(MISSING, format!("Resource not found in scan for key: {lookup}"))
+        })?;
+        let Some(Y::Array(items)) = resource.get("embeds") else { return Err(Fallback::nil_method("any?")) };
+        if !items.iter().any(|item| {
+            item.get("src") == embed.get("src") && item.get("resource_type") == embed.get("resource_type")
+                && item.get("field").and_then(|v| v.key_to_s().ok()).as_deref() == Some(field.as_str())
+        }) {
+            return Err(Fallback::raised(MISSING, format!("Embed not found in scan for resource: {lookup}")));
+        }
+    }
+    if matches!(kind, "CourseSyllabus" | "Course") {
+        if course_id != id {
+            return Err(Fallback::raised(RESOURCE, "Course not found".into()));
+        }
+    } else if !remote && !canvas_db::courses_rows::youtube_resource_exists(pool, course_id, kind, id).await? {
+        let scope = match kind {
+            "Assignment" => r#" [WHERE "assignments"."type" = $1 AND "assignments"."context_id" = $2 AND "assignments"."context_type" = $3]"#,
+            "WikiPage" => r#" [WHERE "wiki_pages"."context_id" = $1 AND "wiki_pages"."context_type" = $2]"#,
+            "Quizzes::Quiz" => r#" [WHERE "quizzes"."context_id" = $1 AND "quizzes"."context_type" = $2]"#,
+            "CalendarEvent" => r#" [WHERE "calendar_events"."context_id" = $1 AND "calendar_events"."context_type" = $2 AND (calendar_events.workflow_state<>'cancelled')]"#,
+            "Announcement" | "DiscussionTopic" => r#" [WHERE "discussion_topics"."context_id" = $1 AND "discussion_topics"."context_type" = $2 AND (discussion_topics.workflow_state<>'deleted')]"#,
+            _ => "",
+        };
+        let model = if kind == "Announcement" { "DiscussionTopic" } else { kind };
+        return Err(Fallback::raised(RESOURCE, format!(
+            "Resource not found for type: {kind}, id: {id} caused by Couldn't find {model} with 'id'={id}{scope}"
+        )));
+    }
+    let uuid = canvas_db::users_rows::user_uuid(pool, call.ctx.user_id().ok_or(Fallback::UNAUTHORIZED)?).await?;
+    let site = crate::site_admin::id(&call.ctx).await?;
+    let high = super::settings::flag_enabled(&call, ContextRef::Account(site), "youtube_migration_high_priority").await?;
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global = shard * canvas_core::id::IDS_PER_SHARD + course_id;
+    let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
+    opts.strand = Strand::N(format!("youtube_embed_convert_{global}_{key}"), None);
+    opts.priority = if high { canvas_jobs::queue::priority::HIGH } else { canvas_jobs::queue::priority::LOW };
+    let results = canvas_core::yaml::encode(&Y::Hash(vec![(Y::Symbol("original_embed".into()), embed.clone())]));
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let job = progress::create(&mut tx, "youtube_embed_convert", "Course", course_id, None, now).await?;
+    progress::set_message(&mut tx, job.id, &message, now).await.map_err(Fallback::after_write)?;
+    progress::set_results(&mut tx, job.id, &results, now).await.map_err(Fallback::after_write)?;
+    ruby::progress_process_job(
+        &mut tx, &job, ruby::Target::Class("YoutubeMigrationService".into()), "perform_conversion",
+        vec![RubyValue::Int(course_id), symbolize(scan).into(), embed.into()],
+        vec![("user_uuid".into(), uuid.map_or(RubyValue::Nil, RubyValue::Str))], opts, false, now,
+    ).await.map_err(Fallback::after_write)?;
+    tx.commit().await.map_err(Fallback::after_write)?;
+    Ok(call.json(json!({ "id": job.id })))
 }
 
 /// Ruby `String#to_i`: leading sign and digits, else 0.
@@ -263,6 +449,77 @@ pub async fn start_offline_web_export(State(app): State<AppState>, Path(course_i
     .await
 }
 
+/// WebZipExport#export evaluates the initial progress for all modules
+/// before MustViewModuleProgressor marks anything read. In sequential
+/// modules an unmet, non-view requirement stops the walk.
+async fn progress_offline_modules(
+    req: &crate::page::Req,
+    course_id: i64,
+    user: i64,
+    student: bool,
+) -> Result<(), Fallback> {
+    use crate::routes::modules::{ModPerm, progression, redirect_lock};
+    use canvas_db::modules_rows as mdb;
+    use canvas_policy::{enrollment_facts::GroupScope, ids::{CourseId, UserId}};
+
+    let pool = req.ctx.app.db.default_pool();
+    let mods = mdb::course_modules(pool, course_id, false).await?;
+    if mods.is_empty() {
+        return Ok(());
+    }
+    let course = mdb::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let ids: Vec<_> = mods.iter().map(|m| m.id).collect();
+    let scope = GroupScope {
+        courses: vec![CourseId(course_id)],
+        users: vec![UserId(user)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load_ctx(&req.ctx, scope, None, &ids, &[]).await?;
+    let now = req.ctx.clock.now_naive();
+    let initial = progression::evaluate_for_modules(pool, &mut perm, &course, &mods, user, now).await?;
+    if !student {
+        return Ok(());
+    }
+    let mut tags = mdb::context_module_tags_for_modules(pool, &ids, false).await?;
+    progression::filter_tags_for_da(pool, course_id, &[user], &mut tags, true).await?;
+    let mut touches = vec![];
+    for cm in &mods {
+        let Some(prog) = initial.get(&cm.id) else { continue };
+        let done = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(api::raised::stored_yaml)?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(api::raised::stored_yaml)?;
+        for tag in tags.iter().filter(|tag| tag.context_module_id == Some(cm.id)) {
+            if done.iter().any(|r| r.id == tag.id) {
+                continue;
+            }
+            let locked = if let Some(id) = tag.content_id {
+                let lock = redirect_lock::content_locked_for(&mut perm, &course, tag.content_type_str(), id, user).await?;
+                touches.extend(lock.touch_on_unlock);
+                lock.locked
+            } else {
+                false
+            };
+            if locked || !reqs.iter().any(|r| r.id == tag.id && r.kind == "must_view") {
+                if cm.require_sequential_progress == Some(true) {
+                    break;
+                }
+                continue;
+            }
+            let item = progression::ItemTag { tag_id: tag.id, context_module_id: cm.id, position: tag.position };
+            progression::read_action(&req.ctx, course_id, user, &[item]).await?;
+        }
+    }
+    if !touches.is_empty() {
+        let call = Call {
+            ctx: req.ctx.clone(),
+            params: api::Params::from_query(""),
+            enc: api::Encoding::default(),
+            origin: req.base_url(),
+        };
+        redirect_lock::enqueue_touch_on_unlock(&call, &touches).await?;
+    }
+    Ok(())
+}
+
 /// `courses#start_offline_web_export`: 404 unless `allow_web_export_download?`,
 /// else creates a `WebZipExport` + `Progress` (unless one is already running)
 /// and enqueues `WebZipExport#export`, redirecting to `offline_web_exports`.
@@ -271,7 +528,11 @@ async fn start_offline_web_export_page(
     raw_course: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    // require_user (a logged-out viewer gets redirect_to_login), then require_context
+    if req.ctx.login.is_none() {
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+            .map(crate::routes::auth::login_redirect::halted_before_cache_buster);
+    }
     let shell = crate::page::Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
@@ -294,11 +555,6 @@ async fn start_offline_web_export_page(
         return render_404_message(&req, &shell, ctx, &headers).await;
     }
 
-    // `WebZipExport#export` runs `MustViewModuleProgressor` synchronously before enqueueing.
-    if canvas_db::courses_rows::course_has_active_modules(pool, cid).await? {
-        return Err(Fallback("courses#start_offline_web_export active modules"));
-    }
-
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let cutoff = now - chrono::Duration::hours(2);
@@ -319,6 +575,8 @@ async fn start_offline_web_export_page(
         }
     }
     if !already_running {
+        progress_offline_modules(&req, cid, me, ctx.can("participate_as_student"))
+            .await.map_err(Fallback::after_write)?;
         let (export_id, _progress_id) =
             canvas_db::courses_rows::create_web_zip_export(&mut *tx, cid, me, now)
                 .await

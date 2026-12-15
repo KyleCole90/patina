@@ -13,7 +13,7 @@ use super::ModPerm;
 use crate::api::{Fallback, raised::db_err};
 
 /// What `locked_for?` answered, and the progressions / delayed jobs it triggered on the way.
-pub(super) struct ContentLock {
+pub(crate) struct ContentLock {
     pub locked: bool,
     /// Modules whose missing progression `available_for?` created, in order.
     pub created: Vec<i64>,
@@ -23,7 +23,7 @@ pub(super) struct ContentLock {
 
 /// `tag.content.locked_for?(user)` for a tag in `course`. Reads
 /// only: the caller creates [`ContentLock::created`] and enqueues [`ContentLock::touch_on_unlock`].
-pub(super) async fn content_locked_for(
+pub(crate) async fn content_locked_for(
     perm: &mut ModPerm<'_>,
     course: &canvas_db::modules_rows::CourseRow,
     content_type: &str,

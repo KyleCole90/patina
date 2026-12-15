@@ -2323,23 +2323,38 @@ pub async fn set_progress_user_and_job(
     .map(drop)
 }
 
-pub async fn course_has_mastery_paths_only_visible_items(
+/// SortsAssignments#assignments(:upcoming) orders by the earliest
+/// cached due date among the students visible to the viewer.
+pub async fn upcoming_course_assignments(
     pool: &PgPool,
     course_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.assignments a
-            WHERE a.context_id = $1 AND a.context_type = 'Course'
-              AND a.workflow_state <> 'deleted' AND a.only_visible_to_overrides = true
-         ) OR EXISTS(
-            SELECT 1 FROM public.quizzes q
-            WHERE q.context_id = $1 AND q.context_type = 'Course'
-              AND q.workflow_state <> 'deleted' AND q.only_visible_to_overrides = true
-         )",
+    students: &[i64],
+    now: NaiveDateTime,
+    end_at: NaiveDateTime,
+    unpublished: bool,
+    checkpoints: bool,
+) -> Result<Vec<(i64, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, MIN(s.cached_due_date)
+           FROM public.assignments a
+           JOIN public.submissions s ON s.assignment_id = a.id
+           JOIN public.assignments parent ON parent.id = COALESCE(a.parent_assignment_id, a.id)
+           JOIN public.assignment_groups g ON g.id = parent.assignment_group_id
+          WHERE parent.context_type = 'Course' AND parent.context_id = $1
+            AND parent.workflow_state <> 'deleted' AND g.workflow_state <> 'deleted'
+            AND (parent.workflow_state = 'published' OR $5)
+            AND a.workflow_state <> 'deleted'
+            AND (a.type IS NULL OR a.type = 'Assignment' OR ($6 AND a.type = 'SubAssignment'))
+            AND s.user_id = ANY($2) AND s.cached_due_date BETWEEN $3 AND $4
+          GROUP BY a.id ORDER BY MIN(s.cached_due_date)",
     )
     .bind(course_id)
-    .fetch_one(pool)
+    .bind(students)
+    .bind(now)
+    .bind(end_at)
+    .bind(unpublished)
+    .bind(checkpoints)
+    .fetch_all(pool)
     .await
 }
 
@@ -3354,20 +3369,48 @@ pub async fn any_studio_tool(pool: &PgPool) -> Result<bool, sqlx::Error> {
     .await
 }
 
-/// For `courses#update_youtube_migration_scan`: whether scan `scan_id`
-/// exists for the course (`YoutubeMigrationService.find_scan`), and whether
-/// a scan waits on an external tool (`reset_scan_status` would write).
-pub async fn youtube_scan_state(pool: &PgPool, course_id: i64, scan_id: i64) -> Result<(bool, bool), sqlx::Error> {
-    sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM public.progresses WHERE tag = 'youtube_embed_scan'
-                          AND context_type = 'Course' AND context_id = $1 AND id = $2),
-                EXISTS (SELECT 1 FROM public.progresses WHERE tag = 'youtube_embed_scan'
-                          AND context_type = 'Course' AND context_id = $1
-                          AND workflow_state = 'waiting_for_external_tool')",
+/// Validate the same association used by YoutubeMigrationService. Entries
+/// and questions are looked up directly, not through course associations.
+pub async fn youtube_resource_exists(
+    pool: &PgPool, course_id: i64, kind: &str, id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (table, scope) = match kind {
+        "WikiPage" => ("wiki_pages", ""),
+        "Quizzes::Quiz" => ("quizzes", ""),
+        "Assignment" => ("assignments", " AND type = 'Assignment'"),
+        "CalendarEvent" => ("calendar_events", " AND workflow_state <> 'cancelled'"),
+        "DiscussionTopic" | "Announcement" => ("discussion_topics", " AND workflow_state <> 'deleted'"),
+        "DiscussionEntry" => ("discussion_entries", ""),
+        "Quizzes::QuizQuestion" => ("quiz_questions", ""),
+        "AssessmentQuestion" => ("assessment_questions", ""),
+        _ => return Ok(false),
+    };
+    let global = matches!(kind, "DiscussionEntry" | "Quizzes::QuizQuestion" | "AssessmentQuestion");
+    let context = if global { "" } else { " AND context_type = 'Course' AND context_id = $2" };
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM public.{table} WHERE id = $1{context}{scope})");
+    let mut query = sqlx::query_scalar(&sql).bind(id);
+    if !global {
+        query = query.bind(course_id);
+    }
+    query.fetch_one(pool).await
+}
+
+/// Prefer the requested course scan, then the first waiting scan to reset.
+/// Serialize concurrent callbacks so the second merge sees the first one.
+pub async fn youtube_scan_for_update(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    scan_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.progresses
+          WHERE tag = 'youtube_embed_scan' AND context_type = 'Course' AND context_id = $1
+            AND (id = $2 OR workflow_state = 'waiting_for_external_tool')
+          ORDER BY (id = $2) DESC, id LIMIT 1 FOR UPDATE",
     )
     .bind(course_id)
     .bind(scan_id)
-    .fetch_one(pool)
+    .fetch_optional(conn)
     .await
 }
 
@@ -6805,15 +6848,6 @@ pub async fn create_web_zip_export(
     .fetch_one(&mut *conn)
     .await?;
     Ok((export_id, progress_id))
-}
-
-pub async fn course_has_active_modules(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.context_modules WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')",
-    )
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
 }
 
 // ============================================================================

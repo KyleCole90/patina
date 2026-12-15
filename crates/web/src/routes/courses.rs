@@ -595,13 +595,10 @@ pub(crate) async fn load_course_json_flags(
     Ok(())
 }
 
-/// A flag lookup that raised: a failed statement is Rails' 500 (and its
-/// `ErrorReport`); a flag the port can't decide yet goes to Rails.
+/// Share the feature flags route's error conversion. A failed SQL
+/// statement and a Rust-only row decoding error have different outcomes.
 pub(crate) fn flag_error(e: canvas_flags::EvalError) -> Fallback {
-    match e {
-        canvas_flags::EvalError::Unported(what) => Fallback(what),
-        canvas_flags::EvalError::Db(e) => Fallback::after_write(e),
-    }
+    e.into()
 }
 
 /// `get_context`'s `api_find(Course.active, params[:course_id])` for a page:
