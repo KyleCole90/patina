@@ -5560,9 +5560,21 @@ pub async fn course_quiz_lti_tool(
     course_id: i64,
     account_ids: &[i64],
 ) -> Result<Option<QuizLtiToolRow>, sqlx::Error> {
+    available_quiz_lti_tool(pool, course_id, account_ids, None).await
+}
+
+/// The editor's ContextToolFinder restricts 1.3 deployments when
+/// lti_registrations_next is enabled; 1.1 tools are always available.
+pub async fn available_quiz_lti_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+    deployments: Option<&[i64]>,
+) -> Result<Option<QuizLtiToolRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT t.id, t.name, t.url, t.lti_version FROM public.context_external_tools t \
          WHERE t.tool_id = 'Quizzes 2' AND t.workflow_state NOT IN ('deleted', 'disabled') \
+           AND ($3::bigint[] IS NULL OR t.lti_version = '1.1' OR t.id = ANY($3)) \
            AND ((t.context_type = 'Course' AND t.context_id = $1) \
              OR (t.context_type = 'Account' AND t.context_id = ANY($2))) \
          ORDER BY CASE WHEN t.context_type = 'Course' THEN 0 ELSE array_position($2, t.context_id) END, \
@@ -5571,6 +5583,7 @@ pub async fn course_quiz_lti_tool(
     )
     .bind(course_id)
     .bind(account_ids)
+    .bind(deployments)
     .fetch_optional(pool)
     .await
 }
@@ -8892,6 +8905,95 @@ pub async fn assignment_column_order(pool: &PgPool) -> Result<Vec<String>, sqlx:
          WHERE table_schema = current_schema() AND table_name = 'assignments' ORDER BY ordinal_position",
     )
     .fetch_all(pool)
+    .await
+}
+
+/// Nearest non-empty Account pledge and comments, and the Course's own comments.
+pub async fn similarity_text(
+    pool: &PgPool,
+    course_id: i64,
+    nearest_first: &[i64],
+) -> Result<(Option<String>, Option<String>, Option<String>), sqlx::Error> {
+    sqlx::query_as(
+        "WITH chain AS (
+           SELECT turnitin_pledge, turnitin_comments, array_position($2::bigint[], id) AS rank
+           FROM public.accounts WHERE id = ANY($2)
+         )
+         SELECT (SELECT turnitin_pledge FROM chain WHERE turnitin_pledge ~ '[^[:space:]]' ORDER BY rank LIMIT 1),
+                (SELECT turnitin_comments FROM chain WHERE turnitin_comments ~ '[^[:space:]]' ORDER BY rank LIMIT 1),
+                turnitin_comments FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .bind(nearest_first)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn message_capabilities(
+    pool: &PgPool,
+    proxy_ids: &[i64],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT capabilities FROM public.lti_message_handlers
+         WHERE tool_proxy_id = ANY($1) AND capabilities IS NOT NULL",
+    )
+    .bind(proxy_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// AbstractAssignment#tool_settings_tools orders external tools before
+/// message handlers. A dangling external tool association drops out of
+/// the join, while an unresolved first message handler returns nil.
+pub async fn similarity_tool(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    nearest_first: &[i64],
+) -> Result<Option<(i64, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH lookup AS (
+           SELECT l.* FROM public.assignment_configuration_tool_lookups l
+           LEFT JOIN public.context_external_tools t ON t.id = l.tool_id
+           WHERE l.assignment_id = $1 AND (l.tool_type = 'Lti::MessageHandler'
+              OR (l.tool_type = 'ContextExternalTool' AND t.id IS NOT NULL))
+           ORDER BY l.tool_type, l.id LIMIT 1
+         ), bindings AS (
+           SELECT DISTINCT ON (tool_proxy_id) tool_proxy_id, enabled,
+              CASE WHEN context_type = 'Course' THEN 0 ELSE array_position($3::bigint[], context_id) END AS rank
+           FROM public.lti_tool_proxy_bindings
+           WHERE (context_type = 'Course' AND context_id = $2)
+              OR (context_type = 'Account' AND context_id = ANY($3))
+           ORDER BY tool_proxy_id, rank
+         ), matches AS (
+           SELECT p.*, r.id AS resource_id, b.rank, b.enabled
+           FROM lookup l JOIN public.lti_product_families f
+             ON f.product_code = l.tool_product_code AND f.vendor_code = l.tool_vendor_code
+           JOIN public.lti_tool_proxies p ON p.product_family_id = f.id AND p.workflow_state = 'active'
+           JOIN bindings b ON b.tool_proxy_id = p.id
+           JOIN public.lti_resource_handlers r
+             ON r.tool_proxy_id = p.id AND r.resource_type_code = l.tool_resource_type_code
+         ), resource AS (
+           SELECT resource_id FROM matches WHERE enabled
+             AND ((context_type = 'Course' AND context_id = $2)
+               OR (context_type = 'Account' AND context_id = ANY($3)))
+           ORDER BY CASE WHEN context_type = 'Course' THEN 0 ELSE array_position($3, context_id) END, id LIMIT 1
+         )
+         SELECT tool_id, tool_type, NULL::text FROM lookup WHERE tool_type = 'ContextExternalTool'
+         UNION ALL
+         SELECT m.id, l.tool_type, p.raw_data FROM lookup l
+         JOIN public.lti_message_handlers m ON m.id = COALESCE(l.tool_id, (
+             SELECT id FROM public.lti_message_handlers WHERE resource_handler_id = (SELECT resource_id FROM resource)
+             AND message_type = 'basic-lti-launch-request' ORDER BY id LIMIT 1))
+         JOIN public.lti_tool_proxies p ON p.id = m.tool_proxy_id
+         WHERE l.tool_type = 'Lti::MessageHandler' AND NOT COALESCE((
+             SELECT enabled AND migrated_to_context_external_tool_id IS NOT NULL
+             FROM matches ORDER BY rank, id DESC LIMIT 1), false)",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .bind(nearest_first)
+    .fetch_optional(pool)
     .await
 }
 

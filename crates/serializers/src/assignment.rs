@@ -96,6 +96,7 @@ pub struct AssignmentRows {
     pub course_extras: HashMap<i64, adb::CourseExtras>,
     pub active_section_counts: HashMap<i64, i64>,
     pub active_plugins: HashSet<String>,
+    pub vericite: Option<String>,
     pub has_brand_overrides: bool,
     pub needs_grading_counts: HashMap<i64, i64>,
     pub needs_grading_by_section: HashMap<i64, Vec<(i64, i64)>>,
@@ -291,6 +292,32 @@ pub fn build_turnitin_settings_json(
         }
     }
     Ok(out)
+}
+
+/// VeriCite shares the assignment's Turnitin column but has separate
+/// plugin defaults and a smaller set of keys exposed by the API.
+pub fn vericite_settings_json(raw: Option<&str>, plugin: Option<&str>) -> Result<Value, Unported> {
+    let stored = yaml_hash_to_json_value(raw)?;
+    let defaults = yaml_hash_to_json_value(plugin)?;
+    let use_defaults = stored.as_object().is_none_or(Map::is_empty);
+    let mut out = Map::new();
+    let visibility = if use_defaults {
+        Some(defaults.get("release_to_students").filter(|v| !v.is_null()).cloned().unwrap_or(json!("immediate")))
+    } else {
+        stored.get("originality_report_visibility").cloned()
+    };
+    if let Some(value) = visibility {
+        out.insert("originality_report_visibility".into(), value);
+    }
+    for (field, setting) in [("exclude_quoted", "exclude_quotes"), ("exclude_self_plag", "exclude_self_plag"), ("store_in_index", "store_in_index")] {
+        let enabled = if use_defaults {
+            defaults.get(setting).is_none_or(turnitin_val_to_bool)
+        } else {
+            stored.get(field).is_some_and(turnitin_val_to_bool)
+        };
+        out.insert(field.into(), json!(enabled));
+    }
+    Ok(Value::Object(out))
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -529,6 +556,11 @@ impl AssignmentRows {
             .await?
             .into_iter()
             .collect();
+
+        if r.active_plugins.contains("vericite") {
+            r.vericite = canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "vericite")
+                .await?.and_then(|(settings, _)| settings);
+        }
 
         // 9. Submission versions, originality reports, user category groups.
         for (sid, ver) in adb::submission_max_versions(pool, &sub_ids).await? {
@@ -1140,9 +1172,6 @@ impl AssignmentView<'_> {
         if self.rows.active_plugins.contains("assignment_freezer") {
             return Err(Unported("assignment_freezer plugin"));
         }
-        if self.rows.active_plugins.contains("vericite") {
-            return Err(Unported("vericite plugin"));
-        }
 
         // `lock_explanation` prints in `Time.zone`, which a caller without
         // `locked_for::in_zone` hasn't given; refuse the zones UTC would get wrong.
@@ -1356,6 +1385,11 @@ impl AssignmentView<'_> {
             let ts = build_turnitin_settings_json(a.turnitin_settings.as_deref(), &default_orig)?;
             hash.insert("turnitin_enabled".into(), a.turnitin_enabled.into());
             hash.insert("turnitin_settings".into(), Value::Object(ts));
+        }
+
+        if self.rows.active_plugins.contains("vericite") {
+            hash.insert("vericite_enabled".into(), a.vericite_enabled.into());
+            hash.insert("vericite_settings".into(), vericite_settings_json(a.turnitin_settings.as_deref(), self.rows.vericite.as_deref())?);
         }
 
         let quiz = self.rows.quizzes.get(&a.id).filter(|_| a.submission_types.as_deref() == Some("online_quiz"));
