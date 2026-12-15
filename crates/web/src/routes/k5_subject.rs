@@ -316,16 +316,22 @@ pub(crate) async fn course_show(
     cid: i64,
     course: cdb::CourseFull,
     cookie_header: Option<String>,
-    headers: axum::http::HeaderMap,
+    parts: axum::http::request::Parts,
 ) -> Result<Response, Fallback> {
     let claimed = course.workflow_state == "created";
     let course = home_html::claim_created(&req, course).await?;
-    let invite = home_html::check_invitation(&req, &course, cookie_header.as_deref()).await
-        .map_err(|e| if claimed { Fallback::after_write(e) } else { e })?;
-    let accepted = invite.as_ref().is_some_and(|i| i.banner.is_none() && i.notice.is_some());
+    let invite = match home_html::check_invitation(&req, &course, &parts, &shell).await
+        .map_err(|e| if claimed { Fallback::after_write(e) } else { e })? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
+    let headers = parts.headers;
+    let accepted = invite.is_some();
     let result = if course.homeroom_course {
+        // write-safety: the result is mapped through after_write below for claims and invitations.
         course_show_k5_homeroom(req, shell, cid, course, cookie_header, headers, invite).await
     } else {
+        // write-safety: the result is mapped through after_write below for claims and invitations.
         course_show_k5_subject(req, shell, cid, course, cookie_header, headers, invite).await
     };
     if claimed || accepted { result.map_err(Fallback::after_write) } else { result }
@@ -356,7 +362,7 @@ async fn course_show_k5_subject(
 
     // courses#show sets badge counts only once authorized
     let opts = crate::page::context::LoadOpts { k5: true, defer_badge: true, ..Default::default() };
-    let mut ctx = CourseShell::load_opts(&req, &shell, cid, SHOW_RIGHTS, opts).await?;
+    let mut ctx = CourseShell::load_for_show(&req, &shell, cid, SHOW_RIGHTS, opts, invite.as_ref().is_some_and(|i| i.preview.is_some())).await?;
     // `courses#show` dispatched here on the same `enable_as_k5_account`
     debug_assert!(ctx.elementary_subject());
     let can_read = ctx.can("read");
@@ -1178,7 +1184,7 @@ async fn course_show_k5_homeroom(
     .await?;
 
     let opts = page::LoadOpts { k5: true, defer_badge: true, ..Default::default() };
-    let mut ctx = CourseShell::load_opts(&req, &shell, cid, HOMEROOM_SHOW_RIGHTS, opts).await?;
+    let mut ctx = CourseShell::load_for_show(&req, &shell, cid, HOMEROOM_SHOW_RIGHTS, opts, invite.as_ref().is_some_and(|i| i.preview.is_some())).await?;
     // `courses#show` dispatched here on the same `enable_as_k5_account`
     debug_assert!(ctx.elementary_homeroom());
     let can_read = ctx.can("read");

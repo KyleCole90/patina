@@ -2416,7 +2416,6 @@ pub struct CourseHomeChecklistRow {
     pub has_calendar_events: bool,
     pub has_tas: bool,
     pub has_stream_items: bool,
-    pub has_pending_enrollment: bool,
     pub has_unpublish_blocker: bool,
     pub has_user_active_enrollment: bool,
     pub has_user_future_enrollment: bool,
@@ -2450,10 +2449,6 @@ pub async fn course_home_facts(
                   AND si.context_type = 'Course' AND si.context_id = $1
             ) AS has_stream_items,
             EXISTS(
-                SELECT 1 FROM public.enrollments
-                WHERE course_id = $1 AND user_id = $3 AND workflow_state IN ('invited', 'creation_pending')
-            ) AS has_pending_enrollment,
-            EXISTS(
                 SELECT 1 FROM public.submissions s
                 INNER JOIN public.assignments a ON a.id = s.assignment_id
                 WHERE a.context_type = 'Course' AND a.context_id = $1
@@ -2469,9 +2464,9 @@ pub async fn course_home_facts(
             ) AS has_user_active_enrollment,
             EXISTS(
                 SELECT 1 FROM public.enrollments e
-                INNER JOIN public.courses c ON c.id = e.course_id
-                WHERE e.user_id = $3 AND e.workflow_state = 'active'
-                  AND c.start_at > $4
+                INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                WHERE e.user_id = $3 AND es.restricted_access = false
+                  AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
             ) AS has_user_future_enrollment,
             EXISTS(
                 SELECT 1 FROM public.context_external_tools cet
@@ -3063,24 +3058,6 @@ pub async fn course_enrollment_by_id(
     .bind(course_id)
     .bind(id)
     .fetch_optional(pool)
-    .await
-}
-
-pub async fn user_has_pending_course_enrollment(
-    pool: &PgPool,
-    course_id: i64,
-    user_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments
-            WHERE course_id = $1 AND user_id = $2
-              AND workflow_state IN ('invited', 'creation_pending')
-         )",
-    )
-    .bind(course_id)
-    .bind(user_id)
-    .fetch_one(pool)
     .await
 }
 
@@ -5510,33 +5487,51 @@ pub async fn update_course_syllabus_and_settings(
         .map(drop)
 }
 
-/// The user's enrollments in a course with their `enrollment_states`
-/// (`state`, `restricted_access`), oldest first, for the course home's
-/// invitation check.
+/// Candidates for CoursesController#fetch_enrollment. The session can name
+/// someone else's pending enrollment. Only a matching address can contribute
+/// a temporary invitation, and only within the current course.
 #[derive(Debug, FromRow)]
 pub struct InvitationEnrollmentRow {
+    pub r#type: String,
+    pub last_activity_at: Option<NaiveDateTime>,
     pub id: i64,
+    pub user_id: i64,
     pub uuid: String,
     pub workflow_state: String,
     pub self_enrolled: Option<bool>,
     pub state: Option<String>,
     pub restricted_access: Option<bool>,
+    pub registered: bool,
+    pub confirmation_code: Option<String>,
+    pub temporary: bool,
 }
 
-pub async fn course_user_invitation_enrollments(
+pub async fn invitation_candidates(
     pool: &PgPool,
     course_id: i64,
-    user_id: i64,
+    user: Option<i64>,
+    link: Option<&str>,
+    session: Option<&str>,
 ) -> Result<Vec<InvitationEnrollmentRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT e.id, e.uuid, e.workflow_state, e.self_enrolled, es.state, es.restricted_access
+    let temporary = crate::dashboard_rows::TEMPORARY_INVITATIONS;
+    sqlx::query_as(&format!(
+        "WITH temporary AS (SELECT DISTINCT id FROM ({temporary} AND e.course_id = $2) matching)
+         SELECT e.id, e.user_id, e.type, e.last_activity_at, e.uuid, e.workflow_state, e.self_enrolled, es.state, es.restricted_access,
+                u.workflow_state = 'registered' AS registered, temporary.id IS NOT NULL AS temporary,
+                (SELECT cc.confirmation_code FROM public.communication_channels cc
+                 WHERE cc.user_id = e.user_id AND cc.path_type IN ('email', 'personal_email')
+                   AND cc.workflow_state <> 'retired' ORDER BY cc.position LIMIT 1) AS confirmation_code
          FROM public.enrollments e
+         JOIN public.users u ON u.id = e.user_id
          LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
-         ORDER BY e.id",
-    )
+         LEFT JOIN temporary ON temporary.id = e.id
+         WHERE e.course_id = $2 AND (e.user_id = $1 OR temporary.id IS NOT NULL OR e.uuid IN ($3, $4))
+         ORDER BY e.id"
+    ))
+    .bind(user)
     .bind(course_id)
-    .bind(user_id)
+    .bind(link)
+    .bind(session)
     .fetch_all(pool)
     .await
 }
@@ -5695,13 +5690,13 @@ pub async fn course_active_assignment_ids(pool: &PgPool, course_id: i64) -> Resu
     .await
 }
 
-/// `@context.enrollments.where(uuid:).first`'s `workflow_state`.
-pub async fn course_enrollment_state_by_uuid(
+/// Accepted invitation left in the session.
+pub async fn course_accepted_invitation(
     pool: &PgPool,
     course_id: i64,
     uuid: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT workflow_state FROM public.enrollments WHERE course_id = $1 AND uuid = $2 ORDER BY id LIMIT 1")
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, workflow_state FROM public.enrollments WHERE course_id = $1 AND uuid = $2 ORDER BY id LIMIT 1")
         .bind(course_id)
         .bind(uuid)
         .fetch_optional(pool)
@@ -6496,19 +6491,89 @@ pub struct GradePublishingStudentRow {
     pub grade_publishing_message: Option<String>,
 }
 
+/// Course#student_enrollments.not_fake, the same scope used to collect
+/// publication statuses. update_all leaves enrollment timestamps alone.
+pub async fn begin_grade_publication(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE public.enrollments SET grade_publishing_status = 'pending',
+                grade_publishing_message = NULL, last_publish_attempt_at = $2
+         WHERE course_id = $1 AND type = 'StudentEnrollment'
+           AND workflow_state NOT IN ('rejected','completed','deleted','inactive')
+         RETURNING id"
+    ).bind(course_id).bind(now).fetch_all(pool).await
+}
+
+pub async fn set_grade_publication_status(
+    pool: &PgPool,
+    ids: &[i64],
+    status: &str,
+    message: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollments SET grade_publishing_status = $2, grade_publishing_message = $3
+         WHERE id = ANY($1)"
+    ).bind(ids).bind(status).bind(message).execute(pool).await.map(drop)
+}
+
+#[derive(FromRow)]
+pub struct GradeExportRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub section_id: i64,
+    pub section_sis: Option<String>,
+    pub status: String,
+    pub student_sis: Option<String>,
+    pub publisher_sis: Option<String>,
+    pub score: Option<f64>,
+    pub custom_status: Option<String>,
+}
+
+/// The Instructure CSV includes each SIS pseudonym in this root, or a
+/// single empty SIS field when the student has none.
+pub async fn grade_export_rows(
+    pool: &PgPool,
+    ids: &[i64],
+    publisher: i64,
+    overrides: bool,
+) -> Result<Vec<GradeExportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.user_id, e.course_section_id AS section_id, cs.sis_source_id AS section_sis,
+                e.workflow_state AS status, p.sis_user_id AS student_sis,
+                (SELECT pub.sis_user_id FROM public.pseudonyms pub
+                 WHERE pub.user_id = $2 AND pub.account_id = e.root_account_id
+                   AND pub.workflow_state = 'active' AND pub.sis_user_id IS NOT NULL
+                 ORDER BY pub.unique_id, pub.position LIMIT 1) AS publisher_sis,
+                COALESCE(CASE WHEN $3 THEN s.override_score END, s.final_score)::float8 AS score,
+                gs.name AS custom_status
+         FROM public.enrollments e
+         JOIN public.users u ON u.id = e.user_id
+         JOIN public.course_sections cs ON cs.id = e.course_section_id
+         LEFT JOIN public.pseudonyms p ON p.user_id = e.user_id AND p.account_id = e.root_account_id
+             AND p.workflow_state = 'active' AND p.sis_user_id IS NOT NULL
+         LEFT JOIN public.scores s ON s.enrollment_id = e.id AND s.course_score AND s.workflow_state <> 'deleted'
+         LEFT JOIN public.custom_grade_statuses gs ON gs.id = s.custom_grade_status_id
+             AND gs.root_account_id = e.root_account_id AND gs.workflow_state = 'active'
+         WHERE e.id = ANY($1)
+         ORDER BY u.sortable_name, e.id, p.unique_id, p.position"
+    ).bind(ids).bind(publisher).bind(overrides).fetch_all(pool).await
+}
+
 pub async fn course_student_grade_publishing_rows(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Vec<GradePublishingStudentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT ON (u.id)
-                u.id AS user_id, u.name AS user_name, u.sortable_name AS user_sortable_name,
+        "SELECT u.id AS user_id, u.name AS user_name, u.sortable_name AS user_sortable_name,
                 e.grade_publishing_status, e.grade_publishing_message
          FROM public.enrollments e
          JOIN public.users u ON u.id = e.user_id
          WHERE e.course_id = $1 AND e.type = 'StudentEnrollment'
-           AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
-         ORDER BY u.id, e.id",
+           AND e.workflow_state NOT IN ('rejected','completed','deleted','inactive')
+         ORDER BY e.id",
     )
     .bind(course_id)
     .fetch_all(pool)

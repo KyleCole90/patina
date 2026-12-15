@@ -1,0 +1,8 @@
+  * "/usr/src/app/app/views"
+  * "/usr/src/app/gems/plugins/respondus_soap_endpoint/app/views"
+  * "/usr/src/app/gems/plugins/qti_exporter/app/views"
+  * "/usr/src/app/gems/plugins/account_reports/app/views"
+  * "/usr/src/app/gems/plugins/academic_benchmark/app/views"
+  * "/home/docker/.gem/3.4/gems/saml2-3.3.1/app/views"
+  * "/home/docker/.gem/3.4/gems/canvas_webex-0.18.2/app/views"
+  * "/home/docker/.gem/3.4/gems/canvas_connect-0.3.16/app/views"

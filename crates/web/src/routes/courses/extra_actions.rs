@@ -2440,24 +2440,15 @@ async fn enrollment_invitation_action(
     call: Call,
     raw_course: String,
     headers: HeaderMap,
-    lang: Option<String>,
+    _lang: Option<String>,
 ) -> Outcome {
-    english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
+    use super::invitation;
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let me = call.ctx.login.as_ref().unwrap().user.id;
-    let pool = call.ctx.app.db.default_pool();
-    if !cdb::user_has_pending_course_enrollment(pool, course.id, me).await? {
-        return Ok(crate::redirect::found(&format!(
-            "{}/courses/{}",
-            call.origin, course.id
-        )));
-    }
+    let lang = api::locale::settled_locale(&call, Some((course.locale.as_deref(), course.account_id))).await?;
+    let locale = lang.as_deref().unwrap_or("en");
     let key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
@@ -2466,16 +2457,31 @@ async fn enrollment_invitation_action(
         // no `@pending_enrollment`: `redirect_to(course_url(@context.id))`
         return Ok(crate::redirect::found(&format!("{}/courses/{}", call.origin, course.id)));
     };
-    super::invitation::store_in_session(&mut sess, course.id, &p.enrollment);
-    // without previews `check_enrollment` reruns the action with `accept=1`
-    let accept = call.params.get("accept").is_some() || !p.previews;
+    let reject = call.params.get("reject").is_some();
+    let accept = call.params.get("accept").is_some() && !reject;
+    invitation::reinvite(&call.ctx, &course, &p.enrollment).await?;
+    if p.enrollment.self_enrolled != Some(true) {
+        invitation::store_in_session(&mut sess, course.id, &p.enrollment);
+    }
+    if let Some(target) = invitation::redirect_for(&call.ctx, locale, &call.origin, course.id, &p.enrollment, &mut sess, accept)
+        .map_err(Fallback::after_write)? {
+        let mut res = crate::redirect::found(&target);
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+        return Ok(res);
+    }
     // a referer that isn't text: `redirect_to` sends its bytes as they came
     let mut raw_target: Option<Vec<u8>> = None;
-    let (notice, target) = if call.params.get("reject").is_some() {
-        super::invitation::transition(&call.ctx, &course, p.enrollment.id, "rejected").await?;
+    // Enrollment#invited? checks the date state even though the explicit
+    // action skips check_enrollment's inactive-course redirect.
+    let invited = p.enrollment.workflow_state == "rejected"
+        || (p.enrollment.state.as_deref() == Some("invited") && p.enrollment.restricted_access != Some(true));
+    let (notice, target) = if reject {
+        if invited {
+            super::invitation::transition(&call.ctx, &course, p.enrollment.id, "rejected").await.map_err(Fallback::after_write)?;
+        }
         sess.delete("enrollment_uuid");
         sess.set_str("permissions_key", &crate::routes::courses::settings::random_uuid());
-        ("Invitation canceled.".to_string(), format!("{}/", call.origin))
+        (if invited { crate::i18n::t(locale, "courses.notices.invitation_cancelled", "Invitation canceled.", &[]) } else { String::new() }, format!("{}/", call.origin))
     } else if accept {
         // `redirect_back_or_to`: a same-host referer, else the course
         // (read before the transition writes)
@@ -2501,13 +2507,15 @@ async fn enrollment_invitation_action(
             },
         };
         // write-safety: the reject branch's transition never reaches here
-        super::invitation::transition(&call.ctx, &course, p.enrollment.id, "active").await?;
+        if invited {
+            super::invitation::transition(&call.ctx, &course, p.enrollment.id, "active").await.map_err(Fallback::after_write)?;
+        }
         sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
-        (super::invitation::accepted_notice(&course), target)
+        (if invited { invitation::accepted_notice(locale, &course) } else { String::new() }, target)
     } else {
-        (super::invitation::PREVIEW_NOTICE.to_string(), format!("{}/courses/{}", call.origin, course.id))
+        (if p.previews { invitation::preview_notice(locale) } else { String::new() }, format!("{}/courses/{}", call.origin, course.id))
     };
-    sess.flash_keep_set("notice", &notice);
+    if !notice.is_empty() { sess.flash_keep_set("notice", &notice); }
     let mut res = crate::redirect::found(&target);
     if let Some(raw) = raw_target
         && let Ok(v) = axum::http::HeaderValue::from_bytes(&raw)

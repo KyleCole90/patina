@@ -19,6 +19,7 @@ pub(crate) enum Event {
     /// `unconclude`: back to active, clearing `completed_at`
     Unconclude,
     Reject,
+    Reinvite,
 }
 
 impl Event {
@@ -29,6 +30,7 @@ impl Event {
             Event::Deactivate => "inactive",
             Event::Reactivate | Event::Unconclude => "active",
             Event::Reject => "rejected",
+            Event::Reinvite => "invited",
         }
     }
 }

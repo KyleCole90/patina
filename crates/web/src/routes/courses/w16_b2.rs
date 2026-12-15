@@ -15,6 +15,9 @@
 //! - `POST /api/v1/courses/:course_id/youtube_migration/convert`
 //! - `GET /api/v1/courses/:course_id/youtube_migration/conversion_status`
 
+#[path = "grade_export.rs"]
+mod grade_export;
+
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -57,7 +60,7 @@ pub async fn sis_publish_status(
 /// `sis_publish_status(publish_grades: true)`. `publish_final_grades` raises
 /// "final grade publishing disabled" unless the `grade_export` plugin is on,
 /// and `rescue_action_in_public` answers that with an ErrorReport and a 500.
-/// With any `grade_export` setting saved, Rails publishes: that goes to Rails.
+/// The enabled plugin exports grades and returns the updated statuses.
 pub async fn publish_to_sis(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
@@ -132,41 +135,54 @@ async fn sis_publish_action(
     if !allowed {
         return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
-    let pool = call.ctx.app.db.default_pool();
     if let Some((parts, facts)) = publish {
-        if canvas_db::media_services_rows::plugin_setting_exists(pool, "grade_export").await? {
-            return Err(Fallback("courses#publish_to_sis grade_export plugin setting"));
-        }
-        let params = call.params;
-        let mut req = Req::from_parts(call.ctx, &parts);
-        req.params = params;
-        let shell = Shell::load(&req).await?;
-        let course_param = raw_course.clone();
-        let act = crate::rescue::Action {
-            controller: "courses",
-            action: "publish_to_sis",
-            path_params: &[("course_id", course_param.as_str())],
-            format_json: false,
-            context: Some(("Course", course.id)),
+        let Some((class, message)) = grade_export::publish(&call, &course, me).await? else {
+            return grade_statuses(&call, course.id, xhr).await.map_err(Fallback::after_write);
         };
-        let raised = crate::rescue::Raised { class: "RuntimeError", message: "final grade publishing disabled" };
-        let p = if xhr {
-            Page::default()
-        } else {
-            // `render_rescue_action`: `request.format = :html`
-            let cs = CourseShell::load(&req, &shell, course.id, &[]).await?;
-            let mut p = cs.page(Page::default());
-            // a JSON request reached the action with a nil `@js_env`
-            p.js_env_from_view = !req.html_format;
-            req.html_format = true;
-            p.crumbs.clear();
-            p.crumb_ids.clear();
-            p.context_crumbs = 0;
-            p
-        };
-        return crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await;
+        return grade_publication_error(call, parts, facts, raw_course, course.id, xhr, class, &message)
+            .await.map_err(Fallback::after_write);
     }
-    let rows = cdb::course_student_grade_publishing_rows(pool, course.id).await?;
+    grade_statuses(&call, course.id, xhr).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn grade_publication_error(
+    call: Call, parts: axum::http::request::Parts, facts: crate::rescue::RequestFacts,
+    raw_course: String, course_id: i64, xhr: bool, class: &str, message: &str,
+) -> Outcome {
+    let params = call.params;
+    let mut req = Req::from_parts(call.ctx, &parts);
+    req.params = params;
+    let shell = Shell::load(&req).await?;
+    let course_param = raw_course.clone();
+    let act = crate::rescue::Action {
+        controller: "courses",
+        action: "publish_to_sis",
+        path_params: &[("course_id", course_param.as_str())],
+        format_json: false,
+        context: Some(("Course", course_id)),
+    };
+    let raised = crate::rescue::Raised { class, message };
+    let p = if xhr {
+        Page::default()
+    } else {
+        // `render_rescue_action`: `request.format = :html`
+        let cs = CourseShell::load(&req, &shell, course_id, &[]).await?;
+        let mut p = cs.page(Page::default());
+        // a JSON request reached the action with a nil `@js_env`
+        p.js_env_from_view = !req.html_format;
+        req.html_format = true;
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p.context_crumbs = 0;
+        p
+    };
+    crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await
+}
+
+async fn grade_statuses(call: &Call, course_id: i64, xhr: bool) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let rows = cdb::course_student_grade_publishing_rows(pool, course_id).await?;
     let mut found = std::collections::HashSet::<String>::new();
     let mut grouped: indexmap::IndexMap<String, Vec<Value>> = indexmap::IndexMap::new();
     for r in rows {
@@ -180,7 +196,7 @@ async fn sis_publish_action(
             "id": r.user_id,
             "name": r.user_name,
             "sortable_name": r.user_sortable_name,
-            "url": format!("{}/courses/{}/users/{}", call.origin, course.id, r.user_id),
+            "url": format!("{}/courses/{}/users/{}", call.origin, course_id, r.user_id),
         }));
     }
     let overall = if found.is_empty() {

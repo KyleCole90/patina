@@ -302,6 +302,19 @@ impl CourseShell {
         extra: &[&'static str],
         opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
+        Self::load_for_show(req, shell, id, extra, opts, false).await
+    }
+
+    /// Course#set_policy also grants read and membership for an invitation
+    /// validated on this request, before the new session cookie is sent.
+    pub(crate) async fn load_for_show(
+        req: &Req,
+        shell: &Shell,
+        id: i64,
+        extra: &[&'static str],
+        opts: LoadOpts,
+        invitation_preview: bool,
+    ) -> Result<CourseShell, Fallback> {
         let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, defer_badge } = opts;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
@@ -373,7 +386,12 @@ impl CourseShell {
         names.extend(shell.global_nav_rights::<canvas_policy::facts::Course>());
         let conference_lti = flags.get(ContextRef::Account(shell.site_admin), "conference_selection_lti_placement").await?;
         let c = &facts.courses[&CourseId(id)];
-        let rights = flags.rights(&facts, c, me, &names, req.ctx.clock.now_naive()).await?;
+        let mut rights = flags.rights(&facts, c, me, &names, req.ctx.clock.now_naive()).await?;
+        if invitation_preview {
+            for right in ["read", "read_outcomes", "read_as_member", "read_files", "read_syllabus"] {
+                rights.insert(right, true);
+            }
+        }
         let can = |r: &str| rights[r];
 
         let deployments = if flags.get(ContextRef::Account(course.root_account_id), "lti_registrations_next").await? {
