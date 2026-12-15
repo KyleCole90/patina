@@ -331,12 +331,13 @@ async fn progressions_page(mut req: Req, raw_course: String, cookie: Option<Stri
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
-    if req.ctx.login.is_none() {
-        return login_redirect::anon_course_page(&req, cookie.as_deref(), cid)
-            .await
-            .map(login_redirect::no_cache);
-    }
-    let shell = Shell::load_k5(&req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load_k5(&req).await?
+    } else if login_redirect::anon_can_read_course(&req, cid).await? {
+        Shell::load_anonymous(&req).await?
+    } else {
+        return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
+    };
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load_k5(&req, &shell, cid, PROGRESSIONS_RIGHTS).await?;
     if !ctx.can("read") {
@@ -356,8 +357,13 @@ async fn progressions_page(mut req: Req, raw_course: String, cookie: Option<Stri
     );
 
     if !can_view_grades {
-        let visible_ids = mhdb::progressions_visible_student_ids(pool, cid, me).await?;
-        let visible_students = serialize_users(&req, &shell, cid, &visible_ids, &[], &[]).await?;
+        // Anonymous visitors have no student or observer enrollments.
+        let visible_students = if shell.anonymous {
+            vec![]
+        } else {
+            let visible_ids = mhdb::progressions_visible_student_ids(pool, cid, me).await?;
+            serialize_users(&req, &shell, cid, &visible_ids, &[], &[]).await?
+        };
         env.insert("RESTRICTED_LIST".into(), json!(true));
         env.insert("VISIBLE_STUDENTS".into(), Value::Array(visible_students));
     }

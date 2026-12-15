@@ -41,17 +41,6 @@ pub(crate) fn unauthorized_to_login(req: &Req, cookie: Option<&str>) -> Result<R
     login_redirect(req, cookie, false)
 }
 
-/// A course page whose first check is `authorized_action(@context, nil,
-/// :read)` (or a right that needs it), with nobody logged in: Rails
-/// redirects to the login page unless the course is readable anonymously,
-/// and that public page isn't ported.
-pub(crate) async fn anon_course_page(req: &Req, cookie: Option<&str>, course_id: i64) -> Result<Response, Fallback> {
-    if anon_can_read_course(req, course_id).await? {
-        return Err(Fallback("page without a login"));
-    }
-    unauthorized_to_login(req, cookie)
-}
-
 /// `@context.grants_right?(nil, :read)` for a course of the domain root
 /// account (`is_public`, or `public_syllabus` rights that need it).
 pub(crate) async fn anon_can_read_course(req: &Req, course_id: i64) -> Result<bool, Fallback> {
