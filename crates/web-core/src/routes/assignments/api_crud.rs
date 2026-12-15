@@ -5275,6 +5275,14 @@ pub async fn schedule_auto_peer_review(call: &Call, course_id: i64, asg_id: i64,
     let Some(run_at) = run_at else {
         return Ok(());
     };
+    schedule_peer_review_at(call, asg_id, run_at, now).await
+}
+
+pub async fn schedule_peer_review_at(
+    call: &Call, asg_id: i64, run_at: chrono::NaiveDateTime, now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let run_at = run_at.max(now + chrono::Duration::minutes(1));
     let sender = if call.ctx.app.test_mode {
         canvas_jobs::ruby::Sender::SelfObject
     } else {

@@ -100,10 +100,12 @@ pub async fn assign_peer_reviews(
 ) -> Response {
     let lang = accept_language(&req);
     let wants_json = wants_json_request(&req);
-    api::serve_json(app, req, move |call| {
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let result = api::serve_json(app, req, move |call| {
         assign_peer_reviews_action(call, course, asg, wants_json, lang)
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, result)
 }
 
 pub async fn web_create_assignment(

@@ -429,13 +429,14 @@ pub struct PeerSubmission {
     pub id: i64,
     pub user_id: i64,
     pub group_id: Option<i64>,
+    pub cached_due_date: Option<NaiveDateTime>,
 }
 
 /// `submissions.having_submission.for_user(students_with_visibility(context.students.not_fake_student))`
-/// for an assignment differentiated assignments doesn't apply to.
+/// before the visibility and due-date filters.
 pub async fn peer_review_submissions(pool: &PgPool, assignment_id: i64, course_id: i64) -> Result<Vec<PeerSubmission>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id, s.user_id, s.group_id FROM public.submissions s \
+        "SELECT s.id, s.user_id, s.group_id, s.cached_due_date FROM public.submissions s \
          WHERE s.assignment_id = $1 AND s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL \
            AND s.user_id IN (SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $2 AND e.type = 'StudentEnrollment' \
              AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
@@ -445,6 +446,19 @@ pub async fn peer_review_submissions(pool: &PgPool, assignment_id: i64, course_i
     .bind(course_id)
     .fetch_all(pool)
     .await
+}
+
+/// DiscussionTopic#child_topic_for and the active authors on each student’s
+/// group topic. A child with no entries has no eligible candidates.
+pub async fn peer_discussion_members(pool: &PgPool, assignment: i64) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT m.user_id, e.user_id
+         FROM discussion_topics t
+         JOIN discussion_topics child ON child.root_topic_id = t.id AND child.context_type = 'Group'
+         JOIN group_memberships m ON m.group_id = child.context_id AND m.workflow_state = 'accepted'
+         LEFT JOIN discussion_entries e ON e.discussion_topic_id = child.id AND e.workflow_state = 'active'
+         WHERE t.assignment_id = $1 AND t.root_topic_id IS NULL AND t.group_category_id IS NOT NULL",
+    ).bind(assignment).fetch_all(pool).await
 }
 
 /// Existing requests among `submission_ids`: `(asset_id, assessor_asset_id)`.
@@ -502,15 +516,16 @@ pub async fn insert_assessment_request_stream_item(
 }
 
 /// `assign_peer_reviews`' closing `save`: the count and `peer_reviews_assigned`.
-pub async fn mark_peer_reviews_assigned(pool: &PgPool, assignment_id: i64, count: i32, intra_group: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+pub async fn mark_peer_reviews_assigned(pool: &PgPool, assignment_id: i64, count: i32, intra_group: bool, assigned: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.assignments SET peer_review_count = $2, intra_group_peer_reviews = $3, peer_reviews_assigned = TRUE, updated_at = $4 \
+        "UPDATE public.assignments SET peer_review_count = $2, intra_group_peer_reviews = $3, peer_reviews_assigned = $5, updated_at = $4 \
          WHERE id = $1",
     )
     .bind(assignment_id)
     .bind(count)
     .bind(intra_group)
     .bind(now)
+    .bind(assigned)
     .execute(pool)
     .await?;
     // `touch_assignment_group`, `touch_context`

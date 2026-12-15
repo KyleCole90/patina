@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use canvas_core::yaml::{self, Value as Y};
+use canvas_core::yaml::Value as Y;
 use canvas_db::assignment_versions as av;
 use canvas_db::assignments_store as store;
 use canvas_db::discussions_store as ddb;
@@ -30,7 +30,7 @@ use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
-use chrono::{Datelike, Duration, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{Duration, NaiveDateTime, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{
@@ -206,10 +206,12 @@ pub async fn assign_peer_review(
 ) -> Response {
     let lang = accept_language(&req);
     let wants_json = super::web_actions::wants_json_request(&req);
-    api::serve_json(app, req, move |call| {
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let result = api::serve_json(app, req, move |call| {
         assign_peer_review_action(call, raw_course, raw_asg, raw_reviewer, wants_json, lang)
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, result)
 }
 
 pub async fn tool_launch(
@@ -1473,9 +1475,6 @@ async fn assign_peer_review_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        if wants_json {
-            return Ok(unauthorized(&call));
-        }
         return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
@@ -1497,19 +1496,6 @@ async fn assign_peer_review_action(
     let Some(a) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if store::user_has_limited_section_visibility(pool, course.id, me).await?
-        && (!store::user_shares_active_section_with(pool, course.id, me, reviewer_id).await?
-            || !store::user_shares_active_section_with(pool, course.id, me, reviewee_id).await?)
-    {
-        return Ok(call.error(ApiError::NotFound));
-    }
-    let Some(_reviewer) = store::find_active_course_student(pool, course.id, reviewer_id).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-    let Some(reviewee) = store::find_active_course_student(pool, course.id, reviewee_id).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-
     let need = AssignmentNeed {
         course: Some(course.id),
         assignments: vec![asg_id],
@@ -1519,15 +1505,23 @@ async fn assign_peer_review_action(
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
-    let can_grade = perm
+    let (can_grade, admin) = perm
         .ask(|p| {
-            p.facts
-                .coursework
-                .assignments
-                .get(&asg_id)
-                .is_some_and(|af| p.grants(af, Some(UserId(me)), "grade"))
-        })
-        .await?;
+            let grade = p.facts.coursework.assignments.get(&asg_id)
+                .is_some_and(|af| p.grants(af, Some(UserId(me)), "grade"));
+            (grade, p.grants(p.account(AccountId(course.account_id)), Some(UserId(me)), "read_as_admin"))
+        }).await?;
+    let enrollments = canvas_db::submissions_rows::course_enrollments(pool, course.id).await?;
+    use crate::routes::submissions::{visible_student_enrollments, StudentScopeKind};
+    let visible = visible_student_enrollments(&enrollments, me, admin, None, StudentScopeKind::Current);
+    let missing = || Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments")));
+    if !admin && !enrollments.iter().any(|e| e.user_id == me && !matches!(e.workflow_state.as_str(), "rejected" | "inactive")) {
+        return Err(missing());
+    }
+    if [reviewer_id, reviewee_id].iter().any(|id| !visible.iter().any(|e| e.user_id == *id)) {
+        return Err(missing());
+    }
+    let reviewee = store::find_active_course_student(pool, course.id, reviewee_id).await?.ok_or_else(missing)?;
     if !can_grade {
         if !wants_json {
             return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"))));
@@ -1535,91 +1529,14 @@ async fn assign_peer_review_action(
         return Ok(unauthorized(&call));
     }
 
-    if a.group_category_id.is_some()
-        || store::assignment_grading_rubric_association_active(pool, asg_id).await?
-        || store::find_peer_review_sub_full(pool, asg_id).await?.is_some()
-        || store::any_notifications_exist(pool).await?
-    {
-        return Err(Fallback("assignments#assign_peer_review complex side effects"));
-    }
-
-    let reviewer_sub = canvas_db::submissions_grading::find_or_create_submission_full(
-        pool,
-        course.id,
-        asg_id,
-        reviewer_id,
-        course.root_account_id,
-        now,
-    )
-    .await?;
-    let reviewee_sub = canvas_db::submissions_grading::find_or_create_submission_full(
-        pool,
-        course.id,
-        asg_id,
-        reviewee_id,
-        course.root_account_id,
-        now,
-    )
-    .await?;
-    let uuid = securish_uuid();
-    let (ar, created) = canvas_db::submissions_rows::assign_peer_review_request(
-        pool,
-        reviewee_sub.id,
-        reviewee_id,
-        reviewer_sub.id,
-        reviewer_id,
-        None,
-        None,
-        &uuid,
-        now,
-    )
-    .await?;
-    if created {
-        let short_names: std::collections::HashMap<i64, Option<String>> =
-            canvas_db::assignments_submittable::user_short_names(pool, &[reviewee_id])
-                .await?
-                .into_iter()
-                .collect();
-        let course_short = ddb::course_code(pool, course.id).await?;
-        let data = Y::Hash(vec![
-            (Y::Str("id".into()), Y::Int(ar.id)),
-            (Y::Str("rubric_assessment_id".into()), Y::Nil),
-            (Y::Str("user_id".into()), Y::Int(ar.user_id)),
-            (Y::Str("asset_id".into()), Y::Int(ar.asset_id)),
-            (Y::Str("asset_type".into()), Y::Str(ar.asset_type.clone())),
-            (Y::Str("assessor_asset_id".into()), Y::Int(ar.assessor_asset_id)),
-            (Y::Str("assessor_asset_type".into()), Y::Str(ar.assessor_asset_type.clone())),
-            (Y::Str("workflow_state".into()), Y::Str(ar.workflow_state.clone())),
-            (Y::Str("created_at".into()), ytime(now)),
-            (Y::Str("updated_at".into()), ytime(now)),
-            (Y::Str("uuid".into()), ar.uuid.as_deref().map_or(Y::Nil, |s| Y::Str(s.into()))),
-            (Y::Str("rubric_association_id".into()), Y::Nil),
-            (Y::Str("assessor_id".into()), Y::Int(ar.assessor_id)),
-            (Y::Str("peer_review_sub_assignment_id".into()), Y::Nil),
-            (Y::Str("context_short_name".into()), course_short.as_deref().map_or(Y::Nil, |s| Y::Str(s.into()))),
-            (Y::Str("type".into()), Y::Str("AssessmentRequest".into())),
-            (
-                Y::Str("user_short_name".into()),
-                short_names
-                    .get(&ar.user_id)
-                    .cloned()
-                    .flatten()
-                    .map_or(Y::Nil, Y::Str),
-            ),
-        ]);
-        canvas_db::assignments_submittable::insert_assessment_request_stream_item(
-            pool,
-            ar.id,
-            course.id,
-            reviewer_id,
-            &yaml::encode(&data),
-            now,
-        )
-        .await?;
-    }
+    let review = super::peer_assign::Review::prepare(&call, &a, reviewer_id).await?;
+    let reviewer_sub = super::peer_assign::submission(&call, &course, asg_id, reviewer_id, now).await?;
+    let reviewee_sub = super::peer_assign::submission(&call, &course, asg_id, reviewee_id, now).await.map_err(Fallback::after_write)?;
+    let request_id = review.save(&call, reviewer_sub, reviewee_sub, reviewee_id, now)
+        .await.map_err(Fallback::after_write)?;
 
     if wants_json {
-        let raw = store::assessment_request_row_json(pool, ar.id)
+        let raw = store::assessment_request_row_json(pool, request_id)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let mut row = super::web_actions::ar_row_as_json(&raw).map_err(Fallback::after_write)?;
@@ -2024,31 +1941,4 @@ async fn assignment_copy_title(
             return Ok(attempt);
         }
     }
-}
-
-fn rand_u64() -> u64 {
-    let mut b = [0u8; 8];
-    let _ = getrandom::fill(&mut b);
-    u64::from_le_bytes(b)
-}
-
-fn securish_uuid() -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    (0..40)
-        .map(|_| CHARS[(rand_u64() % CHARS.len() as u64) as usize] as char)
-        .collect()
-}
-
-fn ytime(t: NaiveDateTime) -> Y {
-    Y::Time(yaml::Time {
-        year: t.year(),
-        month: t.month() as u8,
-        day: t.day() as u8,
-        hour: t.hour() as u8,
-        min: t.minute() as u8,
-        sec: t.second() as u8,
-        nsec: t.nanosecond(),
-        utc: true,
-        utc_offset: 0,
-    })
 }
