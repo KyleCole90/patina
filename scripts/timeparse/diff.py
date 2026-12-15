@@ -25,7 +25,8 @@ def seed():
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
     # a restarted container can come back on another address
     global RAILS
-    ip = subprocess.check_output(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", RAILS_C], text=True).strip()
+    # A service fake can add a second, internal-only interface. Connect through the compose network.
+    ip = subprocess.check_output(["docker", "inspect", "-f", '{{with index .NetworkSettings.Networks "canvas-lms_default"}}{{.IPAddress}}{{else}}{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}{{end}}', RAILS_C], text=True).split()[0]
     RAILS = f"http://{ip}:3000"
     for _ in range(100):
         try: urllib.request.urlopen(RAILS + "/health_check", timeout=5); break
@@ -51,8 +52,16 @@ def restore_db(snap):
     )
     subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-c", wipe],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.environ.get("RESET_USER_HEAP"):
+        # DelayedNotification enumerates users in heap order. Empty pages left
+        # by DELETE can assign different recipients the same message id.
+        subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB,
+                        "-q", "-c", "VACUUM FULL public.users"], check=True)
     subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q"],
                    input=snap, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.environ.get("RESET_USER_HEAP"):
+        subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB,
+                        "-q", "-c", "ANALYZE public.users"], check=True)
     subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", REDIS_DB, "FLUSHDB"],
                    check=True, stdout=subprocess.DEVNULL)
 

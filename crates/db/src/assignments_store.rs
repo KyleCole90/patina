@@ -8894,3 +8894,125 @@ pub async fn assignment_column_order(pool: &PgPool) -> Result<Vec<String>, sqlx:
     .fetch_all(pool)
     .await
 }
+
+/// The attributes accepted by AbstractAssignment's nested tag writer.
+/// A missing link_settings or external_data key preserves the stored value.
+pub struct ExternalTag<'a> {
+    pub content_type: &'a str,
+    pub content_id: Option<i64>,
+    pub title: &'a str,
+    pub url: Option<&'a str>,
+    pub new_tab: Option<bool>,
+    pub settings: Option<&'a str>,
+    pub data: Option<&'a str>,
+}
+
+pub async fn save_external_tag(
+    pool: &PgPool, assignment_id: i64, root: i64, id: Option<i64>, tag: ExternalTag<'_>, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if let Some(id) = id {
+        sqlx::query(
+            "UPDATE public.content_tags SET content_id = $2, content_type = $3, url = $4, new_tab = $5,
+                link_settings = COALESCE($6::jsonb, link_settings),
+                external_data = CASE WHEN $7::text IS NULL THEN external_data ELSE NULLIF($7::text, '')::jsonb END,
+                updated_at = $8 WHERE id = $1",
+        )
+        .bind(id).bind(tag.content_id).bind(tag.content_type).bind(tag.url).bind(tag.new_tab)
+        .bind(tag.settings).bind(tag.data).bind(now).execute(pool).await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO public.content_tags
+              (content_id, content_type, context_id, context_type, title, url, new_tab, comments, tag_type,
+               context_code, workflow_state, root_account_id, created_at, updated_at, link_settings, external_data)
+             VALUES ($1, $2, $3, 'Assignment', $4, $5, $6, '', 'default',
+                     'assignment_' || $3::text, 'active', $7, $8, $8, $9::jsonb, NULLIF($10::text, '')::jsonb)",
+        )
+        .bind(tag.content_id).bind(tag.content_type).bind(assignment_id).bind(tag.title).bind(tag.url)
+        .bind(tag.new_tab).bind(root).bind(now).bind(tag.settings).bind(tag.data).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// AbstractAssignment#update_line_items and #create_results_from_prior_grades.
+/// Read the saved title, points and dates, including model defaults.
+pub async fn create_coupled_line_item(
+    pool: &PgPool, link_id: i64, resource: Option<&str>, tag: Option<&str>, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH li AS (
+           INSERT INTO public.lti_line_items
+             (score_maximum, label, resource_id, tag, lti_resource_link_id, assignment_id, created_at,
+              updated_at, client_id, workflow_state, extensions, root_account_id, coupled, end_date_time, start_date_time)
+           SELECT a.points_possible, a.title, $2, $3, rl.id, a.id, $4, $4, t.developer_key_id,
+                  'active', '{}'::jsonb, a.root_account_id, true, a.due_at, a.unlock_at
+             FROM public.lti_resource_links rl
+             JOIN public.assignments a ON a.id = rl.context_id
+             JOIN public.context_external_tools t ON t.id = rl.context_external_tool_id
+            WHERE rl.id = $1 RETURNING id, assignment_id, root_account_id, score_maximum
+         )
+         INSERT INTO public.lti_results
+           (lti_line_item_id, user_id, submission_id, root_account_id, extensions, result_score, result_maximum,
+            created_at, updated_at, workflow_state)
+         SELECT li.id, s.user_id, s.id, li.root_account_id,
+                jsonb_build_object('https://canvas.instructure.com/lti/submission',
+                  jsonb_build_object('submitted_at', to_char(CASE WHEN s.submission_type IS NOT NULL THEN COALESCE(s.submitted_at, s.updated_at) END, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))),
+                s.score, COALESCE(li.score_maximum, 0), $4, COALESCE(s.graded_at, $4), 'active'
+           FROM li JOIN public.submissions s ON s.assignment_id = li.assignment_id
+          WHERE s.score IS NOT NULL ORDER BY s.id",
+    )
+    .bind(link_id).bind(resource).bind(tag).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn quiz_posts_to_sis(pool: &PgPool, quiz: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.quizzes q JOIN public.assignments a ON a.id = q.assignment_id
+                        WHERE q.id = $1 AND a.post_to_sis)",
+    )
+    .bind(quiz)
+    .fetch_one(pool)
+    .await
+}
+
+/// The second save of the exporter's new assignment, after quiz_lti!.
+pub async fn bind_migrating_quiz(pool: &PgPool, assignment: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET submission_types = 'external_tool',
+          peer_review_submission_required = false, peer_review_across_sections = false WHERE id = $1",
+    )
+    .bind(assignment)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Apply one processor list atomically. Destroying a processor also soft
+/// deletes its reports. The new items have already passed tool and schema checks.
+pub async fn sync_assignment_processors(
+    pool: &PgPool, assignment: i64, keep: &[i64], create: &str, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH removed AS (
+           UPDATE public.lti_asset_processors SET workflow_state = 'deleted', updated_at = $3
+            WHERE assignment_id = $1 AND workflow_state <> 'deleted' AND NOT (id = ANY($2))
+            RETURNING id
+         ), reports AS (
+           UPDATE public.lti_asset_reports SET workflow_state = 'deleted', updated_at = $3
+            WHERE workflow_state <> 'deleted' AND lti_asset_processor_id IN (SELECT id FROM removed)
+         )
+         INSERT INTO public.lti_asset_processors
+           (assignment_id, root_account_id, context_external_tool_id, url, title, text, custom, icon,
+            \"window\", iframe, report, workflow_state, created_at, updated_at)
+         SELECT a.id, a.root_account_id, (item->>'context_external_tool_id')::bigint, item->>'url',
+                item->>'title', item->>'text', item->'custom', item->'icon', item->'window', item->'iframe',
+                item->'report', 'active', $3, $3
+           FROM public.assignments a CROSS JOIN jsonb_array_elements($4::jsonb) item WHERE a.id = $1",
+    )
+    .bind(assignment)
+    .bind(keep)
+    .bind(now)
+    .bind(create)
+    .execute(pool)
+    .await
+    .map(drop)
+}

@@ -2131,6 +2131,7 @@ pub(crate) struct AssignmentBroadcast {
     root_account_id: i64,
     /// `filter_asset_by_recipient`'s `overridden_for(user)` due dates
     due_by_user: std::collections::HashMap<i64, Option<chrono::NaiveDateTime>>,
+    multiple_dates: std::collections::HashSet<i64>,
     /// the `AssignmentOverride` asset (id, title) of an override broadcast
     override_asset: Option<(i64, String)>,
     /// the `AssignmentOverride` that broadcast, when the asset is its assignment
@@ -2222,6 +2223,7 @@ async fn plan_assignment_to(
         acct_locale,
         root_account_id,
         due_by_user: std::collections::HashMap::new(),
+        multiple_dates: Default::default(),
         override_asset: None,
         origin_override: None,
     })
@@ -2241,6 +2243,11 @@ pub(crate) fn infer_course_locale<'a>(
 }
 
 impl AssignmentBroadcast {
+    pub(crate) fn with_multiple_dates(mut self, users: std::collections::HashSet<i64>) -> Self {
+        self.multiple_dates = users;
+        self
+    }
+
     /// Each recipient's `overridden_for(user).due_at`; others get the message's.
     pub(crate) fn with_due_by_user(mut self, due: std::collections::HashMap<i64, Option<chrono::NaiveDateTime>>) -> Self {
         self.due_by_user = due;
@@ -2276,7 +2283,7 @@ impl AssignmentBroadcast {
         users.sort_unstable();
         users.dedup();
         let zones = Zones::load(pool, &users, self.root_account_id).await?;
-        type RenderKey = (String, String, Option<chrono::NaiveDateTime>);
+        type RenderKey = (String, String, Option<chrono::NaiveDateTime>, bool);
         let mut renders: std::collections::HashMap<RenderKey, (Rendered, String, String)> = std::collections::HashMap::new();
         let override_title = self.override_asset.as_ref().map(|o| o.1.as_str());
         // without an asset `context`, `from_name` is the account's default
@@ -2292,11 +2299,12 @@ impl AssignmentBroadcast {
                 self.acct_locale.as_deref(),
             );
             let due_at = self.due_by_user.get(&user_id).copied().unwrap_or(a.due_at);
+            let multiple = self.multiple_dates.contains(&user_id);
             renders
-                .entry((zone.iana.clone(), locale.to_string(), due_at))
+                .entry((zone.iana.clone(), locale.to_string(), due_at, multiple))
                 .or_insert_with(|| {
                     let a = AssignmentMsg { course_id: a.course_id, assignment_id: a.assignment_id, title: a.title.clone(), due_at };
-                    let mut out = assignment_message(base, self.note, &self.course_name, &a, override_title, zone, locale, now);
+                    let mut out = assignment_message(base, self.note, &self.course_name, &a, multiple, override_title, zone, locale, now);
                     if let Some(name) = &default_from {
                         out.0.from_name = Some(name.clone());
                     }
@@ -2357,6 +2365,7 @@ fn assignment_message(
     note: AssignmentNote,
     course: &str,
     a: &AssignmentMsg,
+    multiple: bool,
     override_title: Option<&str>,
     zone: &crate::routes::calendar::tz::CalTz,
     locale: &str,
@@ -2379,6 +2388,7 @@ fn assignment_message(
     let (subject, sum_subject, body, inner, footer_text, summary) = match note {
         AssignmentNote::Created | AssignmentNote::CheckpointsCreated { .. } => {
             let due_text = match &due {
+                _ if multiple => crate::i18n::t_inferred(locale, "due: Multiple Dates", &[]),
                 Some(d) => crate::i18n::t_inferred(
                     locale,
                     "due: %{assignment_due_date_time}",

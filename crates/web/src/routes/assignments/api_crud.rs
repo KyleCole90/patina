@@ -1,6 +1,9 @@
 //! `AssignmentsApiController#{show,create,update}`, `AssignmentsController#destroy`,
 //! and `AssignmentExtensionsController#create`.
 
+mod asset_processors;
+mod migrated_urls;
+
 use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
@@ -504,14 +507,6 @@ fn is_blank_param(p: &Param) -> bool {
     }
 }
 
-fn is_false_or_blank(p: &Param) -> bool {
-    match p {
-        Param::Null => true,
-        Param::Str(s) if s.trim().is_empty() => true,
-        _ => !param_to_bool(p),
-    }
-}
-
 fn is_empty_collection_param(p: &Param) -> bool {
     match p {
         Param::Null => true,
@@ -522,140 +517,150 @@ fn is_empty_collection_param(p: &Param) -> bool {
     }
 }
 
-/// Tag attributes `quiz_lti!` makes moot: anything for url, title, content and
-/// iframe size, and nothing in the keys the nested tag would keep.
-fn is_quiz_lti_overridable_attrs(p: &Param) -> bool {
-    match p {
-        Param::Hash(map) => map.iter().all(|(k, v)| match k.as_str() {
-            "url" | "title" | "content_type" | "content_id" | "iframe_width" | "iframe_height" => true,
-            _ => {
-                let mut one = indexmap::IndexMap::new();
-                one.insert(k.clone(), v.clone());
-                is_blank_external_tool_attrs(&Param::Hash(one))
-            }
-        }),
-        other => is_blank_external_tool_attrs(other),
+/// The nested ContentTag writer is update-only. Keep the existing content
+/// unless the request rebinds it, even when the launch URL changes.
+struct ToolTag {
+    id: Option<i64>,
+    handler: bool,
+    content: Option<i64>,
+    title: String,
+    url: Option<String>,
+    new_tab: Option<bool>,
+    settings: Option<String>,
+    data: Option<String>,
+    write: bool,
+    tool_13: Option<i64>,
+}
+
+impl ToolTag {
+    async fn apply(&self, pool: &canvas_db::PgPool, assignment: i64, root: i64, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+        if self.write {
+            store::save_external_tag(pool, assignment, root, self.id, store::ExternalTag {
+                content_type: if self.handler { "Lti::MessageHandler" } else { "ContextExternalTool" },
+                content_id: self.content, title: &self.title, url: self.url.as_deref(), new_tab: self.new_tab,
+                settings: self.settings.as_deref(), data: self.data.as_deref(),
+            }, now).await?;
+        }
+        Ok(())
     }
 }
 
-fn is_blank_external_tool_attrs(p: &Param) -> bool {
-    match p {
-        Param::Null => true,
-        Param::Str(s) => s.trim().is_empty(),
-        Param::Hash(map) => map.iter().all(|(k, v)| match k.as_str() {
-            "new_tab" => is_false_or_blank(v),
-            "url" | "title" | "content_type" | "content_id" | "iframe_width" | "iframe_height" => {
-                is_blank_param(v)
-            }
-            "custom_params" | "line_item" | "external_data" => {
-                is_empty_collection_param(v) || v.text().is_some_and(|s| s.trim() == "{}")
-            }
-            "link_settings" => match v {
-                Param::Null => true,
-                Param::Str(s) => s.trim().is_empty() || s.trim() == "{}",
-                Param::Hash(m) => m.values().all(is_blank_param),
-                _ => false,
-            },
-            _ => is_blank_param(v),
-        }),
-        _ => false,
+async fn plan_tool_tag(
+    call: &Call, course: i64, assignment: Option<i64>, attrs: Option<&Param>,
+    quiz: Option<&store::QuizLtiToolRow>, external: bool,
+) -> Result<Result<Option<ToolTag>, Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let get = |k: &str| attrs.and_then(|a| a.get(k));
+    if get("custom_params").is_some_and(|v| super::resource_links::custom_json(v).is_none()) {
+        return Ok(Err(call.enc.render(StatusCode::BAD_REQUEST, json!({"errors": {
+            "custom_params": [{"attribute": "custom_params", "type": "invalid",
+                "message": "Invalid custom parameters. Please ensure they match the LTI 1.3 specification."}]
+        }}))));
     }
-}
-
-/// `external_tool_tag_attributes` this port writes for an LTI 1.1 tool: `url`,
-/// `new_tab` and a `ContextExternalTool` `content_id`. Blank 1.3-only keys are
-/// ignored; anything else falls back.
-struct ToolTagInput {
-    url: String,
-    /// `Some` when the key is sent: AR's boolean cast (blank is nil)
-    new_tab: Option<Option<bool>>,
-    content_id: Option<i64>,
-}
-
-/// `CanvasHttp.validate_url` leaves the value as is: http(s), a host, nothing
-/// `URI.parse` rejects or strips.
-fn plain_tool_url(u: &str) -> bool {
-    let lower = u.to_ascii_lowercase();
-    let rest = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://"));
-    u.is_ascii()
-        && !u.chars().any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || "<>\"{}|\\^`%".contains(c))
-        && rest.is_some_and(|r| r.split(['/', '?', '#']).next().is_some_and(|h| !h.is_empty() && !h.contains('@')))
-}
-
-fn parse_tool_tag(v: &Param) -> Result<Option<ToolTagInput>, Fallback> {
-    const FB: Fallback = Fallback("assignment complex param external_tool_tag_attributes");
-    let map = match v {
-        Param::Null => return Ok(None),
-        Param::Str(s) if s.trim().is_empty() => return Ok(None),
-        Param::Hash(m) => m,
-        _ => return Err(FB),
+    let existing = match assignment {
+        Some(id) if external => store::assignment_tool_tag(pool, id).await?,
+        _ => None,
     };
-    let mut url = None;
-    let mut new_tab = None;
-    let mut cet = false;
-    let mut content_id = None;
-    for (k, v) in map {
-        match k.as_str() {
-            "url" => url = v.text().map(str::to_string),
-            "new_tab" => new_tab = Some(v.ar_bool()),
-            "content_type" => match v.text() {
-                None | Some("") => {}
-                Some("ContextExternalTool" | "context_external_tool") => cet = true,
-                _ => return Err(FB),
-            },
-            "content_id" => match v.text() {
-                None | Some("") => {}
-                Some(t) => content_id = Some(t.parse::<i64>().map_err(|_| FB)?),
-            },
-            // only the 1.3 resource link reads these
-            "title" | "iframe_width" | "iframe_height" => {}
-            // dropped by the nested attributes' `slice!`
-            "resource_link_id" | "resource_link_title" => {}
-            // `custom_params_valid?`; the value goes to the resource link
-            "custom_params" => {
-                super::resource_links::custom_json(v).ok_or(FB)?;
+    if existing.is_none() && quiz.is_none() && !matches!(attrs, Some(Param::Hash(_))) {
+        return Ok(Ok(None));
+    }
+    let (id, old_type, old_content, old_url, old_tab) = match existing {
+        Some((id, ty, cid, u, tab, _)) => (Some(id), ty, cid, u, tab),
+        None => (None, None, None, None, None),
+    };
+    let given = get("content_type").and_then(Param::text);
+    let (explicit, handler) = match given {
+        Some("ContextExternalTool" | "context_external_tool") => (true, false),
+        Some("Lti::MessageHandler" | "lti/message_handler") => (true, true),
+        _ => (false, old_type.as_deref() == Some("Lti::MessageHandler")),
+    };
+    let mut content = if explicit {
+        Some(get("content_id").and_then(Param::text).and_then(|s| s.parse().ok()).unwrap_or(0))
+    } else {
+        old_content
+    };
+    let mut url = match get("url") {
+        Some(v) => v.text().map(str::to_owned),
+        None => old_url.clone(),
+    };
+    let handler = handler && quiz.is_none();
+    if let Some(q) = quiz {
+        content = Some(q.id);
+        url = q.url.clone();
+    }
+    let mut title = "No title".to_string();
+    let mut tool_13 = None;
+    if handler {
+        if let Some(cid) = content {
+            if explicit && canvas_db::lti_rows::tool_proxy_guid_by_message_handler(pool, cid).await?.is_none() {
+                return Ok(Err(call.error(ApiError::NotFound)));
             }
-            _ => {
-                let mut one = indexmap::IndexMap::new();
-                one.insert(k.clone(), v.clone());
-                if !is_blank_external_tool_attrs(&Param::Hash(one)) {
-                    return Err(FB);
-                }
+        }
+    } else {
+        let mut tool = match content {
+            Some(cid) => canvas_db::lti_rows::find_external_tool(pool, cid).await?,
+            None => None,
+        };
+        if tool.is_none() && explicit {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        }
+        if tool.is_none() && url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+            let Some(c) = canvas_db::modules_rows::find_course(pool, course).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            let controls = context_feature_enabled(call, ContextRef::Account(c.root_account_id), "lti_registrations_next").await?;
+            tool = crate::routes::lti::tool_finder::course_tag_tool(pool, &c, url.as_deref(), None, controls).await?;
+        }
+        if let Some(t) = tool {
+            content = Some(t.id);
+            title = t.name;
+            tool_13 = (t.lti_version == "1.3").then_some(t.id);
+        }
+    }
+    if !external {
+        return Ok(Ok(None));
+    }
+    if let Some(raw) = &url {
+        if get("url").is_some() && quiz.is_none() {
+            url = crate::ruby_uri::validate_url_with_encoding(pool, raw).await?;
+            if url.is_none() {
+                return Ok(Err(call.enc.render(StatusCode::BAD_REQUEST, json!({"errors": {
+                    "external_tool_tag": [{"attribute":"external_tool_tag","message":"is invalid","type":"invalid"}],
+                    "external_tool_tag.url": [{"attribute":"external_tool_tag.url","message":"is not a valid URL","type":"is not a valid URL"}]
+                }}))));
             }
         }
     }
-    let url = url.filter(|u| plain_tool_url(u)).ok_or(FB)?;
-    // the `reject_if` sets `content` only for a tool content_type
-    Ok(Some(ToolTagInput { url, new_tab, content_id: content_id.filter(|_| cet) }))
+    let data = match get("external_data") {
+        Some(Param::Str(s)) if s.trim().is_empty() => Some(String::new()),
+        Some(Param::Str(s)) => Some(serde_json::from_str::<Value>(s)
+            .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?.to_string()),
+        Some(v) => Some(v.to_json().to_string()),
+        None => None,
+    };
+    let settings = get("link_settings").map(|v| v.to_json().to_string());
+    let new_tab = get("new_tab").map(Param::ar_bool).unwrap_or(old_tab);
+    let write = id.is_none() || (attrs.is_some() && (content != old_content || url != old_url || new_tab != old_tab
+        || data.is_some() || settings.is_some() || handler != (old_type.as_deref() == Some("Lti::MessageHandler"))));
+    Ok(Ok(Some(ToolTag { id, handler, content, title, url, new_tab, data, settings, write, tool_13 })))
 }
 
-/// The tool a new or changed tag points at: its `content_id` tool, else
-/// `associate_external_tool`'s `Lti::ToolFinder.from_url`. Returns `(content_id, name)`;
-/// a 1.3 tool (resource links, line items) falls back.
-async fn resolve_tool_tag_content(
-    pool: &canvas_db::PgPool,
-    course_id: i64,
-    url: &str,
-    content_id: Option<i64>,
-) -> Result<Option<(i64, String)>, Fallback> {
-    let tool = if let Some(id) = content_id {
-        canvas_db::lti_rows::find_external_tool(pool, id)
-            .await?
-            .ok_or(Fallback("assignment external tool tag missing tool"))?
-    } else {
-        let course = canvas_db::modules_rows::find_course(pool, course_id)
-            .await?
-            .ok_or(Fallback("assignment external tool tag course"))?;
-        let Some(t) = crate::routes::lti::tool_finder::course_tag_tool(pool, &course, Some(url), None, false).await?
-        else {
-            return Ok(None);
-        };
-        t
-    };
-    if tool.lti_version != "1.1" {
-        return Err(Fallback("assignment external tool tag LTI 1.3"));
-    }
-    Ok(Some((tool.id, tool.name)))
+/// On first binding to a 1.3 tool, the primary link shares the assignment's
+/// LTI context UUID. Later rebindings preserve the old line item and results.
+pub(crate) async fn create_primary_link(
+    pool: &canvas_db::PgPool, assignment: i64, root: i64, tool: i64, context: &str,
+    attrs: Option<&Param>, now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let get = |k: &str| attrs.and_then(|a| a.get(k));
+    let present = |k: &str| get(k).and_then(Param::text).filter(|v| !v.trim().is_empty());
+    let custom = get("custom_params").and_then(super::resource_links::custom_json).map(|v| v.to_string());
+    let link = store::insert_lti_resource_link(
+        pool, tool, root, assignment, &super::random_uuid_v4()?, context, present("url"), present("title"),
+        custom.as_deref(), now,
+    ).await?;
+    let item = |k: &str| get("line_item").and_then(|v| v.get(k)).and_then(Param::text);
+    store::create_coupled_line_item(pool, link, item("resourceId"), item("tag"), now).await?;
+    Ok(())
 }
 
 pub(super) fn decode_secure_params_lti_id(token: &str) -> Result<Option<String>, Fallback> {
@@ -706,6 +711,10 @@ async fn course_peer_review_enabled(call: &Call, course_id: i64) -> Result<bool,
 }
 
 pub(super) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+    context_feature_enabled(call, ContextRef::Course(course_id), flag).await
+}
+
+async fn context_feature_enabled(call: &Call, context: ContextRef, flag: &str) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = FlagEnv {
@@ -715,7 +724,7 @@ pub(super) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &s
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let target = Target::existing(&fenv, ContextRef::Course(course_id))
+    let target = Target::existing(&fenv, context)
         .await?;
     Ok(fenv.feature_enabled(&target, flag).await?)
 }
@@ -1210,16 +1219,10 @@ async fn check_complex_assignment_params(
     call: &Call,
     course: &canvas_db::serializer_rows::Course,
     ap: &indexmap::IndexMap<String, Param>,
-    sub_types_has_external_tool: bool,
-    has_active_asset_processors: bool,
-    quiz_lti_ok: bool,
     old: Option<&adb::Assignment>,
 ) -> Result<Plagiarism, Fallback> {
     // `update_new_quizzes_params` reads its two fields only for a new
     // quiz LTI assignment. Strong params discard them on other writes.
-    if ap.get("migrated_urls_report_url").is_some_and(|v| !v.blank()) {
-        return Err(Fallback("assignment migrated URLs content import"));
-    }
     // `update_assignment_attributes` discards both the switch and the
     // nested settings when the course doesn't have that integration.
     let pool = call.ctx.app.db.default_pool();
@@ -1251,25 +1254,6 @@ async fn check_complex_assignment_params(
             ap.get("vericite_settings").filter(|_| vericite), ap.get("report_visibility").filter(|v| !v.blank()),
         )?,
     };
-    if let Some(v) = ap.get("asset_processors") {
-        if !matches!(v, Param::Null)
-            && (has_active_asset_processors || !is_empty_collection_param(v))
-            && course_feature_enabled(call, course.id, "lti_asset_processor").await?
-        {
-            return Err(Fallback("assignment complex param asset_processors"));
-        }
-    }
-    if let Some(v) = ap.get("external_tool_tag_attributes") {
-        if quiz_lti_ok {
-            if !is_quiz_lti_overridable_attrs(v) {
-                return Err(Fallback("assignment complex param external_tool_tag_attributes"));
-            }
-        } else if sub_types_has_external_tool {
-            parse_tool_tag(v)?;
-        } else if !is_blank_external_tool_attrs(v) {
-            return Err(Fallback("assignment complex param external_tool_tag_attributes"));
-        }
-    }
     Ok(reports)
 }
 
@@ -1284,13 +1268,22 @@ fn lti_resource_link_virtuals(ap: &indexmap::IndexMap<String, Param>) -> Vec<(&'
     let mut out = Vec::new();
     if let Some(c) = t.get("custom_params") {
         let hash = match c {
-            Param::Hash(h) => h.iter().filter_map(|(k, v)| v.text().map(|v| (Y::Str(k.clone()), Y::Str(v.to_string())))).collect(),
+            Param::Hash(h) => h.iter().map(|(k, v)| (Y::Str(k.clone()), param_to_yaml(v))).collect(),
             _ => Vec::new(),
         };
         out.push(("lti_resource_link_custom_params", Y::Hash(hash)));
     }
-    if let Some(u) = t.get("url") {
-        out.push(("lti_resource_link_url", u.text().filter(|s| !s.trim().is_empty()).map_or(Y::Nil, |s| Y::Str(s.to_string()))));
+    for (key, attr) in [("url", "lti_resource_link_url"), ("title", "lti_resource_link_title")] {
+        if let Some(v) = t.get(key).filter(|v| !v.blank()) {
+            out.push((attr, param_to_yaml(v)));
+        }
+    }
+    if let Some(line) = t.get("line_item") {
+        for (key, attr) in [("resourceId", "line_item_resource_id"), ("tag", "line_item_tag")] {
+            if let Some(v) = line.get(key) {
+                out.push((attr, param_to_yaml(v)));
+            }
+        }
     }
     out
 }
@@ -1584,7 +1577,13 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         _ => None,
     };
     let new_ab_guid = parse_ab_guid(ap);
-    let reports = check_complex_assignment_params(&call, &course, ap, sub_types_has_ext, false, quiz_lti, None).await?;
+    let reports = check_complex_assignment_params(&call, &course, ap, None).await?;
+    let processors = match asset_processors::plan(
+        &call, &course, None, sub_types.as_deref(), ap.get("asset_processors"),
+    ).await? {
+        Ok(plan) => plan,
+        Err(response) => return Ok(response),
+    };
     let sis_taken = match &sis {
         Some(sis) => sis_source_id_taken(pool, course.root_account_id, sis, None).await?,
         None => false,
@@ -1627,30 +1626,16 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
                 }),
             ));
         }
-        if quiz_tool
-            .as_ref()
-            .is_some_and(|t| t.lti_version.as_deref() == Some("1.3"))
-        {
-            return Err(Fallback("assignment create quiz_lti 1.3 tool"));
-        }
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     // Account settings that enforce due_date / name_length.
     let (sis_require_due_date, sis_max_name_len) =
         load_sis_account_rules(&call, pool, course.id, course.account_id).await?;
 
-    // an external tool assignment: `peer_reviews = false`, and its tag
-    let tool_tag = match (&quiz_tool, sub_types.as_deref()) {
-        (None, Some([only])) if only == "external_tool" => {
-            match ap.get("external_tool_tag_attributes").map(parse_tool_tag).transpose()?.flatten() {
-                Some(t) => {
-                    let content = resolve_tool_tag_content(pool, course.id, &t.url, t.content_id).await?;
-                    Some((t, content))
-                }
-                None => None,
-            }
-        }
-        _ => None,
+    let tool_attrs = ap.get("external_tool_tag_attributes");
+    let tool_tag = match plan_tool_tag(&call, course.id, None, tool_attrs, quiz_tool.as_ref(), sub_types_has_ext || quiz_lti).await? {
+        Ok(t) => t,
+        Err(response) => return Ok(response),
     };
 
     let grading_type = ap
@@ -2213,27 +2198,9 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         None
     };
 
-    // Assignment Created for a plain REST create seen alike by everyone; a topic's,
-    // checkpoints', peer reviews' or overrides' shapes aren't modeled
-    let created_broadcast = if created_may_dispatch {
-        if !matches!(caller, CreateCaller::Rest)
-            || ov_plan.is_some()
-            || pr_plan.is_some()
-            || ap.get("only_visible_to_overrides").is_some_and(param_to_bool)
-        {
-            return Err(Fallback("assignment create broadcast notifications"));
-        }
-        crate::notifications::plan_assignment(
-            pool,
-            crate::notifications::AssignmentNote::Created,
-            course.id,
-            course.root_account_id,
-            call.ctx.clock.now_naive(),
-        )
-        .await?
-    } else {
-        None
-    };
+    let created_broadcast = created_may_dispatch
+        && !matches!(caller, CreateCaller::Topic { for_checkpoints: true, .. })
+        && preflight_note(pool, &course, crate::notifications::AssignmentNote::Created, now).await?;
     let create_deprioritize_nonactive = if has_students && call.ctx.app.test_mode {
         let gscope = GroupScope { courses: vec![CourseId(course.id)], ..GroupScope::default() };
         let mut perm = CwPerm::load(&call, &gscope, &CourseworkScope::default()).await?;
@@ -2322,6 +2289,9 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         store::set_assignment_ab_guid(pool, new_id, guids).await?;
     }
     reports.apply(pool, new_id).await?;
+    if let Some(plan) = processors {
+        plan.apply(&call, new_id).await.map_err(Fallback::after_write)?;
+    }
     if anonymous_grading || anonymous_instructor_annotations || freeze_on_copy || suppress_from_gradebook {
         store::set_assignment_extra_flags(
             pool,
@@ -2355,32 +2325,26 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     }
     // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course.id).await?;
-    if let Some(ref tool) = quiz_tool {
-        // `setup_valid_quiz_lti_settings!`
+    if quiz_tool.is_some() {
         store::update_assignment_peer_review_flags(pool, new_id, Some(false), Some(false)).await?;
-        store::insert_assignment_external_tool_tag(
-            pool,
-            new_id,
-            tool.id,
-            tool.name.as_deref().unwrap_or("No title"),
-            tool.url.as_deref(),
-            Some(course.root_account_id),
-            now,
-        )
-        .await?;
     }
-    if let Some((ref t, ref content)) = tool_tag {
-        store::insert_assignment_tool_tag(
-            pool,
-            new_id,
-            content.as_ref().map(|c| c.0),
-            content.as_ref().map_or("No title", |c| c.1.as_str()),
-            &t.url,
-            t.new_tab.flatten(),
-            Some(course.root_account_id),
-            now,
-        )
-        .await?;
+    if let Some(tag) = tool_tag {
+        tag.apply(pool, new_id, course.root_account_id, now).await?;
+        if let Some(tool) = tag.tool_13 {
+            create_primary_link(pool, new_id, course.root_account_id, tool, &lti_context_id, tool_attrs, now)
+                .await.map_err(Fallback::after_write)?;
+        }
+    }
+    // ContentTag runs SLM before the assignment's update_submissions_later.
+    if quiz_tool.is_some() && has_students {
+        quiz_tag_recompute(&call, course.id, course.root_account_id, new_id, create_deprioritize_nonactive, now).await?;
+        if call.ctx.app.test_mode && points_possible.is_some() {
+            let manual = store::assignment_post_manually(pool, course.id, new_id).await?;
+            for sid in store::assignment_submission_ids(pool, new_id).await? {
+                canvas_db::submissions_grading::resave_submission(pool, sid, manual, false, "MISSING", now)
+                    .await.map_err(Fallback::after_write)?;
+            }
+        }
     }
     // `update_from_params`' lockdown browser keys land in the same hash
     let settings = match (new_quizzes_settings.as_ref(), ldb_settings) {
@@ -2517,14 +2481,15 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     };
     super::refresh_participation_counts(pool, course.id, refreshes, now).await?;
     // `broadcast_notifications` after the save commits, before `SubmissionLifecycleManager.recompute`
-    if let Some(b) = created_broadcast {
+    if created_broadcast {
         let msg = crate::notifications::AssignmentMsg {
             course_id: course.id,
             assignment_id: new_id,
             title: title.to_string(),
             due_at,
         };
-        b.send(pool, &crate::notifications::base_url(&call.ctx), &msg, now).await.map_err(Fallback::after_write)?;
+        send_note(&call, course.root_account_id, crate::notifications::AssignmentNote::Created, &msg, create_deprioritize_nonactive)
+            .await.map_err(Fallback::after_write)?;
     }
 
     if let Some(mut body) = topic_batch_error {
@@ -2793,11 +2758,6 @@ async fn update_action_as(
 
     // Complex existing state or complex incoming params -> fallback to Rails.
     let parsed_sub_types = parse_submission_types_param(ap.get("submission_types"))?;
-    let eff_has_ext = match parsed_sub_types {
-        Some(ref st) => st.iter().any(|s| s == "external_tool"),
-        None => existing.submission_types.as_deref().is_some_and(|s| s.contains("external_tool")),
-    };
-    let has_active_aps = store::assignment_has_active_asset_processors(pool, asg_id).await?;
     let moderation_on = matches!(caller, UpdateCaller::Rest) && super::moderation::enabling(ap, &existing);
     let can_manage_sis = if matches!(caller, UpdateCaller::Rest) {
         perm.ask(|p| p.facts.courses.get(&CourseId(course.id)).map(|c| p.grants(c, me.map(UserId), "manage_sis")))
@@ -2821,7 +2781,13 @@ async fn update_action_as(
         None => existing.integration_data.clone(),
     };
     let new_ab_guid = parse_ab_guid(ap);
-    let reports = check_complex_assignment_params(&call, &course, ap, eff_has_ext, has_active_aps, false, rows.assignments.get(&asg_id)).await?;
+    let reports = check_complex_assignment_params(&call, &course, ap, rows.assignments.get(&asg_id)).await?;
+    let processors = match asset_processors::plan(
+        &call, &course, existing.submission_types.as_deref(), parsed_sub_types.as_deref(), ap.get("asset_processors"),
+    ).await? {
+        Ok(plan) => plan,
+        Err(response) => return Ok(response),
+    };
     let sis_taken = match &sis {
         Some(sis) => sis_source_id_taken(pool, course.root_account_id, sis, Some((asg_id, existing.sis_source_id.as_deref()))).await?,
         None => false,
@@ -3352,28 +3318,22 @@ async fn update_action_as(
         (false, false)
     };
 
-    let mut tool_tag_write: Option<(Option<i64>, ToolTagInput, Option<(i64, String)>)> = None;
-    let mut rl_update: Option<super::resource_links::Update> = None;
-    if new_sub_types == "external_tool" {
-        let existing_tag = store::assignment_tool_tag(pool, asg_id).await?;
-        let mut tag_is_1_3 = false;
-        if let Some((_, ref ctype, cid, ref url, _, ref ws)) = existing_tag {
-            if ws != "active" || ctype.as_deref() != Some("ContextExternalTool") {
-                return Err(Fallback("assignment update external tool tag state"));
-            }
-            // `tool_from_external_tool_tag`: the tag's tool, else the url's
-            match cid {
-                Some(cid) => {
-                    let tool = canvas_db::lti_rows::find_external_tool(pool, cid)
-                        .await?
-                        .ok_or(Fallback("assignment external tool tag missing tool"))?;
-                    tag_is_1_3 = tool.lti_version == "1.3";
-                }
-                None => {
-                    resolve_tool_tag_content(pool, course.id, url.as_deref().unwrap_or(""), None).await?;
-                }
-            }
+    let tool_attrs = ap.get("external_tool_tag_attributes");
+    let tool_tag = match plan_tool_tag(&call, course.id, Some(asg_id), tool_attrs, None, new_sub_types == "external_tool").await? {
+        Ok(t) => t,
+        Err(response) => return Ok(response),
+    };
+    let primary = match tool_tag.as_ref().and_then(|t| t.tool_13) {
+        Some(tool) if !store::assignment_has_line_items(pool, asg_id).await? => {
+            let context = rows.assignments.get(&asg_id).and_then(|a| a.lti_context_id.clone())
+                .ok_or_else(|| Fallback::raised("ActiveRecord::RecordInvalid", "missing LTI context".to_string()))?;
+            Some((tool, context))
         }
+        _ => None,
+    };
+    let mut rl_update = None;
+    if primary.is_none() {
+        let tag_is_1_3 = tool_tag.as_ref().is_some_and(|t| t.tool_13.is_some());
         // `update_line_items`, planned before any write
         let changed = new_title != existing.title.clone().unwrap_or_default()
             || new_points != existing.points_possible
@@ -3399,29 +3359,6 @@ async fn update_action_as(
             }
             Err(super::resource_links::PlanError::Fb(f)) => return Err(f),
         };
-        if let Some(t) = ap.get("external_tool_tag_attributes").map(parse_tool_tag).transpose()?.flatten() {
-            match existing_tag {
-                Some((id, _, cid, url, new_tab, _)) => {
-                    let new_tab_v = t.new_tab.unwrap_or(new_tab);
-                    let changed = url.as_deref() != Some(t.url.as_str())
-                        || new_tab_v != new_tab
-                        || t.content_id.is_some_and(|c| Some(c) != cid);
-                    if changed {
-                        // `associate_external_tool`: kept content, else the url's tool
-                        let content = match (t.content_id, cid) {
-                            (None, Some(c)) => Some((c, String::new())),
-                            (given, _) => resolve_tool_tag_content(pool, course.id, &t.url, given).await?,
-                        };
-                        let t = ToolTagInput { new_tab: Some(new_tab_v), ..t };
-                        tool_tag_write = Some((Some(id), t, content));
-                    }
-                }
-                None => {
-                    let content = resolve_tool_tag_content(pool, course.id, &t.url, t.content_id).await?;
-                    tool_tag_write = Some((None, t, content));
-                }
-            }
-        }
     }
     let new_automatic_peer_reviews = ap
         .get("automatic_peer_reviews")
@@ -4006,37 +3943,11 @@ async fn update_action_as(
             PrUpdateErr::Raised(cls, msg) => return Err(Fallback::raised(cls, msg)),
         }
     }
-    // `Assignment`'s broadcast policy on the save. Only a plain REST save is
-    // modeled: anything that saves other records (overrides, peer reviews,
-    // submissions, a topic or quiz, moderation, regrades) may broadcast too.
-    let update_broadcasts = if notifications_exist {
-        let plain = matches!(caller, UpdateCaller::Rest)
-            && linked.is_none()
-            && ov_plan.is_none()
-            && pr_plan.is_none()
-            && moderation.is_none()
-            && tool_tag_write.is_none()
-            && !points_resave
-            // Calendar updates the parent due date without saving its checkpoints.
-            && (!existing.has_sub_assignments || entry == UpdateEntry::Calendar)
-            && !existing.peer_reviews
-            && !new_peer_reviews
-            && !existing.only_visible_to_overrides
-            && !new_only_visible
-            && new_group_id == existing.assignment_group_id
-            && new_grading_type == existing.grading_type.as_deref().unwrap_or("points")
-            && new_grading_standard_id == existing.grading_standard_id;
-        if !plain {
-            return Err(Fallback("assignment update broadcast notifications"));
-        }
+    // Calendar updates only the parent's due date. Other checkpoint
+    // parents dispatch through the reply-to-topic checkpoint.
+    let update_broadcasts = if notifications_exist && (!existing.has_sub_assignments || entry == UpdateEntry::Calendar) {
         let published = new_workflow_state == "published";
         let just_published = published && existing.workflow_state != "published";
-        let has_overrides = canvas_db::graphql_wave7::has_active_overrides_for_assignment(pool, asg_id).await?;
-        // `Assignment Created` filters its asset by `overridden_for(recipient)`,
-        // observers included
-        if has_overrides && just_published && cmeta.workflow_state == "available" {
-            return Err(Fallback("assignment update broadcast notifications"));
-        }
         // `context_sendable?`; `plan_assignment` skips a concluded course
         let sendable = cmeta.workflow_state == "available";
         let mut notes = Vec::new();
@@ -4062,16 +3973,9 @@ async fn update_action_as(
         }
         let mut out = Vec::new();
         for note in notes {
-            // `participants_with_overridden_due_at` hear from their overrides
-            let excluded = if has_overrides && matches!(note, crate::notifications::AssignmentNote::DueDateChanged) {
-                canvas_db::assignment_slm::participants_with_overridden_due_at(pool, course.id, asg_id).await?
-            } else {
-                Vec::new()
-            };
-            out.extend(
-                crate::notifications::plan_assignment_excluding(pool, note, course.id, course.root_account_id, &excluded, now)
-                    .await?,
-            );
+            if preflight_note(pool, &course, note, now).await? {
+                out.push(note);
+            }
         }
         out
     } else {
@@ -4136,6 +4040,9 @@ async fn update_action_as(
         store::set_assignment_ab_guid(pool, asg_id, guids).await?;
     }
     reports.apply(pool, asg_id).await?;
+    if let Some(plan) = processors {
+        plan.apply(&call, asg_id).await.map_err(Fallback::after_write)?;
+    }
     if anon_changed || new_anon_instr_ann.is_some() || new_freeze_on_copy.is_some() || new_suppress_from_gradebook.is_some() {
         store::set_assignment_extra_flags(
             pool,
@@ -4167,24 +4074,12 @@ async fn update_action_as(
             super::moderation::audit(pool, asg_id, me, Some(before), now).await.map_err(Fallback::after_write)?;
         }
     }
-    match tool_tag_write {
-        Some((Some(tag_id), ref t, ref content)) => {
-            store::update_assignment_tool_tag(pool, tag_id, content.as_ref().map(|c| c.0), &t.url, t.new_tab.flatten(), now).await?;
-        }
-        Some((None, ref t, ref content)) => {
-            store::insert_assignment_tool_tag(
-                pool,
-                asg_id,
-                content.as_ref().map(|c| c.0),
-                content.as_ref().map_or("No title", |c| c.1.as_str()),
-                &t.url,
-                t.new_tab.flatten(),
-                Some(course.root_account_id),
-                now,
-            )
-            .await?;
-        }
-        None => {}
+    if let Some(tag) = tool_tag {
+        tag.apply(pool, asg_id, course.root_account_id, now).await?;
+    }
+    if let Some((tool, context)) = primary {
+        create_primary_link(pool, asg_id, course.root_account_id, tool, &context, tool_attrs, now)
+            .await.map_err(Fallback::after_write)?;
     }
     if let Some(u) = &rl_update {
         super::resource_links::apply(pool, u, now).await?;
@@ -4448,9 +4343,9 @@ async fn update_action_as(
             title: new_title.clone(),
             due_at: new_due,
         };
-        let base = crate::notifications::base_url(&call.ctx);
-        for b in update_broadcasts {
-            b.send(pool, &base, &msg, now).await.map_err(Fallback::after_write)?;
+        for note in update_broadcasts {
+            send_note(&call, course.root_account_id, note, &msg, deprioritize_nonactive)
+                .await.map_err(Fallback::after_write)?;
         }
     }
 
@@ -4570,9 +4465,18 @@ async fn update_action_as(
         }
     }
 
+    // A migration report is fetched only on update, after the save and
+    // submission recompute. Never replay the save on an HTTP failure.
+    let migration = match ap.get("migrated_urls_report_url").and_then(Param::text).filter(|u| !u.trim().is_empty()) {
+        Some(url) => migrated_urls::import(&call, &course, url).await.map_err(Fallback::after_write)?,
+        None => None,
+    };
     let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
     schedule_auto_peer_review(&call, course.id, asg_id, now).await?;
     let mut body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await.map_err(Fallback::after_write)?;
+    if let Some(id) = migration {
+        body["migrated_urls_content_migration_id"] = json!(id);
+    }
     echo_blank_external_data(&mut body, ap);
     if linked.is_none() && new_sub_types == "online_quiz" {
         render_new_quiz(&mut body);
@@ -4584,6 +4488,74 @@ async fn update_action_as(
         }
     }
     Ok(call.json(body))
+}
+
+/// Check every possible recipient before writing. The final participant
+/// list depends on overrides and module visibility committed by this save.
+async fn preflight_note(
+    pool: &canvas_db::PgPool, course: &canvas_db::serializer_rows::Course,
+    note: crate::notifications::AssignmentNote, now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
+    let mut users = canvas_db::notify_store::course_participants_with_observers_by_date(pool, course.id).await?;
+    users.extend(canvas_db::notify_store::course_participating_admin_ids(pool, course.id).await?);
+    users.sort_unstable();
+    users.dedup();
+    Ok(crate::notifications::plan_assignment_override(pool, note, course.id, course.root_account_id, &users, now).await?.is_some())
+}
+
+async fn send_note(
+    call: &Call, root: i64, note: crate::notifications::AssignmentNote,
+    msg: &crate::notifications::AssignmentMsg, deprioritize: bool,
+) -> Result<(), Fallback> {
+    use crate::notifications::AssignmentNote;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let (course, assignment) = (msg.course_id, msg.assignment_id);
+    let excluded = if note == AssignmentNote::DueDateChanged {
+        canvas_db::assignment_slm::participants_with_overridden_due_at(pool, course, assignment).await?
+    } else {
+        Vec::new()
+    };
+    let users = canvas_db::notify_store::assignment_participants(pool, course, assignment, &excluded).await?;
+    let Some(mut b) = crate::notifications::plan_assignment_override(pool, note, course, root, &users, now).await? else {
+        return Ok(());
+    };
+    if note == AssignmentNote::Created && canvas_db::graphql_wave7::has_active_overrides_for_assignment(pool, assignment).await? {
+        let mut due: HashMap<_, _> = canvas_db::modules_rows::effective_due_date_rows(
+            pool, course, &[assignment], &users, deprioritize,
+        ).await?.into_iter().map(|r| (r.student_id, r.due_at)).collect();
+        let mut multiple = std::collections::HashSet::new();
+        let mut dates: Vec<_> = adb::overrides_for_assignments(pool, &[assignment], &[]).await?.into_iter()
+            .filter(|ov| ov.workflow_state == "active" && !ov.unassign_item)
+            .map(|ov| if ov.due_at_overridden { ov.due_at } else { msg.due_at }).collect();
+        if store::assignment_visible_to_everyone(pool, assignment).await? {
+            dates.push(msg.due_at);
+        }
+        dates.sort_unstable();
+        dates.dedup();
+        let admins = canvas_db::notify_store::course_participating_admin_ids(pool, course).await?;
+        for &user in &users {
+            if admins.contains(&user) {
+                if dates.len() > 1 {
+                    multiple.insert(user);
+                } else if let Some(date) = dates.first() {
+                    due.insert(user, *date);
+                }
+            } else if !due.contains_key(&user) {
+                let mut observed: Vec<_> = adb::observed_student_ids(pool, course, user).await?.into_iter()
+                    .filter_map(|student| due.get(&student).copied()).collect();
+                observed.sort_unstable();
+                observed.dedup();
+                if observed.len() > 1 {
+                    multiple.insert(user);
+                } else if let Some(date) = observed.first() {
+                    due.insert(user, *date);
+                }
+            }
+        }
+        b = b.with_due_by_user(due).with_multiple_dates(multiple);
+    }
+    b.send(pool, &crate::notifications::base_url(&call.ctx), msg, now).await
 }
 
 /// The response's tag is the in-memory one: a blank `external_data` string
@@ -5622,29 +5594,19 @@ pub(crate) struct Quizzes2Assignment<'a> {
 pub(crate) struct Quizzes2Prep {
     has_students: bool,
     deprioritize: bool,
+    copy_sis: bool,
+    tool: Option<store::QuizLtiToolRow>,
 }
 
-/// Falls back on anything `create_quizzes2_assignment` doesn't port: a quiz LTI
-/// tool (`quiz_lti!` would add its tag), SIS grade export, enforced account
-/// settings, grading periods, a non-UTC course.
+/// The exporter saves the model directly. Closed-period API checks and
+/// the REST default for post_to_sis do not run here.
 pub(crate) async fn prepare_quizzes2_assignment(call: &Call, course_id: i64, account_id: i64) -> Result<Quizzes2Prep, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let cmeta = store::course_write_meta(pool, course_id).await?;
-    if store::course_has_grading_periods(pool, course_id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("quizzes2 assignment grading periods"));
-    }
     let chain = canvas_db::page_env_store::account_chain_settings(pool, account_id).await?;
-    let chain_ids: Vec<i64> = chain.iter().map(|c| c.id).collect();
-    let nearest_first: Vec<i64> = chain_ids.iter().rev().copied().collect();
-    if store::course_quiz_lti_tool(pool, course_id, &nearest_first).await?.is_some() {
-        return Err(Fallback("quizzes2 assignment quiz_lti tool"));
-    }
-    if crate::page::env_helpers::account_inherited_bool(&chain, "sis_default_grade_export", false)
-        || course_feature_enabled(call, course_id, "post_grades").await?
-        || store::has_post_grades_lti_tool(pool, course_id, &chain_ids).await?
-    {
-        return Err(Fallback("quizzes2 assignment SIS grade export"));
-    }
+    let nearest_first: Vec<i64> = chain.iter().rev().map(|c| c.id).collect();
+    let tool = store::course_quiz_lti_tool(pool, course_id, &nearest_first).await?;
+    let copy_sis = course_feature_enabled(call, course_id, "post_grades").await?
+        || store::has_post_grades_lti_tool(pool, course_id, &nearest_first).await?;
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
         let gscope = GroupScope { courses: vec![CourseId(course_id)], ..GroupScope::default() };
@@ -5654,13 +5616,18 @@ pub(crate) async fn prepare_quizzes2_assignment(call: &Call, course_id: i64, acc
     } else {
         false
     };
-    Ok(Quizzes2Prep { has_students, deprioritize })
+    Ok(Quizzes2Prep { has_students, deprioritize, copy_sis, tool })
+}
+
+pub(crate) enum MigratedQuiz {
+    Saved { id: i64, resource_link_id: Option<String> },
+    InvalidScore,
 }
 
 /// `course.assignments.create(params)` from `Quizzes2Exporter#create_assignment`
 /// once `prepare_quizzes2_assignment` passed. The model callbacks match a REST
 /// create of an unpublished assignment.
-pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep, a: &Quizzes2Assignment<'_>) -> Result<i64, Fallback> {
+pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep, a: &Quizzes2Assignment<'_>) -> Result<MigratedQuiz, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let position = match a.position {
@@ -5691,7 +5658,7 @@ pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep,
             only_visible_to_overrides: false,
             omit_from_final_grade: false,
             hide_in_gradebook: false,
-            post_to_sis: false,
+            post_to_sis: prep.copy_sis && store::quiz_posts_to_sis(pool, a.quiz_id).await?,
             peer_reviews: false,
             automatic_peer_reviews: false,
             peer_review_count: 0,
@@ -5747,7 +5714,30 @@ pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep,
         )
         .await?;
     }
-    Ok(new_id)
+    let resource_link_id = if let Some(tool) = &prep.tool {
+        // The original create survives when the second save rolls back.
+        if tool.lti_version.as_deref() == Some("1.3") && a.points_possible.is_none() {
+            return Ok(MigratedQuiz::InvalidScore);
+        }
+        store::bind_migrating_quiz(pool, new_id).await?;
+        let tag = store::insert_assignment_external_tool_tag(
+            pool, new_id, tool.id, tool.name.as_deref().unwrap_or("No title"), tool.url.as_deref(),
+            Some(a.root_account_id), now,
+        ).await?;
+        if tool.lti_version.as_deref() == Some("1.3") {
+            create_primary_link(pool, new_id, a.root_account_id, tool.id, &lti_context_id, None, now)
+                .await.map_err(Fallback::after_write)?;
+        }
+        if prep.has_students {
+            quiz_tag_recompute(call, a.course_id, a.root_account_id, new_id, prep.deprioritize, now).await?;
+        }
+        let attrs = av::load_attrs(pool, new_id).await?;
+        av::insert_version_now(pool, new_id, &attrs.version_yaml(&[]), now).await?;
+        Some(crate::routes::lti::crypto::hmac_sha1_hex(&format!("content_tag_{tag}"), encryption_key(call)?))
+    } else {
+        None
+    };
+    Ok(MigratedQuiz::Saved { id: new_id, resource_link_id })
 }
 
 /// `assignment_json(assignment, user, session)` with the API's defaults.
@@ -5801,4 +5791,25 @@ pub(crate) async fn schedule_auto_peer_review(call: &Call, course_id: i64, asg_i
         .await
         .map_err(Fallback::after_write)?;
     Ok(())
+}
+
+/// ContentTag#run_submission_lifecycle_manager_for_quizzes_next refreshes
+/// cached_quiz_lti even when the assignment's due dates did not change.
+async fn quiz_tag_recompute(
+    call: &Call, course_id: i64, root_account_id: i64, id: i64, deprioritize_nonactive: bool, now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    if call.ctx.app.test_mode {
+        super::slm::recompute(call.ctx.app.db.default_pool(), &super::slm::SlmRun {
+            course_id,
+            root_account_id,
+            assignment_ids: &[id],
+            update_grades: false,
+            deprioritize_nonactive,
+            checkpoints: false,
+            executing_user: None,
+            late_policy: true,
+        }, now).await
+    } else {
+        super::enqueue_slm_recompute(call.ctx.app.db.default_pool(), course_id, vec![id], false, None, "rust:content_tag#quiz_lti", now).await
+    }
 }

@@ -134,4 +134,52 @@ tiic = sub.courses.create!(name: "Reports", workflow_state: "available")
 tiic.enroll_teacher(users["teach"], enrollment_state: "active")
 out[:tiic] = tiic.id
 out[:tii] = tiic.assignments.create!(title: "Essay", submission_types: "online_upload").id
+out[:tool] = reg.deployments.first.id
+out[:tool_asg] = course.assignments.create!(title: "LTI assignment", submission_types: "external_tool", points_possible: 10,
+                                           external_tool_tag_attributes: { "content_type" => "ContextExternalTool", "content_id" => out[:tool], "url" => "http://ags.example.com/launch" }).id
+root.settings[:provision] = { "lti" => "lti url" }
+root.save!
+root.enable_feature!(:newquizzes_on_quiz_page)
+gc.enable_feature!(:quizzes_next)
+gc.enable_feature!(:post_grades)
+old_quiz = gc.quizzes.create!(title: "Legacy", quiz_type: "assignment", points_possible: 20)
+old_quiz.update_column(:points_possible, 20)
+old_quiz.assignment.update_column(:post_to_sis, true)
+out[:legacy] = old_quiz.id
+quiz_reg = registration.call(root, "Quiz registration", users["teach"])
+quiz_reg.deployments.first.update_columns(tool_id: "Quizzes 2", url: "https://quizzes.example.com/launch", domain: "quizzes.example.com")
+out[:no_points] = gc.quizzes.create!(title: "Empty", quiz_type: "assignment").id
+prior = course.assignments.create!(title: "Scored", submission_types: "online_text_entry", points_possible: 12)
+prior.submissions.find_by!(user: users["stu"]).update_columns(score: 9, grade: "9", workflow_state: "graded",
+                                                            graded_at: Time.utc(2026, 3, 5), submitted_at: Time.utc(2026, 3, 2))
+out[:prior] = prior.id
+root.enable_feature!(:lti_asset_processor)
+essay = course.assignments.create!(title: "Document", submission_types: "online_upload")
+processor = essay.lti_asset_processors.create!(context_external_tool: reg.deployments.first, title: "Original", url: "http://ags.example.com/process")
+out[:essay] = essay.id
+out[:processor] = processor.id
+out[:token] = users["teach"].access_tokens.create!(purpose: "Processor API").full_token
+src = root.courses.create!(name: "Source course", workflow_state: "available")
+src.enroll_teacher(users["teach"], enrollment_state: "active")
+src.wiki_pages.create!(title: "Reference", user: users["teach"], body: "Read this")
+out[:source] = src.id
+out[:reference] = src.attachments.create!(uploaded_data: StringIO.new("reference"), filename: "test.txt", display_name: "test.txt",
+                                          folder: Folder.root_folders(src).first, content_type: "text/plain").id
+if ENV["ASG_NOTIFY"] == "notify"
+  restricted = course.assignments.create!(title: "Differentiated", submission_types: "online_upload", workflow_state: "unpublished", only_visible_to_overrides: true)
+  override = restricted.assignment_overrides.create!(due_at: Time.utc(2026, 5, 16, 18), due_at_overridden: true)
+  override.assignment_override_students.create!(user: users["stu"])
+  out[:only] = restricted.id
+  open_asg = course.assignments.create!(title: "Everyone", submission_types: "online_upload", workflow_state: "unpublished")
+  override = open_asg.assignment_overrides.create!(due_at: Time.utc(2026, 5, 16, 18), due_at_overridden: true)
+  override.assignment_override_students.create!(user: users["stu"])
+  out[:everyone] = open_asg.id
+  obs, = make_user(root, "observer")
+  course.enroll_user(obs, "ObserverEnrollment", enrollment_state: "active", associated_user_id: users["stu"].id)
+  CommunicationChannel.update_all(workflow_state: "active")
+  Notification.create!(name: "Assignment Due Date Changed", category: "Due Date")
+  Notification.create!(name: "Assignment Due Date Override Changed", category: "Due Date")
+  Notification.create!(name: "Assignment Changed", category: "Course Content")
+  Notification.create!(name: "Assignment Created", category: "Due Date")
+end
 puts JSON.generate(out)

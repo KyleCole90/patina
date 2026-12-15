@@ -741,7 +741,7 @@ async fn export_quizzes_next(
 /// then point `selected_content` at the quiz and record the assignment payload.
 async fn quizzes2_build_assignment(
     call: &Call,
-    export: ContentExportRow,
+    mut export: ContentExportRow,
     mut settings: Vec<(RubyValue, RubyValue)>,
     course_id: i64,
     root_account_id: i64,
@@ -750,12 +750,12 @@ async fn quizzes2_build_assignment(
     prep: &crate::routes::assignments::api_crud::Quizzes2Prep,
     failed: Option<(Option<i64>, Option<i32>)>,
 ) -> Result<ContentExportRow, Fallback> {
-    use crate::routes::assignments::api_crud::{Quizzes2Assignment, create_quizzes2_assignment};
+    use crate::routes::assignments::api_crud::{MigratedQuiz, Quizzes2Assignment, create_quizzes2_assignment};
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
     db::update_content_export(pool, export.id, "exporting", export.settings.as_deref(), now).await?;
-    db::reset_or_create_progress(pool, "ContentExport", export.id, "content_export", me_id, "running", now).await?;
+    let progress = db::reset_or_create_progress(pool, "ContentExport", export.id, "content_export", me_id, "running", now).await?;
 
     // `assignment_group(failed_assignment)`: the failed assignment's group, if any
     let (failed_group, position) = failed.unwrap_or((None, None));
@@ -783,7 +783,7 @@ async fn quizzes2_build_assignment(
     })
     .to_string();
     let title = src.title.clone().unwrap_or_default();
-    let asg_id = create_quizzes2_assignment(
+    let migrated = create_quizzes2_assignment(
         call,
         prep,
         &Quizzes2Assignment {
@@ -803,6 +803,30 @@ async fn quizzes2_build_assignment(
     )
     .await?;
 
+    let MigratedQuiz::Saved { id: asg_id, resource_link_id } = migrated else {
+        // Quizzes2Exporter rescues the second save. ContentExport#add_error
+        // only changes the in-memory export, while progress.fail! persists.
+        use canvas_core::yaml::Value as Y;
+        let s = |v: &str| Y::Str(v.into());
+        let rc = call.ctx.request_context.as_ref();
+        let message = "Validation failed: Score maximum can't be blank, Score maximum is not a number";
+        let data = canvas_core::yaml::encode(&Y::Hash(vec![
+            (s("inst.team"), s("quizzes")),
+            (s("type"), s("course_export")),
+            (s("request_id"), rc.map_or(Y::Nil, |r| Y::Str(r.id()))),
+            (s("session_id"), rc.and_then(|r| r.log_session_id()).map_or(Y::Nil, Y::Str)),
+            (s("meta_headers"), rc.map_or(Y::Nil, |r| Y::Str(r.meta()))),
+            (s("exception_message"), s(message)),
+            (s("hostname"), Y::Str(std::env::var("HOSTNAME").unwrap_or_default())),
+            (s("pid"), Y::Int(std::process::id().into())),
+        ]));
+        canvas_db::auth_error_reports::insert_captured(
+            pool, "course_export", message, &crate::api::error_report::unknown_email(), None, &data, now,
+        ).await?;
+        db::fail_progress(pool, progress.id, now).await?;
+        export.workflow_state = "failed".into();
+        return Ok(export);
+    };
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let str_ = |s: &str| RubyValue::Str(s.into());
     let opt_str = |s: Option<&str>| s.map_or(RubyValue::Nil, |s| RubyValue::Str(s.into()));
@@ -816,7 +840,7 @@ async fn quizzes2_build_assignment(
         )]),
     );
     let payload = vec![
-        (str_("resource_link_id"), RubyValue::Nil),
+        (str_("resource_link_id"), opt_str(resource_link_id.as_deref())),
         (str_("assignment_id"), RubyValue::Int(default_shard * canvas_core::id::IDS_PER_SHARD + asg_id)),
         (str_("title"), opt_str(src.title.as_deref())),
         (str_("context_title"), opt_str(src.course_name.as_deref())),
