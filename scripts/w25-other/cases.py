@@ -276,3 +276,29 @@ def comments_pdf(s):
 
 
 SETS["comments_pdf"] = comments_pdf
+
+
+def jwt_config(s):
+    prefix = f"/api/v1/courses/{s['course']}"
+    return [Case(f"{name} {who}", prefix + path, who, write=(name == "assignment" and who == "teacher"))
+            for name, path in [("assignment", f"/assignments/{s['assignment']}"),
+                               ("topic", f"/discussion_topics/{s['topic']}"), ("modules", "/modules")]
+            for who in ("teacher", "plain", None)]
+
+
+SETS["jwt_config"] = jwt_config
+
+
+def blackout_dates(s):
+    path = f"/api/v1/courses/{s['course']}/blackout_dates"
+
+    def create(date, who):
+        return Case(f"blackout {date} {who}", path, who, method="POST", write=True,
+                    json_body={"blackout_date": {"event_title": "Break", "start_date": date, "end_date": date}})
+
+    return [create(date, "teacher") for date in ("1400-03-01", "1500-02-29", "1582-10-05", "1582-10-15",
+                                                  "2026-02-29", "10000-01-01", "0001-02-01")] + [
+        create("1400-03-01", who) for who in ("plain", None)]
+
+
+SETS["blackout_dates"] = blackout_dates

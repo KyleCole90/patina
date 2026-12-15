@@ -355,10 +355,19 @@ if variant == "comments_pdf"
   os = { pdf:, student_p: student_p.id }
 end
 
-if variant == "rescue_body"
+if variant.start_with?("jwt_config")
+  course = Course.create!(account: root, name: "Tokens", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  assignment = course.assignments.create!(title: "Essay", workflow_state: "published", submission_types: "online_text_entry")
+  topic = course.discussion_topics.create!(title: "Discussion", message: "Body", workflow_state: "active", user: teacher)
+  mod = course.context_modules.create!(name: "Reading", workflow_state: "active")
+  os = { course: course.id, assignment: assignment.id, topic: topic.id, mod: mod.id, plain_p: plain.pseudonyms.first.id }
+end
+
+if %w[rescue_body blackout_dates].include?(variant)
   course = Course.create!(account: root, name: "Reports", workflow_state: "available")
   course.enroll_teacher(teacher, enrollment_state: "active")
-  os = { course: course.id }
+  os = { course: course.id, plain_p: plain.pseudonyms.first.id }
 end
 
 if variant == "bad_zone"

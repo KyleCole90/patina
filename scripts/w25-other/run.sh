@@ -3,6 +3,10 @@
 set -euo pipefail
 d="$(cd "$(dirname "$0")" && pwd)"
 source "$d/env.sh"
+if [[ -n ${W25_SECURITY_CONFIG:-} ]]; then
+  export CANVAS_TEST_SERVER_ARGS="$CANVAS_TEST_SERVER_ARGS -v $W25_SECURITY_CONFIG:/usr/src/app/config/security.yml:ro"
+  export CANVAS_RUST_SERVER_ARGS="$CANVAS_RUST_SERVER_ARGS -v $W25_SECURITY_CONFIG:/usr/src/app/config/security.yml:ro"
+fi
 docker ps --format '{{.Names}}' | grep -qx w25o-fakes || "$d/fakes.sh" up
 /home/kyle/dev/canvas-lms/rust/scripts/rails-test-server.sh >/dev/null
 [[ "${RAILS_ONLY:-0}" == "1" ]] || /home/kyle/dev/canvas-lms/rust/scripts/rust-test-server.sh >/dev/null
