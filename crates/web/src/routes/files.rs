@@ -41,7 +41,7 @@ mod smart_search;
 mod safe_domain;
 mod purge;
 pub(crate) use purge::purge_generated_attachment;
-pub(crate) use safe_domain::{hs512, instfs_url, InstFsRequest};
+pub(crate) use safe_domain::{hs512, instfs_thumbnail_url, instfs_url, InstFsRequest};
 mod services_api;
 mod show_html;
 pub(crate) use show_html::ensure_media_object;

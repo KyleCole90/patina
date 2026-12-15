@@ -243,6 +243,30 @@ pub(super) async fn instfs_authenticated_url(
     fullpath: &str,
     grant: Option<&FileGrant>,
 ) -> Result<String, Fallback> {
+    signed_instfs_url(call, att, instfs_uuid, request, fullpath, grant, &call.origin).await
+}
+
+/// FileAuthenticator returns the service URL directly to GraphQL clients.
+/// With no app_host configured it stays relative, unlike an HTTP redirect.
+pub(crate) async fn instfs_thumbnail_url(
+    call: &Call,
+    att: &AttachmentRow,
+    instfs_uuid: &str,
+    fullpath: &str,
+) -> Result<String, Fallback> {
+    signed_instfs_url(call, att, instfs_uuid, InstFsRequest::Thumbnail { geometry: None },
+        fullpath, None, "").await
+}
+
+async fn signed_instfs_url(
+    call: &Call,
+    att: &AttachmentRow,
+    instfs_uuid: &str,
+    request: InstFsRequest<'_>,
+    fullpath: &str,
+    grant: Option<&FileGrant>,
+    origin: &str,
+) -> Result<String, Fallback> {
     let base = crate::session_sync::global_base(call.ctx.app.db.default_pool()).await?;
     let login = call.ctx.login.as_ref();
     let user = login.map(|l| base + l.real.as_ref().map_or(l.user.id, |r| r.user.id))
@@ -252,7 +276,7 @@ pub(super) async fn instfs_authenticated_url(
     let fallback = grant.and_then(|g| g.fallback_url.clone()).unwrap_or_else(|| format!("{}{fullpath}", call.origin));
     let ttl = crate::file_store::url_ttl(call.ctx.app.db.default_pool(), att).await?;
     instfs_url(call.ctx.app.test_mode, att, instfs_uuid, request, call.ctx.clock.now().timestamp(),
-        ttl, &call.origin, oauth_host, Some(&fallback), user, acting)
+        ttl, origin, oauth_host, Some(&fallback), user, acting)
 }
 
 pub(crate) fn instfs_url(
