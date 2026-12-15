@@ -1402,6 +1402,20 @@ pub(crate) async fn context_layout(
                 }
             }))
         }
+        Some(("User", id)) if !shell.anonymous => {
+            let user = canvas_db::auth_rows::find_user(req.ctx.app.db.default_pool(), id)
+                .await?.ok_or(Fallback::NOT_FOUND)?;
+            let current = serde_json::json!({
+                "id": id.to_string(), "name": user.name, "type": "User",
+                "url": format!("{}/users/{id}", shell.base_url),
+            });
+            Some(Box::new(move |p| crate::page::Page {
+                user_current_context: Some(current),
+                context_asset: Some(format!("user_{id}")),
+                context_in_env: true,
+                ..p
+            }))
+        }
         // `files` under `/assessment_questions/:id`: a context with no
         // tabs, crumbs or time zone
         Some(("AssessmentQuestion", id)) if at.robots_noindex => {

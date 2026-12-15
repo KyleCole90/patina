@@ -227,6 +227,27 @@ async fn index_action(
     }
 }
 
+/// The web form requests :new or :edit on validation failure. Neither
+/// template exists, so Rails renders its missing-template error page.
+async fn web_error(call: &Call, parts: &axum::http::request::Parts, user: Option<&str>, res: Response) -> Outcome {
+    match res.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Fallback::UNAUTHORIZED),
+        StatusCode::NOT_FOUND => Err(Fallback::NOT_FOUND),
+        StatusCode::BAD_REQUEST => {
+            let mut req = crate::page::Req::from_parts(call.ctx.clone(), parts);
+            req.ctx.localized = true;
+            let at = if let (Some(raw), Some(login)) = (user, &call.ctx.login) {
+                let id = resolve_user_id(call.ctx.app.db.default_pool(), raw, login.user.id).await?.ok_or(Fallback::NOT_FOUND)?;
+                crate::page::error_pages::ErrorAt::new("User", id, None)
+            } else {
+                Default::default()
+            };
+            crate::page::error_pages::render_missing_template_at(&mut req, &parts.headers, at).await
+        }
+        _ => Ok(res),
+    }
+}
+
 /// `POST /users/:user_id/pseudonyms` (the user page's Add Login modal).
 pub async fn create_web(
     State(app): State<AppState>,
@@ -236,6 +257,8 @@ pub async fn create_web(
 ) -> Response {
     let path = req.uri().path().to_string();
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve_json(app, req, move |call| async move {
         if call.ctx.login.is_none() {
             if call.ctx.session_cookie.is_none() && let Some(rc) = &call.ctx.request_context {
@@ -244,14 +267,14 @@ pub async fn create_web(
             return Err(Fallback::LOGIN_REQUIRED);
         }
         let html = !super::login::wants_json(&headers, &path);
-        let mut res = create_login(&call, None, Some(user_id)).await?;
+        let mut res = create_login(&call, None, Some(user_id.clone())).await?;
         if html {
             // `format.html { render :new }`: no such template, so
             // `MissingTemplate`'s 500 page in `@context` (the user), whose
             // course flags the shared error page leaves null
             if res.status() != StatusCode::OK {
                 // write-safety: create_login's only answer after its insert is the 200
-                return Err(Fallback("pseudonyms#create HTML error page"));
+                return web_error(&call, &parts, Some(&user_id), res).await;
             }
             // `format.html { redirect_to user_profile_url(@current_user) }`
             let me = call.ctx.login.as_ref().map_or(0, |l| l.user.id);
@@ -533,21 +556,8 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     // Validate password if explicitly given; else generate temporary password
     let (plain_pw, auto_generated) = match requested_password {
         Some(pw) => {
-            // The API copies the password into the confirmation field.
-            let confirmation = if web {
-                login_map.get("password_confirmation").and_then(Param::text)
-            } else {
-                Some(pw.as_str())
-            };
-            if confirmation.is_some_and(|c| c != pw) {
-                errors.push(("password_confirmation", "doesn't match Password".into(), Some("confirmation")));
-            }
-            if let Some(pw_errs) = validate_password_policy(&call.ctx, &account, &pw).await? {
-                errors.extend(pw_errs.into_iter().map(|e| ("password", e.to_string(), None)));
-            }
-            if confirmation.is_none_or(|c| c.trim().is_empty()) {
-                errors.push(("password_confirmation", "can't be blank".into(), Some("blank")));
-            }
+            let confirm = login_map.get("password_confirmation").and_then(Param::text);
+            errors.extend(password_errors(&call.ctx, &account, &pw, web, confirm).await?);
             (pw, false)
         }
         None => (friendly_token(20), true),
@@ -686,11 +696,9 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
         }
     };
 
-    if web_user_id.is_some() && login_map.get("password").and_then(Param::text).is_some() {
-        return Err(Fallback("pseudonyms#update web password change"));
-    }
-    // Self-password change requires valid `login[old_password]`
-    if login_map.get("password").and_then(Param::text).is_some() && ps.user_id == actor_id {
+    // Only the API calls allow_self_password_change?. Web forms supply
+    // their own confirmation and go through the same change_password right.
+    if web_user_id.is_none() && login_map.get("password").and_then(Param::text).is_some() && ps.user_id == actor_id {
         match login_map.get("old_password").and_then(Param::text) {
             None => {
                 return Ok(call.error(ApiError::Json(
@@ -921,10 +929,9 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
         errors.push(("declared_user_type", "is not included in the list".to_string(), Some("inclusion")));
     }
     errors.extend(unique_id_errors(&new_unique_id));
-    if let Some(ref pw) = new_pw_plain
-        && let Some(pw_errs) = validate_password_policy(&call.ctx, &account, pw).await?
-    {
-        errors.extend(pw_errs.into_iter().map(|e| ("password", e.to_string(), None)));
+    if let Some(ref pw) = new_pw_plain {
+        let confirm = login_map.get("password_confirmation").and_then(Param::text);
+        errors.extend(password_errors(&call.ctx, &account, pw, web_user_id.is_some(), confirm).await?);
     }
     if !errors.is_empty() {
         return Ok(model_errors(&call, errors));
@@ -1054,9 +1061,9 @@ async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api:
             json!({
                 "errors": {
                     "base": [{
-                        "type": "Users must have at least one login",
                         "attribute": null,
-                        "message": "Users must have at least one login"
+                        "message": "Users must have at least one login",
+                        "type": "Users must have at least one login"
                     }]
                 }
             }),
@@ -1450,6 +1457,28 @@ fn parse_stuck_sis_fields(raw: Option<&str>) -> HashSet<String> {
     set
 }
 
+async fn password_errors(
+    ctx: &crate::Ctx,
+    account: &AuthAccountRow,
+    password: &str,
+    web: bool,
+    confirmation: Option<&str>,
+) -> Result<Vec<(&'static str, String, Option<&'static str>)>, Fallback> {
+    // API actions copy the password into the confirmation field.
+    let confirmation = if web { confirmation } else { Some(password) };
+    let mut errors = Vec::new();
+    if confirmation.is_some_and(|c| c != password) {
+        errors.push(("password_confirmation", "doesn't match Password".into(), Some("confirmation")));
+    }
+    if let Some(messages) = validate_password_policy(ctx, account, password).await? {
+        errors.extend(messages.into_iter().map(|e| ("password", e.to_string(), None)));
+    }
+    if confirmation.is_none_or(|c| c.trim().is_empty()) {
+        errors.push(("password_confirmation", "can't be blank".into(), Some("blank")));
+    }
+    Ok(errors)
+}
+
 /// `Canvas::Security::PasswordPolicy.validate` (`lib/canvas/security/password_policy.rb`).
 pub(crate) async fn validate_password_policy(
     ctx: &crate::Ctx,
@@ -1490,11 +1519,11 @@ pub(crate) async fn validate_password_policy(
         })
     };
 
-    if get_pol("common_passwords_attachment_id")
-        .is_some_and(|v| !matches!(v, Yaml::Nil) && !matches!(&v, Yaml::Str(s) if s.is_empty()))
-    {
-        return Err(Fallback("custom password dictionary attachment"));
-    }
+    let dictionary = match get_pol("common_passwords_attachment_id") {
+        Some(Yaml::Int(n)) => Some(n),
+        Some(Yaml::Str(s)) if !s.trim().is_empty() => Some(crate::api::paginate::ruby_to_i(&s)),
+        _ => None,
+    };
     // `PasswordPolicy.validate` checks runs before the complexity feature flag.
     let repeats = match get_pol("max_repeats") {
         Some(Yaml::Int(n)) => usize::try_from(n).ok(),
@@ -1533,7 +1562,8 @@ pub(crate) async fn validate_password_policy(
         Some(Yaml::Str(s)) => matches!(s.as_str(), "true" | "1"),
         _ => false,
     };
-    if disallow_common && DEFAULT_COMMON_PASSWORDS.contains(&password.to_ascii_lowercase().as_str()) {
+    let default_common = || disallow_common && DEFAULT_COMMON_PASSWORDS.contains(&password.to_ascii_lowercase().as_str());
+    if dictionary.is_none() && default_common() {
         errs.push("common");
     }
 
@@ -1566,6 +1596,11 @@ pub(crate) async fn validate_password_policy(
         {
             errs.push("no_symbols");
         }
+        if let Some(id) = dictionary
+            && dictionary_contains(ctx, account.id, id, password).await?.unwrap_or_else(default_common)
+        {
+            errs.push("common");
+        }
     } else if password.chars().count() < 8 {
         errs.push("too_short");
     }
@@ -1575,6 +1610,43 @@ pub(crate) async fn validate_password_policy(
     } else {
         Ok(Some(errs))
     }
+}
+
+/// PasswordPolicy.check_password_membership returns nil only when Redis
+/// is unavailable. A missing, oversized or corrupt attachment returns false.
+async fn dictionary_contains(ctx: &crate::Ctx, account: i64, id: i64, password: &str) -> Result<Option<bool>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let gid = crate::session_sync::global_base(pool).await.map_err(crate::api::raised::db_err)? + account;
+    let key = format!("common_passwords:{{{gid}}}/{id}");
+    let Ok(mut redis) = RedisClient::connect(ctx.app.test_mode) else { return Ok(None) };
+    let Ok(sample) = redis.cmd(&["SRANDMEMBER", &key]) else { return Ok(None) };
+    if sample.into_string().is_none_or(|s| s.trim().is_empty()) {
+        let Some(att) = canvas_db::files_store::attachment_by_id(pool, id).await.map_err(crate::api::raised::db_err)?
+            .filter(|a| a.file_state.as_deref() != Some("deleted") && a.size.unwrap_or(0) <= 1_048_576)
+        else { return Ok(Some(false)) };
+        let root = att.root_account_id.unwrap_or(account);
+        if !eval_policy(ctx, &[], &[root], |p| p.feature_enabled(AccountId(root), "password_complexity")).await? {
+            return Ok(Some(false));
+        }
+        let Some((path_id, name)) = crate::file_store::resolve_storage_location(pool, &att).await.map_err(crate::api::raised::db_err)? else {
+            return Ok(Some(false));
+        };
+        let store = crate::file_store::LocalStore::from_env(ctx.app.test_mode)?;
+        let Ok(bytes) = store.read(path_id, &name) else { return Ok(Some(false)) };
+        if att.md5.as_deref().is_some_and(|md5| !md5.is_empty() && md5 != crate::file_store::md5_hex(&bytes)) {
+            return Ok(Some(false));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| Fallback::raised("ArgumentError", "invalid byte sequence in UTF-8".into()))?;
+        let words: Vec<_> = text.trim_end_matches('\n').split_terminator('\n').map(str::trim).collect();
+        for chunk in words.chunks(10_000) {
+            let mut args = vec!["SADD", key.as_str()];
+            args.extend_from_slice(chunk);
+            if redis.cmd(&args).is_err() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(redis.cmd(&["SISMEMBER", &key, password]).ok().and_then(|v| v.into_i64()).map(|n| n == 1))
 }
 
 pub(crate) const TAKEN: &str = "ID already in use for this account and authentication provider";
@@ -1646,15 +1718,27 @@ async fn update_web_inner(
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let path = req.uri().path().to_string();
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve_json(app, req, move |call| async move {
-        if !super::login::wants_json(&headers, &path) {
-            return Err(Fallback("pseudonyms#update HTML format"));
+        if call.ctx.login.is_none() {
+            return Err(Fallback::LOGIN_REQUIRED);
         }
-        if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session)) {
-            return Err(Fallback("pseudonyms#update non-session"));
-        }
+        let html = !super::login::wants_json(&headers, &path);
         let mut res = update_login(&call, None, Some(user_id), id).await?;
+        if html && !res.status().is_success() {
+            // write-safety: update_login returns HTTP errors only before the audit and update.
+            return web_error(&call, &parts, None, res).await;
+        }
+        if res.status() == StatusCode::NOT_FOUND {
+            // write-safety: update_login checks this before writing the audit row.
+            return Err(Fallback::NOT_FOUND);
+        }
         if res.status() == StatusCode::OK {
+            if html {
+                let me = call.ctx.login.as_ref().unwrap().user.id;
+                res = crate::redirect::found(&format!("{}/about/{me}", call.origin));
+            }
             crate::routes::accounts::reports_misc::add_flash_cookie(
                 &call,
                 &headers,
@@ -1703,15 +1787,17 @@ async fn destroy_web_inner(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = super::login::wants_json(req.headers(), req.uri().path());
     api::serve_json(app, req, move |call| async move {
-        if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session)) {
-            return Err(Fallback("pseudonyms#destroy non-session"));
+        if call.ctx.login.is_none() {
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let mut res = destroy_login(&call, user_id, id, false).await?;
-        if res.status() == StatusCode::NOT_FOUND
-            || (!wants_json && !res.status().is_success() && res.status() != StatusCode::BAD_REQUEST)
-        {
-            // write-safety: destroy_login answers these before it writes
-            return Err(Fallback("pseudonyms#destroy web error"));
+        if res.status() == StatusCode::NOT_FOUND {
+            // write-safety: destroy_login checks this before writing the audit row.
+            return Err(Fallback::NOT_FOUND);
+        }
+        if !wants_json && matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            // write-safety: destroy_login checks this before writing the audit row.
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }));
         }
         if !xhr {
             res.headers_mut().insert(
