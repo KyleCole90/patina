@@ -1581,6 +1581,7 @@ pub(crate) struct GradedRemovePlan {
     /// `DiscussionCheckpointDeleterService` runs before the destroy
     pub checkpointed: bool,
     override_plan: Option<crate::routes::assignments::PreparedOverrideSync>,
+    pub(super) override_errors: Option<Value>,
 }
 
 /// UpdateAssignment still assigns the dates after DiscussionTopic has
@@ -1691,7 +1692,7 @@ pub(crate) async fn plan_graded_remove(
             return Err(fb("graphql: UpdateDiscussionTopic remove assignment with changes"));
         }
     }
-    let (override_plan, root_account_id) = if has_ov_batch {
+    let (override_plan, override_errors, root_account_id) = if has_ov_batch {
         let me = call.ctx.login.as_ref().ok_or(Fallback::UNAUTHORIZED)?.user.id;
         let sec_ids = canvas_db::assignments_store::active_course_section_ids(pool, a.context_id)
             .await
@@ -1723,11 +1724,15 @@ pub(crate) async fn plan_graded_remove(
             &crate::routes::assignments::ZoneNow::of(&call.ctx).await?,
         )
         .await?;
-        (Some(plan), asg_meta.root_account_id)
+        match plan {
+            Ok(plan) => (Some(plan), None, asg_meta.root_account_id),
+            Err(errors) => (None, Some(errors), asg_meta.root_account_id),
+        }
     } else {
-        (None, None)
+        (None, None, None)
     };
     Ok(GradedRemovePlan {
+        override_errors,
         points_before: a.points_possible,
         changes: ap,
         dates,
@@ -1763,19 +1768,23 @@ pub(crate) async fn finish_graded_remove(
     use canvas_core::yaml::Value as Y;
     use canvas_db::assignment_versions as av;
     let pool = call.ctx.app.db.default_pool();
-    wdb::unlink_topic_assignment(pool, topic_id).await.map_err(db_err)?;
-    wdb::sync_removed_topic_assignment(pool, plan.asg_id, title, message, now).await.map_err(db_err)?;
-    let mut synced = plan.pre.clone();
-    let mut changed = false;
-    for (k, v) in [("title", Y::Str(title.to_string())), ("description", message.map_or(Y::Nil, |m| Y::Str(m.to_string())))] {
-        if synced.get(k) != Some(&v) {
-            changed = true;
-            synced.set(k, v);
+    // On validation failure Rails only destroyed the assignment.
+    // The topic's unlink and sync are still dirty in memory.
+    if plan.override_errors.is_none() {
+        wdb::unlink_topic_assignment(pool, topic_id).await.map_err(db_err)?;
+        wdb::sync_removed_topic_assignment(pool, plan.asg_id, title, message, now).await.map_err(db_err)?;
+        let mut synced = plan.pre.clone();
+        let mut changed = false;
+        for (k, v) in [("title", Y::Str(title.to_string())), ("description", message.map_or(Y::Nil, |m| Y::Str(m.to_string())))] {
+            if synced.get(k) != Some(&v) {
+                changed = true;
+                synced.set(k, v);
+            }
         }
-    }
-    if changed {
-        synced.set("updated_at", av::yaml_time(now));
-        av::insert_version_now(pool, plan.asg_id, &synced.version_yaml(&[]), now).await.map_err(db_err)?;
+        if changed {
+            synced.set("updated_at", av::yaml_time(now));
+            av::insert_version_now(pool, plan.asg_id, &synced.version_yaml(&[]), now).await.map_err(db_err)?;
+        }
     }
     // the deleter runs after the topic's sync save
     if plan.checkpointed {
@@ -1968,7 +1977,7 @@ pub(super) async fn check_create_ungraded_overrides(
     req: &GqlRequest,
     course_id: i64,
     overrides: &[Value],
-) -> Result<(), Fallback> {
+) -> Result<Option<Value>, Fallback> {
     let call = overrides_call(req, overrides)?;
     crate::routes::assignments::check_new_topic_overrides(&call, course_id).await
 }

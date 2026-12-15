@@ -1593,14 +1593,12 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     };
     // `update_ungraded_discussion` after the save: no-op on Group/Announcement
     // (`discussion_base.rb:207`); checked now for Course topics.
+    // CreateDiscussionTopic saves the topic before the separate override
+    // transaction. A bad override leaves that topic and its callbacks intact.
+    let mut override_validation = None;
     let create_overrides = if context_type == "Course" && !is_announcement {
         if let Some(list) = &create_overrides {
-            super::ops_w12_writes::check_create_ungraded_overrides(
-                req,
-                context_id,
-                list,
-            )
-            .await?;
+            override_validation = super::ops_w12_writes::check_create_ungraded_overrides(req, context_id, list).await?;
         }
         create_overrides
     } else {
@@ -1757,7 +1755,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
-    if let Some(list) = &create_overrides {
+    if override_validation.is_none() && let Some(list) = &create_overrides {
         if let Some(error) = super::ops_w12_writes::apply_ungraded_overrides(req, context_id, topic_id, list)
             .await.map_err(Fallback::after_write)?
         {
@@ -1819,6 +1817,11 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         b.send(pool, &base, topic_id, stored_title, stored_message, now).await.map_err(Fallback::after_write)?;
     }
 
+    if let Some(validation) = override_validation {
+        let messages: Vec<_> = validation["errors"].as_array().into_iter().flatten()
+            .filter_map(|v| v.get("message").unwrap_or(v).as_str()).collect();
+        return create_topic_errors(req, apollo, None, &messages);
+    }
     if let Some(error) = assignment_validation {
         return error;
     }
@@ -3659,7 +3662,24 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let graded_input = prepared.as_ref();
     let graded_remove = match (graded_input, topic.assignment_id) {
         (Some(input), Some(asg_id)) if removing => {
-            Some(super::ops_w12_writes::plan_graded_remove(&req.call, input, asg_id, topic.id).await?)
+            let plan = super::ops_w12_writes::plan_graded_remove(&req.call, input, asg_id, topic.id).await?;
+            if let Some(validation) = &plan.override_errors {
+                // set_discussion_assignment_association destroys the assignment
+                // before UpdateAssignment can reject the override input.
+                super::ops_w12_writes::finish_graded_remove(
+                    &req.call, &plan, topic.id, topic.root_account_id, &title, message.as_deref(), false, now,
+                ).await.map_err(Fallback::after_write)?;
+                let mut errors = Vec::new();
+                for (key, entries) in validation["errors"].as_object().into_iter().flatten() {
+                    for entry in entries.as_array().into_iter().flatten() {
+                        if let Some(message) = entry["message"].as_str() {
+                            errors.push((key.as_str(), message));
+                        }
+                    }
+                }
+                return update_topic_errors(req, &errors);
+            }
+            Some(plan)
         }
         _ => None,
     };

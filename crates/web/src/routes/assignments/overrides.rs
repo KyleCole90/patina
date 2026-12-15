@@ -3389,8 +3389,8 @@ pub(crate) async fn prepare_sync_assignment_overrides(
     perm: &mut CwPerm<'_>,
     me: i64,
     tz: &ZoneNow,
-) -> Result<PreparedOverrideSync, Fallback> {
-    try_prepare_sync_assignment_overrides(
+) -> Result<Result<PreparedOverrideSync, Value>, Fallback> {
+    let plan = try_prepare_sync_assignment_overrides(
         pool,
         course_id,
         asg,
@@ -3401,8 +3401,8 @@ pub(crate) async fn prepare_sync_assignment_overrides(
         me,
         tz,
     )
-    .await?
-    .map_err(|_| Fallback("graphql assignment sync_overrides validation error"))
+    .await?;
+    Ok(plan.map_err(|validation| invalid_record_errors_from_override_json(&validation)))
 }
 
 /// Apply a validated [`PreparedOverrideSync`] (delete -> update -> create -> touch assignment).

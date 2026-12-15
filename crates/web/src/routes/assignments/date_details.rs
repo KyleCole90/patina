@@ -112,7 +112,7 @@ pub(crate) async fn validate_discussion_overrides(call: Call, course_id: i64, to
 pub(crate) async fn check_new_topic_overrides(
     call: &Call,
     course_id: i64,
-) -> Result<(), Fallback> {
+) -> Result<Option<Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().expect("require_user").user.id;
     let sec_ids = store::active_course_section_ids(pool, course_id).await?;
@@ -123,7 +123,7 @@ pub(crate) async fn check_new_topic_overrides(
         ..Default::default()
     };
     let mut perm = CwPerm::load(call, &scope, &CourseworkScope::default()).await?;
-    super::overrides::try_prepare_sync_object_overrides(
+    let result = super::overrides::try_prepare_sync_object_overrides(
         pool,
         course_id,
         vec![],
@@ -135,9 +135,8 @@ pub(crate) async fn check_new_topic_overrides(
         me,
         &super::overrides::ZoneNow::of(&call.ctx).await?,
     )
-    .await?
-    .map_err(|_| Fallback("graphql topic sync_overrides validation"))?;
-    Ok(())
+    .await?;
+    Ok(result.err())
 }
 
 /// `quiz[assignment_overrides]` for `Quizzes::QuizzesController#update`: planned
@@ -1706,34 +1705,13 @@ async fn update_assignment_inner(
 
     // `Assignment`'s broadcast policy on the save. Only dates change here, so
     // only `Assignment Due Date Changed` can fire; overrides broadcast their own.
-    let broadcast = if notifications_exist {
-        if ov_plan.is_some() || existing.only_visible_to_overrides || new_ov {
-            return Err(Fallback("learning_object_dates update assignment override notifications"));
-        }
-        // `context_sendable?`; `plan_assignment` skips a concluded course
-        if cmeta.workflow_state == "available"
-            && existing.workflow_state == "published"
-            && existing.due_at.map(|d| d.and_utc().timestamp().div_euclid(60))
-                != new_due.map(|d| d.and_utc().timestamp().div_euclid(60))
-            && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
-        {
-            // `participants_with_overridden_due_at` hear from their overrides
-            let excluded = canvas_db::assignment_slm::participants_with_overridden_due_at(pool, course.id, asg_id).await?;
-            crate::notifications::plan_assignment_excluding(
-                pool,
-                crate::notifications::AssignmentNote::DueDateChanged,
-                course.id,
-                course.root_account_id,
-                &excluded,
-                now,
-            )
-            .await?
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let note = crate::notifications::AssignmentNote::DueDateChanged;
+    let broadcast = notifications_exist && cmeta.workflow_state == "available"
+        && existing.workflow_state == "published"
+        && existing.due_at.map(|d| d.and_utc().timestamp().div_euclid(60))
+            != new_due.map(|d| d.and_utc().timestamp().div_euclid(60))
+        && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
+        && super::api_crud::preflight_note(pool, course, note, now).await?;
 
     // `update_api_assignment` records `Time.zone.name` with an ISO 8601 `due_at`
     let due_given = call.params.value("due_at").and_then(Param::text).is_some_and(|s| !s.trim().is_empty());
@@ -1922,15 +1900,15 @@ async fn update_assignment_inner(
         canvas_db::quizzes_store::sync_due_date_smart_alert(pool, asg_id, new_due, now).await?;
     }
     // `broadcast_notifications` after the save commits, before `SubmissionLifecycleManager.recompute`
-    if let Some(b) = broadcast {
+    if broadcast {
         let msg = crate::notifications::AssignmentMsg {
             course_id: course.id,
             assignment_id: asg_id,
             title: existing.title.clone().unwrap_or_default(),
             due_at: new_due,
         };
-        let base = crate::notifications::base_url(&call.ctx);
-        b.send(pool, &base, &msg, now).await.map_err(Fallback::after_write)?;
+        super::api_crud::send_note(call, course.root_account_id, note, &msg, deprioritize_nonactive)
+            .await.map_err(Fallback::after_write)?;
     }
 
     if inline_slm {
