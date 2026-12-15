@@ -18,6 +18,9 @@ use crate::grade_calculator::{
 };
 use crate::submissions_rows as sdb;
 
+mod basic_outcomes;
+pub use basic_outcomes::{BasicOutcome, save_basic_outcome};
+
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
@@ -1958,6 +1961,7 @@ pub async fn aggregate_checkpoint_submissions(
 /// How `simply_versioned` treats this save (`explicit: true` on `Submission`).
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Versioning {
+    Disabled,
     /// plain `save!`: if `new_version_needed?`, update the current version,
     /// or create the first one
     #[default]
@@ -2674,6 +2678,7 @@ async fn save_submission_with_callbacks(
     // simply_versioned
     let current = max_submission_version_number(pool, sub.id).await?;
     let version_number = match opts.versioning {
+        Versioning::Disabled => current,
         Versioning::Explicit => insert_submission_version_and_index(pool, sub, version_yaml, now).await?,
         Versioning::Save if !versionable_changed => current,
         _ if current == 0 => insert_submission_version_and_index(pool, sub, version_yaml, now).await?,
@@ -4379,6 +4384,50 @@ async fn post_submissions_with(
         .await?;
     }
 
+    update_muted_status(pool, assignment_id, course_id, now).await?;
+    // `delay_if_production.recalculate_module_progressions(submission_ids)`
+    // (nil ids find no submissions)
+    if let Some(ids) = submission_ids {
+        crate::module_events::push(crate::module_events::ModuleEvent::Recalculate {
+            assignment_id,
+            submission_ids: ids.to_vec(),
+        });
+    }
+
+    if !skip_content_participation_refresh && !prev_unposted_ids.is_empty() {
+        sqlx::query(
+            "UPDATE public.content_participations SET workflow_state = 'unread', updated_at = $2
+             WHERE content_type = 'Submission' AND content_id = ANY($1)
+               AND content_item = 'grade' AND workflow_state = 'read'",
+        )
+        .bind(&prev_unposted_ids)
+        .bind(now)
+        .execute(pool)
+        .await?;
+
+        for uid in &user_ids {
+            let unread = sdb::compute_unread_submission_count(pool, course_id, *uid).await?;
+            sqlx::query(
+                "UPDATE public.content_participation_counts
+                 SET unread_count = $3, updated_at = $4
+                 WHERE context_type = 'Course' AND context_id = $1
+                   AND user_id = $2 AND content_type = 'Submission'",
+            )
+            .bind(course_id)
+            .bind(uid)
+            .bind(unread.max(0))
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn update_muted_status(
+    pool: &PgPool, assignment_id: i64, course_id: i64, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     // `update_muted_status!`
     let has_unposted: bool = sqlx::query_scalar(
         "SELECT EXISTS(
@@ -4420,43 +4469,6 @@ async fn post_submissions_with(
         // `touch_context` (after the save's transaction commits)
         crate::assignments_store::touch_course(pool, course_id, now).await?;
     }
-    // `delay_if_production.recalculate_module_progressions(submission_ids)`
-    // (nil ids find no submissions)
-    if let Some(ids) = submission_ids {
-        crate::module_events::push(crate::module_events::ModuleEvent::Recalculate {
-            assignment_id,
-            submission_ids: ids.to_vec(),
-        });
-    }
-
-    if !skip_content_participation_refresh && !prev_unposted_ids.is_empty() {
-        sqlx::query(
-            "UPDATE public.content_participations SET workflow_state = 'unread', updated_at = $2
-             WHERE content_type = 'Submission' AND content_id = ANY($1)
-               AND content_item = 'grade' AND workflow_state = 'read'",
-        )
-        .bind(&prev_unposted_ids)
-        .bind(now)
-        .execute(pool)
-        .await?;
-
-        for uid in &user_ids {
-            let unread = sdb::compute_unread_submission_count(pool, course_id, *uid).await?;
-            sqlx::query(
-                "UPDATE public.content_participation_counts
-                 SET unread_count = $3, updated_at = $4
-                 WHERE context_type = 'Course' AND context_id = $1
-                   AND user_id = $2 AND content_type = 'Submission'",
-            )
-            .bind(course_id)
-            .bind(uid)
-            .bind(unread.max(0))
-            .bind(now)
-            .execute(pool)
-            .await?;
-        }
-    }
-
     Ok(())
 }
 

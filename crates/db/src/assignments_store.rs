@@ -7732,6 +7732,14 @@ pub async fn hide_submissions_for_mute(
     .execute(pool)
     .await?;
 
+    hide_submission_stream_items(pool, course_id, &sub_ids, &user_ids, now).await?;
+    Ok(user_ids)
+}
+
+/// Mutable#hide_stream_items, also called when a quiz reverts to an unposted attempt.
+pub(crate) async fn hide_submission_stream_items(
+    pool: &PgPool, course_id: i64, sub_ids: &[i64], user_ids: &[i64], now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.stream_item_instances sii SET hidden = TRUE \
          FROM public.stream_items si \
@@ -7739,8 +7747,8 @@ pub async fn hide_submissions_for_mute(
            AND si.asset_type = 'Submission' AND si.asset_id = ANY($1) \
            AND sii.user_id = ANY($2) AND sii.hidden IS NOT TRUE",
     )
-    .bind(&sub_ids)
-    .bind(&user_ids)
+    .bind(sub_ids)
+    .bind(user_ids)
     .execute(pool)
     .await?;
 
@@ -7759,7 +7767,7 @@ pub async fn hide_submissions_for_mute(
              WHERE hidden = FALSE AND submission_id = ANY($1) AND author_id = ANY($2) \
              RETURNING submission_id",
         )
-        .bind(&sub_ids)
+        .bind(sub_ids)
         .bind(&instructor_ids)
         .bind(now)
         .fetch_all(pool)
@@ -7780,7 +7788,7 @@ pub async fn hide_submissions_for_mute(
             .await?;
         }
     }
-    Ok(user_ids)
+    Ok(())
 }
 
 /// 6. Active `assignment_override_students` on `override_id` NOT in `visible_user_ids`.

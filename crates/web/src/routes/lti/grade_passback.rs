@@ -10,6 +10,7 @@
 
 mod attachment;
 mod pox;
+mod quizzes_next;
 
 use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
@@ -145,8 +146,8 @@ async fn action(mut call: ServiceCall, parts: Parts, raw_tool_id: String, kind: 
             if media != "application/xml" {
                 return Ok(lti_error(&call, StatusCode::UNSUPPORTED_MEDIA_TYPE, "Content-Type must be 'application/xml'"));
             }
-            xml_text = pox::decode(&call.raw_body)?;
-            let pox = pox::parse(&xml_text, &mut recovered)?;
+            xml_text = pox::decode(&call.raw_body);
+            let pox = pox::parse(&xml_text, &mut recovered);
             let operation_ref = pox.first_body_child_name().map(|n| n.strip_suffix("Request").map(str::to_string).unwrap_or(n));
             Asked {
                 kind,
@@ -189,7 +190,7 @@ async fn action(mut call: ServiceCall, parts: Parts, raw_tool_id: String, kind: 
         let mut xml = None;
         let mut xml_err = None;
         if let Some(p) = &req.pox {
-            match p.to_s().map_err(|f| if submission_after { Fallback::after_write(f) } else { f })? {
+            match p.to_s() {
                 Ok(s) => xml = Some(s),
                 Err(e) => xml_err = Some(e),
             }
@@ -445,9 +446,13 @@ async fn handle_request(
             res.body = Some("<deleteResultResponse/>".into());
         }
         // write-safety-reset: another arm; no write above reaches it
-        _ if matches!(req.kind, Kind::Pox) && tool.tool_id.as_deref() == Some("Quizzes 2") => {
-            return Err(Fallback("QuizzesNextVersionedSubmission commit or revert"));
+        _ if matches!(req.kind, Kind::Pox) && tool.tool_id.as_deref() == Some("Quizzes 2")
+            && super::advantage::root_flag(call, tool.root_account_id, "quizzes_next_submission_history").await? => {
+            if !Box::pin(quizzes_next::replace(call, tool, req, res, root, &asg, user, wrote)).await? {
+                return Ok(Ok(false));
+            }
         }
+        // write-safety-reset: mutually exclusive with the New Quizzes save above
         _ => replace_result(call, tool, req, res, root, &asg, user, wrote).await?,
     }
     *graded = Some(Found { asg, user, course_id, root_account_id: root });
@@ -607,12 +612,14 @@ async fn replace_result(
     let submitted_at = submitted_at.unwrap_or(now);
 
     let no_points = !res.failure() && !pass_fail && asg.points_possible.is_none();
-    if no_points && existing.is_none() {
-        return Err(Fallback("grade_passback no points possible without a submission"));
-    }
+    let create_missing = if no_points && existing.is_none() {
+        Some((checkpoints_enabled(call, root).await?, body.as_deref().map(crate::user_content::sanitize).transpose()?))
+    } else { None };
+    let mut uploaded = None;
     if let Some((link, name)) = download {
         let id = attachment::create(call, root, user, &name).await?;
         *wrote = true;
+        uploaded = Some(id);
         if !res.failure() && !no_points {
             let raw = if pass_fail { None } else { raw_score };
             attachment::enqueue(call, &link, id, tool.id, asg.id, user, grade.as_deref(), raw, submitted_at).await?;
@@ -623,7 +630,19 @@ async fn replace_result(
         }
     }
     if no_points {
-        let id = existing.as_ref().ok_or(Fallback::AFTER_WRITE)?.id;
+        let id = if let Some((checkpoints, body)) = create_missing {
+            let outcome = sg::BasicOutcome::NoPoints {
+                submission_type, body: body.as_deref(), url: sub_url.as_deref(), attachment: uploaded,
+                submitted_at, graded: grade.is_some(),
+            };
+            *wrote = true;
+            with_actions(call, root, sg::save_basic_outcome(
+                &call.pool, asg.id, user, -tool.id, outcome, asg.post_manually.unwrap_or(false), checkpoints,
+                call.request_id.as_deref().unwrap_or("MISSING"), now,
+            )).await.map_err(Fallback::after_write)?.map_err(|e| Fallback::after_write(grade_err(e)))?
+        } else {
+            existing.as_ref().ok_or(Fallback::AFTER_WRITE)?.id
+        };
         let comment = format!(
             "An external tool attempted to grade this assignment as {}, but was unable\nto because the assignment has no points possible.",
             grade.as_deref().unwrap_or("")

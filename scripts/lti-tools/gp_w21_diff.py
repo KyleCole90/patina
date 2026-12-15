@@ -39,6 +39,13 @@ GP = "/api/lti/v1/tools/{tool}/grade_passback"
 XML = "application/xml"
 
 CASES = [
+    ("recover bare ampersand", GP, "<r><a>one & two</r>", XML, {}),
+    ("recover truncated start", GP, "<r><a", XML, {}),
+    ("recover trailing root", GP, "<r/> <z/>", XML, {}),
+    ("recover incomplete comment", GP, "<r><!--abc", XML, {}),
+    ("recover mixed cdata", GP, "<r>x & <![CDATA[hello]]>z</r>", XML, {}),
+    ("recover signed read", GP, ENV.format(body=f"<readResultRequest><sourcedGUID><sourcedId>{W['sid_points']}</sourcedId></sourcedGUID></readResultRequest>") + "<extra/>", XML, {}),
+    ("windows xml encoding", GP, b'<?xml version="1.0" encoding="windows-1252"?><root>\x80</root>', XML, {}),
     ("invalid xml encoding utf8", GP,
      '<?xml version="1.0" encoding="utf8"?><imsx_POXEnvelopeRequest xmlns = "http://www.imsglobal.org/services/ltiv1p1/xsd/imsoms_v1p0"></imsx_POXEnvelopeRequest>',
      XML, {}),
@@ -120,6 +127,25 @@ CASES += [
     ("raw upload", GP, upload("0.4"), XML, {}),
     ("raw invalid upload", GP, upload("err"), XML, {}),
 ]
+def quiz(score="0.5", attempt=1, reopen=False):
+    url = f"<ltiLaunchUrl>https://example.com/attempt/{attempt}</ltiLaunchUrl>"
+    return replace("sid_points", score, json.dumps({"reopened": reopen})).replace("</resultData>", url + "</resultData>")
+
+CASES += [
+    ("missing no points submission", GP, replace("sid_nopts", "0.5", "attempt"), XML, {"missing": True}),
+    ("quiz initial", GP, quiz(), XML, {"quiz": []}),
+    ("quiz unparseable", GP, quiz("bad"), XML, {"quiz": []}),
+    ("quiz range", GP, quiz("1.2"), XML, {"quiz": []}),
+    ("quiz no url", GP, replace("sid_points", "0.5", "{}"), XML, {"quiz": []}),
+    ("quiz duplicate", GP, quiz(), XML, {"quiz": [quiz()]}),
+    ("quiz regrade", GP, quiz("0.6"), XML, {"quiz": [quiz()]}),
+    ("quiz second", GP, quiz("0.6", 2), XML, {"quiz": [quiz()]}),
+    ("quiz reopen prior", GP, quiz(attempt=2, reopen=True), XML, {"quiz": [quiz(), quiz("0.6", 2)]}),
+    ("quiz reopen first", GP, quiz(reopen=True), XML, {"quiz": [quiz()]}),
+    ("quiz reopen unknown", GP, quiz(reopen=True), XML, {"quiz": []}),
+    ("quiz logged out", GP, quiz(), XML, {"quiz": [], "no_auth": True}),
+    ("quiz unauthorized", GP, quiz(), XML, {"quiz": [], "secret": "wrong"}),
+]
 if os.environ.get("ONLY"):
     CASES = [c for c in CASES if re.search(os.environ["ONLY"], c[0])]
 
@@ -130,6 +156,18 @@ def norm_text(t):
     t = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)? Z", "TIME", t)
     t = re.sub(r"(?m)^  hash: -?\d+$", "  hash: 0", t)
     return re.sub(r"'UUID'", "UUID", UUIDISH.sub("UUID", t))
+
+def yaml_values(raw):
+    """Ruby reuses Time objects. Compare expanded YAML, retaining scalar tags."""
+    import yaml
+    def expand(node):
+        if isinstance(node, yaml.MappingNode):
+            return {k.value: expand(v) for k, v in node.value}
+        if isinstance(node, yaml.SequenceNode):
+            return [expand(v) for v in node.value]
+        return [node.tag, node.value]
+    return json.dumps(expand(yaml.compose(raw, Loader=yaml.SafeLoader)), sort_keys=True, indent=1)
+
 
 def walk(x):
     if isinstance(x, str):
@@ -159,8 +197,18 @@ for name, path_tpl, body, ctype, o in CASES:
     auth = None if o.get("no_auth") else sign("POST", url, "test_key", o.get("secret", "test_secret"))
     res, writes = [], []
     served = "rails"
-    for base, side in ((rails, "rails"), (rust, "rust")):
+    start = snap
+    if "quiz" in o or o.get("missing"):
         gate_db.restore(DB, snap, REDIS_DB)
+        if o.get("missing"):
+            d.psql(f"DELETE FROM submissions WHERE assignment_id={W['a_nopts']}")
+        else:
+            d.psql(f"UPDATE context_external_tools SET tool_id='Quizzes 2' WHERE id={W['tool']}")
+            for earlier in o["quiz"]:
+                assert send(rails, path, earlier, XML, sign("POST", url, "test_key", "test_secret"))[0] == 200
+        start = gate_db.snapshot(DB)
+    for base, side in ((rails, "rails"), (rust, "rust")):
+        gate_db.restore(DB, start, REDIS_DB)
         x = d.mark()
         st, ct, b, hdrs = send(base, path, body, ctype, auth)
         ch = d.changes(x)
@@ -172,7 +220,12 @@ for name, path_tpl, body, ctype, o in CASES:
             served = "rust" if rust_served(hdrs) else "proxy"
         res.append((st, ct, norm_text(b)))
         norm = d.normalize(ch, {}, mask_cols=ERROR_MASK + RANDOM)
-        writes.append(walk(norm))
+        norm = walk(norm)
+        for table, field in [("versions", "yaml"), ("stream_items", "data")]:
+            for row in norm.get(table, []):
+                if row.get(field):
+                    row[field] = yaml_values(row[field])
+        writes.append(norm)
     diffs = d.diff(writes[0], writes[1])
     ok = res[0] == res[1] and not diffs and (served == "rust" or rails == rust)
     same += ok
@@ -180,7 +233,8 @@ for name, path_tpl, body, ctype, o in CASES:
     if res[0] != res[1]:
         print("  rails:", res[0])
         print("  rust :", res[1])
-    for line in diffs[:25]:
+    for line in diffs[:100]:
         print("   ", line)
+gate_db.restore(DB, snap, REDIS_DB)
 print(f"{same} of {len(CASES)} identical")
 sys.exit(0 if same == len(CASES) else 1)
