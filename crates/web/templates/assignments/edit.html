@@ -288,3 +288,26 @@
   <a href="/courses/{{ course_id }}/grading_standards" style="display: none;" class="create_grading_standard_url">&nbsp;</a>
   <a href="/courses/{{ course_id }}/grading_standards/%7B%7B%20id%20%7D%7D" style="display: none;" id="update_grading_standard_url">&nbsp;</a>
 </div>
+{% if persisted_quiz %}
+  <div class="ic-Label header-bar">
+  {{ t("Rubric", key="assignments.edit.links.add_rubric") }}
+  </div>
+
+{% if can_update and enhanced %}    <div id="enhanced-rubric-assignment-edit-mount-point"></div>
+{% endif %}
+{% if can_update and not enhanced %}    <div class="content-box" id="assignment-rubric-section">
+      <a
+        href="/courses/{{ course_id }}/rubrics"
+        class="add_rubric_link Button icon-plus"
+        style="{% if has_rubric %}display: none;{% endif %}"
+      >
+        <span aria-hidden="true">{{ t("Rubric", key="assignments.edit.links.add_rubric") }}</span>
+        <span class="screenreader-only">{{ t("Add Rubric") }}</span>
+      </a>
+    </div>
+{% endif %}
+{% if enhanced %}    {% if in_module %}<div id="sequence_footer" data-course-id="{{ course_id }}" data-asset-id="{{ assignment_id }}" data-asset-type="Assignment"></div>{% endif %}
+{% else %}    {{ "" }}
+
+    {{ quiz_rubric|safe }}
+{% endif %}{% endif %}

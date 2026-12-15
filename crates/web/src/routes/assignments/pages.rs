@@ -36,6 +36,7 @@ use minijinja::{Environment, context};
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
+mod similarity;
 mod tool_page;
 
 use super::{jwt_encryption_key, parse_id, random_uuid_v4};
@@ -84,6 +85,7 @@ const SHOW_RIGHTS: &[&'static str] = &[
 ];
 
 const SYLLABUS_RIGHTS: &[&'static str] = &[
+    "read_announcements",
     "read",
     "read_syllabus",
     "read_as_admin",
@@ -404,7 +406,11 @@ pub async fn syllabus(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| syllabus_inner(req, course, headers)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    page::serve(app, Request::from_parts(parts, body), move |req| {
+        syllabus_inner(req, course, headers, facts)
+    }).await
 }
 
 pub async fn rubric(
@@ -2813,15 +2819,7 @@ async fn show_assignment_inner(
 
     // `@context.grading_periods?`; the policy reads closed periods itself
     let has_grading_periods = store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await?;
-    // Narrow fallbacks for unmodeled course/assignment features
-    // an external tool assignment's page is the tool launch, which no
-    // config tool lookup changes
-    if a_row.turnitin_enabled
-        || a_row.vericite_enabled
-        || (!is_external_tool && store::assignment_has_config_tool_lookup(pool, asg_id).await?)
-    {
-        return Err(Fallback("assignments#show plagiarism or annotation or asset_processor"));
-    }
+    let pledge = similarity::load(pool, a_row, &rows, &account_ids, &shell.locale).await?;
     // `asset_processor_eula_js_env`: `Lti::EulaUiService.eula_launch_urls`
     let eula_launch_urls = match me {
         Some(uid) if fenv.feature_enabled(&root_target, "lti_asset_processor").await? => {
@@ -3087,6 +3085,11 @@ async fn show_assignment_inner(
             if let Some(cmi) = mod_item_ctx {
                 env.insert("CONTEXT_MODULE_ITEM".into(), cmi);
             }
+            if pledge.text.is_some() {
+                env.insert("SIMILARITY_PLEDGE".into(), json!({
+                    "EULA_URL": pledge.eula, "COMMENTS": pledge.comments, "PLEDGE_TEXT": pledge.text,
+                }));
+            }
             env.insert("ASSIGNMENT_ID".into(), Value::String(raw_asg.to_string()));
             env.insert("CONFETTI_ENABLED".into(), json!(confetti));
             env.insert("EMOJIS_ENABLED".into(), json!(emojis));
@@ -3200,6 +3203,7 @@ async fn show_assignment_inner(
             &account_chain,
             &account_ids,
             &rows,
+            &pledge,
             lock,
             eff_dates,
             can_update,
@@ -3669,7 +3673,7 @@ async fn show_assignment_inner(
         .feature_enabled(&site_admin_target, "additional_speedgrader_links")
         .await?;
 
-    env.insert("EULA_URL".into(), Value::Null);
+    env.insert("EULA_URL".into(), json!(pledge.eula));
     env.insert("EXTERNAL_TOOLS".into(), external_tools_json);
     env.insert(
         "PERMISSIONS".into(),
@@ -3686,7 +3690,7 @@ async fn show_assignment_inner(
             "manage_rubrics": can_update,
         }),
     );
-    env.insert("SIMILARITY_PLEDGE".into(), Value::Null);
+    env.insert("SIMILARITY_PLEDGE".into(), json!(pledge.text));
     env.insert("CONFETTI_ENABLED".into(), json!(confetti));
     env.insert("EMOJIS_ENABLED".into(), json!(emojis));
     env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(&account_chain));
@@ -3989,6 +3993,12 @@ async fn show_assignment_inner(
             description_html => &description_html,
             restrict_quantitative_data => false,
             points_display => format_points_display(l, a_row.points_possible),
+            turnitin_active => pledge.turnitin,
+            vericite_active => pledge.vericite,
+            pledge_text => &pledge.text,
+            eula_url => &pledge.eula,
+            turnitin_comments => a_row.turnitin_enabled.then_some(pledge.comments.as_deref()).flatten(),
+            vericite_comments => a_row.vericite_enabled.then_some(pledge.comments.as_deref()).flatten(),
             submitting_display => readable_submission_types(l, a_row.submission_types.as_deref()).unwrap_or_else(|| crate::i18n::t(l, "assignments.show.no_submission", "Nothing", &[])),
             file_types_display => file_types_display,
             allowed_attempts => allowed_attempts,
@@ -4831,6 +4841,7 @@ async fn show_classic_student_view(
     account_chain: &[penv::AccountSettingRow],
     account_ids: &[i64],
     rows: &AssignmentRows,
+    pledge: &similarity::Pledge,
     lock: Option<canvas_serializers::locked_for::LockInfo>,
     eff_dates: (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>),
     can_update: bool,
@@ -5228,7 +5239,7 @@ async fn show_classic_student_view(
         .await?;
     let enhanced_rubrics = enh_rubrics_site && enh_rubrics_course;
 
-    env.insert("EULA_URL".into(), Value::Null);
+    env.insert("EULA_URL".into(), json!(pledge.eula));
     env.insert("EXTERNAL_TOOLS".into(), external_tools_json);
     env.insert(
         "PERMISSIONS".into(),
@@ -5245,7 +5256,7 @@ async fn show_classic_student_view(
             "manage_rubrics": can_update,
         }),
     );
-    env.insert("SIMILARITY_PLEDGE".into(), Value::Null);
+    env.insert("SIMILARITY_PLEDGE".into(), json!(pledge.text));
     env.insert("CONFETTI_ENABLED".into(), json!(confetti));
     env.insert("EMOJIS_ENABLED".into(), json!(emojis));
     env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(account_chain));
@@ -5496,6 +5507,12 @@ async fn show_classic_student_view(
             restrict_quantitative_data => rqd,
             points_display => format_points_display_in(l, "assignments.student_assignment_overview.no_points", a_row.points_possible),
             expects_submission_or_external => expects_submission_or_external,
+            turnitin_active => pledge.turnitin,
+            vericite_active => pledge.vericite,
+            pledge_text => &pledge.text,
+            eula_url => &pledge.eula,
+            turnitin_comments => a_row.turnitin_enabled.then_some(pledge.comments.as_deref()).flatten(),
+            vericite_comments => a_row.vericite_enabled.then_some(pledge.comments.as_deref()).flatten(),
             submitting_display => readable_submission_types(l, a_row.submission_types.as_deref()).unwrap_or_default(),
             file_types_display => file_types_display,
             current_attempts => current_attempts,
@@ -5954,17 +5971,6 @@ async fn render_classic_edit_or_new(
         .ok_or(Fallback::NOT_FOUND)?;
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-    // `@assignment.quiz_lti!` on #new: the course's quiz tool, if it has one
-    let quiz_tool = if asg_id.is_none() && req.params.has("quiz_lti") {
-        let nearest_first: Vec<i64> = account_ids.iter().rev().copied().collect();
-        let tool = store::course_quiz_lti_tool(pool, course_id, &nearest_first).await?;
-        if tool.as_ref().is_some_and(|t| t.lti_version.as_deref() == Some("1.3")) {
-            return Err(Fallback("assignments#new quiz_lti 1.3 tool"));
-        }
-        tool
-    } else {
-        None
-    };
     let root_settings = account_chain
         .first()
         .map(|a| Settings::parse(a.settings.as_deref()))
@@ -6002,10 +6008,6 @@ async fn render_classic_edit_or_new(
         }
     };
     let default_tool = default_tool_env(&root_settings);
-    if store::course_has_active_lti2_tool_proxy(pool, course_id, &account_ids).await? {
-        return Err(Fallback("assignments#edit similarity lti2 proxy"));
-    }
-
     let fenv = flag_env(req, shell);
     let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
         .await?;
@@ -6015,6 +6017,18 @@ async fn render_classic_edit_or_new(
         .await?;
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
         .await?;
+
+    let lti_next = fenv.feature_enabled(&root_target, "lti_registrations_next").await?;
+    let quiz_tool = if asg_id.is_none() && req.params.has("quiz_lti") {
+        let deployments = if lti_next {
+            Some(page::context::control_deployments(pool, &account_ids, Some(course_id)).await?)
+        } else {
+            None
+        };
+        store::available_quiz_lti_tool(pool, course_id, &nearest_first, deployments.as_deref()).await?
+    } else {
+        None
+    };
 
     // Load assignment groups; Rails `#new` calls `ensure_assignment_group(save: false)` which calls
     // `context.require_assignment_group` (creating the default `"Assignments"` group if none exist).
@@ -6052,24 +6066,18 @@ async fn render_classic_edit_or_new(
         }
     }
 
-    if let Some(aid) = asg_id {
-        let a_row = rows
-            .assignments
-            .get(&aid)
-            .ok_or(Fallback::NOT_FOUND)?;
-        // turnitin and vericite settings are only `assignment_json`'s
-        if store::assignment_has_config_tool_lookup(pool, aid).await? {
-            return Err(Fallback("assignments#edit complex assignment settings"));
+    let selected_tool = match asg_id {
+        Some(aid) => store::similarity_tool(pool, aid, course_id, &nearest_first).await?,
+        None => None,
+    };
+    let is_quiz_lti = match asg_id {
+        Some(aid) => {
+            let assignment = rows.assignments.get(&aid).ok_or(Fallback::NOT_FOUND)?;
+            assignment.submission_types.as_deref() == Some("external_tool")
+                && tool_page::quiz_lti(req, rows.external_tool_tags.get(&aid)).await?
         }
-        let is_quiz_lti = a_row.submission_types.as_deref() == Some("external_tool")
-            && rows
-                .external_tool_tags
-                .get(&aid)
-                .is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
-        if is_quiz_lti {
-            return Err(Fallback("assignments#edit quiz_lti"));
-        }
-    }
+        None => quiz_tool.is_some(),
+    };
 
     let mut facts = load_groups(pool, &gscope).await?;
     load_coursework(pool, &mut facts, &cw_scope).await?;
@@ -6082,7 +6090,7 @@ async fn render_classic_edit_or_new(
         existing_asg_json,
         available_moderators,
         can_manage_rubrics,
-        readable_non_collab_groups,
+        mut readable_non_collab_groups,
     ) = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
@@ -6242,7 +6250,16 @@ async fn render_classic_edit_or_new(
                     .map(|g| (g.id, g))
                     .collect();
             if extra_groups.values().any(|g| g.non_collaborative) {
-                return Err(Fallback("assignments#edit module non_collaborative group override"));
+                gscope.groups.extend(extra_groups.keys().copied());
+                let module_facts = load_groups(pool, &gscope).await?;
+                let readable = pflags.settle(&fenv, |features| {
+                    let policy = Policy::new(&module_facts, features, now);
+                    extra_groups.keys().copied().filter(|gid|
+                        module_facts.group_facts.groups.get(gid).is_some_and(|group|
+                            policy.grants(group, Some(UserId(me)), "read"))
+                    ).collect::<Vec<_>>()
+                }).await?;
+                readable_non_collab_groups.extend(readable);
             }
 
             let pr_alloc_on = fenv
@@ -6462,9 +6479,12 @@ async fn render_classic_edit_or_new(
                 let ts = canvas_serializers::assignment::build_turnitin_settings_json(
                     None,
                     &default_turnitin_orig,
-                )
-                .map_err(|_| Fallback("assignments#new turnitin settings"))?;
+                )?;
                 m.insert("turnitin_settings".into(), Value::Object(ts));
+            }
+            if rows.active_plugins.contains("vericite") {
+                m.insert("vericite_enabled".into(), json!(false));
+                m.insert("vericite_settings".into(), canvas_serializers::assignment::vericite_settings_json(None, rows.vericite.as_deref())?);
             }
             m.insert("is_quiz_assignment".into(), json!(false));
             m.insert("can_duplicate".into(), json!(true));
@@ -6582,7 +6602,7 @@ async fn render_classic_edit_or_new(
     }
 
     let cancel_to = match asg_id {
-        None if quiz_tool.is_some() && fenv.feature_enabled(&root_target, "newquizzes_on_quiz_page").await? => {
+        _ if is_quiz_lti && fenv.feature_enabled(&root_target, "newquizzes_on_quiz_page").await? => {
             format!("{}/courses/{course_id}/quizzes", shell.base_url)
         }
         Some(aid) => format!("{}/courses/{course_id}/assignments/{aid}", shell.base_url),
@@ -6607,7 +6627,6 @@ async fn render_classic_edit_or_new(
 
     let tool_ctx = ToolContext::Course(course_id);
     let can_right = |r: &str| ctx.try_can(r);
-    let lti_next = fenv.feature_enabled(&root_target, "lti_registrations_next").await?;
     let sub_type_tools = crate::page::rce::external_tools_display_hashes_lti_next(
         pool,
         &shell.base_url,
@@ -6650,6 +6669,34 @@ async fn render_classic_edit_or_new(
         .await?
         && !ctx.can("read_as_admin");
 
+    let mut quiz_rubric = None;
+    let mut enhanced = false;
+    let mut has_rubric = false;
+    if let Some(aid) = asg_id.filter(|_| is_quiz_lti) {
+        let a = &rows.assignments[&aid];
+        let active = super::rubric_views::load_active_rubric(req, shell, pool, &ctx, course_id, aid).await?;
+        has_rubric = active.is_some();
+        enhanced = fenv.feature_enabled(&site_admin_target, "enhanced_rubrics_assignments").await?
+            && fenv.feature_enabled(&course_target, "enhanced_rubrics").await?;
+        if enhanced {
+            let ai = fenv.feature_enabled(&root_target, "ai_rubrics").await?;
+            let assess = fenv.feature_enabled(&course_target, "assignments_2_student").await?
+                && fenv.feature_enabled(&root_target, "rubric_self_assessment").await?;
+            env.insert("ASSIGNMENT_ID".into(), json!(aid));
+            super::rubric_views::insert_enhanced_rubrics_env(&mut env, pool, a, active.as_ref(), now, ai, assess).await?;
+            let mastery = fenv.feature_enabled(&root_target, "account_level_mastery_scales").await?;
+            env.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(mastery));
+            let at = env.keys().position(|k| k == "ai_rubrics_enabled").unwrap_or(env.len());
+            env.shift_insert(at, "COURSE_ID".into(), json!(course_id));
+            env.insert("ROOT_OUTCOME_GROUP".into(), root_og.clone());
+        } else {
+            quiz_rubric = Some(legacy_rubrics(
+                pool, shell, &fenv, &root_target, course_id, a, active.as_ref(), can_manage_rubrics,
+                rqd, false, is_module_item, false, false,
+            ).await?);
+        }
+    }
+
     env.insert("ROOT_FOLDER_ID".into(), json!(root_folder.id));
     env.insert("ROOT_OUTCOME_GROUP".into(), root_og);
     env.insert(
@@ -6689,7 +6736,9 @@ async fn render_classic_edit_or_new(
             "manage_rubrics": can_manage_rubrics,
         }),
     );
-    env.insert("PLAGIARISM_DETECTION_PLATFORM".into(), json!(false));
+    let migrated = fenv.feature_enabled(&root_target, "lti_asset_processor_tii_migration").await?;
+    let platform = similarity::available(pool, course_id, &nearest_first, migrated).await?;
+    env.insert("PLAGIARISM_DETECTION_PLATFORM".into(), json!(platform));
     env.insert("POST_TO_SIS".into(), json!(post_to_sis));
     env.insert("SIS_NAME".into(), json!(sis_name));
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
@@ -6727,7 +6776,7 @@ async fn render_classic_edit_or_new(
     );
     env.insert("CANCEL_TO".into(), Value::String(cancel_to.clone()));
     // `generate_cancel_to_urls`
-    if quiz_tool.is_some() {
+    if is_quiz_lti {
         let base = format!("{}/courses/{course_id}", shell.base_url);
         env.insert(
             "CAN_CANCEL_TO".into(),
@@ -6762,8 +6811,8 @@ async fn render_classic_edit_or_new(
         .and_then(|v| v.as_str())
         .unwrap_or(&default_turnitin_orig)
         .to_string();
-    env.insert("SELECTED_CONFIG_TOOL_ID".into(), Value::Null);
-    env.insert("SELECTED_CONFIG_TOOL_TYPE".into(), Value::Null);
+    env.insert("SELECTED_CONFIG_TOOL_ID".into(), json!(selected_tool.as_ref().map(|t| t.0)));
+    env.insert("SELECTED_CONFIG_TOOL_TYPE".into(), json!(selected_tool.as_ref().map(|t| &t.1)));
     env.insert("REPORT_VISIBILITY_SETTING".into(), Value::String(report_vis));
     env.insert("SHOW_SPEED_GRADER_LINK".into(), json!(show_sg_link));
     // `GradingPeriod.json_for(@context, @current_user)`
@@ -6867,7 +6916,7 @@ async fn render_classic_edit_or_new(
     }
     let sections = penv::active_course_sections(pool, course_id).await?;
     env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
-    env.insert("assignment_attempts_enabled".into(), json!(quiz_tool.is_none()));
+    env.insert("assignment_attempts_enabled".into(), json!(!is_quiz_lti));
     // `shared/_select_content_dialog`'s `js_env`, from the view
     env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(new_quizzes_by_default));
 
@@ -6967,7 +7016,7 @@ async fn render_classic_edit_or_new(
         &[("item", "\u{1}")],
         &[r#"<span class="holder_name">\1</span>"#],
     );
-    let (add_before, add_after) = add.split_once('\u{1}').ok_or(Fallback("assignments#edit add_to_module"))?;
+    let (add_before, add_after) = add.split_once('\u{1}').unwrap_or((&add, ""));
     let (add_before, add_after) = (add_before.to_string(), add_after.to_string());
     let to_range = crate::i18n::t(
         l,
@@ -6975,10 +7024,25 @@ async fn render_classic_edit_or_new(
         "%{lower_number} to %{higher_number}",
         &[("lower_number", ""), ("higher_number", "")],
     );
+    editor.css_bundles.push("side_tabs_table");
+    if quiz_rubric.is_some() {
+        editor.js_bundles.push("edit_rubric");
+        editor.css_bundles.push("learning_outcomes");
+        if can_manage_rubrics {
+            editor.env.insert("context_rubric_associations_url".into(), json!(format!("/courses/{course_id}/rubric_associations")));
+        }
+    }
     let content = template("edit.html")
         .render(context! {
             omit_from_final_grade => omit_from_final,
-            is_quiz_lti => quiz_tool.is_some(),
+            is_quiz_lti => is_quiz_lti,
+            persisted_quiz => is_quiz_lti && asg_id.is_some(),
+            can_update => can_manage_rubrics,
+            enhanced => enhanced,
+            has_rubric => has_rubric,
+            quiz_rubric => &quiz_rubric,
+            in_module => is_module_item,
+            assignment_id => asg_id,
             course_id => course_id,
             module_links_default_new_tab => module_links_new_tab,
             gs_id => gs_form.id.map_or_else(|| "blank".to_string(), |id| id.to_string()),
@@ -7050,7 +7114,6 @@ async fn render_classic_edit_or_new(
         }
     }
 
-    editor.css_bundles.push("side_tabs_table");
     editor.title = Some(page_title);
     editor.crumbs = crumbs;
     editor.content = content;
@@ -7163,9 +7226,6 @@ async fn build_edit_overrides_json(
                     if let Some(ref name) = g.name {
                         m.insert("title".into(), Value::String(name.clone()));
                     }
-                    if g.non_collaborative && !readable_non_collab_groups.contains(&gid) {
-                        m.remove("title");
-                    }
                 } else if let Some(g) = extra_groups.get(&gid) {
                     m.insert("group_id".into(), json!(gid));
                     m.insert("non_collaborative".into(), json!(g.non_collaborative));
@@ -7175,6 +7235,9 @@ async fn build_edit_overrides_json(
                     }
                 } else {
                     return Err(Fallback::nil_method("non_collaborative?"));
+                }
+                if m.get("non_collaborative") == Some(&Value::Bool(true)) && !readable_non_collab_groups.contains(&gid) {
+                    m.remove("title");
                 }
             }
             Some("Course") => {
@@ -7206,7 +7269,12 @@ async fn build_edit_overrides_json(
 // 5. `assignments#syllabus` & `assignments#rubric`
 // ---------------------------------------------------------------------------
 
-async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn syllabus_inner(
+    req: Req,
+    raw_course: String,
+    headers: axum::http::HeaderMap,
+    facts: crate::rescue::RequestFacts,
+) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     // the page's only server-side time is the mini calendar's `Time.zone.today`
@@ -7245,11 +7313,42 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
             course_id,
         );
     }
-    if ctx.elementary_homeroom() && !ctx.can("read_announcements") {
-        return Err(Fallback("assignments#syllabus homeroom course home right side"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let course = store::syllabus_course(pool, course_id).await?;
+    if ctx.elementary_homeroom() && !ctx.can("read_announcements") {
+        // The sidebar partial calls a helper exposed only by CoursesController.
+        // AssignmentsController has already set the RCE and tutorial env, but
+        // the view has not reached the syllabus bundles or its summary data.
+        let mut env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+        insert_context_action_source(&mut env, ContextActionSource::Syllabus);
+        insert_tutorial_js_env(&mut env, pool, &flag_env(&req, &shell), &shell, true, ctx.can("manage")).await?;
+        let mut page = ctx.page_k5_mode(&shell, Page {
+            active_tab: Some("assignments".into()),
+            js_bundles: vec!["course_show_secondary"],
+            css_bundles: vec!["course_show_secondary"],
+            context_in_env: true,
+            env,
+            ..Page::default()
+        });
+        page.crumbs.clear();
+        page.crumb_ids.clear();
+        page.context_crumbs = 0;
+        let action = crate::rescue::Action {
+            controller: "assignments",
+            action: "syllabus",
+            path_params: &[("course_id", raw_course.as_str())],
+            format_json: false,
+            context: Some(("Course", course_id)),
+        };
+        let cause = "undefined local variable or method 'visible_self_enrollment_option' for an instance of #<Class:0x0000000000000000>";
+        let raised = crate::rescue::Raised {
+            class: "ActionView::Template::Error",
+            message: &format!("{cause} caused by {cause}"),
+        };
+        return crate::rescue::server_error_for_team(
+            &req, &shell, &facts, &action, &raised, page, "learning-experience",
+        ).await;
+    }
     let SyllabusView { env, content, right_side, show_summary } =
         syllabus_view(&req, &shell, &ctx, course_id, &course, None).await?;
     let k5 = ctx.elementary_enabled();

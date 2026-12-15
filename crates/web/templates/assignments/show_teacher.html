@@ -121,7 +121,19 @@
               <span class="value">{{ allowed_attempts }}</span>
             </div>
           </div>
-        {% endif %}</fieldset>
+        {% endif %}{% if turnitin_active %}  <div class="control-group">
+            <div class="control-label">{{ t("Turnitin", key="assignments.show.turnitin") }}</div>
+            <div class="controls">
+              <span class="value">{{ t("Turnitin has been enabled for this assignment.", key="assignments.show.turnitin_enabled") }}</span>
+            </div>
+          </div>
+      {% endif %}{% if vericite_active %}  <div class="control-group">
+            <div class="control-label">{{ t("VeriCite", key="assignments.show.vericite") }}</div>
+            <div class="controls">
+              <span class="value">{{ t("VeriCite has been enabled for this assignment.", key="assignments.show.vericite_enabled") }}</span>
+            </div>
+          </div>
+      {% endif %}</fieldset>
     </form>
 
     {% if show_paces_notice %}<div id="course_paces_due_date_notice"></div>

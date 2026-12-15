@@ -1,4 +1,18 @@
-{% if show_submit_form %}<div style="display: none;" id="submit_assignment" data-context_code="course_{{ course_id }}" data-asset_string="assignment_{{ assignment_id }}">
+{% set similarity_comments %}{% if turnitin_comments %}  {{ "" }}
+  <tr>
+    <td colspan="0" class='turnitin-comments'>
+      {{ turnitin_comments|safe }}
+    </td>
+  </tr>
+
+      {% endif %}{% if vericite_comments %}  {{ "" }}
+  <tr>
+    <td colspan="0" class='vericite-comments'>
+      {{ vericite_comments }}
+    </td>
+  </tr>
+
+      {% endif %}{% endset %}{% if show_submit_form %}<div style="display: none;" id="submit_assignment" data-context_code="course_{{ course_id }}" data-asset_string="assignment_{{ assignment_id }}">
   {% if annotated_document %}<div id="annotated-screenreader-alert"></div>
   {% endif %}<div class="content" id="submit_assignment_tabs">
     <ul>
@@ -74,6 +88,13 @@
             </div>
           </fieldset>
         </td></tr>{% endif %}
+      {% endif %}{{ similarity_comments|safe }}{% if pledge_text %}
+    <tr>
+      <td colspan="0">
+        <div id='turnitin_pledge_container_online_upload' data-eulaurl='{{ eula_url or "" }}' data-pledge='{{ pledge_text }}' style='margin:10px 0px'</div>
+      </td>
+    </tr>
+
       {% endif %}<tr>
         <td colspan="2" class='button-container'>
           <button type="button" class='cancel_button btn'>{{ t("Cancel", key="buttons.cancel") }}</button>
@@ -132,6 +153,13 @@
             </div>
           </fieldset>
         </td></tr>{% endif %}
+      {% endif %}{{ similarity_comments|safe }}{% if pledge_text %}
+    <tr>
+      <td colspan="0">
+        <div id='turnitin_pledge_container_text_entry' data-eulaurl='{{ eula_url or "" }}' data-pledge='{{ pledge_text }}' style='margin:10px 0px'</div>
+      </td>
+    </tr>
+
       {% endif %}<tr>
         <td class='button-container'>
           <button type="button" class='cancel_button btn'>{{ t("Cancel", key="buttons.cancel") }}</button>
@@ -185,7 +213,7 @@
                 </div>
               </fieldset>
             </td></tr>{% endif %}
-          {% endif %}<tr>
+          {% endif %}{{ similarity_comments|safe }}<tr>
             <td colspan="2" class='button-container'>
               <button type="button" class='cancel_button btn'>{{ t("Cancel", key="buttons.cancel") }}</button>
               <button type="submit" class="btn btn-primary">{{ t("Submit Assignment", key="assignments.submit_assignment.buttons.submit_assignment") }}</button>

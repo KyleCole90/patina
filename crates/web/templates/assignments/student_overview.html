@@ -13,7 +13,7 @@
     </li>
   {% endif %}{% if expects_submission_or_external %}<li>
       <span class='title'>{{ t("Submitting", key="assignments.student_assignment_overview.submitting") }}</span>
-      <span class='value'>{{ submitting_display }}</span>
+      <span class='value'>{{ submitting_display }}{% if turnitin_active %} {{ t("(Turnitin enabled)", key="assignments.student_assignment_overview.turnitin_enabled_short") }}{% endif %}</span>
     </li>
     {% if file_types_display %}<li>
         <span class='title'>{{ t("File Types", key="assignments.student_assignment_overview.submission_types") }}</span>
