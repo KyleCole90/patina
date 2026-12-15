@@ -22,8 +22,7 @@ pub fn routes() -> Router<AppState> {
         .route("/external_content/cancel/{service}", ported(get(ec::cancel)))
         .route("/external_content/success/{service}", ported(get(ec::success)))
         .route("/external_content/success/{service}/{id}", ported(get(ec::success_id)))
-        // `GET` is `assignments::web_actions::external_content_success`
-        .route("/courses/{course_id}/external_content/success/{service}", post(ec::course_success))
+        .route("/courses/{course_id}/external_content/success/{service}", ported(get(ec::course_success).post(ec::course_success)))
         .route("/courses/{course_id}/external_content/success/{service}/{id}", ported(get(ec::course_success_id).post(ec::course_success_id)))
         .route("/groups/{group_id}/external_content/success/{service}", ported(get(ec::group_success).post(ec::group_success)))
         .route("/groups/{group_id}/external_content/success/{service}/{id}", ported(get(ec::group_success_id).post(ec::group_success_id)))

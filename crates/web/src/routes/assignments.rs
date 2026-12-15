@@ -213,10 +213,6 @@ pub fn routes() -> Router<AppState> {
             ported(get(web_assignment_groups_index).post(web_actions::web_create_assignment_group)),
         )
         .route(
-            "/courses/{course_id}/external_content/success/{service}",
-            ported(get(web_actions::external_content_success)),
-        )
-        .route(
             "/selection_test",
             ported(post(web_actions::selection_test)),
         )

@@ -6,7 +6,6 @@
 //! - `DELETE /courses/:course_id/assignments/:id` (`assignments#destroy` web)
 //! - `POST /courses/:course_id/assignment_groups` (`assignment_groups#create` web)
 //! - `POST /selection_test` (`external_content#selection_test`)
-//! - `GET /courses/:course_id/external_content/success/:service` (`external_content#success`)
 
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
@@ -151,86 +150,6 @@ pub async fn web_create_assignment_group(
 pub async fn selection_test(State(app): State<AppState>, req: Request) -> Response {
     let wants_json = wants_json_request(&req);
     api::serve_json_no_csrf(app, req, move |call| selection_test_action(call, wants_json)).await
-}
-
-pub async fn external_content_success(
-    State(app): State<AppState>,
-    Path((course, service)): Path<(String, String)>,
-    req: Request,
-) -> Response {
-    crate::page::serve(app, req, move |req| external_content_success_page(req, course, service)).await
-}
-
-/// `ExternalContentController#success` for the `external_tool_dialog` service with a
-/// resource-selection `lti_launch_url` return (`convert_resource_selection`): one
-/// `LtiLinkItem` in `retrieved_data`, rendered without headers.
-async fn external_content_success_page(
-    req: crate::page::Req,
-    raw_course: String,
-    service: String,
-) -> Result<Response, Fallback> {
-    const FALLBACK: Fallback = Fallback("external_content#success html view");
-    let p = &req.params;
-    // `params.permit(url text title return_type)`; anything else (an LTI message, `id`,
-    // `embed_type`, `parent_frame_context`, `lti_msg`...) takes another branch
-    if service != "external_tool_dialog" || raw_course.contains('.') || req.ctx.login.is_none() {
-        return Err(FALLBACK);
-    }
-    let query = p.to_query(&[]);
-    let keys_ok = form_urlencoded::parse(query.as_bytes())
-        .all(|(k, _)| matches!(k.as_ref(), "return_type" | "url" | "title" | "text"));
-    if !keys_ok {
-        return Err(FALLBACK);
-    }
-    let get = |k: &str| p.get(k).filter(|v| !v.is_empty());
-    let (Some("lti_launch_url"), Some(url), Some(title), Some(text)) =
-        (get("return_type"), get("url"), get("title"), get("text"))
-    else {
-        return Err(FALLBACK);
-    };
-    let course_id = parse_id(&raw_course, "course_id")?;
-    let shell = crate::page::Shell::load(&req).await?;
-    // `get_context` finds a course under any root; the page reads no root
-    let ctx = crate::page::CourseShell::load_any_root(&req, &shell, course_id, &[]).await?;
-    // `named_context_url(@context, :retrieve_context_external_tools_path, url:)`
-    let canvas_url = format!(
-        "/courses/{course_id}/external_tools/retrieve?url={}",
-        crate::api::params::cgi_escape(url)
-    );
-    let item = json!({
-        "text": text,
-        "title": title,
-        "url": url,
-        "placementAdvice": { "presentationDocumentTarget": "frame" },
-        "mediaType": "application/vnd.ims.lti.v1.ltilink",
-        "@type": "LtiLinkItem",
-        "@id": url,
-        "canvasURL": canvas_url,
-    });
-    let mut env = serde_json::Map::new();
-    env.insert("retrieved_data".into(), json!([item]));
-    env.insert("lti_response_messages".into(), json!({}));
-    env.insert("service".into(), json!(service));
-    env.insert("service_id".into(), Value::Null);
-    for k in ["message", "log", "error_message", "error_log"] {
-        env.insert(k.into(), json!(false));
-    }
-    let base = &shell.base_url;
-    let content = format!(
-        " <h2 id=\"dialog_message\" style=\"color: #666; font-size: 24px;\">Retrieving Content...</h2>\n\
-<a href=\"{base}/external_content/retrieve/oembed?endpoint=%7B%7B+endpoint+%7D%7D&amp;url=%7B%7B+url+%7D%7D\"\n  \
-id=\"oembed_retrieve_url\"\n  style=\"display: none;\">\n    &nbsp;\n</a>\n"
-    );
-    let mut page = ctx.page(crate::page::Page {
-        js_bundles: vec!["external_content_success"],
-        env,
-        no_headers: true,
-        content,
-        ..crate::page::Page::default()
-    });
-    // the layout shows no left side without headers
-    page.tabs = None;
-    crate::page::render(&req, &shell, page).await
 }
 
 /// `respond_to { format.html; format.json }`: Rails ignores a browser-like Accept

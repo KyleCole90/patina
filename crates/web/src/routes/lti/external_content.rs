@@ -1,6 +1,5 @@
 //! `ExternalContentController#cancel` and `#success` in every context Rails
 //! routes them (none, course, group, account, user; with and without `:id`).
-//! The course `GET .../success/:service` stays in `assignments::web_actions`.
 //!
 //! `success` skips `require_user` and the authenticity token. It renders
 //! `success.html.erb` without headers; `retrieved_data` depends on the
@@ -190,6 +189,8 @@ async fn success_page(
         Some(l) => l.error_at(),
         None => ErrorAt { no_context: true, login_no_store: true, ..ErrorAt::default() },
     };
+    // Rails authenticates params[:id] whether supplied in the path, query or form.
+    let id = id.or_else(|| r.params.value("id").map(|v| v.ruby_to_s()));
     let mut pending_nonce = None;
     if let Some(id) = id.as_deref() {
         if let Some(raw) = r.params.get("jwt") {
