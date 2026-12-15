@@ -58,6 +58,15 @@ pub async fn lti2_attachment(
 }
 
 pub(in crate::routes::lti) async fn stored_file(call: &ServiceCall, att: &files::AttachmentRow) -> Outcome {
+    if let Some(uuid) = &att.instfs_uuid {
+        let ttl = crate::file_store::url_ttl(&call.pool, att).await?;
+        let url = crate::routes::files::instfs_url(
+            call.app.test_mode, att, uuid, crate::routes::files::InstFsRequest::File { download: true },
+            call.now_naive().and_utc().timestamp(), ttl, &call.origin, Some(&call.host_with_port),
+            Some(&call.full_url), None, None,
+        )?;
+        return Ok(crate::redirect::found(&url));
+    }
     let store = LocalStore::from_env(call.app.test_mode)?;
     send_local_file(&call.pool, &store, att, false, call.now_naive()).await
 }

@@ -267,8 +267,9 @@ pub(super) async fn no_context_show(call: Call, parts: &axum::http::request::Par
     let viewer = viewer_id(&call);
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
-    let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    if !check_attachment_access(pool, &mut perm, &att, viewer, call.params.get("verifier"), call.params.get("location"), "read", domain_root, now).await? {
+    let grant = super::safe_domain::grant(&call, att.id).await?;
+    let mut perm = grant.permissions(&call, att.id).await?;
+    if !grant.read && !check_attachment_access(pool, &mut perm, &att, viewer.or(grant.user), call.params.get("verifier"), call.params.get("location"), "read", domain_root, now).await? {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { js_env_from_view: true, login_no_store: true, ..at }));
     }
     let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;
@@ -511,7 +512,6 @@ async fn load(
     fullpath: &str,
     lookup_by_id: bool,
 ) -> Result<Loaded, Fallback> {
-    let super::safe_domain::SfCheck::Ignore { .. } = super::safe_domain::check_sf_verifier(call)?;
     let mut cid = parse_numeric_id(raw_cid)?;
     let viewer = viewer_id(call);
     let pool = call.ctx.app.db.default_pool();
@@ -573,8 +573,9 @@ async fn load(
     let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;
     let services = canvas_db::accounts::layout(pool, domain_root.0).await?.and_then(|a| a.allowed_services);
     let now = call.ctx.clock.now_naive();
-    let mut perm = FilePerm::load(call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), call.params.get("location"), "read", domain_root, now).await? {
+    let grant = super::safe_domain::grant(call, att.id).await?;
+    let mut perm = grant.permissions(call, att.id).await?;
+    if !grant.read && !check_attachment_access(pool, &mut perm, &att, viewer.or(grant.user), verifier.as_deref(), call.params.get("location"), "read", domain_root, now).await? {
         // `authorized_action`'s `render_unauthorized_action`
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
             ctx: (!no_context).then_some((kind, cid)),
@@ -1153,7 +1154,6 @@ pub(super) async fn bare_file_show_html(
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let super::safe_domain::SfCheck::Ignore { .. } = super::safe_domain::check_sf_verifier(&call)?;
     let pool = call.ctx.app.db.default_pool();
     // `Attachment.find` raises RecordNotFound, the viewer as `@context`
     let Some(att) = fdb::attachment_by_id(pool, id).await? else {
@@ -1173,8 +1173,9 @@ pub(super) async fn bare_file_show_html(
     }
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
-    let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    let can_read = check_attachment_access(pool, &mut perm, &att, me, call.params.get("verifier"), call.params.get("location"), "read", domain_root, now).await?;
+    let grant = super::safe_domain::grant(&call, att.id).await?;
+    let mut perm = grant.permissions(&call, att.id).await?;
+    let can_read = grant.read || check_attachment_access(pool, &mut perm, &att, me.or(grant.user), call.params.get("verifier"), call.params.get("location"), "read", domain_root, now).await?;
     // nobody logged in: `@context` stays nil
     let no_context = if can_read && me.is_none() {
         let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;

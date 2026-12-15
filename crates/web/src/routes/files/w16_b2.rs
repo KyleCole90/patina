@@ -41,7 +41,8 @@ pub(super) async fn image_thumbnail(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| image_thumbnail_action(call, id, None)).await
+    let fullpath = super::full_path_of(&req);
+    api::serve(app, req, move |call| image_thumbnail_action(call, fullpath, id, None)).await
 }
 
 /// `GET /images/thumbnails/:id/:uuid` (`files#image_thumbnail`).
@@ -50,11 +51,13 @@ pub(super) async fn image_thumbnail_uuid(
     Path((id, uuid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| image_thumbnail_action(call, id, Some(uuid))).await
+    let fullpath = super::full_path_of(&req);
+    api::serve(app, req, move |call| image_thumbnail_action(call, fullpath, id, Some(uuid))).await
 }
 
 async fn image_thumbnail_action(
     call: Call,
+    fullpath: String,
     raw_id: String,
     uuid: Option<String>,
 ) -> Result<Response, Fallback> {
@@ -106,10 +109,15 @@ async fn image_thumbnail_action(
 
     let size_param = call.params.get("size").filter(|s| !s.is_empty()).unwrap_or("thumb");
     let target = if let (true, Some(att)) = (authed, att) {
-        if att.instfs_uuid.is_some() {
-            return Err(Fallback("files#image_thumbnail instfs hosted"));
-        }
-        if let Some(thumb) = fdb::find_thumbnail_by_parent_and_size(pool, att.id, size_param).await? {
+        if let Some(uuid) = att.instfs_uuid.as_deref()
+            && canvas_serializers::attachment::is_thumbnailable(att.content_type.as_deref())
+        {
+            super::safe_domain::instfs_authenticated_url(
+                &call, &att, uuid,
+                super::safe_domain::InstFsRequest::Thumbnail { geometry: call.params.get("size") },
+                &fullpath, None,
+            ).await?
+        } else if let Some(thumb) = fdb::find_thumbnail_by_parent_and_size(pool, att.id, size_param).await? {
             let root_acc = AccountId(att.root_account_id.unwrap_or(domain_root.0));
             let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
             let faa = perm.ask(|p| p.feature_enabled(root_acc, "file_association_access")).await?;

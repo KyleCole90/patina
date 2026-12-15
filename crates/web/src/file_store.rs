@@ -58,10 +58,13 @@ const MAX_UPLOAD_BODY: usize = 32 * 1024 * 1024;
 // Local file store (attachment_fu FileSystemBackend layout)
 // ---------------------------------------------------------------------------
 
+mod s3;
+
 /// Local filesystem file store matching `Attachments::LocalStorage` and
 /// `AttachmentFu::Backends::FileSystemBackend`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalStore {
+    bucket: Option<s3::Bucket>,
     root: PathBuf,
     path_prefix: String,
 }
@@ -76,7 +79,7 @@ pub struct StoredFile {
 impl LocalStore {
     /// Resolves the local file store from `config/file_store.yml` (or
     /// `rust/config/file_store.yml` in parallel test slots when `PARALLEL_INDEX`
-    /// is set). Falls back to Rails if storage is not `local`.
+    /// is set). S3 uses the same metadata and a signed form instead of a local path.
     pub fn from_env(test_mode: bool) -> Result<LocalStore, Fallback> {
         let root = PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
         let env_name = if test_mode { "test" } else { "production" };
@@ -127,10 +130,12 @@ impl LocalStore {
             }
         }
 
-        if storage != "local" {
-            return Err(Fallback("non-local file storage"));
-        }
-        Ok(LocalStore { root, path_prefix })
+        let bucket = match storage.as_str() {
+            "local" => None,
+            "s3" => Some(s3::Bucket::load(&root, env_name, test_mode)?),
+            _ => return Err(Fallback::raised("ArgumentError", format!("Unknown storage backend {storage}"))),
+        };
+        Ok(LocalStore { root, path_prefix, bucket })
     }
 
     /// `AttachmentFu::Backends::FileSystemBackend#partitioned_path`:
@@ -746,16 +751,25 @@ pub async fn preflight_with_url_opts(
     };
 
     let success_include = params.array("success_include");
-    let upload_url = build_files_api_url(
+    let mut upload_url = build_files_api_url(
         &call.origin,
         od_for_url,
         quota_exemption.as_deref(),
         &success_include,
     );
 
-    let full_key = store
-        .rails_full_filename(att.id, att.filename.as_deref().unwrap_or(&sanitized))
-        .replace('+', " ");
+    let mut success_url = None;
+    let full_key = if let Some(bucket) = &store.bucket {
+        let mut query: Vec<_> = success_include.iter().map(|s| format!("include%5B%5D={}", pct_encode(s))).collect();
+        if let Some(od) = od_for_url { query.push(format!("on_duplicate={}", pct_encode(od))); }
+        if let Some(key) = &quota_exemption { query.push(format!("quota_exemption={}", pct_encode(key))); }
+        query.push(format!("uuid={uuid}"));
+        success_url = Some(format!("{}/api/v1/files/{}/create_success?{}", call.origin, att.id, query.join("&")));
+        upload_url = bucket.url.clone();
+        s3::Bucket::key(&att, &store.path_prefix)
+    } else {
+        store.rails_full_filename(att.id, att.filename.as_deref().unwrap_or(&sanitized)).replace('+', " ")
+    };
     let expiration = (now + TimeDelta::minutes(POLICY_EXPIRATION_MINUTES))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
@@ -766,10 +780,21 @@ pub async fn preflight_with_url_opts(
         json!(["starts-with", "$Filename", ""]),
         json!(["content-length-range", 1, CONTENT_LENGTH_RANGE]),
     ];
+    let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let mut upload_params = serde_json::Map::new();
+    if let Some(bucket) = &store.bucket {
+        conditions.insert(0, json!({"bucket": bucket.name}));
+        upload_params = bucket.fields(&timestamp);
+        for (key, value) in &upload_params {
+            conditions.push(json!({(key):value}));
+        }
+    }
     let mut extras: Vec<(&str, Value)> = Vec::new();
     if params.get("no_redirect").is_some_and(|s| !s.is_empty() && s != "false" && s != "0") {
         extras.push(("success_action_status", Value::String("201".into())));
-        extras.push(("success_url", Value::Null));
+        extras.push(("success_url", json!(success_url)));
+    } else if let Some(url) = success_url {
+        extras.push(("success_action_redirect", url.into()));
     }
     if content_type != "unknown/unknown" {
         extras.push(("content-type", Value::String(content_type.clone())));
@@ -783,12 +808,15 @@ pub async fn preflight_with_url_opts(
     let mut policy_obj = serde_json::Map::new();
     policy_obj.insert("expiration".into(), expiration.into());
     policy_obj.insert("conditions".into(), Value::Array(conditions));
-    policy_obj.insert("attachment_id".into(), att.id.into());
+    if store.bucket.is_none() {
+        policy_obj.insert("attachment_id".into(), att.id.into());
+    }
     let policy_json = serde_json::to_string(&policy_obj).unwrap_or_default();
     let policy_encoded = B64.encode(policy_json.as_bytes());
-    let signature = sign_local_policy(&policy_encoded, encryption_key);
-
-    let mut upload_params = serde_json::Map::new();
+    let (signature_key, signature) = match &store.bucket {
+        Some(bucket) => ("x-amz-signature", bucket.sign(&timestamp, &policy_encoded)),
+        None => ("Signature", sign_local_policy(&policy_encoded, encryption_key)),
+    };
     upload_params.insert(
         "Filename".into(),
         att.filename.clone().unwrap_or(sanitized).into(),
@@ -796,7 +824,7 @@ pub async fn preflight_with_url_opts(
     upload_params.insert("key".into(), full_key.into());
     upload_params.insert("acl".into(), "private".into());
     upload_params.insert("Policy".into(), policy_encoded.into());
-    upload_params.insert("Signature".into(), signature.into());
+    upload_params.insert(signature_key.into(), signature.into());
     for (k, v) in extras {
         upload_params.insert(k.into(), v);
     }
@@ -806,7 +834,7 @@ pub async fn preflight_with_url_opts(
     body.insert("upload_params".into(), Value::Object(upload_params));
     body.insert(
         "file_param".into(),
-        opts.file_param.unwrap_or("attachment[uploaded_data]").into(),
+        if store.bucket.is_some() { "file" } else { opts.file_param.unwrap_or("attachment[uploaded_data]") }.into(),
     );
 
     let body_val = Value::Object(body);
@@ -928,7 +956,19 @@ pub async fn receive_upload(app: AppState, req: axum::extract::Request) -> Respo
     };
     let res = receive_upload_inner(&app, &parts, &bytes).await;
     match res {
-        Ok(resp) => resp,
+        Ok(mut resp) => {
+            if resp.status() == StatusCode::BAD_REQUEST {
+                let json = parts.headers.get(header::ACCEPT)
+                    .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+                let mime = if json { "application/json" } else { "text/html" };
+                resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                if !parts.headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest")) {
+                    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    resp.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+                }
+            }
+            resp
+        }
         Err(Fallback(why)) => {
             crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await
         }
@@ -941,15 +981,16 @@ async fn receive_upload_inner(
     bytes: &[u8],
 ) -> Result<Response, Fallback> {
     let store = LocalStore::from_env(app.test_mode)?;
-    let ctx = crate::ctx::Ctx::build(app, parts).await?;
+    let now = crate::ctx::request_clock(app, &parts.headers).now_naive();
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     let ct = h("content-type").unwrap_or("");
     let query_params = Params::from_query(parts.uri.query().unwrap_or(""));
 
     let (policy_str, sig_str, file_opt, extra_on_dup, extra_quota, extra_inc) =
         if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
-            let form =
-                parse_multipart(ct, bytes).ok_or(Fallback("malformed multipart upload"))?;
+            let Some(form) = parse_multipart(ct, bytes) else {
+                return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+            };
             let p = form.field("Policy").map(str::to_string);
             let s = form.field("Signature").map(str::to_string);
             let od = form.field("on_duplicate").map(str::to_string);
@@ -962,13 +1003,12 @@ async fn receive_upload_inner(
                 .collect();
             (p, s, form.file, od, qe, inc)
         } else {
-            return Err(Fallback("non-multipart files_api upload"));
+            return Ok(StatusCode::BAD_REQUEST.into_response_empty());
         };
 
     let (Some(policy_str), Some(sig_str)) = (policy_str, sig_str) else {
         return Ok(StatusCode::BAD_REQUEST.into_response_empty());
     };
-    let now = ctx.clock.now_naive();
     let Some(att_id) = decode_local_policy(&policy_str, &sig_str, &app.encryption_keys, now) else {
         return Ok(StatusCode::BAD_REQUEST.into_response_empty());
     };
@@ -1020,7 +1060,7 @@ async fn receive_upload_inner(
     let stored_fname = replacement_filename(&fname, now);
     let stored = store
         .write(att.id, &stored_fname, &uploaded.bytes)
-        .map_err(|_| Fallback("local file write error"))?;
+        .map_err(Fallback::after_write)?;
 
     let att = fdb::update_uploaded_attachment(
         pool,
@@ -1032,7 +1072,7 @@ async fn receive_upload_inner(
         &stored.md5,
         now,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
 
     let scheme = h("x-forwarded-proto").unwrap_or("http");
     let host = h("host").unwrap_or("localhost");
@@ -1357,6 +1397,15 @@ pub(crate) fn doc_preview_canvadoc_url(
 // Verifiers (`Attachments::Verification`) & File Download
 // ---------------------------------------------------------------------------
 
+/// Attachment#url_ttl applies to both InstFS and S3.
+pub(crate) async fn url_ttl(pool: &canvas_db::PgPool, att: &AttachmentRow) -> Result<i64, Fallback> {
+    let Some(root) = att.root_account_id else { return Ok(86400) };
+    let settings = canvas_db::accounts::layout(pool, root).await?.and_then(|a| a.settings);
+    let parsed = settings.as_deref().map(crate::api::raised::yaml).transpose()?;
+    Ok(parsed.as_ref().and_then(|v| v.get("s3_url_ttl_seconds"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(86400))
+}
+
 /// Streams a locally stored file matching `AttachmentHelper#render_or_redirect_to_stored_file`.
 pub async fn send_local_file(
     pool: &canvas_db::PgPool,
@@ -1365,15 +1414,45 @@ pub async fn send_local_file(
     inline: bool,
     now: NaiveDateTime,
 ) -> Result<Response, Fallback> {
-    if att.instfs_uuid.is_some() {
-        return Err(Fallback("instfs hosted file download"));
-    }
-    let Some((path_id, fname)) = resolve_storage_location(pool, att).await? else {
-        return Err(Fallback("attachment has no filename"));
+    send_file_with_rescue(pool, store, att, inline, now, |class, message| {
+        Err(Fallback::raised(class, message))
+    }).await
+}
+
+/// FilesController rescues storage errors locally. LTI uses the ordinary
+/// exception handler. Both apply the same storage and signing rules.
+pub(crate) async fn send_file_with_rescue(
+    pool: &canvas_db::PgPool,
+    store: &LocalStore,
+    att: &AttachmentRow,
+    inline: bool,
+    now: NaiveDateTime,
+    rescue: impl FnOnce(&'static str, String) -> Result<Response, Fallback>,
+) -> Result<Response, Fallback> {
+    // FileSystemBackend#full_filename returns nil for a blank name.
+    let Some((path_id, fname)) = resolve_storage_location(pool, att).await?
+        .filter(|(_, name)| !name.trim().is_empty()) else {
+        return rescue("TypeError", "no implicit conversion of nil into String".into());
     };
+    if let Some(bucket) = &store.bucket {
+        let root = if path_id != att.id { fdb::attachment_by_id(pool, path_id).await? } else { None };
+        let key = s3::Bucket::key(root.as_ref().unwrap_or(att), &store.path_prefix);
+        let display = att.display_name.as_deref().unwrap_or(&fname);
+        let url = bucket.get_url(&key, display, inline, now, url_ttl(pool, att).await?);
+        let mut res = crate::redirect::found(&url);
+        res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+        set_cache_header(res.headers_mut(), att, &fname, now);
+        return Ok(res);
+    }
     let bytes = match store.read(path_id, &fname) {
-        Ok(b) => b,
-        Err(_) => return Err(Fallback("local file missing on disk")),
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let path = store.rails_full_filename(path_id, &fname);
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return rescue("Errno::ENOENT", format!("No such file or directory @ rb_file_s_size - {path}"));
+            }
+            return rescue("ActionController::MissingFile", format!("Cannot read file {path}"));
+        }
     };
 
     let ct = match (&att.content_type, &att.encoding) {

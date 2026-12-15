@@ -40,7 +40,7 @@ mod smart_search;
 mod safe_domain;
 mod purge;
 pub(crate) use purge::purge_generated_attachment;
-pub(crate) use safe_domain::hs512;
+pub(crate) use safe_domain::{hs512, instfs_url, InstFsRequest};
 mod services_api;
 mod show_html;
 mod show_json;
@@ -1116,6 +1116,8 @@ async fn single_attachment_obj(
                 &AttachmentOpts {
                     includes,
                     omit_verifier_in_app,
+                    access_token: call.params.get("access_token"),
+                    instfs_id: call.params.get("instfs_id"),
                     in_app: in_app_flag,
                     blueprint_course_id,
                     encryption_key: enc_key,
@@ -3520,14 +3522,6 @@ async fn file_show_action(
             horizon_module_course = Some(c.context_id);
         }
     }
-    if call
-        .params
-        .get("access_token")
-        .is_some_and(|s| s.contains('.'))
-    {
-        return Err(Fallback("files api_show inst_access jwt"));
-    }
-
     let viewer = viewer_id(&call);
     let verifier = call.params.get("verifier");
     let location = call.params.get("location");
@@ -3551,7 +3545,7 @@ async fn file_show_action(
     .await?;
     let att_root = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
     let now = call.ctx.clock.now_naive();
-    let allowed = check_attachment_access(
+    let allowed = safe_domain::linked_resource(&call, att.id).await? || check_attachment_access(
         pool,
         &mut perm,
         &att,
@@ -5359,6 +5353,9 @@ pub(crate) async fn render_unauthorized_marker(
     again: axum::http::request::Parts,
     res: Response,
 ) -> Response {
+    if let Some(missing) = res.extensions().get::<MissingDownload>().cloned() {
+        return missing_download_html(app, again, missing).await;
+    }
     if let Some(BrokenLinkPage(ctx)) = res.extensions().get::<BrokenLinkPage>().copied() {
         return broken_link_html(app, again, ctx).await;
     }
@@ -5382,6 +5379,61 @@ pub(crate) async fn render_unauthorized_marker(
         );
     }
     page
+}
+
+#[derive(Clone)]
+struct MissingDownload {
+    ctx: Option<(&'static str, i64)>,
+    attachment: i64,
+    log_course_access: bool,
+    message: String,
+}
+
+/// `show` rescues an exception from `send_attachment` inside the action,
+/// keeping the cache headers and rendering the 404 template with status 400.
+async fn missing_download_html(app: AppState, parts: axum::http::request::Parts, error: MissingDownload) -> Response {
+    crate::page::serve_error_page(app, parts.clone(), axum::body::Bytes::new(), move |req| {
+        missing_download_page(req, parts, error)
+    }).await
+}
+
+async fn missing_download_page(
+    mut req: crate::page::Req,
+    parts: axum::http::request::Parts,
+    error: MissingDownload,
+) -> Result<Response, Fallback> {
+    use crate::page::{self, error_pages, nav::Crumb};
+    use canvas_core::yaml::Value as Y;
+    req.ctx.localized = true;
+    let pool = req.ctx.app.db.default_pool();
+    let att = fdb::attachment_by_id(pool, error.attachment).await?.ok_or(Fallback::NOT_FOUND)?;
+    let shell = error_pages::load_shell(&req).await?;
+    let at = ErrorAt { ctx: error.ctx, student_view: true, ..Default::default() };
+    let layout = error_pages::context_layout(&req, &shell, &parts.headers, at).await?;
+    let mut p = page::Page {
+        active_tab: Some("files".into()),
+        js_env_from_view: true,
+        ..Default::default()
+    };
+    if let Some((kind, id)) = error.ctx {
+        let path = format!("/{}s/{id}/files", kind.to_ascii_lowercase());
+        p.crumbs.push(Crumb::link(crate::i18n::t(&shell.locale, "crumbs.files", "Files", &[]), path));
+    }
+    if let Some(layout) = layout {
+        p = layout(p);
+    }
+    let message = crate::i18n::t(&shell.locale, "files.errors.not_found",
+        "It looks like something went wrong when this file was uploaded, and we can't find the actual file.  You may want to notify the owner of the file and have them re-upload it.", &[]);
+    let mut res = error_pages::render_404_message_with(&req, &shell, &parts.headers, p, Some(&message)).await?;
+    *res.status_mut() = StatusCode::BAD_REQUEST;
+    res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    res.headers_mut().remove(header::PRAGMA);
+    file_store::set_cache_header(res.headers_mut(), &att, att.filename.as_deref().unwrap_or(""), req.ctx.clock.now_naive());
+    finish_download(&req.ctx, &att, error.log_course_access).await.map_err(Fallback::after_write)?;
+    let context = vec![(Y::Str("type".into()), Y::Str("FilesController".into()))];
+    api::error_report::capture_with_context(&req.ctx, &parts, "FilesController", &error.message, context, vec![], None)
+        .await.map_err(Fallback::after_write)?;
+    Ok(res)
 }
 
 /// `files#show` downloading a deleted file ([`show_html::deleted_file_as`]).
@@ -5641,7 +5693,6 @@ async fn file_download_action(
     fullpath: String,
     file_path: Option<String>,
 ) -> Outcome {
-    let safe_domain::SfCheck::Ignore { fallback_url: sf_fallback_url } = safe_domain::check_sf_verifier(&call)?;
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
 
@@ -5828,6 +5879,14 @@ async fn file_download_action(
         }
     };
 
+    let grant = safe_domain::grant(&call, att.id).await?;
+    if let Some(url) = &grant.redirect {
+        let mut res = crate::redirect::found(url);
+        if let Some(cookie) = grant.cookie {
+            res.headers_mut().append(header::SET_COOKIE, cookie);
+        }
+        return Ok(res);
+    }
     if att.file_state.as_deref() == Some("deleted") {
         // `@attachment.deleted? && !jwt_resource_match(@attachment)`
         use show_html::DeletedIn;
@@ -5852,14 +5911,7 @@ async fn file_download_action(
     let viewer = viewer_id(&call);
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
-    let mut perm = FilePerm::load(
-        &call,
-        FilesScope {
-            attachments: vec![att.id],
-            ..FilesScope::default()
-        },
-    )
-    .await?;
+    let mut perm = grant.permissions(&call, att.id).await?;
     let files_domain = perm
         .facts
         .accounts
@@ -5867,11 +5919,11 @@ async fn file_download_action(
         .and_then(|a| a.settings.str("files_domain"))
         .map(str::to_string);
 
-    let can_read = check_attachment_access(
+    let can_read = grant.read || check_attachment_access(
         pool,
         &mut perm,
         &att,
-        viewer,
+        viewer.or(grant.user),
         call.params.get("verifier"),
         call.params.get("location"),
         "read",
@@ -5882,11 +5934,11 @@ async fn file_download_action(
     if !can_read {
         return Ok(unauthorized_page_marker(ctx_spec_parsed));
     }
-    let can_download = check_attachment_access(
+    let can_download = grant.download || check_attachment_access(
         pool,
         &mut perm,
         &att,
-        viewer,
+        viewer.or(grant.user),
         call.params.get("verifier"),
         call.params.get("location"),
         "download",
@@ -5946,10 +5998,12 @@ async fn file_download_action(
         && att.context_type.as_deref() == Some("Course");
     // `render_or_redirect_to_stored_file`: build the response before any DB write
     // so no fallback can follow `asset_user_accesses` logging.
-    let res = if let Some(host) = safe_domain::safer_domain(&call, files_domain.as_deref())? {
-        if att.media_entry_id.is_some() {
-            return Err(Fallback("safer files domain redirect"));
-        }
+    let manifest = if !inline {
+        kaltura::manifest_download(&call, &store, &att).await?
+    } else { None };
+    let mut res = if let Some(url) = manifest {
+        crate::redirect::found(&url)
+    } else if let Some(host) = safe_domain::safer_domain(&call, files_domain.as_deref())? {
         let relative = match (att.context_type.as_deref(), att.context_id, ctx_kind) {
             (Some("Course"), Some(id), Some("Course")) => Some(("courses", id)),
             (Some("Group"), Some(id), Some("Group")) => Some(("groups", id)),
@@ -5991,9 +6045,9 @@ async fn file_download_action(
             &call,
             &att,
             instfs_uuid,
-            !inline,
+            safe_domain::InstFsRequest::File { download: !inline },
             &fullpath,
-            sf_fallback_url.as_deref(),
+            Some(&grant),
         )
         .await?;
         let mut res = crate::redirect::found(&url);
@@ -6006,16 +6060,30 @@ async fn file_download_action(
         h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
         res
     } else {
-        file_store::send_local_file(pool, &store, &att, inline, now).await?
+        file_store::send_file_with_rescue(pool, &store, &att, inline, now, |_, message| {
+            let mut res = Response::new(Body::empty());
+            res.extensions_mut().insert(MissingDownload { ctx: ctx_spec_parsed, attachment: att.id, log_course_access, message });
+            Ok(res)
+        }).await?
     };
 
-    show_html::ensure_media_object(&call.ctx, &att).await.map_err(Fallback::after_write)?;
-    if log_course_access {
-        show_html::log_course_attachment_access(&call.ctx, &att)
-            .await
-            .map_err(Fallback::after_write)?;
+    // The rescue page can still fail to load. Finish its writes there,
+    // after rendering, so a retry cannot log access or enqueue work twice.
+    if res.extensions().get::<MissingDownload>().is_none() {
+        finish_download(&call.ctx, &att, log_course_access).await.map_err(Fallback::after_write)?;
+    }
+    if let Some(cookie) = grant.cookie {
+        res.headers_mut().append(header::SET_COOKIE, cookie);
     }
     Ok(res)
+}
+
+async fn finish_download(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow, log_access: bool) -> Result<(), Fallback> {
+    show_html::ensure_media_object(ctx, att).await.map_err(Fallback::after_write)?;
+    if log_access {
+        show_html::log_course_attachment_access(ctx, att).await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
 }
 
 async fn course_file_preview(
@@ -6138,9 +6206,6 @@ async fn preview_checks<'a>(
             PreviewLock::Item(lock)
         };
         return Ok(Err(Preview::Locked { att, rctx, msg }));
-    }
-    if att.instfs_uuid.is_some() {
-        return Err(Fallback("file_preview instfs"));
     }
     Ok(Ok((att, rctx, user_id, perm)))
 }
@@ -6491,11 +6556,12 @@ async fn file_preview_action(call: &Call, kind: &'static str, raw_cid: &str, raw
         // `@accessed_asset = nil`: no access log
         return Ok(Preview::NoPreview { att, rctx });
     };
-    // `file_previews/img_preview` (`layout: false`); `instfs_hosted?` is false here
+    // `file_previews/img_preview` (`layout: false`)
     let img_html = ct.starts_with("image/").then(|| {
         format!(
-            "\n<body style=\"height: 100vh; margin:0; padding: 0;\">\n  <img src=\"{}?instfs=false\" alt=\"{}\" style=\"margin: 0; padding:0; max-width: 100%; max-height: 100%; position: absolute; top: 50%; left: 50%; -webkit-transform: translate(-50%, -50%); transform: translate(-50%, -50%);\">\n</body>\n",
+            "\n<body style=\"height: 100vh; margin:0; padding: 0;\">\n  <img src=\"{}?instfs={}\" alt=\"{}\" style=\"margin: 0; padding:0; max-width: 100%; max-height: 100%; position: absolute; top: 50%; left: 50%; -webkit-transform: translate(-50%, -50%); transform: translate(-50%, -50%);\">\n</body>\n",
             location.strip_prefix(call.origin.as_str()).unwrap_or(&location),
+            att.instfs_uuid.is_some(),
             crate::redirect::html_escape(att.display_name.as_deref().unwrap_or("")),
         )
     });

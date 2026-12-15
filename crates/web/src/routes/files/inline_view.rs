@@ -6,11 +6,10 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, header, request::Parts};
 use axum::response::Response;
 use canvas_db::files_store as fdb;
-use canvas_policy::files_facts::FilesScope;
 use canvas_policy::ids::AccountId;
 use serde_json::json;
 
-use super::{FilePerm, check_attachment_access, show_html, show_json, viewer_id};
+use super::{check_attachment_access, show_html, show_json, viewer_id};
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
 use crate::page::{Req, error_pages::ErrorAt};
@@ -94,7 +93,6 @@ async fn action(
             .to_owned();
         return super::file_download_action(call, route, Some(fid), path, None).await;
     }
-    super::safe_domain::check_sf_verifier(&call)?;
     let viewer = viewer_id(&call);
     let pool = call.ctx.app.db.default_pool();
     let context = match route {
@@ -144,21 +142,15 @@ async fn action(
         let mut req = Req::from_parts(call.ctx, parts);
         return show_html::deleted_file(&mut req, &parts.headers, deleted_in, &att).await;
     }
-    let mut perm = FilePerm::load(
-        &call,
-        FilesScope {
-            attachments: vec![att.id],
-            ..Default::default()
-        },
-    )
-    .await?;
     let now = call.ctx.clock.now_naive();
     let root = AccountId(call.ctx.domain_root_account.id);
-    if !check_attachment_access(
+    let grant = super::safe_domain::grant(&call, att.id).await?;
+    let mut perm = grant.permissions(&call, att.id).await?;
+    if !grant.read && !check_attachment_access(
         pool,
         &mut perm,
         &att,
-        viewer,
+        viewer.or(grant.user),
         call.params.get("verifier"),
         call.params.get("location"),
         "read",
