@@ -38,11 +38,22 @@ pub fn html_to_text(html: &str) -> Result<String, Unsupported> {
     }
     let dom = Dom::parse_bounded(html)?;
     check(&dom, dom.body, false)?;
+    Ok(render(&dom))
+}
+
+/// Calendar feeds also accept tables, forms and foreign markup. Walk the
+/// parsed fragment with the same HTML4 block and whitespace rules.
+pub fn calendar_text(html: &str) -> Result<String, Unsupported> {
+    let dom = Dom::parse_bounded(&format!("<body>{html}"))?;
+    Ok(render(&dom))
+}
+
+fn render(dom: &Dom) -> String {
     let mut text = String::new();
     for &kid in &dom.node(dom.body).children {
-        text.push_str(&node_text(&dom, kid, false));
+        text.push_str(&node_text(dom, kid, false));
     }
-    Ok(normalize(&text))
+    normalize(&text)
 }
 
 fn check(dom: &Dom, id: Id, in_inline_or_p: bool) -> Result<(), Unsupported> {

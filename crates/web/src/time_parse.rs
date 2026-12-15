@@ -156,7 +156,7 @@ pub fn known_zone(name: &str) -> Option<CalTz> {
     if name.is_empty() {
         return None;
     }
-    CalTz::resolve(Some(name)).ok()
+    CalTz::try_resolve(name)
 }
 
 /// Whether `ActiveSupport::TimeZone[name]` finds a zone: a Rails name, or

@@ -48,9 +48,9 @@ pub(crate) struct EventRenderData {
     /// Whether `Account.site_admin.feature_enabled?(:observer_appointment_groups)`.
     pub observer_ag_flag: bool,
     /// Shared serializer rows (loaded when `include` needs `user_json` / `participants`).
-    pub ser_rows: Option<Rows>,
+    pub ser_rows: Box<Rows>,
     /// Shared group serializer rows (loaded when `include` needs `group_json` / `participants`).
-    pub group_rows: Option<GroupRows>,
+    pub group_rows: Box<GroupRows>,
     /// Per `(ag_id, user_id)`: context codes in common with that event user for `common_ag_context_codes`.
     pub ag_event_user_codes: HashMap<(i64, i64), Vec<String>>,
     /// Current request timestamp for `group_json`.
@@ -58,8 +58,8 @@ pub(crate) struct EventRenderData {
     /// Pre-rewritten `api_user_content` descriptions keyed by `calendar_event.id`.
     pub rewritten_descriptions: HashMap<i64, Result<String, Fallback>>,
     /// `api_conference_json` per web conference id, when `include` asked for
-    /// `web_conference` (`None`: not loaded).
-    pub conferences: Option<HashMap<i64, Value>>,
+    /// `web_conference`.
+    pub conferences: HashMap<i64, Value>,
     /// First `Course` ID in Postgres heap order for multi-context `effective_context_code`
     /// strings, matching `ActiveRecord::Base.find_all_by_asset_string(ecc).first`.
     pub effective_course_first: HashMap<String, i64>,
@@ -328,10 +328,7 @@ pub(crate) fn calendar_event_json(
     if opts.includes.iter().any(|i| i == "participants") {
         match event.context_type.as_str() {
             "User" => {
-                let ser_rows = data
-                    .ser_rows
-                    .as_ref()
-                    .ok_or(Fallback("participants user_json rows"))?;
+                let ser_rows = data.ser_rows.as_ref();
                 let v = View {
                     p,
                     rows: ser_rows,
@@ -382,14 +379,8 @@ pub(crate) fn calendar_event_json(
                 h.insert("user".into(), Value::Object(uj));
             }
             "Group" => {
-                let ser_rows = data
-                    .ser_rows
-                    .as_ref()
-                    .ok_or(Fallback("participants group_json rows"))?;
-                let gr = data
-                    .group_rows
-                    .as_ref()
-                    .ok_or(Fallback("participants group_json rows"))?;
+                let ser_rows = data.ser_rows.as_ref();
+                let gr = data.group_rows.as_ref();
                 let v = View {
                     p,
                     rows: ser_rows,
@@ -570,29 +561,38 @@ pub(crate) fn calendar_event_json(
     }
 
     if let Some(wid) = event.web_conference_id.filter(|_| opts.includes.iter().any(|i| i == "web_conference")) {
-        let confs = data.conferences.as_ref().ok_or(Fallback("web_conference serializer"))?;
         // a disabled plugin's conference isn't rendered
-        if let Some(conf) = confs.get(&wid) {
-            let cid = conf["context_id"].as_i64().ok_or(Fallback("web_conference serializer"))?;
+        if let Some(conf) = data.conferences.get(&wid)
+            && let Some(cid) = conf["context_id"].as_i64()
+        {
             let participant = viewer.is_some_and(|v| conf["users"].as_array().is_some_and(|a| a.contains(&json!(v))));
             let allowed = match conf["context_type"].as_str() {
-                Some("Course") => {
-                    let c = p.facts.courses.get(&CourseId(cid)).ok_or(Fallback("web_conference serializer context facts"))?;
+                Some("Course") => p.facts.courses.get(&CourseId(cid)).is_some_and(|c| {
                     let manages = viewer.is_some()
                         && p.grants(c, viewer_uid, "create_conferences")
                         && ["manage_course_content_add", "manage_course_content_delete", "manage_course_content_edit"]
                             .iter()
                             .any(|r| p.grants(c, viewer_uid, r));
                     (participant && p.grants(c, viewer_uid, "read")) || manages
-                }
-                Some("Group") => {
-                    let g = p.facts.group_facts.groups.get(&cid).ok_or(Fallback("web_conference serializer context facts"))?;
+                }),
+                Some("Group") => p.facts.group_facts.groups.get(&cid).is_some_and(|g| {
                     let manages = viewer.is_some()
                         && p.grants(g, viewer_uid, "create_conferences")
                         && ["manage_course_content_add", "manage_course_content_delete", "manage_course_content_edit"]
                             .iter()
                             .any(|r| p.grants(g, viewer_uid, r));
                     (participant && p.grants(g, viewer_uid, "read")) || manages
+                }),
+                Some("Account") => {
+                    if let Some(account) = p.facts.accounts.get(&AccountId(cid))
+                        && ((participant && p.grants(account, viewer_uid, "read"))
+                            || (p.grants(account, viewer_uid, "create_conferences")
+                                && ["manage_course_content_add", "manage_course_content_delete", "manage_course_content_edit"]
+                                    .iter().any(|r| p.grants(account, viewer_uid, r))))
+                    {
+                        return Err(Fallback::raised("NoMethodError", "undefined method 'account_conference_url' for an instance of CalendarEventsApiController".into()));
+                    }
+                    false
                 }
                 _ => false,
             };

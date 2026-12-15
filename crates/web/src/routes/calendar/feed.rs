@@ -747,7 +747,8 @@ async fn item_ics(
         } else {
             desc.to_string()
         };
-        let mut text = canvas_a11y::html_text::html_to_text(&html).map_err(|e| Fallback(e.0))?;
+        let mut text = canvas_a11y::html_text::calendar_text(&html)
+            .map_err(|_| Fallback::raised("SystemStackError", "stack level too deep".into()))?;
         // Nokogiri strips control bytes from the parsed text, but the
         // X-ALT-DESC field retains the original HTML.
         text.retain(|c| c >= ' ' || matches!(c, '\t' | '\n' | '\r'));

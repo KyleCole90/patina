@@ -673,7 +673,7 @@ pub(crate) async fn show_assignment_event(
     let Some(stub) = cdb::calendar_assignment_by_id(pool, aid).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if stub.workflow_state == "deleted" {
+    if stub.parent_assignment_id.is_some() {
         return Ok(call.error(ApiError::NotFound));
     }
 

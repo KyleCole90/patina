@@ -2722,7 +2722,7 @@ async fn update_action_as(
     let pool = call.ctx.app.db.default_pool();
     let cmeta = store::course_write_meta(pool, course.id).await?;
 
-    let Some(existing) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+    let Some(existing) = store::assignment_meta(pool, course.id, asg_id, entry == UpdateEntry::Calendar).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -2847,13 +2847,19 @@ async fn update_action_as(
         _ => None,
     };
     // a checkpointed parent from the API: only its topic and checkpoints, unsynced
-    let rest_checkpointed = matches!(caller, UpdateCaller::Rest) && existing.has_sub_assignments;
+    let rest_checkpointed = matches!(caller, UpdateCaller::Rest) && existing.has_sub_assignments
+        && (entry != UpdateEntry::Calendar || linked.is_some());
     if rest_checkpointed && !matches!(linked, Some(super::submittable::Linked::Topic(_))) {
         return Err(Fallback("assignment update complex existing assignment"));
     }
     let other_submittables = match (caller, &linked) {
         (UpdateCaller::Rest, Some(l)) => l.has_other_links(pool, asg_id, rest_checkpointed).await?,
         // the tool tag is checked with the external tool attributes below
+        // A due-date edit may target a parent with checkpoints even
+        // when there is no associated discussion topic.
+        (UpdateCaller::Rest, None) if entry == UpdateEntry::Calendar && existing.has_sub_assignments => {
+            store::assignment_has_submittables_besides(pool, asg_id, 0, true).await?
+        }
         (UpdateCaller::Rest, None) => store::assignment_has_submittables(pool, asg_id).await?,
         (UpdateCaller::Topic { topic_id, checkpointed, .. }, _) => {
             store::assignment_has_submittables_besides(pool, asg_id, topic_id, checkpointed).await?
@@ -4011,7 +4017,8 @@ async fn update_action_as(
             && moderation.is_none()
             && tool_tag_write.is_none()
             && !points_resave
-            && !existing.has_sub_assignments
+            // Calendar updates the parent due date without saving its checkpoints.
+            && (!existing.has_sub_assignments || entry == UpdateEntry::Calendar)
             && !existing.peer_reviews
             && !new_peer_reviews
             && !existing.only_visible_to_overrides

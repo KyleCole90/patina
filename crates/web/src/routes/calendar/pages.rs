@@ -1395,23 +1395,40 @@ async fn edit_title(
     }
 }
 
-/// True when `web_conference` query/body param carries non-empty conference params.
-fn has_nonempty_form_web_conference(params: &crate::api::Params) -> bool {
-    match params.value("web_conference") {
-        None | Some(crate::api::Param::Null) => false,
-        Some(crate::api::Param::Str(s)) if s.trim().is_empty() => false,
-        Some(crate::api::Param::Hash(h)) => h.iter().any(|(_, v)| match v {
-            crate::api::Param::Null => false,
-            crate::api::Param::Str(s) => !s.trim().is_empty(),
-            _ => true,
-        }),
-        Some(_) => true,
+/// New and edit permit a top-level conference, authorize it and discard
+/// the unsaved object. Its validation errors only matter on a save.
+async fn authorize_form_conference(
+    req: &Req,
+    context: crate::routes::groups_collab::conf_writes::EventCtx,
+    title: Result<Option<String>, Refused>,
+    edit: bool,
+) -> Result<Result<Option<String>, Refused>, Fallback> {
+    use crate::routes::groups_collab::conf_writes as cw;
+    if !req.params.has("web_conference") || matches!(title, Err(Refused::NotFound)) {
+        return Ok(title);
+    }
+    let call = crate::api::Call {
+        ctx: req.ctx.clone(),
+        params: req.params.clone(),
+        origin: req.base_url(),
+        enc: crate::api::Encoding::default(),
+    };
+    let key = "web_conference";
+    // #new builds the conference before checking the event's :create.
+    if !edit && title.is_err() {
+        cw::event_conference_pre_auth(&call, context, key, false, false).await?;
+        return Ok(title);
+    }
+    let result = cw::prepare_event_conference(&call, context, key, None, None, None, None).await;
+    match result {
+        Ok(cw::EventConference::Respond(_)) => Ok(Err(Refused::Unauthorized)),
+        Err(e) if e.0 == Fallback::NOT_FOUND.0 => Ok(Err(Refused::NotFound)),
+        Err(e) => Err(e),
+        Ok(_) => Ok(title),
     }
 }
 
-/// `calendar_events#new` and `#edit` (both render `new.html.erb`) for a
-/// course or user context. Other contexts, conferences and unauthorized users go
-/// to Rails.
+/// `calendar_events#new` and `#edit` both render `new.html.erb`.
 pub(super) async fn calendar_event_form_page(
     mut req: Req,
     headers: HeaderMap,
@@ -1423,9 +1440,7 @@ pub(super) async fn calendar_event_form_page(
         Some(raw) if edit => Some(parse_id(raw)?),
         _ => None,
     };
-    if has_nonempty_form_web_conference(&req.params) {
-        return Err(Fallback("calendar_events form web_conference"));
-    }
+    use crate::routes::groups_collab::conf_writes::EventCtx;
     let return_to = req.params.get("return_to")
         .and_then(|raw| calendar_return_to(raw, &req.base_url()));
     // CalendarEventsController has no K5Mode: a K-5 user gets the classic
@@ -1497,6 +1512,7 @@ pub(super) async fn calendar_event_form_page(
             None => Ok(invalid.map_or_else(|| req.params.get("title").map(str::to_string), |ev| ev.title.clone())),
             Some(id) => edit_title(&req, &shell, id).await?,
         };
+        let title = authorize_form_conference(&req, EventCtx::User, title, edit).await?;
         let mut env = Map::new();
         page::rce::insert_rce_js_env(
             &mut env,
@@ -1632,6 +1648,7 @@ pub(super) async fn calendar_event_form_page(
             None => Ok(invalid.map_or_else(|| req.params.get("title").map(str::to_string), |ev| ev.title.clone())),
             Some(id) => edit_title(&req, &shell, id).await?,
         };
+        let title = authorize_form_conference(&req, EventCtx::Group(gid), title, edit).await?;
         let account_chain = canvas_db::page_env_store::account_chain_settings(pool, ctx.account_id).await?;
         let mut env = Map::new();
         page::rce::insert_rce_js_env(
@@ -1717,6 +1734,7 @@ pub(super) async fn calendar_event_form_page(
             None => Ok(invalid.map_or_else(|| req.params.get("title").map(str::to_string), |ev| ev.title.clone())),
             Some(id) => edit_title(&req, &shell, id).await?,
         };
+        let title = authorize_form_conference(&req, EventCtx::Other("Account"), title, edit).await?;
         let account_chain = canvas_db::page_env_store::account_chain_settings(pool, aid).await?;
         let k5_account = Settings::parse(
             account_chain
@@ -1820,6 +1838,7 @@ pub(super) async fn calendar_event_form_page(
         // reads the URL's course.
         Some(id) => edit_title(&req, &shell, id).await?,
     };
+    let title = authorize_form_conference(&req, EventCtx::Course(cid), title, edit).await?;
     let account_chain = canvas_db::page_env_store::account_chain_settings(pool, ctx.course.account_id).await?;
     let mut env = Map::new();
     page::rce::insert_rce_js_env(

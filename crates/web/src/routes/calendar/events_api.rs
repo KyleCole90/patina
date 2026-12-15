@@ -248,15 +248,6 @@ pub(crate) async fn load_render_data<'a>(
         now: call.ctx.clock.now_naive(),
         ..EventRenderData::default()
     };
-    if includes.iter().any(|i| i == "web_conference") {
-        let ids: Vec<i64> = events.iter().filter_map(|e| e.web_conference_id).collect();
-        data.conferences = Some(if ids.is_empty() {
-            HashMap::new()
-        } else {
-            crate::routes::groups_collab::collab_conf::calendar_event_conferences_json(call, &ids).await?
-        });
-    }
-
     // 1. Load parent events and child events for all top-level events
     let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
     let parent_ids: Vec<i64> = events
@@ -349,6 +340,22 @@ pub(crate) async fn load_render_data<'a>(
         }
         ContextRef::AppointmentGroup(_) => {}
     };
+
+    // A moved event can still reference the original conference context.
+    // Load that context for the conference's own read policy.
+    if includes.iter().any(|i| i == "web_conference") {
+        let ids: Vec<i64> = all_events.iter().filter_map(|e| e.web_conference_id).collect();
+        if !ids.is_empty() {
+            data.conferences = crate::routes::groups_collab::collab_conf::calendar_event_conferences_json(call, &ids).await?;
+            for conf in data.conferences.values() {
+                if let (Some(kind), Some(id)) = (conf["context_type"].as_str(), conf["context_id"].as_i64())
+                    && let Some(ctx) = ContextRef::from_type_id(kind, id)
+                {
+                    add_ctx(ctx);
+                }
+            }
+        }
+    }
 
     for e in &all_events {
         if let Some(ctx) = ContextRef::from_type_id(&e.context_type, e.context_id) {
@@ -455,17 +462,18 @@ pub(crate) async fn load_render_data<'a>(
                 context_course: ser_course,
                 ..GroupNeed::default()
             };
-            data.group_rows = Some(GroupRows::load(pool, &gneed).await?);
+            data.group_rows = Box::new(GroupRows::load(pool, &gneed).await?);
         }
 
-        if !ser_user_ids.is_empty() || data.group_rows.is_some() {
+        if !ser_user_ids.is_empty() || !ser_group_ids.is_empty() {
             let mut need = Need {
                 course: ser_course,
                 users: ser_user_ids.clone(),
                 course_json: ag_course_ids.clone(),
                 ..Need::default()
             };
-            if let Some(ref gr) = data.group_rows {
+            if !ser_group_ids.is_empty() {
+                let gr = &data.group_rows;
                 let g_ser = gr.serializer_need(ser_course);
                 need.users.extend(g_ser.users);
                 need.enrollments.extend(g_ser.enrollments);
@@ -477,7 +485,7 @@ pub(crate) async fn load_render_data<'a>(
                 }
             }
             data.ser_rows =
-                Some(Rows::load(pool, &need, call.ctx.domain_root_account.id).await?);
+                Box::new(Rows::load(pool, &need, call.ctx.domain_root_account.id).await?);
         }
     }
 
@@ -490,7 +498,8 @@ pub(crate) async fn load_render_data<'a>(
         groups: group_ids.into_iter().collect(),
         ..GroupScope::default()
     };
-    if let Some(gr) = &data.group_rows {
+    if !ser_group_ids.is_empty() {
+        let gr = &data.group_rows;
         let gscope = gr.policy_scope(viewer, call.ctx.domain_root_account.id);
         scope.users.extend(gscope.users);
         scope.accounts.extend(gscope.accounts);
@@ -499,7 +508,8 @@ pub(crate) async fn load_render_data<'a>(
         scope.enrollments.extend(gscope.enrollments);
         scope.course_sections.extend(gscope.course_sections);
     }
-    if let Some(sr) = &data.ser_rows {
+    if !ser_user_ids.is_empty() || !ser_group_ids.is_empty() {
+        let sr = &data.ser_rows;
         let ser_scope = sr.policy_scope(viewer, call.ctx.domain_root_account.id);
         scope.users.extend(ser_scope.users);
         scope.accounts.extend(ser_scope.accounts);
@@ -1351,6 +1361,13 @@ struct ConfSync {
 }
 
 impl ConfSync {
+    fn patch_json(&self, body: &mut Value) {
+        crate::routes::groups_collab::conf_writes::patch_event_conference_json(
+            body, self.built, self.before.as_deref().unwrap_or_default(), self.moved_to, self.users.as_deref(),
+        );
+    }
+
+
     /// A new event's sync: its title and start count as changed.
     async fn sync(&mut self, call: &Call, row: &CalendarEventRow) -> Result<(), Fallback> {
         let title = row.title.clone().unwrap_or_default();
@@ -2076,11 +2093,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     // `find_or_initialize_conference`, which drops it (no `merge`): no series
     // event gets one
     let conf_ctx = conf_ctx.filter(|_| rrule_param.is_none());
-    if conf_ctx.is_some() && dup_count > 0 {
-        // each duplicate finds or builds its own conference, with
-        // `user_settings` replaced by its `scheduled_date`
-        return Err(Fallback("web_conference duplicates"));
-    }
     let conference = match conf_ctx {
         Some(ec) => {
             use crate::routes::groups_collab::conf_writes::{self as cw, EventConference};
@@ -2126,7 +2138,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let context_code = ctx.asset_string();
     let mut created: Vec<CalendarEventRow>;
-    let mut conf_sync: Option<ConfSync> = None;
+    let mut conference_syncs = Vec::new();
 
     if let Some(ref rr_str) = rrule_param {
         // `create_event_series`: expand RRULE in `edited_tz` (which matches
@@ -2238,20 +2250,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         }
     } else {
         // write-safety-reset: the series branch above is the other arm
-        // the event's save autosaves the conference (`belongs_to ..., autosave:
-        // true` saves it before the event row); a series has none
-        if let Some(plan) = &conference {
-            let id = crate::routes::groups_collab::conf_writes::save_event_conference(&call, plan).await?;
-            conf_sync = Some(ConfSync {
-                id,
-                loaded: plan.loaded(),
-                moved_to: plan.moved_to(),
-                users: Some(Vec::new()),
-                synced: false,
-                built: plan.is_new(),
-                before: None,
-            });
-        }
         let dup_interval = call
             .params
             .get("calendar_event[duplicate][interval]")
@@ -2332,6 +2330,19 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             let (start_at, end_at, all_day, all_day_date) =
                 apply_date_defaults(s0, e0, explicit_all_day, true, &edited_tz);
 
+            let mut conf_sync = None;
+            if let Some(plan) = &conference {
+                let id = crate::routes::groups_collab::conf_writes::save_event_conference_at(&call, plan, (dup_count > 0).then_some(start_at)).await.map_err(Fallback::after_write)?;
+                conf_sync = Some(ConfSync {
+                    id,
+                    loaded: plan.loaded(),
+                    moved_to: plan.moved_to(),
+                    users: Some(Vec::new()),
+                    synced: false,
+                    built: plan.is_new(),
+                    before: None,
+                });
+            }
             let mut row = cdb::insert_calendar_event(
                 pool,
                 &NewCalendarEvent {
@@ -2372,8 +2383,16 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     cs.sync(&call, &row).await?;
                 }
             }
-            // `broadcast_notifications` runs in the event's after_save
-            if let Some(b) = &new_event {
+            // A preceding copy may have created the recipients' default
+            // notification policies. Use their persisted IDs for later copies.
+            let refreshed;
+            let broadcast = if i > 0 && new_event.is_some() {
+                refreshed = plan_new_event_created(&call, ctx, viewer_id).await.map_err(Fallback::after_write)?;
+                &refreshed
+            } else {
+                &new_event
+            };
+            if let Some(b) = broadcast {
                 b.send(&call, &row, now).await.map_err(Fallback::after_write)?;
             }
             associations.apply(&crate::user_content::Req::from(&call), row.id).await?;
@@ -2413,13 +2432,15 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 }
                 child_callbacks.apply(&call, &inserted_children, &[]).await?;
             }
+            if let Some(sync) = conf_sync {
+                conference_syncs.push(sync);
+            }
             created.push(row);
         }
     }
     cdb::touch_context(pool, ctx.context_type(), ctx.id(), now).await?;
 
     let original = created.remove(0);
-    let conference_patch = conf_sync.map(|cs| (cs.built, cs.before.unwrap_or_default(), cs.moved_to, cs.users));
     let includes = compute_includes(&call, Some(&["web_conference", "series_natural_language"]));
     let excludes = param_strings(&call.params, "excludes");
     let mut all_for_render = vec![original.clone()];
@@ -2447,8 +2468,9 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         })
         .await??;
     let mut body = body;
-    if let Some((built, before, moved_to, users)) = &conference_patch {
-        crate::routes::groups_collab::conf_writes::patch_event_conference_json(&mut body, *built, before, *moved_to, users.as_deref());
+    for (i, sync) in conference_syncs.iter().enumerate() {
+        let event = if i == 0 { &mut body } else { &mut body["duplicates"][i - 1]["calendar_event"] };
+        sync.patch_json(event);
     }
     Ok(call.enc.render(StatusCode::CREATED, body))
 }
@@ -2807,8 +2829,9 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         let Some(stub) = cdb::calendar_assignment_by_id(pool, aid).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
-        if stub.workflow_state == "deleted" || stub.parent_assignment_id.is_some() || stub.has_sub_assignments {
-            return Err(Fallback("assignment due_at update via calendar"));
+        // Assignment.find uses Assignment's STI scope, excluding SubAssignment.
+        if stub.parent_assignment_id.is_some() {
+            return Ok(call.error(ApiError::NotFound));
         }
         // render once first: falling back after the write would make Rails write again
         let preview = assignments_cal::show_assignment_event(&call, &raw_id, viewer_id, "update").await?;
@@ -2841,11 +2864,8 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             origin: call.origin.clone(),
         };
         let res = crate::routes::assignments::api_crud::update_for_calendar(sub, stub.context_id, aid).await?;
-        match res.status() {
-            StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED => return Ok(res),
-            // write-safety: a refused update wrote nothing
-            _ => return Err(Fallback("assignment due_at update via calendar error")),
+        if !res.status().is_success() {
+            return Ok(res);
         }
         return assignments_cal::show_assignment_event(&call, &raw_id, viewer_id, "read")
             .await
@@ -2864,12 +2884,6 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     // and an empty rrule) with every edit
     let conference_param = call.params.value("calendar_event[web_conference]").is_some()
         && (has_nonempty_web_conference(&call.params) || event.web_conference_id.is_some());
-    // `update_from_series` saves every event of the series
-    let series = event.series_uuid.is_some()
-        || call.params.get("calendar_event[rrule]").is_some_and(|r| !r.trim().is_empty());
-    if series && (conference_param || event.web_conference_id.is_some()) {
-        return Err(Fallback("web_conference series event update"));
-    }
     let orig_event = event.clone();
     let (orig_title, orig_start) = (event.title.clone(), event.start_at);
     let sanitized_desc: Option<Option<String>> = match call.params.value("calendar_event[description]") {
@@ -3129,6 +3143,12 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             remove_child_events,
             child_specs,
             data.child_events.get(&id).map(Vec::as_slice).unwrap_or_default(),
+            match &conference {
+                Some(EventConference::Plan(plan)) => Some(SeriesConference::Attach(plan)),
+                Some(EventConference::Detach) => Some(SeriesConference::Detach),
+                _ => None,
+            },
+            conference_errors.is_some(),
             sanitized_desc.as_ref(),
         )
         .await;
@@ -3360,7 +3380,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         .await??;
     let mut body = body;
     if let Some(cs) = &conf_sync {
-        cw::patch_event_conference_json(&mut body, cs.built, cs.before.as_deref().unwrap_or_default(), cs.moved_to, cs.users.as_deref());
+        cs.patch_json(&mut body);
     }
     Ok(call.json(body))
 }
@@ -3409,6 +3429,44 @@ fn apply_mutable_non_date_fields(
     }
 }
 
+/// Apply a single occurrence's autosave and after_save callbacks.
+#[derive(Clone, Copy)]
+enum SeriesConference<'a> {
+    Attach(&'a crate::routes::groups_collab::conf_writes::ConferencePlan),
+    Detach,
+}
+
+async fn sync_series_conference(
+    call: &Call,
+    old: &CalendarEventRow,
+    saved: &mut CalendarEventRow,
+    conference: Option<SeriesConference<'_>>,
+) -> Result<Option<ConfSync>, Fallback> {
+    use crate::routes::groups_collab::conf_writes as cw;
+    let (fk, loaded, built, moved_to) = match conference {
+        Some(SeriesConference::Attach(plan)) => (
+            Some(cw::save_event_conference(call, plan).await?), plan.loaded(), plan.is_new(), plan.moved_to(),
+        ),
+        Some(SeriesConference::Detach) => (None, None, false, None),
+        _ => match old.web_conference_id {
+            None => return Ok(None),
+            Some(id) => (Some(id), cw::attached_conference(call, id).await.map_err(Fallback::after_write)?.1, false, None),
+        },
+    };
+    if old.web_conference_id != fk {
+        cdb::set_calendar_event_web_conference(call.ctx.app.db.default_pool(), saved.id, fk).await?;
+        saved.web_conference_id = fk;
+    }
+    let Some(id) = fk else { return Ok(None) };
+    let mut sync = ConfSync {
+        id, loaded, moved_to, users: conference.is_some().then(Vec::new), synced: false, built, before: None,
+    };
+    let title = (saved.title != old.title).then(|| saved.title.as_deref().unwrap_or_default());
+    let start = (saved.start_at != old.start_at).then_some(saved.start_at);
+    sync.sync_changes(call, title, start).await?;
+    Ok(Some(sync))
+}
+
 /// `CalendarEventsApiController#update_from_series` & `change_to_series_event`.
 #[allow(clippy::too_many_arguments)]
 async fn update_series_event(
@@ -3424,6 +3482,8 @@ async fn update_series_event(
     remove_child_events: bool,
     child_specs: Option<Vec<ChildEventSpec>>,
     existing: &[CalendarEventRow],
+    conference: Option<SeriesConference<'_>>,
+    invalid_conference: bool,
     sanitized_desc: Option<&Option<String>>,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
@@ -3524,6 +3584,10 @@ async fn update_series_event(
                 json!({ "message": "You may not update a locked event" }),
             )));
         }
+        if invalid_conference {
+            return Err(Fallback::raised("NameError", "undefined local variable or method 'bad_request' for an instance of CalendarEventsApiController".into()));
+        }
+        let original = target_event.clone();
         let old_desc_target_event = target_event.description.clone();
         apply_mutable_non_date_fields(call, &mut target_event, sanitized_desc);
         let dates_changed = Some(eff_start) != target_event.start_at || Some(eff_end) != target_event.end_at;
@@ -3565,7 +3629,8 @@ async fn update_series_event(
         } else {
             None
         };
-        let updated = cdb::update_calendar_event_row(pool, &target_event, now).await?;
+        let mut updated = cdb::update_calendar_event_row(pool, &target_event, now).await?;
+        let sync = sync_series_conference(call, &original, &mut updated, conference).await.map_err(Fallback::after_write)?;
         sync_event_associations(call, updated.id, old_desc_target_event.as_deref(), &updated, false).await.map_err(Fallback::after_write)?;
         if !existing.is_empty() {
             cdb::sync_child_events_from_parent(pool, &updated).await.map_err(Fallback::after_write)?;
@@ -3594,6 +3659,10 @@ async fn update_series_event(
                 )
             })
             .await??;
+        let mut body = body;
+        if let Some(sync) = sync {
+            sync.patch_json(&mut body);
+        }
         return Ok(call.json(body));
     }
 
@@ -3727,6 +3796,7 @@ async fn update_series_event(
         events[0].series_head = Some(true);
     }
 
+    let mut syncs = HashMap::new();
     let mut updated_events: Vec<CalendarEventRow> = Vec::with_capacity(dtstart_list.len().max(1));
     if change_to_single_event {
         let mut single = target_event.clone();
@@ -3757,7 +3827,10 @@ async fn update_series_event(
         if single.context_type != "User" {
             single.user_id = Some(viewer_id);
         }
-        let saved = cdb::update_calendar_event_row(pool, &single, now).await?;
+        let mut saved = cdb::update_calendar_event_row(pool, &single, now).await?;
+        if let Some(sync) = sync_series_conference(call, &target_event, &mut saved, conference).await.map_err(Fallback::after_write)? {
+            syncs.insert(saved.id, sync);
+        }
         sync_event_associations(call, saved.id, old_desc_single.as_deref(), &saved, false).await.map_err(Fallback::after_write)?;
         for other in &events {
             if other.id != saved.id {
@@ -3801,7 +3874,13 @@ async fn update_series_event(
                 if ev.context_type != "User" {
                     ev.user_id = Some(viewer_id);
                 }
-                let saved = cdb::update_calendar_event_row(pool, &ev, now).await?;
+                let mut saved = cdb::update_calendar_event_row(pool, &ev, now).await?;
+                // set_series_params receives a WebConference object, not
+                // a hash. find_or_initialize_conference returns nil.
+                let replacement = call.params.has(CONF_KEY).then_some(SeriesConference::Detach);
+                if let Some(sync) = sync_series_conference(call, &events[i], &mut saved, replacement).await.map_err(Fallback::after_write)? {
+                    syncs.insert(saved.id, sync);
+                }
                 sync_event_associations(call, saved.id, old_desc_ev.as_deref(), &saved, false).await.map_err(Fallback::after_write)?;
                 updated_events.push(saved);
             } else {
@@ -3892,7 +3971,7 @@ async fn update_series_event(
     all_out.extend(updated_events);
     let (data, mut perm) =
         load_render_data(call, &all_out, &[], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
-    let rendered: Vec<Value> = perm
+    let mut rendered: Vec<Value> = perm
         .ask(|p| {
             all_out
                 .iter()
@@ -3914,6 +3993,11 @@ async fn update_series_event(
                 .collect::<Result<Vec<_>, Fallback>>()
         })
         .await??;
+    for (ev, body) in all_out.iter().zip(&mut rendered) {
+        if let Some(sync) = syncs.get(&ev.id) {
+            sync.patch_json(body);
+        }
+    }
     Ok(call.json(Value::Array(rendered)))
 }
 

@@ -32,19 +32,18 @@ impl CalTz {
 
     /// Resolve a Rails or IANA timezone name. `None`/empty/UTC/Etc/UTC -> UTC.
     pub fn resolve(name: Option<&str>) -> Result<Self, Fallback> {
-        let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(Self::utc());
-        };
-        if matches!(raw, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT") {
-            return Ok(Self::utc());
-        }
+        let Some(raw) = name else { return Ok(Self::utc()) };
+        Self::try_resolve(raw).ok_or_else(|| Fallback::raised("ArgumentError", format!("Invalid Timezone: {raw}")))
+    }
+
+    /// A lookup used as a predicate must not record a rescued exception.
+    pub(crate) fn try_resolve(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
         let iana = rails_to_iana(raw).unwrap_or(raw);
-        if matches!(iana, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT") {
-            return Ok(Self::utc());
+        if matches!(iana, "" | "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT") {
+            return Some(Self::utc());
         }
-        // Each caller outside the calendar reads an unknown name its own
-        // way in Rails; the calendar's own callers check `known_zone` first
-        Self::lookup(iana).ok_or(Fallback("unknown time zone"))
+        Self::lookup(iana)
     }
 
     /// The zone of an IANA name, or `None` (TZInfo has no such zone).

@@ -608,7 +608,7 @@ async fn create_action(
         now,
         uuid: &uuid,
         context_code: &context_code,
-        settings: &settings,
+        settings: settings_ruby(&settings),
         user_short_name: gdb::user_short_name(pool, me).await?,
         start_at,
         end_at,
@@ -995,7 +995,7 @@ struct StreamData<'a> {
     now: NaiveDateTime,
     uuid: &'a str,
     context_code: &'a str,
-    settings: &'a [(&'a str, Param)],
+    settings: RubyValue,
     user_short_name: Option<String>,
     /// The calendar event's dates a conference built through it starts with.
     start_at: Option<NaiveDateTime>,
@@ -1050,7 +1050,7 @@ impl StreamData<'_> {
             ("end_at", self.end_at.map_or(RubyValue::Nil, |t| twz(t, RubyValue::Alias(2), tz))),
             ("context_code", s(self.context_code)),
             ("type", s("WebConference")),
-            ("settings", settings_ruby(self.settings)),
+            ("settings", self.settings.clone()),
             ("recording_ready", RubyValue::Nil),
             ("root_account_id", RubyValue::Int(self.ctx.root_account_id)),
             ("users", RubyValue::Array(vec![])),
@@ -1471,7 +1471,11 @@ pub(crate) async fn attached_conference(call: &Call, conf_id: i64) -> Result<(Ev
         .await?
         .pop()
         .ok_or(Fallback::NOT_FOUND)?;
-    let ectx = EventCtx::of(&conf.context_type, conf.context_id).ok_or(Fallback("web_conference outside a course or group"))?;
+    // Account has user_ids but no participating_users_in_context. Rails
+    // raises inside the event transaction, so check before changing the row.
+    let ectx = EventCtx::of(&conf.context_type, conf.context_id).ok_or_else(|| {
+        Fallback::raised("NoMethodError", format!("undefined method 'participating_users_in_context' for an instance of {}", conf.context_type))
+    })?;
     Ok((ectx, plugin_of_kind(conf.kind.as_deref())))
 }
 
@@ -1666,10 +1670,25 @@ fn plugin_of_kind(kind: Option<&str>) -> Option<Plugin> {
 /// author, `touch_context`), or an assigned existing one's save when it
 /// changed. Returns its id.
 pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) -> Result<i64, Fallback> {
+    save_event_conference_at(call, plan, None).await
+}
+
+/// Each duplicate starts from the original nested params, replacing
+/// user_settings with the occurrence's scheduled_date.
+pub(crate) async fn save_event_conference_at(
+    call: &Call, plan: &ConferencePlan, duplicate: Option<Option<NaiveDateTime>>,
+) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call).expect("require_user");
     let tz = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
+    let scheduled = |date: Option<NaiveDateTime>| {
+        let zone = RubyValue::Object {
+                class: "ActiveSupport::TimeZone".into(),
+            ivars: vec![(RubyValue::Str("name".into()), RubyValue::Str(tz.iana.clone()))],
+        };
+        date.map_or(RubyValue::Nil, |t| twz(t, zone, &tz))
+    };
     let (ctx, _) = load_ctx(call, plan.ctx.kind(), &plan.ctx.id().to_string()).await?;
     match &plan.kind {
         PlanKind::New { plugin, title, description, start_at, end_at, user_settings, lti_settings, return_path } => {
@@ -1680,14 +1699,21 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
             let conference_type = plugin.conference_type();
             let path = return_path.clone().unwrap_or_else(|| ctx.path());
             let mut settings = initial_settings(format!("{}{path}", call.origin), *plugin, user_settings.as_ref());
-            // `lti_settings=` writes `settings` while the conference is built, before
-            // `default_return_url`
             if let Some(p) = lti_settings {
                 settings.insert(0, ("lti_settings", p.clone()));
             }
+            let settings = {
+                let mut value = settings_ruby(&settings);
+                if let (Some(date), RubyValue::Hash(entries)) = (duplicate, &mut value) {
+                    entries.retain(|(k, _)| matches!(k, RubyValue::Symbol(key) if key == "default_return_url" || key == "lti_settings"));
+                    merge_user_settings(entries, *plugin, Some(&[("scheduled_date".into(), scheduled(date))]));
+                }
+                value
+            };
+            let (start_at, end_at) = if duplicate.is_some() { (&None, &None) } else { (start_at, end_at) };
             let uuid = securish_uuid();
             let context_code = ctx.code();
-            let encoded = yaml::encode_ruby(&settings_ruby(&settings));
+            let encoded = yaml::encode_ruby(&settings);
             let mut tx = pool.begin().await?;
             let conf_id = gdb::insert_web_conference(
                 &mut tx,
@@ -1720,7 +1746,7 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
                 now,
                 uuid: &uuid,
                 context_code: &context_code,
-                settings: &settings,
+                settings,
                 user_short_name: gdb::user_short_name(pool, me).await?,
                 start_at: *start_at,
                 end_at: *end_at,
@@ -1732,7 +1758,7 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
         }
         // write-safety-reset: the insert above is the New arm
         PlanKind::Existing { id, assign, changed, loaded } => {
-            let Some(a) = assign.as_ref().filter(|_| *changed) else { return Ok(*id) };
+            let Some(a) = assign.as_ref().filter(|_| *changed || duplicate.is_some()) else { return Ok(*id) };
             let conf = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[*id])
                 .await?
                 .pop()
@@ -1752,6 +1778,7 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
             }
             // `merge_user_settings`: the given hash, else the loaded class's view
             let user: Vec<(String, RubyValue)> = match a.user_settings.as_ref() {
+                _ if duplicate.is_some() => vec![("scheduled_date".into(), scheduled(duplicate.flatten()))],
                 Some(u) => u.iter().map(|(k, v)| (k.clone(), crate::routes::migrations::param_to_ruby_value(v))).collect(),
                 None => loaded.map(|p| loaded_user_settings(&settings, p)).unwrap_or_default(),
             };
@@ -1764,7 +1791,9 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
                 gdb::set_web_conference_context_code(&mut tx, *id, &code).await?;
             }
             gdb::update_web_conference_fields(
-                &mut tx, *id, &title, description.as_deref(), a.start_at, a.end_at, &encoded,
+                &mut tx, *id, &title, description.as_deref(),
+                if duplicate.is_some() { conf.start_at } else { a.start_at },
+                if duplicate.is_some() { conf.end_at } else { a.end_at }, &encoded,
                 target.kind().type_name(), target.id(), now,
                 a.new_plugin.map(|p| (p.class_name(), p.conference_type())),
             )
