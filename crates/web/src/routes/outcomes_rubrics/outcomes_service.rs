@@ -98,6 +98,58 @@ impl Provision {
     }
 }
 
+/// OutcomesService::Service.start_outcome_alignment_service_clone.
+/// Only an exception makes the caller mark the assignment failed.
+/// Unexpected HTTP statuses are reported and return nil in Rails.
+pub(crate) async fn batch_clone(
+    call: &crate::api::Call,
+    root_id: i64,
+    source_id: i64,
+    target_id: i64,
+    new_context_id: i64,
+    original_context_id: i64,
+) -> Result<bool, Fallback> {
+    let Some(p) = Provision::for_account(call.ctx.app.db.default_pool(), root_id).await? else {
+        return Ok(true);
+    };
+    let Some(domain) = p.domain.as_deref().filter(|s| !s.trim().is_empty()) else { return Ok(true) };
+    if p.jwt_secret.as_deref().is_none_or(|s| s.trim().is_empty())
+        || p.consumer_key.as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Ok(true);
+    }
+    let payload = [
+        ("original_assignment_id".into(), json!(source_id)),
+        ("copied_assignment_id".into(), json!(target_id)),
+        ("new_context_id".into(), json!(new_context_id)),
+        ("original_context_id".into(), json!(original_context_id)),
+    ];
+    let jwt = p.jwt("outcome_alignment_sets.batch_clone", &payload, call.ctx.clock.now_naive())?;
+    let url = format!("{}://{domain}/api/alignment_sets/batch_clone", protocol());
+    let headers = [("Authorization", jwt.as_str()), ("Content-Type", "application/json")];
+    let body = Value::Object(payload.iter().cloned().collect()).to_string();
+    let result = crate::canvas_http::request_checked("POST", &url, &headers, body.as_bytes(), call.ctx.app.test_mode).await;
+    Ok(match result {
+        Err(_) => false,
+        Ok(r) if matches!(r.status, 200 | 202) => {
+            r.body.iter().all(u8::is_ascii_whitespace) || serde_json::from_slice::<Value>(&r.body).is_ok()
+        }
+        Ok(r) => {
+            use crate::api::error_report;
+            let fields = payload.into_iter().map(|(name, value)| (Y::Symbol(name), Y::Int(value.as_i64().unwrap()))).collect();
+            let data = error_report::capture_message_in_context(&call.ctx, vec![
+                (Y::Str("status_code".into()), Y::Str(r.status.to_string())),
+                (Y::Str("body".into()), Y::Str(String::from_utf8_lossy(&r.body).into_owned())),
+                (Y::Str("payload".into()), Y::Hash(fields)),
+            ]);
+            canvas_db::lti_reg_rows::report_missing_copy(
+                call.ctx.app.db.default_pool(), "Unexpected response from Outcomes Service batch clone alignment sets",
+                &error_report::unknown_email(), &data, call.ctx.clock.now_naive(),
+            ).await.map_err(Fallback::after_write)?;
+            true
+        }
+    })
+}
+
 /// A request param: `"1,2,3"` lists and scalars, in `params` order.
 pub(crate) type Params = Vec<(String, Value)>;
 

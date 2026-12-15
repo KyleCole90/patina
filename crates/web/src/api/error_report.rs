@@ -649,12 +649,29 @@ pub(crate) fn capture_message_data(parts: &Parts, extra: Vec<(Y, Y)>) -> String 
 
 fn capture_data(parts: &Parts, context: Vec<(Y, Y)>, extra: Vec<(Y, Y)>, exception: Option<&str>, meta: Option<String>) -> String {
     let rc = parts.extensions.get::<crate::request_context::RequestContext>();
+    capture_context_data(rc, log_session_id(&parts.headers), context, extra, exception, meta)
+}
+
+/// Model callbacks can report a message after the controller consumed the request.
+pub(crate) fn capture_message_in_context(ctx: &Ctx, extra: Vec<(Y, Y)>) -> String {
+    let rc = ctx.request_context.as_ref();
+    capture_context_data(rc, rc.and_then(|rc| rc.log_session_id()), vec![], extra, None, rc.map(|rc| rc.meta()))
+}
+
+fn capture_context_data(
+    rc: Option<&crate::request_context::RequestContext>,
+    session_id: Option<String>,
+    context: Vec<(Y, Y)>,
+    extra: Vec<(Y, Y)>,
+    exception: Option<&str>,
+    meta: Option<String>,
+) -> String {
     let s = |v: &str| Y::Str(v.into());
     let mut data = vec![(s("inst.team"), s("unknown"))];
     data.extend(context);
     data.extend([
         (s("request_id"), rc.map_or(Y::Nil, |rc| Y::Str(rc.id()))),
-        (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
+        (s("session_id"), session_id.map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), meta.map_or(Y::Nil, Y::Str)),
     ]);
     data.extend(extra);
