@@ -3080,6 +3080,17 @@ async fn course_user_services_page(mut req: Req, raw_course: String, headers: ax
     if !ctx.can("read_roster") {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     }
+    let rows = cdb::roster_services(req.ctx.app.db.default_pool(), cid).await?;
+    let page = ctx.page(roster_services_page(&req, &shell, &format!("/courses/{cid}"), rows).await?);
+    page::render(&req, &shell, page).await
+}
+
+pub(super) async fn roster_services_page(
+    req: &Req,
+    shell: &Shell,
+    prefix: &str,
+    rows: Vec<cdb::RosterService>,
+) -> Result<crate::page::Page, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     use crate::routes::users::profile_settings::{profile_services, service_icon, service_link, service_title};
     let l = shell.locale.as_str();
@@ -3087,7 +3098,6 @@ async fn course_user_services_page(mut req: Req, raw_course: String, headers: ax
     let allowed = shell.root.allowed_services.as_deref();
     let own = profile_services(&req.ctx, me, false, allowed).await?;
     let mut grouped = indexmap::IndexMap::<String, Vec<(i64, String, String)>>::new();
-    let rows = cdb::roster_services(pool, cid).await?;
     if !rows.is_empty() {
         let settings = crate::routes::users::profile_settings::ServiceSettings::load(&req.ctx, allowed).await?;
         for row in rows {
@@ -3142,8 +3152,7 @@ async fn course_user_services_page(mut req: Req, raw_course: String, headers: ax
         }
         list.push_str("</ul>\n");
     }
-    let page = ctx.page(super::extra_actions::services_page(l, &format!("/courses/{cid}"), &types, help, &list));
-    page::render(&req, &shell, page).await
+    Ok(super::extra_actions::services_page(l, prefix, &types, help, &list))
 }
 
 // ============================================================================

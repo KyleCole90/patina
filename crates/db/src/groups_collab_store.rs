@@ -4320,23 +4320,6 @@ pub async fn update_web_conference_fields(
     touch_context_table(conn, context_type, context_id, now).await
 }
 
-/// Whether `context#roster_user_services` on a group would list anything:
-/// the viewer's own services, or a member (`Group#users`) who shows theirs.
-pub async fn group_has_user_services(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.user_services us WHERE us.user_id = $2)
-             OR EXISTS (SELECT 1 FROM public.group_memberships gm
-                        JOIN public.users u ON u.id = gm.user_id
-                        JOIN public.user_services us ON us.user_id = u.id
-                        WHERE gm.group_id = $1 AND gm.workflow_state <> 'deleted'
-                          AND u.workflow_state <> 'deleted' AND u.show_user_services)",
-    )
-    .bind(group_id)
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// `Course#users_not_in_groups(category.groups.active).count`: users with a
 /// not-ended StudentEnrollment in the course and no accepted-or-invited
 /// membership in the category's active groups (`None`: a new category).

@@ -2534,6 +2534,11 @@ async fn enrollment_invitation_action(
 async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
+    if req.ctx.login.is_none() {
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+            .map(crate::routes::auth::login_redirect::halted_before_cache_buster);
+    }
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     // `get_context`: `api_find(Group.active, params[:group_id])`
@@ -2547,15 +2552,9 @@ async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum
         return Err(Fallback::unauthorized_at(ErrorAt::new("Group", gid, None)));
     }
 
-    if canvas_db::groups_collab_store::group_has_user_services(pool, gid, shell.user.id).await? {
-        return Err(Fallback("roster_user_services non-empty"));
-    }
-    let page = ctx.page(user_services_page_in(shell.locale.as_str(), &format!("/groups/{gid}")));
+    let rows = cdb::group_roster_services(pool, gid).await?;
+    let page = ctx.page(super::home_html::roster_services_page(&req, &shell, &format!("/groups/{gid}"), rows).await?);
     page::render(&req, &shell, page).await
-}
-
-pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
-    services_page(l, prefix, "", None, "")
 }
 
 pub(super) fn services_page(l: &str, prefix: &str, types: &str, help: Option<String>, list: &str) -> Page {

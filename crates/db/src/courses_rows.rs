@@ -2733,17 +2733,33 @@ pub struct RosterService {
 
 /// ContextController#roster_user_services orders opted-in users by sortable name.
 pub async fn roster_services(pool: &PgPool, course_id: i64) -> Result<Vec<RosterService>, sqlx::Error> {
-    sqlx::query_as(
+    visible_roster_services(pool, course_id, false).await
+}
+
+pub async fn group_roster_services(pool: &PgPool, group_id: i64) -> Result<Vec<RosterService>, sqlx::Error> {
+    visible_roster_services(pool, group_id, true).await
+}
+
+async fn visible_roster_services(pool: &PgPool, id: i64, group: bool) -> Result<Vec<RosterService>, sqlx::Error> {
+    let membership = if group {
+        "u.workflow_state <> 'deleted' AND EXISTS (
+             SELECT 1 FROM public.group_memberships m WHERE m.user_id = u.id
+               AND m.group_id = $1 AND m.workflow_state <> 'deleted'
+         )"
+    } else {
+        "EXISTS (
+             SELECT 1 FROM public.enrollments e WHERE e.user_id = u.id
+               AND e.course_id = $1 AND e.workflow_state <> 'deleted'
+         )"
+    };
+    sqlx::query_as(&format!(
         r#"SELECT u.id AS user_id, COALESCE(u.name, '') AS name,
                   s.id, s.service, s.type, s.service_user_id, s.service_user_url, s.service_user_name, s.visible
            FROM public.users u JOIN public.user_services s ON s.user_id = u.id
-           WHERE u.show_user_services AND EXISTS (
-             SELECT 1 FROM public.enrollments e WHERE e.user_id = u.id
-               AND e.course_id = $1 AND e.workflow_state <> 'deleted'
-           )
+           WHERE u.show_user_services AND {membership}
            ORDER BY u.sortable_name COLLATE "public"."und-u-kn-true", u.id, s.id"#,
-    )
-    .bind(course_id)
+    ))
+    .bind(id)
     .fetch_all(pool)
     .await
 }

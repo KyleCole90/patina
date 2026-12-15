@@ -171,6 +171,11 @@ def extra(s):
     return resets + [
         h("group services", f"/groups/{s['group']}/user_services", "teacher", write=True),
         h("group denied", f"/groups/{s['group']}/user_services", "outsider", write=True),
+        h("group anonymous", f"/groups/{s['group']}/user_services", None, write=True),
+        h("group restricted member", f"/groups/{s['group']}/user_services", "student", write=True),
+        h("course services", f"/courses/{s['sy']}/user_services", "teacher", write=True),
+        h("course services denied", f"/courses/{s['sy']}/user_services", "outsider", write=True),
+        h("course services anonymous", f"/courses/{s['sy']}/user_services", None, write=True),
         j("restricted offer", f"/api/v1/courses/{s['future']}", "admin", "PUT", {"course[event]": "offer"}),
     ]
 
