@@ -131,12 +131,7 @@ impl<'a> Client<'a> {
                 secret_access_key: s.clone(),
                 session_token: self.creds.session_token.clone(),
             }),
-            _ => {
-                let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-                let a = env("AWS_ACCESS_KEY_ID").or_else(|| env("AMAZON_ACCESS_KEY_ID"))?;
-                let s = env("AWS_SECRET_ACCESS_KEY").or_else(|| env("AMAZON_SECRET_ACCESS_KEY"))?;
-                Some(crate::aws_sigv4::Creds { access_key_id: a, secret_access_key: s, session_token: env("AWS_SESSION_TOKEN") })
-            }
+            _ => crate::aws_sigv4::Creds::from_env(),
         }
     }
 

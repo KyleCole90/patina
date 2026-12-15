@@ -12,6 +12,15 @@ pub(crate) struct Creds {
     pub session_token: Option<String>,
 }
 
+impl Creds {
+    pub(crate) fn from_env() -> Option<Self> {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let a = env("AWS_ACCESS_KEY_ID").or_else(|| env("AMAZON_ACCESS_KEY_ID"))?;
+        let s = env("AWS_SECRET_ACCESS_KEY").or_else(|| env("AMAZON_SECRET_ACCESS_KEY"))?;
+        Some(Self { access_key_id: a, secret_access_key: s, session_token: env("AWS_SESSION_TOKEN") })
+    }
+}
+
 /// The headers that sign a POST of `body` to `url` (path `/`, no query):
 /// `headers` (lowercase names) plus host, x-amz-date,
 /// x-amz-content-sha256, the session token and `authorization`.

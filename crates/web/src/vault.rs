@@ -86,6 +86,77 @@ struct Secret {
     lease: Option<i64>,
 }
 
+/// Vault::API::Auth#aws_iam signs GetCallerIdentity locally. The signed
+/// request goes to Vault, which sends it to STS after checking the role.
+fn iam_token(addr: &str) -> Result<String, Fallback> {
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::json;
+    const STS: &str = "https://sts.amazonaws.com";
+    const BODY: &str = "Action=GetCallerIdentity&Version=2011-06-15";
+    static TOKEN: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    let mut cache = TOKEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((until, token)) = cache.as_ref()
+        && Instant::now() < *until
+    {
+        return Ok(token.clone());
+    }
+    let role = std::env::var("VAULT_AWS_AUTH_ROLE").unwrap_or_default();
+    if role.trim().is_empty() {
+        return Err(Fallback::raised("Canvas::Vault::VaultAuthError", "VAULT_AWS_AUTH_ROLE required for IAM authentication".into()));
+    }
+    let creds = crate::aws_sigv4::Creds::from_env().ok_or_else(|| {
+        Fallback::raised("Aws::Sigv4::Errors::MissingCredentialsError", "unable to sign request without credentials set".into())
+    })?;
+    let mut headers = vec![
+        ("User-Agent", "VaultRuby/0.20.1 (+github.com/hashicorp/vault-ruby)"),
+        ("Content-Type", "application/x-www-form-urlencoded; charset=utf-8"),
+    ];
+    let server = std::env::var("VAULT_AWS_AUTH_HEADER_VALUE").unwrap_or_default();
+    if !server.trim().is_empty() {
+        headers.push(("X-Vault-AWS-IAM-Server-ID", &server));
+    }
+    let signature = crate::aws_sigv4::sign_post(&creds, "sts", "us-east-1", STS, &headers, BODY.as_bytes(), chrono::Utc::now());
+    let mut signed = serde_json::Map::new();
+    for (name, value) in headers {
+        signed.insert(name.into(), json!(value));
+    }
+    signed.insert("host".into(), json!("sts.amazonaws.com"));
+    for (name, value) in signature {
+        if !signed.keys().any(|k| k.eq_ignore_ascii_case(&name)) {
+            signed.insert(name, json!(value));
+        }
+    }
+    let payload = json!({
+        "role": role, "iam_http_request_method": "POST", "iam_request_url": STANDARD.encode(STS),
+        "iam_request_headers": STANDARD.encode(serde_json::Value::Object(signed).to_string()),
+        "iam_request_body": STANDARD.encode(BODY),
+    });
+    let route = std::env::var("VAULT_AWS_AUTH_PATH").unwrap_or_else(|_| "aws".into());
+    let url = format!("{}/{}", addr.trim_end_matches('/'), route.trim_start_matches('/'));
+    let result = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        Some(rt.block_on(crate::canvas_http::post_with_headers(&url, &[("Content-Type", "application/json")], payload.to_string().as_bytes())))
+    }).join().ok().flatten();
+    let error = match result {
+        Some(Ok(response)) if (200..300).contains(&response.status) => {
+            let body: serde_json::Value = serde_json::from_slice(&response.body)
+                .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?;
+            let token = body["auth"]["client_token"].as_str()
+                .ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'client_token' for nil".into()))?;
+            let seconds = body["auth"]["lease_duration"].as_u64().unwrap_or_default().saturating_sub(300);
+            let now = Instant::now();
+            *cache = Some((now.checked_add(Duration::from_secs(seconds)).unwrap_or(now), token.into()));
+            return Ok(token.into());
+        }
+        Some(Ok(response)) => format!("The Vault server at `{addr}' responded with a {}", response.status),
+        Some(Err(e)) => format!("{e:?}"),
+        None => "no response".into(),
+    };
+    cache.as_ref().map(|(_, t)| t.clone()).ok_or_else(|| {
+        Fallback::raised("Canvas::Vault::VaultAuthError", format!("Failed to authenticate to Vault with IAM: {error}"))
+    })
+}
+
 /// `api_client.logical.read(path)`: `None` data for a missing secret.
 fn logical_read(path: &str, test_mode: bool) -> Result<Secret, Fallback> {
     let cfg = config(test_mode);
@@ -99,11 +170,13 @@ fn logical_read(path: &str, test_mode: bool) -> Result<Secret, Fallback> {
         return Ok(Secret { data: Some(data), lease: None });
     };
     // `ActiveModel::Type::Boolean.new.cast(ENV["VAULT_IAM_AUTH_ENABLED"])`
-    if std::env::var("VAULT_IAM_AUTH_ENABLED").is_ok_and(|v| !matches!(v.to_lowercase().as_str(), "" | "0" | "f" | "false" | "off")) {
-        return Err(Fallback("Vault AWS IAM authentication"));
-    }
+    let secret = if std::env::var("VAULT_IAM_AUTH_ENABLED").is_ok_and(|v| !matches!(v.to_lowercase().as_str(), "" | "0" | "f" | "false" | "off")) {
+        Some(iam_token(&addr)?)
+    } else {
+        token(cfg.as_ref())
+    };
     let url = format!("{}/v1/{path}", addr.trim_end_matches('/'));
-    let headers: Vec<(String, String)> = token(cfg.as_ref()).map(|t| vec![("X-Vault-Token".into(), t)]).unwrap_or_default();
+    let headers: Vec<(String, String)> = secret.map(|t| vec![("X-Vault-Token".into(), t)]).unwrap_or_default();
     // Rails reads this at boot; here once, on a thread of its own so a
     // runtime of any flavor can wait for it.
     let res = std::thread::spawn(move || {
