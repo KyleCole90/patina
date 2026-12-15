@@ -5,7 +5,9 @@ Entries: e_ready (mp4 + mp3 + original flv), e_conv (one converting
 flavor), e_none (no flavors), e_dl (mp4 with no playlist, download URL),
 e_err (getByEntryId answers 503). Anything else: mediaGet finds nothing.
 """
-import http.server, sys, urllib.parse
+import http.server, os, sys, urllib.parse
+
+PLAY_BASE = os.environ.get("PLAY_BASE", "https://cdn.example.com")
 
 FLAVORS = {
     "e_ready": [
@@ -55,7 +57,7 @@ class H(http.server.BaseHTTPRequestHandler):
             flavor = u.path.rsplit("/", 1)[1]
             if flavor in NO_PLAYLIST:
                 return self.reply("not found", 404)
-            return self.reply(f'<?xml version="1.0"?><manifest><media url="https://cdn.example.com/play/{flavor}.mp4"/></manifest>')
+            return self.reply(f'<?xml version="1.0"?><manifest><media url="{PLAY_BASE}/play/{flavor}.mp4"/></manifest>')
         q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
         svc, act = q.get("service"), q.get("action")
         if svc == "session" and act == "start":
@@ -77,7 +79,9 @@ class H(http.server.BaseHTTPRequestHandler):
             items = "".join(xml_hash(c, "item") for c in CAPTIONS.get(q.get("filter[entryIdEqual]"), []))
             return self.reply(wrap(f"<objects>{items}</objects><totalCount>1</totalCount>"))
         if svc == "captionAsset" and act == "add":
-            return self.reply(wrap(xml_hash(dict(id="capnew", languageCode=q.get("captionAsset[languageCode]", ""), status="0"), "x")[3:-4]))
+            language = q.get("captionAsset[languageCode]", "")
+            status = {"fr": "2", "es": "-1"}.get(language, "0")
+            return self.reply(wrap(f"<id>capnew</id><languageCode>{language}</languageCode><status>{status}</status>"))
         if svc == "captionAsset" and act == "getUrl":
             return self.reply(wrap(f" https://captions.example.com/{q.get('captionAssetId')}.srt "))
         if svc == "captionAsset" and act == "serve":

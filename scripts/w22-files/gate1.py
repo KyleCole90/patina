@@ -124,7 +124,7 @@ def masked(table, cols, lines):
     for line in lines:
         if table == "error_reports":
             # The YAML copy of request_id also varies between Rails requests.
-            line = re.sub(r"(request_id: )[0-9a-f-]{36}", r"\1M", line)
+            line = re.sub(r"(request_id: )'?[0-9a-f-]{36}'?", r"\1M", line)
             line = re.sub(r"(hostname|pid): [^\\]*", r"\1: M", line)
             # The MIME type hash uses Ruby's per-process hash key.
             line = re.sub(r"hash: -?\d+", "hash: H", line)
