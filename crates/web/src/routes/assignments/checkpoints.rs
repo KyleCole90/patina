@@ -4,6 +4,7 @@
 use canvas_db::assignment_versions as av;
 use canvas_db::assignments_store as store;
 use canvas_db::checkpoint_writes as cdb;
+use canvas_db::notify_store as ns;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::CourseId;
@@ -141,11 +142,48 @@ pub(crate) struct CheckpointOverride {
     pub absent: [bool; 3],
 }
 
-/// What would make the creator service do something the port doesn't:
-/// broadcasts (`checkpoints_created`).
-pub(crate) async fn check_checkpoints_supported(pool: &canvas_db::PgPool, _course_id: i64) -> Result<(), Fallback> {
-    if canvas_db::graphql_wave7::has_any_notification(pool, &["Checkpoints Created"]).await? {
-        return Err(Fallback("checkpoints created notification"));
+/// Preflight delivery for the course before any writes. The exact subset
+/// depends on the checkpoint's visibility once its overrides are saved.
+pub(crate) async fn check_checkpoints_supported(pool: &canvas_db::PgPool, course_id: i64) -> Result<(), Fallback> {
+    if let Some(note) = ns::notification_by_name(pool, "Checkpoints Created").await?
+        && ns::course_available(pool, course_id).await?
+    {
+        let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
+        ns::plan_full(pool, &note, &users, true, true, true, false).await?.map_err(Fallback)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn broadcast_created(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    parent_id: i64,
+    topic_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use crate::notifications::{self, AssignmentMsg, AssignmentNote};
+    let pool = call.ctx.app.db.default_pool();
+    if ns::notification_by_name(pool, "Checkpoints Created").await?.is_none()
+        || !ns::course_available(pool, course_id).await?
+    {
+        return Ok(());
+    }
+    let Some(topic) = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_TOPIC).await? else { return Ok(()) };
+    let Some(entry) = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_ENTRY).await? else { return Ok(()) };
+    if topic.c_workflow_state != "published" {
+        return Ok(());
+    }
+    let (replies, _) = cdb::topic_checkpoint_context(pool, topic_id, parent_id).await?;
+    let users = ns::assignment_participants(pool, course_id, topic.id, &[]).await?;
+    let note = AssignmentNote::CheckpointsCreated {
+        parent_id, topic_due: topic.due_at, entry_due: entry.due_at, replies: replies.unwrap_or_default(),
+    };
+    if let Some(plan) = notifications::plan_assignment_override(pool, note, course_id, root_account_id, &users, now).await? {
+        let msg = AssignmentMsg {
+            course_id, assignment_id: topic.id, title: topic.p_title.unwrap_or_default(), due_at: topic.due_at,
+        };
+        plan.send(pool, &notifications::base_url(&call.ctx), &msg, now).await?;
     }
     Ok(())
 }
@@ -268,6 +306,9 @@ pub(crate) async fn create_discussion_checkpoint(
         super::enqueue_slm_recompute(pool, course_id, vec![id, parent_id], true, None, "rust:checkpoints#create", now).await?;
     }
     cdb::aggregate_checkpoint_parent(pool, parent_id).await?;
+    if published {
+        broadcast_created(call, course_id, root_account_id, parent_id, topic_id, now).await.map_err(Fallback::after_write)?;
+    }
     Ok(id)
 }
 
@@ -477,6 +518,9 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
         if call.ctx.app.test_mode {
             recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[c.id], true, false, now).await.map_err(Fallback::after_write)?;
         }
+    }
+    if input.tag == REPLY_TO_TOPIC && ch.workflow_state.as_deref() == Some("published") {
+        broadcast_created(call, course_id, root_account_id, parent_id, topic_id, now).await.map_err(Fallback::after_write)?;
     }
     Ok(CheckpointUpdateResult {
         checkpoint_id: c.id,
