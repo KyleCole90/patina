@@ -831,25 +831,9 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     // `I18n.locale` is inferred before the save (the home crumb), so a new
     // `locale` doesn't change this answer's `effective_locale`
     let pre_save_locale = effective_locale(&call).await?;
-    // `redirect_to_previous` (the terms re-accept form) answers with a
-    // redirect that rewrites the session, so it can carry `require_terms`
-    // and a flash; any other page state stays in Rails
+    // Keep the complete incoming session, including page state. session_sync
+    // applies remember-me and XHR flash changes to the outgoing cookie.
     let redirect_back = call.params.get("redirect_to_previous").is_some_and(|s| !s.trim().is_empty());
-    if call.ctx.session.as_ref().is_some_and(|s| {
-        if redirect_back { s.page_state_besides_flash || s.used_remember_me_token } else { s.unported_page_state }
-    }) {
-        return Err(Fallback("users#update session state"));
-    }
-    // `session.delete(:require_terms)` and `flash[:notice]`, settled before any write
-    let redirect_sess = if redirect_back {
-        let key = &call.ctx.app.cookie_key;
-        let mut sess = SessionHash::from_headers_with_expiry(key, &headers, call.ctx.clock.now().timestamp(), call.ctx.session_expire_after);
-        sess.delete("require_terms");
-        sess.flash_keep_set("notice", "User was successfully updated.");
-        Some(sess)
-    } else {
-        None
-    };
     let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
@@ -1341,10 +1325,14 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let rows2 = Rows::load(pool, &need, root_id).await?;
     let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await.map_err(Fallback::after_write)?;
+    let notice = crate::i18n::t(&pre_save_locale, "users.user_updated", "User was successfully updated.", &[]);
     extra.viewer_locale = pre_save_locale;
     extra.avatar_file_assoc = file_assoc;
-    if let Some(mut sess) = redirect_sess {
-        let key = &call.ctx.app.cookie_key;
+    let mut sess = SessionHash::from_ctx(&call.ctx);
+    sess.delete("require_terms");
+    let key = &call.ctx.app.cookie_key;
+    if redirect_back {
+        sess.flash_keep_set("notice", &notice);
         // `redirect_back_or_to(user_url(@user))`, other hosts allowed
         let now_ts = call.ctx.clock.now().timestamp();
         let target = headers
@@ -1352,7 +1340,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
             .and_then(|v| v.to_str().ok())
             .filter(|r| !r.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("{}/users/{target_id}", call.origin));
+            .unwrap_or_else(|| format!("{}/about/{target_id}", call.origin));
         let mut res = crate::redirect::found(&target);
         res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
         return Ok(res);
@@ -1370,7 +1358,10 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
             build_user_json_full(&view, target_id, root_id, &includes, &extra)
         })
         .await.map_err(Fallback::after_write)?;
-    Ok(call.json(Value::Object(json)))
+    let mut res = call.json(Value::Object(json));
+    sess.flash_set("notice", &notice);
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, call.ctx.clock.now().timestamp()));
+    Ok(res)
 }
 
 // ============================================================================
