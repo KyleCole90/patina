@@ -722,9 +722,6 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
     let Some(aac) = aac.filter(|a| oauth2_type(a.auth_type.as_deref())) else {
         return not_found_with_session(ctx, &parts, sess).await;
     };
-    if aac.auth_type.as_deref() != Some("openid_connect") {
-        return Err(Fallback("oauth2 callback for google, microsoft, clever or another OAuth2 provider"));
-    }
     let gid = base + aac.id;
     let mut debug = super::aac_debug::AacDebug::new(ctx.app.test_mode, gid);
     let debugging = debug.debugging() && debug.get("nonce").as_deref() == nonce.as_str();
@@ -744,6 +741,7 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
             nonce: nonce.as_str().unwrap_or_default().to_string(),
             root,
             code,
+            params: &params,
             locale: locale.clone(),
             debug: debugging.then_some(debug),
         },
@@ -1012,6 +1010,9 @@ async fn oauth2_provider_new(
     let state = sign_jwt_hs256(&Value::Object(claims), crate::security_yml::jwt_encryption_key()?);
 
     let settings = provider_settings(&aac)?;
+    use super::oidc_login::profiles;
+    let fields = profiles::requested(&aac, &settings);
+    let has = |k: &str| fields.iter().any(|v| v == k);
     let (authorize_url, redirect_uri, scope, extra_params) = match auth_type {
         "google" => {
             let login_attr = aac.login_attribute.as_deref().unwrap_or("");
@@ -1044,19 +1045,7 @@ async fn oauth2_provider_new(
             )
         }
         "microsoft" => {
-            let tenant = aac.auth_filter.as_deref().filter(|s| !s.is_empty()).unwrap_or("common");
-            let allowed = settings
-                .get("allowed_tenants")
-                .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let tenant_val = if allowed > 0 || tenant == "common" {
-                "common"
-            } else if tenant == "microsoft" {
-                "9188040d-6c67-4c5b-b112-36a304b66dad"
-            } else {
-                tenant
-            };
+            let tenant_val = profiles::tenant(&aac, &settings);
             let login_attr = aac.login_attribute.as_deref().unwrap_or("tid+oid");
             let mut scopes = vec!["openid"];
             let mut req_attrs = vec![login_attr];
@@ -1080,7 +1069,26 @@ async fn oauth2_provider_new(
                 vec![("nonce", nonce.clone())],
             )
         }
-        // "clever": the routes pass no other type
+        "apple" => {
+            let mut scopes = Vec::new();
+            if has("firstName") || has("lastName") { scopes.push("name"); }
+            if has("email") { scopes.push("email"); }
+            ("https://appleid.apple.com/auth/authorize".into(), format!("{origin}/login/oauth2/callback"),
+                scopes.join(" "), vec![("nonce", nonce.clone()), ("response_mode", "form_post".into())])
+        }
+        "linkedin" => (
+            "https://www.linkedin.com/oauth/v2/authorization".into(), format!("{origin}/login/oauth2/callback"),
+            if has("emailAddress") { "r_liteprofile r_emailaddress" } else { "r_liteprofile" }.into(), vec![],
+        ),
+        "github" => (
+            format!("https://{}/login/oauth/authorize", profiles::github_domain(&aac)), format!("{origin}/login/oauth2/callback"),
+            if has("email") { "user:email" } else { "" }.into(), vec![],
+        ),
+        "facebook" => (
+            "https://www.facebook.com/dialog/oauth".into(), format!("{origin}/login/oauth2/callback"),
+            if has("email") { "email" } else { "" }.into(), vec![],
+        ),
+        // Clever
         _ => {
             let mut extra = Vec::new();
             if let Some(d) = aac.auth_filter.as_deref().filter(|s| !s.is_empty()) {
@@ -1096,12 +1104,14 @@ async fn oauth2_provider_new(
     };
 
     let mut query: Vec<(String, Option<String>)> = vec![
-        ("response_type".into(), Some("code".into())),
+        ("response_type".into(), Some(if auth_type == "apple" { "code id_token" } else { "code" }.into())),
         ("client_id".into(), aac.entity_id.clone()),
         ("redirect_uri".into(), Some(redirect_uri)),
         ("state".into(), Some(state)),
-        ("scope".into(), Some(scope)),
     ];
+    if !scope.is_empty() || !matches!(auth_type, "github" | "facebook") {
+        query.push(("scope".into(), Some(scope)));
+    }
     query.extend(extra_params.into_iter().map(|(k, v)| (k.to_string(), Some(v))));
     let url = faraday_build_url(Some(&authorize_url), query)?;
     let mut debug = super::aac_debug::AacDebug::new(ctx.app.test_mode, gid);

@@ -120,7 +120,7 @@ pub async fn login_new_with_id(
         })
         .await;
     }
-    if let Some(t) = ["google", "microsoft", "clever"].into_iter().find(|t| *t == id) {
+    if let Some(t) = ["google", "microsoft", "clever", "apple", "github", "facebook", "linkedin"].into_iter().find(|t| *t == id) {
         return crate::routes::auth::oidc::oauth2_provider_new_without_id(app, req, t).await;
     }
     if RESERVED_LOGIN_SUBROUTES.contains(&id.as_str()) {
@@ -155,7 +155,7 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
         })
         .await;
     }
-    if let Some(t) = ["google", "microsoft"].into_iter().find(|t| *t == id) {
+    if let Some(t) = ["google", "microsoft", "apple"].into_iter().find(|t| *t == id) {
         return crate::routes::auth::oidc::oauth2_provider_new_without_id(app, req, t).await;
     }
     if id == "saml" {
@@ -252,10 +252,8 @@ where
                 .iter()
                 .any(|t| ctx.csrf.accepts(*t));
         if csrf_ok {
-            return match super::otp::pending_otp(&ctx, &parts).await {
-                Ok(res) => res,
-                Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-            };
+            let result = super::otp::pending_otp(&ctx, &parts).await;
+            return finish_web(&app, parts, Body::from(bytes), result).await;
         }
         return crate::page::error_pages::invalid_authenticity(app, parts, bytes).await;
     }
@@ -273,13 +271,19 @@ where
     let origin = format!("{scheme}://{host}");
 
     let parts_for_fallback = parts.clone();
-    match handler(ctx, parts, params, origin).await {
+    let result = handler(ctx, parts, params, origin).await;
+    if matches!(&result, Err(e) if e.0 == Fallback::INVALID_AUTHENTICITY.0) {
+        return crate::page::error_pages::invalid_authenticity(app, parts_for_fallback, bytes).await;
+    }
+    finish_web(&app, parts_for_fallback, Body::from(bytes), result).await
+}
+
+/// The common response boundary for login controllers, including Rails
+/// exceptions and the shared rescue path for a committed write.
+pub(super) async fn finish_web(app: &AppState, parts: axum::http::request::Parts, body: Body, result: Outcome) -> Response {
+    match result {
         Ok(res) => res,
-        // `InvalidAuthenticityToken` from the handler's own check: the `AUT` answer
-        Err(Fallback("CSRF token")) => crate::page::error_pages::invalid_authenticity(app, parts_for_fallback, bytes).await,
-        Err(Fallback(why)) => {
-            proxy::forward_parts(&app, parts_for_fallback, Body::from(bytes), why).await
-        }
+        Err(error) => proxy::forward_parts(app, parts, body, error.0).await,
     }
 }
 
@@ -529,9 +533,6 @@ async fn login_new_action(
                 "ActionController::Redirecting::UnsafeRedirectError",
                 format!("The redirect URL {url} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"),
             ));
-        }
-        if axum::http::HeaderValue::from_str(&url).is_err() {
-            return Err(Fallback("login discovery redirect"));
         }
         let cookie = (sess_dirty || has_session).then(|| sess.to_set_cookie(cookie_key, now_ts));
         if cookie.is_none()
@@ -1528,7 +1529,7 @@ async fn logout_destroy_action(
             header_str(&parts.headers, "x-csrf-token"),
         ];
         if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-            return Err(Fallback("CSRF token"));
+            return Err(Fallback::INVALID_AUTHENTICITY);
         }
     }
     if ctx.login.is_none() {
@@ -1757,7 +1758,7 @@ async fn logout_landing_action(
     origin: String,
 ) -> Outcome {
     if ctx.login.is_some() {
-        return logout_confirm_page(ctx, &parts).await;
+        return logout_page(ctx, &parts).await;
     }
     let has_flash_logged_out = {
         let sess = SessionHash::from_headers_with_expiry(
@@ -1772,8 +1773,7 @@ async fn logout_landing_action(
             .is_some_and(|v| !matches!(v, SessionVal::Nil | SessionVal::Bool(false)))
     };
     if has_flash_logged_out {
-        // unreachable from a logout: `reset_session` drops the flash
-        return Err(Fallback("logout_landing HTML page"));
+        return logout_page(ctx, &parts).await;
     }
     if ctx.session_cookie.is_none() {
         if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
@@ -1836,19 +1836,26 @@ pub(super) async fn missing_login_template(ctx: Ctx, parts: &axum::http::request
     crate::page::error_pages::render_missing_template_at(&mut req, &parts.headers, Default::default()).await
 }
 
-/// `login#logout_landing` for a logged-in user: `render :logout_confirm`.
-async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
-    // the layout renders the flash's notices; other page state isn't ported
-    if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("logout_confirm with session state"));
-    }
-    let had_flash = ctx.session.as_ref().is_some_and(|s| s.flash.is_some());
+/// LoginController skips require_reacceptance_of_terms. The current user
+/// determines which template to render, regardless of other session keys.
+async fn logout_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
+    let confirm = ctx.login.is_some();
+    let had_flash = !confirm || ctx.session.as_ref().is_some_and(|s| s.flash.is_some());
     if !accepts_html(parts) {
         return missing_login_template(ctx, parts).await;
     }
     let mut req = crate::page::Req::from_parts(ctx, parts);
     req.ctx.localized = true;
-    let shell = crate::page::Shell::load(&req).await?;
+    // Logout skips require_reacceptance_of_terms. Keep the session
+    // cookie intact in case the user cancels the confirmation.
+    if let Some(session) = &mut req.ctx.session {
+        session.require_terms = false;
+    }
+    let shell = if confirm {
+        crate::page::Shell::load(&req).await?
+    } else {
+        crate::page::Shell::load_anonymous(&req).await?
+    };
     let l = shell.locale.as_str();
     let esc = crate::page::nav::esc;
     let a = crate::page::assets::get().map_err(Fallback)?;
@@ -1860,11 +1867,40 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
         String::new()
     };
     let logo_alt = esc(&crate::i18n::t_inferred(l, "Canvas by Instructure", &[]));
-    let page_title = crate::i18n::t(l, "login.logout_confirm.page_title", "Log Out", &[]);
-    let h1 = esc(&crate::i18n::t(l, "login.logout_confirm.log_out", "Log Out", &[]));
-    let body_text = esc(&crate::i18n::t(l, "login.logout_confirm.details.log_out", "Are you sure you want to log out of Canvas?", &[]));
-    let cancel_lbl = esc(&crate::i18n::t_inferred(l, "Cancel", &[]));
-    let logout_btn = esc(&crate::i18n::t_inferred(l, "Log Out", &[]));
+    let (page_title, h1, body_text, actions) = if confirm {
+        let page_title = crate::i18n::t(l, "login.logout_confirm.page_title", "Log Out", &[]);
+        let h1 = esc(&crate::i18n::t(l, "login.logout_confirm.log_out", "Log Out", &[]));
+        let body_text = esc(&crate::i18n::t(l, "login.logout_confirm.details.log_out", "Are you sure you want to log out of Canvas?", &[]));
+        let cancel_lbl = esc(&crate::i18n::t_inferred(l, "Cancel", &[]));
+        let logout_btn = esc(&crate::i18n::t_inferred(l, "Log Out", &[]));
+        let actions = format!(r#"<form action="/logout" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="delete" autocomplete="off" />{csrf_input}
+            <div class="ic-Form-control ic-Form-control--login">
+              <div class="ic-Login__actions">
+                <div class="ic-Login__actions--left">
+                  <button type="button" onclick="window.location.href='/'" class="ic-Login__link ic-Login__link--button">
+                    {cancel_lbl}
+                  </button>
+                </div> <!-- end ic-Login__actions--left -->
+                <div class="ic-Login__actions--right">
+                  <button type="submit" class="Button Button--login" id="Button--logout-confirm">
+                    {logout_btn}
+                  </button>
+                </div> <!-- end ic-Login__actions--right -->
+              </div> <!-- end ic-Login__actions -->
+            </div> <!-- end ic-Form-control -->
+</form>"#);
+        (page_title, h1, body_text, actions)
+    } else {
+        let title = crate::i18n::t_inferred(l, "Logged Out", &[]);
+        let body = esc(&crate::i18n::t_inferred(l, "You are logged out of Canvas.", &[]));
+        let label = esc(&crate::i18n::t_inferred(l, "Click here to log in again", &[]));
+        let url = esc(&format!("{}/login", req.base_url()));
+        let actions = format!(r#"<div class="ic-Login__actions">
+            <a class="ic-Login__link" href="{url}">{label}</a>
+          </div>
+"#);
+        (title.clone(), esc(&title), body, actions)
+    };
     let content = format!(
         r#"<div class="ic-Login">
   <div class="ic-Login__container">
@@ -1882,22 +1918,7 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
           <p class="ic-Login__text">
             {body_text}
           </p>
-          <form action="/logout" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="delete" autocomplete="off" />{csrf_input}
-            <div class="ic-Form-control ic-Form-control--login">
-              <div class="ic-Login__actions">
-                <div class="ic-Login__actions--left">
-                  <button type="button" onclick="window.location.href='/'" class="ic-Login__link ic-Login__link--button">
-                    {cancel_lbl}
-                  </button>
-                </div> <!-- end ic-Login__actions--left -->
-                <div class="ic-Login__actions--right">
-                  <button type="submit" class="Button Button--login" id="Button--logout-confirm">
-                    {logout_btn}
-                  </button>
-                </div> <!-- end ic-Login__actions--right -->
-              </div> <!-- end ic-Login__actions -->
-            </div> <!-- end ic-Form-control -->
-</form>        </div> <!-- end ic-Login__body -->
+          {actions}        </div> <!-- end ic-Login__body -->
       </div> <!-- end ic-Login__innerContent -->
     </div> <!-- end ic-Login__content -->
   </div> <!-- end ic-Login__content -->

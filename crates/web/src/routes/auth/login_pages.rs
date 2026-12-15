@@ -83,15 +83,13 @@ async fn provider_new(app: AppState, mut req: Request, auth_type: &'static str) 
         Err(e) => return e.into_response(),
     };
     let parts_for_fallback = parts.clone();
-    match canvas_new_action(ctx, parts, auth_type).await {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts_for_fallback, body, why).await,
-    }
+    let result = canvas_new_action(ctx, parts, auth_type).await;
+    super::login::finish_web(&app, parts_for_fallback, body, result).await
 }
 
 pub async fn oauth2_confirm(State(app): State<AppState>, req: Request) -> Response {
-    let cookie_hdr = req.headers().get(header::COOKIE).cloned();
-    page::serve(app, req, move |r| oauth2_confirm_page(r, cookie_hdr)).await
+    let (parts, body) = req.into_parts();
+    page::serve(app, Request::from_parts(parts.clone(), body), move |r| oauth2_confirm_page(r, parts)).await
 }
 
 pub(super) fn html_escape(s: &str) -> String {
@@ -113,7 +111,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-fn auth_type_display_name(auth_type: &str) -> &'static str {
+pub(super) fn auth_type_display_name(auth_type: &str) -> &'static str {
     match auth_type {
         "apple" => "Apple",
         "canvas" => "Canvas",
@@ -286,9 +284,6 @@ async fn save_missing_terms(req: &Req, passive: Option<bool>) -> Result<(), Fall
 
 /// `Login::CanvasController#new` (HTML)
 async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_type: &'static str) -> Outcome {
-    if !ctx.app.test_mode {
-        return Err(Fallback("login/canvas outside test mode"));
-    }
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
         return crate::routes::auth::otp::pending_otp(&ctx, &parts).await;
     }
@@ -374,9 +369,9 @@ async fn login_form(
         );
         used_remember_me = matches!(sess.get("used_remember_me_token"), Some(SessionVal::Bool(true)));
         if let Some(flash) = sess.get("flash").cloned() {
-            let Some((notices, lo)) = extract_flash_notices(&flash) else {
-                return Err(Fallback("login/canvas incoming session flash"));
-            };
+            let (notices, lo) = extract_flash_notices(&flash).ok_or_else(|| {
+                Fallback::raised("TypeError", "invalid session flash".into())
+            })?;
             flash_notices = notices;
             logged_out_flash = lo;
             sess.delete("flash");
@@ -679,28 +674,7 @@ async fn clear_voided_remember_me(ctx: &Ctx, headers: &axum::http::HeaderMap, er
     super::login::destroy_remember_me_cookie(ctx.app.db.default_pool(), headers, None).await
 }
 
-fn session_val_to_json(v: &SessionVal) -> Option<Value> {
-    match v {
-        SessionVal::Nil => Some(Value::Null),
-        SessionVal::Bool(b) => Some(Value::Bool(*b)),
-        SessionVal::Int(n) => Some(json!(n)),
-        SessionVal::Str(b, _) => Some(Value::String(String::from_utf8(b.clone()).ok()?)),
-        SessionVal::Symbol(s) => Some(Value::String(s.clone())),
-        SessionVal::Hash(entries, _) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let ks = match k {
-                    SessionVal::Symbol(s) => s.clone(),
-                    SessionVal::Str(b, _) => String::from_utf8(b.clone()).ok()?,
-                    _ => return None,
-                };
-                m.insert(ks, session_val_to_json(val)?);
-            }
-            Some(Value::Object(m))
-        }
-        _ => None,
-    }
-}
+use super::session_cookie::session_val_to_json;
 
 /// Convert `session["flash"]` into `(ENV.notices, logged_out_flash)`, matching
 /// `ApplicationController#flash_notices`. Returns `None` on unsupported keys/types.
@@ -1166,18 +1140,25 @@ async fn render_classic_login_content(
 // GET /login/oauth2/confirm (`OAuth2ProviderController#confirm`)
 // ============================================================================
 
+fn confirm_layout() -> Page {
+    Page {
+        css_bundles: vec!["login_confirm"],
+        js_bundles: vec!["oauth2_confirm"],
+        no_headers: true,
+        body_classes: vec!["full-width modal body--login-confirmation"],
+        ..Page::default()
+    }
+}
+
 async fn oauth2_confirm_page(
     mut req: Req,
-    cookie_hdr: Option<HeaderValue>,
+    mut parts: axum::http::request::Parts,
 ) -> Result<Response, Fallback> {
     // OAuth2ProviderController skips require_user for confirm. A missing
     // OAuth session redirects before any signed-in shell is needed.
     req.ctx.localized = true;
     let cookie_key = &req.ctx.app.cookie_key;
-    let mut hdrs = HeaderMap::new();
-    if let Some(c) = cookie_hdr {
-        hdrs.insert(header::COOKIE, c);
-    }
+    let hdrs = parts.headers.clone();
     let now_ts = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(
         cookie_key,
@@ -1199,16 +1180,9 @@ async fn oauth2_confirm_page(
     let scopes = hash_get_vec_str(&oauth2_val, "scopes");
 
     let pool = req.ctx.app.db.default_pool();
-    let Some(key_id) = parse_local_id(&client_id_raw)? else {
-        return Err(Fallback("oauth2 confirm invalid client_id"));
-    };
-    let Some(key) = db::find_developer_key(pool, key_id)
-        .await
-        .map_err(crate::api::raised::db_err)?
-    else {
-        // `DeveloperKey.find_cached` finds deleted and inactive keys too;
-        // only a hard-deleted row is missing (the view then calls nil)
-        return Err(Fallback("oauth2 confirm missing developer key"));
+    let key = match parse_local_id(&client_id_raw)? {
+        Some(id) => db::find_developer_key(pool, id).await.map_err(crate::api::raised::db_err)?,
+        None => None,
     };
 
     // SECURITY: `provider.can_issue_token?(@current_user, logged_in_user)`
@@ -1219,7 +1193,7 @@ async fn oauth2_confirm_page(
         .as_ref()
         .and_then(|l| l.real.as_ref().map(|r| r.user.id))
         .unwrap_or(current_user_id);
-    let can_issue = if key.trusted.unwrap_or(false) {
+    let can_issue = if key.as_ref().is_some_and(|k| k.trusted.unwrap_or(false)) {
         true
     } else {
         tokens::token_grants_create_or_update(&req.ctx, current_user_id, logged_in_user_id).await?
@@ -1245,14 +1219,6 @@ async fn oauth2_confirm_page(
         return Ok(res);
     }
 
-    // `special_confirm_message`: the Commons key's data residency notice
-    let special_message = match canvas_db::settings::get(pool, "commons_developer_key_id").await? {
-        Some(commons_id) if !commons_id.is_empty() && commons_id == shell.global_id(key.id).to_string() => {
-            Some(commons_residency_message(l, &redirect_uri))
-        }
-        _ => None,
-    };
-
     // Generate `custom_csrf_token = SecureRandom.hex(24)` (48 hex chars) and persist in session[:oauth2]
     let custom_csrf_token = random_hex(24);
     let updated_oauth2 = match oauth2_val {
@@ -1270,6 +1236,28 @@ async fn oauth2_confirm_page(
         other => other,
     };
     sess.set("oauth2", updated_oauth2);
+
+    let Some(key) = key else {
+        // The view delegates icon_url to the missing key, after confirm
+        // has already changed the session. Rescue must keep that token.
+        let cookie = sess.to_set_cookie(cookie_key, now_ts);
+        let pair = cookie.as_bytes().split(|b| *b == b';').next().unwrap_or_default();
+        parts.headers.insert(header::COOKIE, HeaderValue::from_bytes(pair).expect("encoded session"));
+        // The view has registered its bundles and classes, but the error renders with navigation.
+        crate::after_write::note_page(Page { no_headers: false, ..confirm_layout() });
+        let _ = Fallback::raised(
+            "ActionView::Template::Error",
+            "icon_url delegated to key, but key is nil caused by icon_url delegated to key, but key is nil caused by undefined method 'icon_url' for nil".into(),
+        );
+        return Ok(page::error_pages::raised(&req.ctx.app, parts, axum::body::Body::empty(), false).await);
+    };
+    // `special_confirm_message`: the Commons key's data residency notice
+    let special_message = match canvas_db::settings::get(pool, "commons_developer_key_id").await? {
+        Some(commons_id) if !commons_id.is_empty() && commons_id == shell.global_id(key.id).to_string() => {
+            Some(commons_residency_message(l, &redirect_uri))
+        }
+        _ => None,
+    };
 
     let (masked_csrf, csrf_set_cookie) = ensure_csrf_token(&hdrs);
     let mut flag_acc_ids = vec![shell.root.id];
@@ -1404,14 +1392,10 @@ async fn oauth2_confirm_page(
 
     let page = Page {
         title: Some(crate::i18n::t(l, "oauth2_provider.confirm.page_title", "App Login", &[])),
-        css_bundles: vec!["login_confirm"],
-        js_bundles: vec!["oauth2_confirm"],
-        no_headers: true,
-        body_classes: vec!["full-width", "modal", "body--login-confirmation"],
         content,
         // `oauth2_provider#confirm` never calls `js_env`
         js_env_from_view: true,
-        ..Page::default()
+        ..confirm_layout()
     };
     let mut res = page::render(&req, &shell, page).await?;
     // the page rendered the incoming flash, which its session write sweeps
@@ -1464,7 +1448,7 @@ mod tests {
             "flashes",
             marshal_hash(vec![("custom_key", SessionVal::str_utf8("x"))]),
         )]);
-        assert!(extract_flash_notices(&unknown).is_none());
+        assert_eq!(extract_flash_notices(&unknown), Some((vec![], false)));
     }
 }
 

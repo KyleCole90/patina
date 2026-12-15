@@ -1,8 +1,10 @@
-//! The OpenID Connect half of `Login::OAuth2Controller#create` after
+//! OAuth2 and OpenID Connect in `Login::OAuth2Controller#create` after
 //! `validate_request`: `get_token` at the token endpoint (`OAuth2::Client`
 //! 2.0, through Faraday), `process_token` (the ID token's claims, then
 //! `userinfo` when the login attribute is missing), and `find_pseudonym`
 //! with `successful_login`.
+
+pub(super) mod profiles;
 
 use std::time::Duration;
 
@@ -34,6 +36,7 @@ pub(super) struct Callback<'a> {
     pub nonce: String,
     pub root: Option<AuthAccountRow>,
     pub code: String,
+    pub params: &'a crate::api::Params,
     /// `I18n.locale` for the flashes and messages.
     pub locale: String,
     /// The provider's debugging keys, when this login is the one an admin
@@ -143,7 +146,7 @@ async fn attempt(cb: &mut Callback<'_>, settings: &Value) -> Result<Attempt, Fal
 
 /// The login the token named: its claims and `unique_id`.
 struct Found {
-    jwt_string: String,
+    jwt_string: Option<String>,
     claims: Map<String, Value>,
     unique_id: Option<String>,
 }
@@ -166,9 +169,15 @@ async fn exchange(cb: &mut Callback<'_>, settings: &Value) -> Result<Result<Foun
             return Ok(Err(f));
         }
     };
-    // `unverified_id_token`
-    let jwt_string = token.params.get("id_token").and_then(Value::as_str).map(str::to_string).unwrap_or(token.access.clone());
-    let claims = match claims(cb, settings, &token, &jwt_string, client_id.as_deref(), secret.as_deref()).await? {
+    let kind = aac.auth_type.as_deref().unwrap_or_default();
+    let oidc = matches!(kind, "openid_connect" | "apple" | "google" | "microsoft");
+    let jwt_string = token.params.get("id_token").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| token.access.clone());
+    let result = if oidc {
+        claims(cb, settings, &token, &jwt_string, client_id.as_deref(), secret.as_deref()).await?
+    } else {
+        profiles::attributes(cb, &token, settings).await
+    };
+    let claims = match result {
         Ok(c) => c,
         Err(f) => {
             match &f {
@@ -178,7 +187,7 @@ async fn exchange(cb: &mut Callback<'_>, settings: &Value) -> Result<Result<Foun
             return Ok(Err(f));
         }
     };
-    let attr = aac.login_attribute.as_deref().filter(|a| !a.is_empty()).unwrap_or("sub");
+    let attr = profiles::attr(aac);
     // `find_pseudonym`: an array's first element, a hash's login attribute
     let mut v = claims.get(attr).cloned().unwrap_or(Value::Null);
     if let Value::Array(a) = &v {
@@ -195,6 +204,7 @@ async fn exchange(cb: &mut Callback<'_>, settings: &Value) -> Result<Result<Foun
         // `Pseudonym.normalize(array.to_s)`
         other => Some(ruby_inspect(&other)),
     };
+    let jwt_string = (oidc && kind != "apple").then_some(jwt_string);
     Ok(Ok(Found { jwt_string, claims, unique_id }))
 }
 
@@ -306,19 +316,27 @@ fn http_failure(e: HttpError, url: &str) -> Failed {
 
 /// `client.auth_code.get_token(code, redirect_uri:)`.
 async fn get_token(cb: &Callback<'_>, settings: &Value, client_id: Option<&str>, secret: Option<&str>) -> Result<Token, Failed> {
-    let Some(ep) = super::oidc::token_endpoint(cb.aac.auth_base.as_deref()) else {
+    let kind = cb.aac.auth_type.as_deref().unwrap_or_default();
+    if kind == "apple" {
+        // Apple's response_mode=form_post supplies the ID token directly.
+        let access = cb.params.get("id_token").unwrap_or_default().to_string();
+        return Ok(Token { access, params: Map::new() });
+    }
+    let url = profiles::token_url(cb.aac, settings);
+    let Some(ep) = super::oidc::token_endpoint(Some(&url)) else {
         return Err(Failed::Raised("URI::InvalidURIError", "bad token URL".into()));
     };
     if let Some(message) = super::oidc::connect_failure(&ep).await {
         return Err(Failed::Raised("OAuth2::ConnectionError", message));
     }
-    let url = cb.aac.auth_base.clone().unwrap_or_default();
-    let redirect_uri = format!("{}/login/oauth2/callback", cb.origin);
+    let route = if cb.parts.uri.path() == "/login/clever/callback" { "clever" } else { "oauth2" };
+    let redirect_uri = format!("{}/login/{route}/callback", cb.origin);
     // `token_endpoint_auth_method`: unset is `client_secret_post`; a value
     // `client_options` doesn't name leaves oauth2's default, basic auth
-    let post_auth = match settings.get("token_endpoint_auth_method") {
-        None | Some(Value::Null | Value::Bool(false)) => true,
-        Some(v) => v.as_str() == Some("client_secret_post"),
+    let post_auth = match kind {
+        "openid_connect" => settings.get("token_endpoint_auth_method").and_then(Value::as_str).is_none_or(|s| s == "client_secret_post"),
+        "linkedin" | "microsoft" => true,
+        _ => false,
     };
     let mut form: Vec<(&str, &str)> = Vec::new();
     if post_auth {
@@ -343,9 +361,11 @@ async fn get_token(cb: &Callback<'_>, settings: &Value, client_id: Option<&str>,
     if !post_auth {
         headers.push(("Authorization", basic.as_str()));
     }
-    let res = canvas_http::send_with_headers("POST", &url, &headers, body.as_bytes(), Duration::from_secs(10))
-        .await
-        .map_err(|e| http_failure(e, &url))?;
+    let res = if kind == "openid_connect" {
+        canvas_http::send_with_headers("POST", &url, &headers, body.as_bytes(), Duration::from_secs(10)).await
+    } else {
+        canvas_http::service_request("POST", &url, &headers, body.as_bytes()).await
+    }.map_err(|e| http_failure(e, &url))?;
     let text = String::from_utf8_lossy(&res.body).into_owned();
     if matches!(res.status, 301 | 302 | 303 | 307) || res.status >= 400 || res.status < 200 {
         let p = parsed(&res).ok().flatten();
@@ -420,11 +440,20 @@ async fn claims(
     if !ok {
         return Ok(Err(Failed::Unknown(cb.t("Invalid JWT audience: %{audience}", &[("audience", &ruby_inspect(aud))]))));
     }
-    let issuer = cb.aac.idp_entity_id.as_deref().filter(|i| !i.trim().is_empty());
-    let Some(issuer) = issuer else {
-        return Ok(Err(Failed::Unknown(cb.t("No issuer configured for OpenID Connect provider", &[]))));
+    let kind = cb.aac.auth_type.as_deref().unwrap_or_default();
+    let iss = claims["iss"].as_str();
+    let valid_issuer = match kind {
+        "google" => matches!(iss, Some("accounts.google.com" | "https://accounts.google.com")),
+        "apple" => iss == Some("https://appleid.apple.com"),
+        "microsoft" => true, // tenant policy below
+        _ => {
+            let Some(issuer) = cb.aac.idp_entity_id.as_deref().filter(|i| !i.trim().is_empty()) else {
+                return Ok(Err(Failed::Unknown(cb.t("No issuer configured for OpenID Connect provider", &[]))));
+            };
+            iss == Some(issuer)
+        }
     };
-    if claims["iss"].as_str() != Some(issuer) {
+    if !valid_issuer {
         let iss = match &claims["iss"] {
             Value::String(s) => s.clone(),
             Value::Null => String::new(),
@@ -436,11 +465,20 @@ async fn claims(
     if claims["nonce"].as_str() != Some(cb.nonce.as_str()) {
         return Ok(Err(Failed::Unknown(cb.t("Invalid nonce claim in ID Token", &[]))));
     }
-    // `validate_signature`
-    match validate_signature(cb.ctx, cb.aac, &cb.locale, settings, jwt_string, &header, secret).await? {
-        Ok(None) => {}
-        Ok(Some(e)) => return Ok(Err(Failed::Unknown(cb.t("Invalid signature: %{signature_error}", &[("signature_error", &e)])))),
-        Err(f) => return Ok(Err(f)),
+    // Microsoft returns the token directly over verified TLS and may
+    // use claims-mapping keys. Apple and Google have fixed key endpoints.
+    if kind != "microsoft" {
+        let mut verification = settings.clone();
+        match kind {
+            "google" => verification["jwks_uri"] = Value::String("https://www.googleapis.com/oauth2/v3/certs".into()),
+            "apple" => verification["jwks_uri"] = Value::String("https://appleid.apple.com/auth/keys".into()),
+            _ => {}
+        }
+        match validate_signature(cb.ctx, cb.aac, &cb.locale, &verification, jwt_string, &header, secret).await? {
+            Ok(None) => {}
+            Ok(Some(e)) => return Ok(Err(Failed::Unknown(cb.t("Invalid signature: %{signature_error}", &[("signature_error", &e)])))),
+            Err(f) => return Ok(Err(f)),
+        }
     }
     // `userinfo` when a requested claim (the login attribute or a
     // federated attribute's) is missing
@@ -454,12 +492,21 @@ async fn claims(
         requested.push(a.unwrap_or(Value::Null));
     }
     let wants_more = requested.iter().any(|c| c.as_str().is_none_or(|c| !claims.contains_key(c)));
-    let userinfo = settings.get("userinfo_endpoint").and_then(Value::as_str).filter(|u| !u.trim().is_empty());
+    let userinfo = match kind {
+        "google" => Some("https://www.googleapis.com/oauth2/v3/userinfo"),
+        "openid_connect" => settings.get("userinfo_endpoint").and_then(Value::as_str).filter(|u| !u.trim().is_empty()),
+        _ => None,
+    };
     if let Some(url) = userinfo
         && wants_more
     {
         let auth = format!("Bearer {}", token.access);
-        let res = match canvas_http::send_with_headers("GET", url, &[("User-Agent", "Faraday v2.14.1"), ("Authorization", &auth)], b"", Duration::from_secs(10)).await {
+        let response = if kind == "google" {
+            canvas_http::service_request("GET", url, &[("Authorization", &auth)], &[]).await
+        } else {
+            canvas_http::send_with_headers("GET", url, &[("User-Agent", "Faraday v2.14.1"), ("Authorization", &auth)], b"", Duration::from_secs(10)).await
+        };
+        let res = match response {
             Ok(r) => r,
             Err(e) => return Ok(Err(http_failure(e, url))),
         };
@@ -480,7 +527,7 @@ async fn claims(
             claims.extend(info);
         }
     }
-    Ok(Ok(claims))
+    Ok(profiles::check_claims(cb, settings, &mut claims).map(|()| claims))
 }
 
 /// `validate_signature(id_token)`: `None` when the signature checks out,
@@ -549,7 +596,14 @@ pub(super) async fn validate_signature(
 /// failed (the error goes to the model's `errors`) or timed out.
 async fn download_jwks(ctx: &Ctx, uri: &str) -> Result<Option<String>, Fallback> {
     let pool = ctx.app.db.default_pool();
-    let fetched = crate::canvas_http::timeout_protection(pool, "oidc_jwks_fetch", ctx.app.test_mode, ctx.clock, canvas_http::get(uri, 3, ctx.app.test_mode))
+    let fetch = async {
+        if matches!(uri, "https://www.googleapis.com/oauth2/v3/certs" | "https://appleid.apple.com/auth/keys") {
+            canvas_http::service_request("GET", uri, &[], &[]).await
+        } else {
+            canvas_http::request_checked("GET", uri, &[], &[], ctx.app.test_mode).await
+        }
+    };
+    let fetched = crate::canvas_http::timeout_protection(pool, "oidc_jwks_fetch", ctx.app.test_mode, ctx.clock, fetch)
         .await
         .map_err(Fallback::after_write)?;
     Ok(match fetched {
@@ -618,7 +672,7 @@ async fn log_in(cb: &mut Callback<'_>, found: Found) -> Result<Attempt, Fallback
     let Some(unique_id) = found.unique_id.clone() else {
         let msg = cb.t(
             "Authentication with %{provider} was successful, but no unique ID for logging in to Canvas was provided.",
-            &[("provider", "OpenID Connect")],
+            &[("provider", super::login_pages::auth_type_display_name(cb.aac.auth_type.as_deref().unwrap_or_default()))],
         );
         return unknown_user(cb, &msg).map(Attempt::Done);
     };
@@ -654,26 +708,28 @@ async fn log_in(cb: &mut Callback<'_>, found: Found) -> Result<Attempt, Fallback
     start_session(ctx, cb.parts, &mut cb.sess, ps.clone(), &user).await?;
     cb.sess.set_i64("login_aac", cb.gid);
     // `persist_to_session`
-    cb.sess.set_str("oidc_id_token", &found.jwt_string);
-    for k in ["iss", "sub"] {
-        let v = json_session_val(found.claims.get(k).unwrap_or(&Value::Null));
-        cb.sess.set(&format!("oidc_id_token_{k}"), v);
-    }
-    match found.claims.get("sid") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        Some(v) => {
-            let v = json_session_val(v);
-            cb.sess.set("oidc_id_token_sid", v);
+    if let Some(jwt) = &found.jwt_string {
+        cb.sess.set_str("oidc_id_token", jwt);
+        for k in ["iss", "sub"] {
+            let v = json_session_val(found.claims.get(k).unwrap_or(&Value::Null));
+            cb.sess.set(&format!("oidc_id_token_{k}"), v);
         }
+        match found.claims.get("sid") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(v) => {
+                let v = json_session_val(v);
+                cb.sess.set("oidc_id_token_sid", v);
+            }
+        }
+        let base = crate::session_sync::global_base(pool).await.map_err(Fallback::after_write)?;
+        let redirect = match found.claims.get(POST_LOGIN_REDIRECT_CLAIM) {
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        super::oidc::set_return_to(ctx, cb.parts, &mut cb.sess, Some((base + ps.id, base + user.id)), redirect)
+            .await
+            .map_err(Fallback::after_write)?;
     }
-    let base = crate::session_sync::global_base(pool).await.map_err(Fallback::after_write)?;
-    let redirect = match found.claims.get(POST_LOGIN_REDIRECT_CLAIM) {
-        Some(Value::String(s)) => Some(s.as_str()),
-        _ => None,
-    };
-    super::oidc::set_return_to(ctx, cb.parts, &mut cb.sess, Some((base + ps.id, base + user.id)), redirect)
-        .await
-        .map_err(Fallback::after_write)?;
     super::login_success::successful_login(super::login_success::Success {
         ctx,
         parts: cb.parts,
