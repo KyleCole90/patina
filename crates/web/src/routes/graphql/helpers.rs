@@ -191,6 +191,11 @@ pub fn missing_discussion() -> crate::api::Fallback {
     crate::api::Fallback::nil_method("grants_right?")
 }
 
+/// Active Record constantizes a polymorphic type before loading the row.
+pub(super) fn missing_context_type(kind: &str) -> crate::api::Fallback {
+    crate::api::Fallback::raised("NameError", format!("uninitialized constant {kind}"))
+}
+
 /// The row id `legacyNode(_id: raw)` loads for a type whose
 /// `GraphQLNodeLoader` branch raises `missing` when nothing loads
 /// (a relay id, a non-numeric id, an id with no row is checked by the

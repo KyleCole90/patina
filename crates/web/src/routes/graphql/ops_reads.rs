@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
+use crate::routes::outcomes_rubrics::outcomes_service;
 
 use canvas_core::yaml::Value as YVal;
 use canvas_db::graphql_grading as ggdb;
@@ -2205,6 +2206,12 @@ pub(super) async fn touch_on_unlock(
 
 /// `ContextModuleItem#locked_by_module_item?(user)` for an assignment.
 pub(super) async fn assignment_module_locked(req: &GqlRequest, course_id: i64, asgn_id: i64, me: i64) -> Result<bool, Fallback> {
+    item_module_locked(req, course_id, "Assignment", asgn_id, me).await
+}
+
+pub(super) async fn item_module_locked(
+    req: &GqlRequest, course_id: i64, kind: &str, item: i64, me: i64,
+) -> Result<bool, Fallback> {
     use canvas_policy::module_lock::{ModuleLockOutcome, load_module_locks};
     let pool = req.call.ctx.app.db.default_pool();
     let scope = GroupScope {
@@ -2215,7 +2222,7 @@ pub(super) async fn assignment_module_locked(req: &GqlRequest, course_id: i64, a
     let mut facts = load_groups(pool, &scope)
         .await
         .map_err(super::raised::db_err)?;
-    facts.wiki.module_locks = load_module_locks(pool, &[("Assignment", asgn_id)], &[UserId(me)])
+    facts.wiki.module_locks = load_module_locks(pool, &[(kind, item)], &[UserId(me)])
         .await
         .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
@@ -2224,7 +2231,7 @@ pub(super) async fn assignment_module_locked(req: &GqlRequest, course_id: i64, a
     let outcome = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
-            p.item_locked_by_module(&facts.wiki.module_locks, "Assignment", asgn_id, Some(UserId(me)), false)
+            p.item_locked_by_module(&facts.wiki.module_locks, kind, item, Some(UserId(me)), false)
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -2235,8 +2242,8 @@ pub(super) async fn assignment_module_locked(req: &GqlRequest, course_id: i64, a
             crate::routes::modules::progression::item_locked(
                 &req.call.ctx,
                 &facts.wiki.module_locks,
-                "Assignment",
-                asgn_id,
+                kind,
+                item,
                 me,
                 false,
             )
@@ -2247,8 +2254,8 @@ pub(super) async fn assignment_module_locked(req: &GqlRequest, course_id: i64, a
             crate::routes::modules::progression::item_locked_deep(
                 &req.call.ctx,
                 &facts.wiki.module_locks,
-                "Assignment",
-                asgn_id,
+                kind,
+                item,
                 me,
             )
             .await?
@@ -3019,16 +3026,29 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
     let stats = if !can_manage || !flag_on(req, course.root_account_id, "improved_outcomes_management").await? {
         Value::Null
     } else {
-        if flag_on_course(req, course_id, "outcome_alignment_summary_with_new_quizzes").await?
-            && outcomes_service_provisioned(req, course.root_account_id).await?
-        {
-            return Err(Fallback("graphql: GetCourseAlignmentStats outcomes service alignments"));
-        }
+        let external = external_alignments(req, course_id, course.root_account_id).await?;
         let (to, ao, mut ta, tart, mut aart, mut artal, banks) =
             rdb::course_alignment_stats(pool, course_id).await.map_err(db_err)?;
-        if banks > 0 {
+        let mut quiz_ids = Vec::new();
+        let mut aligned = ao;
+        if !external.is_empty() {
+            let mut outcomes: HashSet<_> = rdb::course_aligned_outcome_ids(pool, course_id).await?
+                .into_iter().map(|(id, _)| id).collect();
+            for (id, list) in &external {
+                outcomes.insert(crate::api::paginate::ruby_to_i(id));
+                for alignment in list.iter().filter(|a| supported_alignment(a)) {
+                    if let Some(id) = alignment["associated_asset_id"].as_str() {
+                        quiz_ids.push(crate::api::paginate::ruby_to_i(id));
+                    }
+                }
+            }
+            aligned = outcomes.len() as i64;
+            ta += quiz_ids.len() as i64;
+            artal += quiz_ids.len() as i64;
+        }
+        if banks > 0 || !quiz_ids.is_empty() {
             let (ind_total, merged_arts) =
-                rdb::course_indirect_alignment_stats(pool, course_id).await.map_err(db_err)?;
+                rdb::course_indirect_alignment_stats(pool, course_id, &quiz_ids).await.map_err(db_err)?;
             ta += ind_total;
             aart = merged_arts;
             artal += ind_total;
@@ -3036,7 +3056,7 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
         obj(
             vec![
                 ("totalOutcomes", json!(to)),
-                ("alignedOutcomes", json!(ao)),
+                ("alignedOutcomes", json!(aligned)),
                 ("totalAlignments", json!(ta)),
                 ("totalArtifacts", json!(tart)),
                 ("alignedArtifacts", json!(aart)),
@@ -3121,12 +3141,6 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     let (improved, can_manage) = match &align_course {
         Some(course) => {
             let imp = flag_on(req, course.root_account_id, "improved_outcomes_management").await?;
-            if imp
-                && flag_on_course(req, course.id, "outcome_alignment_summary_with_new_quizzes").await?
-                && outcomes_service_provisioned(req, course.root_account_id).await?
-            {
-                return Err(Fallback("graphql: SearchOutcomeAlignments outcomes service alignments"));
-            }
             let (_, cm) = course_rights_pair(req, course.id, "read", "manage_outcomes").await?;
             (imp, cm)
         }
@@ -3143,13 +3157,21 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
         .map_err(db_err)?;
     let total = rows.len();
 
+    let filtering = matches!(filter, Some("WITH_ALIGNMENTS" | "NO_ALIGNMENTS"));
+    let external = match &align_course {
+        Some(c) if improved && (filtering || (can_manage && !rows.is_empty())) => {
+            external_alignments(req, c.id, c.root_account_id).await?
+        }
+        _ => Vec::new(),
+    };
     let aligned_ids: HashSet<i64> = match &align_course {
-        Some(course) if improved && matches!(filter, Some("WITH_ALIGNMENTS" | "NO_ALIGNMENTS")) => {
+        Some(course) if improved && filtering => {
             rdb::course_aligned_outcome_ids(pool, course.id)
                 .await
                 .map_err(db_err)?
                 .into_iter()
                 .map(|(o, _)| o)
+                .chain(external.iter().map(|(id, _)| crate::api::paginate::ruby_to_i(id)))
                 .collect()
         }
         _ => HashSet::new(),
@@ -3170,7 +3192,11 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     let mut by_outcome: HashMap<i64, Vec<rdb::OutcomeAlignmentRow>> = HashMap::new();
     if let (true, Some(course)) = (show_alignments, &align_course) {
         if !page_ids.is_empty() {
-            for r in rdb::all_outcome_alignments(pool, course.id, &page_ids).await.map_err(db_err)? {
+            let mut quizzes = Vec::new();
+            for &oid in &page_ids {
+                quizzes.extend(outcomes_service::external_quiz_ids(&external, oid).into_iter().map(|id| (oid, id)));
+            }
+            for r in rdb::all_outcome_alignments(pool, course.id, &page_ids, &quizzes).await.map_err(db_err)? {
                 by_outcome.entry(r.learning_outcome_id).or_default().push(r);
             }
         }
@@ -3203,11 +3229,7 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
                         "AssessmentQuestionBank" => format!("{base}/question_banks/{}", a.content_id),
                         _ => base.clone(),
                     };
-                    let prefix = if a.alignment_type == "indirect" { "I" } else { "D" };
-                    let id = match a.module_id {
-                        Some(m) => format!("{prefix}_{}_{m}", a.id),
-                        None => format!("{prefix}_{}", a.id),
-                    };
+                    let (id, items, count) = alignment_details(a, &external);
                     let act = if a.quiz_id.is_some() {
                         Some("quiz")
                     } else if a.discussion_id.is_some() {
@@ -3230,8 +3252,8 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
                             ("moduleName", str_val(a.module_name.as_deref())),
                             ("moduleUrl", a.module_id.map(|m| Value::String(format!("{base}/modules/{m}"))).unwrap_or(Value::Null)),
                             ("moduleWorkflowState", str_val(a.module_workflow_state.as_deref())),
-                            ("quizItems", Value::Null),
-                            ("alignmentsCount", json!(1)),
+                            ("quizItems", items),
+                            ("alignmentsCount", json!(count)),
                         ],
                         "OutcomeAlignment",
                     )
@@ -3271,15 +3293,64 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-/// `extract_domain_jwt` finds outcomes service credentials only under the root
-/// account's `settings[:provision]["outcomes"]`; without them
-/// `get_active_os_alignments` is `{}`.
-async fn outcomes_service_provisioned(req: &GqlRequest, root_account_id: i64) -> Result<bool, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let acct = canvas_db::accounts::layout(pool, root_account_id).await.map_err(db_err)?;
-    Ok(acct
-        .and_then(|a| a.settings)
-        .is_some_and(|s| s.contains("provision")))
+async fn external_alignments(
+    req: &GqlRequest,
+    course_id: i64,
+    root_id: i64,
+) -> Result<Vec<(String, Vec<Value>)>, Fallback> {
+    if !flag_on_course(req, course_id, "outcome_alignment_summary_with_new_quizzes").await? {
+        return Ok(Vec::new());
+    }
+    let ctx = &req.call.ctx;
+    outcomes_service::active_os_alignments(ctx.app.db.default_pool(), course_id, root_id, ctx.clock.now_naive(), ctx.app.test_mode).await
+}
+
+fn supported_alignment(a: &Value) -> bool {
+    matches!(a["artifact_type"].as_str(), Some("quizzes.quiz" | "quizzes.item"))
+}
+
+fn alignment_details(a: &rdb::OutcomeAlignmentRow, external: &[(String, Vec<Value>)]) -> (String, Value, usize) {
+    use std::hash::{BuildHasher, RandomState};
+    let mut items = Value::Null;
+    let mut count = 1;
+    let mut id = match a.alignment_type.as_str() {
+        "external" => {
+            let mut id = format!("E_{}", a.id);
+            let oid = a.learning_outcome_id.to_string();
+            let aid = a.content_id.to_string();
+            let mut quiz_items = Vec::new();
+            let mut ids = Vec::new();
+            count = 0;
+            if let Some((_, alignments)) = external.iter().find(|(key, _)| key == &oid) {
+                for item in alignments {
+                    if item["associated_asset_id"] != aid || !supported_alignment(item) {
+                        continue;
+                    }
+                    count += 1;
+                    if item["artifact_type"] == "quizzes.item" {
+                        let raw = &item["artifact_id"];
+                        let key = raw.as_str().map(str::to_owned).unwrap_or_else(|| raw.to_string());
+                        quiz_items.push(json!({"_id": key, "title": item["title"], "__typename": "QuizItem"}));
+                        ids.push(key);
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                // Ruby String#hash is seeded once per process, including for the same quiz in multiple modules.
+                static SEED: OnceLock<RandomState> = OnceLock::new();
+                let hash = SEED.get_or_init(RandomState::new).hash_one(ids.join("_")) as i64 >> 2;
+                id.push_str(&format!("_IH_{hash}"));
+            }
+            items = Value::Array(quiz_items);
+            id
+        }
+        "indirect" => format!("I_{}", a.id),
+        _ => format!("D_{}", a.id),
+    };
+    if let Some(module) = a.module_id {
+        id.push_str(&format!("_{module}"));
+    }
+    (id, items, count)
 }
 
 /// True when `legacyNode(_id: target_id, type: User)` is visible to `req.user_id`.

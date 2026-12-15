@@ -40,7 +40,9 @@ def norm(b):
     try: v = json.loads(b)
     except Exception: return b
     if isinstance(v, dict) and "error_report_id" in v: v["error_report_id"] = "<id>"
-    return json.dumps(v)
+    # OutcomeAlignmentLoader appends Ruby String#hash, seeded per process.
+    # Keep the assignment, module, quiz items and all other fields intact.
+    return re.sub(r'("_id": "E_\d+_IH_)-?\d+(?=(?:_\d+)?")', r'\1<hash>', json.dumps(v))
 ns = {"S": S, "B": B, "O": O, "json": json}
 if sys.argv[1] != "--snap": exec(open(sys.argv[1]).read(), ns)
 flt = sys.argv[2] if len(sys.argv) > 2 else ""

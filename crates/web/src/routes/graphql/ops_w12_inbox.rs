@@ -797,20 +797,6 @@ fn prepare_id_list(
     }
 }
 
-pub(super) fn kaltura_has_partner(settings_yaml: Option<&str>) -> bool {
-    let Some(s) = settings_yaml else { return false };
-    let Ok(canvas_core::yaml::Value::Hash(pairs)) = canvas_core::yaml::decode(s) else {
-        return false;
-    };
-    let has = |k: &str| {
-        pairs.iter().any(|(pk, pv)| {
-            matches!(pk, canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) if s == k)
-                && !matches!(pv, canvas_core::yaml::Value::Nil | canvas_core::yaml::Value::Bool(false))
-        })
-    };
-    has("partner_id") && has("subpartner_id")
-}
-
 /// The InboxAttachment fragment is shared by reads and AddConversationMessage.
 pub(super) async fn message_attachments(
     req: &GqlRequest,
@@ -906,22 +892,13 @@ pub(super) async fn message_attachments(
     Ok(att_vals)
 }
 
-/// Renders the `InboxConversationMessage` payload for `AddConversationMessage`,
-/// supporting `attachments` (`File`) and unconfigured-Kaltura `mediaComment` errors.
 async fn render_added_message(
     req: &GqlRequest,
     m: &canvas_db::graphql_inbox_outcomes::VisibleConversationMessageRow,
     r: &Render,
 ) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
-    if m.media_comment_id.as_deref().is_some_and(|s| !s.is_empty()) {
-        // Kaltura is checked before the write; reaching here means Kaltura is
-        // unconfigured, so `MediaObject#media_sources` raises `NoMethodError`.
-        return Err(Fallback::after_write(RubyError {
-            class: "NoMethodError",
-            message: "undefined method '[]' for nil".into(),
-        }));
-    }
+    let media = super::media::one(req, m.media_comment_id.as_ref(), super::media::Fragment::Inbox, true).await?;
     let cmp_rows = canvas_db::graphql_inbox_outcomes::message_participant_user_ids(pool, &[m.id])
         .await
         .map_err(db_err)?;
@@ -963,7 +940,7 @@ async fn render_added_message(
     mm.insert("body".into(), Value::String(m.body.clone().unwrap_or_default()));
     mm.insert("attachments".into(), Value::Array(att_vals));
     mm.insert("author".into(), author_v);
-    mm.insert("mediaComment".into(), Value::Null);
+    mm.insert("mediaComment".into(), media);
     mm.insert("recipients".into(), Value::Array(recip_vals));
     mm.insert("__typename".into(), Value::String("ConversationMessage".into()));
     Ok(Value::Object(mm))
@@ -1315,8 +1292,8 @@ async fn add_message(req: &GqlRequest) -> Outcome {
         .filter(|m| !m.is_null())
         .map(super::helpers::id_text);
     let media_comment_type = opt_string(v.get("mediaCommentType"));
-    let conv_text = match v.get("conversationId") {
-        Some(Value::String(s)) => match prepare_relay_or_legacy_id(s, "Conversation") {
+    let conv_text = match super::helpers::var_id(v, "conversationId").as_deref() {
+        Some(s) => match prepare_relay_or_legacy_id(s, "Conversation") {
             Prepared::Id(t) => Some(t),
             Prepared::WrongType => None,
             Prepared::InvalidInput => {
@@ -1352,13 +1329,6 @@ async fn add_message(req: &GqlRequest) -> Outcome {
             _ => None,
         },
     };
-
-    if media_comment_id.is_some() {
-        let ks = idb::kaltura_plugin_settings(pool).await.map_err(db_err)?;
-        if kaltura_has_partner(ks.as_deref()) {
-            return Err(Fallback("graphql: AddConversationMessage kaltura mediaSources"));
-        }
-    }
 
     let mut params = Map::new();
     params.insert("recipients".into(), json!(str_list(v.get("recipients"))));

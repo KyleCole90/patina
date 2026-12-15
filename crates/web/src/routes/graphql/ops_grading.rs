@@ -5036,12 +5036,6 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
         false
     };
     let media_map: HashMap<String, ggdb::CommentMediaObjectRow> = if !all_media_ids.is_empty() {
-        if ggdb::kaltura_plugin_enabled(pool)
-            .await
-            .map_err(super::raised::db_err)?
-        {
-            return Err(Fallback("graphql: student comment kaltura media"));
-        }
         ggdb::media_objects_by_media_ids(pool, &all_media_ids)
             .await
             .map_err(super::raised::db_err)?
@@ -5151,8 +5145,9 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
             .and_then(|mid| media_map.get(mid))
             .map(|mo| {
                 let mut mm = Map::new();
-                mm.insert("id".into(), Value::String(mo.id.to_string()));
-                mm.insert("mediaDownloadUrl".into(), Value::Null);
+                mm.insert("id".into(), Value::String(mo.media_id.clone()));
+                let url = mo.attachment_id.map(|id| format!("{origin}/files/{id}/download?download_frd=1"));
+                mm.insert("mediaDownloadUrl".into(), json!(url));
                 Value::Object(mm)
             })
             .unwrap_or(Value::Null);
@@ -6188,7 +6183,7 @@ async fn peer_review_files(
     can_read_sub: bool,
     previews: Option<&PeerReviewPreviews>,
     with_typename: bool,
-) -> Result<Vec<Value>, Fallback> {
+) -> Result<Result<Vec<Value>, usize>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let rows: HashMap<i64, gmdb::ModuleItemFileRow> = gmdb::module_item_files(pool, ids)
         .await
@@ -6196,9 +6191,10 @@ async fn peer_review_files(
         .into_iter()
         .map(|f| (f.id, f))
         .collect();
-    if rows.len() != ids.len() {
-        // guard: submissions keep their attachments (they are only soft-deleted)
-        return Err(Fallback("graphql: peer review submission missing attachment"));
+    // IDLoader returns nil for a permanently removed attachment. The
+    // list is nullable but its elements are not, so bubble to attachments.
+    if let Some(index) = ids.iter().position(|id| !rows.contains_key(id)) {
+        return Ok(Err(index));
     }
     // `attachment_access_blocked?`: a submission `:read` grant overrides a lock
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await.map_err(super::raised::db_err)?.map(|a| a.id);
@@ -6229,8 +6225,10 @@ async fn peer_review_files(
             let base = format!("{origin}/courses/{}/assignments/{}", asgn.context_id, asgn.id);
             if asgn.anonymous_peer_reviews == Some(true) {
                 let Some(anon) = ar.sub_anonymous_id.as_deref() else {
-                    // guard: `Submission#set_anonymous_id` fills it before every save
-                    return Err(Fallback("graphql: peer review submission without anonymous id"));
+                    return Err(Fallback::raised("ActionController::UrlGenerationError", format!(
+                        "No route matches {{action: \"show\", anonymous_id: nil, assignment_id: {}, controller: \"submissions/anonymous_downloads\", course_id: {}, download: {id}}}",
+                        asgn.id, asgn.context_id,
+                    )));
                 };
                 Value::String(format!("{base}/anonymous_submissions/{anon}?download={id}"))
             } else {
@@ -6269,7 +6267,7 @@ async fn peer_review_files(
         }
         out.push(Value::Object(v));
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcome {
@@ -6427,7 +6425,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
 
     // `AssignmentType#description`: `low_level_locked_for?(check_policies: true)`
     let me = Some(UserId(req.user_id));
-    let (read_as_admin, paces, unlock_at, lock_at, could_be_locked, can_manage_grades) = flags
+    let (read_as_admin, paces, unlock_at, lock_at, could_be_locked, can_manage_grades, quiz_visible) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let c = facts.courses.get(&CourseId(asgn.context_id));
@@ -6445,6 +6443,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                 l,
                 cbl,
                 c.is_some_and(|c| p.grants(c, me, "manage_grades")),
+                c.is_some_and(|c| c.is_public || p.grants(c, me, "participate_as_student")),
             )
         })
         .await
@@ -6466,13 +6465,21 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                     true
                 } else if !paces && lock_at.is_some_and(|l| l < now) {
                     false
-                } else if matches!(
-                    asgn.submission_types.as_deref(),
-                    Some("discussion_topic" | "online_quiz" | "wiki_page")
-                ) {
-                    return Err(Fallback("graphql: peer review description submittable lock"));
                 } else {
-                    false
+                    let kind = match asgn.submission_types.as_deref() {
+                        Some("discussion_topic") => "DiscussionTopic",
+                        Some("wiki_page") if facts.courses.get(&CourseId(asgn.context_id))
+                            .is_some_and(|c| c.settings.truthy("conditional_release")) => "WikiPage",
+                        Some("online_quiz") => "Quizzes::Quiz",
+                        _ => "",
+                    };
+                    match ggdb::peer_review_submittable(pool, asgn.id, kind, req.user_id).await? {
+                        Some((id, true)) => {
+                            super::ops_reads::item_module_locked(req, asgn.context_id, kind, id, req.user_id).await?
+                                || (kind == "Quizzes::Quiz" && !quiz_visible)
+                        }
+                        _ => false,
+                    }
                 }
             };
             if hidden {
@@ -6731,6 +6738,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let non_dig = non_digital_submission(asgn.submission_types.as_deref());
     let is_anon_pr = asgn.anonymous_peer_reviews == Some(true);
     let mut ar_vals = Vec::with_capacity(ars.len());
+    let mut file_errors = Vec::new();
     let mut previews = None;
     for ar in &ars {
         let media_val = match ar.sub_media_comment_id.as_deref().filter(|m| !m.is_empty()) {
@@ -6765,7 +6773,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         let mut seen = HashSet::new();
         att_ids.retain(|id| seen.insert(*id));
         let attachments_val = if att_ids.is_empty() {
-            vec![]
+            Value::Array(Vec::new())
         } else {
             // the submission's `:read`: its owner, a grader, or a peer reviewer
             // past the reviewer's own submission
@@ -6781,8 +6789,19 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
             if previews.is_none() {
                 previews = Some(peer_review_previews(req, &asgn, read_as_admin, can_manage_grades).await?);
             }
-            peer_review_files(req, &asgn, ar, &att_ids, reviewer, can_read_sub, previews.as_ref().and_then(Option::as_ref), with_typename)
-                .await?
+            match peer_review_files(req, &asgn, ar, &att_ids, reviewer, can_read_sub, previews.as_ref().and_then(Option::as_ref), with_typename).await? {
+                Ok(files) => Value::Array(files),
+                Err(index) => {
+                    let path = ["assignment", "assessmentRequestsForCurrentUser", "submission", "attachments"];
+                    let (line, column) = super::helpers::field_path_pos(&req.raw_query, &path).unwrap_or_default();
+                    file_errors.push(json!({
+                        "message": "Cannot return null for non-nullable element of type 'File' for Submission.attachments",
+                        "locations": [{"line": line, "column": column}],
+                        "path": [path[0], path[1], ar_vals.len(), path[2], path[3], index]
+                    }));
+                    Value::Null
+                }
+            }
         };
         let rewritten_body = match ar.sub_body.as_deref() {
             Some(b) if html_needs_user_content_rewrite(b) => {
@@ -6889,7 +6908,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         );
         sm.insert("submittedAt".into(), opt_iso8601(ar.sub_submitted_at));
         sm.insert("mediaObject".into(), media_val);
-        sm.insert("attachments".into(), Value::Array(attachments_val));
+        sm.insert("attachments".into(), attachments_val);
         sm.insert("user".into(), sub_user_val);
         sm.insert(
             "anonymousId".into(),
@@ -7006,6 +7025,9 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     }
     let mut data = Map::new();
     data.insert("assignment".into(), Value::Object(a_obj));
+    if !file_errors.is_empty() {
+        return Ok(req.call.json(json!({"errors": file_errors, "data": data})));
+    }
     Ok(req.call.json(data_response(data)))
 }
 
@@ -7341,32 +7363,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
         false
     };
 
-    let (media_map, tracks_by_mo): (
-        HashMap<String, ggdb::CommentMediaObjectRow>,
-        HashMap<i64, Vec<ggdb::CommentMediaTrackRow>>,
-    ) = if !all_media_ids.is_empty() {
-        if ggdb::kaltura_plugin_enabled(pool)
-            .await
-            .map_err(super::raised::db_err)?
-        {
-            return Err(Fallback("graphql: student comment kaltura media"));
-        }
-        let mos = ggdb::media_objects_by_media_ids(pool, &all_media_ids)
-            .await
-            .map_err(super::raised::db_err)?;
-        let mo_ids: Vec<i64> = mos.iter().map(|m| m.id).collect();
-        let tracks = ggdb::media_tracks_for_objects(pool, &mo_ids)
-            .await
-            .map_err(super::raised::db_err)?;
-        let mut tmap: HashMap<i64, Vec<ggdb::CommentMediaTrackRow>> = HashMap::new();
-        for t in tracks {
-            tmap.entry(t.media_object_id).or_default().push(t);
-        }
-        let mmap = mos.into_iter().map(|m| (m.media_id.clone(), m)).collect();
-        (mmap, tmap)
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
+    let media_map = super::media::load(req, &all_media_ids, super::media::Fragment::Submission, with_typename).await?;
 
     // `Submission#read?(current_user)`
     let part_state = ggdb::submission_participation_state(pool, sub.submission_id, req.user_id)
@@ -7484,56 +7481,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
             .media_comment_id
             .as_deref()
             .and_then(|mid| media_map.get(mid))
-            .map(|mo| {
-                let tracks_vals: Vec<Value> = tracks_by_mo
-                    .get(&mo.id)
-                    .map(|ts| {
-                        ts.iter()
-                            .filter(|t| t.attachment_id.is_none() || t.attachment_id == mo.attachment_id)
-                            .map(|t| {
-                                let mut tm = Map::new();
-                                tm.insert("_id".into(), Value::String(t.id.to_string()));
-                                tm.insert(
-                                    "locale".into(),
-                                    t.locale.clone().map_or(Value::Null, Value::String),
-                                );
-                                tm.insert(
-                                    "content".into(),
-                                    t.content.clone().map_or(Value::Null, Value::String),
-                                );
-                                tm.insert(
-                                    "kind".into(),
-                                    t.kind.clone().map_or(Value::Null, Value::String),
-                                );
-                                if with_typename {
-                                    tm.insert("__typename".into(), Value::String("MediaTrack".into()));
-                                }
-                                Value::Object(tm)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mt = mo
-                    .media_type
-                    .as_deref()
-                    .filter(|t| matches!(*t, "audio" | "video"))
-                    .map(|t| Value::String(t.to_string()))
-                    .unwrap_or(Value::Null);
-                let mut mm = Map::new();
-                mm.insert("id".into(), Value::String(encode_relay_id("MediaObject", mo.id)));
-                mm.insert("_id".into(), Value::String(mo.media_id.clone()));
-                mm.insert("mediaSources".into(), Value::Array(Vec::new()));
-                mm.insert("mediaTracks".into(), Value::Array(tracks_vals));
-                mm.insert("mediaType".into(), mt);
-                mm.insert(
-                    "title".into(),
-                    mo.title.clone().map_or(Value::Null, Value::String),
-                );
-                if with_typename {
-                    mm.insert("__typename".into(), Value::String("MediaObject".into()));
-                }
-                Value::Object(mm)
-            })
+            .cloned()
             .unwrap_or(Value::Null);
 
         // `Sanitize.clean((object.comment || "").to_s, CanvasSanitize::SANITIZE)`
@@ -8196,7 +8144,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
 // 14. NextSubmission
 // ============================================================================
 
-fn omit_typenames(value: &mut Value) {
+pub(super) fn omit_typenames(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             fields.retain(|key, _| key != "__typename");

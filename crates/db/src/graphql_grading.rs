@@ -2338,15 +2338,6 @@ pub async fn media_tracks_for_objects(
     .await
 }
 
-pub async fn kaltura_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM public.plugin_settings WHERE name = 'kaltura' AND disabled = FALSE LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(found.is_some())
-}
-
 /// The submission ids of a page of `CourseType#submissions_connection` in
 /// the order Rails reads them: its own SQL (no ORDER BY) with the user and
 /// assignment ids inlined as ActiveRecord inlines them.
@@ -2539,4 +2530,28 @@ pub async fn media_object_by_media_id(
         .bind(media_id)
         .fetch_optional(pool)
         .await
+}
+
+/// Graded pages and topics use the assignment's dates. Quizzes also
+/// check a manual unlock on the viewer's first submission.
+pub async fn peer_review_submittable(
+    pool: &PgPool,
+    assignment: i64,
+    kind: &str,
+    user: i64,
+) -> Result<Option<(i64, bool)>, sqlx::Error> {
+    let query = match kind {
+        "DiscussionTopic" => "SELECT id, COALESCE(could_be_locked, false)
+            FROM public.discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL
+            ORDER BY created_at LIMIT 1",
+        "WikiPage" => "SELECT id, COALESCE(could_be_locked, false)
+            FROM public.wiki_pages WHERE assignment_id = $1 LIMIT 1",
+        "Quizzes::Quiz" => return sqlx::query_as(
+            "SELECT q.id, NOT COALESCE((SELECT manually_unlocked FROM public.quiz_submissions
+             WHERE quiz_id = q.id AND user_id = $2 ORDER BY id LIMIT 1), false)
+             FROM public.quizzes q WHERE assignment_id = $1 LIMIT 1",
+        ).bind(assignment).bind(user).fetch_optional(pool).await,
+        _ => return Ok(None),
+    };
+    sqlx::query_as(query).bind(assignment).fetch_optional(pool).await
 }

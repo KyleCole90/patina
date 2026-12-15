@@ -753,10 +753,12 @@ pub async fn all_outcome_alignments(
     pool: &PgPool,
     course_id: i64,
     outcome_ids: &[i64],
+    external: &[(i64, i64)],
 ) -> Result<Vec<OutcomeAlignmentRow>, sqlx::Error> {
     if outcome_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let (outcomes, quizzes): (Vec<_>, Vec<_>) = external.iter().copied().unzip();
     sqlx::query_as(
         "WITH asg AS (
            SELECT a.id AS assignment_id, a.submission_types AS assignment_submission_types,
@@ -817,10 +819,21 @@ pub async fn all_outcome_alignments(
          )
          SELECT * FROM direct
          UNION
-         SELECT * FROM indirect",
+         SELECT * FROM indirect
+         UNION
+         SELECT a.id, 'external', os.outcome_id, a.id, 'Assignment', a.context_id, a.context_type,
+                a.title, a.id, a.submission_types, a.workflow_state, NULL, NULL,
+                mods.module_id, mods.module_name, mods.module_workflow_state
+         FROM unnest($3::bigint[], $4::bigint[]) os(outcome_id, quiz_id)
+         JOIN public.assignments a ON a.id = os.quiz_id
+         LEFT JOIN mods ON mods.assignment_content_id = a.id AND mods.assignment_content_type = 'Assignment'
+         WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
+           AND a.workflow_state <> 'deleted'",
     )
     .bind(course_id)
     .bind(outcome_ids)
+    .bind(outcomes)
+    .bind(quizzes)
     .fetch_all(pool)
     .await
 }
@@ -830,6 +843,7 @@ pub async fn all_outcome_alignments(
 pub async fn course_indirect_alignment_stats(
     pool: &PgPool,
     course_id: i64,
+    external_quiz_ids: &[i64],
 ) -> Result<(i64, i64), sqlx::Error> {
     let direct_art_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT content_id FROM public.content_tags
@@ -851,6 +865,7 @@ pub async fn course_indirect_alignment_stats(
     .fetch_all(pool)
     .await?;
     let mut art_set: std::collections::HashSet<Option<i64>> = direct_art_ids.into_iter().map(Some).collect();
+    art_set.extend(external_quiz_ids.iter().copied().map(Some));
     let mut indirect_total: i64 = 0;
     for (bank_id, outcome_count) in bank_rows {
         let quiz_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(

@@ -13,6 +13,7 @@ mod assets;
 mod doc;
 mod exec;
 mod helpers;
+mod media;
 pub(crate) use helpers::ruby_inspect;
 pub(crate) mod raised;
 mod variables;

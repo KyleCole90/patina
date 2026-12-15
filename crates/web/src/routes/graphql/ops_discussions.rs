@@ -714,6 +714,17 @@ pub(super) struct ResolvedContext {
     pub(super) root_account_id: i64,
 }
 
+impl ResolvedContext {
+    fn resolve_group_parent(&self, facts: &mut canvas_policy::facts::Facts) {
+        if self.course.is_none() && let Some(group) = &self.group
+            && group.context_type == "Course"
+            && let Some(g) = facts.coursework.groups.get_mut(&group.id)
+        {
+            g.context = coursework_facts::GroupContext::Other;
+        }
+    }
+}
+
 pub(super) async fn resolve_topic_context(
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
@@ -741,34 +752,27 @@ pub(super) async fn resolve_topic_context(
             else {
                 return Err(Fallback::raised("NoMethodError", "undefined method 'grants_all_rights?' for nil".into()));
             };
-            if group.context_type == "Course" {
-                let Some(course) = ddb::find_course_meta(pool, group.context_id)
-                    .await
-                    .map_err(db_err)?
-                else {
-                    return Err(Fallback("graphql: discussion group missing course"));
-                };
-                let root_account_id = course.root_account_id;
-                Ok(ResolvedContext {
-                    course: Some(course),
-                    group: Some(group),
-                    admin_group_id: None,
-                    root_account_id,
-                })
-            } else if group.context_type == "Account" {
-                let gid = group.id;
-                let root_account_id = group.root_account_id;
-                Ok(ResolvedContext {
-                    course: None,
-                    group: Some(group),
-                    admin_group_id: Some(gid),
-                    root_account_id,
-                })
+            // A group can outlive its course. Group rights still apply
+            // when the parent association returns nil.
+            let course = if group.context_type == "Course" {
+                ddb::find_course_meta(pool, group.context_id).await.map_err(db_err)?
             } else {
-                Err(Fallback("graphql: unsupported group context"))
-            }
+                None
+            };
+            Ok(ResolvedContext {
+                root_account_id: course.as_ref().map_or(group.root_account_id, |c| c.root_account_id),
+                course,
+                admin_group_id: (group.context_type == "Account").then_some(group.id),
+                group: Some(group),
+            })
         }
-        _ => Err(Fallback("graphql: unsupported topic context")),
+        "User" | "Account" => Ok(ResolvedContext {
+            course: None,
+            group: None,
+            admin_group_id: None,
+            root_account_id: topic.root_account_id,
+        }),
+        other => Err(super::helpers::missing_context_type(other)),
     }
 }
 
@@ -2480,6 +2484,7 @@ pub(super) async fn discussion_node(
     coursework_facts::load(pool, &mut facts, &cw_scope_topic)
         .await
         .map_err(db_err)?;
+    ctx.resolve_group_parent(&mut facts);
 
     let (can_read, can_read_as_admin, course_paces_enabled, topic_dates, root_dates) = flags
         .settle(&env, |f| {
@@ -3858,6 +3863,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
         .map_err(db_err)?;
+    ctx.resolve_group_parent(&mut facts);
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -4712,6 +4718,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
         .map_err(db_err)?;
+    ctx.resolve_group_parent(&mut facts);
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -4966,6 +4973,7 @@ pub(super) async fn view_entries(
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
         .map_err(db_err)?;
+    ctx.resolve_group_parent(&mut facts);
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -5152,6 +5160,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
         .map_err(db_err)?;
+    ctx.resolve_group_parent(&mut facts);
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -5394,6 +5403,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
         .map_err(db_err)?;
+    ctx.resolve_group_parent(&mut facts);
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -5579,6 +5589,7 @@ pub(super) async fn topic_node_rights(
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
         .map_err(db_err)?;
+    ctx.resolve_group_parent(&mut facts);
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();

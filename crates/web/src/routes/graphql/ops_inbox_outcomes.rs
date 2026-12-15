@@ -2743,7 +2743,11 @@ async fn resolve_conversation_context(
                 None => (false, None, "account"),
             }
         }
-        _ => return Err(Fallback("graphql: unsupported conversation context_type")),
+        "User" => {
+            let name = canvas_db::graphql_reads::user_name(pool, cid).await?;
+            (name.is_some(), name, "user")
+        }
+        other => return Err(super::helpers::missing_context_type(other)),
     };
     if !exists {
         return Ok((None, None));
@@ -3115,16 +3119,7 @@ pub(super) async fn build_message_nodes(
     // MediaObjectLoader indexes only current media ids. Cached flags may
     // still be set after the media object or attachment has gone away.
     let media_ids: Vec<_> = messages.iter().filter_map(|m| m.media_comment_id.clone()).collect();
-    if !canvas_db::graphql_grading::media_objects_by_media_ids(pool, &media_ids)
-        .await.map_err(super::raised::db_err)?.is_empty()
-    {
-        let settings = canvas_db::graphql_w12_inbox::kaltura_plugin_settings(pool)
-            .await.map_err(super::raised::db_err)?;
-        if super::ops_w12_inbox::kaltura_has_partner(settings.as_deref()) {
-            return Err(Fallback("graphql: conversation mediaSources from Kaltura"));
-        }
-        return Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()));
-    }
+    let media = super::media::load(req, &media_ids, super::media::Fragment::Inbox, apollo).await?;
     let with_att = gio::messages_with_attachment_associations(pool, &msg_ids)
         .await
         .map_err(super::raised::db_err)?;
@@ -3175,7 +3170,8 @@ pub(super) async fn build_message_nodes(
             None => Value::Null,
         };
         mm.insert("author".into(), author_v);
-        mm.insert("mediaComment".into(), Value::Null);
+        let comment = m.media_comment_id.as_ref().and_then(|id| media.get(id)).cloned();
+        mm.insert("mediaComment".into(), comment.unwrap_or_default());
 
         let cmps = cmp_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
         let mut recip_vals = Vec::new();
@@ -3860,7 +3856,8 @@ pub(super) async fn authorize_outcome_group_read(
             let mut perm = GqlPerm::load(&req.call, scope, &OutcomesRubricsScope::default()).await?;
             perm.site_admin_grants(me, "read_global_outcomes").await
         }
-        _ => Err(Fallback("graphql: unknown outcome group context_type")),
+        (Some("User" | "Group"), _) | (None, _) => Ok(false),
+        (Some(kind), _) => Err(super::helpers::missing_context_type(kind)),
     }
 }
 
@@ -5311,7 +5308,25 @@ async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
             }
             ok
         }
-        _ => return Err(Fallback("graphql: RubricQuery unknown context_type")),
+        "Group" | "User" => {
+            let group = r.context_type == "Group";
+            let scope = GroupScope {
+                users: vec![me, UserId(r.context_id)],
+                groups: if group { vec![r.context_id] } else { vec![] },
+                ..Default::default()
+            };
+            let mut perm = GqlPerm::load(&req.call, scope, &OutcomesRubricsScope::default()).await?;
+            perm.ask(|p| {
+                ["read", "read_rubrics", "manage_rubrics", "manage_assignments_edit", "manage"].iter().any(|right| {
+                    if group {
+                        p.facts.group_facts.groups.get(&r.context_id).is_some_and(|g| p.grants(g, Some(me), right))
+                    } else {
+                        p.facts.users.get(&UserId(r.context_id)).is_some_and(|u| p.grants(u, Some(me), right))
+                    }
+                })
+            }).await?
+        }
+        other => return Err(super::helpers::missing_context_type(other)),
     };
     if !can_read {
         return null_field(req, "rubric");

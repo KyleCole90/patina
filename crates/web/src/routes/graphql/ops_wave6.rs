@@ -4410,21 +4410,6 @@ async fn handle_create_student_submission_comment(
         if !gw6::media_object_exists_by_media_id(pool, mid).await.map_err(db_err)? {
             return graphql_exec_error(req, "createSubmissionComment", "not found");
         }
-        // `MediaObject#media_sources` calls Kaltura outbound HTTP when Kaltura is configured.
-        let ks = canvas_db::graphql_w12_inbox::kaltura_plugin_settings(pool).await.map_err(db_err)?;
-        let kaltura_configured = ks.as_deref().is_some_and(|raw| {
-            yaml::decode(raw).ok().is_some_and(|v| {
-                v.get("partner_id").is_some_and(|p| match p {
-                    YVal::Nil => false,
-                    YVal::Str(s) => !s.trim().is_empty(),
-                    YVal::Int(_) => true,
-                    _ => false,
-                })
-            })
-        });
-        if kaltura_configured && !inbox {
-            return Err(Fallback("graphql: CreateStudentSubmissionComment kaltura mediaSources"));
-        }
     }
 
     let attachments = if file_id_missing {
@@ -4667,6 +4652,10 @@ async fn handle_create_student_submission_comment(
 
     let mut first_comment: Option<(i64, chrono::NaiveDateTime)> = None;
     for (target_sid, target_uid, gcid_uuid) in targets {
+        // on_create_send_to_streams serializes the submission instance
+        // held by the comment, before the counter cache is refreshed.
+        let prior_count = canvas_db::submissions_grading::load_submission_by_id(pool, target_sid)
+            .await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?.submission_comments_count;
         let (cid, updated_at) = gw6::insert_student_submission_comment_ext(
             pool,
             target_sid,
@@ -4687,6 +4676,9 @@ async fn handle_create_student_submission_comment(
         )
         .await
         .map_err(crate::api::Fallback::after_write)?;
+        let mut stream_submission = canvas_db::submissions_grading::load_submission_by_id(pool, target_sid)
+            .await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+        stream_submission.submission_comments_count = prior_count;
         if first_comment.is_none() {
             first_comment = Some((cid, updated_at));
         }
@@ -4704,7 +4696,7 @@ async fn handle_create_student_submission_comment(
             )
             .await
             .map_err(crate::api::Fallback::after_write)?;
-            canvas_db::submission_callbacks::send_comment_to_stream(pool, target_sid, now)
+            canvas_db::submission_callbacks::stream_comment_on_loaded(pool, &stream_submission, &[target_uid], now)
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
         } else {
@@ -4739,9 +4731,9 @@ async fn handle_create_student_submission_comment(
                     })
                     .await
                     .map_err(crate::api::Fallback::after_write)?;
-                canvas_db::submission_callbacks::send_comment_to_stream_recipients(
+                canvas_db::submission_callbacks::stream_comment_on_loaded(
                     pool,
-                    target_sid,
+                    &stream_submission,
                     &recipients,
                     now,
                 )
@@ -4755,15 +4747,6 @@ async fn handle_create_student_submission_comment(
     if let (Some((pr_sub_id, facts)), Some(ar)) = (&pr_submission, &peer_ar) {
         submit_peer_review(req, sub.assignment_id, sub.course_id, *pr_sub_id, facts, ar.assessor_id.unwrap_or(req.user_id), now)
             .await.map_err(Fallback::after_write)?;
-    }
-
-    // When `mediaObjectId` is set and Kaltura is unconfigured, Rails wrote the comment and then
-    // `MediaObject#media_sources` raised `NoMethodError: undefined method '[]' for nil`.
-    if media_object_id.is_some() && !inbox {
-        return Err(Fallback::after_write(RubyError {
-            class: "NoMethodError",
-            message: "undefined method '[]' for nil".into(),
-        }));
     }
 
     if inbox {
@@ -4835,7 +4818,9 @@ async fn handle_create_student_submission_comment(
     c_obj.insert("attachments".into(), Value::Array(att_nodes));
     c_obj.insert("author".into(), Value::Object(author_obj));
     c_obj.insert("htmlComment".into(), Value::String(html_comment));
-    c_obj.insert("mediaObject".into(), Value::Null);
+    let media = super::media::one(req, media_object_id.as_ref(), super::media::Fragment::Submission, include_typename)
+        .await.map_err(Fallback::after_write)?;
+    c_obj.insert("mediaObject".into(), media);
     c_obj.insert("read".into(), Value::Bool(true));
     c_obj.insert("updatedAt".into(), Value::String(iso8601(updated_at)));
     add_typename(&mut c_obj, include_typename, "SubmissionComment");
