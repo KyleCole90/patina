@@ -177,3 +177,35 @@ def jwks(s):
 
 
 SETS["jwks"] = jwks
+
+
+def notify_grade(s):
+    base = f"/api/v1/courses/{s['course']}/assignments/{s['assignment']}/submissions/"
+    targets = list(s["students"].items()) + [("denied", s["students"]["default"]), ("anon", s["students"]["default"])]
+    return [Case(f"grade {kind}", base + str(uid), {"denied": "plain", "anon": None}.get(kind, "teacher"),
+                 method="PUT", form={"submission[posted_grade]": "8"}, write=True) for kind, uid in targets]
+
+
+SETS["notify_grade"] = notify_grade
+SETS["notify_grade_limit"] = notify_grade
+
+
+def a11y_fixes(s):
+    return [Case(f"fix {kind} {who}", f"/courses/{s['course']}/accessibility_issues/{issue}", who,
+                 method="PATCH", form={"workflow_state": "resolved", "value": "cat"}, write=True)
+            for kind, issue in s["issues"].items() for who in ["teacher", "plain", None]]
+
+
+SETS["a11y_fixes"] = a11y_fixes
+
+
+def wiki_notice(s):
+    path = f"/api/v1/courses/{s['course']}/pages/{s['page']}"
+    bodies = {"links": '<a href="/courses/1">Home</a> <img src="/a.png" alt="cat">',
+              "table": "<table><tr><td>Cell</td></tr></table>"}
+    return [Case(f"wiki {kind} {who}", path, who, method="PUT", write=True,
+                 form={"wiki_page[body]": body, "wiki_page[notify_of_update]": "true"})
+            for kind, body in bodies.items() for who in ["teacher", "plain", None]]
+
+
+SETS["wiki_notice"] = wiki_notice

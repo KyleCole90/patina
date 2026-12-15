@@ -122,7 +122,21 @@ end
 # Accessibility checker past Ruby's stack: walk_dom_tree overflows with an
 # img leaf deeper than ~1005 divs, the fix preview's traverse past 1011.
 a11y = {}
-if variant.start_with?("a11y")
+if variant == "a11y_fixes"
+  root.enable_feature!(:a11y_checker_ga1)
+  body = '<img src="cat.png">'
+  course = Course.create!(account: root, name: "A11y", workflow_state: "available", syllabus_body: body)
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  root.enable_feature!(:syllabus_versioning)
+  assignment = course.assignments.create!(title: "Discussion", submission_types: "discussion_topic", points_possible: 5)
+  topic = course.discussion_topics.create!(title: "Discussion", message: body, assignment:)
+  issues = { syllabus: { is_syllabus: true }, graded: { context: topic } }.transform_values do |attributes|
+    scan = AccessibilityResourceScan.create!(course:, issue_count: 1, **attributes)
+    AccessibilityIssue.create!(course:, accessibility_resource_scan: scan, rule_type: "img-alt",
+                               node_path: ".//img", **attributes).id
+  end
+  os = { course: course.id, issues:, plain_p: plain.pseudonyms.first.id }
+elsif variant.start_with?("a11y")
   root.enable_feature!(:a11y_checker_ga1)
   course = Course.create!(account: root, name: "A11y", workflow_state: "available")
   course.enroll_teacher(teacher, enrollment_state: "active")
@@ -145,6 +159,50 @@ if variant.start_with?("a11y")
     a11y[:announcements] = { "img300" => course.announcements.create!(title: "a300", message: deep[300, "<img src=a.png>"]).id }
     a11y[:topics] = { "img300" => course.discussion_topics.create!(title: "t300", message: deep[300, "<img src=a.png>"]).id }
   end
+end
+
+if variant == "wiki_notice"
+  course = Course.create!(account: root, name: "Notifications", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  student, = make_user(root, "Student One")
+  course.enroll_student(student, enrollment_state: "active")
+  page = course.wiki_pages.create!(title: "HTML and Course_ID", body: "Original", workflow_state: "active")
+  page.update_column(:created_at, Time.utc(2026, 1, 1))
+  notice = Notification.create!(name: "Updated Wiki Page", category: "Course Content", delay_for: 120)
+  student.email_channel.notification_policies.find_or_initialize_by(notification: notice).update!(frequency: "immediately")
+  os = { course: course.id, page: page.url, plain_p: plain.pseudonyms.first.id }
+end
+
+if variant.start_with?("notify_grade")
+  course = Course.create!(account: root, name: "Grading", workflow_state: "available")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  assignment = course.assignments.create!(title: "Essay", submission_types: "online_text_entry", points_possible: 10, workflow_state: "published")
+  notice = Notification.create!(name: "Submission Graded", category: "Grading", delay_for: 120)
+  Setting.set("max_messages_per_day_per_user", "0") if variant == "notify_grade_limit"
+  students = %w[default course account disabled bounce roots nickname push slack].to_h do |kind|
+    student, = make_user(root, "Student #{kind}")
+    course.enroll_student(student, enrollment_state: "active")
+    assignment.submit_homework(student, body: "Example", submission_type: "online_text_entry")
+    channel = student.email_channel
+    case kind
+    when "course", "account"
+      channel.notification_policy_overrides.create!(context: root, notification: notice, frequency: "weekly")
+      channel.notification_policy_overrides.create!(context: course, notification: notice, frequency: "daily") if kind == "course"
+    when "disabled"
+      NotificationPolicyOverride.enable_for_context(student, course, enable: false)
+    when "bounce"
+      channel.update_column(:bounce_count, 1)
+    when "roots"
+      channel.update_column(:root_account_ids, [])
+    when "nickname"
+      student.set_preference(:course_nicknames, course.id, "My Course")
+    when "push", "slack"
+      other = student.communication_channels.create!(path: "channel-#{kind}", path_type: kind, workflow_state: "active")
+      other.notification_policies.find_or_initialize_by(notification: notice).update!(frequency: "immediately")
+    end
+    [kind, student.id]
+  end
+  os = { course: course.id, assignment: assignment.id, students:, plain_p: plain.pseudonyms.first.id }
 end
 
 if variant == "quiz_destroy"
