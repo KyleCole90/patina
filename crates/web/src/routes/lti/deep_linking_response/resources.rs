@@ -8,7 +8,7 @@ use canvas_db::{
     modules_rows as modules,
 };
 
-pub(super) fn custom(item: &Value) -> Option<String> {
+pub(crate) fn custom(item: &Value) -> Option<String> {
     let mut fields = match item.get("custom")? {
         Value::String(s) => serde_json::from_str::<Map<String, Value>>(s).ok()?,
         Value::Object(map) => map.clone(),

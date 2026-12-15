@@ -31,7 +31,7 @@ pub(crate) use asset_processor::{
 pub(crate) use authorize::dev_key_test_cluster_blocked;
 pub(crate) use authorize::origin_from_url;
 mod data_services;
-mod deep_linking_response;
+pub(crate) mod deep_linking_response;
 pub mod crypto;
 mod external_content;
 mod bookmark;

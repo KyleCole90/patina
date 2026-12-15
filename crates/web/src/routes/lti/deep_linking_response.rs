@@ -3,7 +3,7 @@
 //! - `POST /courses/:course_id/deep_linking_response`
 //! - `POST /groups/:group_id/deep_linking_response`
 
-mod resources;
+pub(crate) mod resources;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};

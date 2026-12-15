@@ -520,7 +520,7 @@ async fn sqs_call(
 
 /// `ConfigFile.load(name)`: the Rails environment's section of
 /// `config/<name>.yml`, if any.
-pub(super) fn config_file(name: &str) -> Option<yaml_rust2::Yaml> {
+pub(crate) fn config_file(name: &str) -> Option<yaml_rust2::Yaml> {
     let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
     let text = std::fs::read_to_string(std::path::Path::new(&root).join(format!("config/{name}.yml"))).ok()?;
     let doc = yaml_rust2::YamlLoader::load_from_str(&text).ok()?.into_iter().next()?;

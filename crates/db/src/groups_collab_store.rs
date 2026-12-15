@@ -822,13 +822,17 @@ pub async fn count_course_diff_tags(pool: &PgPool, course_id: i64) -> Result<i64
     .await
 }
 
-pub async fn active_group_overrides_exist(pool: &PgPool, group_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.assignment_overrides \
-         WHERE set_type = 'Group' AND set_id = $1 AND workflow_state = 'active')",
+/// Group#remove_active_overrides. A tag may target a page or module
+/// without an assignment. Child overrides are destroyed by their parent.
+pub async fn tag_overrides(pool: &PgPool, groups: &[i64]) -> Result<Vec<(i64, Option<i64>, bool)>, Error> {
+    sqlx::query_as(
+        "SELECT o.id, o.assignment_id, COALESCE(a.only_visible_to_overrides, false) \
+         FROM public.assignment_overrides o LEFT JOIN public.assignments a ON a.id = o.assignment_id \
+         WHERE o.set_type = 'Group' AND o.set_id = ANY($1) AND o.workflow_state = 'active' \
+           AND o.parent_override_id IS NULL",
     )
-    .bind(group_id)
-    .fetch_one(pool)
+    .bind(groups)
+    .fetch_all(pool)
     .await
 }
 
@@ -3085,8 +3089,8 @@ pub async fn list_context_collaborations_html(
     context_id: i64,
 ) -> Result<Vec<CollabHtmlRow>, Error> {
     sqlx::query_as(
-        "SELECT c.id, c.collaboration_type, c.user_id, c.title, c.description, c.created_at, \
-                c.type AS kind, c.data, c.resource_link_lookup_uuid, \
+        "SELECT c.id, COALESCE(c.collaboration_type, '') AS collaboration_type, c.user_id, c.title, c.description, c.created_at, \
+                c.type AS kind, c.data, c.resource_link_lookup_uuid::text AS resource_link_lookup_uuid, \
                 u.short_name AS user_short_name, u.name AS user_name \
          FROM public.collaborations c \
          LEFT JOIN public.users u ON u.id = c.user_id \
@@ -4527,7 +4531,7 @@ pub async fn insert_collaboration(conn: &mut PgConnection, c: &NewCollaboration<
     .bind(c.title)
     .bind(c.description)
     .bind(c.url)
-    .bind(c.collaboration_type)
+    .bind((c.class_name != "ExternalToolCollaboration").then_some(c.collaboration_type))
     .bind(c.class_name)
     .bind(c.user_id)
     .bind(c.context_type)
@@ -5045,4 +5049,67 @@ pub async fn conference_uuid(pool: &PgPool, id: i64) -> Result<Option<String>, E
         .fetch_optional(pool)
         .await
         .map(Option::flatten)
+}
+
+pub async fn drive_collaborator(pool: &PgPool, collab: i64, user: i64) -> Result<Option<(i64, Option<String>)>, Error> {
+    sqlx::query_as("SELECT id, authorized_service_user_id FROM public.collaborators WHERE collaboration_id=$1 AND user_id=$2 ORDER BY id LIMIT 1")
+        .bind(collab).bind(user).fetch_optional(pool).await
+}
+
+pub async fn authorize_drive_collaborator(pool: &PgPool, row: i64, service: Option<&str>, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE public.collaborators SET authorized_service_user_id=$2, updated_at=$3 WHERE id=$1")
+        .bind(row).bind(service).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn drive_members(pool: &PgPool, users: &[i64], groups: &[i64]) -> Result<Vec<i64>, Error> {
+    let mut ids = users.to_vec();
+    if !groups.is_empty() {
+        let members: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT user_id FROM public.group_memberships WHERE group_id=ANY($1)")
+            .bind(groups).fetch_all(pool).await?;
+        ids.extend(members);
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    Ok(ids)
+}
+
+pub async fn drive_emails(pool: &PgPool, users: &[i64], groups: &[i64]) -> Result<Vec<String>, Error> {
+    let ids = drive_members(pool, users, groups).await?;
+    sqlx::query_scalar(
+        "SELECT s.service_user_name FROM unnest($1::bigint[]) WITH ORDINALITY AS u(id, pos)
+         JOIN LATERAL (SELECT service_user_name FROM public.user_services
+             WHERE user_id=u.id AND service='google_drive' ORDER BY id LIMIT 1) s ON true
+         WHERE s.service_user_name IS NOT NULL ORDER BY u.pos")
+        .bind(ids).fetch_all(pool).await
+}
+
+pub async fn set_drive_document(conn: &mut PgConnection, id: i64, doc: &str, url: &str, data: &str, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE public.collaborations SET document_id=$2, url=$3, data=$4, updated_at=$5 WHERE id=$1")
+        .bind(id).bind(doc).bind(url).bind(data).bind(now).execute(conn).await?;
+    Ok(())
+}
+
+/// CollaborationsController#content_item_visibility includes IDs from merged users.
+pub async fn content_item_visibility(pool: &PgPool, users: &[String], groups: &[String]) -> Result<(Vec<i64>, Vec<i64>), Error> {
+    let users = sqlx::query_scalar(
+        "SELECT id FROM public.users WHERE workflow_state <> 'deleted' AND
+          (lti_context_id = ANY($1) OR lti_id::text = ANY($1) OR id IN
+            (SELECT user_id FROM public.user_past_lti_ids WHERE user_lti_context_id = ANY($1)))",
+    ).bind(users).fetch_all(pool).await?;
+    let groups = sqlx::query_scalar("SELECT id FROM public.groups WHERE lti_context_id = ANY($1)")
+        .bind(groups).fetch_all(pool).await?;
+    Ok((users, groups))
+}
+
+pub async fn set_content_item(conn: &mut sqlx::PgConnection, id: i64, author: i64, data: &str, lookup: Option<&str>) -> Result<(), Error> {
+    sqlx::query("UPDATE public.collaborations SET user_id = $2, data = $3, resource_link_lookup_uuid = $4::uuid WHERE id = $1")
+        .bind(id).bind(author).bind(data).bind(lookup).execute(conn).await?;
+    Ok(())
+}
+
+pub async fn migrate_collaboration(pool: &PgPool, id: i64, lookup: &str, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE public.collaborations SET resource_link_lookup_uuid = $2::uuid, updated_at = $3 WHERE id = $1")
+        .bind(id).bind(lookup).bind(now).execute(pool).await?;
+    Ok(())
 }

@@ -183,21 +183,35 @@ pub async fn insert_course_link_in(
     lookup_uuid: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    insert_context_link_in(conn, "Course", course_id, l, lookup_uuid, None, now).await
+}
+
+pub async fn insert_context_link_in(
+    conn: &mut sqlx::PgConnection,
+    context_type: &str,
+    context_id: i64,
+    l: &NewLink<'_>,
+    lookup_uuid: Option<&str>,
+    legacy_id: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
             "INSERT INTO public.lti_resource_links
                (created_at, updated_at, context_external_tool_id, workflow_state, root_account_id,
-                context_id, context_type, custom, lookup_uuid, resource_link_uuid, url, title)
-             VALUES ($1, $1, $2, 'active', $3, $4, 'Course', $5::jsonb, COALESCE($8::uuid, gen_random_uuid()), gen_random_uuid(), $6, $7)
+                context_id, context_type, custom, lookup_uuid, resource_link_uuid, url, title, lti_1_1_id)
+             VALUES ($1, $1, $2, 'active', $3, $4, $9, $5::jsonb, COALESCE($8::uuid, gen_random_uuid()), gen_random_uuid(), $6, $7, $10)
              RETURNING id",
         )
         .bind(now)
         .bind(l.tool_id)
         .bind(l.root_account_id)
-        .bind(course_id)
+        .bind(context_id)
         .bind(l.custom)
         .bind(l.url)
         .bind(l.title)
         .bind(lookup_uuid)
+        .bind(context_type)
+        .bind(legacy_id)
         .fetch_one(conn)
         .await
 }
