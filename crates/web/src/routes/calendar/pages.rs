@@ -1279,9 +1279,29 @@ async fn appointment_group_edit_page(mut req: Req, headers: HeaderMap, raw_id: S
             ag_rights(&p, &ag, &ag_ctxs, &ag_subs, Some(UserId(shell.user.id)), false).update
         })
         .await?;
+    // get_appointment_group sets @context even for a denied edit. Only
+    // courses visible to this user take part in contexts_for_user.
+    let call = crate::api::Call {
+        ctx: req.ctx.clone(),
+        params: req.params.clone(),
+        origin: req.base_url(),
+        enc: crate::api::Encoding::default(),
+    };
+    let mut codes = super::user_appointment_context_codes(pool, shell.user.id, true).await?.primary;
+    let manageable = super::user_manageable_appointment_context_codes(&call, shell.user.id).await?;
+    codes.extend(manageable.full);
+    codes.extend(manageable.limited);
+    let ids: Vec<_> = ag_ctxs.iter()
+        .filter(|c| c.context_code.as_ref().is_some_and(|code| codes.contains(code)))
+        .filter_map(|c| c.context_id)
+        .collect();
+    let course = cdb::course_ids_heap_order(pool, &ids).await?.first().copied();
     if !allowed {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
-            no_context: true,
+            ctx: course.map(|id| ("Course", id)),
+            no_context: course.is_none(),
+            no_badge: true,
+            js_env_from_view: true,
             ..Default::default()
         }));
     }
@@ -1303,6 +1323,18 @@ async fn appointment_group_edit_page(mut req: Req, headers: HeaderMap, raw_id: S
         css_bundles: vec!["calendar_appointment_group_edit"],
         env: js_env,
         ..Page::default()
+    };
+    let page = if let Some(id) = course {
+        let opts = page::LoadOpts { any_root: true, k5: true, horizon: true, defer_badge: true, ..Default::default() };
+        let ctx = page::CourseShell::load_opts(&req, &shell, id, &[], opts).await?;
+        // This controller sets @context directly, without get_context's crumb.
+        let mut page = ctx.page(page);
+        page.context_in_env = true;
+        page.crumbs.clear();
+        page.context_crumbs = 0;
+        page
+    } else {
+        page
     };
     page::render(&req, &shell, page).await
 }
