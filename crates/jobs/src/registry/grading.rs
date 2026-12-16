@@ -5,7 +5,6 @@ mod originality;
 mod outcome_fix;
 mod periods;
 mod regrade;
-mod standards;
 mod submission;
 use super::Call;
 use crate::ruby::RubyValue as R;
@@ -15,8 +14,6 @@ use canvas_db::{PgPool, quizzes_store, score_statistics};
 
 pub(super) const TAGS: &[&str] = &[
     "DataFixup::FixDataInconsistencyInLearningOutcomes.update_learning_outcome",
-    "Account#regrade_affected_assignments",
-    "Account#recompute_assignments_using_account_default",
     "Assignment#clear_tool_settings_tools",
     "Assignment#touch_assignment_and_submittable",
     "Assignment#update_student_submissions",
@@ -48,9 +45,6 @@ pub(super) const TAGS: &[&str] = &[
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     if call.method == "update_learning_outcome" {
         return outcome_fix::perform(env, call).await;
-    }
-    if call.tag.starts_with("Account#") {
-        return standards::perform(env, call).await;
     }
     if call.tag == "Course#refresh_content_participation_counts" {
         let (R::ActiveRecord { id, .. }, [R::ActiveRecord { class, .. }]) =
