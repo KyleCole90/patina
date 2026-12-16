@@ -3,8 +3,10 @@
 use crate::ruby::RubyValue;
 use crate::worker::{Env, JobError};
 
+pub(crate) mod batch;
 mod courses;
 mod grading;
+mod maintenance;
 mod messaging;
 mod parse;
 mod sis_accounts;
@@ -78,7 +80,7 @@ macro_rules! registry {
     };
 }
 
-registry!(courses, grading, messaging, sis_accounts);
+registry!(courses, grading, maintenance, messaging, sis_accounts);
 
 #[test]
 fn every_tag_has_one_owner() {

@@ -1,0 +1,296 @@
+//! Delayed::Periodic audit and the per-database fan-out callbacks in
+//! config/initializers/periodic_jobs.rb. Times are UTC on the default DB.
+use chrono::{Datelike, NaiveDateTime, TimeDelta, Timelike};
+use sqlx::PgConnection;
+
+use crate::queue::{EnqueueError, Strand};
+use crate::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue as R, Sender};
+use crate::worker::{Env, JobError};
+
+struct Schedule {
+    tag: &'static str,
+    handler: &'static str,
+    cron: &'static str,
+    priority: i32,
+    target: &'static str,
+    jitter: i32,
+}
+
+macro_rules! schedule {
+    ($name:literal, $cron:literal, $priority:literal, $target:literal, $jitter:literal) => {
+        Schedule {
+            tag: concat!("periodic: ", $name),
+            handler: concat!("--- !ruby/Delayed::Periodic ", $name, "\n"),
+            cron: $cron,
+            priority: $priority,
+            target: $target,
+            jitter: $jitter,
+        }
+    };
+}
+
+#[rustfmt::skip]
+static SCHEDULES: &[Schedule] = &[
+    schedule!("IncomingMailProcessor::IncomingMessageProcessor#process", "*/1 * * * *", 20, "", 0),
+    schedule!("IncomingMailProcessor::Instrumentation#process", "*/5 * * * *", 20, "", 0),
+    schedule!("BounceNotificationProcessor.process", "*/5 * * * *", 20, "", 0),
+    schedule!("NotificationFailureProcessor.process", "*/5 * * * *", 20, "", 0),
+    schedule!("Canvas::LiveEvents#heartbeat", "*/1 * * * *", 20, "", 0),
+    schedule!("Lti::KeyStorage.rotate_keys", "0 0 1 * *", 20, "", 0),
+    schedule!("Canvas::OAuth::KeyStorage.rotate_keys", "0 0 1 * *", 20, "", 0),
+    schedule!("CanvasSecurity::ServicesJwt::KeyStorage.rotate_keys", "0 0 1 * *", 20, "", 0),
+    schedule!("SessionPersistenceToken.delete_all", "35 11 * * *", 20, "SessionPersistenceToken.delete_expired", 0),
+    schedule!("ExternalFeedAggregator.process", "*/30 * * * *", 20, "ExternalFeedAggregator.process", 0),
+    schedule!("SummaryMessageConsolidator.process", "*/15 * * * *", 20, "SummaryMessageConsolidator.process", 0),
+    schedule!("Reporting::CountsReport.process", "0 11 * * 0", 20, "Reporting::CountsReport.process_shard", 0),
+    schedule!("Account.update_all_update_account_associations", "0 10 * * 0", 20, "Account.update_all_update_account_associations", 0),
+    schedule!("StreamItem.destroy_stream_items", "45 */6 * * *", 20, "StreamItem.destroy_stream_items_using_setting", 0),
+    schedule!("ErrorReport.destroy_error_reports", "2-59/15 * * * *", 20, "ErrorReport.destroy_error_reports", 0),
+    schedule!("Delayed::Job::Failed.cleanup_old_jobs", "0 * * * *", 20, "Delayed::Backend::ActiveRecord::Job::Failed.cleanup_old_jobs", 0),
+    schedule!("Alerts::DelayedAlertSender.process", "30 5 * * *", 20, "Alerts::DelayedAlertSender.process", 0),
+    schedule!("Attachment.do_notifications", "*/10 * * * *", 20, "Attachment.do_notifications", 0),
+    schedule!("AccessToken.send_expiration_reminders", "0 6 * * *", 20, "AccessToken.send_expiration_reminders", 0),
+    schedule!("Attachments::GarbageCollector::ContentExportAndMigrationContextType.delete_content", "37 1 * * *", 20, "Attachments::GarbageCollector::ContentExportAndMigrationContextType.delete_content", 1800),
+    schedule!("Attachments::GarbageCollector::ContentExportContextType.delete_content", "37 3 * * *", 20, "Attachments::GarbageCollector::ContentExportContextType.delete_content", 1800),
+    schedule!("Ignore.cleanup", "45 23 * * *", 20, "Ignore.cleanup", 0),
+    schedule!("DelayedMessageScrubber.scrub_all", "0 1 * * *", 20, "DelayedMessageScrubber.scrub", 0),
+    schedule!("ConversationBatchScrubber.scrub_all", "0 2 * * *", 20, "ConversationBatchScrubber.scrub", 0),
+    schedule!("YoutubeMigrationService.process_stuck_scans", "*/30 * * * *", 20, "YoutubeMigrationService.process_stuck_scans", 0),
+    schedule!("Auditors::ActiveRecord::Partitioner.process", "0 0 * * *", 20, "Auditors::ActiveRecord::Partitioner.process", 1800),
+    schedule!("Auditors::ActiveRecord::Partitioner.prune", "0 0 * * 6", 20, "Auditors::ActiveRecord::Partitioner.prune", 1800),
+    schedule!("Quizzes::QuizSubmissionEventPartitioner.process", "0 0 * * *", 20, "Quizzes::QuizSubmissionEventPartitioner.process", 1800),
+    schedule!("Quizzes::QuizSubmissionEventPartitioner.prune", "0 0 * * 6", 20, "Quizzes::QuizSubmissionEventPartitioner.prune", 1800),
+    schedule!("Messages::Partitioner.process", "0 0 * * *", 20, "Messages::Partitioner.process", 1800),
+    schedule!("Messages::Partitioner.prune", "0 0 * * 6", 20, "Messages::Partitioner.prune", 1800),
+    schedule!("SimplyVersioned::Partitioner.process", "0 0 * * *", 20, "SimplyVersioned::Partitioner.process", 1800),
+    schedule!("AuthenticationProvider::SAML::MetadataRefresher.refresh_providers", "15 0 * * *", 20, "AuthenticationProvider::SAML::MetadataRefresher.refresh_providers", 0),
+    schedule!("AuthenticationProvider::OpenIDConnect::DiscoveryRefresher.refresh_providers", "15 1 * * *", 20, "AuthenticationProvider::OpenIDConnect::DiscoveryRefresher.refresh_providers", 0),
+    schedule!("AuthenticationProvider::OpenIDConnect::JwksRefresher.refresh_providers", "25 1,13 * * *", 20, "AuthenticationProvider::OpenIDConnect::JwksRefresher.refresh_providers", 0),
+    schedule!("AuthenticationProvider::LDAP.ensure_tls_cert_validity", "30 0 * * *", 20, "AuthenticationProvider::LDAP.ensure_tls_cert_validity", 0),
+    schedule!("SisBatchError.cleanup_old_errors", "*/15 * * * *", 20, "SisBatchError.cleanup_old_errors", 0),
+    schedule!("AccountReport.delete_old_rows_and_runners", "*/15 * * * *", 20, "AccountReport.delete_old_rows_and_runners", 0),
+    schedule!("SisBatchRollBackData.cleanup_expired_data", "*/15 * * * *", 20, "SisBatchRollBackData.cleanup_expired_data", 0),
+    schedule!("EnrollmentState.recalculate_expired_states", "*/5 * * * *", 20, "EnrollmentState.recalculate_expired_states", 0),
+    schedule!("MissingPolicyApplicator.apply_missing_deductions", "*/5 * * * *", 20, "MissingPolicyApplicator.apply_missing_deductions", 0),
+    schedule!("ConcludedGradingStandardSetter.preserve_grading_standard_inheritance", "*/5 * * * *", 20, "ConcludedGradingStandardSetter.preserve_grading_standard_inheritance", 0),
+    schedule!("Assignment.clean_up_duplicating_assignments", "*/15 * * * *", 20, "Assignment.clean_up_duplicating_assignments", 0),
+    schedule!("Assignment.clean_up_cloning_alignments", "*/15 * * * *", 20, "Assignment.clean_up_cloning_alignments", 0),
+    schedule!("Assignment.clean_up_importing_assignments", "*/15 * * * *", 20, "Assignment.clean_up_importing_assignments", 0),
+    schedule!("Assignment.clean_up_migrating_assignments", "*/15 * * * *", 20, "Assignment.clean_up_migrating_assignments", 0),
+    schedule!("ObserverAlert.clean_up_old_alerts", "0 * * * *", 20, "ObserverAlert.clean_up_old_alerts", 0),
+    schedule!("ObserverAlert.create_assignment_missing_alerts", "*/15 * * * *", 20, "ObserverAlert.create_assignment_missing_alerts", 0),
+    schedule!("Purgatory.expire_old_purgatories", "0 0 * * *", 50, "Purgatory.expire_old_purgatories", 0),
+    schedule!("Feature.remove_obsolete_flags", "0 8 * * 0", 50, "Feature.remove_obsolete_flags", 0),
+    schedule!("BrandConfigReconciler.process", "0 3 * * 6", 50, "BrandConfigReconciler.process", 0),
+    schedule!("Assignment.disable_post_to_sis_if_grading_period_closed", "*/5 * * * *", 50, "Assignment.disable_post_to_sis_if_grading_period_closed", 0),
+    schedule!("ScheduledSmartAlert.queue_current_jobs", "5 * * * *", 20, "ScheduledSmartAlert.queue_current_jobs", 0),
+    schedule!("Course.sync_with_homeroom", "5 0 * * *", 20, "Course.sync_with_homeroom", 0),
+    schedule!("AssetUserAccessLog.compact", "42 * * * *", 20, "AssetUserAccessLog.compact", 900),
+    schedule!("ScheduledPost#process_scheduled_posts", "*/30 * * * *", 20, "ScheduledPost.process_scheduled_posts", 0),
+];
+
+pub(crate) fn tags() -> impl Iterator<Item = &'static str> {
+    SCHEDULES.iter().filter(|s| !s.target.is_empty()).map(|s| s.tag)
+}
+
+// The fixed Canvas expressions use lists, ranges and steps. Compile them
+// into minute/hour/day masks once per next-time calculation.
+fn mask(field: &str, end: u32) -> u64 {
+    let mut bits = 0;
+    for item in field.split(',') {
+        let (range, step) = item.split_once('/').unwrap_or((item, "1"));
+        let (start, stop) = match range {
+            "*" => (0, end),
+            _ => {
+                let (a, b) = range.split_once('-').unwrap_or((range, range));
+                (a.parse().unwrap(), b.parse().unwrap())
+            }
+        };
+        for n in (start..=stop).step_by(step.parse().unwrap()) {
+            bits |= 1 << n;
+        }
+    }
+    bits
+}
+
+impl Schedule {
+    fn next(&self, now: NaiveDateTime) -> NaiveDateTime {
+        let mut fields = self.cron.split_whitespace();
+        let minutes = mask(fields.next().unwrap(), 59);
+        let hours = mask(fields.next().unwrap(), 23);
+        let days = mask(fields.next().unwrap(), 31);
+        let months = mask(fields.next().unwrap(), 12);
+        let weekdays = mask(fields.next().unwrap(), 6);
+        let mut t = now.with_second(0).unwrap().with_nanosecond(0).unwrap() + TimeDelta::minutes(1);
+        loop {
+            if days & (1 << t.day()) == 0
+                || months & (1 << t.month()) == 0
+                || weekdays & (1 << t.weekday().num_days_from_sunday()) == 0
+            {
+                t = t.date().succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap();
+            } else if hours & (1 << t.hour()) == 0 {
+                t = t.with_minute(0).unwrap() + TimeDelta::hours(1);
+            } else if minutes & (1 << t.minute()) == 0 {
+                t += TimeDelta::minutes(1);
+            } else {
+                return t;
+            }
+        }
+    }
+
+    async fn schedule(
+        &self,
+        conn: &mut PgConnection,
+        now: NaiveDateTime,
+        shard_id: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO delayed_jobs (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts, shard_id, singleton)
+            VALUES ($1, $2, $3, $4, $5, $5, $6, 1, $7, $6)
+            ON CONFLICT (singleton) WHERE singleton IS NOT NULL AND locked_by IS NULL DO NOTHING")
+            .bind(self.priority).bind(self.handler).bind(ruby::CANVAS_QUEUE).bind(self.next(now))
+            .bind(now).bind(self.tag).bind(shard_id).execute(conn).await?;
+        Ok(())
+    }
+
+    async fn fan_out(&self, env: &Env<'_>, shard_id: Option<i64>, database: &str) -> Result<(), JobError> {
+        let now = env.now();
+        let (class, method) = self.target.rsplit_once('.').unwrap();
+        if method == "prune" && now.day() < 3 {
+            return Ok(());
+        }
+        let strand = format!("{}:{database}", self.target);
+        let mut tx = env.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(half_md5_as_bigint($1))")
+            .bind(&strand)
+            .execute(&mut *tx)
+            .await?;
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM delayed_jobs WHERE strand=$1 AND shard_id IS NOT DISTINCT FROM $2 AND locked_by IS NULL)")
+            .bind(&strand).bind(shard_id).fetch_one(&mut *tx).await?;
+        if pending {
+            return Ok(());
+        }
+        let mut call = PerformableMethod::on_class(class, method);
+        if env.local {
+            call = call.sender(Sender::SameClass);
+        }
+        match method {
+            "destroy_error_reports" | "cleanup_old_jobs" => {
+                call = call.arg(ruby::naive_utc_to_time_with_zone(
+                    now - TimeDelta::seconds(3 * 2_629_746),
+                ));
+            }
+            "delete_expired" => {
+                call = call.arg(R::Object {
+                    class: "ActiveSupport::Duration".into(),
+                    ivars: vec![
+                        (R::Str("value".into()), R::Int(2_629_746)),
+                        (
+                            R::Str("parts".into()),
+                            R::Hash(vec![(R::Symbol("months".into()), R::Int(1))]),
+                        ),
+                    ],
+                });
+            }
+            _ => {}
+        }
+        let run_at = if self.jitter > 0 {
+            let micros: i64 = sqlx::query_scalar("SELECT ((10 + random() * ($1::int - 10)) * 1000000)::bigint")
+                .bind(self.jitter)
+                .fetch_one(&mut *tx)
+                .await?;
+            now + TimeDelta::microseconds(micros)
+        } else {
+            now
+        };
+        let opts = RubyOptions {
+            priority: 40,
+            strand: Strand::One(strand),
+            run_at: Some(run_at),
+            shard_id,
+            ..Default::default()
+        };
+        ruby::enqueue(&mut tx, &RubyJob::PerformableMethod(call), &opts, now)
+            .await
+            .map_err(|e| match e {
+                EnqueueError::Db(e) => JobError::from(e),
+                EnqueueError::Invalid(message) => JobError::new(message),
+            })?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+pub async fn audit(env: &Env<'_>) -> Result<(), sqlx::Error> {
+    let shard_id = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
+    let mut tx = env.pool.begin().await?;
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(half_md5_as_bigint('Delayed::Periodic#audit_queue'))")
+            .fetch_one(&mut *tx)
+            .await?;
+    if acquired {
+        for job in SCHEDULES {
+            if job.target.is_empty() && !crate::registry::tags().any(|tag| tag == job.tag) {
+                continue;
+            }
+            job.schedule(&mut tx, env.now(), shard_id).await?;
+        }
+    }
+    tx.commit().await
+}
+
+pub(crate) async fn perform(
+    env: &Env<'_>,
+    job_id: i64,
+    tag: &str,
+    handler: &str,
+    shard_id: Option<i64>,
+) -> Result<(), JobError> {
+    let job = SCHEDULES
+        .iter()
+        .find(|s| s.tag == tag && s.handler.trim_end() == handler.trim_end())
+        .ok_or_else(|| JobError::new("Invalid periodic job"))?;
+    let database = std::env::var("CANVAS_DATABASE_SERVER_ID")
+        .unwrap_or_else(|_| if env.local { "test".into() } else { "production".into() });
+    let result = if job.target.is_empty() {
+        let name = R::Str(tag.trim_start_matches("periodic: ").into());
+        crate::registry::Call {
+            job_id,
+            tag: tag.into(),
+            receiver: name.clone(),
+            method: "perform".into(),
+            args: vec![],
+            payload: name,
+            shard_id,
+        }
+        .perform(env)
+        .await
+    } else {
+        job.fan_out(env, shard_id, &database).await
+    };
+    // Delayed::Periodic#perform reschedules in ensure, including on failure.
+    let mut conn = env.pool.acquire().await?;
+    job.schedule(&mut conn, env.now(), shard_id).await?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedules_skip_the_current_minute_and_cross_day_boundaries() {
+        let now = "2026-07-04T13:25:00".parse().unwrap();
+        for (name, next) in [
+            ("ErrorReport.destroy_error_reports", "2026-07-04T13:32:00"),
+            (
+                "AuthenticationProvider::OpenIDConnect::JwksRefresher.refresh_providers",
+                "2026-07-05T01:25:00",
+            ),
+            ("Messages::Partitioner.prune", "2026-07-11T00:00:00"),
+            ("StreamItem.destroy_stream_items", "2026-07-04T18:45:00"),
+        ] {
+            let job = SCHEDULES.iter().find(|s| s.tag == format!("periodic: {name}")).unwrap();
+            assert_eq!(job.next(now), next.parse::<NaiveDateTime>().unwrap());
+        }
+    }
+}

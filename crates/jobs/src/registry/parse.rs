@@ -2,14 +2,14 @@ use super::Call;
 use crate::ruby::{RubyValue as R, yaml};
 use crate::worker::JobError;
 
-fn text(value: &R) -> Option<&str> {
+pub(super) fn text(value: &R) -> Option<&str> {
     match value {
         R::Str(s) | R::Symbol(s) => Some(s),
         _ => None,
     }
 }
 
-fn field<'a>(value: &'a R, key: &str) -> Option<&'a R> {
+pub(super) fn field<'a>(value: &'a R, key: &str) -> Option<&'a R> {
     let pairs = match value {
         R::Struct { fields, .. }
         | R::Object { ivars: fields, .. }

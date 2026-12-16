@@ -68,15 +68,61 @@ pub enum Outcome {
     Dropped,
 }
 
+impl crate::registry::Call {
+    fn progress_id(&self) -> Option<i64> {
+        use crate::ruby::RubyValue as R;
+        match &self.payload {
+            R::Struct { class, .. } if class == "Progress::Work" => match self.field("progress") {
+                Some(R::ActiveRecord { class, id }) if class == "Progress" => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    async fn perform_with_progress(&self, env: &Env<'_>) -> Result<(), JobError> {
+        use crate::progress::{self, Event};
+        let Some(id) = self.progress_id() else { return self.perform(env).await };
+        {
+            let mut conn = env.pool.acquire().await?;
+            if progress::find(&mut conn, id).await?.is_none() {
+                return Err(JobError::not_found("progress"));
+            }
+            progress::fire(&mut conn, id, Event::Start, env.now()).await?;
+        }
+        self.perform(env).await?;
+        let mut conn = env.pool.acquire().await?;
+        if progress::find(&mut conn, id).await?.is_some_and(|p| p.workflow_state == "running") {
+            progress::fire(&mut conn, id, Event::Complete, env.now()).await?;
+        }
+        Ok(())
+    }
+}
+
 /// `Delayed::Worker#perform(job)`: run it, then delete the row, or record
 /// the failure as `handle_failed_job` and `reschedule` do.
 pub async fn perform(env: &Env<'_>, mut row: JobRow) -> Result<Outcome, sqlx::Error> {
-    let job = row.handler.as_deref().and_then(Job::parse);
+    let handler = row.handler.as_deref().unwrap_or_default();
+    let job = Job::parse(handler);
+    let tag = row.tag.as_deref().unwrap_or_default();
+    let periodic = row.queue == crate::ruby::CANVAS_QUEUE && tag.starts_with("periodic: ");
+    let batch = row.queue == crate::ruby::CANVAS_QUEUE && tag == crate::registry::batch::TAG;
+    let call = if row.queue == crate::ruby::CANVAS_QUEUE && !periodic && !batch {
+        Some(crate::registry::Call::parse(
+            row.id, row.shard_id, tag, handler,
+        ))
+    } else {
+        None
+    };
     let expired = row.expires_at.is_some_and(|t| env.now() >= t);
-    let result = match (&job, expired) {
-        (_, true) => Err(JobError::new(format!("job expired at {:?}", row.expires_at))),
-        (None, _) => Err(JobError::new("Job failed to load: not a Rust handler")),
-        (Some(job), false) => job.perform(env).await,
+    let result = match (&job, &call, expired) {
+        (_, _, true) => Err(JobError::new(format!("job expired at {:?}", row.expires_at))),
+        (_, Some(Ok(call)), false) => call.perform_with_progress(env).await,
+        (_, Some(Err(e)), false) => Err(JobError::new(e.message.clone())),
+        (_, None, false) if batch => crate::registry::batch::perform(env, &row).await,
+        (_, None, false) if periodic => crate::periodic::perform(env, row.id, tag, handler, row.shard_id).await,
+        (None, None, false) => Err(JobError::new("Job failed to load: not a Rust handler")),
+        (Some(job), None, false) => job.perform(env).await,
     };
     let Err(error) = result else {
         queue::destroy(env.pool, row.id).await?;
@@ -93,6 +139,13 @@ pub async fn perform(env: &Env<'_>, mut row: JobRow) -> Result<Outcome, sqlx::Er
     }
     if let Some(job) = &job {
         job.on_permanent_failure(env, &error).await?;
+    } else if let Some(Ok(call)) = &call {
+        if let Some(id) = call.progress_id() {
+            let mut conn = env.pool.acquire().await?;
+            crate::progress::set_message(&mut conn, id, "Unexpected error, ID: unknown", env.now()).await?;
+            crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, env.now()).await?;
+        }
+        call.on_permanent_failure(env, &error).await?;
     }
     if error.record_not_found {
         queue::destroy(env.pool, row.id).await?;
@@ -104,16 +157,42 @@ pub async fn perform(env: &Env<'_>, mut row: JobRow) -> Result<Outcome, sqlx::Er
 /// `Delayed::Testing.drain` for Rust's queue: claim and run one job at a
 /// time until none is ready. Returns how many ran.
 pub async fn drain(env: &Env<'_>, name: &str) -> Result<usize, sqlx::Error> {
-    drain_queue(env, name, RUST_QUEUE).await
+    let rust = drain_queue(env, name, RUST_QUEUE).await?;
+    Ok(rust + drain_queue(env, name, crate::ruby::CANVAS_QUEUE).await?)
 }
 
 pub(crate) async fn drain_queue(env: &Env<'_>, name: &str, queue: &str) -> Result<usize, sqlx::Error> {
     let mut ran = 0;
-    loop {
-        let claimed = queue::claim(env.pool, &[name], queue, priority::MIN, priority::MAX, env.now()).await?;
-        let Some((_, row)) = claimed.into_iter().next() else { return Ok(ran) };
-        perform(env, row).await?;
+    while run_one(env, name, queue).await? {
         ran += 1;
+    }
+    Ok(ran)
+}
+
+/// Finish the current job before checking for daemon shutdown.
+pub async fn run_one(env: &Env<'_>, name: &str, queue: &str) -> Result<bool, sqlx::Error> {
+    let claimed = if queue == crate::ruby::CANVAS_QUEUE {
+        queue::claim_registered(env.pool, &[name], priority::MIN, priority::MAX, env.now()).await?
+    } else {
+        queue::claim(env.pool, &[name], queue, priority::MIN, priority::MAX, env.now()).await?
+    };
+    let Some((_, row)) = claimed.into_iter().next() else { return Ok(false) };
+    let id = row.id;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.tick().await;
+    let work = perform(env, row);
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result.map(|_| true),
+            _ = heartbeat.tick() => {
+                // A transient heartbeat failure must not cancel work in progress.
+                if let Err(e) = sqlx::query("UPDATE delayed_jobs SET locked_at=$1 WHERE id=$2 AND locked_by=$3")
+                    .bind(env.now()).bind(id).bind(name).execute(env.pool).await {
+                    tracing::warn!(job = id, "job heartbeat: {e}");
+                }
+            }
+        }
     }
 }
 

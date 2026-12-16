@@ -14,7 +14,7 @@ use crate::job::Job;
 
 /// Rust's queue. inst-jobs claims only `Delayed::Settings.queue`
 /// (`canvas_queue`), so Ruby workers and `run_jobs` never see these rows,
-/// and Rust never claims Ruby's.
+/// and registered Ruby jobs are claimed separately.
 pub const RUST_QUEUE: &str = "rust_queue";
 
 /// `Delayed::*_PRIORITY`.
@@ -263,9 +263,43 @@ pub async fn claim(
     max_priority: i32,
     now: NaiveDateTime,
 ) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
+    claim_filtered(pool, names, queue, min_priority, max_priority, now, None).await
+}
+
+/// Restrict the SELECT before LIMIT and FOR UPDATE so unsupported jobs
+/// never starve registered work. Only claim rows on this pool's shard.
+pub async fn claim_registered(
+    pool: &PgPool,
+    names: &[&str],
+    min_priority: i32,
+    max_priority: i32,
+    now: NaiveDateTime,
+) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
+    let tags: Vec<_> = crate::registry::tags().chain(crate::periodic::tags()).collect();
+    if tags.is_empty() {
+        return Ok(vec![]);
+    }
+    claim_filtered(pool, names, crate::ruby::CANVAS_QUEUE, min_priority, max_priority, now, Some(&tags)).await
+}
+
+async fn claim_filtered(
+    pool: &PgPool,
+    names: &[&str],
+    queue: &str,
+    min_priority: i32,
+    max_priority: i32,
+    now: NaiveDateTime,
+    tags: Option<&[&str]>,
+) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
+    let batches = if tags.is_some() {
+        let handlers: Vec<_> = crate::registry::tags().collect();
+        crate::registry::batch::eligible(pool, now, &handlers).await?
+    } else {
+        Vec::new()
+    };
     loop {
         let mut q = QueryBuilder::<Postgres>::new(
             "WITH limited_jobs AS (SELECT id, ROW_NUMBER() OVER () AS row_number FROM (SELECT delayed_jobs.* \
@@ -277,8 +311,19 @@ pub async fn claim(
             .push(" AND ")
             .push_bind(max_priority)
             .push(" AND delayed_jobs.queue = ")
-            .push_bind(queue.to_string())
-            .push(" ORDER BY delayed_jobs.priority ASC, delayed_jobs.run_at ASC, delayed_jobs.id ASC LIMIT ")
+            .push_bind(queue.to_string());
+        if let Some(tags) = tags {
+            q.push(" AND (tag = ANY(").push_bind(tags.to_vec())
+                .push(") OR (tag='Delayed::Batch.serial' AND id=ANY(").push_bind(&batches).push(
+                r#"))) AND (shard_id IS NULL OR EXISTS (
+                    SELECT 1 FROM public.switchman_shards s
+                    WHERE s.id = delayed_jobs.shard_id AND s."default"
+                    AND NOT COALESCE(s.jobs_held, false)
+                    AND (NOT COALESCE(s.block_stranded, false)
+                         OR (delayed_jobs.strand IS NULL AND delayed_jobs.singleton IS NULL))))"#,
+            );
+        }
+        q.push(" ORDER BY delayed_jobs.priority ASC, delayed_jobs.run_at ASC, delayed_jobs.id ASC LIMIT ")
             .push_bind(names.len() as i64)
             .push(" FOR UPDATE SKIP LOCKED) subquery) UPDATE delayed_jobs SET locked_by = CASE row_number ");
         for (i, name) in names.iter().enumerate() {

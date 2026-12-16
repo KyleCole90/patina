@@ -1,0 +1,18 @@
+CREATE TEMP TABLE error_reports AS SELECT id, created_at FROM public.error_reports WITH NO DATA;
+CREATE TEMP TABLE failed_jobs AS SELECT id, failed_at FROM public.failed_jobs WITH NO DATA;
+CREATE TEMP TABLE session_persistence_tokens AS SELECT id, updated_at FROM public.session_persistence_tokens WITH NO DATA;
+CREATE TEMP TABLE sis_batch_errors AS SELECT id, created_at FROM public.sis_batch_errors WITH NO DATA;
+CREATE TEMP TABLE sis_batch_roll_back_data AS SELECT id, created_at FROM public.sis_batch_roll_back_data WITH NO DATA;
+CREATE TEMP TABLE account_report_runners AS SELECT id, created_at FROM public.account_report_runners WITH NO DATA;
+CREATE TEMP TABLE account_report_rows AS SELECT id, created_at, account_report_runner_id FROM public.account_report_rows WITH NO DATA;
+CREATE TEMP TABLE observer_alerts AS SELECT id, created_at FROM public.observer_alerts WITH NO DATA;
+CREATE TEMP TABLE ignores AS SELECT id, user_id, asset_type, asset_id FROM public.ignores WITH NO DATA;
+INSERT INTO error_reports VALUES (1,'2026-03-31'),(2,'2026-04-01');
+INSERT INTO failed_jobs SELECT * FROM error_reports;
+INSERT INTO session_persistence_tokens VALUES (1,'2026-05-31'),(2,'2026-06-01');
+INSERT INTO sis_batch_errors SELECT * FROM session_persistence_tokens;
+INSERT INTO sis_batch_roll_back_data SELECT * FROM session_persistence_tokens;
+INSERT INTO observer_alerts VALUES (1,'2025-12-31'),(2,'2026-01-01');
+INSERT INTO account_report_runners VALUES (1,'2026-05-01'),(2,'2026-05-01'),(3,'2026-06-03');
+INSERT INTO account_report_rows VALUES (1,'2026-05-03',1),(2,'2026-06-03',2);
+INSERT INTO ignores VALUES (1,-1,'Assignment',-1);

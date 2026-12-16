@@ -8,10 +8,11 @@
 //!   polling loop.
 //!
 //! Rust jobs live on [`queue::RUST_QUEUE`]; Ruby's stay on `canvas_queue`.
-//! Neither side's workers claim the other's rows.
+//! Rust also claims supported Ruby tags on the shared queue.
 
 pub mod job;
 pub mod kinds;
+pub mod periodic;
 pub mod progress;
 pub mod queue;
 pub mod registry;

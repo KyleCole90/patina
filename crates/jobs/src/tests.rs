@@ -372,3 +372,31 @@ async fn process_job_links_the_progress_to_its_job() {
     assert_eq!(last.id, p.id);
     t.unlock_all().await;
 }
+
+#[tokio::test]
+async fn registered_jobs_skip_unknown_tags_and_reschedule_after_fan_out() {
+    let pool = pool().await;
+    let flags = registry();
+    let at = || "2001-03-01T12:01:00".parse::<NaiveDateTime>().unwrap();
+    let env = env(&pool, &flags, &at);
+    let unknown = unique("missing");
+    let tag = "periodic: ExternalFeedAggregator.process";
+    let mut conn = pool.acquire().await.unwrap();
+    let insert = "INSERT INTO delayed_jobs (queue, handler, tag, run_at, priority, created_at, updated_at)
+        VALUES ('canvas_queue', $1, $2, $3, 20, $3, $3) RETURNING id";
+    let _first: i64 = sqlx::query_scalar(insert).bind("--- !ruby/object:Unknown {}").bind(&unknown)
+        .bind(at()).fetch_one(&mut *conn).await.unwrap();
+    let second: i64 = sqlx::query_scalar(insert).bind("--- !ruby/Delayed::Periodic ExternalFeedAggregator.process\n")
+        .bind(tag).bind(at()).fetch_one(&mut *conn).await.unwrap();
+    let (_, row) = queue::claim_registered(&pool, &["spec"], 20, 20, at()).await.unwrap().pop().unwrap();
+    assert_eq!(row.id, second);
+    assert_eq!(worker::perform(&env, row).await.unwrap(), Outcome::Completed);
+    let rows: Vec<(String, i32, NaiveDateTime, Option<String>)> = sqlx::query_as(
+        "DELETE FROM delayed_jobs WHERE created_at=$1 AND tag IN ($2, $3, 'ExternalFeedAggregator.process')
+         RETURNING tag, priority, run_at, locked_by")
+        .bind(at()).bind(&unknown).bind(tag).fetch_all(&mut *conn).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.contains(&(unknown, 20, at(), None)));
+    assert!(rows.contains(&(tag.into(), 20, at() + TimeDelta::minutes(29), None)));
+    assert!(rows.contains(&("ExternalFeedAggregator.process".into(), 40, at(), None)));
+}
