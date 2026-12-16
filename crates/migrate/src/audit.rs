@@ -149,7 +149,7 @@ pub async fn expire(db: &mut PgConnection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub async fn infer_encoding(db: &mut PgConnection, id: i64) -> Result<()> {
+pub async fn infer_encoding(db: &mut PgConnection, id: i64, local: bool) -> Result<()> {
     let row:Option<(i64,String)>=query_as("SELECT coalesce(root_attachment_id,id),filename FROM attachments WHERE id=$1 AND encoding IS NULL").bind(id).fetch_optional(&mut *db).await?;
     let Some((root, name)) = row else {
         return Ok(());
@@ -157,7 +157,7 @@ pub async fn infer_encoding(db: &mut PgConnection, id: i64) -> Result<()> {
     if std::path::Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name)) {
         return Err("Invalid attachment filename".into());
     }
-    let store = LocalStore::from_env(false).map_err(|_| "Invalid file storage")?;
+    let store = LocalStore::from_env(local).map_err(|_| "Invalid file storage")?;
     let data = store.read(root, &name)?;
     let encoding = if std::str::from_utf8(&data).is_ok() {
         "UTF-8"

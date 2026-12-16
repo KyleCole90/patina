@@ -75,7 +75,7 @@ async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(), JobError
             } else if call.method == "clear_downstream_permissions" {
                 crate::audit::permissions(&mut tx, *id).await
             } else if call.method == "infer_encoding" {
-                crate::audit::infer_encoding(&mut tx, *id).await
+                crate::audit::infer_encoding(&mut tx, *id, env.local).await
             } else {
                 crate::lti::unified_id(&mut tx, *id).await
             }
