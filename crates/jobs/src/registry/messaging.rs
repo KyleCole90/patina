@@ -8,9 +8,13 @@ use crate::queue::priority;
 use crate::ruby::{self, BatchItem, PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender};
 use crate::worker::{Env, JobError};
 
+mod files;
+mod notifier;
 mod partitions;
 
 pub(super) const TAGS: &[&str] = &[
+    "Notifier#send_notification",
+    "Attachment.do_notifications",
     "Conversation#reset_unread_counts",
     "DelayedMessageScrubber.scrub",
     "ConversationBatchScrubber.scrub",
@@ -20,6 +24,9 @@ pub(super) const TAGS: &[&str] = &[
 ];
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if call.tag == "Notifier#send_notification" {
+        return notifier::send(env, call).await;
+    }
     if !call.args.is_empty() {
         return Err(JobError::new(format!(
             "wrong number of arguments (given {}, expected 0)",
@@ -27,6 +34,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         )));
     }
     match call.tag.as_str() {
+        "Attachment.do_notifications" => files::process(env, call).await,
         "Conversation#reset_unread_counts" => {
             let RubyValue::ActiveRecord { id, .. } = call.receiver else {
                 return Err(JobError::new("expected a Conversation"));
