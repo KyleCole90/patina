@@ -878,6 +878,21 @@ pub async fn assert_folder_path_hidden(
     hidden: bool,
     now: NaiveDateTime,
 ) -> Result<FolderRow, sqlx::Error> {
+    assert_path(pool, context_type, context_id, root_account_id, path, hidden, false, now).await
+}
+
+/// UserMerge excludes submission folders even when the names match.
+pub async fn assert_user_file_path(
+    pool: &PgPool, user: i64, path: &str, now: NaiveDateTime,
+) -> Result<FolderRow, sqlx::Error> {
+    assert_path(pool, "User", user, 0, path, false, true, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_path(
+    pool: &PgPool, context_type: &str, context_id: i64, root_account_id: i64,
+    path: &str, hidden: bool, exclude_submissions: bool, now: NaiveDateTime,
+) -> Result<FolderRow, sqlx::Error> {
     let mut current =
         get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
     let mut parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -888,10 +903,12 @@ pub async fn assert_folder_path_hidden(
         let existing = sqlx::query_as::<_, FolderRow>(&format!(
             "SELECT {FOLDER_COLS} FROM public.folders
              WHERE parent_folder_id = $1 AND name = $2 AND workflow_state <> 'deleted'
+               AND (NOT $3 OR submission_context_code IS NULL)
              ORDER BY id ASC LIMIT 1"
         ))
         .bind(current.id)
         .bind(seg)
+        .bind(exclude_submissions)
         .fetch_optional(pool)
         .await?;
         if let Some(f) = existing {
@@ -3626,4 +3643,54 @@ pub async fn set_folder_parent(pool: &PgPool, folder_id: i64, parent_id: i64, no
         .execute(pool)
         .await
         .map(|_| ())
+}
+
+/// `Attachment.make_unique_filename` (`app/models/attachment.rb:2315-2334`).
+pub fn make_unique_filename(filename: &str, existing: &[String], attempts: usize) -> String {
+    if attempts <= 1 && !existing.iter().any(|e| e == filename) {
+        return filename.to_string();
+    }
+    let (dir, leaf) = match filename.rfind('/') {
+        Some(i) => (&filename[..=i], &filename[i + 1..]),
+        None => ("", filename),
+    };
+    let (base, ext) = split_multi_ext(leaf);
+    if attempts >= 8 {
+        return format!("{dir}{base}-{}{ext}", crate::submissions_grading::generate_uuid_v4());
+    }
+    for n in attempts.max(1)..8 {
+        let candidate = format!("{dir}{base}-{n}{ext}");
+        if !existing.iter().any(|e| e == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{dir}{base}-{}{ext}", crate::submissions_grading::generate_uuid_v4())
+}
+
+/// Matches Ruby regex `filename[/(\.[A-Za-z][A-Za-z0-9]*)*(\.[A-Za-z0-9]*)$/]`.
+fn split_multi_ext(leaf: &str) -> (&str, &str) {
+    let bytes = leaf.as_bytes();
+    let Some(last_dot) = bytes.iter().rposition(|&b| b == b'.') else {
+        return (leaf, "");
+    };
+    if !bytes[last_dot + 1..].iter().all(|b| b.is_ascii_alphanumeric()) {
+        return (leaf, "");
+    }
+    let mut start = last_dot;
+    while start > 0 {
+        let prefix = &bytes[..start];
+        let Some(prev_dot) = prefix.iter().rposition(|&b| b == b'.') else {
+            break;
+        };
+        let seg = &bytes[prev_dot + 1..start];
+        if !seg.is_empty()
+            && seg[0].is_ascii_alphabetic()
+            && seg[1..].iter().all(|b| b.is_ascii_alphanumeric())
+        {
+            start = prev_dot;
+        } else {
+            break;
+        }
+    }
+    (&leaf[..start], &leaf[start..])
 }

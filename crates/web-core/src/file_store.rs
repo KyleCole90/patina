@@ -1575,55 +1575,7 @@ pub async fn handle_duplicates(
     }
 }
 
-/// `Attachment.make_unique_filename` (`app/models/attachment.rb:2315-2334`).
-pub fn make_unique_filename(filename: &str, existing: &[String], attempts: usize) -> String {
-    if attempts <= 1 && !existing.iter().any(|e| e == filename) {
-        return filename.to_string();
-    }
-    let (dir, leaf) = match filename.rfind('/') {
-        Some(i) => (&filename[..=i], &filename[i + 1..]),
-        None => ("", filename),
-    };
-    let (base, ext) = split_multi_ext(leaf);
-    if attempts >= 8 {
-        return format!("{dir}{base}-{}{ext}", generate_uuid_v4_like());
-    }
-    for n in attempts.max(1)..8 {
-        let candidate = format!("{dir}{base}-{n}{ext}");
-        if !existing.iter().any(|e| e == &candidate) {
-            return candidate;
-        }
-    }
-    format!("{dir}{base}-{}{ext}", generate_uuid_v4_like())
-}
-
-/// Matches Ruby regex `filename[/(\.[A-Za-z][A-Za-z0-9]*)*(\.[A-Za-z0-9]*)$/]`.
-fn split_multi_ext(leaf: &str) -> (&str, &str) {
-    let bytes = leaf.as_bytes();
-    let Some(last_dot) = bytes.iter().rposition(|&b| b == b'.') else {
-        return (leaf, "");
-    };
-    if !bytes[last_dot + 1..].iter().all(|b| b.is_ascii_alphanumeric()) {
-        return (leaf, "");
-    }
-    let mut start = last_dot;
-    while start > 0 {
-        let prefix = &bytes[..start];
-        let Some(prev_dot) = prefix.iter().rposition(|&b| b == b'.') else {
-            break;
-        };
-        let seg = &bytes[prev_dot + 1..start];
-        if !seg.is_empty()
-            && seg[0].is_ascii_alphabetic()
-            && seg[1..].iter().all(|b| b.is_ascii_alphanumeric())
-        {
-            start = prev_dot;
-        } else {
-            break;
-        }
-    }
-    (&leaf[..start], &leaf[start..])
-}
+pub use canvas_db::files_store::make_unique_filename;
 
 /// `Attachment.truncate_filename(filename, max_len)`
 pub fn truncate_filename(filename: &str, max_len: usize) -> String {
