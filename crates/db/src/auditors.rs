@@ -69,7 +69,7 @@ pub async fn ensure_grade_change_partition(conn: &mut PgConnection, at: NaiveDat
     ]).await
 }
 
-async fn ensure_partition(
+pub(crate) async fn ensure_partition(
     conn: &mut PgConnection,
     at: NaiveDateTime,
     parent: &str,

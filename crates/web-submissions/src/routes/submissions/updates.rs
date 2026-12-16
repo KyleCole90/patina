@@ -563,34 +563,6 @@ fn build_api_rubric_ratings(
 }
 
 #[allow(clippy::too_many_arguments)]
-/// SubmissionComment#on_create_send_to_streams sends a student's comment
-/// to Course#instructors_in_charge_of, and anyone else's to the student.
-async fn comment_instructors(call: &Call, course: i64, student: i64) -> Result<Vec<i64>, Fallback> {
-    let ids =
-        canvas_db::graphql_wave6::instructor_candidates_for_student(call.ctx.app.db.default_pool(), course, student)
-            .await?;
-    if ids.is_empty() {
-        return Ok(ids);
-    }
-    let scope = GroupScope {
-        users: ids.iter().copied().map(UserId).collect(),
-        courses: vec![CourseId(course)],
-        ..Default::default()
-    };
-    let mut perm = SubPerm::load(call, &scope, &Default::default(), None).await?;
-    perm.ask(|p| {
-        let course = &p.facts.courses[&CourseId(course)];
-        ids.iter()
-            .copied()
-            .filter(|id| {
-                let user = Some(UserId(*id));
-                p.grants(course, user, "view_all_grades") || p.grants(course, user, "manage_grades")
-            })
-            .collect()
-    })
-    .await
-}
-
 async fn api_update_action(
     call: Call,
     raw_course: Option<String>,

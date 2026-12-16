@@ -412,32 +412,7 @@ async fn sync_action(call: Call, raw_course: String) -> Outcome {
         ..Default::default()
     };
     let pm = ruby_jobs::PerformableMethod {
-        object: ruby_jobs::Target::Object {
-            class: "MicrosoftSync::StateMachineJob".into(),
-            ivars: vec![
-                (
-                    RubyValue::Str("job_state_record".into()),
-                    RubyValue::ActiveRecord {
-                        class: "MicrosoftSync::Group".into(),
-                        id: grp.id,
-                    },
-                ),
-                (
-                    RubyValue::Str("steps_object".into()),
-                    RubyValue::Object {
-                        class: "MicrosoftSync::SyncerSteps".into(),
-                        ivars: vec![(
-                            RubyValue::Str("group".into()),
-                            RubyValue::ActiveRecord {
-                                class: "MicrosoftSync::Group".into(),
-                                id: grp.id,
-                            },
-                        )],
-                    },
-                ),
-                (RubyValue::Str("strand".into()), RubyValue::Str(strand_name)),
-            ],
-        },
+        object: crate::routes::groups_collab::microsoft_sync_job(grp.id, Some(strand_name)),
         method: "run".into(),
         args: vec![RubyValue::Nil, RubyValue::Nil],
         kwargs: vec![],

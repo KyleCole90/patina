@@ -159,6 +159,16 @@ pub fn note_error(e: &dyn Any, debug: &dyn std::fmt::Debug) {
     });
 }
 
+/// Ruby includes the original exception when raising again in a rescue block.
+pub fn note_cause(cause: &str) {
+    let _ = STATE.try_with(|s| {
+        if let Some((_, message)) = s.borrow_mut().raised.as_mut() {
+            message.push_str(" caused by ");
+            message.push_str(cause);
+        }
+    });
+}
+
 /// The exception the 500 page raised after the action's own.
 pub fn take_nested() -> Option<(String, String)> {
     STATE.try_with(|s| s.borrow_mut().nested.take()).ok().flatten()

@@ -85,6 +85,20 @@ pub async fn transition(
     zone: &crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    transition_with_due_dates(pool, course, e, event, zone, now, true).await
+}
+
+/// User#delete_enrollments suspends the per-enrollment due date callback
+/// and recomputes once per affected course after all sections are gone.
+pub async fn transition_with_due_dates(
+    pool: &canvas_db::PgPool,
+    course: &CourseRow,
+    e: &EnrollmentRow,
+    event: Event,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
+    due_dates: bool,
+) -> Result<(), Fallback> {
     let to = event.to_state();
     let from = e.workflow_state.as_str();
     let changed = from != to;
@@ -244,7 +258,7 @@ pub async fn transition(
             student_after_save(pool, course, e, false, to, now).await?;
         }
         // `update_cached_due_dates`
-        if student && changed {
+        if due_dates && student && changed {
             let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, course.id).await?;
             let update_grades = from == "deleted" && matches!(to, "active" | "inactive");
             if update_grades {

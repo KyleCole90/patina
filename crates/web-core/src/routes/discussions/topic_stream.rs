@@ -8,6 +8,27 @@ use canvas_db::graphql_wave10 as gw10;
 use super::ResolvedContext;
 use crate::api::Fallback;
 
+/// `DiscussionEntry.on_create_send_to_streams` calls
+/// `active_participants_with_visibility` after the new entry is saved.
+/// Plan before writing, including the pending author in the recent posters.
+pub async fn entry_recipients(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic: &gdisc::DiscussionTopicFullRow,
+    author: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<i64>, Fallback> {
+    let mut users = participants_with_visibility(pool, ctx, topic, now).await?;
+    let since = now - chrono::Duration::days(14);
+    if topic.created_at < since {
+        let recent = gw7::recent_entry_author_ids(pool, topic.id, since).await?;
+        users.retain(|uid| *uid == author || recent.contains(uid));
+    }
+    users.sort_unstable();
+    users.dedup();
+    Ok(users)
+}
+
 /// `DiscussionTopic#participants` plus the course instructors for a group.
 /// Only courses filter participants by section.
 pub async fn topic_stream_participants(

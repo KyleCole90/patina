@@ -96,6 +96,22 @@ async fn generate_all_for(
     recipients: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    generate_for_recipients(pool, sub, leading, recipients, "read", now).await
+}
+
+/// IncomingMail touches the submission and notifies the instructors of
+/// an unread comment without loading the usual assignment associations.
+pub async fn send_mail_comment_to_stream(pool: &PgPool, id: i64, recipients: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    if recipients.is_empty() { return Ok(()); }
+    if let Some(sub) = crate::submissions_grading::load_submission_by_id(pool, id).await? {
+        generate_for_recipients(pool, &sub, &["updated_at"], recipients, "unread", now).await?;
+    }
+    Ok(())
+}
+
+async fn generate_for_recipients(
+    pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], recipients: &[i64], instructor_state: &str, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let course_id = sub.course_id;
     let (data, suppress_assignment) = stream_data(pool, sub, leading, course_id).await?;
 
@@ -154,7 +170,7 @@ async fn generate_all_for(
         let state = if uid == sub.user_id {
             owner_state.unwrap_or("read")
         } else {
-            "read"
+            instructor_state
         };
         sqlx::query(
             "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)

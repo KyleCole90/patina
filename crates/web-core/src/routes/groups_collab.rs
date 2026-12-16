@@ -303,3 +303,37 @@ pub async fn proxy_with_reason(app: AppState, req: Request, reason: &'static str
     let (parts, body) = req.into_parts();
     proxy::forward_parts(&app, parts, body, reason).await
 }
+
+/// MicrosoftSync::Group#syncer_job, shared by manual and enrollment syncs.
+pub fn microsoft_sync_job(group_id: i64, strand_name: Option<String>) -> canvas_jobs::ruby::Target {
+    use canvas_jobs::ruby::{self as ruby_jobs, RubyValue};
+    let mut ivars = vec![
+        (
+            RubyValue::Str("job_state_record".into()),
+            RubyValue::ActiveRecord {
+                class: "MicrosoftSync::Group".into(),
+                id: group_id,
+            },
+        ),
+        (
+            RubyValue::Str("steps_object".into()),
+            RubyValue::Object {
+                class: "MicrosoftSync::SyncerSteps".into(),
+                ivars: vec![(
+                    RubyValue::Str("group".into()),
+                    RubyValue::ActiveRecord {
+                        class: "MicrosoftSync::Group".into(),
+                        id: group_id,
+                    },
+                )],
+            },
+        ),
+    ];
+    if let Some(strand_name) = strand_name {
+        ivars.push((RubyValue::Str("strand".into()), RubyValue::Str(strand_name)));
+    }
+    ruby_jobs::Target::Object {
+        class: "MicrosoftSync::StateMachineJob".into(),
+        ivars,
+    }
+}
