@@ -53,7 +53,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         return restore::run(env, call).await;
     }
     if call.tag == "SisBatch#write_errors_to_file" {
-        return errors::write(env, call).await;
+        return errors::write(env, call).await.map(drop);
     }
     let (record, args) = match (call.tag.as_str(), call.args.as_slice()) {
         ("Account.invalidate_inherited_caches", [account, R::Array(args)]) => (account, args.as_slice()),
@@ -206,7 +206,7 @@ mod tests {
     use super::*;
     use canvas_web_core::throttle::redis;
 
-    async fn test_app(test_mode: bool) -> (sqlx::PgPool, crate::AppState) {
+    pub(super) async fn test_app(test_mode: bool) -> (sqlx::PgPool, crate::AppState) {
         let pool = sqlx::PgPool::connect(&std::env::var("CANVAS_RUST_TEST_DATABASE_URL").unwrap())
             .await
             .unwrap();

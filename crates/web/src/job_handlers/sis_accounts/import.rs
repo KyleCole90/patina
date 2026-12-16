@@ -1,1 +1,474 @@
+//! SIS::CSV::ImportRefactored. Each segment reads rows by their zero-based
+//! index in one attachment. Diagnostics use one-based CSV line numbers.
 mod csv_file;
+mod files;
+mod groups;
+mod structure;
+use super::{Call, Env, JobError, PerformableMethod, R, RubyJob};
+use canvas_core::yaml::{self, Value as V};
+use canvas_web_core::file_store;
+use csv_file::File;
+
+struct Row<'a> {
+    file: &'a File,
+    fields: &'a [String],
+    line: usize,
+    name: &'a str,
+    batch: i64,
+    root: i64,
+    options: &'a V,
+}
+
+impl Row<'_> {
+    fn get(&self, key: &str) -> &str {
+        self.file.value(self.fields, key)
+    }
+    fn optional(&self, key: &str) -> Option<&str> {
+        let v = self.get(key);
+        (!v.is_empty()).then_some(v)
+    }
+    fn enabled(&self, key: &str) -> bool {
+        matches!(self.options.get(key), Some(V::Bool(true)))
+    }
+
+    async fn warning(&self, env: &Env<'_>, message: impl AsRef<str>) -> Result<bool, JobError> {
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        let mut values: Vec<_> = self.fields.iter().map(String::as_str).collect();
+        values.resize(values.len().max(self.file.headers.len()), "");
+        let line = self.line.to_string();
+        values.push(&line);
+        csv.write_record(values).map_err(|e| JobError::new(e.to_string()))?;
+        let info = String::from_utf8(csv.into_inner().map_err(|e| JobError::new(e.to_string()))?)
+            .map_err(|e| JobError::new(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO sis_batch_errors(sis_batch_id,root_account_id,file,message,row,row_info,failure,created_at)
+          VALUES($1,$2,$3,$4,$5,$6,false,$7)",
+        )
+        .bind(self.batch)
+        .bind(self.root)
+        .bind(self.name)
+        .bind(message.as_ref())
+        .bind(self.line as i32)
+        .bind(info)
+        .bind(env.now())
+        .execute(env.pool)
+        .await?;
+        Ok(false)
+    }
+
+    async fn change(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        kind: &str,
+        id: i64,
+        previous: Option<&str>,
+        state: &str,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), JobError> {
+        if previous != Some(state) {
+            sqlx::query(
+                "INSERT INTO sis_batch_roll_back_data(sis_batch_id,context_type,context_id,previous_workflow_state,
+                        updated_workflow_state,batch_mode_delete,workflow_state,created_at,updated_at)
+                        VALUES($1,$2,$3,$4,$5,false,'active',$6,$6)",
+            )
+            .bind(self.batch)
+            .bind(kind)
+            .bind(id)
+            .bind(previous.unwrap_or("non-existent"))
+            .bind(state)
+            .bind(now)
+            .execute(conn)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn apply(&self, env: &Env<'_>) -> Result<bool, JobError> {
+        match self.file.kind {
+            "group_category" | "group" => groups::group(env, self).await,
+            "group_membership" => groups::membership(env, self).await,
+            "account" => structure::account(env, self).await,
+            "term" => structure::term(env, self).await,
+            "grade_publishing_results" => structure::grade(env, self).await,
+            kind => Err(JobError::new(format!("Unknown SIS importer {kind}"))),
+        }
+    }
+}
+
+fn hash(raw: Option<&str>) -> Result<V, JobError> {
+    raw.map(yaml::decode)
+        .transpose()
+        .map_err(|e| JobError::new(e.to_string()))
+        .map(|v| v.unwrap_or(V::Hash(vec![])))
+}
+
+async fn attachment(env: &Env<'_>, id: i64) -> Result<(String, Vec<u8>), JobError> {
+    let att = canvas_db::files_store::attachment_by_id(env.pool, id)
+        .await?
+        .ok_or_else(|| JobError::not_found("Attachment"))?;
+    let (path, filename) = file_store::resolve_storage_location(env.pool, &att)
+        .await?
+        .ok_or_else(|| JobError::not_found("Attachment"))?;
+    let storage = file_store::LocalStore::from_env(super::super::app().test_mode).map_err(|e| JobError::new(e.0))?;
+    let bytes = storage
+        .read(path, &filename)
+        .map_err(|e| JobError::new(e.to_string()))?;
+    if att
+        .md5
+        .is_some_and(|digest| !digest.is_empty() && digest != file_store::md5_hex(&bytes))
+    {
+        return Err(JobError::new("Attachment integrity check failed"));
+    }
+    Ok((att.display_name.unwrap_or(filename), bytes))
+}
+
+struct Batch {
+    id: i64,
+    root: i64,
+    job: i64,
+    options: V,
+    data: V,
+}
+
+impl Batch {
+    async fn error(&self, env: &Env<'_>, name: Option<&str>, message: &str, failure: bool) -> Result<(), JobError> {
+        sqlx::query(
+            "INSERT INTO sis_batch_errors(sis_batch_id,root_account_id,file,message,failure,created_at)
+            VALUES($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(self.id)
+        .bind(self.root)
+        .bind(name)
+        .bind(message)
+        .bind(failure)
+        .bind(env.now())
+        .execute(env.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn finish(&mut self, env: &Env<'_>, success: bool) -> Result<(), JobError> {
+        use super::restore::{put, statistics};
+        let mut counts = self.data.get("counts").cloned().unwrap_or(V::Hash(vec![]));
+        let mut messages = [None, None];
+        let mut totals = [0, 0];
+        for (i, key) in ["error", "warning"].iter().enumerate() {
+            let total: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM sis_batch_errors WHERE sis_batch_id=$1 AND failure=$2")
+                    .bind(self.id)
+                    .bind(i == 0)
+                    .fetch_one(env.pool)
+                    .await?;
+            put(&mut counts, &format!("{key}_count"), V::Int(total))?;
+            totals[i] = total;
+            if total == 0 {
+                continue;
+            }
+            let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+                "SELECT file,message FROM sis_batch_errors
+                 WHERE sis_batch_id=$1 AND failure=$2 ORDER BY id LIMIT 24",
+            )
+            .bind(self.id)
+            .bind(i == 0)
+            .fetch_all(env.pool)
+            .await?;
+            let mut list: Vec<_> = rows
+                .into_iter()
+                .map(|(file, message)| V::Array(vec![file.map_or(V::Nil, V::Str), V::Str(message)]))
+                .collect();
+            if total > 24 {
+                list.push(V::Array(vec![
+                    V::Str(format!("and {} more {key}s that were not included", total - 24)),
+                    V::Str(format!("Download the error file to see all {key}s.")),
+                ]));
+            }
+            messages[i] = Some(yaml::encode(&V::Array(list)));
+        }
+        let success = success && totals[0] == 0;
+        let has_messages = totals != [0, 0];
+        let state = match (success, has_messages) {
+            (true, false) => "imported",
+            (true, true) => "imported_with_messages",
+            (false, true) => "failed_with_messages",
+            (false, false) => "failed",
+        };
+        put(&mut self.data, "counts", counts)?;
+        let mut tx = env.pool.begin().await?;
+        statistics(&mut tx, self.id, &mut self.data, false).await?;
+        let changed = sqlx::query(
+            "UPDATE sis_batches SET workflow_state=$2, data=$3, updated_at=$4, ended_at=$4,
+            progress=CASE WHEN $5 THEN 100 ELSE progress END, processing_errors=$6, processing_warnings=$7
+            WHERE id=$1 AND workflow_state<>'aborted'",
+        )
+        .bind(self.id)
+        .bind(state)
+        .bind(yaml::encode(&self.data))
+        .bind(env.now())
+        .bind(success)
+        .bind(&messages[0])
+        .bind(&messages[1])
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed != 0 && has_messages {
+            let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
+                "SisBatch",
+                self.id,
+                "write_errors_to_file",
+            ));
+            if env.local {
+                let call = Call::parse(self.job, None, &job.tag(), &job.handler())?;
+                let attachment = super::errors::write(env, &call).await?;
+                sqlx::query("UPDATE sis_batches SET errors_attachment_id=$2 WHERE id=$1")
+                    .bind(self.id).bind(attachment).execute(&mut *tx).await?;
+            } else {
+                let opts = super::RubyOptions {
+                    max_attempts: 5,
+                    shard_id: super::ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+                    ..Default::default()
+                };
+                super::ruby::enqueue(&mut tx, &job, &opts, env.now())
+                    .await
+                    .map_err(|e| JobError::new(format!("{e:?}")))?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn segment(
+        &self,
+        env: &Env<'_>,
+        segment: i64,
+        name: &str,
+        file: &File,
+        index: usize,
+        size: usize,
+    ) -> Result<i64, JobError> {
+        sqlx::query(
+            "UPDATE parallel_importers SET started_at=$2,updated_at=$2,workflow_state='running',
+            job_ids=CASE WHEN $3=ANY(job_ids) THEN job_ids ELSE array_append(job_ids,$3) END WHERE id=$1",
+        )
+        .bind(segment)
+        .bind(env.now())
+        .bind(self.job)
+        .execute(env.pool)
+        .await?;
+        let mut count = 0i64;
+        for (i, fields) in file.rows.iter().enumerate().skip(index).take(size) {
+            if fields.iter().all(String::is_empty) {
+                continue;
+            }
+            let row = Row {
+                batch: self.id,
+                root: self.root,
+                file,
+                fields,
+                name,
+                line: i + 2,
+                options: &self.options,
+            };
+            if row.apply(env).await? {
+                count += 1;
+            }
+        }
+        sqlx::query("UPDATE parallel_importers SET ended_at=$2,updated_at=$2,workflow_state='completed',rows_processed=$3 WHERE id=$1")
+            .bind(segment).bind(env.now()).bind(count).execute(env.pool).await?;
+        Ok(count)
+    }
+
+    async fn process(&mut self, env: &Env<'_>, attachment_id: i64) -> Result<(), JobError> {
+        use super::restore::put;
+        let Some(files) = self.prepare(env, attachment_id).await? else {
+            return self.finish(env, true).await;
+        };
+        let mut supplied = Vec::new();
+        let mut counts = V::Hash(vec![]);
+        let mut completed = Vec::new();
+        let total = 1 + files.iter().map(|(_, _, f)| f.rows.len()).sum::<usize>();
+        let setting = canvas_db::settings::get(env.pool, "sis_batch_rows_for_parallel").await?;
+        let bounds: Vec<usize> = setting
+            .as_deref()
+            .unwrap_or("99,100,1000")
+            .split(',')
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let size = match bounds.as_slice() {
+            &[jobs, min, max, ..] if jobs > 0 && min > 0 && max >= min => total.div_ceil(jobs).clamp(min, max),
+            _ => total.div_ceil(99).clamp(100, 1000),
+        };
+        for &(kind, _) in csv_file::TYPES {
+            let mut count = 0;
+            let mut present = false;
+            for (att, name, file) in files.iter().filter(|(_, _, file)| file.kind == kind) {
+                present = true;
+                for index in (0..file.rows.len()).step_by(size) {
+                    let segment: i64 = sqlx::query_scalar(
+                        "INSERT INTO parallel_importers
+                        (sis_batch_id,attachment_id,importer_type,index,batch_size,workflow_state,created_at,updated_at)
+                        VALUES($1,$2,$3,$4,$5,'pending',$6,$6) RETURNING id",
+                    )
+                    .bind(self.id)
+                    .bind(att)
+                    .bind(kind)
+                    .bind(index as i64)
+                    .bind(size as i64)
+                    .bind(env.now())
+                    .fetch_one(env.pool)
+                    .await?;
+                    count += self.segment(env, segment, name, file, index, size).await?;
+                    completed.push(V::Symbol(kind.into()));
+                }
+            }
+            if present {
+                supplied.push(V::Symbol(kind.into()));
+            }
+            let plural = match kind {
+                "group_category" => "group_categories".into(),
+                "institutional_tag_category" => "institutional_tag_categories".into(),
+                "grade_publishing_results" => kind.into(),
+                _ => format!("{kind}s"),
+            };
+            put(&mut counts, &plural, V::Int(count))?;
+        }
+        put(&mut self.data, "supplied_batches", V::Array(supplied))?;
+        put(&mut self.data, "counts", counts)?;
+        put(&mut self.data, "running_immediately", V::Bool(true))?;
+        put(&mut self.data, "completed_importers", V::Array(completed))?;
+        self.finish(env, true).await
+    }
+}
+
+async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    let account = super::bulk::record(call.args.first(), "Account")?;
+    loop {
+        let next:Option<(i64,Option<String>,Option<String>,Option<i64>)>=sqlx::query_as(
+            "UPDATE sis_batches SET workflow_state='importing',progress=0,started_at=$2,updated_at=$2,
+            job_ids=CASE WHEN $3=ANY(job_ids) THEN job_ids ELSE array_append(job_ids,$3) END
+            WHERE id=(SELECT id FROM sis_batches WHERE account_id=$1 AND workflow_state='created'
+              AND NOT EXISTS(SELECT FROM sis_batches WHERE account_id=$1 AND workflow_state IN ('importing','cleanup_batch'))
+              ORDER BY created_at,id LIMIT 1 FOR UPDATE) AND workflow_state='created'
+            RETURNING id,data,options,attachment_id")
+            .bind(account).bind(env.now()).bind(call.job_id).fetch_optional(env.pool).await?;
+        let Some((id, raw, options, att)) = next else {
+            return Ok(());
+        };
+        let mut batch = Batch {
+            id,
+            root: account,
+            job: call.job_id,
+            data: hash(raw.as_deref())?,
+            options: hash(options.as_deref())?,
+        };
+        if batch.data.get("import_type").and_then(V::as_str) != Some("instructure_csv") {
+            super::restore::put(
+                &mut batch.data,
+                "error_message",
+                V::Str("Unrecognized import type".into()),
+            )?;
+            sqlx::query("UPDATE sis_batches SET data=$2,workflow_state='failed',updated_at=$3 WHERE id=$1")
+                .bind(id)
+                .bind(yaml::encode(&batch.data))
+                .bind(env.now())
+                .execute(env.pool)
+                .await?;
+            continue;
+        }
+        batch
+            .process(env, att.ok_or_else(|| JobError::not_found("Attachment"))?)
+            .await?;
+    }
+}
+
+#[tokio::test]
+#[ignore = "replay import.rb after restoring its seed and input attachment files"]
+async fn import_matches_rails_rows_and_files() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::Value;
+    let output = std::fs::read_to_string(std::env::var("SIS_IMPORT_ORACLE").unwrap()).unwrap();
+    let tables: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(output.lines().find_map(|s| s.strip_prefix("RESULT=")).unwrap()).unwrap();
+    let jobs: Vec<(i64, String)> =
+        serde_json::from_str(output.lines().find_map(|s| s.strip_prefix("JOBS=")).unwrap()).unwrap();
+    let (pool, app) = super::tests::test_app(true).await;
+    let env = Env {
+        pool: &pool,
+        flags: &app.flags,
+        local: true,
+        now: &|| "2026-12-01T00:00:00".parse().unwrap(),
+    };
+    for (id, tag) in jobs {
+        let row: canvas_jobs::queue::JobRow = sqlx::query_as("SELECT * FROM delayed_jobs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let call = Call::parse(id, row.shard_id, &tag, row.handler.as_deref().unwrap()).unwrap();
+        process_account(&env, &call).await.unwrap();
+        canvas_jobs::queue::destroy(&pool, id).await.unwrap();
+    }
+    for (table, expected) in tables {
+        assert!(table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        let query = format!("SELECT COALESCE(jsonb_agg(t ORDER BY to_jsonb(t)),'[]') FROM public.{table} t");
+        let mut rows: Value = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+        let expected: Value = serde_json::from_str(&expected).unwrap();
+        let actual = rows.as_array_mut().unwrap();
+        let want = expected.as_array().unwrap();
+        assert_eq!(actual.len(), want.len(), "{table}");
+        for (row, reference) in actual.iter_mut().zip(want) {
+            if matches!(table.as_str(), "groups" | "group_memberships") && row["uuid"] != reference["uuid"] {
+                assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
+                row["uuid"] = reference["uuid"].clone();
+            }
+            if table == "accounts" && row["uuid"] != reference["uuid"] {
+                assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
+                assert_eq!(row["lti_guid"], format!("{}:canvas-lms", row["uuid"].as_str().unwrap()));
+                row["uuid"] = reference["uuid"].clone();
+                row["lti_guid"] = reference["lti_guid"].clone();
+            }
+            if table == "attachments" && row["uuid"] != reference["uuid"] {
+                assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
+                row["uuid"] = reference["uuid"].clone();
+                if row["display_name"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("sis_upload_diffed_"))
+                {
+                    // Rubyzip and zip-rs use different local headers. Compare
+                    // every decompressed entry and verify the stored digest below.
+                    assert!(row["filename"].as_str().unwrap().starts_with("sis_csv_diff_generator"));
+                    for k in ["filename", "size", "md5"] {
+                        row[k] = reference[k].clone();
+                    }
+                }
+                if row["display_name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("sis_errors_attachment_"))
+                {
+                    assert!(
+                        row["filename"]
+                            .as_str()
+                            .unwrap()
+                            .contains("_processing_warnings_and_errors")
+                    );
+                    row["filename"] = reference["filename"].clone();
+                }
+            }
+            for (key, v) in reference.as_object().unwrap() {
+                assert_eq!(row[key], *v, "{table} {} {key}", row["id"]);
+            }
+        }
+    }
+    for line in output.lines().filter_map(|s| s.strip_prefix("FILE=")) {
+        let (id, _, data): (i64, String, String) = serde_json::from_str(line).unwrap();
+        let (name, bytes) = attachment(&env, id).await.unwrap();
+        let expected = STANDARD.decode(data).unwrap();
+        if name.starts_with("sis_upload_diffed_") {
+            assert_eq!(
+                files::entries(&name, bytes).unwrap(),
+                files::entries(&name, expected).unwrap()
+            );
+        } else {
+            assert_eq!(bytes, expected, "attachment {id}");
+        }
+    }
+}

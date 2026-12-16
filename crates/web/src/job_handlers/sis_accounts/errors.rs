@@ -11,7 +11,7 @@ fn field(value: Option<&str>) -> String {
     }
 }
 
-pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<i64, JobError> {
     let (R::ActiveRecord { class, id }, []) = (&call.receiver, call.args.as_slice()) else {
         return Err(JobError::new("Expected SisBatch"));
     };
@@ -92,5 +92,5 @@ pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
             .execute(env.pool)
             .await?;
     }
-    Ok(())
+    Ok(attachment.id)
 }

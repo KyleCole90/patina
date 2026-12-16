@@ -24,8 +24,21 @@ files = {
   diff: "term_id,name,status\nX,Summer 2,active\nZ,Spring,active",
   invalid: "term_id,name,status\n,Missing,active\nT3,Improper,bad"
 }
+if ENV["SIS_FILES"]
+  files = files.slice(*ENV.fetch("SIS_FILES").split(",").map(&:to_sym))
+end
 Timecop.freeze(Time.utc(2026, 12, 1)) do
   account = Account.create!(name: "SIS imports")
+  if files.key?(:group_memberships) && !files.key?(:users)
+    user = User.create!(name: "Existing student", workflow_state: "registered")
+    user.pseudonyms.create!(account:, unique_id: "existing-sis", sis_user_id: "U")
+  end
+  if ENV["SIS_FILES"]&.split(",")&.include?("grades")
+    course = Course.create!(account:, name: "Grades", workflow_state: "available")
+    student = User.create!(name: "Grade student", workflow_state: "registered")
+    enrollment = course.enroll_user(student, "StudentEnrollment", enrollment_state: "active")
+    files[:grades] = "enrollment_id,grade_publishing_status,message\n#{enrollment.id},published,OK"
+  end
   Dir.mktmpdir do |dir|
     files.each_with_index do |(name, contents), index|
       path = File.join(dir, "#{name}.csv")

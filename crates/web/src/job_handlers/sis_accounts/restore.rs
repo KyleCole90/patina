@@ -27,7 +27,7 @@ const ORDER: &[(&str, &str)] = &[
     ("AssignmentOverrideStudent", "assignment_override_students"),
 ];
 
-fn put(hash: &mut V, key: &str, value: V) -> Result<(), JobError> {
+pub(super) fn put(hash: &mut V, key: &str, value: V) -> Result<(), JobError> {
     let V::Hash(pairs) = hash else {
         return Err(JobError::new("Expected SIS data hash"));
     };
