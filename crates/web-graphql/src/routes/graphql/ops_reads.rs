@@ -2857,6 +2857,16 @@ pub(super) async fn submission_rights(
     assignment_id: i64,
     s: &rdb::StudentSubRow,
 ) -> Result<(bool, bool), Fallback> {
+    submission_permission(req, course_id, assignment_id, s, "read").await
+}
+
+pub(super) async fn submission_permission(
+    req: &GqlRequest,
+    course_id: i64,
+    assignment_id: i64,
+    s: &rdb::StudentSubRow,
+    permission: &str,
+) -> Result<(bool, bool), Fallback> {
     use canvas_policy::coursework_facts::{self, CourseworkScope};
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
@@ -2879,7 +2889,7 @@ pub(super) async fn submission_rights(
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             match facts.coursework.submissions.get(&s.id) {
-                Some(sf) => (p.grants(sf, Some(me), "read"), p.submission_user_can_read_grade(sf, Some(me), false)),
+                Some(sf) => (p.grants(sf, Some(me), permission), p.submission_user_can_read_grade(sf, Some(me), false)),
                 None => (false, false),
             }
         })

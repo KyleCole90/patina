@@ -66,6 +66,7 @@ fn shape(field: &Sel) -> bool {
 
 fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "deleteSubmissionDraft" => ("DeleteSubmissionDraftInput!", &[("submissionId", "ID!")]),
         "updateSubmissionStudentEnteredScore" => (
             "UpdateSubmissionStudentEnteredScoreInput!",
             &[("submissionId", "ID!"), ("enteredScore", "Float!")],
@@ -167,7 +168,44 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
     let mut payload =
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     match field.name.as_str() {
+        "deleteSubmissionDraft" => {
+            use super::super::super::ops_reads;
+            use canvas_db::graphql_reads as reads;
+            let raw = helpers::id_text(&input["submissionId"]);
+            let id = match helpers::prepared_find_id(req, &raw, "Submission", &field.key) {
+                Ok(id) => id,
+                Err(response) => return response,
+            };
+            let Some(row) = reads::student_submission(pool, id)
+                .await
+                .map_err(db_err)?
+                .filter(|row| row.workflow_state != "deleted")
+            else {
+                return settings::failure(req, field, "not found");
+            };
+            let Some(a) = reads::student_assignment(pool, row.assignment_id)
+                .await
+                .map_err(db_err)?
+            else {
+                return settings::failure(req, field, "not found");
+            };
+            if !ops_reads::submission_permission(req, a.context_id, a.id, &row, "submit")
+                .await?
+                .0
+            {
+                return settings::failure(req, field, "not found");
+            }
+            let ids = rows::delete_submission_drafts(pool, id)
+                .await
+                .map_err(db_err)?;
+            if ids.is_empty() {
+                return settings::failure(req, field, "no drafts found");
+            }
+            payload["submissionDraftIds"] =
+                json!(ids.iter().map(i64::to_string).collect::<Vec<_>>());
+        }
         "updateRubricAssessmentReadState" => {
+            // write-safety-reset: draft deletion and read state are separate operations.
             use super::super::super::ops_w12_writes::{ReadItem, submission_state_payload};
             payload = match submission_state_payload(
                 req,

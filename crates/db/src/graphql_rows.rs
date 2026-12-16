@@ -2106,3 +2106,28 @@ pub async fn save_inbox_preferences(
     let query = if inserting { query.bind(user) } else { query };
     query.fetch_one(pool).await
 }
+
+/// Submission#delete_submission_drafts! destroys the attachment links,
+/// retaining the uploaded files. Lock drafts before collecting their ids so
+/// a concurrent new draft cannot be removed by either DELETE.
+pub async fn delete_submission_drafts(pool: &PgPool, id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.submission_drafts WHERE submission_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !ids.is_empty() {
+        sqlx::query("DELETE FROM public.submission_draft_attachments WHERE submission_draft_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM public.submission_drafts WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(ids)
+}
