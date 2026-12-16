@@ -32,6 +32,7 @@ canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
 canvas-flags = { path = "../flags" }
 canvas-jobs = { path = "../jobs" }
+canvas-migrate = { path = "../migrate" }
 canvas-policy = { path = "../policy" }
 canvas-serializers = { path = "../serializers" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

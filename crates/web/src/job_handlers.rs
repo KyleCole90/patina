@@ -28,7 +28,13 @@ pub fn register(state: crate::AppState) {
     }
     static HANDLERS: std::sync::OnceLock<Vec<WebHandlers>> = std::sync::OnceLock::new();
     register_web(HANDLERS.get_or_init(|| {
-        let mut handlers = vec![area!(courses), area!(grading), area!(messaging), area!(sis_accounts)];
+        let mut handlers = vec![
+            area!(courses),
+            area!(grading),
+            area!(messaging),
+            area!(sis_accounts),
+            canvas_migrate::HANDLERS,
+        ];
         if !crate::dynamic_settings::use_consul(app().test_mode) {
             handlers.push(area!(rotation));
         }
