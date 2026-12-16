@@ -1210,25 +1210,14 @@ pub(super) async fn plan_graded_topic(
     title: &str,
     message: Option<&str>,
     checkpointed: bool,
-    deleting_checkpoints: bool,
     group_category: Option<i64>,
     published: bool,
 ) -> Result<GradedTopicPlan, Fallback> {
     let grouped = group_category.is_some();
     let pool = req.call.ctx.app.db.default_pool();
-    let fb = |r: &'static str| Fallback(r);
-    let assignment = wdb::topic_assignment(pool, assignment_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(fb("graphql: UpdateDiscussionTopic assignment type"))?;
-    // checkpoints on an unchecked assignment convert it (`DiscussionCheckpointCreatorService`)
+    let assignment = wdb::topic_assignment(pool, assignment_id).await.map_err(db_err)?
+        .ok_or(Fallback::NOT_FOUND)?;
     let converting = checkpointed && !assignment.has_sub_assignments;
-    if (input.is_some() && assignment.has_sub_assignments && !checkpointed && !deleting_checkpoints)
-        || (deleting_checkpoints && (checkpointed || !assignment.has_sub_assignments))
-        || assignment.workflow_state == "deleted"
-    {
-        return Err(fb("graphql: UpdateDiscussionTopic assignment state"));
-    }
     let mut ap = input.map(|v| map_assignment_input(v, false)).unwrap_or_default();
     // `set_discussion_assignment_association`
     ap.insert("published".into(), Value::Bool(published));
@@ -1248,14 +1237,15 @@ pub(super) fn plan_graded_create(
     input: &Map<String, Value>,
     published: bool,
     for_checkpoints: bool,
+    detached: bool,
 ) -> Result<Map<String, Value>, Fallback> {
     let mut ap = map_assignment_input(input, true);
     if for_checkpoints {
         // a checkpointed parent has no points of its own until they aggregate
         ap.insert("points_possible".into(), json!(0));
     }
-    ap.insert("submission_types".into(), json!(["discussion_topic"]));
-    ap.insert("published".into(), Value::Bool(published));
+    ap.insert("submission_types".into(), if detached { json!(["none"]) } else { json!(["discussion_topic"]) });
+    ap.insert("published".into(), Value::Bool(published && !detached));
     let mut params = Map::new();
     params.insert("assignment".into(), Value::Object(ap));
     Ok(params)
@@ -1267,9 +1257,16 @@ pub(super) async fn run_graded_create(
     params: Map<String, Value>,
     course_id: i64,
     description: Option<String>,
+    detached: bool,
     for_checkpoints: bool,
     deferred_refreshes: usize,
 ) -> Result<super::ops_w12_inbox::RestResult, Fallback> {
+    if detached {
+        use crate::routes::assignments::api_crud;
+        return super::ops_w12_inbox::rest_call(req, params, |call| {
+            api_crud::create_action_as(call, course_id.to_string(), None, api_crud::CreateCaller::Rest)
+        }).await;
+    }
     super::ops_w12_inbox::rest_call(req, params, |call| {
         crate::routes::assignments::create_for_topic(call, course_id, description, for_checkpoints, deferred_refreshes)
     })
@@ -1535,6 +1532,11 @@ pub(super) async fn parse_checkpoints(
     use super::helpers::{id_text, list_items};
     use crate::routes::assignments::checkpoints::{CheckpointInput, CheckpointOverride, REPLY_TO_ENTRY, REPLY_TO_TOPIC};
 
+    let parent_dates = match parent {
+        Some(id) => canvas_db::graphql_discussions::find_assignment_for_discussion(pool, id)
+            .await.map_err(|e| Err(super::raised::db_err(e)))?,
+        None => None,
+    };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let tag = match item["checkpointLabel"].as_str() {
@@ -1547,8 +1549,11 @@ pub(super) async fn parse_checkpoints(
         let mut overrides = Vec::new();
         for d in list_items(item.get("dates")) {
             let due_at = date_time_input(d.get("dueAt"));
-            let unlock_at = date_time_input(d.get("unlockAt"));
-            let lock_at = date_time_input(d.get("lockAt"));
+            // DiscussionCheckpointCommonService merges only supplied dates
+            // into the parent's attributes. An explicit null clears the date.
+            let base = parent_dates.as_ref().filter(|_| d["type"] == "everyone" || d["setType"] == "Course");
+            let unlock_at = d.get("unlockAt").map_or_else(|| base.and_then(|a| a.unlock_at), |v| date_time_input(Some(v)));
+            let lock_at = d.get("lockAt").map_or_else(|| base.and_then(|a| a.lock_at), |v| date_time_input(Some(v)));
             if d["type"] == "everyone" {
                 everyone.get_or_insert((due_at, unlock_at, lock_at));
                 continue;
@@ -1667,4 +1672,44 @@ fn admin_overridden_due_at(own: Option<NaiveDateTime>, overrides: &[(bool, Optio
         Some((_, due, false)) => *due,
         _ => own,
     }
+}
+
+/// Submittable restores the old assignment before UpdateAssignment. Its
+/// original topic, if still linked, receives save_submittable callbacks.
+pub(super) async fn restore_topic_link(
+    req: &GqlRequest, plan: &GradedTopicPlan, title: &str, published: bool, now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::{assignments_submittable as links, assignment_versions as av};
+    use crate::routes::assignments::submittable;
+    let pool = req.call.ctx.app.db.default_pool();
+    let a = &plan.assignment;
+    let other = if let Some(id) = links::topic_for_assignment(pool, a.id).await.map_err(db_err)?
+        && let Some(topic) = canvas_db::graphql_discussions::find_topic(pool, id).await.map_err(db_err)?
+        && topic.context_type == "Course" && topic.context_id == a.context_id
+    {
+        let saved = submittable::Saved {
+            course_id: a.context_id, title, description: plan.description.as_deref(), published,
+            due_at: a.due_at, unlock_at: topic.unlock_at, lock_at: topic.lock_at,
+            points_possible: a.points_possible, assignment_group_id: a.assignment_group_id, dates_changed: false,
+        };
+        Some(submittable::plan_topic(&req.call, &topic, &saved, now).await?)
+    } else {
+        None
+    };
+    if a.workflow_state == "deleted" && published {
+        links::restore_page_assignment(pool, a.id, a.context_id, now).await.map_err(db_err)?;
+    }
+    if a.title.as_deref() != Some(title) || a.description != plan.description {
+        wdb::sync_removed_topic_assignment(pool, a.id, title, plan.description.as_deref(), now).await.map_err(db_err)?;
+        let row = av::load_attrs(pool, a.id).await.map_err(Fallback::after_write)?;
+        let lead = ["title", "submission_types", "workflow_state", "final_grader_id", "grader_count",
+            "grader_names_visible_to_final_grader", "grader_comments_visible_to_graders", "graders_anonymous_to_graders",
+            "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading", "moderated_grading",
+            "lti_context_id", "peer_review_count", "peer_reviews", "context_type", "points_possible"];
+        av::insert_version_now(pool, a.id, &row.version_yaml(&lead), now).await.map_err(db_err)?;
+    }
+    if let Some(other) = other {
+        submittable::apply(&req.call, &other, now).await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
 }

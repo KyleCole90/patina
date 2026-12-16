@@ -893,36 +893,6 @@ pub async fn topic_assignment(pool: &PgPool, assignment_id: i64) -> Result<Optio
 
 
 
-/// What `assignment.destroy` would cascade into that the remove path doesn't
-/// port: active overrides, module items, a grading rubric association,
-/// Mastery Paths rows, blueprint content.
-pub async fn assignment_remove_blockers(pool: &PgPool, assignment_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active') \
-         OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
-         OR EXISTS(SELECT 1 FROM rubric_associations WHERE association_type = 'Assignment' AND association_id = $1 AND workflow_state = 'active') \
-         OR EXISTS(SELECT 1 FROM conditional_release_rules WHERE trigger_assignment_id = $1 AND deleted_at IS NULL) \
-         OR EXISTS(SELECT 1 FROM master_courses_child_content_tags WHERE content_type = 'Assignment' AND content_id = $1)",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await
-}
-
-/// Like [`assignment_remove_blockers`], allowing active `assignment_overrides`
-/// when `UpdateAssignment` applies an override batch to the deleted row.
-pub async fn assignment_remove_blockers_besides_overrides(pool: &PgPool, assignment_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
-         OR EXISTS(SELECT 1 FROM rubric_associations WHERE association_type = 'Assignment' AND association_id = $1 AND workflow_state = 'active') \
-         OR EXISTS(SELECT 1 FROM conditional_release_rules WHERE trigger_assignment_id = $1 AND deleted_at IS NULL) \
-         OR EXISTS(SELECT 1 FROM master_courses_child_content_tags WHERE content_type = 'Assignment' AND content_id = $1)",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// `update_assignment`'s sync save on a topic losing its assignment: title and
 /// description, and the group's `touch`.
 pub async fn sync_removed_topic_assignment(
@@ -1175,21 +1145,6 @@ pub async fn topic_has_entries(pool: &PgPool, topic_id: i64) -> Result<bool, Err
         .await
 }
 
-/// `module_slm_blockers` without the checkpoint flag (the deleter clears it
-/// before the destroy): anonymous or moderated grading, or a late policy.
-pub async fn slm_blockers_besides_checkpoints(pool: &PgPool, course_id: i64, assignment_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM assignments WHERE id = $2 \
-             AND (COALESCE(anonymous_grading, FALSE) OR COALESCE(moderated_grading, FALSE))) \
-           OR EXISTS(SELECT 1 FROM late_policies WHERE course_id = $1 \
-             AND (COALESCE(late_submission_deduction_enabled, FALSE) OR COALESCE(missing_submission_deduction_enabled, FALSE)))",
-    )
-    .bind(course_id)
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// `discussion_topic.assignment = ...` saved: the topic links to its new
 /// assignment (`old_assignment_id` follows it).
 pub async fn link_topic_assignment(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<(), Error> {
@@ -1264,5 +1219,28 @@ pub async fn discard_deleted_topic_stream(pool: &PgPool, topic_id: i64) -> Resul
         .bind(topic_id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// UpdateAssignment still applies the supplied options after the unlink.
+/// Missing keys preserve the original values, explicit null clears a date or standard.
+pub async fn removed_assignment_options(
+    pool: &PgPool, id: i64, params: &str, review_at: Option<NaiveDateTime>,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE assignments SET
+         assignment_group_id = COALESCE((opts->>'assignment_group_id')::bigint, assignment_group_id),
+         grading_standard_id = CASE WHEN opts ? 'grading_standard_id' THEN (opts->>'grading_standard_id')::bigint ELSE grading_standard_id END,
+         peer_reviews = CASE WHEN opts ? 'peer_reviews' THEN COALESCE((opts->>'peer_reviews')::boolean, false) ELSE peer_reviews END,
+         peer_review_count = COALESCE((opts->>'peer_review_count')::integer, peer_review_count),
+         automatic_peer_reviews = COALESCE((opts->>'automatic_peer_reviews')::boolean, automatic_peer_reviews),
+         anonymous_peer_reviews = COALESCE((opts->>'anonymous_peer_reviews')::boolean, anonymous_peer_reviews),
+         intra_group_peer_reviews = COALESCE((opts->>'intra_group_peer_reviews')::boolean, intra_group_peer_reviews),
+         peer_review_submission_required = COALESCE((opts->>'peer_review_submission_required')::boolean, peer_review_submission_required),
+         peer_review_across_sections = COALESCE((opts->>'peer_review_across_sections')::boolean, peer_review_across_sections),
+         peer_reviews_due_at = CASE WHEN opts ? 'peer_reviews_assign_at' THEN $3 ELSE peer_reviews_due_at END
+         FROM (SELECT $2::text::jsonb AS opts) AS input
+         WHERE id = $1 AND workflow_state = 'deleted'",
+    ).bind(id).bind(params).bind(review_at).execute(pool).await?;
     Ok(())
 }

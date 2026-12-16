@@ -2378,7 +2378,8 @@ pub async fn update_action_as(
     let pool = call.ctx.app.db.default_pool();
     let cmeta = store::course_write_meta(pool, course.id).await?;
 
-    let Some(existing) = store::assignment_meta(pool, course.id, asg_id, entry == UpdateEntry::Calendar).await? else {
+    let Some(existing) = store::assignment_meta(pool, course.id, asg_id,
+        entry == UpdateEntry::Calendar || matches!(caller, UpdateCaller::Topic { rest: false, .. })).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -4611,7 +4612,7 @@ pub async fn destroy_assignment_saves(
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, None, now).await
+    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, None, false, now).await
 }
 
 /// [`destroy_assignment_saves`] when the grading rubric's
@@ -4628,7 +4629,7 @@ pub async fn destroy_assignment_saves_folded(
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, Some((call, points_before)), now).await
+    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, Some((call, points_before)), false, now).await
 }
 
 /// An uncoupled first line item owns the assignment's destroy. Loading
@@ -4668,6 +4669,7 @@ pub async fn destroy_row_saves(
     group_id: Option<i64>,
     version_lead: &[&str],
     fold: Option<(&Call, Option<f64>)>,
+    created_in_transaction: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
@@ -4725,7 +4727,9 @@ pub async fn destroy_row_saves(
     // recomputed after the save's commit (`update_grades_if_details_changed`),
     // so the inline statistics see the new scores; after a regrade the
     // recompute is the folded save's, inside its transaction
-    if has_students {
+    // A checkpoint created and destroyed in the same transaction never
+    // becomes visible to the score recompute on the secondary.
+    if has_students && !created_in_transaction {
         let from = if regraded { super::RecomputeFrom::AfterSave } else { super::RecomputeFrom::Controller };
         super::recompute_student_scores(test_mode, pool, course_id, from, now).await?;
     }

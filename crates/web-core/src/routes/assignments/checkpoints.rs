@@ -203,6 +203,24 @@ pub async fn create_discussion_checkpoint(
     input: &CheckpointInput,
     now: NaiveDateTime,
 ) -> Result<i64, Fallback> {
+    create_checkpoint_with_grades(
+        call, course_id, root_account_id, parent_id, topic_id, current_required_replies, input, true, now,
+    ).await
+}
+
+/// A pair removed in the same mutation still creates submissions, but the
+/// course grade never sees the intermediate partial sum of checkpoint points.
+pub async fn create_checkpoint_with_grades(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    parent_id: i64,
+    topic_id: i64,
+    current_required_replies: i32,
+    input: &CheckpointInput,
+    update_grades: bool,
+    now: NaiveDateTime,
+) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if input.tag == REPLY_TO_ENTRY && (current_required_replies <= 0 || current_required_replies != input.replies_required) {
         cdb::set_reply_to_entry_required_count(pool, topic_id, input.replies_required, now).await?;
@@ -294,17 +312,18 @@ pub async fn create_discussion_checkpoint(
         let deprioritize = perm
             .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?;
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+        canvas_db::modules_rows::recompute_slm_for_assignments(
             pool,
             course_id,
             root_account_id,
             &[id, parent_id],
+            update_grades,
             deprioritize,
             now,
         )
         .await?;
     } else {
-        super::enqueue_slm_recompute(pool, course_id, vec![id, parent_id], true, None, "rust:checkpoints#create", now).await?;
+        super::enqueue_slm_recompute(pool, course_id, vec![id, parent_id], update_grades, None, "rust:checkpoints#create", now).await?;
     }
     cdb::aggregate_checkpoint_parent(pool, parent_id).await?;
     if published {
@@ -1305,14 +1324,18 @@ pub async fn check_lod_checkpoint_overrides(
 pub async fn delete_discussion_checkpoints(
     call: &Call,
     course_id: i64,
-    root_account_id: i64,
     parent_id: i64,
     topic_id: i64,
     parent_lead: &[&str],
+    created_in_transaction: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let checkpoints = cdb::active_checkpoints(pool, parent_id).await?;
+    let mut checkpoints = cdb::active_checkpoints(pool, parent_id).await?;
+    if created_in_transaction {
+        // The in-memory association still holds its creation order.
+        checkpoints.sort_by_key(|(id, _)| *id);
+    }
     if checkpoints.is_empty() {
         return Err(Fallback::raised(
             "Checkpoints::NoCheckpointsFoundError",
@@ -1330,7 +1353,11 @@ pub async fn delete_discussion_checkpoints(
     for (id, group) in &checkpoints {
         // the checkpoint loaded through `sub_assignments`: its parent and
         // grader defaults read first
-        super::destroy_assignment_saves(call, course_id, root_account_id, *id, *group, CHECKPOINT_DESTROY_LEAD, now).await.map_err(crate::api::Fallback::after_write)?;
+        // The creator's cached association retains the original attribute order.
+        let lead = if created_in_transaction { &[][..] } else { CHECKPOINT_DESTROY_LEAD };
+        super::api_crud::destroy_row_saves(
+            pool, call.ctx.app.test_mode, course_id, *id, *group, lead, None, created_in_transaction, now,
+        ).await.map_err(Fallback::after_write)?;
     }
     // the last destroy's `sync_parent_has_sub_flag` (the deleter's own
     // `update!` then finds the shared parent already unset)

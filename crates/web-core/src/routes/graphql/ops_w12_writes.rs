@@ -186,7 +186,7 @@ pub struct GradedRemovePlan {
     pub asg_id: i64,
     pub dates: Option<RemovedAssignmentDates>,
     pub course_id: i64,
-    pub group_id: Option<i64>,
+    assignment: canvas_db::assignments_store::AssignmentWriteMeta,
     pub root_account_id: Option<i64>,
     pub pre: canvas_db::assignment_versions::AssignmentAttrs,
     /// `DiscussionCheckpointDeleterService` runs before the destroy
@@ -215,16 +215,14 @@ pub async fn plan_graded_remove(
     assignment_id: i64,
     topic_id: i64,
 ) -> Result<GradedRemovePlan, Fallback> {
-    use canvas_core::yaml::Value as Y;
     use canvas_db::assignment_versions as av;
     let pool = call.ctx.app.db.default_pool();
-    let fb = |r: &'static str| Fallback(r);
-    let a = wdb::topic_assignment(pool, assignment_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(fb("graphql: UpdateDiscussionTopic remove assignment type"))?;
-    if a.workflow_state == "deleted" {
-        return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
+    let a = wdb::topic_assignment(pool, assignment_id).await.map_err(db_err)?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let topic = canvas_db::graphql_discussions::find_topic(pool, topic_id).await.map_err(db_err)?
+        .ok_or(Fallback::NOT_FOUND)?;
+    if topic.assignment_id != Some(assignment_id) || topic.root_topic_id.is_some() {
+        return Err(Fallback::NOT_FOUND);
     }
     let checkpointed = a.has_sub_assignments;
     let mut rest = input.clone();
@@ -234,8 +232,7 @@ pub async fn plan_graded_remove(
         ap.insert("points_possible".into(), json!(0));
     }
     // An unknown group clears the association. ensure_assignment_group
-    // sets it back to the first active group during the save. Only handle
-    // this here when there is no move between groups.
+    // sets it back to the first active group during the save.
     let mut reset_group = false;
     if let Some(id) = ap.get("assignment_group_id").and_then(Value::as_str).and_then(|s| s.parse::<i64>().ok())
         && Some(id) != a.assignment_group_id
@@ -243,9 +240,10 @@ pub async fn plan_graded_remove(
     {
         let groups = canvas_db::serializer_assignment_rows::course_active_assignment_group_ids(pool, a.context_id)
             .await.map_err(db_err)?;
-        if groups.first().copied() == a.assignment_group_id && a.assignment_group_id.is_some() {
-            reset_group = true;
-            ap.remove("assignment_group_id");
+        reset_group = true;
+        ap.remove("assignment_group_id");
+        if let Some(first) = groups.first() {
+            ap.insert("assignment_group_id".into(), json!(first.to_string()));
         }
     }
     // A missing standard leaves the previous grading scheme intact.
@@ -255,36 +253,9 @@ pub async fn plan_graded_remove(
         ap.remove("grading_standard_id");
     }
     let has_ov_batch = !checkpointed && ap.contains_key("assignment_overrides");
-    let remove_blocked = if has_ov_batch {
-        wdb::assignment_remove_blockers_besides_overrides(pool, assignment_id).await.map_err(db_err)?
-    } else {
-        wdb::assignment_remove_blockers(pool, assignment_id).await.map_err(db_err)?
-    };
-    if remove_blocked
-        || canvas_db::assignments_store::assignment_has_submittables_besides(pool, assignment_id, topic_id, checkpointed)
-            .await
-            .map_err(db_err)?
-    {
-        return Err(fb("graphql: UpdateDiscussionTopic remove assignment cascade"));
-    }
-    let slm_blocked = if checkpointed {
-        if wdb::topic_has_entries(pool, topic_id).await.map_err(db_err)? {
-            return Err(fb("graphql: UpdateDiscussionTopic remove checkpoints with replies"));
-        }
-        crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, a.context_id).await?;
-        wdb::slm_blockers_besides_checkpoints(pool, a.context_id, assignment_id).await.map_err(db_err)?
-    } else {
-        canvas_db::modules_rows::module_slm_blockers(pool, a.context_id, &[assignment_id]).await.map_err(db_err)?
-    };
-    if slm_blocked {
-        return Err(fb("graphql: UpdateDiscussionTopic remove assignment SLM edge case"));
-    }
     let pre = av::load_attrs(pool, assignment_id).await?;
-    let Some(asg_meta) = canvas_db::assignments_store::find_active_assignment_meta(pool, a.context_id, assignment_id)
-        .await.map_err(db_err)?
-    else {
-        return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
-    };
+    let asg_meta = canvas_db::assignments_store::assignment_meta(pool, a.context_id, assignment_id, true)
+        .await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
     let dates = if ["due_at", "unlock_at", "lock_at", "only_visible_to_overrides"].iter().any(|k| ap.contains_key(*k)) {
         use crate::routes::assignments::{self, api_crud};
         let (zone, name) = assignments::assignment_zone(call).await?;
@@ -315,24 +286,6 @@ pub async fn plan_graded_remove(
     }
     if invalid_dates {
         validation.push(("due_at", "must be between availability dates"));
-    }
-    for (k, v) in &ap {
-        let ok = match k.as_str() {
-            "points_possible" => v.is_number(),
-            "grading_type" => matches!(v.as_str(), Some("points" | "percent" | "pass_fail" | "letter_grade" | "gpa_scale")),
-            "assignment_group_id" => v.as_str().and_then(|s| s.parse::<i64>().ok()) == a.assignment_group_id,
-            "post_to_sis" | "important_dates" => v.is_boolean(),
-            "due_at" | "lock_at" | "unlock_at" | "only_visible_to_overrides" => true,
-            "suppress_from_gradebook" => v.is_boolean(),
-            "grading_standard_id" => v.is_null() && matches!(pre.get(k), Some(Y::Nil)),
-            "peer_reviews" => v.is_null() && !a.peer_reviews,
-            "asset_processors" => v.as_array().is_some_and(Vec::is_empty),
-            "assignment_overrides" => v.is_array() && (!checkpointed || v.as_array().is_some_and(Vec::is_empty)),
-            _ => false,
-        };
-        if !ok {
-            return Err(fb("graphql: UpdateDiscussionTopic remove assignment with changes"));
-        }
     }
     // UpdateAssignment validates the record before checking override rows.
     let (override_plan, override_errors, root_account_id) = if has_ov_batch && validation.is_empty() {
@@ -383,7 +336,7 @@ pub async fn plan_graded_remove(
         dates,
         asg_id: assignment_id,
         course_id: a.context_id,
-        group_id: a.assignment_group_id,
+        assignment: asg_meta,
         root_account_id,
         pre,
         checkpointed,
@@ -430,33 +383,34 @@ pub async fn finish_graded_remove(
         crate::routes::assignments::checkpoints::delete_discussion_checkpoints(
             call,
             plan.course_id,
-            root_account_id,
             plan.asg_id,
             topic_id,
             &[],
+            false,
             now,
         )
         .await
         .map_err(crate::api::Fallback::after_write)?;
     }
-    crate::routes::assignments::destroy_assignment_saves(
-        call,
-        plan.course_id,
-        root_account_id,
-        plan.asg_id,
-        plan.group_id,
-        &[],
-        now,
-    )
-    .await
-    .map_err(crate::api::Fallback::after_write)?;
+    // Plan after the checkpoint service so children are destroyed only once.
+    // The topic itself survives the unlink, including on a validation error.
+    let existing = &plan.assignment;
+    let course = canvas_db::serializer_rows::courses(pool, &[plan.course_id])
+        .await.map_err(db_err)?.pop().ok_or(Fallback::AFTER_WRITE)?;
+    let cascade = crate::routes::assignments::DestroyPlan::plan(
+        call, plan.course_id, existing, plan.asg_id, Some(topic_id),
+    ).await.map_err(Fallback::after_write)?;
+    cascade.apply(call, &course, existing, plan.asg_id, Some(&[]), true, now)
+        .await.map_err(Fallback::after_write)?;
     if !update_assignment_version {
         return Ok(());
     }
     // `UpdateAssignment`'s save of the deleted row
     let destroyed = av::load_attrs(pool, plan.asg_id).await.map_err(Fallback::after_write)?;
     let changes = &plan.changes;
-    if ["points_possible", "grading_type", "important_dates", "post_to_sis", "suppress_from_gradebook"].iter().any(|k| changes.contains_key(*k)) {
+    if !changes.is_empty() {
+        wdb::removed_assignment_options(pool, plan.asg_id, &serde_json::to_string(changes).expect("assignment options are JSON"),
+            date_time_input(changes.get("peer_reviews_assign_at"))).await.map_err(db_err)?;
         wdb::removed_assignment_grading(
             pool, plan.asg_id, changes.get("points_possible").and_then(Value::as_f64),
             changes.get("grading_type").and_then(Value::as_str),
@@ -466,9 +420,14 @@ pub async fn finish_graded_remove(
         ).await.map_err(db_err)?;
     }
     if changes.get("points_possible").and_then(Value::as_f64).is_some_and(|n| Some(n) != plan.points_before) {
-        crate::routes::assignments::api_crud::points_changed_on_destroy(
+        let regraded = crate::routes::assignments::api_crud::points_changed_on_destroy(
             call, plan.course_id, plan.asg_id, plan.points_before, now,
         ).await.map_err(Fallback::after_write)?;
+        if !regraded && existing.workflow_state == "deleted" {
+            use crate::routes::assignments::{recompute_student_scores, RecomputeFrom};
+            recompute_student_scores(call.ctx.app.test_mode, pool, plan.course_id, RecomputeFrom::Controller, now)
+                .await.map_err(Fallback::after_write)?;
+        }
     }
     if let Some(dates) = &plan.dates {
         use crate::routes::assignments::micros;
