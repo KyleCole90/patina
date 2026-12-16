@@ -54,7 +54,9 @@ canvas graphql:schema
 * `doc:api` and `doc:openapi[path]` run the project's YARD adapters.
   They parse the route DSL with Action Dispatch in a standalone Ruby
   process. They use the English permission labels and default API limits.
-* `i18n:import[source,translation]` is interactive on
+* `i18n:check`, `i18n:check_rb`, `i18n:i18n_environment`, `i18n:extract`,
+  `i18n:generate` and `i18n:generate_lolz` use I18nliner and Canvas's
+  translation gem. `i18n:import[source,translation]` is interactive on
   conflicts. `i18n:autoimport[translation,source]` discards mismatches.
   Use `i18n:lock -- -lfr key.path` to copy a value into locales.yml.
 * `default`, `spec` and the spec selectors use the bundled RSpec
@@ -66,3 +68,34 @@ canvas graphql:schema
 Database tasks use canvas-db's connection settings and the database for
 `RAILS_ENV` (e.g. `CANVAS_DATABASE_TEST` in test). Run in the intended
 environment and supply database credentials as for the Rust server.
+
+## Database operations
+
+For setting writes, install the matching `canvas-console` alongside
+`canvas` on PATH or set `CANVAS_CONSOLE` to its path. The CLI passes the
+same database URL to the console. Redis uses `CANVAS_REDIS_HOST`,
+`CANVAS_REDIS_PORT` and the test environment's `PARALLEL_INDEX`.
+
+* `db:generate_security_key` initializes a short or missing encryption
+  key in the current environment's security.yml mapping. The YAML
+  loader rejects aliases like the Rake generator. `db:load_environment`
+  checks the rendered key and domain. `db:reset_encryption_key_hash`
+  updates the stored hash after an intentional change.
+* `db:create_default_accounts`, `db:configure_default_settings`,
+  `db:load_notifications`, `db:evaluate_notification_templates` and
+  `db:generate_data` initialize the built-in data. `db:load_initial_data`
+  is for a migrated test DB with no administrator credentials. Use
+  `db:initial_setup` for the migration and seed together. This requires
+  `canvas-migrate` on PATH or a path in `CANVAS_MIGRATE`.
+* Set `CANVAS_LMS_ACCOUNT_NAME` for `db:configure_account_name` outside test.
+* `db:set_ignored_columns[accounts,first+second]`,
+  `db:get_ignored_columns[accounts]` and
+  `db:clear_ignored_columns[accounts]` use the configured Consul service.
+  The CLI checks PostgreSQL columns directly. Use model-backed tables.
+* `ci:discard_past_quiz_event_partitions` changes the retention setting.
+  `canvas:quizzes:create_event_partitions` creates missing monthly tables.
+  `canvas:quizzes:dump_events[submission_id,output.json]` uses the Canvas
+  question serializers to export the current submission attempt.
+* **Destructive** `db:nuke` marks attachments deleted and cleans up
+  related records before failing on PostgreSQL. The legacy SQLite
+  reset is unavailable. Do not run this command on a live database.

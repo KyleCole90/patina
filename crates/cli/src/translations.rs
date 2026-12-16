@@ -227,3 +227,79 @@ mod tests {
         );
     }
 }
+
+// Invoke the Ruby syntax processor with the same extraction plugins as
+// the application. Load translation data directly from the installed gems,
+// so the build does not need a database or a Rails application.
+const PROCESSOR: &str = r#"
+require "prism"
+require "active_support/all"
+require "action_view"
+require "rails/railtie"
+require "i18nliner"
+require "i18n_extraction"
+require "i18n_tasks"
+require "i18nliner/commands/check"
+require "will_paginate/i18n"
+load "lib/tasks/i18nliner.rake"
+# Rake loads the feature flag processor both through discovery and
+# through its explicit registration. Preserve the reported check counts.
+I18nliner::Processors.register(I18nliner::Processors::FeatureFlagYamlProcessor)
+Hash.include I18nTasks::HashExtensions
+I18n.load_path.unshift(*WillPaginate::I18n.load_path)
+I18n::Backend::Simple.include I18nTasks::CsvBackend
+%w[activesupport activemodel activerecord actionview].each do |gem|
+  path = Gem.loaded_specs.fetch(gem).full_gem_path
+  I18n.load_path.concat Dir[File.join(path, "lib/*/locale/en.{yml,rb}")]
+end
+I18n.load_path += Dir["gems/*/config/locales/en.yml", "gems/plugins/*/config/locales/en.yml",
+                      "config/locales/en.yml", "config/locales/locales.yml", "config/locales/community.csv"]
+def I18nliner.manual_translations
+  I18n.available_locales
+  I18n.backend.send(:translations)[:en]
+end
+mode, output, binary = ARGV
+exit if mode == "environment"
+puts "Ruby..."
+check = I18nliner::Commands::Check.run(only: ENV["ONLY"])
+exit 1 unless check.success?
+exit if mode == "check"
+unless ENV["I18N_JS_PRECOMPILED"] == "1"
+  exit 1 unless system(binary, "i18n:extract_js")
+end
+js = JSON.parse(File.read("config/locales/generated/en-js.json"))["en"].flatten_keys
+data = I18nTasks::Extract.new(rb_translations: check.translations, js_translations: js).apply
+File.write(output, {"en" => data}.to_yaml(line_width: -1))
+"#;
+
+pub fn ruby(mode: &str) -> Result<()> {
+    let output = std::env::current_dir()?.join("config/locales/generated/en.yml");
+    if mode == "extract" {
+        fs::create_dir_all(output.parent().unwrap())?;
+    }
+    let status = std::process::Command::new("bundle")
+        .args(["exec", "ruby", "-e", PROCESSOR, "--", mode])
+        .arg(&output)
+        .arg(std::env::current_exe()?)
+        .status()?;
+    if !status.success() {
+        return Err("Ruby translation check failed".into());
+    }
+    if mode == "extract" {
+        println!("Wrote new {}\n", output.display());
+    }
+    Ok(())
+}
+
+pub fn check() -> Result<()> {
+    let mut js = std::process::Command::new(std::env::current_exe()?)
+        .arg("i18n:check_js")
+        .spawn()?;
+    let result = ruby("check");
+    let status = js.wait()?;
+    result?;
+    if !status.success() {
+        return Err("JS translation check failed".into());
+    }
+    Ok(())
+}

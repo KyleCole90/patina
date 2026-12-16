@@ -3,9 +3,14 @@ mod assets;
 mod audit;
 mod brands;
 mod cdn;
+mod columns;
+mod counts;
 mod maintenance;
+mod partitions;
+mod quizzes;
 mod schema;
 mod seed;
+mod setup;
 mod spec;
 mod translations;
 
@@ -48,7 +53,12 @@ fn database(task: &str, arg: Option<&str>) -> Result<()> {
                 "brand_configs:write" | "brand_configs:generate_and_upload_all" => {
                     brands::generate(&pool, task == "brand_configs:generate_and_upload_all").await
                 }
-                _ => unreachable!(),
+                "db:initial_setup" => setup::initial(&pool, &cfg.url, &environment).await,
+                "db:nuke" => setup::nuke(&pool).await,
+                "canvas:quizzes:dump_events" => quizzes::dump(&pool, arg.unwrap_or_default()).await,
+                "canvas:quizzes:create_event_partitions" => partitions::create(&pool).await,
+                "get" | "set" | "clear" => columns::run(&pool, task, arg.unwrap_or_default()).await,
+                _ => setup::run(&pool, &cfg.url, task).await,
             }
         })
 }
@@ -70,6 +80,15 @@ const LOCALES: &str = include_str!("locales.rb");
 fn run(task: &str) -> Result<()> {
     if let Some(args) = task.strip_suffix(']').and_then(|s| s.split_once('[')) {
         let (name, values) = args;
+        if let Some(action @ ("get" | "set" | "clear")) = name
+            .strip_prefix("db:")
+            .and_then(|s| s.strip_suffix("_ignored_columns"))
+        {
+            return database(action, Some(values));
+        }
+        if name == "canvas:quizzes:dump_events" {
+            return database(name, Some(values));
+        }
         if name == "doc:openapi" {
             return ruby_tool(DOCS, "openapi", &[values.to_owned()]);
         }
@@ -126,6 +145,24 @@ fn run(task: &str) -> Result<()> {
         }
         "doc:api" | "doc:openapi" => ruby_tool(DOCS, &task[4..], &[]),
         "i18n:import" | "i18n:autoimport" | "i18n:lock" => ruby_tool(LOCALES, &task[5..], &[]),
+        "i18n:generate_lolz" => {
+            translations::ruby("extract")?;
+            ruby_tool(LOCALES, "lolz", &[])
+        }
+        "db:generate_security_key" => setup::keys().map(|_| ()),
+        "db:initial_setup"
+        | "db:nuke"
+        | "db:configure_account_name"
+        | "db:load_initial_data"
+        | "db:load_environment"
+        | "db:reset_encryption_key_hash"
+        | "db:create_default_accounts"
+        | "db:load_notifications"
+        | "db:evaluate_notification_templates"
+        | "db:configure_default_settings"
+        | "db:generate_data"
+        | "ci:discard_past_quiz_event_partitions"
+        | "canvas:quizzes:create_event_partitions" => database(task, None),
         "canvas:seed_consul" => seed::consul(),
         "canvas:seed_vault" => seed::vault(),
         "brand_configs:write"
@@ -141,6 +178,10 @@ fn run(task: &str) -> Result<()> {
         "css:styleguide" => maintenance::styleguide(),
         "lint:render_json" => maintenance::lint(),
         "remove_schema_signature" | "remove_schema_sig" => maintenance::remove_signature(),
+        "i18n:i18n_environment" => translations::ruby("environment"),
+        "i18n:check_rb" => translations::ruby("check"),
+        "i18n:check" => translations::check(),
+        "i18n:extract" | "i18n:generate" => translations::ruby("extract"),
         "i18n:check_js" => {
             println!("JS/HBS...");
             yarn("i18n:check")
