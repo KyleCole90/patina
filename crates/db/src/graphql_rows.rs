@@ -1950,3 +1950,77 @@ pub async fn inbox_preferences(pool: &PgPool, root: i64, user: &str, now: NaiveD
          VALUES ($1, $2, $3, $3) RETURNING *"
     ).bind(root).bind(user).bind(now).fetch_one(pool).await
 }
+
+#[derive(FromRow)]
+pub struct InternalSetting {
+    pub id: i64,
+    pub name: String,
+    pub secret: bool,
+    pub value: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+/// Setting is unsharded. Never return a secret's contents to a resolver.
+pub async fn internal_settings(pool: &PgPool, id: Option<i64>) -> Result<Vec<InternalSetting>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, secret, CASE WHEN NOT secret THEN value END AS value, created_at, updated_at
+           FROM public.settings WHERE $1::bigint IS NULL OR id = $1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Setting.set updates an existing name, preserving its secret flag.
+/// An unchanged value does not touch updated_at.
+pub async fn set_internal_setting(
+    pool: &PgPool,
+    name: &str,
+    value: &str,
+    now: NaiveDateTime,
+) -> Result<InternalSetting, sqlx::Error> {
+    sqlx::query_as(
+        "WITH changed AS (
+           UPDATE public.settings SET value = $2,
+             updated_at = CASE WHEN value IS DISTINCT FROM $2 THEN $3 ELSE updated_at END
+           WHERE name = $1
+           RETURNING id, name, secret, value, created_at, updated_at
+         ), added AS (
+           INSERT INTO public.settings (name, value, created_at, updated_at)
+           SELECT $1, $2, $3, $3 WHERE NOT EXISTS (SELECT FROM changed)
+           RETURNING id, name, secret, value, created_at, updated_at
+         )
+         SELECT id, name, secret, CASE WHEN NOT secret THEN value END AS value, created_at, updated_at
+         FROM (SELECT * FROM changed UNION ALL SELECT * FROM added) AS setting",
+    )
+    .bind(name)
+    .bind(value)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// Repeat the visibility check in the write itself in case a site
+/// administrator marked the setting secret since the lookup.
+pub async fn change_public_setting(
+    pool: &PgPool,
+    id: i64,
+    value: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<Option<InternalSetting>, sqlx::Error> {
+    let query = if let Some(value) = value {
+        sqlx::query_as(
+            "UPDATE public.settings SET value = $2,
+               updated_at = CASE WHEN value IS DISTINCT FROM $2 THEN $3 ELSE updated_at END
+             WHERE id = $1 AND NOT secret
+             RETURNING id, name, secret, value, created_at, updated_at",
+        ).bind(id).bind(value).bind(now)
+    } else {
+        sqlx::query_as(
+            "DELETE FROM public.settings WHERE id = $1 AND NOT secret
+             RETURNING id, name, secret, value, created_at, updated_at",
+        ).bind(id)
+    };
+    query.fetch_optional(pool).await
+}

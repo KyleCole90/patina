@@ -1,6 +1,8 @@
 //! Scalar fields on object roots. Check the entire selection before
 //! loading anything, then reuse the same node permissions as projections.
 
+mod settings;
+
 use super::super::{GqlRequest, Outcome, helpers, ops_reads, variable_errors};
 use super::*;
 use crate::api::{Fallback, raised::db_err};
@@ -18,7 +20,8 @@ fn supported(kind: &str, field: &Sel) -> bool {
     }
     match field.name.as_str() {
         "id" | "_id" | "__typename" => true,
-        "name" => matches!(kind, "Account" | "User" | "Course"),
+        "name" => matches!(kind, "Account" | "User" | "Course" | "InternalSetting"),
+        "value" | "secret" | "createdAt" | "updatedAt" => kind == "InternalSetting",
         "shortName" | "pronouns" => kind == "User",
         "state" | "courseCode" | "assetString" => kind == "Course",
         "workflowState" => kind == "Account",
@@ -27,6 +30,70 @@ fn supported(kind: &str, field: &Sel) -> bool {
 }
 
 fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<Root<'a>> {
+    if field.name == "internalSettings"
+        && field.args.is_empty()
+        && field.sub
+        && field
+            .children
+            .iter()
+            .all(|c| supported("InternalSetting", c))
+    {
+        return Some(Root {
+            field,
+            kind: "InternalSetting".into(),
+            id: String::new(),
+        });
+    }
+    if field.name == "internalSetting"
+        && field.sub
+        && field
+            .children
+            .iter()
+            .all(|c| supported("InternalSetting", c))
+    {
+        let mut selected = None;
+        let mut keys = HashSet::new();
+        for (key, value) in &field.args {
+            if !keys.insert(key) {
+                return None;
+            }
+            let (ty, loader) = match key.as_str() {
+                "id" => ("ID", "InternalSetting"),
+                "name" => ("String", "InternalSettingByName"),
+                _ => return None,
+            };
+            let input = match value {
+                GValue::Variable(name) => {
+                    let (decl, default, _) = op.vars.get(name.as_str())?;
+                    if decl.trim_end_matches('!') != ty {
+                        return None;
+                    }
+                    vars.get(name.as_str())
+                        .or(default.as_ref())
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                }
+                _ => super::super::variables::literal(ty, value)?,
+            };
+            if !input.is_null() {
+                if selected.is_some() {
+                    selected = None;
+                    break;
+                }
+                let id = input
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| input.to_string());
+                selected = Some((loader, id));
+            }
+        }
+        let (loader, id) = selected.unwrap_or_default();
+        return Some(Root {
+            field,
+            kind: loader.into(),
+            id,
+        });
+    }
     if field.name == "myInboxSettings"
         && field.args.is_empty()
         && field.sub
@@ -57,7 +124,6 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
         });
     }
     let (kind, arg) = match (field.name.as_str(), field.args.as_slice()) {
-        ("internalSetting", [(k, v)]) if k == "name" => ("InternalSettingByName", v),
         (name, [(k, v)]) if k == "id" || k == "sisId" => {
             let kind = match name {
                 "account" => "Account",
@@ -68,7 +134,6 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
                 "node" if k == "id" => "Node",
                 "user" if k == "id" => "User",
                 "folder" if k == "id" => "Folder",
-                "internalSetting" if k == "id" => "InternalSetting",
                 "institutionalTag" if k == "id" => "InstitutionalTag",
                 "institutionalTagCategory" if k == "id" => "InstitutionalTagCategory",
                 "peerReviewSubAssignment" if k == "id" => "PeerReviewSubAssignment",
@@ -95,13 +160,12 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
         _ => return None,
     };
     let sis = field.args[0].0 == "sisId";
-    let text_key = sis || kind == "InternalSettingByName";
     let id = match arg {
         GValue::String(s) => s.clone(),
-        GValue::Number(n) if !text_key && (n.is_i64() || n.is_u64()) => n.to_string(),
+        GValue::Number(n) if !sis && (n.is_i64() || n.is_u64()) => n.to_string(),
         GValue::Variable(n) => {
             let (ty, default, _) = op.vars.get(n.as_str())?;
-            if text_key {
+            if sis {
                 if !matches!(ty.as_str(), "String!" | "String") {
                     return None;
                 }
@@ -165,6 +229,14 @@ async fn resolve(
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
     let Root { field, kind, id } = root;
+    if field.name == "internalSettings" {
+        return settings::list(req, field).await;
+    }
+    if kind.is_empty() {
+        errors.push(json!({"message":"Must specify exactly one of id or name",
+            "locations":[{"line":field.pos.line,"column":field.pos.column}], "path":[field.key]}));
+        return Ok(Value::Null);
+    }
     if kind == "InboxSettings" {
         let Some(row) =
             super::super::node_context::preferences(req, &req.user_id.to_string()).await?
@@ -206,6 +278,16 @@ async fn resolve(
     let (kind, id) = helpers::node_key(req, &kind, &raw).await?;
     let pool = req.call.ctx.app.db.default_pool();
     let attrs = match kind {
+        "InternalSetting" => {
+            if id == crate::api::find::NO_ROW {
+                return Ok(Value::Null);
+            }
+            let row = settings::by_id(req, id).await?;
+            if row.is_null() {
+                return Ok(Value::Null);
+            }
+            row
+        }
         "User" => {
             if !ops_reads::legacy_user_visible(req, id).await? {
                 return Ok(Value::Null);
@@ -325,12 +407,11 @@ pub(in super::super) async fn execute(
         (!req.op_name.is_empty()).then_some(&req.op_name),
         &req.variables,
     )?;
-    if op.mutation
-        || op.aliases > limits.aliases
-        || op.directives > limits.directives
-        || op.root.is_empty()
-    {
+    if op.aliases > limits.aliases || op.directives > limits.directives || op.root.is_empty() {
         return None;
+    }
+    if op.mutation {
+        return settings::execute(req, &op).await;
     }
     // Finish planning every root before a resolver can perform a lazy write.
     let mut keys = HashSet::new();
