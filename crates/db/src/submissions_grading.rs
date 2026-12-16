@@ -2094,6 +2094,7 @@ enum GradingMode {
     ApplyScore,
     Bulk,
     BulkRubric,
+    ImportedRubric,
 }
 
 #[derive(Default)]
@@ -2157,7 +2158,7 @@ const GRADE_LEADING: &[&str] = &["assignment_id", "user_id", "grade", "grader_id
 /// assigns no user to a submission it finds.
 const EXCUSE_FOUND_LEADING: &[&str] = &["assignment_id", "grade", "grader_id", "excused", "score"];
 /// `submit_homework`'s assignments, in order.
-const SUBMIT_LEADING: &[&str] = &[
+pub const SUBMIT_LEADING: &[&str] = &[
     "assignment_id",
     "user_id",
     "body",
@@ -2649,7 +2650,7 @@ async fn save_submission_with_callbacks(
     }
 
     // 9. after_save :update_final_score (`skip_grade_calc`: the caller recomputes)
-    if matches!(opts.mode, GradingMode::Individual | GradingMode::BulkRubric) && opts.assignment_changed.is_none()
+    if matches!(opts.mode, GradingMode::Individual | GradingMode::BulkRubric | GradingMode::ImportedRubric) && opts.assignment_changed.is_none()
         && (score_changed
             || excused_changed
             || (before.workflow_state == "pending_review" && sub.workflow_state == "graded"))
@@ -3228,7 +3229,7 @@ pub async fn grade_student_as(
     grader: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
-    grade_student_full(pool, assignment_id, original_student_id, opts, grader, false, GradingMode::Individual, now).await
+    grade_student_full(pool, assignment_id, original_student_id, opts, grader, false, GradingMode::Individual, None, now).await
 }
 
 /// [`grade_student`] with explicit `ignore_unposted_anonymous` flag for `GradeCalculator`.
@@ -3248,6 +3249,7 @@ pub async fn grade_student_with_flags(
         Some(opts.grader_id),
         ignore_unposted_anonymous,
         GradingMode::Individual,
+        None,
         now,
     )
     .await
@@ -3261,7 +3263,7 @@ pub async fn apply_score_to_ungraded(
     opts: &GradeStudentOpts<'_>,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
-    grade_student_full(pool, assignment_id, student_id, opts, Some(opts.grader_id), false, GradingMode::ApplyScore, now).await
+    grade_student_full(pool, assignment_id, student_id, opts, Some(opts.grader_id), false, GradingMode::ApplyScore, None, now).await
 }
 
 /// Submission.process_bulk_update skips unchanged scores and defers calculation.
@@ -3275,7 +3277,39 @@ pub async fn bulk_grade_student(
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
     let mode = if via_rubric { GradingMode::BulkRubric } else { GradingMode::Bulk };
-    grade_student_full(pool, assignment_id, student_id, opts, Some(opts.grader_id), false, mode, now).await
+    grade_student_full(pool, assignment_id, student_id, opts, Some(opts.grader_id), false, mode, None, now).await
+}
+
+/// CSV assessments run normal per-grade callbacks with graded_anonymously supplied.
+pub async fn import_rubric_grade(
+    pool: &PgPool,
+    assignment_id: i64,
+    student_id: i64,
+    opts: &GradeStudentOpts<'_>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, GradeError> {
+    grade_student_full(pool, assignment_id, student_id, opts, Some(opts.grader_id), false,
+        GradingMode::ImportedRubric, None, now).await
+}
+
+/// The queued part of a group grade only affects students who still belong
+/// to this group. The original student may already have been graded inline.
+pub async fn grade_group_batch(
+    pool: &PgPool,
+    assignment: i64,
+    original_student: i64,
+    group: i64,
+    requested: &[i64],
+    opts: &GradeStudentOpts<'_>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, GradeError> {
+    let mut members = sdb::group_member_user_ids(pool, group).await?;
+    members.retain(|id| requested.contains(id));
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    grade_student_full(pool, assignment, original_student, opts, Some(opts.grader_id), false,
+        GradingMode::Individual, Some((group, members)), now).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3287,6 +3321,7 @@ async fn grade_student_full(
     grader: Option<i64>,
     ignore_unposted_anonymous: bool,
     mode: GradingMode,
+    group_batch: Option<(i64, Vec<i64>)>,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
     let asg = load_grading_assignment(pool, assignment_id)
@@ -3296,7 +3331,7 @@ async fn grade_student_full(
         .await?
         .ok_or(GradeError::NotFound)?;
 
-    if !is_admin_visible_student(pool, course.id, original_student_id).await? {
+    if group_batch.is_none() && !is_admin_visible_student(pool, course.id, original_student_id).await? {
         return Err(GradeError::BadRequest(
             "Student must be enrolled in the course as a student to be graded".to_string(),
         ));
@@ -3310,7 +3345,7 @@ async fn grade_student_full(
     }
 
     // Checkpointed discussion parent delegates to checkpoint SubAssignment
-    if asg.has_sub_assignments && opts.discussion_checkpoints_enabled {
+    if group_batch.is_none() && asg.has_sub_assignments && opts.discussion_checkpoints_enabled {
         let Some(tag) = opts.sub_assignment_tag.filter(|t| !t.trim().is_empty()) else {
             return Err(GradeError::BadRequest(
                 "Must provide a valid sub assignment tag when grading checkpointed discussions"
@@ -3348,7 +3383,9 @@ async fn grade_student_full(
     }
 
     let grade_group_students = !(asg.grade_group_students_individually || excused_flag);
-    let (group_id, students) = if grade_group_students {
+    let (group_id, students) = if let Some((group, members)) = group_batch {
+        (Some(group), members)
+    } else if grade_group_students {
         group_students(pool, course.id, asg.group_category_id, original_student_id).await?
     } else {
         let gid = if let Some(cat_id) = asg.group_category_id {
@@ -3429,6 +3466,9 @@ async fn grade_student_full(
         let mut leading: Vec<&str> = Vec::with_capacity(base.len() + 3);
         for name in base {
             leading.push(name);
+            if *name == "excused" && matches!(mode, GradingMode::BulkRubric | GradingMode::ImportedRubric) {
+                leading.push("graded_anonymously");
+            }
             if *name == "grade" {
                 for (k, v) in [("submission_type", opts.submission_type), ("url", opts.url), ("body", opts.body)] {
                     if v.is_some() {
@@ -3519,7 +3559,9 @@ async fn grade_student_full(
                 regraded: did_grade,
                 audit_grade_changes,
                 versioning: if previously_graded { Versioning::Explicit } else { Versioning::Save },
-                graded_anonymously_set: false,
+                // RubricAssessment#update_artifact supplies graded_anonymously,
+                // including when its value is nil.
+                graded_anonymously_set: matches!(mode, GradingMode::BulkRubric | GradingMode::ImportedRubric),
                 post_manually: opts.post_manually,
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
                 ignore_unposted_anonymous,

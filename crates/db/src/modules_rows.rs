@@ -7143,26 +7143,41 @@ pub async fn cr_record_selection(
     previous: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    cr_record_actions(pool, student, student, "select_assignment_set", &[chosen], previous, now).await
+}
+
+pub async fn cr_record_actions(
+    pool: &PgPool,
+    student: i64,
+    actor: i64,
+    source: &str,
+    selected: &[i64],
+    previous: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    for &set in std::iter::once(&chosen).chain(previous) {
-        let action = if set == chosen { "assign" } else { "unassign" };
-        sqlx::query(
-            "WITH touched AS (
-               UPDATE public.conditional_release_assignment_set_actions SET updated_at = $4
-                WHERE assignment_set_id = $1 AND actor_id = $2 AND student_id = $2
-                  AND action = $3 AND source = 'select_assignment_set' AND deleted_at IS NULL RETURNING id
-             ) INSERT INTO public.conditional_release_assignment_set_actions
-                   (assignment_set_id, actor_id, student_id, action, source, root_account_id, created_at, updated_at)
-               SELECT id, $2, $2, $3, 'select_assignment_set', root_account_id, $4, $4
-                 FROM public.conditional_release_assignment_sets
-                WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM touched)",
-        )
-        .bind(set)
-        .bind(student)
-        .bind(action)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+    for (action, sets) in [("assign", selected), ("unassign", previous)] {
+        for &set in sets {
+            sqlx::query(
+                "WITH touched AS (
+                   UPDATE public.conditional_release_assignment_set_actions SET updated_at = $4
+                    WHERE assignment_set_id = $1 AND actor_id = $5 AND student_id = $2
+                      AND action = $3 AND source = $6 AND deleted_at IS NULL RETURNING id
+                 ) INSERT INTO public.conditional_release_assignment_set_actions
+                       (assignment_set_id, actor_id, student_id, action, source, root_account_id, created_at, updated_at)
+                   SELECT id, $5, $2, $3, $6, root_account_id, $4, $4
+                     FROM public.conditional_release_assignment_sets
+                    WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM touched)",
+            )
+            .bind(set)
+            .bind(student)
+            .bind(action)
+            .bind(now)
+            .bind(actor)
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     tx.commit().await
 }

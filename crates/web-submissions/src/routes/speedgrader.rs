@@ -12,6 +12,7 @@ pub(crate) mod json;
 mod moderation;
 pub(crate) mod page;
 mod rubric_assessments;
+pub use rubric_assessments::update_assessment_outcomes;
 mod rubric_assessments_extra;
 mod settings;
 

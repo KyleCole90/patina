@@ -13,6 +13,8 @@ pub use canvas_web_core::routes::gradebook::*;
 mod bulk_writes;
 mod custom_columns;
 mod data_endpoints;
+mod apply_score;
+pub use apply_score::{GradingScope, apply_score, can_edit_rubric, grading_scope};
 mod export;
 mod final_overrides;
 pub use final_overrides::update_overrides;

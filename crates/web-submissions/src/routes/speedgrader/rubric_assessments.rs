@@ -1689,3 +1689,98 @@ fn submission_full_as_json(
     );
     m
 }
+
+/// Replay the saved rubric ratings against the association's active alignments.
+pub async fn update_assessment_outcomes(
+    app: &AppState,
+    env: &canvas_jobs::worker::Env<'_>,
+    assessment_id: i64,
+    ids: &[i64],
+) -> Result<(), canvas_jobs::worker::JobError> {
+    use canvas_jobs::worker::JobError;
+    let pool = env.pool;
+    let Some((course_id, assoc_id)) =
+        canvas_db::outcomes_rubrics_writes::assessment_course_association(pool, assessment_id)
+            .await?
+    else {
+        return Ok(());
+    };
+    let course = db::course_by_id(pool, course_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("Course"))?;
+    let assoc = db::find_rubric_association_in_course(pool, course_id, assoc_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("RubricAssociation"))?;
+    let assessment = canvas_db::rubric_assessments_extra::find_rubric_assessment_in_association(
+        pool,
+        assoc_id,
+        assessment_id,
+    )
+    .await?
+    .ok_or_else(|| JobError::not_found("RubricAssessment"))?;
+    let user_id = assessment
+        .user_id
+        .ok_or_else(|| JobError::not_found("User"))?;
+    let rubric = db::find_rubric(pool, assoc.rubric_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("Rubric"))?;
+    let criteria = parse_rubric_criteria(rubric.data.as_deref()).map_err(|e| JobError::new(e.0))?;
+    let ratings = extract_ratings_from_yaml(assessment.data.as_deref());
+    let (attempt, submitted_at) = if assessment.artifact_type == "Submission" {
+        let submission = db::find_submission_by_id(pool, assessment.artifact_id)
+            .await?
+            .ok_or_else(|| JobError::not_found("Submission"))?;
+        (submission.attempt.unwrap_or(1), submission.submitted_at)
+    } else {
+        let version =
+            canvas_db::quizzes_store::version_number(pool, "RubricAssessment", assessment_id)
+                .await?;
+        (version as i32, None)
+    };
+    let root = canvas_db::accounts::find(pool, course.root_account_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("Account"))?;
+    let ctx = crate::ctx::Ctx::for_service(app, crate::Clock::Frozen(env.now().and_utc()), root);
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        accounts: vec![
+            AccountId(course.account_id),
+            AccountId(course.root_account_id),
+        ],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let perm = SgPerm::load_from_ctx(&ctx, &scope)
+        .await
+        .map_err(|e| JobError::new(e.0))?;
+    let mut tracker = OutcomeTracker::plan(
+        pool,
+        &perm,
+        &course,
+        assoc.association_id,
+        assoc.id,
+        ids,
+        user_id,
+        attempt,
+    )
+    .await
+    .map_err(|e| JobError::new(e.0))?;
+    tracker
+        .write(
+            pool,
+            &OutcomeWrite {
+                assoc: &assoc,
+                criteria: &criteria,
+                ratings: &ratings,
+                user_id,
+                artifact_id: assessment_id,
+                attempt,
+                submitted_at,
+                hide_points: assessment.hide_points.unwrap_or(false),
+                root_account_id: course.root_account_id,
+                now: env.now(),
+            },
+        )
+        .await
+        .map_err(|e| JobError::new(e.0))
+}

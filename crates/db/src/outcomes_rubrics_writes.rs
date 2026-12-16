@@ -164,7 +164,7 @@ pub struct NewOutcome<'a> {
 }
 
 pub async fn create_outcome(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     n: &NewOutcome<'_>,
 ) -> Result<LearningOutcomeRow, Error> {
     let sql = format!(
@@ -205,7 +205,7 @@ pub struct UpdateOutcome<'a> {
 }
 
 pub async fn update_outcome(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     u: &UpdateOutcome<'_>,
 ) -> Result<LearningOutcomeRow, Error> {
     let sql = format!(
@@ -231,7 +231,7 @@ pub async fn update_outcome(
 // ---- LearningOutcomeGroup ----
 
 pub async fn create_outcome_group(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     context: Option<(&str, i64)>,
     parent_id: Option<i64>,
     title: &str,
@@ -295,6 +295,15 @@ pub async fn touch_outcome_group_chain(
     group_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut conn = pool.acquire().await?;
+    touch_outcome_group_chain_on(&mut conn, group_id, now).await
+}
+
+pub async fn touch_outcome_group_chain_on(
+    conn: &mut sqlx::PgConnection,
+    group_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
     let mut cur = Some(group_id);
     let mut seen = Vec::new();
     while let Some(id) = cur {
@@ -308,7 +317,7 @@ pub async fn touch_outcome_group_chain(
         )
         .bind(id)
         .bind(now)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?;
         cur = parent.and_then(|(p,)| p);
     }
@@ -316,7 +325,7 @@ pub async fn touch_outcome_group_chain(
 }
 
 pub async fn create_outcome_link(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     group_id: i64,
     outcome_id: i64,
     outcome_title: &str,
@@ -1849,6 +1858,7 @@ pub async fn destroy_rubric_if_unused(pool: &PgPool, rubric_id: i64, now: NaiveD
         "UPDATE public.content_tags SET workflow_state = 'deleted', updated_at = $2 \
          WHERE content_type = 'Rubric' AND content_id = $1 \
            AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted'",
+
     )
     .bind(rubric_id)
     .bind(now)
@@ -1857,7 +1867,6 @@ pub async fn destroy_rubric_if_unused(pool: &PgPool, rubric_id: i64, now: NaiveD
     tx.commit().await?;
     Ok(true)
 }
-
 
 pub async fn update_rubric_association_count(
     pool: &PgPool,
@@ -2558,4 +2567,19 @@ pub(crate) async fn version_rubric(
     let row = av::load_row_attrs(tx, "rubrics", id).await?;
     av::insert_typed_version(tx, "Rubric", id, &row.version_yaml(leading), i32::MAX, now).await?;
     Ok(())
+}
+
+/// Resolve an active course association before replaying a rubric assessment.
+pub async fn assessment_course_association(
+    pool: &sqlx::PgPool,
+    assessment_id: i64,
+) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64)>(
+        "SELECT a.context_id,a.id FROM public.rubric_assessments r
+         JOIN public.rubric_associations a ON a.id=r.rubric_association_id
+         WHERE r.id=$1 AND a.context_type='Course' AND a.workflow_state='active'",
+    )
+    .bind(assessment_id)
+    .fetch_optional(pool)
+    .await
 }
