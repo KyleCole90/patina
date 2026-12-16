@@ -32,7 +32,9 @@ fn shape(field: &Sel) -> bool {
             }
             match c.name.as_str() {
                 "myInboxSettings" | "errors" | "speedGraderSettings" => shape(c),
-                "outcomeCalculationMethod" => super::outcomes::supported("Course", c),
+                "outcomeCalculationMethod" | "outcomeProficiency" => {
+                    super::outcomes::supported("Course", c)
+                }
                 "submission" => c.sub,
                 "submissions" => {
                     shape(c)
@@ -67,6 +69,22 @@ fn shape(field: &Sel) -> bool {
 
 fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "createOutcomeProficiency" => (
+            "CreateOutcomeProficiencyInput!",
+            &[
+                ("contextType", "String!"),
+                ("contextId", "ID!"),
+                ("proficiencyRatings", "[OutcomeProficiencyRatingCreate!]!"),
+            ],
+        ),
+        "updateOutcomeProficiency" => (
+            "UpdateOutcomeProficiencyInput!",
+            &[
+                ("id", "ID!"),
+                ("proficiencyRatings", "[OutcomeProficiencyRatingCreate!]"),
+            ],
+        ),
+        "deleteOutcomeProficiency" => ("DeleteOutcomeProficiencyInput!", &[("id", "ID!")]),
         "createOutcomeCalculationMethod" => (
             "CreateOutcomeCalculationMethodInput!",
             &[
@@ -188,7 +206,15 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
     let uid = req.user_id;
     let mut payload =
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
+    let mut saved_scale = None;
     match field.name.as_str() {
+        "createOutcomeProficiency" | "updateOutcomeProficiency" | "deleteOutcomeProficiency" => {
+            saved_scale =
+                match super::outcomes::scale::apply(req, field, &input, &mut payload).await {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+        }
         "createOutcomeCalculationMethod"
         | "updateOutcomeCalculationMethod"
         | "deleteOutcomeCalculationMethod" => {
@@ -376,7 +402,17 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
             let response = if f.name == "__typename" {
                 json!("Mutation")
             } else {
-                settings::select(f, &payload)
+                let mut value = settings::select(f, &payload);
+                if let Some(scale) = &saved_scale {
+                    for item in f
+                        .children
+                        .iter()
+                        .filter(|item| item.name == "outcomeProficiency")
+                    {
+                        value[&item.key] = super::outcomes::scale::selected(req, op, item, scale);
+                    }
+                }
+                value
             };
             (f.key.clone(), response)
         })

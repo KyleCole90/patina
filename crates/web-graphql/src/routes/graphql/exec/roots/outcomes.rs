@@ -1,6 +1,7 @@
 //! Outcome settings can be selected by ID or inherited from a context.
 //! Use the same account hierarchy and default creation as the REST API.
 pub(super) mod method;
+pub(super) mod scale;
 
 use super::super::super::ops_w12_outcomes::find_ctx;
 use super::{GValue, GqlRequest, Op, Sel, Value, helpers, settings};
@@ -200,14 +201,62 @@ pub(super) async fn resolve(
         .await?;
         item["locked"] = json!(!owner_perm.context_grants(&owner, me, right).await?);
     }
+    Ok(project(req, op, field, ty, &item, scale.as_ref()))
+}
+
+fn project(
+    req: &GqlRequest,
+    op: &Op,
+    field: &Sel,
+    ty: &str,
+    item: &Value,
+    scale: Option<&ResolvedProficiency>,
+) -> Value {
     let mut result = Map::new();
     for f in field.children.iter().filter(|f| super::applies(f, ty)) {
-        let v = if let Some(scale) = scale.as_ref().filter(|_| f.name == RATINGS) {
+        let v = if let Some(scale) = scale.filter(|_| f.name == RATINGS) {
             settings::select(f, &connection(req, op, f, scale))
         } else {
             item[&f.name].clone()
         };
         result.insert(f.key.clone(), v);
     }
-    Ok(Value::Object(result))
+    Value::Object(result)
+}
+
+async fn context_input<'a>(
+    req: &GqlRequest,
+    field: &Sel,
+    input: &'a Value,
+) -> Result<(&'a str, i64), super::Outcome> {
+    let name = input["contextType"].as_str().unwrap_or_default();
+    if !matches!(name, "Account" | "Course") {
+        return Err(super::preferences::localized(req, field, "invalid context type").await);
+    }
+    let Some(key) = crate::api::find::where_id(&helpers::id_text(&input["contextId"])) else {
+        return Err(super::preferences::localized(req, field, "context not found").await);
+    };
+    Ok((name, key))
+}
+
+fn record_input(
+    req: &GqlRequest,
+    field: &Sel,
+    input: &Value,
+    ty: &str,
+) -> Result<Option<i64>, super::Outcome> {
+    let raw = helpers::id_text(&input["id"]);
+    let id = match helpers::prepare_relay_or_legacy_id(&raw, ty) {
+        helpers::Prepared::Id(value) => crate::api::find::where_id(&value),
+        helpers::Prepared::WrongType => {
+            return Err(Err(Fallback::raised(
+                "GraphQLHelpers::InvalidIDError",
+                format!("expected an id for {ty}"),
+            )));
+        }
+        helpers::Prepared::InvalidInput => {
+            return Err(helpers::path_invalid_input(req, &[&field.key], &raw));
+        }
+    };
+    Ok(id)
 }

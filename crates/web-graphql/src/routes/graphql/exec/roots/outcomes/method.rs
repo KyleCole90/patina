@@ -20,35 +20,13 @@ pub(in super::super) async fn apply(
     let fail = |msg: &str| Err(settings::failure(req, field, msg));
     let missing = "Unable to find OutcomeCalculationMethod";
     let (name, key, old) = if create {
-        let name = input["contextType"].as_str().unwrap_or_default();
-        if !matches!(name, "Account" | "Course") {
-            return Err(
-                super::super::preferences::localized(req, field, "invalid context type").await,
-            );
-        }
-        let Some(key) = crate::api::find::where_id(&helpers::id_text(&input["contextId"])) else {
-            return Err(
-                super::super::preferences::localized(req, field, "context not found").await,
-            );
-        };
+        let (name, key) = super::context_input(req, field, input).await?;
         let old = graphql_rows::calculation_method_record(pool, None, Some((name, key)))
             .await
             .map_err(|e| Err(db_err(e)))?;
         (name.to_owned(), key, old)
     } else {
-        let raw = helpers::id_text(&input["id"]);
-        let id = match helpers::prepare_relay_or_legacy_id(&raw, METHOD) {
-            helpers::Prepared::Id(value) => crate::api::find::where_id(&value),
-            helpers::Prepared::WrongType => {
-                return Err(Err(Fallback::raised(
-                    "GraphQLHelpers::InvalidIDError",
-                    format!("expected an id for {METHOD}"),
-                )));
-            }
-            helpers::Prepared::InvalidInput => {
-                return Err(helpers::path_invalid_input(req, &[&field.key], &raw));
-            }
-        };
+        let id = super::record_input(req, field, input, METHOD)?;
         let Some(row) = graphql_rows::calculation_method_record(pool, id, None)
             .await
             .map_err(|e| Err(db_err(e)))?

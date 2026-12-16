@@ -2180,3 +2180,33 @@ pub async fn delete_calculation_method(pool: &PgPool, id: i64, now: NaiveDateTim
         .await?;
     Ok(())
 }
+
+/// UpdateOutcomeProficiency also accepts deleted scales, so the active
+/// node loader cannot be used to look up the owning context.
+pub async fn scale_record(
+    pool: &PgPool, id: i64,
+) -> Result<Option<crate::outcomes_rubrics_rows::OutcomeProficiencyRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, root_account_id, workflow_state
+         FROM public.outcome_proficiencies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn delete_scale(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.outcome_proficiency_ratings SET workflow_state='deleted', updated_at=$2
+                 WHERE outcome_proficiency_id=$1 AND workflow_state <> 'deleted'")
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE public.outcome_proficiencies SET workflow_state='deleted', updated_at=$2 WHERE id=$1")
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
