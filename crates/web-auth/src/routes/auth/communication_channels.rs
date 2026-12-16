@@ -529,7 +529,7 @@ pub(super) async fn retire_channel(call: &Call, cc: &AuthCommChannelRow) -> Resu
 
 /// `User#update_bouncing_channel_message!`: a non-SIS bounce overrides a
 /// dismissal. Otherwise only the remaining unretired, non-SIS channels count.
-pub(super) async fn update_bouncing_message(call: &Call, cc: &AuthCommChannelRow) -> Result<(), Fallback> {
+pub async fn update_bouncing_message(call: &Call, cc: &AuthCommChannelRow) -> Result<(), Fallback> {
     use crate::routes::users::{decode_prefs_hash, pref_hash_get, pref_hash_set, yaml_truthy};
 
     let pool = call.ctx.app.db.default_pool();

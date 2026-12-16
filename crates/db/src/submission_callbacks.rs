@@ -109,7 +109,7 @@ pub async fn send_mail_comment_to_stream(pool: &PgPool, id: i64, recipients: &[i
     Ok(())
 }
 
-async fn generate_for_recipients(
+pub async fn generate_for_recipients(
     pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], recipients: &[i64], instructor_state: &str, now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let course_id = sub.course_id;
@@ -197,7 +197,7 @@ async fn generate_for_recipients(
 }
 
 /// `StreamItem#generate_data` for a `Submission`.
-async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], course_id: i64) -> Result<(String, bool), sqlx::Error> {
+pub async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], course_id: i64) -> Result<(String, bool), sqlx::Error> {
     #[derive(sqlx::FromRow)]
     struct Asg {
         title: Option<String>,

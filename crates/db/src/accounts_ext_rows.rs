@@ -230,7 +230,7 @@ pub async fn user_active_account_roles(
 /// AccountNotification#create_alert runs inside the notification save,
 /// after its role links have been persisted. ObserverAlert validates the
 /// student link again even if a matching threshold already exists.
-async fn insert_announcement_alerts(
+pub async fn insert_announcement_alerts(
     conn: &mut sqlx::PgConnection,
     notification_id: i64,
     now: NaiveDateTime,

@@ -14,6 +14,7 @@ mod auth_providers_page;
 mod cas;
 mod cc_extra;
 mod communication_channels;
+pub use communication_channels::update_bouncing_message;
 mod federated;
 mod sns;
 pub mod crypto;

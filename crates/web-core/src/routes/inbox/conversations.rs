@@ -2012,13 +2012,14 @@ pub async fn message_snapshot(call: &Call, author: i64, root: i64) -> Result<Mes
 
 /// `ConversationMessage#check_for_out_of_office_participants` runs after
 /// the message insert, before the sender's participant rows are updated.
+#[allow(clippy::too_many_arguments)]
 pub async fn auto_responses(
     call: &Call, participants: &[i64], sender: i64, root: i64, roots: &str,
-    signature: bool, now: NaiveDateTime,
+    signature: bool, sent_at: NaiveDateTime, context: (&str, i64), now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    for row in inbox_store::inbox_settings(pool, root, participants, Some(now)).await? {
+    for row in inbox_store::inbox_settings(pool, root, participants, Some(sent_at)).await? {
         let (Ok(author), Some(since)) = (row.user_id.parse::<i64>(), row.out_of_office_first_date) else { continue };
         if author == sender {
             continue;
@@ -2030,14 +2031,14 @@ pub async fn auto_responses(
         }
         let response = initiate_conversation(
             pool, &[author, sender], false, row.out_of_office_subject.as_deref(),
-            Some("Account"), Some(root), Some(root), None, now,
+            Some(context.0), Some(context.1), Some(root), None, now,
         ).await?;
         let mut body = row.out_of_office_message.unwrap_or_default();
         if signature && row.use_signature == Some(true) {
             body.push_str("\n\n---\n");
             body.push_str(row.signature.as_deref().unwrap_or_default());
         }
-        let tags = infer_tags(pool, &[], &[sender.to_string(), author.to_string()], &[format!("account_{root}")]).await?;
+        let tags = infer_tags(pool, &[], &[sender.to_string(), author.to_string()], &[format!("{}_{}", context.0.to_lowercase(), context.1)]).await?;
         Box::pin(add_message_to_conversation(
             call, pool, &response, author, &body, false, true, root, None,
             &MessageMediaExtras::default(), &tags, false, Some(&[sender]), now,
@@ -2160,7 +2161,7 @@ pub async fn add_message_to_conversation(
     // messages skip the callback and first load participants at broadcast.
     let cached_participants = if !automated && snapshot.auto_response {
         let users = inbox_store::preload_participants(pool, &[conv.id]).await?;
-        auto_responses(call, &all_uids, author_id, root_account_id, &root_ids_csv, snapshot.signature, now)
+        auto_responses(call, &all_uids, author_id, root_account_id, &root_ids_csv, snapshot.signature, now, ("Account", root_account_id), now)
             .await.map_err(Fallback::after_write)?;
         Some(users)
     } else {

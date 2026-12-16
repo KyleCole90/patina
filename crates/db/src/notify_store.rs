@@ -86,7 +86,7 @@ pub struct Summary {
 }
 
 /// `Notification.types_to_show_in_feed`: these build dashboard stream items.
-const FEED_TYPES: &[&str] = &[
+pub const FEED_TYPES: &[&str] = &[
     "Assignment Created",
     "Checkpoints Created",
     "Assignment Changed",

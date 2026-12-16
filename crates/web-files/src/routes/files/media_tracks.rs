@@ -32,11 +32,11 @@ enum MediaTarget {
 
 const VALID_KINDS: &[&str] = &["subtitles", "captions", "descriptions", "chapters", "metadata"];
 
-fn is_valid_locale(s: &str) -> bool {
+pub fn is_valid_locale(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
 }
 
-fn looks_like_ttml(content: &str) -> bool {
+pub fn looks_like_ttml(content: &str) -> bool {
     let lower = content.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut i = 0;
@@ -58,7 +58,7 @@ fn looks_like_ttml(content: &str) -> bool {
 
 /// `MediaTrack#convert_srt_to_wvtt`.
 /// `None` for content Rails leaves alone (blank, or already WebVTT).
-fn convert_srt_to_wvtt(content: &str) -> Option<String> {
+pub fn convert_srt_to_wvtt(content: &str) -> Option<String> {
     if content.trim().is_empty() || content.contains("WEBVTT") {
         return None;
     }

@@ -294,6 +294,18 @@ pub async fn create_context_media_object(
     n: &NewContextMediaObject<'_>,
 ) -> Result<(i64, i64), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let att_id = create_media_attachment(&mut tx, n).await?;
+    let mo_id = insert_media_object(&mut tx, n, Some(att_id)).await?;
+    tx.commit().await?;
+    Ok((mo_id, att_id))
+}
+
+/// MediaObject#create_attachment also runs when a details refresh finds
+/// a media object that predates its attachment.
+pub async fn create_media_attachment(
+    tx: &mut sqlx::PgConnection,
+    n: &NewContextMediaObject<'_>,
+) -> Result<i64, sqlx::Error> {
     let root_name = match n.context_type {
         "User" => "my files",
         _ => "course files",
@@ -376,9 +388,7 @@ pub async fn create_context_media_object(
     .fetch_one(&mut *tx)
     .await?;
 
-    let mo_id = insert_media_object(&mut tx, n, Some(att_id)).await?;
-    tx.commit().await?;
-    Ok((mo_id, att_id))
+    Ok(att_id)
 }
 
 /// A media entry first discovered in a player has no user, context or attachment.

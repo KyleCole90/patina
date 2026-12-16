@@ -33,6 +33,7 @@ mod media_objects;
 pub(crate) mod kaltura;
 mod media_player;
 mod media_tracks;
+pub use media_tracks::{convert_srt_to_wvtt, is_valid_locale, looks_like_ttml};
 mod rce_linked;
 mod smart_search;
 mod safe_domain;

@@ -127,6 +127,11 @@ fn raw_column(name: &str, stored: &str) -> Option<RawColumn> {
 pub type AssignmentAttrs = RowAttrs;
 
 impl RowAttrs {
+    /// Ordered ActiveRecord attributes, before version-specific associations.
+    pub fn into_attributes(self) -> Vec<(String, Yaml)> {
+        self.attrs
+    }
+
     /// The save assigned `to` the very time object it assigned `from`
     /// (`submitted_at = assessed_at`); they alias in the yaml when equal.
     pub fn alias_time(&mut self, from: &'static str, to: &'static str) {
@@ -458,6 +463,7 @@ pub(crate) async fn load_row_attrs(
             (_, "float8", Some(s)) => Yaml::Float(s.parse().map_err(|_| bad("assignment version float"))?),
             (_, "int8" | "int4", Some(s)) => Yaml::Int(s.parse().map_err(|_| bad("assignment version int"))?),
             (_, "bool", Some(s)) => Yaml::Bool(s == "true"),
+            (_, "uuid", Some(s)) if table == "collaborations" => Yaml::Str(s.to_string()),
             (_, "varchar" | "text", Some(s)) => Yaml::Str(s.to_string()),
             _ => return Err(bad("assignment version column type")),
         };

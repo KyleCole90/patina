@@ -145,8 +145,14 @@ pub async fn feature_enabled(ctx: &Ctx, account: Option<i64>, flag: &str) -> Res
 
 /// `Mailer.deliver(Mailer.create_message(m))`.
 pub async fn deliver(ctx: &Ctx, mail: Mail) -> Result<(), Fallback> {
+    deliver_from(ctx, mail, None).await
+}
+
+/// Mailer's optional from_name changes the display name only. The envelope
+/// sender still comes from the outgoing mail configuration.
+pub async fn deliver_from(ctx: &Ctx, mail: Mail, from_name: Option<&str>) -> Result<(), Fallback> {
     let cfg = crate::api::outgoing_mail::config();
-    let text = render(ctx, cfg, &mail);
+    let text = render(ctx, cfg, &mail, from_name);
     if feature_enabled(ctx, None, "notification_service").await? {
         let mut tag = [0u8; 10];
         getrandom::fill(&mut tag).expect("OS randomness");
@@ -171,10 +177,10 @@ pub fn from_address(cfg: &Config) -> String {
 }
 
 /// `Mail::Message#to_s` for what `Mailer#create_message` builds.
-fn render(ctx: &Ctx, cfg: &Config, mail: &Mail) -> String {
+fn render(ctx: &Ctx, cfg: &Config, mail: &Mail, from_name: Option<&str>) -> String {
     let now = ctx.clock.now();
     let from = from_address(cfg);
-    let name = cfg.default_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Instructure Canvas".into());
+    let name = from_name.or_else(|| cfg.default_name.as_deref().filter(|n| !n.is_empty())).unwrap_or("Instructure Canvas");
     // `IncomingMail::ReplyToAddress#address` for an unsaved message: a random
     // pool address, `secure_id` of an empty short id, and created_at 0
     let pool = if cfg.reply_to_addresses.is_empty() { vec![from.clone()] } else { cfg.reply_to_addresses.clone() };
@@ -188,7 +194,7 @@ fn render(ctx: &Ctx, cfg: &Config, mail: &Mail) -> String {
     let host = std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "localhost".into());
     let mut headers = vec![
         format!("Date: {}", now.format("%a, %d %b %Y %H:%M:%S +0000")),
-        format!("From: {}", quoted_address(&name, &from)),
+        format!("From: {}", quoted_address(name, &from)),
         format!("Reply-To: {reply_to}"),
         format!("To: {}", mail.to),
         format!("Message-ID: <{}@{host}.mail>", random_tag(now)),

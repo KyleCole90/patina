@@ -648,7 +648,7 @@ pub async fn upsert_discussion_topic_stream_item(
     if user_ids.is_empty() {
         return Ok(());
     }
-    let stream_item_id = save_stream_item(pool, "DiscussionTopic", topic_id, context_type, context_id, data_yaml, now).await?;
+    let stream_item_id = save_stream_item(pool, "DiscussionTopic", topic_id, Some(context_type), Some(context_id), data_yaml, now).await?;
 
     let mut sorted = user_ids.to_vec();
     sorted.sort_unstable();
@@ -817,7 +817,7 @@ pub async fn upsert_discussion_entry_stream_item(
     if user_ids.is_empty() {
         return Ok(());
     }
-    let stream_item_id = save_stream_item(pool, "DiscussionEntry", entry_id, context_type, context_id, data_yaml, now).await?;
+    let stream_item_id = save_stream_item(pool, "DiscussionEntry", entry_id, Some(context_type), Some(context_id), data_yaml, now).await?;
 
     let mut sorted = user_ids.to_vec();
     sorted.sort_unstable();
@@ -1221,12 +1221,12 @@ pub async fn submission_cached_due_date(
 
 /// `StreamItem.generate_or_update`: update the asset's item, else create
 /// it. An upsert would spend a `stream_items` id on every update.
-async fn save_stream_item(
+pub async fn save_stream_item(
     pool: &PgPool,
     asset_type: &str,
     asset_id: i64,
-    context_type: &str,
-    context_id: i64,
+    context_type: Option<&str>,
+    context_id: Option<i64>,
     data_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
