@@ -387,6 +387,7 @@ dependencies = [
 name = "canvas-policy"
 version = "0.1.0"
 dependencies = [
+ "canvas-db",
  "chrono",
  "sqlx",
  "tokio",
