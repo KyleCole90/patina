@@ -470,6 +470,9 @@ pub fn page_suffix(path: &str) -> Option<&'static str> {
         | ["courses" | "accounts", _, "groups" | "question_banks", _]
         | ["courses" | "accounts" | "users", _, "rubrics", _]
         | ["courses", _, "users" | "grades" | "gradebook_uploads" | "sections" | "quizzes" | "assignments", _]
+        | ["assessment_questions", _, "files", _, "download"]
+        | ["quizzes", "quiz_submissions", _, "files", _, "download"]
+        | ["courses", _, "activity_builder" | "take" | "reports" | "submission-confirmation" | "submission-screen", _, ..]
         | ["courses", _, "outcomes", "users", _]
         | ["courses", _, "quizzes", _, "take", "questions", _] => Some(crate::api::format::mime_symbol(ext)),
         _ => None,
@@ -529,7 +532,10 @@ fn before_actions(parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Re
     // a JSON or JS request to a page action renders something else, except
     // where the action has no `respond_to`
     let format = format_of(parts);
-    if any_format || page_suffix(parts.uri.path()).is_some() || answers_json_itself(parts.uri.path()) {
+    let path = parts.uri.path();
+    let xhr_action = parts.headers.get("x-requested-with").is_some_and(|v| v == "XMLHttpRequest") && (path == "/search/all_courses"
+        || path.trim_end_matches('/').strip_prefix("/courses/").is_some_and(|id| !id.contains('/')));
+    if any_format || xhr_action || page_suffix(path).is_some() || answers_json_itself(path) {
         return Ok(());
     }
     if parts.uri.path().ends_with(".json")
@@ -608,6 +614,7 @@ fn renders_html_for_any_format(path: &str) -> bool {
 fn answers_json_itself(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     matches!(segs.as_slice(), ["media_attachments", _, "immersive_view"] | ["help_links"] | ["accounts", _, "sub_accounts" | "sub_accounts.json"])
+        || matches!(segs.as_slice(), ["xsd", _])
         || matches!(segs.as_slice(), ["assignments"] | ["assignments", _])
         || matches!(segs.as_slice(), ["courses", id] if matches!(id.split_once('.'), Some((cid, "json" | "xml")) if cid.parse::<i64>().is_ok()))
         || matches!(segs.as_slice(), ["courses", _, "search" | "assignments"])
@@ -685,6 +692,8 @@ mod suffix_tests {
         assert_eq!(page_suffix("/groups/2.js"), Some("js"));
         assert_eq!(page_suffix("/courses/7/users/2"), None);
         assert_eq!(page_suffix("/courses/7.json/grades/2"), None);
+        assert_eq!(page_suffix("/courses/7/take/a.b/page.json"), Some("json"));
+        assert_eq!(page_suffix("/courses/7/take/a.b/page"), None);
         assert_eq!(page_suffix("/api/v1/groups/2.json"), None);
         assert_eq!(page_suffix("/courses/7/files/2.json"), None);
     }

@@ -2816,6 +2816,10 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
     // a raise below, after the update's write, is answered with the
     // normal exception page
     crate::after_write::note_committed_page(&call.ctx);
+    web_course_json(call, course_id, true).await
+}
+
+pub(super) async fn web_course_json(call: &Call, course_id: i64, include_methods: bool) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let mut r = cdb::course_as_json_row(pool, course_id)
         .await?
@@ -2873,7 +2877,7 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
         .stuck_sis_fields
         .as_deref()
         .map_or(vec![], |s| s.split(',').filter(|f| !f.is_empty()).collect());
-    let fields: Vec<(&str, Value)> = vec![
+    let mut fields: Vec<(&str, Value)> = vec![
         ("id", json!(r.id)),
         ("name", json!(r.name)),
         ("account_id", json!(r.account_id)),
@@ -2951,25 +2955,29 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
         ("horizon_course", json!(r.horizon_course)),
         ("content_library", json!(r.content_library)),
         ("career_learning_library_only", json!(r.career_learning_library_only)),
-        ("readable_license", json!(readable_license)),
-        ("quota", json!(quota)),
-        ("account_name", json!(r.account_name)),
-        ("term_name", json!(r.term_name)),
-        ("grading_standard_title", {
-            let gs_id = r
-                .grading_standard_id
-                .or_else(|| chain.iter().find_map(|a| a.grading_standard_id));
-            match gs_id {
-                None => Value::Null,
-                Some(id) => match canvas_db::courses_settings_rows::grading_standard(pool, id).await? {
-                    Some(gs) => json!(gs.title.unwrap_or_else(|| "Default Grading Scheme".into())),
-                    None if r.grading_standard_id.is_some() => json!("Default Grading Scheme"),
-                    None => Value::Null,
-                },
-            }
-        }),
-        ("storage_quota_mb", json!(quota / 1_000_000)),
     ];
+    if include_methods {
+        fields.extend([
+            ("readable_license", json!(readable_license)),
+            ("quota", json!(quota)),
+            ("account_name", json!(r.account_name)),
+            ("term_name", json!(r.term_name)),
+            ("grading_standard_title", {
+                let gs_id = r
+                    .grading_standard_id
+                    .or_else(|| chain.iter().find_map(|a| a.grading_standard_id));
+                match gs_id {
+                    None => Value::Null,
+                    Some(id) => match canvas_db::courses_settings_rows::grading_standard(pool, id).await? {
+                        Some(gs) => json!(gs.title.unwrap_or_else(|| "Default Grading Scheme".into())),
+                        None if r.grading_standard_id.is_some() => json!("Default Grading Scheme"),
+                        None => Value::Null,
+                    },
+                }
+            }),
+            ("storage_quota_mb", json!(quota / 1_000_000)),
+        ]);
+    }
     let course: Map<String, Value> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let body = json!({ "course": Value::Object(course) });
     Ok(call.json(body))

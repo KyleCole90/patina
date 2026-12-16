@@ -599,17 +599,12 @@ pub fn routes() -> Router<AppState> {
         .merge(new_quizzes::routes())
 }
 
-/// `quizzes#index` through an AMS client route; `params[:path]` matters only
-/// to `render_ams_service`, which the index hands to Rails.
+/// Journey treats only the final suffix of a glob as the requested format.
 async fn quizzes_index_glob(
     state: axum::extract::State<AppState>,
-    axum::extract::Path((course, path)): axum::extract::Path<(String, String)>,
+    axum::extract::Path((course, _path)): axum::extract::Path<(String, String)>,
     req: axum::extract::Request,
 ) -> axum::response::Response {
-    if path.contains('.') {
-        // Rails reads a `.ext` off the glob as the format
-        return crate::proxy::forward(state, req).await;
-    }
     index_page::quizzes_index(state, axum::extract::Path(course), req).await
 }
 

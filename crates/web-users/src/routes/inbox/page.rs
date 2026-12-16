@@ -275,25 +275,15 @@ fn translation_languages(locale: &str) -> Value {
 pub async fn all_courses(axum::extract::State(app): axum::extract::State<AppState>, req: Request) -> Response {
     let xhr = super::is_xhr(&req);
     if xhr {
-        let (parts, body) = req.into_parts();
-        let outcome = match crate::ctx::Ctx::build(&app, &parts).await {
-            Ok(ctx) => all_courses_xhr(ctx, &parts).await,
-            Err(e @ crate::ctx::CtxError::Unsupported(_)) => Err(Fallback::from(e)),
-            Err(e) => return e.into_response(),
-        };
-        return match outcome {
-            Ok(res) => res,
-            Err(f) => crate::proxy::forward_parts(&app, parts, body, f.0).await,
-        };
+        return page::serve(app, req, |r| all_courses_xhr(r.ctx, r.params)).await;
     }
     page::serve(app, req, all_courses_page).await
 }
 
 async fn all_courses_xhr(
     ctx: crate::ctx::Ctx,
-    parts: &axum::http::request::Parts,
+    params: crate::api::Params,
 ) -> Result<Response, Fallback> {
-    let params = crate::api::Params::from_query(parts.uri.query().unwrap_or(""));
     let pool = ctx.app.db.default_pool();
     let root = canvas_db::accounts::layout(pool, ctx.domain_root_account.id)
         .await?

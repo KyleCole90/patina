@@ -27,7 +27,6 @@ mod user_index_html;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::policy_flags::PolicyFlags;
-use crate::proxy;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -124,15 +123,6 @@ fn is_xhr(req: &Request) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
 }
 
-fn has_bare_string_ids_accept(req: &Request) -> bool {
-    let accept = req
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    accept.contains("application/json+canvas-string-ids") && !wants_json(req)
-}
-
 /// `ApplicationController#cache_buster`: sets `Pragma: no-cache` and
 /// `Cache-Control: no-store` on non-API, non-XHR responses.
 fn apply_cache_buster(mut res: Response, xhr: bool, api: bool) -> Response {
@@ -149,11 +139,6 @@ fn web_unauthenticated(call: &Call) -> Response {
     let mut res = call.error(ApiError::Unauthenticated);
     res.headers_mut().remove(header::WWW_AUTHENTICATE);
     res
-}
-
-async fn fallback_req(app: AppState, req: Request, why: &'static str) -> Response {
-    let (parts, body) = req.into_parts();
-    proxy::forward_parts(&app, parts, body, why).await
 }
 
 async fn html_user_index(State(app): State<AppState>, req: Request) -> Response {
@@ -568,9 +553,6 @@ async fn web_recent_submissions(
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if has_bare_string_ids_accept(&req) {
-        return fallback_req(app, req, "non-API string-ids format").await;
-    }
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
         let e = Env::new(&call, false, xhr).await?;
@@ -609,13 +591,10 @@ async fn cat_pages(
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if has_bare_string_ids_accept(&req) {
-        return fallback_req(app, req, "non-API string-ids format").await;
-    }
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
         if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let e = Env::new(&call, false, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
@@ -1809,7 +1788,10 @@ async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Ok(e.unauthorized());
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            no_context: true,
+            ..Default::default()
+        }));
     }
     if e.ep_grants(&facts, &ep, "manage").await? && e.me() == Some(ep.user_id) {
         let subs = store::owner_recent_submissions(e.pool, ep.user_id).await?;
@@ -2026,7 +2008,10 @@ async fn cat_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Ok(e.unauthorized());
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            no_context: true,
+            ..Default::default()
+        }));
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
         return Err(Fallback::NOT_FOUND);

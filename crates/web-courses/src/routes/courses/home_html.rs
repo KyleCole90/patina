@@ -131,11 +131,6 @@ pub async fn course_show(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    if req.headers().get("x-requested-with").is_some_and(|v| v == "XMLHttpRequest") {
-        // XHR to /courses/:id returns JSON in Rails
-        let app2 = app.clone();
-        return crate::proxy::forward(State(app2), req).await;
-    }
     let cookie_header = req
         .headers()
         .get(axum::http::header::COOKIE)
@@ -304,6 +299,24 @@ async fn course_show_page(
     req.ctx.localized = true;
     let pool = req.ctx.app.db.default_pool();
     let course = cdb::course_by_id(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+    if parts.headers.get("x-requested-with").is_some_and(|v| v == "XMLHttpRequest") {
+        let shell = if req.ctx.login.is_none() {
+            Shell::load_anonymous(&req).await?
+        } else {
+            Shell::load(&req).await?
+        };
+        let ctx = CourseShell::load_any_root(&req, &shell, cid, &["read", "read_as_admin"]).await?;
+        if !ctx.can("read") && !ctx.can("read_as_admin") {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
+        }
+        let call = crate::api::Call {
+            origin: format!("{}://{}", req.scheme, req.host),
+            ctx: req.ctx,
+            params: req.params,
+            enc: crate::api::Encoding::default(),
+        };
+        return super::writes::web_course_json(&call, cid, false).await;
+    }
     let k5 = !course.horizon_course
         && account_inherited_bool(&pedb::account_chain_settings(pool, course.account_id).await?, "enable_as_k5_account", false);
     // nobody logged in: K-5 homes, like ordinary ones, render on the anonymous shell

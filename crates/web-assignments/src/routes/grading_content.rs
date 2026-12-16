@@ -33,7 +33,7 @@ pub fn routes() -> Router<AppState> {
 
 /// `content_exports#xml_schema`: no login needed; a schema in `lib/cc/xsd`
 /// is sent inline with no cache buster. An unknown version renders the 404
-/// page, which Rails does.
+/// message in the application layout.
 async fn xml_schema(State(app): State<AppState>, Path(file): Path<String>, req: Request) -> Response {
     let version = file.strip_suffix(".xsd").filter(|v| !v.is_empty() && !v.contains(['.', '/', '\\']));
     let body = version.and_then(|v| {
@@ -41,7 +41,16 @@ async fn xml_schema(State(app): State<AppState>, Path(file): Path<String>, req: 
         std::fs::read(std::path::Path::new(&root).join("lib/cc/xsd").join(format!("{v}.xsd"))).ok()
     });
     let (Some(version), Some(body)) = (version, body) else {
-        return crate::proxy::forward(State(app), req).await;
+        if version.is_none() {
+            return crate::routes::chrome::routing_not_found_route(State(app), req).await;
+        }
+        return page::serve(app, req, |_| async move {
+            Err(Fallback::not_found_message_at(page::error_pages::ErrorAt {
+                tab: Some("settings"),
+                js_env_from_view: true,
+                ..Default::default()
+            }))
+        }).await;
     };
     let mut res = Response::new(axum::body::Body::from(body));
     let h = res.headers_mut();

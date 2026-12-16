@@ -103,6 +103,7 @@ async fn quizzes_index_inner(
     } else if login_redirect::anon_can_read_course(&req, course_id).await? {
         Shell::load_anonymous(&req).await?
     } else {
+        page::html_denial(&req)?;
         // `authorized_action(@context, nil, :read)`
         return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
     };
@@ -129,13 +130,25 @@ async fn quizzes_index_inner(
         .await?;
 
     if !ctx.can("read") {
+        page::html_denial(&req)?;
         // `rce_js_env` ran before the action refused
         let env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
         let public = course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default());
         return quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
     }
     if !ctx.tab_enabled(page::nav::TAB_QUIZZES) {
+        if page::page_suffix(&req.path) == Some("json") {
+            return Ok(api::Encoding::default().render(axum::http::StatusCode::NOT_FOUND,
+                json!({"message": "That page has been disabled for this course"})));
+        }
         return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, course_id);
+    }
+
+    if page::missing_html_view(&req) {
+        return Err(Fallback::unknown_format_at(page::error_pages::ErrorAt {
+            student_view: true,
+            ..page::error_pages::ErrorAt::new("Course", course_id, Some("quizzes"))
+        }));
     }
 
     let blueprint_course = qdb::course_has_master_course(pool, course_id).await?;
