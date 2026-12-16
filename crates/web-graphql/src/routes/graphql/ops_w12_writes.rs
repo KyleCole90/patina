@@ -711,7 +711,11 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
         .await
         .map_err(db_err)?
         .unwrap_or((None, false));
-    if let Err(e) = sgrading::update_submission_score(pool, sid, score, post_manually, checkpoints, "MISSING", now).await {
+    let saved = crate::routes::modules::module_action::with_module_actions(
+        &req.call.ctx,
+        sgrading::update_submission_score(pool, sid, score, post_manually, checkpoints, &req.call.ctx.request_id(), now),
+    ).await?;
+    if let Err(e) = saved {
         match e {
             sgrading::GradeError::NilMethod(method) => {
                 return Err(Fallback::after_write(crate::after_write::RubyError {
