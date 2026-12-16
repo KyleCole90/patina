@@ -375,14 +375,13 @@ fn decodes_and_fails_like_canvas_psych() {
                     ));
                     continue;
                 }
-                // Psych re-dumps shared objects with anchors; Rust's `Value`
-                // has no identity, so only alias-free documents compare.
                 let dump = f["dump"].as_str().unwrap();
-                if !dump.contains(" &1") && yaml::encode(&v) != dump {
+                let redump = yaml::encode_ruby(&yaml::decode_ruby(src).unwrap());
+                if redump != dump {
                     failures.push(format!(
                         "{name}: dump\n  rails: {:?}\n  rust:  {:?}",
                         f["dump"],
-                        yaml::encode(&v)
+                        redump
                     ));
                 }
                 match (&f["json"], v.as_json()) {
@@ -421,4 +420,51 @@ fn stored_yaml_encodes_complex_keys_and_binary_like_rails() {
 fn time_with_zone_can_rebuild_a_missing_local_time() {
     let doc = yaml::decode("!ruby/object:ActiveSupport::TimeWithZone\nzone: !ruby/object:ActiveSupport::TimeZone\n  name: UTC\nutc: 2023-01-01 00:00:00 Z").unwrap();
     assert_eq!(doc.as_json().unwrap(), json!("2023-01-01T00:00:00Z"));
+}
+
+#[test]
+fn psych_column_documents_round_trip_byte_for_byte() {
+    let mut errors = vec![];
+    for line in include_str!("../fixtures/column_yaml.jsonl").lines() {
+        let expected: String = serde_json::from_str(line).unwrap();
+        let actual = yaml::decode(&expected).map(|v| yaml::encode(&v));
+        if actual.as_ref() != Ok(&expected) {
+            errors.push((expected, actual));
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// Generate with fixtures/seeded_yaml.rb on the Rails test database.
+#[test]
+#[ignore = "requires YAML_CORPUS from a seeded Canvas database"]
+fn serialized_columns_match_psych() {
+    let corpus = std::fs::read_to_string(std::env::var("YAML_CORPUS").unwrap()).unwrap();
+    assert!(!corpus.is_empty());
+    let mut failures = Vec::new();
+    for (index, line) in corpus.lines().enumerate() {
+        let (source, raw, dump, error): (String, String, Option<String>, Option<String>) =
+            serde_json::from_str(line).unwrap();
+        let decoded = match source.as_str() {
+            "delayed_jobs.handler" | "failed_jobs.handler" => yaml::decode_job(&raw),
+            _ => yaml::decode_ruby(&raw),
+        };
+        let result = decoded.map(|v| yaml::encode_ruby(&v));
+        let matches = match result {
+            Ok(actual) => dump.as_ref() == Some(&actual),
+            Err(e) => error.as_deref() == Some(e.ruby_class()),
+        };
+        if !matches {
+            failures.push((index + 1, source));
+        }
+    }
+    assert!(failures.is_empty(), "Psych mismatches by line and column {failures:?}");
+}
+
+#[test]
+fn partial_times_reconstruct_utc_and_wall_clock_with_zone_rules() {
+    for line in include_str!("../fixtures/partial_times.jsonl").lines() {
+        let (raw, dump): (String, String) = serde_json::from_str(line).unwrap();
+        assert_eq!(yaml::encode(&yaml::decode(&raw).unwrap()), dump);
+    }
 }

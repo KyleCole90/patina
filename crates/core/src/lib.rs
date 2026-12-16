@@ -6,6 +6,7 @@ pub mod id;
 pub mod marshal;
 pub mod ruby_sort;
 pub mod security;
+pub mod timezone;
 pub mod token;
 pub mod unicode;
 pub mod yaml;

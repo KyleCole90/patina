@@ -8,6 +8,7 @@ publish.workspace = true
 libyaml-safer = "0.3"
 aes = "0.8"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 cbc = { version = "0.1", features = ["alloc"] }
 # The C zlib backend, the one Ruby links, so compressed cookies match Ruby's bytes.
 flate2 = { version = "1", default-features = false, features = ["zlib"] }

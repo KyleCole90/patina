@@ -215,21 +215,21 @@ pub fn parse_bigdecimal(dump: &str) -> Result<f64, Error> {
 
 /// Decode a Psych YAML document into a [`Value`].
 pub fn decode(yaml: &str) -> Result<Value, Error> {
-    // Psych receives a Ruby UTF-8 string, so a leading BOM counts
-    // towards the column of a following document marker.
-    let indented;
-    let mut parser = Parser::new(if let Some(rest) = yaml.strip_prefix('\u{feff}') {
-        indented = format!(" {rest}");
-        &indented
-    } else { yaml });
-    parser.parse_document()
+    let input = psych_input(yaml);
+    Parser::new(&input).parse_document()
+}
+
+fn psych_input(yaml: &str) -> std::borrow::Cow<'_, str> {
+    // Psych counts the BOM towards the column of a document marker.
+    match yaml.strip_prefix('\u{feff}') {
+        Some(rest) => format!(" {rest}").into(),
+        None => yaml.into(),
+    }
 }
 
 /// Encode a [`Value`] to Psych 5.3 / libyaml 0.2 YAML bytes.
 pub fn encode(value: &Value) -> String {
-    let mut emitter = Emitter::new();
-    emitter.emit_document(value);
-    emitter.out
+    encode_ruby(&value.clone().into())
 }
 
 /// Extended Ruby value tree for Psych 5.3 YAML serialization of Ruby objects
@@ -308,12 +308,53 @@ impl From<Value> for RubyValue {
             Value::HashWithIndifferentAccess(entries) => RubyValue::HashWithIndifferentAccess(
                 entries.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
             ),
+            Value::Object { class, ivars } if class == "Class" && !ivars.is_empty() => {
+                RubyValue::Class(ivars[0].1.as_str().unwrap_or_default().into())
+            }
             Value::Object { class, ivars } => RubyValue::Object {
                 class,
                 ivars: ivars.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
             },
         }
     }
+}
+
+/// Decode for rewriting a serialized column. Unlike the plain value API,
+/// preserve shared object identity so that Psych can recover aliases.
+pub fn decode_ruby(yaml: &str) -> Result<RubyValue, Error> {
+    let input = psych_input(yaml);
+    let mut parser = Parser::new(&input);
+    parser.rewriting = true;
+    let mut root = RubyValue::from(parser.parse_document()?);
+    // Psych assigns numeric IDs on first *use*, not in declaration order.
+    // Resolve descendants before wrapping a parent in an anchor.
+    let mut references = Vec::new();
+    let mut ids = HashMap::new();
+    for (source, alias) in parser.aliases {
+        let next = ids.len() as u32 + 1;
+        let id = *ids.entry(source).or_insert(next);
+        references.push((alias, id, false));
+    }
+    references.extend(ids.into_iter().map(|(path, id)| (path, id, true)));
+    references.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.len()));
+    for (path, id, declaration) in references {
+        let mut node = &mut root;
+        for index in path {
+            node = match node {
+                RubyValue::Array(items) => items.get_mut(index),
+                RubyValue::Hash(entries) | RubyValue::HashWithIndifferentAccess(entries)
+                | RubyValue::Object { ivars: entries, .. } => entries.get_mut(index / 2)
+                    .map(|(key, value)| if index % 2 == 0 { key } else { value }),
+                _ => None,
+            }.ok_or_else(|| Error::Unsupported("alias removed during YAML normalization".into()))?;
+        }
+        *node = if declaration {
+            RubyValue::Anchor(id, Box::new(std::mem::replace(node, RubyValue::Nil)))
+        } else {
+            RubyValue::Alias(id)
+        };
+    }
+    Ok(root)
 }
 
 /// Encode a [`RubyValue`] to Psych 5.3 / libyaml 0.2 YAML bytes.
@@ -329,14 +370,17 @@ pub fn encode_ruby(value: &RubyValue) -> String {
 
 struct Parser<'a> {
     events: libyaml_safer::Parser<&'a [u8]>,
-    anchors: HashMap<String, Value>,
+    rewriting: bool,
+    anchors: HashMap<String, (Value, Vec<usize>)>,
+    path: Vec<usize>,
+    aliases: Vec<(Vec<usize>, Vec<usize>)>,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
         let mut events = libyaml_safer::Parser::new();
         events.set_input(src.as_bytes());
-        Self { events, anchors: HashMap::new() }
+        Self { events, rewriting: false, anchors: HashMap::new(), path: Vec::new(), aliases: Vec::new() }
     }
 
     fn event(&mut self) -> Result<libyaml_safer::EventData, Error> {
@@ -366,8 +410,14 @@ impl<'a> Parser<'a> {
             return Err(Error::Raised("SystemStackError", "stack level too deep".into()));
         }
         let (anchor, value) = match event {
-            Alias { anchor } => return self.anchors.get(&anchor).cloned().ok_or_else(||
-                Error::Raised("Psych::AnchorNotDefined", format!("An alias referenced an unknown anchor: {anchor}"))),
+            Alias { anchor } => {
+                let (value, source) = self.anchors.get(&anchor).ok_or_else(||
+                    Error::Raised("Psych::AnchorNotDefined", format!("An alias referenced an unknown anchor: {anchor}")))?;
+                if self.rewriting {
+                    self.aliases.push((source.clone(), self.path.clone()));
+                }
+                return Ok(value.clone());
+            }
             Scalar { anchor, tag, value, quoted_implicit, .. } =>
                 (anchor, self.apply_tag_scalar(tag.as_deref(), &value, quoted_implicit)?),
             SequenceStart { anchor, tag, .. } => {
@@ -375,7 +425,9 @@ impl<'a> Parser<'a> {
                 loop {
                     let item = self.event()?;
                     if matches!(item, SequenceEnd) { break; }
+                    self.path.push(items.len());
                     items.push(self.node(item, depth + 1)?);
+                    self.path.pop();
                 }
                 let value = match tag.as_deref() {
                     Some("!omap" | "tag:yaml.org,2002:omap") => {
@@ -399,9 +451,18 @@ impl<'a> Parser<'a> {
                     let key = self.event()?;
                     if matches!(key, MappingEnd) { break; }
                     let literal = matches!(&key, Scalar { tag: Some(t), .. } if t == libyaml_safer::STR_TAG);
+                    self.path.push(2 * entries.len());
                     let key = self.node(key, depth + 1)?;
+                    self.path.pop();
+                    let before = self.aliases.len();
+                    self.path.push(2 * entries.len() + 1);
                     let val = self.event()?;
                     let val = self.node(val, depth + 1)?;
+                    self.path.pop();
+                    // The merge directive itself disappears from the hash.
+                    if !literal && matches!(&key, Value::Str(key) if key == "<<") && val.as_hash().is_some() {
+                        self.aliases.truncate(before);
+                    }
                     if literal {
                         set_entry(&mut entries, key, val);
                     } else {
@@ -413,7 +474,7 @@ impl<'a> Parser<'a> {
             _ => return Err(Error::Syntax("expected a YAML node".into())),
         };
         if let Some(name) = anchor {
-            self.anchors.insert(name, value.clone());
+            self.anchors.insert(name, (value.clone(), self.path.clone()));
         }
         Ok(value)
     }
@@ -505,10 +566,11 @@ impl<'a> Parser<'a> {
                 if !PERMITTED_OBJECTS.contains(&class.as_str()) {
                     return Err(Error::Disallowed(class));
                 }
-                Ok(Value::Object {
-                    class,
-                    ivars: entries,
-                })
+                let mut ivars = entries;
+                if class == "ActiveSupport::TimeWithZone" {
+                    complete_zone_time(&mut ivars)?;
+                }
+                Ok(Value::Object { class, ivars })
             }
             Some("!ruby/exception:StandardError") => {
                 let mut ivars = entries;
@@ -522,6 +584,54 @@ impl<'a> Parser<'a> {
             _ => Ok(Value::Hash(entries)),
         }
     }
+}
+
+/// TimeWithZone#init_with may receive just one of UTC and wall time.
+/// Psych writes both clocks as UTC-tagged scalars, even for a local zone.
+fn complete_zone_time(fields: &mut Vec<(Value, Value)>) -> Result<(), Error> {
+    use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+    let field = |name: &str| fields.iter().find(|(key, _)| key.as_str() == Some(name)).map(|(_, v)| v);
+    let time = |name| match field(name) {
+        Some(Value::Time(t)) => Some(*t),
+        _ => None,
+    };
+    let (utc, local) = (time("utc"), time("time"));
+    if utc.is_some() && local.is_some() {
+        return Ok(());
+    }
+    let missing = |method| Error::Raised("NoMethodError", format!("undefined method '{method}' for nil"));
+    let t = utc.or(local).ok_or_else(|| missing("utc?"))?;
+    let Some(Value::Object { ivars, .. }) = field("zone") else {
+        return Err(missing(if utc.is_some() { "period_for_utc" } else { "utc?" }));
+    };
+    let name = ivars.iter().find(|(key, _)| key.as_str() == Some("name"))
+        .and_then(|(_, v)| v.as_str()).unwrap_or("nil");
+    let iana = crate::timezone::tzinfo_name(name);
+    let zone = crate::timezone::load_tz_cached(iana).ok_or_else(||
+        Error::Raised("TZInfo::InvalidTimezoneIdentifier", format!("Invalid identifier: {name}")))?;
+    let invalid = || Error::Raised("ArgumentError", "invalid date".into());
+    let stamp = NaiveDate::from_ymd_opt(t.year, t.month.into(), t.day.into())
+        .and_then(|day| day.and_hms_nano_opt(t.hour.into(), t.min.into(), t.sec.into(), t.nsec))
+        .ok_or_else(invalid)?.and_utc().timestamp() - i64::from(t.utc_offset);
+    let instant = if utc.is_some() { stamp } else { zone.local_to_utc_secs(stamp) };
+    let wall = instant + i64::from(zone.offset_at_utc(instant));
+    let clock = |seconds| {
+        let dt = DateTime::<Utc>::from_timestamp(seconds, t.nsec).ok_or_else(invalid)?;
+        Ok::<_, Error>(Value::Time(Time {
+            year: dt.year(), month: dt.month() as u8, day: dt.day() as u8,
+            hour: dt.hour() as u8, min: dt.minute() as u8, sec: dt.second() as u8,
+            nsec: t.nsec, utc: true, utc_offset: 0,
+        }))
+    };
+    *fields = vec![
+        (Value::Str("utc".into()), clock(instant)?),
+        (Value::Str("zone".into()), Value::Object {
+            class: "ActiveSupport::TimeZone".into(),
+            ivars: vec![(Value::Str("name".into()), Value::Str(iana.into()))],
+        }),
+        (Value::Str("time".into()), clock(wall)?),
+    ];
+    Ok(())
 }
 
 /// `!ruby/object:` classes in Canvas's `ADDITIONAL_ALLOWED_CLASSES`
@@ -1115,182 +1225,6 @@ impl Emitter {
         self.col = indent;
     }
 
-    fn emit_document(&mut self, value: &Value) {
-        self.push_str("---");
-        match value {
-            Value::Array(items) if !items.is_empty() => {
-                self.push_char('\n');
-                self.emit_block_seq(items, 0, false);
-            }
-            Value::Hash(entries) if !entries.is_empty() => {
-                self.push_char('\n');
-                self.emit_block_map(entries, 0, false);
-            }
-            Value::HashWithIndifferentAccess(entries) if !entries.is_empty() => {
-                self.push_str(" !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n");
-                self.emit_block_map(entries, 0, false);
-            }
-            Value::Object { class, ivars } if !ivars.is_empty() => {
-                if class == "Class" {
-                    self.push_char(' ');
-                    self.emit_scalar(ivars[0].1.as_str().unwrap_or_default(), Some("!ruby/class"), ScalarStyle::SingleQuoted, 0, false);
-                    self.push_char('\n');
-                    return;
-                }
-                self.push_str(if class == "StandardError" { " !ruby/exception:" } else { " !ruby/object:" });
-                self.push_str(class);
-                self.push_char('\n');
-                self.emit_block_map(ivars, 0, false);
-            }
-            _ => {
-                self.push_char(' ');
-                self.emit_inline_value(value, 0, false);
-                self.push_char('\n');
-            }
-        }
-    }
-
-    fn emit_inline_value(&mut self, value: &Value, indent: usize, is_key: bool) {
-        match value {
-            Value::Nil if is_key => self.push_str("! ''"),
-            Value::Nil => {}
-            Value::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
-            Value::Int(n) => {
-                let s = n.to_string();
-                self.push_str(&s);
-            }
-            Value::Float(x) => {
-                let s = format_ruby_float(*x);
-                self.push_str(&s);
-            }
-            Value::BigDecimal(dump) => {
-                self.push_str("!ruby/object:BigDecimal ");
-                self.push_str(dump);
-            }
-            Value::Date(d) => {
-                let mut s = String::new();
-                let _ = write!(s, "{}-{:02}-{:02}", format_year(d.year), d.month, d.day);
-                self.push_str(&s);
-            }
-            Value::Time(t) => {
-                let s = format_ruby_time(t);
-                self.push_str(&s);
-            }
-            Value::DateTime(t) => {
-                self.push_str("!ruby/object:DateTime ");
-                let s = format_ruby_time(t);
-                self.push_str(&s);
-            }
-            Value::Symbol(sym) => {
-                if sym.is_empty() {
-                    if is_key {
-                        self.push_str("!ruby/symbol ''");
-                    } else {
-                        self.push_str("!ruby/symbol ");
-                    }
-                } else {
-                    let s = format!(":{sym}");
-                    self.emit_scalar(&s, None, ScalarStyle::Any, indent, is_key);
-                }
-            }
-            Value::Binary(bytes) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                self.emit_scalar(&b64, Some("!binary"), ScalarStyle::Literal, indent, is_key);
-            }
-            Value::Str(s) => {
-                let (tag, style) = psych_string_style(s);
-                self.emit_scalar(s, tag, style, indent, is_key);
-            }
-            Value::Array(items) if items.is_empty() => self.push_str("[]"),
-            Value::Hash(entries) if entries.is_empty() => self.push_str("{}"),
-            Value::HashWithIndifferentAccess(entries) if entries.is_empty() => {
-                self.push_str("!ruby/hash:ActiveSupport::HashWithIndifferentAccess {}");
-            }
-            Value::Object { class, ivars } if ivars.is_empty() => {
-                self.push_str("!ruby/object:");
-                self.push_str(class);
-                self.push_str(" {}");
-            }
-            _ => unreachable!("non-empty collections handled by block emitters"),
-        }
-    }
-
-    fn emit_block_seq(&mut self, items: &[Value], indent: usize, first_inline: bool) {
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 || !first_inline {
-                self.push_indent(indent);
-            }
-            self.push_str("- ");
-            match item {
-                Value::Array(sub) if !sub.is_empty() => {
-                    self.emit_block_seq(sub, indent + BEST_INDENT, true);
-                }
-                Value::Hash(sub) if !sub.is_empty() => {
-                    self.emit_block_map(sub, indent + BEST_INDENT, true);
-                }
-                Value::HashWithIndifferentAccess(sub) if !sub.is_empty() => {
-                    self.push_str("!ruby/hash:ActiveSupport::HashWithIndifferentAccess\n");
-                    self.emit_block_map(sub, indent + BEST_INDENT, false);
-                }
-                Value::Object { class, ivars } if !ivars.is_empty() => {
-                    self.push_str("!ruby/object:");
-                    self.push_str(class);
-                    self.push_char('\n');
-                    self.emit_block_map(ivars, indent + BEST_INDENT, false);
-                }
-                _ => {
-                    self.emit_inline_value(item, indent, false);
-                    self.push_char('\n');
-                }
-            }
-        }
-    }
-
-    fn emit_block_map(&mut self, entries: &[(Value, Value)], indent: usize, first_inline: bool) {
-        for (i, (k, v)) in entries.iter().enumerate() {
-            if i > 0 || !first_inline {
-                self.push_indent(indent);
-            }
-            if matches!(k, Value::Array(a) if !a.is_empty())
-                || k.as_hash().is_some_and(|h| !h.is_empty())
-                || matches!(k, Value::Object { ivars, .. } if !ivars.is_empty())
-            {
-                self.push_str("? ");
-                self.emit_ruby_seq_or_key_item(&RubyValue::from(k.clone()), indent);
-                self.push_indent(indent);
-            } else {
-                self.emit_inline_value(k, indent, true);
-            }
-            self.push_char(':');
-            match v {
-                Value::Array(sub) if !sub.is_empty() => {
-                    self.push_char('\n');
-                    // libyaml: sequence under mapping key stays at the same indent!
-                    self.emit_block_seq(sub, indent, false);
-                }
-                Value::Hash(sub) if !sub.is_empty() => {
-                    self.push_char('\n');
-                    self.emit_block_map(sub, indent + BEST_INDENT, false);
-                }
-                Value::HashWithIndifferentAccess(sub) if !sub.is_empty() => {
-                    self.push_str(" !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n");
-                    self.emit_block_map(sub, indent + BEST_INDENT, false);
-                }
-                Value::Object { class, ivars } if !ivars.is_empty() => {
-                    self.push_str(" !ruby/object:");
-                    self.push_str(class);
-                    self.push_char('\n');
-                    self.emit_block_map(ivars, indent + BEST_INDENT, false);
-                }
-                _ => {
-                    self.push_char(' ');
-                    self.emit_inline_value(v, indent, false);
-                    self.push_char('\n');
-                }
-            }
-        }
-    }
-
     fn emit_scalar(
         &mut self,
         s: &str,
@@ -1510,7 +1444,7 @@ impl Emitter {
                 self.emit_ruby_block_map(entries, map_indent, false);
             }
             RubyValue::Object { class, ivars } if !ivars.is_empty() => {
-                self.push_str(" !ruby/object:");
+                self.push_str(if class == "StandardError" { " !ruby/exception:" } else { " !ruby/object:" });
                 self.push_str(class);
                 self.push_char('\n');
                 self.emit_ruby_block_map(ivars, map_indent, false);
@@ -1527,6 +1461,7 @@ impl Emitter {
 
     fn emit_ruby_inline_value(&mut self, value: &RubyValue, indent: usize, is_key: bool) {
         match value {
+            RubyValue::Nil if is_key => self.push_str("! ''"),
             RubyValue::Nil => {}
             RubyValue::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
             RubyValue::UInt(n) => self.push_str(&n.to_string()),
@@ -1601,7 +1536,7 @@ impl Emitter {
                 self.push_str("!ruby/hash:ActiveSupport::HashWithIndifferentAccess {}");
             }
             RubyValue::Object { class, ivars } if ivars.is_empty() => {
-                self.push_str("!ruby/object:");
+                self.push_str(if class == "StandardError" { "!ruby/exception:" } else { "!ruby/object:" });
                 self.push_str(class);
                 self.push_str(" {}");
             }
@@ -1654,7 +1589,7 @@ impl Emitter {
                         self.emit_ruby_block_map(sub, sub_indent, false);
                     }
                     RubyValue::Object { class, ivars } => {
-                        self.push_str(" !ruby/object:");
+                        self.push_str(if class == "StandardError" { " !ruby/exception:" } else { " !ruby/object:" });
                         self.push_str(class);
                         self.push_char('\n');
                         self.emit_ruby_block_map(ivars, sub_indent, false);
@@ -1679,7 +1614,7 @@ impl Emitter {
                 self.emit_ruby_block_map(sub, sub_indent, false);
             }
             RubyValue::Object { class, ivars } if !ivars.is_empty() => {
-                self.push_str("!ruby/object:");
+                self.push_str(if class == "StandardError" { "!ruby/exception:" } else { "!ruby/object:" });
                 self.push_str(class);
                 self.push_char('\n');
                 self.emit_ruby_block_map(ivars, sub_indent, false);
@@ -1702,15 +1637,26 @@ impl Emitter {
             if i > 0 || !first_inline {
                 self.push_indent(indent);
             }
-            if is_ruby_block_value(k) {
+            // libyaml requires an explicit key for collections, multiline
+            // scalars and keys exceeding the 128-byte simple-key limit.
+            let explicit = is_ruby_block_value(k) || match k {
+                RubyValue::Str(s) => s.len() > 128 || s.contains(['\n', '\r']),
+                RubyValue::Symbol(s) => s.len() >= 128 || s.contains(['\n', '\r']),
+                RubyValue::Binary(b) => b.len().div_ceil(3) * 4 + "!binary".len() > 128,
+                _ => false,
+            };
+            if explicit {
                 self.push_str("? ");
                 self.emit_ruby_seq_or_key_item(k, indent);
                 self.push_indent(indent);
-                self.push_char(':');
-            } else {
-                self.emit_ruby_inline_value(k, indent, true);
-                self.push_char(':');
+                // An explicit value starts a fresh node, just like a
+                // sequence item. Its first mapping or list entry is inline.
+                self.push_str(": ");
+                self.emit_ruby_seq_or_key_item(v, indent);
+                continue;
             }
+            self.emit_ruby_inline_value(k, indent, true);
+            self.push_char(':');
             match v {
                 RubyValue::Anchor(id, inner) if is_ruby_block_value(inner) => {
                     let s = format!(" &{id}");

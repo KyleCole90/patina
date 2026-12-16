@@ -98,68 +98,7 @@ pub fn implicit_name(v: &serde_json::Value) -> &'static str {
 ///
 /// Psych failures use the controller's own rescue.
 pub fn yaml(raw: &str) -> Result<canvas_core::yaml::Value, Fallback> {
-    let mut value = canvas_core::yaml::decode(raw).map_err(yaml_err)?;
-    if raw.contains("TimeWithZone") {
-        complete_times(&mut value)?;
-    }
-    Ok(value)
-}
-
-/// TimeWithZone#init_with reconstructs a missing wall time from UTC, or
-/// vice versa. Use the calendar's Rails zone mapping and DST transitions.
-fn complete_times(value: &mut canvas_core::yaml::Value) -> Result<(), Fallback> {
-    use canvas_core::yaml::Value as Y;
-    use crate::routes::calendar::tz::CalTz;
-
-    let pairs = match value {
-        Y::Array(items) => return items.iter_mut().try_for_each(complete_times),
-        Y::Hash(pairs) | Y::HashWithIndifferentAccess(pairs) => pairs,
-        Y::Object { class, ivars } => {
-            if class == "ActiveSupport::TimeWithZone" {
-                let field = |key: &str| ivars.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v);
-                let time = |key| match field(key) {
-                    Some(Y::Time(t)) => crate::routes::auth::login::yaml_time_to_naive_utc(*t),
-                    _ => None,
-                };
-                let (utc, local) = (time("utc"), time("time"));
-                if utc.is_none() || local.is_none() {
-                    let name = match field("zone") {
-                        Some(Y::Object { ivars, .. }) => ivars.iter().find(|(k, _)| k.as_str() == Some("name"))
-                            .and_then(|(_, v)| v.as_str()),
-                        _ => None,
-                    };
-                    let Some(name) = name else {
-                        return Err(Fallback::nil_method(if utc.is_some() { "period_for_utc" } else { "utc?" }));
-                    };
-                    let zone = CalTz::try_resolve(name).ok_or_else(|| {
-                        Fallback::raised("TZInfo::InvalidTimezoneIdentifier", format!("Invalid identifier: {name}"))
-                    })?;
-                    let (utc, local) = match (utc, local) {
-                        (Some(utc), None) => (utc, zone.utc_to_local(utc)),
-                        (None, Some(local)) => (zone.local_to_utc(local), local),
-                        _ => return Err(Fallback::nil_method("utc?")),
-                    };
-                    // TimeWithZone#encode_with always writes utc, zone, time
-                    // in that order and uses the resolved TZInfo identifier.
-                    *ivars = vec![
-                        (Y::Str("utc".into()), canvas_db::assignment_versions::yaml_time(utc)),
-                        (Y::Str("zone".into()), Y::Object {
-                            class: "ActiveSupport::TimeZone".into(),
-                            ivars: vec![(Y::Str("name".into()), Y::Str(zone.iana))],
-                        }),
-                        (Y::Str("time".into()), canvas_db::assignment_versions::yaml_time(local)),
-                    ];
-                }
-            }
-            ivars
-        }
-        _ => return Ok(()),
-    };
-    for (key, val) in pairs {
-        complete_times(key)?;
-        complete_times(val)?;
-    }
-    Ok(())
+    canvas_core::yaml::decode(raw).map_err(yaml_err)
 }
 
 /// `.map_err(raised::yaml_err)` on [`canvas_core::yaml::decode`].
