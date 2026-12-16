@@ -10,7 +10,6 @@
 //! setup and falls back to Rails for the ERB confirmation page.
 
 pub use canvas_web_core::routes::auth::oauth2::*;
-use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -25,8 +24,8 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{Fallback, Param, Params, json as api_json};
-use crate::ctx::{Ctx, CtxError};
-use crate::proxy;
+use crate::ctx::Ctx;
+use super::login::run_action;
 use crate::redirect;
 use crate::routes::auth::crypto::{canvas_slug, pkce_s256, secure_compare};
 use crate::routes::auth::redis_client::RedisClient;
@@ -36,84 +35,24 @@ use crate::routes::auth::session_cookie::{
 use crate::routes::auth::tokens::{mint_token_pair, parse_yaml_string_array};
 use crate::routes::auth::{Outcome, eval_policy};
 
-const MAX_BODY: usize = 1 << 20;
-
 pub async fn auth(State(app): State<AppState>, req: Request) -> Response {
-    run_oauth(app, req, auth_action).await
+    run_action(app, req, auth_action).await
 }
 
 pub async fn accept(State(app): State<AppState>, req: Request) -> Response {
-    run_oauth(app, req, accept_action).await
+    run_action(app, req, accept_action).await
 }
 
 pub async fn deny(State(app): State<AppState>, req: Request) -> Response {
-    run_oauth(app, req, deny_action).await
+    run_action(app, req, deny_action).await
 }
 
 pub async fn token(State(app): State<AppState>, req: Request) -> Response {
-    run_oauth(app, req, token_action).await
+    run_action(app, req, token_action).await
 }
 
 pub async fn destroy(State(app): State<AppState>, req: Request) -> Response {
-    run_oauth(app, req, destroy_action).await
-}
-
-async fn run_oauth<F, Fut>(app: AppState, req: Request, handler: F) -> Response
-where
-    F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
-    Fut: std::future::Future<Output = Outcome>,
-{
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
-    };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => {
-            return proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    if !bytes.is_empty() {
-        let ct = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if ct.starts_with("application/x-www-form-urlencoded") {
-            params = params.with_form(&bytes);
-        } else if ct.starts_with("application/json") {
-            match serde_json::from_slice(&bytes) {
-                Ok(Value::Object(map)) => params = params.with_json(map),
-                _ => {
-                    return proxy::forward_parts(&app, parts, Body::from(bytes), "invalid JSON body")
-                        .await;
-                }
-            }
-        } else {
-            return proxy::forward_parts(&app, parts, Body::from(bytes), "non-form body").await;
-        }
-    }
-    if params.malformed() {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "malformed params").await;
-    }
-
-    let scheme = parts
-        .headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    let host = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    let origin = format!("{scheme}://{host}");
-
-    let parts_for_fallback = parts.clone();
-    let result = handler(ctx, parts, params, origin).await;
-    super::login::finish_web(&app, parts_for_fallback, Body::from(bytes), result).await
+    run_action(app, req, destroy_action).await
 }
 
 fn oauth_error_response(error: &str, description: &str, status: StatusCode) -> Response {
@@ -848,14 +787,13 @@ async fn token_action(
         let result = client_credentials(&ctx, &params, &_origin).await;
         if result.is_err() {
             crate::after_write::note_error_at(crate::page::error_pages::ErrorAt { before_format: true, ..Default::default() });
-        } else if ctx.session_cookie.is_none()
-            && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
-        {
-            rc.forget_session_id();
+        } else {
+            super::login::forget_unsaved_session(&ctx);
         }
         return result;
     }
     if grant_type != "authorization_code" && grant_type != "refresh_token" {
+        super::login::forget_unsaved_session(&ctx);
         return Ok(oauth_error_response(
             "unsupported_grant_type",
             "The grant_type you requested is not currently supported",

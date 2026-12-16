@@ -19,7 +19,7 @@
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_core::csrf;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::auth_rows::{self as db, AuthAccountRow, AuthProviderRow};
@@ -28,9 +28,8 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{Fallback, Params};
-use crate::ctx::{Ctx, CtxError};
+use crate::ctx::Ctx;
 use crate::page::{self, Page, Req, Shell, assets};
-use crate::proxy;
 use crate::redirect;
 use crate::routes::auth::crypto::{random_bytes, random_hex};
 use crate::routes::auth::oauth2;
@@ -71,20 +70,8 @@ pub async fn ldap_new(State(app): State<AppState>, req: Request) -> Response {
     provider_new(app, req, "ldap").await
 }
 
-async fn provider_new(app: AppState, mut req: Request, auth_type: &'static str) -> Response {
-    // a login controller's `new` keeps going after `invalidate_session`
-    req.extensions_mut().insert(crate::ctx::AllowVoidedSession);
-    let (parts, body) = req.into_parts();
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => {
-            return proxy::forward_parts(&app, parts, body, why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    let parts_for_fallback = parts.clone();
-    let result = canvas_new_action(ctx, parts, auth_type).await;
-    super::login::finish_web(&app, parts_for_fallback, body, result).await
+async fn provider_new(app: AppState, req: Request, auth_type: &'static str) -> Response {
+    super::login::run_action(app, req, move |ctx, parts, _, _| canvas_new_action(ctx, parts, auth_type)).await
 }
 
 pub async fn oauth2_confirm(State(app): State<AppState>, req: Request) -> Response {

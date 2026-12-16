@@ -16,8 +16,7 @@ pub(super) async fn simple_response(State(app): State<AppState>, req: Request) -
     let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
     let path = root.join("public/simple_response.json");
     let (Ok(body), Ok(meta)) = (std::fs::read(&path), std::fs::metadata(&path)) else {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "public file missing").await;
+        return crate::routes::chrome::routing_not_found_route(State(app), req).await;
     };
     let modified = meta.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
     let mut res = (StatusCode::OK, body).into_response();

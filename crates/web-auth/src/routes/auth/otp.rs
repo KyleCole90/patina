@@ -6,10 +6,10 @@
 //! the code inline (`otp_mail`): SMTP or the notification service.
 
 pub use canvas_web_core::routes::auth::otp::*;
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_db::auth_login_rows as rows;
 use canvas_db::auth_rows as db;
 use serde_json::{Value, json};
@@ -48,33 +48,16 @@ struct View {
     session_cookie: Option<HeaderValue>,
 }
 
-/// Runs an OTP action: its `Step::Page` renders as an exception page does
-/// (the controller skips `check_pending_otp`), a fallback is answered by
-/// `forward_parts` (the sentinels render; nothing here proxies).
+/// OTP skips check_pending_otp and renders its page as an exception page.
 async fn drive<F, Fut>(app: AppState, req: Request, action: F) -> Response
 where
     F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
     Fut: std::future::Future<Output = Result<Step, Fallback>>,
 {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let (ctx, parts, bytes, params) = match super::login::prepare(&app, req).await {
+        Ok(request) => request,
+        Err(res) => return res,
     };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(crate::ctx::CtxError::Unsupported(why)) => return crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-        Err(e) => return e.into_response(),
-    };
-    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !bytes.is_empty() && ct.starts_with("application/x-www-form-urlencoded") {
-        params = params.with_form(&bytes);
-    } else if !bytes.is_empty()
-        && ct.starts_with("application/json")
-        && let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes)
-    {
-        params = params.with_json(map);
-    }
     let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok());
     let origin = format!("{}://{}", h("x-forwarded-proto").unwrap_or("http"), crate::ctx::host_with_port(&parts));
     match action(ctx, parts.clone(), params, origin).await {
@@ -93,13 +76,13 @@ where
             .await
         }
         Err(f) if f.0 == Fallback::INVALID_AUTHENTICITY.0 => crate::page::error_pages::invalid_authenticity(app, parts, bytes).await,
-        Err(f) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), f.0).await,
+        Err(f) => crate::page::finish(app, parts, Body::from(bytes), Err(f)).await,
     }
 }
 
 /// `before_action :require_password_session` (`require_user` first).
 fn password_session(ctx: &Ctx, parts: &axum::http::request::Parts, origin: &str) -> Result<Option<Response>, Fallback> {
-    if ctx.login.is_none() {
+    if ctx.login.is_none() && !super::login::wants_json(&parts.headers, parts.uri.path()) {
         return Err(Fallback::LOGIN_REQUIRED);
     }
     Ok(super::otp_extra::check_password_session(ctx, parts, origin))

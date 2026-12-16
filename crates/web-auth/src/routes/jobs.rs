@@ -1,7 +1,7 @@
 //! `POST /rust_test/run_jobs`, the Rust half of the spec harness's
 //! `run_jobs` (rust/docs/test-mode-contract.md): drain Rust's job queue at
 //! the request's clock and answer how many jobs ran. Test mode only; outside
-//! it the path goes to Rails, which has no such route.
+//! it there is no such route.
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -18,7 +18,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn run_jobs(State(app): State<AppState>, req: Request) -> Response {
     if !app.test_mode {
-        return crate::proxy::forward(State(app), req).await.into_response();
+        return crate::routes::chrome::routing_not_found_route(State(app), req).await;
     }
     let (parts, _) = req.into_parts();
     let clock = match Ctx::build(&app, &parts).await {

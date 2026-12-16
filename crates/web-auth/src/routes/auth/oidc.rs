@@ -980,6 +980,11 @@ async fn oauth2_provider_new(
 
     let pool = ctx.app.db.default_pool();
     let root_id = ctx.domain_root_account.id;
+    let auth_type = if ctx.app.test_mode && auth_type == "oauth2" {
+        params.get("auth_type").unwrap_or(auth_type)
+    } else {
+        auth_type
+    };
     let aac = if let Some(raw_id) = path_id.as_deref().or_else(|| params.get("id")) {
         match crate::api::find::find_id(raw_id)? {
             Some(pid) => db::find_active_auth_provider_by_id(pool, root_id, pid)
@@ -1126,8 +1131,8 @@ async fn oauth2_provider_new(
 pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Response {
     // `request.request_parameters["logout_token"]`: the body's, never the query's
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
+    let Ok(bytes) = axum::body::to_bytes(body, super::login::MAX_BODY).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let body_params = crate::api::Params::from_query("");
     let body_params = match header(&parts.headers, "content-type") {
@@ -1142,6 +1147,7 @@ pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Re
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     super::login::run_web(app, req, |ctx, _parts, _params, origin| async move {
         let plain = |status: StatusCode, body: &str| {
+            super::login::forget_unsaved_session(&ctx);
             let mut res = (status, body.to_string()).into_response();
             res.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));

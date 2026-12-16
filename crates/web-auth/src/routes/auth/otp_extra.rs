@@ -17,7 +17,6 @@ use crate::AppState;
 use crate::api::{self, ApiError, Encoding, Fallback, Params};
 use crate::ctx::Ctx;
 use crate::redirect;
-use crate::routes::auth::Outcome;
 use crate::routes::auth::crypto::normalize_unique_id;
 use crate::routes::auth::session_cookie::{
     SessionHash, SessionVal, fresh_csrf_cookie, marshal_hash,
@@ -47,7 +46,8 @@ pub(super) fn check_password_session(
 ) -> Option<Response> {
     if ctx.login.is_none() {
         if wants_json(parts) {
-            let mut res = ApiError::Unauthenticated.render(Encoding::default());
+            super::login::forget_unsaved_session(ctx);
+            let mut res = ApiError::Unauthenticated.render(Encoding::from_headers(&parts.headers));
             if !parts.uri.path().starts_with("/api/") {
                 res.headers_mut().remove(header::WWW_AUTHENTICATE);
             }
@@ -134,47 +134,8 @@ pub(super) fn check_csrf_for_write(
     Ok(())
 }
 
-/// Runs a `Login::OtpController` action (which skips `check_pending_otp`!).
-pub(super) async fn run_otp_action<F, Fut>(app: AppState, req: Request, handler: F) -> Response
-where
-    F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
-    Fut: std::future::Future<Output = Outcome>,
-{
-    use axum::body::{Body, to_bytes};
-    use axum::response::IntoResponse;
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
-    };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(crate::ctx::CtxError::Unsupported(why)) => {
-            return crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    if !bytes.is_empty() {
-        let ct = header_str(&parts.headers, "content-type").unwrap_or("");
-        if ct.starts_with("application/x-www-form-urlencoded") {
-            params = params.with_form(&bytes);
-        } else if ct.starts_with("application/json")
-            && let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes)
-        {
-            params = params.with_json(map);
-        }
-    }
-    let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
-    let host = header_str(&parts.headers, "host").unwrap_or("localhost");
-    let origin = format!("{scheme}://{host}");
-    match handler(ctx, parts.clone(), params, origin).await {
-        Ok(res) => res,
-        Err(f) if f.0 == Fallback::INVALID_AUTHENTICITY.0 => {
-            crate::page::error_pages::invalid_authenticity(app, parts, bytes).await
-        }
-        Err(f) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), f.0).await,
-    }
-}
+// OTP actions skip check_pending_otp.
+use super::login::run_action as run_otp_action;
 
 /// `DELETE /login/otp/cancel` (`Login::OtpController#cancel_otp`).
 pub async fn cancel_otp(State(app): State<AppState>, req: Request) -> Response {

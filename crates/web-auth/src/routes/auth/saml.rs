@@ -472,20 +472,29 @@ pub async fn idp_discovery_with_id(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    run_web(app, req, move |ctx, parts, _params, origin| async move {
+    idp_discovery(app, req, Some(id)).await
+}
+
+pub(super) async fn idp_discovery(app: AppState, req: Request, id: Option<String>) -> Response {
+    run_web(app, req, move |ctx, parts, params, origin| async move {
         // `fix_ms_office_redirects`
         if super::login_redirect::ms_office(header_str(&parts.headers, "user-agent")) {
             return Ok(super::login_redirect::ms_office_page(&ctx));
         }
         let pool = ctx.app.db.default_pool();
-        let Some(pid) = crate::api::find::find_id(&id)? else {
-            return super::login::not_found_page(ctx, &parts).await;
+        let root = ctx.domain_root_account.id;
+        let provider = if let Some(raw) = id.as_deref().or_else(|| params.get("id")) {
+            let Some(pid) = crate::api::find::find_id(raw)? else {
+                return super::login::not_found_page(ctx, &parts).await;
+            };
+            db::find_active_auth_provider_by_id(pool, root, pid).await
+                .map_err(crate::api::raised::db_err)?
+                .filter(|ap| ap.auth_type.as_deref() == Some("saml_idp_discovery"))
+        } else {
+            db::find_active_auth_provider_by_type(pool, root, "saml_idp_discovery").await
+                .map_err(crate::api::raised::db_err)?
         };
-        let Some(ap) = db::find_active_auth_provider_by_id(pool, ctx.domain_root_account.id, pid)
-            .await
-            .map_err(crate::api::raised::db_err)?
-            .filter(|ap| ap.auth_type.as_deref() == Some("saml_idp_discovery"))
-        else {
+        let Some(ap) = provider else {
             return super::login::not_found_page(ctx, &parts).await;
         };
         let Some(base_url) = ap.log_in_url.as_deref().filter(|u| !u.is_empty()) else {
@@ -518,6 +527,8 @@ pub async fn idp_discovery_with_id(
             Some(f) => format!("{path_part}?{qs}#{f}"),
             None => format!("{path_part}?{qs}"),
         };
+        // The discovery redirect never saves a new session.
+        super::login::forget_unsaved_session(&ctx);
         Ok(super::login_redirect::cache_buster(false, redirect::found(&target)))
     })
     .await

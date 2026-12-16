@@ -27,7 +27,6 @@ use serde_json::{Map, Value, json};
 use crate::AppState;
 use crate::api::{self, Fallback, Params, json as api_json};
 use crate::ctx::{Ctx, CtxError};
-use crate::proxy;
 use crate::redirect;
 use crate::routes::auth::crypto::{
     canvas_slug, friendly_token, normalize_unique_id, random_uuid, scrypt_encrypt,
@@ -39,7 +38,9 @@ use crate::routes::auth::session_cookie::{
 };
 use crate::routes::auth::{Outcome, account_setting_str, parse_local_id};
 
-const MAX_BODY: usize = 1 << 20;
+// Keep buffering bounded, including for chunked requests. Login forms and
+// provider callbacks can exceed the default API body limit.
+pub(super) const MAX_BODY: usize = 16 << 20;
 
 const LOGIN_SAVED_SESSION_KEYS: &[&str] = &[
     "return_to",
@@ -68,9 +69,7 @@ const VALID_AUTH_TYPES: &[&str] = &[
     "saml_idp_discovery",
 ];
 
-pub async fn login_new(State(app): State<AppState>, mut req: Request) -> Response {
-    // a login controller's `new` keeps going after `invalidate_session`
-    req.extensions_mut().insert(crate::ctx::AllowVoidedSession);
+pub async fn login_new(State(app): State<AppState>, req: Request) -> Response {
     run_web(app, req, |ctx, parts, params, origin| {
         login_new_action(ctx, parts, params, origin, None)
     })
@@ -82,27 +81,7 @@ pub async fn login_new_with_id(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    // Specific provider routes (`login/cas`, `login/ldap`, `login/saml`, etc.)
-    // precede `get "login/:id" => "login#new"` in config/routes.rb. Proxy them!
-    const RESERVED_LOGIN_SUBROUTES: &[&str] = &[
-        "canvas",
-        "cas",
-        "ldap",
-        "saml",
-        "saml_idp_discovery",
-        "apple",
-        "clever",
-        "facebook",
-        "github",
-        "google",
-        "linkedin",
-        "microsoft",
-        "openid_connect",
-        "otp",
-        "session_token",
-        "oauth",
-        "oauth2",
-    ];
+    // Static Canvas, LDAP and SAML routes take precedence over this one.
     if matches!(id.as_str(), "otp" | "otp.json") && req.method() == axum::http::Method::GET {
         return crate::routes::auth::otp::new(State(app), req).await;
     }
@@ -121,12 +100,13 @@ pub async fn login_new_with_id(
     if let Some(t) = ["google", "microsoft", "clever", "apple", "github", "facebook", "linkedin"].into_iter().find(|t| *t == id) {
         return crate::routes::auth::oidc::oauth2_provider_new_without_id(app, req, t).await;
     }
-    if RESERVED_LOGIN_SUBROUTES.contains(&id.as_str()) {
-        let (parts, body) = req.into_parts();
-        return proxy::forward_parts(&app, parts, body, "external/specialized login provider").await;
+    if id == "saml_idp_discovery" {
+        return super::saml::idp_discovery(app, req, None).await;
     }
-    let mut req = req;
-    req.extensions_mut().insert(crate::ctx::AllowVoidedSession);
+    // Rails defines the generic OAuth2 controller alias only in test.
+    if id == "oauth2" && app.test_mode {
+        return super::oidc::oauth2_provider_new_without_id(app, req, "oauth2").await;
+    }
     run_web(app, req, move |ctx, parts, params, origin| {
         login_new_action(ctx, parts, params, origin, Some(id))
     })
@@ -159,8 +139,17 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
     if id == "saml" {
         return crate::routes::auth::saml::create(State(app), req).await;
     }
-    let (parts, body) = req.into_parts();
-    proxy::forward_parts(&app, parts, body, "POST /login/:id").await
+    // Rack reads request parameters before routing. ExceptionsApp then
+    // dispatches /404, whose layout includes the forwarding frame.
+    let (mut parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    if let Err(res) = api::request_params(&app, &parts, &bytes).await {
+        return res;
+    }
+    parts.uri = axum::http::Uri::from_static("/404");
+    crate::routes::chrome::routing_not_found_route(State(app), Request::from_parts(parts, Body::empty())).await
 }
 
 /// `GET /login/openid_connect/:id` (`Login::OpenidConnectController#new`).
@@ -199,50 +188,10 @@ where
     F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
     Fut: std::future::Future<Output = Outcome>,
 {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+    let (ctx, parts, bytes, params) = match prepare(&app, req).await {
+        Ok(request) => request,
+        Err(res) => return res,
     };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => {
-            return proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    if params.get("session_token").is_some() {
-        return proxy::forward_parts(
-            &app,
-            parts,
-            Body::from(bytes),
-            "initiate_session_from_token",
-        )
-        .await;
-    }
-    if !bytes.is_empty() {
-        let ct = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if ct.starts_with("application/x-www-form-urlencoded") {
-            params = params.with_form(&bytes);
-        } else if ct.starts_with("application/json") {
-            match serde_json::from_slice(&bytes) {
-                Ok(Value::Object(map)) => params = params.with_json(map),
-                _ => {
-                    return proxy::forward_parts(&app, parts, Body::from(bytes), "invalid JSON body")
-                        .await;
-                }
-            }
-        } else {
-            return proxy::forward_parts(&app, parts, Body::from(bytes), "non-form body").await;
-        }
-    }
-    if params.malformed() {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "malformed params").await;
-    }
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
         let csrf_ok = !ctx.csrf.checked
             || matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD)
@@ -256,32 +205,91 @@ where
         return crate::page::error_pages::invalid_authenticity(app, parts, bytes).await;
     }
 
-    let scheme = parts
-        .headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    let host = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    let origin = format!("{scheme}://{host}");
-
-    let parts_for_fallback = parts.clone();
-    let result = handler(ctx, parts, params, origin).await;
-    if matches!(&result, Err(e) if e.0 == Fallback::INVALID_AUTHENTICITY.0) {
-        return crate::page::error_pages::invalid_authenticity(app, parts_for_fallback, bytes).await;
-    }
-    finish_web(&app, parts_for_fallback, Body::from(bytes), result).await
+    let params = if params.get("session_token").is_some() {
+        let mut page = crate::page::Req::from_parts(ctx.clone(), &parts);
+        page.params = params;
+        match crate::session::initiate_session_from_token(&page, &parts).await {
+            Ok(Some(res)) => return res,
+            Ok(None) => page.params,
+            Err(e) => return finish_web(&app, parts, Body::from(bytes), Err(e)).await,
+        }
+    } else {
+        params
+    };
+    dispatch(app, ctx, parts, bytes, params, handler).await
 }
 
-/// The common response boundary for login controllers, including Rails
-/// exceptions and the shared rescue path for a committed write.
+/// RequestContext only logs a session ID if Rails loaded or saved a session.
+pub(super) fn forget_unsaved_session(ctx: &Ctx) {
+    if ctx.session_cookie.is_none() && let Some(rc) = &ctx.request_context {
+        rc.forget_session_id();
+    }
+}
+
+type LoginRequest = (Ctx, axum::http::request::Parts, axum::body::Bytes, Params);
+
+pub(super) async fn prepare(app: &AppState, req: Request) -> Result<LoginRequest, Response> {
+    let (mut parts, body) = req.into_parts();
+    let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+    let params = api::request_params(app, &parts, &bytes).await?;
+    parts.extensions.insert(crate::ctx::AllowVoidedSession);
+    let ctx = match Ctx::build(app, &parts).await {
+        Ok(ctx) => ctx,
+        Err(e @ CtxError::Unsupported(reason)) if reason == Fallback::RAISED.0 || reason == Fallback::AFTER_WRITE.0 => {
+            return Err(finish_web(app, parts, Body::from(bytes), Err(e.into())).await);
+        }
+        Err(CtxError::Unsupported(reason)) => {
+            tracing::error!(reason, "login context unavailable");
+            return Err(api::failsafe());
+        }
+        Err(e) => return Err(e.into_response()),
+    };
+    if ctx.voided_session {
+        // invalidate_session destroys the old session before any controller
+        // can load it again. Only a login controller's new action continues.
+        parts.headers.remove(header::COOKIE);
+        if is_json_request(&parts) {
+            return Err(crate::page::error_pages::json_unauthorized(Default::default(), false, false));
+        }
+        let new_action = crate::route_actions::find(parts.method.as_str(), parts.uri.path())
+            .is_some_and(|(controller, action)| controller.starts_with("login") && action == "new");
+        if !new_action {
+            let page = crate::page::Req::from_parts(ctx, &parts);
+            let result = super::login_redirect::redirect_to_login(&page, None);
+            return Err(finish_web(app, parts, Body::from(bytes), result).await);
+        }
+    }
+    Ok((ctx, parts, bytes, params))
+}
+
+pub(super) async fn run_action<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
+    Fut: std::future::Future<Output = Outcome>,
+{
+    match prepare(&app, req).await {
+        Ok((ctx, parts, bytes, params)) => dispatch(app, ctx, parts, bytes, params, handler).await,
+        Err(res) => res,
+    }
+}
+
+async fn dispatch<F, Fut>(
+    app: AppState, ctx: Ctx, parts: axum::http::request::Parts, bytes: axum::body::Bytes, params: Params, handler: F,
+) -> Response
+where
+    F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
+    Fut: std::future::Future<Output = Outcome>,
+{
+    let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
+    let host = header_str(&parts.headers, "host").unwrap_or("localhost");
+    let result = handler(ctx, parts.clone(), params, format!("{scheme}://{host}")).await;
+    finish_web(&app, parts, Body::from(bytes), result).await
+}
+
 pub(super) async fn finish_web(app: &AppState, parts: axum::http::request::Parts, body: Body, result: Outcome) -> Response {
     match result {
-        Ok(res) => res,
-        Err(error) => proxy::forward_parts(app, parts, body, error.0).await,
+        Ok(response) => response,
+        Err(e) => Box::pin(crate::page::finish(app.clone(), parts, body, Err(e))).await,
     }
 }
 
@@ -1367,9 +1375,17 @@ async fn unsuccessful_login(
     message: &str,
 ) -> Outcome {
     if is_json {
-        let res = api_json::Encoding::default()
+        let mut res = api_json::Encoding::default()
             .render(StatusCode::BAD_REQUEST, json!({ "errors": [message] }));
-        Ok(res)
+        // reset_session_for_login already replaced the session, even if
+        // credentials were blank. CSRF rejection precedes that reset.
+        if let Some(id) = sess.get_str("session_id") {
+            if let Some(rc) = &ctx.request_context {
+                rc.replace_session_id(&id);
+            }
+            res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+        }
+        Ok(super::login_redirect::cache_buster(super::otp_extra::is_xhr(&parts.headers), res))
     } else {
         let root = root_row.ok_or(Fallback::NOT_FOUND)?;
         login_pages::render_login_error(
