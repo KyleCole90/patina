@@ -513,7 +513,7 @@ pub(super) async fn quizzes_show_inner(
     mode: ShowMode,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let raw_quiz = crate::api::format::html_id(&raw_quiz, "quizzes#show non-html format suffix")?.to_string();
+    let raw_quiz = crate::api::format::split(&raw_quiz)?.0.to_string();
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#show non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -592,6 +592,7 @@ pub(super) async fn quizzes_show_inner(
 
     // Authorization check BEFORE any fast path or data exposure.
     if !rights.read {
+        crate::page::html_denial(&req)?;
         if shell.anonymous {
             let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
             return login_redirect::unauthorized_to_login(&req, cookie).map(login_redirect::no_cache);
@@ -1535,6 +1536,9 @@ pub(super) async fn quizzes_show_inner(
     });
     if !headers {
         page.tabs = None;
+    }
+    if let Some(res) = crate::page::missing_stream(&req, &shell, course_id) {
+        return Ok(res);
     }
     let resp = page::render(&req, &shell, page).await?;
     if let Some(uid) = viewer.filter(|_| mode != ShowMode::Implicit) {

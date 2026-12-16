@@ -1166,7 +1166,7 @@ async fn quizzes_take_get_inner(
     crate::api::format::segment(&raw_quiz)?;
     // `take/questions/:question_id(.:format)`
     let raw_question_id = match raw_question_id {
-        Some(q) => Some(crate::api::format::html_id(&q, "quizzes#take question_id non-html format suffix")?.to_string()),
+        Some(q) => Some(crate::api::format::split(&q)?.0.to_string()),
         None => None,
     };
     let preview_param = req.params.get("preview").is_some();
@@ -1237,6 +1237,7 @@ async fn quizzes_take_get_inner(
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, viewer, visible, has_gp, now).await?;
     if !rights.read {
+        crate::page::html_denial(&req)?;
         let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
         // `take` is `quizzes#show`: `rce_js_env` and `set_download_submission_dialog_title` ran first
         let mut env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
@@ -1244,6 +1245,9 @@ async fn quizzes_take_get_inner(
         return super::not_found::quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
     }
 
+    if crate::page::missing_html_view(&req) {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("quizzes"))));
+    }
     let previewing = preview_param && rights.preview;
     if !previewing {
         if unpublished || !rights.submit {
