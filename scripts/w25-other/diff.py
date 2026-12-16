@@ -258,8 +258,14 @@ def masked(cols, lines, table=""):
     names = [c.strip().strip('"') for c in cols.split(",")]
     idx = [i for i, n in enumerate(names) if n in MASK or (table, n) in MASK_TABLE]
     out = []
+    series = {}
     for l in lines:
         f = l.split("\t")
+        if table == "calendar_events" and caseset == "historical_dates":
+            # Rails generates one UUID per series. Preserve membership across rows.
+            i = names.index("series_uuid")
+            if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", f[i]):
+                f[i] = series.setdefault(f[i], f"series-{len(series)}")
         for i in idx:
             if i < len(f):
                 f[i] = "M"

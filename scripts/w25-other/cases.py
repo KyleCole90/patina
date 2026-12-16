@@ -302,3 +302,49 @@ def blackout_dates(s):
 
 
 SETS["blackout_dates"] = blackout_dates
+
+
+def historical_dates(s):
+    course = f"/api/v1/courses/{s['course']}"
+    path = course + "/blackout_dates"
+    cases = blackout_dates(s)
+    for label, uri in [
+        ("course audit", f"/api/v1/audit/course/courses/{s['course']}"),
+        ("grade audit", f"/api/v1/audit/grade_change/courses/{s['course']}"),
+        ("auth audit", f"/api/v1/audit/authentication/users/{s['teacher']}"),
+        ("page views", f"/api/v1/users/{s['teacher']}/page_views"),
+        ("messages", f"/api/v1/comm_messages?user_id={s['teacher']}"),
+        ("courses", f"/api/v1/accounts/{s['root']}/courses"),
+    ]:
+        query = "starts_before=262143-01-01&ends_after=-0001-01-01" if label == "courses" else "start_time=-0001-01-01&end_time=262143-01-01"
+        for who in ["sa", "plain", None]:
+            cases.append(Case(f"wide {label} {who}", uri + ("&" if "?" in uri else "?") + query, who))
+    cases.append(Case("wide attendance read", course + "/enrollments", "teacher", write=True))
+    for d, who in [(d, "teacher") for d in ["262143-01-01", "294276-12-31T23:59:59.999999Z", "0000-01-01",
+                                            "-0001-01-01", "262143-01-01T00:00:00+03:00", "not a date"]] + [
+            ("262143-01-01", "plain"), ("262143-01-01", None)]:
+        cases.append(Case(f"attendance {d} {who}", f"{course}/users/{s['teacher']}/last_attended", who,
+                          method="PUT", write=True, json_body={"date": d}))
+    for d in ["-0001-01-01", "0000-02-29", "262143-01-01", "5874897-12-31", "5874898-01-01", "-4713-01-01"]:
+        cases.append(Case(f"extended blackout {d}", path, "teacher", method="POST", write=True,
+                          json_body={"blackout_date": {"start_date": d, "end_date": d, "event_title": "Holiday"}}))
+    cases += [Case("stored blackouts", path, "teacher"),
+              Case("update BCE", f"{path}/{s['blackout']}", "teacher", method="PUT", write=True,
+                   json_body={"blackout_date": {"end_date": "262143-01-01"}}),
+              Case("replace dates", path, "teacher", method="PUT", write=True,
+                   json_body={"blackout_dates": [{"start_date": "0000-12-31", "end_date": "262143-01-01", "event_title": "New"}]})]
+    for d in ["1500-02-28", "1582-10-04", "262143-01-01", "-0001-01-01", "1582-10-08"]:
+        pace = {"start_date": d, "exclude_weekends": False,
+                "course_pace_module_items_attributes": [{"module_item_id": s["tag"], "duration": 1}]}
+        cases.append(Case(f"compress {d}", course + "/course_pacing/compress_dates", "teacher",
+                          method="POST", json_body={"course_pace": pace}, write=True))
+    for d, who in [(d, "teacher") for d in ["1500-02-28", "1582-10-04", "0000-01-01", "-0001-01-01", "262143-01-01"]] + [
+            ("1500-02-28", "plain"), ("1500-02-28", None)]:
+        event = {"context_code": f"course_{s['course']}", "title": "Series", "start_at": d + "T09:00:00Z",
+                 "end_at": d + "T10:00:00Z", "rrule": "FREQ=DAILY;INTERVAL=1;COUNT=3"}
+        cases.append(Case(f"series {d} {who}", "/api/v1/calendar_events", who, method="POST",
+                          json_body={"calendar_event": event}, write=True))
+    return cases
+
+
+SETS["historical_dates"] = historical_dates

@@ -370,6 +370,20 @@ if %w[rescue_body blackout_dates].include?(variant)
   os = { course: course.id, plain_p: plain.pseudonyms.first.id }
 end
 
+if variant == "historical_dates"
+  course = Course.create!(account: root, name: "Dates", workflow_state: "available", enable_course_paces: true, time_zone: "UTC")
+  course.enroll_teacher(teacher, enrollment_state: "active")
+  cm = course.context_modules.create!(name: "Module", workflow_state: "active")
+  assignment = course.assignments.create!(title: "Essay", workflow_state: "published")
+  tag = cm.add_item(type: "assignment", id: assignment.id)
+  blackout = course.blackout_dates.create!(start_date: "-0002-01-01", end_date: "-0002-01-02", event_title: "BCE")
+  course.blackout_dates.create!(start_date: "294276-01-01", end_date: "294276-01-02", event_title: "Future")
+  enrollment = course.teacher_enrollments.first
+  enrollment.update_column(:last_attended_at, Time.utc(262143, 1, 1))
+  os = { course: course.id, plain_p: plain.pseudonyms.first.id, tag: tag.id, blackout: blackout.id,
+         teacher: teacher.id, enrollment: enrollment.id }
+end
+
 if variant == "bad_zone"
   root.update_column(:default_time_zone, "Pacific Time (US & Canada)")
   conn.execute("UPDATE public.users SET time_zone = 'Nowhere/Unknown' WHERE id = #{teacher.id}")
