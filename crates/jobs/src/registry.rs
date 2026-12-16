@@ -10,6 +10,7 @@ mod maintenance;
 mod messaging;
 mod parse;
 mod sis_accounts;
+pub use sis_accounts::update_course_associations;
 
 #[derive(Debug)]
 pub struct Call {

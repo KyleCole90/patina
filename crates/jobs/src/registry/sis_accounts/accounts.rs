@@ -18,6 +18,23 @@ pub(super) async fn rebuild(env: &Env<'_>, account: i64) -> Result<(), JobError>
     .bind(root)
     .fetch_all(env.pool)
     .await?;
+    let (_, mut users) = course_associations(env, &courses).await?;
+    let associated: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM user_account_associations WHERE account_id = $1
+         UNION SELECT user_id FROM pseudonyms WHERE $2 AND account_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(account)
+    .bind(root)
+    .fetch_all(env.pool)
+    .await?;
+    users.extend(associated);
+    update_associations(env, users, false).await
+}
+
+/// Rebuild the course and section chains, returning changed courses and
+/// the users whose derived memberships now need to be refreshed.
+async fn course_associations(env: &Env<'_>, courses: &[i64]) -> Result<(Vec<i64>, Vec<i64>), JobError> {
+    let mut changed_courses = Vec::new();
     let mut users = Vec::new();
     for batch in courses.chunks(500) {
         let mut tx = env.pool.begin().await?;
@@ -70,15 +87,17 @@ pub(super) async fn rebuild(env: &Env<'_>, account: i64) -> Result<(), JobError>
         .fetch_all(env.pool)
         .await?;
         users.extend(enrolled);
+        changed_courses.extend(changed);
     }
-    let associated: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM user_account_associations WHERE account_id = $1
-         UNION SELECT user_id FROM pseudonyms WHERE $2 AND account_id = $1 AND workflow_state <> 'deleted'",
-    )
-    .bind(account)
-    .bind(root)
-    .fetch_all(env.pool)
-    .await?;
-    users.extend(associated);
-    update_associations(env, users, false).await
+    Ok((changed_courses, users))
+}
+
+pub async fn update_course_associations(
+    env: &Env<'_>, courses: &[i64], skip_users: bool,
+) -> Result<Vec<i64>, JobError> {
+    let (changed, users) = course_associations(env, courses).await?;
+    if !skip_users && !users.is_empty() {
+        update_associations(env, users, false).await?;
+    }
+    Ok(changed)
 }

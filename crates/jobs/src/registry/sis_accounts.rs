@@ -1,5 +1,6 @@
 //! Account, SIS and identity jobs emitted by Rails and the Rust web server.
 mod accounts;
+pub use accounts::update_course_associations;
 mod attachments;
 mod recompute;
 
