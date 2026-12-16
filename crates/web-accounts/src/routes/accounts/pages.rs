@@ -1468,7 +1468,7 @@ fn theme_editor_schema(parent: Option<&Value>, new_login: bool, custom: bool, re
 
 /// AccountReports.available_reports slices the plugin report registry by
 /// truthy settings. Unconfigured plugins expose the whole registry.
-pub(super) async fn enabled_reports(pool: &canvas_db::PgPool) -> Result<Option<std::collections::HashSet<String>>, Fallback> {
+pub async fn enabled_reports(pool: &canvas_db::PgPool) -> Result<Option<std::collections::HashSet<String>>, Fallback> {
     let Some((Some(raw), _)) = canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "account_reports").await? else {
         return Ok(None);
     };

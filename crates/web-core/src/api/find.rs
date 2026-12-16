@@ -109,8 +109,12 @@ pub async fn course_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> 
 
 /// [`course_id`] for a page handler, which has a `Ctx` but no `Call`.
 pub async fn course_id_in(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, Fallback> {
+    course_lookup(ctx.app.db.default_pool(), ctx.domain_root_account.id, raw).await
+}
+
+pub async fn course_lookup(pool: &PgPool, root: i64, raw: &str) -> Result<Option<i64>, Fallback> {
     if let Some(global) = global_id(raw) {
-        return canvas_db::shards::relative_id(ctx.app.db.default_pool(), global).await.map_err(db_err);
+        return canvas_db::shards::relative_id(pool, global).await.map_err(db_err);
     }
     let (name, value) = match sis_parse_id(raw) {
         Parsed::Id(id) => return Ok(id),
@@ -122,8 +126,7 @@ pub async fn course_id_in(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64
     let Some(column) = course_column(&name) else {
         return Ok(None);
     };
-    let pool = ctx.app.db.default_pool();
-    Ok(first(course_id_by(pool, column, &value, ctx.domain_root_account.id).await.map_err(db_err)?))
+    Ok(first(course_id_by(pool, column, &value, root).await.map_err(db_err)?))
 }
 
 fn course_column(name: &str) -> Option<CourseColumn> {
@@ -329,6 +332,17 @@ pub async fn enrollment_term_id(
             _ => None,
         });
     }
+    enrollment_term_lookup(pool, root, raw, can_read_sis).await
+}
+
+/// Report jobs have an account and pool but no HTTP request context.
+pub async fn enrollment_term_lookup(
+    pool: &PgPool,
+    root: i64,
+    raw: &str,
+    can_read_sis: bool,
+) -> Result<Option<i64>, Fallback> {
+    use canvas_db::enrollments_store as terms;
     match sis_parse_id(raw) {
         Parsed::Id(id) => Ok(id),
         Parsed::Nothing => Ok(None),

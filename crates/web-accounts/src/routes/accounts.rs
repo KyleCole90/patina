@@ -23,6 +23,7 @@ mod learn_platform;
 mod misc_api;
 mod notifications;
 pub(crate) mod pages;
+pub use pages::enabled_reports;
 pub(crate) mod reports_misc;
 pub use reports_misc::bulk_remove_user;
 mod rate_limiting;
