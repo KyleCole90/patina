@@ -2,6 +2,7 @@
 //! loading anything, then reuse the same node permissions as projections.
 
 mod objects;
+mod preferences;
 mod settings;
 
 use super::super::{GqlRequest, Outcome, helpers, ops_reads, variable_errors};
@@ -242,19 +243,13 @@ async fn resolve(
         return Ok(Value::Null);
     }
     if kind == "InboxSettings" {
+        let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
         let Some(row) =
             super::super::node_context::preferences(req, &req.user_id.to_string()).await?
         else {
             return Ok(Value::Null);
         };
-        let attrs = json!({
-            "__typename":"InboxSettings", "_id":row.id.to_string(), "userId":row.user_id,
-            "useSignature":row.use_signature, "signature":row.signature, "useOutOfOffice":row.use_out_of_office,
-            "outOfOfficeSubject":row.out_of_office_subject, "outOfOfficeMessage":row.out_of_office_message,
-            "outOfOfficeFirstDate":helpers::opt_iso8601(row.out_of_office_first_date),
-            "outOfOfficeLastDate":helpers::opt_iso8601(row.out_of_office_last_date),
-            "createdAt":helpers::iso8601(row.created_at), "updatedAt":helpers::iso8601(row.updated_at),
-        });
+        let attrs = preferences::inbox_fields(row, &zone);
         return Ok(Value::Object(
             field
                 .children
@@ -434,7 +429,11 @@ pub(in super::super) async fn execute(
         return None;
     }
     if op.mutation {
-        return settings::execute(req, &op).await;
+        if let Some(result) = settings::execute(req, &op).await {
+            return Some(result);
+        }
+        // write-safety-reset: settings::execute returns None only before dispatch.
+        return preferences::execute(req, &op).await;
     }
     // Finish planning every root before a resolver can perform a lazy write.
     let mut keys = HashSet::new();

@@ -1929,8 +1929,8 @@ pub struct InboxPreferences {
     pub signature: Option<String>,
     pub use_signature: bool,
     pub use_out_of_office: bool,
-    pub out_of_office_first_date: Option<NaiveDateTime>,
-    pub out_of_office_last_date: Option<NaiveDateTime>,
+    pub out_of_office_first_date: Option<crate::civil_date::WideTime>,
+    pub out_of_office_last_date: Option<crate::civil_date::WideTime>,
     pub out_of_office_subject: Option<String>,
     pub out_of_office_message: Option<String>,
     pub created_at: NaiveDateTime,
@@ -2061,4 +2061,48 @@ pub async fn assignment_group_timestamps(
 ) -> Result<Option<(NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
     sqlx::query_as("SELECT created_at, updated_at FROM public.assignment_groups WHERE id = $1")
         .bind(id).fetch_optional(pool).await
+}
+
+pub struct InboxChange<'a> {
+    pub use_signature: bool,
+    pub signature: Option<&'a str>,
+    pub use_out_of_office: bool,
+    pub first: Option<crate::civil_date::WideTime>,
+    pub last: Option<crate::civil_date::WideTime>,
+    pub subject: Option<&'a str>,
+    pub message: Option<&'a str>,
+}
+
+/// InboxSettingsRepository saves all seven fields, even when an optional
+/// value is omitted. Keep updated_at unchanged on an identical save.
+pub async fn save_inbox_preferences(
+    pool: &PgPool, root: i64, user: &str, v: InboxChange<'_>, now: NaiveDateTime,
+) -> Result<InboxPreferences, sqlx::Error> {
+    let existing: Option<InboxPreferences> = sqlx::query_as(
+        "SELECT * FROM public.inbox_settings WHERE root_account_id = $1 AND user_id = $2 LIMIT 1",
+    ).bind(root).bind(user).fetch_optional(pool).await?;
+    let inserting = existing.is_none();
+    let query = if let Some(row) = existing {
+        if row.use_signature == v.use_signature && row.signature.as_deref() == v.signature
+            && row.use_out_of_office == v.use_out_of_office && row.out_of_office_first_date == v.first
+            && row.out_of_office_last_date == v.last && row.out_of_office_subject.as_deref() == v.subject
+            && row.out_of_office_message.as_deref() == v.message {
+            return Ok(row);
+        }
+        sqlx::query_as(
+            "UPDATE public.inbox_settings SET use_signature=$2, signature=$3, use_out_of_office=$4,
+              out_of_office_first_date=$5, out_of_office_last_date=$6, out_of_office_subject=$7,
+              out_of_office_message=$8, updated_at=$9 WHERE id=$1 RETURNING *",
+        ).bind(row.id)
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.inbox_settings (root_account_id, use_signature, signature, use_out_of_office,
+             out_of_office_first_date, out_of_office_last_date, out_of_office_subject, out_of_office_message,
+             created_at, updated_at, user_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10) RETURNING *",
+        ).bind(root)
+    };
+    let query = query.bind(v.use_signature).bind(v.signature).bind(v.use_out_of_office)
+        .bind(v.first).bind(v.last).bind(v.subject).bind(v.message).bind(now);
+    let query = if inserting { query.bind(user) } else { query };
+    query.fetch_one(pool).await
 }

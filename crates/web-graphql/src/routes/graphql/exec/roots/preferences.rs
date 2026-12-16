@@ -1,0 +1,323 @@
+//! Mutations for preferences stored on the current user and in the inbox.
+use super::super::super::{GqlRequest, Outcome, helpers, variable_errors, variables};
+use super::{GValue, Map, Op, Sel, Value, settings};
+use crate::api::{Fallback, raised::db_err};
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::graphql_rows::{self as rows, InboxPreferences};
+use serde_json::json;
+use std::collections::HashSet;
+
+pub(super) fn inbox_fields(
+    row: InboxPreferences,
+    zone: &crate::routes::calendar::tz::CalTz,
+) -> Value {
+    json!({
+        "__typename":"InboxSettings", "_id":row.id.to_string(), "userId":row.user_id,
+        "useSignature":row.use_signature, "signature":row.signature, "useOutOfOffice":row.use_out_of_office,
+        "outOfOfficeSubject":row.out_of_office_subject, "outOfOfficeMessage":row.out_of_office_message,
+        "outOfOfficeFirstDate":row.out_of_office_first_date.map(|t|crate::time_parse::wide_oj_time(zone,t)),
+        "outOfOfficeLastDate":row.out_of_office_last_date.map(|t|crate::time_parse::wide_oj_time(zone,t)),
+        "createdAt":helpers::iso8601(row.created_at), "updatedAt":helpers::iso8601(row.updated_at),
+    })
+}
+
+fn shape(field: &Sel) -> bool {
+    let mut keys = HashSet::new();
+    field.sub
+        && field.children.iter().all(|c| {
+            if !c.args.is_empty() || !keys.insert(&c.key) {
+                return false;
+            }
+            match c.name.as_str() {
+                "myInboxSettings" | "errors" | "speedGraderSettings" => shape(c),
+                "user" => {
+                    shape(c)
+                        && c.children.iter().all(|s| {
+                            matches!(
+                                s.name.as_str(),
+                                "__typename"
+                                    | "id"
+                                    | "_id"
+                                    | "name"
+                                    | "shortName"
+                                    | "avatarUrl"
+                                    | "htmlUrl"
+                                    | "courseRoles"
+                                    | "pronouns"
+                            )
+                        })
+                }
+                _ => !c.sub,
+            }
+        })
+}
+
+fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
+    let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "updateMyInboxSettings" => (
+            "UpdateMyInboxSettingsInput!",
+            &[
+                ("useSignature", "Boolean!"),
+                ("useOutOfOffice", "Boolean!"),
+                ("signature", "String"),
+                ("outOfOfficeSubject", "String"),
+                ("outOfOfficeMessage", "String"),
+                ("outOfOfficeFirstDate", "String"),
+                ("outOfOfficeLastDate", "String"),
+            ],
+        ),
+        "updateSpeedGraderSettings" => (
+            "UpdateSpeedGraderSettingsInput!",
+            &[("gradeByQuestion", "Boolean!")],
+        ),
+        "dismissAccountNotification" => (
+            "DismissAccountNotificationInput!",
+            &[("notificationId", "ID!")],
+        ),
+        "updateSplitScreenViewDeeplyNestedAlert" => (
+            "UpdateSplitScreenViewDeeplyNestedAlertInput!",
+            &[("splitScreenViewDeeplyNestedAlert", "Boolean!")],
+        ),
+        _ => return None,
+    };
+    let [(key, input)] = field.args.as_slice() else {
+        return None;
+    };
+    if key != "input" || !shape(field) {
+        return None;
+    }
+    let GValue::Object(obj) = input else {
+        return settings::input_value(op, vars, input, ty);
+    };
+    let mut fields = Map::new();
+    for &(key, ty) in args {
+        if let Some(v) = obj.get(key) {
+            let val = if !ty.ends_with('!')
+                && let GValue::Variable(name) = v
+                && op.vars.get(name.as_str())?.0 == format!("{ty}!")
+            {
+                settings::input_value(op, vars, v, &format!("{ty}!"))?
+            } else {
+                settings::input_value(op, vars, v, ty)?
+            };
+            fields.insert(key.into(), val);
+        } else if ty.ends_with('!') {
+            return None;
+        }
+    }
+    (fields.len() == obj.len()).then_some(Value::Object(fields))
+}
+
+pub(super) async fn execute(req: &GqlRequest, op: &Op) -> Option<Outcome> {
+    let mut field = None;
+    let mut keys = HashSet::new();
+    for root in &op.root {
+        if !keys.insert(&root.key) {
+            return None;
+        }
+        if root.name == "__typename" && !root.sub && root.args.is_empty() {
+            continue;
+        }
+        if field.replace(root).is_some() {
+            return None;
+        }
+    }
+    let field = field?;
+    let input = prepare(op, &req.variables, field)?;
+    Some(apply(req, op, field, input).await)
+}
+
+async fn localized(req: &GqlRequest, field: &Sel, message: &str) -> Outcome {
+    let locale =
+        crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+    settings::failure(req, field, &crate::i18n::t_inferred(&locale, message, &[]))
+}
+
+async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome {
+    if let Some(error) = variable_errors(&req.call, &req.raw_query, &req.variables).await? {
+        return Ok(error);
+    }
+    let ctx = &req.call.ctx;
+    let pool = ctx.app.db.default_pool();
+    let now = ctx.clock.now_naive();
+    let uid = req.user_id;
+    let mut payload =
+        json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
+    match field.name.as_str() {
+        "updateMyInboxSettings" => {
+            if !crate::routes::quizzes::common::site_admin_feature_enabled(
+                &req.call,
+                "inbox_settings",
+            )
+            .await?
+            {
+                return localized(req, field, "inbox settings feature is disabled").await;
+            }
+            let zone = crate::time_parse::request_zone(ctx).await?;
+            let date = |key: &str| {
+                input[key]
+                    .as_str()
+                    .and_then(|s| crate::time_parse::zone_parse(&zone, s, now).ok().flatten())
+            };
+            let change = rows::InboxChange {
+                use_signature: input["useSignature"] == true,
+                signature: input["signature"].as_str(),
+                use_out_of_office: input["useOutOfOffice"] == true,
+                first: date("outOfOfficeFirstDate"),
+                last: date("outOfOfficeLastDate"),
+                subject: input["outOfOfficeSubject"].as_str(),
+                message: input["outOfOfficeMessage"].as_str(),
+            };
+            let row = rows::save_inbox_preferences(
+                pool,
+                ctx.domain_root_account.id,
+                &uid.to_string(),
+                change,
+                now,
+            )
+            .await
+            .map_err(db_err)?;
+            payload["myInboxSettings"] = inbox_fields(row, &zone);
+        }
+        "dismissAccountNotification" => {
+            // write-safety-reset: this arm cannot follow an inbox write.
+            use crate::routes::accounts::notifications;
+            let value = &input["notificationId"];
+            let raw = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            let id = match helpers::prepare_relay_or_legacy_id(&raw, "AccountNotification") {
+                helpers::Prepared::Id(key) => crate::api::find::where_id(&key),
+                helpers::Prepared::WrongType => None,
+                helpers::Prepared::InvalidInput => {
+                    return settings::failure(
+                        req,
+                        field,
+                        &format!(
+                            "Invalid input: {}",
+                            crate::api::raised::ruby_inspect_str(&raw)
+                        ),
+                    );
+                }
+            };
+            let Some(id) = id else {
+                return localized(req, field, "Notification not found").await;
+            };
+            if !rows::cast_id_exists(pool, "AccountNotification", id)
+                .await
+                .map_err(db_err)?
+            {
+                return localized(req, field, "Notification not found").await;
+            }
+            let mut ids = notifications::load_closed_notification_ids(pool, uid).await?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            notifications::save_closed_notification_ids(pool, uid, &ids, now).await?;
+        }
+        "updateSpeedGraderSettings" => {
+            // write-safety-reset: this arm runs only for the current user setting.
+            // UserPolicy grants this right to the current user on themselves.
+            let on = input["gradeByQuestion"] == true;
+            save_user(
+                req,
+                "enable_speedgrader_grade_by_question",
+                Yaml::Bool(on),
+                false,
+            )
+            .await?;
+            payload["speedGraderSettings"] =
+                json!({"__typename":"SpeedGraderSettings","gradeByQuestion":on});
+        }
+        "updateSplitScreenViewDeeplyNestedAlert" => {
+            // write-safety-reset: no other mutation ran before this match arm.
+            if let Some(user) = field.children.iter().find(|s| s.name == "user") {
+                let profile = canvas_db::users::profile(pool, uid)
+                    .await
+                    .map_err(db_err)?
+                    .ok_or(Fallback::NOT_FOUND)?;
+                let avatar = if user.children.iter().any(|s| s.name == "avatarUrl") {
+                    let info = canvas_db::users::avatar_info(pool, uid)
+                        .await
+                        .map_err(db_err)?;
+                    helpers::resolve_avatar_url(
+                        req,
+                        uid,
+                        profile.avatar_image_url.as_deref(),
+                        info.as_ref().and_then(|u| u.avatar_image_source.as_deref()),
+                        info.as_ref().and_then(|u| u.avatar_state.as_deref()),
+                        false,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                payload["user"] = json!({"__typename":"User","_id":uid.to_string(),"id":helpers::encode_relay_id("User",uid),
+                    "name":profile.name,"shortName":profile.short_name(),"pronouns":profile.pronouns,
+                    "avatarUrl":avatar,"htmlUrl":null,"courseRoles":null});
+            }
+            let value = Yaml::Str(input["splitScreenViewDeeplyNestedAlert"].to_string());
+            save_user(req, "split_screen_view_deeply_nested_alert", value, true).await?;
+        }
+        _ => unreachable!("prepared preference mutation"),
+    }
+    let data: Map<String, Value> = op
+        .root
+        .iter()
+        .map(|f| {
+            let response = if f.name == "__typename" {
+                json!("Mutation")
+            } else {
+                settings::select(f, &payload)
+            };
+            (f.key.clone(), response)
+        })
+        .collect();
+    Ok(req.call.json(json!({"data":data})))
+}
+
+async fn save_user(
+    req: &GqlRequest,
+    key: &str,
+    mut value: Yaml,
+    external: bool,
+) -> Result<(), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let uid = req.user_id;
+    let user = canvas_db::users::profile(pool, uid)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let mut pairs = crate::routes::dashboard::decode_prefs_hash(user.preferences.as_deref())?;
+    if external {
+        canvas_db::accounts_ext_rows::upsert_user_preference_value(
+            pool,
+            uid,
+            key,
+            &yaml::encode(&value),
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        value = Yaml::Symbol("external".into());
+    }
+    if let Some((_, previous)) = pairs
+        .iter_mut()
+        .find(|(k, _)| matches!(k,Yaml::Symbol(s) if s==key))
+    {
+        if *previous == value {
+            return Ok(());
+        }
+        *previous = value;
+    } else {
+        pairs.push((Yaml::Symbol(key.into()), value));
+    }
+    crate::routes::users::user_save::set_preferences(
+        pool,
+        uid,
+        &yaml::encode(&Yaml::Hash(pairs)),
+        req.call.ctx.clock.now_naive(),
+    )
+    .await
+    .map_err(Fallback::after_write)
+}

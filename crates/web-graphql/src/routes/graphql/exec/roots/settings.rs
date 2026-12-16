@@ -30,7 +30,7 @@ pub(super) async fn by_id(req: &GqlRequest, id: i64) -> Result<Value, Fallback> 
         .unwrap_or(Value::Null))
 }
 
-fn select(field: &Sel, object: &Value) -> Value {
+pub(super) fn select(field: &Sel, object: &Value) -> Value {
     if object.is_null() || !field.sub {
         return object.clone();
     }
@@ -69,7 +69,12 @@ fn response_valid(field: &Sel) -> bool {
         })
 }
 
-fn input_value(op: &Op, vars: &Map<String, Value>, value: &GValue, ty: &str) -> Option<Value> {
+pub(super) fn input_value(
+    op: &Op,
+    vars: &Map<String, Value>,
+    value: &GValue,
+    ty: &str,
+) -> Option<Value> {
     match value {
         GValue::Variable(name) => {
             let (decl, default, _) = op.vars.get(name.as_str())?;
@@ -143,7 +148,7 @@ fn prepare(op: &Op, field: &Sel, vars: &Map<String, Value>) -> Option<Change> {
     })
 }
 
-fn failure(req: &GqlRequest, field: &Sel, message: &str) -> Outcome {
+pub(super) fn failure(req: &GqlRequest, field: &Sel, message: &str) -> Outcome {
     let error = json!({"message":message, "locations":[{"line":field.pos.line,"column":field.pos.column}], "path":[field.key]});
     Ok(req
         .call
