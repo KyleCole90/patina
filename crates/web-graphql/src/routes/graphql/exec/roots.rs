@@ -8,7 +8,7 @@ use serde_json::json;
 
 struct Root<'a> {
     field: &'a Sel,
-    kind: &'a str,
+    kind: String,
     id: String,
 }
 
@@ -27,10 +27,60 @@ fn supported(kind: &str, field: &Sel) -> bool {
 }
 
 fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<Root<'a>> {
+    if field.name == "myInboxSettings"
+        && field.args.is_empty()
+        && field.sub
+        && field.children.iter().all(|c| {
+            !c.sub
+                && c.args.is_empty()
+                && matches!(
+                    c.name.as_str(),
+                    "_id"
+                        | "userId"
+                        | "useSignature"
+                        | "signature"
+                        | "useOutOfOffice"
+                        | "outOfOfficeFirstDate"
+                        | "outOfOfficeLastDate"
+                        | "outOfOfficeSubject"
+                        | "outOfOfficeMessage"
+                        | "createdAt"
+                        | "updatedAt"
+                        | "__typename"
+                )
+        })
+    {
+        return Some(Root {
+            field,
+            kind: "InboxSettings".into(),
+            id: String::new(),
+        });
+    }
     let (kind, arg) = match (field.name.as_str(), field.args.as_slice()) {
-        ("user", [(k, v)]) if k == "id" => ("User", v),
-        ("course", [(k, v)]) if k == "id" => ("Course", v),
-        ("account", [(k, v)]) if k == "id" => ("Account", v),
+        ("internalSetting", [(k, v)]) if k == "name" => ("InternalSettingByName", v),
+        (name, [(k, v)]) if k == "id" || k == "sisId" => {
+            let kind = match name {
+                "account" => "Account",
+                "course" => "Course",
+                "assignmentGroup" => "AssignmentGroup",
+                "term" => "Term",
+                "assignment" if k == "sisId" => "Assignment",
+                "node" if k == "id" => "Node",
+                "user" if k == "id" => "User",
+                "folder" if k == "id" => "Folder",
+                "internalSetting" if k == "id" => "InternalSetting",
+                "institutionalTag" if k == "id" => "InstitutionalTag",
+                "institutionalTagCategory" if k == "id" => "InstitutionalTagCategory",
+                "peerReviewSubAssignment" if k == "id" => "PeerReviewSubAssignment",
+                "moduleItem" if k == "id" => "ModuleItem",
+                "learningOutcomeGroup" if k == "id" => "LearningOutcomeGroup",
+                "learningOutcome" if k == "id" => "LearningOutcome",
+                "outcomeCalculationMethod" if k == "id" => "OutcomeCalculationMethod",
+                "outcomeProficiency" if k == "id" => "OutcomeProficiency",
+                _ => return None,
+            };
+            (kind, v)
+        }
         ("legacyNode", [(k, v), (t, GValue::Enum(ty))]) if k == "_id" && t == "type" => {
             (ty.as_str(), v)
         }
@@ -42,16 +92,23 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
             let name = vars.get(n.as_str()).or(default.as_ref())?.as_str()?;
             (schema().get_key_value(name)?.0.as_str(), v)
         }
-        ("node", [(k, v)]) if k == "id" => ("Node", v),
         _ => return None,
     };
+    let sis = field.args[0].0 == "sisId";
+    let text_key = sis || kind == "InternalSettingByName";
     let id = match arg {
         GValue::String(s) => s.clone(),
-        GValue::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+        GValue::Number(n) if !text_key && (n.is_i64() || n.is_u64()) => n.to_string(),
         GValue::Variable(n) => {
             let (ty, default, _) = op.vars.get(n.as_str())?;
-            if ty != "ID!"
-                && !(ty == "ID" && (matches!(kind, "Account" | "Course") || default.is_some()))
+            if text_key {
+                if !matches!(ty.as_str(), "String!" | "String") {
+                    return None;
+                }
+            } else if ty != "ID!"
+                && !(ty == "ID"
+                    && (matches!(kind, "Account" | "Course" | "AssignmentGroup" | "Term")
+                        || default.is_some()))
             {
                 return None;
             }
@@ -64,33 +121,21 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
         }
         _ => return None,
     };
-    let (kind, id) = if kind == "Node" {
-        let (ty, raw) = helpers::decode_relay_id(&id)?;
-        let (name, _) = schema().get_key_value(&ty)?;
-        (name.as_str(), raw)
+    let (loader, id) = if kind == "Node" {
+        helpers::decode_relay_id(&id)?
+    } else if sis {
+        (format!("{kind}BySis"), id)
     } else {
-        (kind, id)
+        (kind.to_owned(), id)
     };
-    if !matches!(
-        kind,
-        "Account"
-            | "User"
-            | "Course"
-            | "Group"
-            | "Section"
-            | "Enrollment"
-            | "Conversation"
-            | "File"
-            | "Folder"
-            | "Submission"
-            | "LearningOutcomeGroup"
-            | "Assignment"
-            | "Discussion"
-            | "Module"
-    ) || !field.sub
-    {
+    if !field.sub || !helpers::NODE_LOADER_TYPES.contains(&loader.as_str()) {
         return None;
     }
+    let kind = match loader.as_str() {
+        "SubAssignment" => "Assignment",
+        "InternalSettingByName" => "InternalSetting",
+        _ => loader.strip_suffix("BySis").unwrap_or(&loader),
+    };
     let mut keys = HashMap::new();
     for f in &field.children {
         if !applies(f, kind) {
@@ -100,7 +145,11 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
             return None;
         }
     }
-    Some(Root { field, kind, id })
+    Some(Root {
+        field,
+        kind: loader,
+        id,
+    })
 }
 
 fn applies(field: &Sel, kind: &str) -> bool {
@@ -116,9 +165,32 @@ async fn resolve(
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
     let Root { field, kind, id } = root;
+    if kind == "InboxSettings" {
+        let Some(row) =
+            super::super::node_context::preferences(req, &req.user_id.to_string()).await?
+        else {
+            return Ok(Value::Null);
+        };
+        let attrs = json!({
+            "__typename":"InboxSettings", "_id":row.id.to_string(), "userId":row.user_id,
+            "useSignature":row.use_signature, "signature":row.signature, "useOutOfOffice":row.use_out_of_office,
+            "outOfOfficeSubject":row.out_of_office_subject, "outOfOfficeMessage":row.out_of_office_message,
+            "outOfOfficeFirstDate":helpers::opt_iso8601(row.out_of_office_first_date),
+            "outOfOfficeLastDate":helpers::opt_iso8601(row.out_of_office_last_date),
+            "createdAt":helpers::iso8601(row.created_at), "updatedAt":helpers::iso8601(row.updated_at),
+        });
+        return Ok(Value::Object(
+            field
+                .children
+                .iter()
+                .map(|c| (c.key.clone(), attrs[&c.name].clone()))
+                .collect(),
+        ));
+    }
     let raw = match field.name.as_str() {
         "node" | "legacyNode" => id,
-        _ => match helpers::prepare_relay_or_legacy_id(&id, kind) {
+        _ if kind.ends_with("BySis") || kind == "InternalSettingByName" => id,
+        _ => match helpers::prepare_relay_or_legacy_id(&id, &kind) {
             helpers::Prepared::Id(s) => s,
             helpers::Prepared::WrongType => return Ok(Value::Null),
             helpers::Prepared::InvalidInput => {
@@ -131,9 +203,7 @@ async fn resolve(
             }
         },
     };
-    let Some(id) = helpers::loader_id(req, &raw, kind).await? else {
-        return Ok(Value::Null);
-    };
+    let (kind, id) = helpers::node_key(req, &kind, &raw).await?;
     let pool = req.call.ctx.app.db.default_pool();
     let attrs = match kind {
         "User" => {
@@ -188,7 +258,9 @@ async fn resolve(
     for child in field.children.iter().filter(|c| applies(c, kind)) {
         let value = match child.name.as_str() {
             "__typename" => json!(kind),
+            "id" if kind == "MediaObject" => json!(helpers::encode_relay_id(kind, &raw)),
             "id" => json!(helpers::encode_relay_id(kind, id)),
+            "_id" if kind == "MediaObject" => json!(raw),
             "_id" => json!(id.to_string()),
             name => attrs[name].clone(),
         };
@@ -214,7 +286,7 @@ pub(in super::super) async fn execute(req: &GqlRequest, limits: Limits) -> Optio
         || op.vars.values().any(|(ty, _, _)| {
             !matches!(
                 ty.as_str(),
-                "ID!" | "ID" | "Boolean!" | "Boolean" | "NodeType!"
+                "ID!" | "ID" | "Boolean!" | "Boolean" | "NodeType!" | "String!" | "String"
             )
         })
     {

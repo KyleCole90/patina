@@ -69,12 +69,16 @@ TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
 seed_rows = gate_db.tables(snap or "")
 seed_submission_ids = {r.split("\t", 1)[0] for r in seed_rows.get("submissions", ("", []))[1]}
 def mask(table, cols, row):
-    if table == "error_reports" and TOKEN:
+    if table == "error_reports" and (TOKEN or ns.get("compare_reports")):
         # Container identity, the VM's randomized MIME hash and the Ruby
         # backtrace differ. Compare the filtered request and route params.
         fields = row.split("\t")
         names = cols.split(", ")
         fields[names.index("backtrace")] = "<backtrace>"
+        # Object addresses vary across Ruby processes.
+        for column in ("message", "data"):
+            j = names.index(column)
+            fields[j] = re.sub(r"(#<Inbox::Entities::InboxSettings:)0x[0-9a-f]+", r"\1<address>", fields[j])
         i = names.index("data")
         fields[i] = re.sub(r"(\\n  hash: )-?\d+", r"\1<hash>", fields[i])
         fields[i] = re.sub(r"(\\nhostname: )[a-f0-9]+", r"\1<host>", fields[i])

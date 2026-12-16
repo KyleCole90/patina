@@ -1796,12 +1796,157 @@ pub async fn cast_id_exists(pool: &PgPool, kind: &str, id: i64) -> Result<bool, 
         "Discussion" => "SELECT EXISTS (SELECT FROM public.discussion_topics WHERE id = $1)",
         "LearningOutcomeGroup" => "SELECT EXISTS (SELECT FROM public.learning_outcome_groups WHERE id = $1)",
         "Module" => "SELECT EXISTS (SELECT FROM public.context_modules WHERE id = $1)",
+        "ModuleItem" => "SELECT EXISTS (SELECT FROM public.content_tags WHERE id = $1)",
+        "Quiz" => "SELECT EXISTS (SELECT FROM public.quizzes WHERE id = $1)",
+        "Page" => "SELECT EXISTS (SELECT FROM public.wiki_pages WHERE id = $1)",
+        "DiscussionEntry" => "SELECT EXISTS (SELECT FROM public.discussion_entries WHERE id = $1)",
         "Rubric" => "SELECT EXISTS (SELECT FROM public.rubrics WHERE id = $1)",
         "Submission" => "SELECT EXISTS (SELECT FROM public.submissions WHERE id = $1)",
         "User" => "SELECT EXISTS (SELECT FROM public.users WHERE id = $1)",
+        "GroupSet" => "SELECT EXISTS (SELECT FROM public.group_categories WHERE id = $1)",
+        "Term" => "SELECT EXISTS (SELECT FROM public.enrollment_terms WHERE id = $1)",
+        "AssignmentGroup" => "SELECT EXISTS (SELECT FROM public.assignment_groups WHERE id = $1)",
+        "GradingPeriod" => "SELECT EXISTS (SELECT FROM public.grading_periods WHERE id = $1)",
+        "GradingPeriodGroup" => "SELECT EXISTS (SELECT FROM public.grading_period_groups WHERE id = $1)",
+        "ModuleProgression" => "SELECT EXISTS (SELECT FROM public.context_module_progressions WHERE id = $1)",
+        "LearningOutcome" => "SELECT EXISTS (SELECT FROM public.learning_outcomes WHERE id = $1)",
+        "PostPolicy" => "SELECT EXISTS (SELECT FROM public.post_policies WHERE id = $1)",
+        "ScheduledPost" => "SELECT EXISTS (SELECT FROM public.scheduled_posts WHERE id = $1)",
+        "UsageRights" => "SELECT EXISTS (SELECT FROM public.usage_rights WHERE id = $1)",
+        "Progress" => "SELECT EXISTS (SELECT FROM public.progresses WHERE id = $1)",
+        "AllocationRule" => "SELECT EXISTS (SELECT FROM public.allocation_rules WHERE id = $1)",
+        "OutcomeFriendlyDescriptionType" => "SELECT EXISTS (SELECT FROM public.outcome_friendly_descriptions WHERE id = $1)",
+        "OutcomeProficiency" => "SELECT EXISTS (SELECT FROM public.outcome_proficiencies WHERE id = $1)",
+        "OutcomeCalculationMethod" => "SELECT EXISTS (SELECT FROM public.outcome_calculation_methods WHERE id = $1)",
+        "CommentBankItem" => "SELECT EXISTS (SELECT FROM public.comment_bank_items WHERE id = $1)",
+        "CustomGradeStatus" => "SELECT EXISTS (SELECT FROM public.custom_grade_statuses WHERE id = $1)",
+        "StandardGradeStatus" => "SELECT EXISTS (SELECT FROM public.standard_grade_statuses WHERE id = $1)",
+        "AccountNotification" => "SELECT EXISTS (SELECT FROM public.account_notifications WHERE id = $1)",
+        "Section" => "SELECT EXISTS (SELECT FROM public.course_sections WHERE id = $1)",
+        "Enrollment" => "SELECT EXISTS (SELECT FROM public.enrollments WHERE id = $1)",
+        "Group" => "SELECT EXISTS (SELECT FROM public.groups WHERE id = $1)",
+        "File" => "SELECT EXISTS (SELECT FROM public.attachments WHERE id = $1)",
+        "Folder" => "SELECT EXISTS (SELECT FROM public.folders WHERE id = $1)",
+        "InternalSetting" => "SELECT EXISTS (SELECT FROM public.settings WHERE id = $1)",
+        "InstitutionalTag" => "SELECT EXISTS (SELECT FROM public.institutional_tags WHERE id = $1)",
+        "InstitutionalTagCategory" => "SELECT EXISTS (SELECT FROM public.institutional_tag_categories WHERE id = $1)",
+        "InstitutionalTagAssociation" => "SELECT EXISTS (SELECT FROM public.institutional_tag_associations WHERE id = $1)",
+        "SubAssignment" => "SELECT EXISTS (SELECT FROM public.assignments WHERE id = $1 AND type = 'SubAssignment')",
+        "PeerReviewSubAssignment" => "SELECT EXISTS (SELECT FROM public.assignments WHERE id = $1 AND type = 'PeerReviewSubAssignment')",
         // A dynamic node type outside the outcome query's fragments is
         // handled by the resolver's node-type check.
         _ => return Ok(false),
     };
     sqlx::query_scalar(query).bind(id).fetch_one(pool).await
+}
+
+/// SISIDLoader scopes by domain root, without the REST SIS permission check.
+/// Only table names selected here ever enter the SQL.
+pub async fn node_by_sis(pool: &PgPool, root: i64, kind: &str, key: &str) -> Result<Option<i64>, sqlx::Error> {
+    let table = match kind {
+        "Account" => "accounts",
+        "Course" => "courses",
+        "Assignment" => "assignments",
+        "AssignmentGroup" => "assignment_groups",
+        "Section" => "course_sections",
+        "Group" => "groups",
+        "GroupSet" => "group_categories",
+        "Term" => "enrollment_terms",
+        _ => return Ok(None),
+    };
+    let sql = format!("SELECT id FROM public.{table} WHERE root_account_id = $1 AND sis_source_id = $2");
+    sqlx::query_scalar(&sql).bind(root).bind(key).fetch_optional(pool).await
+}
+
+/// The association whose policy GraphQLNodeLoader consults. The optional
+/// user is the owner of a progression or comment bank item.
+pub struct NodeContext {
+    pub kind: Option<String>,
+    pub id: Option<i64>,
+    pub owner: Option<i64>,
+    pub non_collaborative: bool,
+}
+
+pub async fn node_context(pool: &PgPool, kind: &str, id: i64) -> Result<Option<NodeContext>, sqlx::Error> {
+    let (context, owner, restricted, source) = match kind {
+        "GroupSet" => ("context_type, context_id", "NULL", "non_collaborative", "group_categories"),
+        "AssignmentGroup" => ("context_type, context_id", "NULL", "false", "assignment_groups"),
+        "Term" => ("'Account', root_account_id", "NULL", "false", "enrollment_terms"),
+        "CustomGradeStatus" => ("'Account', root_account_id", "NULL", "false", "custom_grade_statuses"),
+        "StandardGradeStatus" => ("'Account', root_account_id", "NULL", "false", "standard_grade_statuses"),
+        "Progress" => ("context_type, context_id", "NULL", "false", "progresses"),
+        "UsageRights" => ("context_type, context_id", "NULL", "false", "usage_rights"),
+        "PostPolicy" => ("'Course', course_id", "NULL", "false", "post_policies"),
+        "ScheduledPost" => ("'Course', (SELECT context_id FROM public.assignments WHERE id = n.assignment_id)", "NULL", "false", "scheduled_posts"),
+        "ModuleProgression" => ("m.context_type, m.context_id", "n.user_id", "false", "context_module_progressions"),
+        "LearningOutcome" => ("context_type, context_id", "NULL", "false", "learning_outcomes"),
+        "OutcomeCalculationMethod" => ("context_type, context_id", "NULL", "false", "outcome_calculation_methods"),
+        "OutcomeProficiency" => ("context_type, context_id", "NULL", "false", "outcome_proficiencies"),
+        "OutcomeFriendlyDescriptionType" => ("context_type, context_id", "NULL", "false", "outcome_friendly_descriptions"),
+        "AllocationRule" => ("'Course', course_id", "NULL", "false", "allocation_rules"),
+        "CommentBankItem" => ("'Course', course_id", "user_id", "false", "comment_bank_items"),
+        _ => return Ok(None),
+    };
+    let join = if kind == "ModuleProgression" {
+        "JOIN public.context_modules m ON m.id = n.context_module_id"
+    } else { "" };
+    let active = match kind {
+        "OutcomeCalculationMethod" | "OutcomeProficiency" | "OutcomeFriendlyDescriptionType" |
+        "AllocationRule" | "CommentBankItem" => "AND n.workflow_state <> 'deleted'",
+        _ => "",
+    };
+    let sql = format!("SELECT {context}, {owner}::bigint, {restricted} FROM public.{source} n {join} WHERE n.id = $1 {active}");
+    sqlx::query_as::<_, (Option<String>, Option<i64>, Option<i64>, bool)>(&sql)
+        .bind(id).fetch_optional(pool).await
+        .map(|row| row.map(|(kind, id, owner, non_collaborative)| NodeContext { kind, id, owner, non_collaborative }))
+}
+
+pub async fn grading_context(pool: &PgPool, period: bool, id: i64) -> Result<Option<(Option<i64>, Option<i64>)>, sqlx::Error> {
+    let sql = if period {
+        "SELECT g.course_id, g.account_id FROM public.grading_periods p
+         JOIN public.grading_period_groups g ON p.grading_period_group_id = g.id WHERE p.id = $1"
+    } else {
+        "SELECT course_id, account_id FROM public.grading_period_groups WHERE id = $1"
+    };
+    sqlx::query_as(sql).bind(id).fetch_optional(pool).await
+}
+
+pub async fn page_assignment(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<i64>>("SELECT assignment_id FROM public.wiki_pages WHERE id = $1")
+        .bind(id).fetch_optional(pool).await?.flatten())
+}
+
+pub async fn setting_id(pool: &PgPool, name: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.settings WHERE name = $1")
+        .bind(name).fetch_optional(pool).await
+}
+
+#[derive(FromRow)]
+pub struct InboxPreferences {
+    pub root_account_id: i64,
+    pub id: i64,
+    pub user_id: String,
+    pub signature: Option<String>,
+    pub use_signature: bool,
+    pub use_out_of_office: bool,
+    pub out_of_office_first_date: Option<NaiveDateTime>,
+    pub out_of_office_last_date: Option<NaiveDateTime>,
+    pub out_of_office_subject: Option<String>,
+    pub out_of_office_message: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+/// InboxService creates defaults on a first read, without touching an
+/// existing row's timestamps.
+pub async fn inbox_preferences(pool: &PgPool, root: i64, user: &str, now: NaiveDateTime) -> Result<InboxPreferences, sqlx::Error> {
+    let existing = sqlx::query_as("SELECT * FROM public.inbox_settings WHERE root_account_id = $1 AND user_id = $2 LIMIT 1")
+        .bind(root).bind(user).fetch_optional(pool).await?;
+    if let Some(row) = existing {
+        return Ok(row);
+    }
+    sqlx::query_as(
+        "INSERT INTO public.inbox_settings (root_account_id, user_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $3) RETURNING *"
+    ).bind(root).bind(user).bind(now).fetch_one(pool).await
 }

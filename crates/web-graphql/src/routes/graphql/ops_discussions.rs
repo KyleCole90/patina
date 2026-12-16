@@ -715,7 +715,7 @@ pub(super) struct ResolvedContext {
 }
 
 impl ResolvedContext {
-    fn resolve_group_parent(&self, facts: &mut canvas_policy::facts::Facts) {
+    pub(super) fn resolve_group_parent(&self, facts: &mut canvas_policy::facts::Facts) {
         if self.course.is_none() && let Some(group) = &self.group
             && group.context_type == "Course"
             && let Some(g) = facts.coursework.groups.get_mut(&group.id)

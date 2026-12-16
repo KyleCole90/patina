@@ -46,7 +46,7 @@ fn decode_relay_bytes(raw: &str) -> Option<Vec<u8>> {
 
 /// The types `GraphQLNodeLoader.load` knows; any other raises
 /// `UnsupportedTypeError` (a 500).
-const NODE_LOADER_TYPES: &[&str] = &["Account", "AccountBySis", "AccountNotification", "Course", "CustomGradeStatus", "StandardGradeStatus", "CourseBySis", "Assignment", "SubAssignment", "AbstractAssignment", "PeerReviewSubAssignment", "AssignmentBySis", "Section", "SectionBySis", "User", "Enrollment", "Group", "GroupBySis", "GroupSet", "GroupSetBySis", "GradingPeriod", "GradingPeriodGroup", "InternalSetting", "InternalSettingByName", "MyInboxSettings", "MediaObject", "Module", "ModuleItem", "Page", "PostPolicy", "ScheduledPost", "File", "AssignmentGroup", "AssignmentGroupBySis", "Discussion", "DiscussionEntry", "Quiz", "Submission", "SubmissionByAssignmentAndUser", "SubmissionByAssignmentAndAnonymousId", "Progress", "Rubric", "Term", "TermBySis", "OutcomeCalculationMethod", "OutcomeProficiency", "LearningOutcomeGroup", "Conversation", "LearningOutcome", "Folder", "CommentBankItem", "OutcomeFriendlyDescriptionType", "ModuleProgression", "UsageRights", "AllocationRule", "InstitutionalTag", "InstitutionalTagAssociation", "InstitutionalTagCategory"];
+pub(super) const NODE_LOADER_TYPES: &[&str] = &["Account", "AccountBySis", "AccountNotification", "Course", "CustomGradeStatus", "StandardGradeStatus", "CourseBySis", "Assignment", "SubAssignment", "AbstractAssignment", "PeerReviewSubAssignment", "AssignmentBySis", "Section", "SectionBySis", "User", "Enrollment", "Group", "GroupBySis", "GroupSet", "GroupSetBySis", "GradingPeriod", "GradingPeriodGroup", "InternalSetting", "InternalSettingByName", "MyInboxSettings", "MediaObject", "Module", "ModuleItem", "Page", "PostPolicy", "ScheduledPost", "File", "AssignmentGroup", "AssignmentGroupBySis", "Discussion", "DiscussionEntry", "Quiz", "Submission", "SubmissionByAssignmentAndUser", "SubmissionByAssignmentAndAnonymousId", "Progress", "Rubric", "Term", "TermBySis", "OutcomeCalculationMethod", "OutcomeProficiency", "LearningOutcomeGroup", "Conversation", "LearningOutcome", "Folder", "CommentBankItem", "OutcomeFriendlyDescriptionType", "ModuleProgression", "UsageRights", "AllocationRule", "InstitutionalTag", "InstitutionalTagAssociation", "InstitutionalTagCategory"];
 
 /// The type `CanvasSchema.object_from_id` reads from a base64-valid relay id:
 /// the decoded bytes up to the first `-` (all of them without one).
@@ -260,6 +260,48 @@ async fn file_visible(req: &super::GqlRequest, kind: &str, id: i64) -> Result<bo
     }
 }
 
+pub(super) async fn node_key<'a>(
+    req: &super::GqlRequest, kind: &'a str, raw: &str,
+) -> Result<(&'a str, i64), crate::api::Fallback> {
+    use crate::api::{Fallback, find::NO_ROW};
+    let pool = req.call.ctx.app.db.default_pool();
+    if matches!(kind, "InternalSetting" | "InternalSettingByName") {
+        if !super::node_context::setting_access(req).await? {
+            return Ok(("InternalSetting", NO_ROW));
+        }
+        if kind == "InternalSettingByName" {
+            let id = canvas_db::graphql_rows::setting_id(pool, raw).await.map_err(super::raised::db_err)?;
+            return Ok(("InternalSetting", id.unwrap_or(NO_ROW)));
+        }
+    }
+    if kind == "MyInboxSettings" {
+        if let Some(row) = super::node_context::preferences(req, raw).await? {
+            return Err(super::node_context::unresolved_inbox(&row));
+        }
+        return Ok((kind, NO_ROW));
+    }
+    if let Some(name) = kind.strip_suffix("BySis") {
+        let key = canvas_db::graphql_rows::node_by_sis(pool, req.call.ctx.domain_root_account.id, name, raw)
+            .await.map_err(super::raised::db_err)?;
+        return Ok((name, key.unwrap_or(NO_ROW)));
+    }
+    // Relay IDs decode to strings. The internal composite loaders take
+    // hashes only when invoked by a typed root.
+    let key = match kind {
+        "AbstractAssignment" => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+        "SubmissionByAssignmentAndUser" | "SubmissionByAssignmentAndAnonymousId" =>
+            return Err(Fallback::raised("NoMethodError", "undefined method 'fetch' for an instance of String".into())),
+        "MediaObject" => canvas_db::graphql_grading::media_object_by_media_id(pool, raw).await.map_err(super::raised::db_err)?.map(|row| row.0),
+        _ => loader_id(req, raw, kind).await?,
+    };
+    if kind == "SubAssignment" {
+        let Some(id) = key else { return Ok(("Assignment", NO_ROW)) };
+        let found = canvas_db::graphql_rows::cast_id_exists(pool, kind, id).await.map_err(super::raised::db_err)?;
+        return Ok(("Assignment", if found { id } else { NO_ROW }));
+    }
+    Ok((kind, key.unwrap_or(NO_ROW)))
+}
+
 /// A node outside the inline fragment still has to load and authorize.
 /// Only the Apollo document selects __typename outside that fragment.
 pub(super) async fn other_node(
@@ -272,6 +314,20 @@ pub(super) async fn other_node(
     let pool = req.call.ctx.app.db.default_pool();
     let visible = match kind {
         "Account" | "Group" | "Section" | "Enrollment" => membership_visible(req, kind, id).await?,
+        "ModuleItem" => super::node_context::module_item(req, id).await?,
+        "Quiz" => super::node_context::quiz(req, id, false).await?,
+        "Page" => super::node_context::page(req, id).await?,
+        "Rubric" => super::node_context::rubric(req, id).await?,
+        "DiscussionEntry" => super::node_context::entry(req, id).await?,
+        "GradingPeriod" | "GradingPeriodGroup" => super::node_context::grading(req, kind, id).await?,
+        "MediaObject" => id != crate::api::find::NO_ROW,
+        "InstitutionalTag" | "InstitutionalTagCategory" | "InstitutionalTagAssociation" => super::node_context::tag(req, kind, id).await?,
+        "MyInboxSettings" => false, // feature disabled, enabled lookup resolves in node_key
+        "InternalSetting" | "AccountNotification" => canvas_db::graphql_rows::cast_id_exists(pool, kind, id).await.map_err(db_err)?,
+        "GroupSet" | "Term" | "AssignmentGroup" | "ModuleProgression" | "LearningOutcome"
+        | "PostPolicy" | "ScheduledPost" | "UsageRights" | "Progress" | "AllocationRule"
+        | "OutcomeFriendlyDescriptionType" | "OutcomeProficiency" | "OutcomeCalculationMethod"
+        | "CommentBankItem" | "CustomGradeStatus" | "StandardGradeStatus" => super::node_context::visible(req, kind, id).await?,
         "File" | "Folder" => file_visible(req, kind, id).await?,
         "Conversation" => canvas_db::inbox_store::conversation_participant_user_ids(pool, id)
             .await.map_err(db_err)?.contains(&req.user_id),
@@ -290,7 +346,12 @@ pub(super) async fn other_node(
         }
         "Course" => super::ops_reads::course_rights_pair(req, id, "read", "read_as_admin").await?.0,
         "User" => super::ops_reads::legacy_user_visible(req, id).await?,
-        "Assignment" => match canvas_db::graphql_reads::student_assignment(pool, id).await.map_err(db_err)? {
+        "Assignment" | "PeerReviewSubAssignment" => match canvas_db::graphql_reads::student_assignment(pool, id).await.map_err(db_err)? {
+            Some(a) if kind == "PeerReviewSubAssignment" => {
+                a.kind.as_deref() == Some(kind)
+                    && crate::routes::quizzes::common::feature_enabled(&req.call, canvas_db::feature_flags::ContextRef::Course(a.context_id), "peer_review_allocation_and_grading").await?
+                    && super::ops_reads::assignment_can_read(req, &a).await?.0
+            }
             Some(a) => super::ops_reads::assignment_can_read(req, &a).await?.0,
             None => false,
         },
@@ -301,7 +362,7 @@ pub(super) async fn other_node(
                 && super::ops_discussions::topic_node_rights(req, &topic).await?.1
         }
         "Module" => super::ops_modules::readable_module(req, id).await?.is_some(),
-        _ => return Err(crate::api::Fallback("graphql: node of another type")),
+        _ => return Err(crate::api::Fallback::raised("GraphQLNodeLoader::UnsupportedTypeError", format!("don't know how to load {kind}"))),
     };
     let node = if !visible { Value::Null } else if with_typename { json!({"__typename": kind}) } else { json!({}) };
     Ok(node)
@@ -332,8 +393,8 @@ pub async fn node_id(req: &super::GqlRequest, raw: &str, expected: &str, key: &s
     if kind != expected.as_bytes() {
         let kind = String::from_utf8_lossy(kind);
         let id = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or_default();
-        let id = loader_id(req, id, &kind).await.map_err(Err)?.unwrap_or(crate::api::find::NO_ROW);
-        let node = other_node(req, &kind, id, with_typename).await.map_err(Err)?;
+        let (kind, id) = node_key(req, &kind, id).await.map_err(Err)?;
+        let node = other_node(req, kind, id, with_typename).await.map_err(Err)?;
         return Err(Ok(req.call.json(json!({"data": {key: node}}))));
     }
     match parts.next() {

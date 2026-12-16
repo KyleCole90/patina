@@ -3869,8 +3869,7 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
     let Some(node_type) = var_str(&req.variables, "type") else {
         return required_variable(req, "type");
     };
-    let id = super::helpers::loader_id(req, &raw_id, node_type).await?
-        .unwrap_or(crate::api::find::NO_ROW);
+    let (node_type, id) = super::helpers::node_key(req, node_type, &raw_id).await?;
     let cursor = var_str(&req.variables, "childGroupsCursor");
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
@@ -4056,8 +4055,7 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
     let Some(raw_rg_id) = var_id(&req.variables, "rootGroupId") else {
         return required_variable(req, "rootGroupId");
     };
-    let id = super::helpers::loader_id(req, &raw_id, node_type).await?
-        .unwrap_or(crate::api::find::NO_ROW);
+    let (node_type, id) = super::helpers::node_key(req, node_type, &raw_id).await?;
     let cursor = var_str(&req.variables, "parentAccountsCursor");
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
