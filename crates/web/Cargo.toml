@@ -48,6 +48,7 @@ qrcode = { version = "0.14", default-features = false }
 onig = { version = "6.5.3", default-features = false }
 crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2-zlib"] }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "multi_template", "serde"] }
 regex = "1"
 roxmltree = "0.20"
