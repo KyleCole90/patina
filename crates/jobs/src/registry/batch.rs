@@ -3,7 +3,7 @@
 //! the registered prefix of a mixed deployment's batch.
 use super::parse::{field, text};
 use crate::queue::JobRow;
-use crate::ruby::{CANVAS_QUEUE, RubyValue as R, yaml};
+use crate::ruby::{RubyValue as R, yaml};
 use crate::worker::{self, Env, JobError};
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use sqlx::PgPool;
@@ -77,13 +77,13 @@ fn items(handler: &str, shard_id: Option<i64>, tags: &[&str]) -> Option<Vec<Item
         .collect()
 }
 
-pub(crate) async fn eligible(pool: &PgPool, now: NaiveDateTime, tags: &[&str]) -> Result<Vec<i64>, sqlx::Error> {
+pub(crate) async fn eligible(pool: &PgPool, queue: &str, now: NaiveDateTime, tags: &[&str]) -> Result<Vec<i64>, sqlx::Error> {
     let batches: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
         "SELECT id, handler, shard_id FROM delayed_jobs WHERE tag=$1 AND queue=$2 AND handler IS NOT NULL
          AND run_at <= $3 AND next_in_strand AND locked_at IS NULL ORDER BY priority, run_at, id",
     )
     .bind(TAG)
-    .bind(CANVAS_QUEUE)
+    .bind(queue)
     .bind(now)
     .fetch_all(pool)
     .await?;

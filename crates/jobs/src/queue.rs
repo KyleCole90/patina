@@ -275,11 +275,22 @@ pub async fn claim_registered(
     max_priority: i32,
     now: NaiveDateTime,
 ) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
+    claim_registered_on(pool, names, crate::ruby::CANVAS_QUEUE, min_priority, max_priority, now).await
+}
+
+pub(crate) async fn claim_registered_on(
+    pool: &PgPool,
+    names: &[&str],
+    queue: &str,
+    min_priority: i32,
+    max_priority: i32,
+    now: NaiveDateTime,
+) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
     let tags: Vec<_> = crate::registry::tags().chain(crate::periodic::tags()).collect();
     if tags.is_empty() {
         return Ok(vec![]);
     }
-    claim_filtered(pool, names, crate::ruby::CANVAS_QUEUE, min_priority, max_priority, now, Some(&tags)).await
+    claim_filtered(pool, names, queue, min_priority, max_priority, now, Some(&tags)).await
 }
 
 async fn claim_filtered(
@@ -296,7 +307,7 @@ async fn claim_filtered(
     }
     let batches = if tags.is_some() {
         let handlers: Vec<_> = crate::registry::tags().collect();
-        crate::registry::batch::eligible(pool, now, &handlers).await?
+        crate::registry::batch::eligible(pool, queue, now, &handlers).await?
     } else {
         Vec::new()
     };

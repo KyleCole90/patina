@@ -101,13 +101,18 @@ impl crate::registry::Call {
 
 /// `Delayed::Worker#perform(job)`: run it, then delete the row, or record
 /// the failure as `handle_failed_job` and `reschedule` do.
-pub async fn perform(env: &Env<'_>, mut row: JobRow) -> Result<Outcome, sqlx::Error> {
+pub async fn perform(env: &Env<'_>, row: JobRow) -> Result<Outcome, sqlx::Error> {
+    let registered = row.queue == crate::ruby::CANVAS_QUEUE;
+    perform_on(env, row, registered).await
+}
+
+async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<Outcome, sqlx::Error> {
     let handler = row.handler.as_deref().unwrap_or_default();
     let job = Job::parse(handler);
     let tag = row.tag.as_deref().unwrap_or_default();
-    let periodic = row.queue == crate::ruby::CANVAS_QUEUE && tag.starts_with("periodic: ");
-    let batch = row.queue == crate::ruby::CANVAS_QUEUE && tag == crate::registry::batch::TAG;
-    let call = if row.queue == crate::ruby::CANVAS_QUEUE && !periodic && !batch {
+    let periodic = registered && tag.starts_with("periodic: ");
+    let batch = registered && tag == crate::registry::batch::TAG;
+    let call = if registered && !periodic && !batch {
         Some(crate::registry::Call::parse(
             row.id, row.shard_id, tag, handler,
         ))
@@ -161,6 +166,19 @@ pub async fn drain(env: &Env<'_>, name: &str) -> Result<usize, sqlx::Error> {
     Ok(rust + drain_queue(env, name, crate::ruby::CANVAS_QUEUE).await?)
 }
 
+/// Drain only recognized handlers on an operator-selected queue. Custom
+/// Rails queues can also contain jobs the Rust registry cannot handle.
+pub async fn drain_registered_queue(env: &Env<'_>, name: &str, queue: &str) -> Result<usize, sqlx::Error> {
+    if queue == RUST_QUEUE {
+        return drain_queue(env, name, queue).await;
+    }
+    let mut ran = 0;
+    while run_one_on(env, name, queue, true).await? {
+        ran += 1;
+    }
+    Ok(ran)
+}
+
 pub(crate) async fn drain_queue(env: &Env<'_>, name: &str, queue: &str) -> Result<usize, sqlx::Error> {
     let mut ran = 0;
     while run_one(env, name, queue).await? {
@@ -171,8 +189,12 @@ pub(crate) async fn drain_queue(env: &Env<'_>, name: &str, queue: &str) -> Resul
 
 /// Finish the current job before checking for daemon shutdown.
 pub async fn run_one(env: &Env<'_>, name: &str, queue: &str) -> Result<bool, sqlx::Error> {
-    let claimed = if queue == crate::ruby::CANVAS_QUEUE {
-        queue::claim_registered(env.pool, &[name], priority::MIN, priority::MAX, env.now()).await?
+    run_one_on(env, name, queue, queue == crate::ruby::CANVAS_QUEUE).await
+}
+
+async fn run_one_on(env: &Env<'_>, name: &str, queue: &str, registered: bool) -> Result<bool, sqlx::Error> {
+    let claimed = if registered {
+        queue::claim_registered_on(env.pool, &[name], queue, priority::MIN, priority::MAX, env.now()).await?
     } else {
         queue::claim(env.pool, &[name], queue, priority::MIN, priority::MAX, env.now()).await?
     };
@@ -180,7 +202,7 @@ pub async fn run_one(env: &Env<'_>, name: &str, queue: &str) -> Result<bool, sql
     let id = row.id;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
-    let work = perform(env, row);
+    let work = perform_on(env, row, registered);
     tokio::pin!(work);
     loop {
         tokio::select! {
