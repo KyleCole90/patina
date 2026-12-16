@@ -47,6 +47,15 @@ pub async fn course_by_id(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, s
         .await
 }
 
+/// Read the course through the selected shard views for actions whose
+/// writes also activate the course shard.
+pub async fn scoped_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {COURSE_COLS} FROM courses WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
 pub async fn course_by_sis(pool: &PgPool, root_account_id: i64, sis: &str) -> Result<Option<CourseRow>, sqlx::Error> {
     sqlx::query_as(&format!(
         "SELECT {COURSE_COLS} FROM public.courses
@@ -1731,8 +1740,43 @@ pub async fn insert_enrollment(
     e: &NewEnrollment<'_>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "INSERT INTO public.enrollments
+    insert_row(conn, e, now, "public.enrollments").await
+}
+
+/// Insert a course-owned row using IDs relative to the login shard.
+/// The caller can write the state and associations in the same transaction.
+/// A foreign user must already have a shadow on the course shard.
+pub async fn insert_on_course(
+    pool: &PgPool,
+    e: &NewEnrollment<'_>,
+    now: NaiveDateTime,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, i64), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, e.course_id).await?;
+    let key = |id| scope.stored(id);
+    let local = NewEnrollment {
+        user_id: key(e.user_id)?,
+        course_id: key(e.course_id)?,
+        course_section_id: key(e.course_section_id)?,
+        root_account_id: key(e.root_account_id)?,
+        role_id: key(e.role_id)?,
+        associated_user_id: e.associated_user_id.map(key).transpose()?,
+        temporary_enrollment_source_user_id: e.temporary_enrollment_source_user_id.map(key).transpose()?,
+        temporary_enrollment_pairing_id: e.temporary_enrollment_pairing_id.map(key).transpose()?,
+        ..*e
+    };
+    let id = insert_row(&mut scope.tx, &local, now, "enrollments").await?;
+    let returned = scope.returned(id)?;
+    Ok((scope.tx, returned))
+}
+
+async fn insert_row(
+    conn: &mut PgConnection,
+    e: &NewEnrollment<'_>,
+    now: NaiveDateTime,
+    table: &'static str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "INSERT INTO {table}
            (user_id, course_id, type, uuid, workflow_state, course_section_id, root_account_id,
             role_id, associated_user_id, self_enrolled, limit_privileges_to_course_section,
             start_at, end_at, temporary_enrollment_source_user_id, temporary_enrollment_pairing_id,
@@ -1741,7 +1785,7 @@ pub async fn insert_enrollment(
                  NULLIF(concat_ws(',', CASE WHEN $13::timestamp IS NOT NULL THEN 'end_at' END,
                                        CASE WHEN $12::timestamp IS NOT NULL THEN 'start_at' END), ''))
          RETURNING id",
-    )
+    ))
     .bind(e.user_id)
     .bind(e.course_id)
     .bind(e.kind)

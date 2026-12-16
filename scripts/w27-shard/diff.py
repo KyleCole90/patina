@@ -33,40 +33,82 @@ for actor in ("admin", "sub_admin", "teacher", None):
     cases.append((actor, f"courses/{base + more['course']}"))
 
 
-def snapshot():
-    remote_dump = subprocess.check_output([
+remote_pg = os.environ.get("SHARD_POSTGRES")
+login_pg = gate_db.PG
+if remote_pg:
+    assert remote_pg == f"w28-postgres-{slot}"
+    for actor in (None, "admin", "sub_admin"):
+        cases.extend([
+            (actor, f"courses/{base + more['course']}/users/{seed['s1']}/last_attended?date=2026-12-05", "PUT"),
+            (actor, f"accounts/{base + more['sub']}?account%5Bname%5D=Changed", "PUT"),
+            (actor, f"accounts/{remote}/sub_accounts?account%5Bname%5D=NewCampus", "POST"),
+        ])
+
+
+def remote_snapshot():
+    if remote_pg:
+        gate_db.PG = remote_pg
+        try:
+            return gate_db.snapshot(db)
+        finally:
+            gate_db.PG = login_pg
+    return subprocess.check_output([
         "docker", "exec", gate_db.PG, "pg_dump", "-U", "postgres", "-d", db,
         "--schema=canvas_test_shard_1", "--data-only"], text=True, stderr=subprocess.DEVNULL)
-    return gate_db.tables(gate_db.snapshot(db) + remote_dump.replace("COPY canvas_test_shard_1.", "COPY public.remote_"))
 
 
-def send(server, actor, path):
+def snapshot():
+    remote_dump = remote_snapshot().replace("COPY canvas_test_shard_1.", "COPY public.")
+    rows = gate_db.tables(remote_dump)
+    if remote_pg:
+        columns, accounts = rows["accounts"]
+        uuid = columns.split(", ").index("uuid")
+        for index, row in enumerate(accounts):
+            fields = row.split("\t")
+            if fields[columns.split(", ").index("name")] == "NewCampus":
+                assert len(fields[uuid]) == 40
+                accounts[index] = row.replace(fields[uuid], "<uuid>")
+    return gate_db.tables(gate_db.snapshot(db)) | {"remote_" + k: v for k, v in rows.items()}
+
+
+def send(server, actor, path, method="GET"):
     headers = {"Host": "www.example.com", "Accept": "application/json",
                "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Domain-Root-Account": str(seed["root"]),
                "X-Canvas-Test-Time-Frozen": "1", "X-Canvas-Test-Now": "2026-12-12T12:00:00Z"}
     if actor:
         headers["X-Canvas-Test-Pseudonym"] = str(seed[actor + "_p"])
     try:
-        r = urllib.request.urlopen(urllib.request.Request(server + "/api/v1/" + path, headers=headers), timeout=60)
+        r = urllib.request.urlopen(urllib.request.Request(server + "/api/v1/" + path, headers=headers, method=method), timeout=60)
     except urllib.error.HTTPError as error:
         r = error
     body = r.read()
     try:
         body = json.loads(body)
+        if method == "POST" and r.status == 200:
+            assert len(body["uuid"]) == 40
+            body["uuid"] = "<uuid>"
     except ValueError:
         pass
     return (r.status, {k: r.headers.get(k) for k in ("Content-Type", "Cache-Control", "Pragma", "Location", "Link")}, body), r.headers
 
 
 initial = gate_db.snapshot(db)
+remote_initial = remote_snapshot() if remote_pg else None
 before = snapshot()
 rails = [send(sys.argv[3], *case)[0] for case in cases]
 after = snapshot()
-# The course access row lives on the login shard. The remote schema
-# must stay unchanged and is never restored between the two servers.
-for table in before.keys() | after.keys():
-    if table.startswith("remote_") and before.get(table) != after.get(table):
-        raise AssertionError(f"Rails changed remote table {table}")
+if remote_pg:
+    assert rails[-1][0] == 200 and rails[-1][2]["id"] // 10**13 == seed["shard1"]
+    assert before["remote_accounts"] != after["remote_accounts"]
+    gate_db.PG = remote_pg
+    try:
+        gate_db.restore(db, remote_initial)
+    finally:
+        gate_db.PG = login_pg
+else:
+    for table in before.keys() | after.keys():
+        if table.startswith("remote_") and before.get(table) != after.get(table):
+            raise AssertionError(f"Rails changed remote table {table}")
 gate_db.restore(db, initial, str(slot + 1))
 failed = 0
 for case, expected in zip(cases, rails):

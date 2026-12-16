@@ -49,11 +49,23 @@ impl Shards {
             return Ok(None);
         }
         let schemas: Vec<(i64, String, i64)> = sqlx::query_as(
-            r#"SELECT s.id, s.name, n.oid::bigint
-               FROM public.switchman_shards s JOIN pg_namespace n ON n.nspname = s.name
-               WHERE NOT s."default" AND s.id = ANY($1) AND s.name <> 'public'
-               ORDER BY s.id"#,
-        ).bind(ids).fetch_all(&self.pool).await?;
+            r#"WITH requested AS (
+                  SELECT s.id, s.name, CASE WHEN s.database_server_id IS DISTINCT FROM d.database_server_id
+                            AND s.database_server_id <> $2 THEN s.database_server_id END AS server
+                    FROM public.switchman_shards s
+                    LEFT JOIN public.switchman_shards d ON d."default"
+                   WHERE NOT s."default" AND s.id = ANY($1)
+               )
+               SELECT s.id, n.nspname::text, n.oid::bigint
+                 FROM requested s JOIN pg_namespace n ON n.nspname::text =
+                      CASE WHEN s.server IS NULL THEN s.name ELSE 'canvas_fdw_' || s.id END
+                WHERE n.nspname <> 'public' AND (s.server IS NULL OR EXISTS (
+                    SELECT 1 FROM pg_class c JOIN pg_foreign_table f ON f.ftrelid = c.oid
+                    JOIN pg_foreign_server fs ON fs.oid = f.ftserver
+                    WHERE c.relnamespace = n.oid AND c.relname = 'accounts' AND fs.srvname = s.server
+                      AND ('schema_name=' || coalesce(s.name, 'public')) = ANY(f.ftoptions)
+                )) ORDER BY s.id"#,
+        ).bind(ids).bind(local_server()).fetch_all(&self.pool).await?;
         if schemas.is_empty() {
             return Ok(None);
         }
@@ -65,15 +77,18 @@ impl Shards {
             return Ok(Some(Self::from_default_pool(cached.pool.clone())));
         }
         let selected: Vec<i64> = schemas.iter().map(|s| s.0).collect();
+        let names: Vec<String> = schemas.iter().map(|s| s.1.clone()).collect();
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .after_connect(move |conn, _| {
                 let selected = selected.clone();
+                let names = names.clone();
                 Box::pin(async move {
                     let views: Vec<String> = sqlx::query_scalar(include_str!("shard_views.sql"))
                         .bind(&selected)
                         .bind(IDS_PER_SHARD)
                         .bind(default)
+                        .bind(names)
                         .fetch_all(&mut *conn).await?;
                     // Only allow a remote lookup on connections that carry
                     // the matching projections, never on public shadow rows.
@@ -168,37 +183,123 @@ pub async fn default_shard_row(pool: &PgPool) -> Result<Option<ShardRow>, sqlx::
     .await
 }
 
-/// Activate a schema for a read-only group of unqualified queries. Never
-/// inherit public tables on a missing shard, or leave search_path on a
-/// pooled connection after the request.
-pub async fn read_on(pool: &PgPool, id: Option<i64>) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
-    activate(&mut tx, id).await?;
+fn local_server() -> String {
+    std::env::var("CANVAS_DATABASE_SERVER_ID")
+        .or_else(|_| std::env::var("RAILS_ENV")).unwrap_or_else(|_| "test".into())
+}
+
+type Transaction = sqlx::Transaction<'static, sqlx::Postgres>;
+
+/// Switchman resolves database_server_id against database.yml, never as a
+/// hostname or URL supplied by the request. Rust uses one URL per server.
+/// Only configured servers can enter this process-wide pool registry.
+fn server_pool(pool: &PgPool, server: Option<&str>) -> Result<PgPool, sqlx::Error> {
+    let Some(server) = server else { return Ok(pool.clone()) };
+    static SERVERS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, PgPool>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut servers = SERVERS.lock().unwrap();
+    if let Some(remote) = servers.get(server) {
+        return Ok(remote.clone());
+    }
+    let key = format!("CANVAS_DATABASE_URL_{server}");
+    let url = std::env::var(&key)
+        .map_err(|_| sqlx::Error::Configuration(format!("missing {key}").into()))?;
+    let remote = PgPoolOptions::new().max_connections(4).connect_lazy(&url)?;
+    servers.insert(server.to_owned(), remote.clone());
+    Ok(remote)
+}
+
+/// Resolve the registry on the login server *before* starting a transaction.
+/// Explicitly put pg_temp last so request projection views cannot hide
+/// writable tables, and never fall through to public for a missing schema.
+async fn transaction(pool: &PgPool, id: Option<i64>, read_only: bool) -> Result<Transaction, sqlx::Error> {
+    let (server, schema): (Option<String>, String) = match id {
+        Some(id) => sqlx::query_as(
+            r#"SELECT CASE WHEN NOT s."default" AND s.database_server_id IS DISTINCT FROM d.database_server_id
+                            AND s.database_server_id <> $2 THEN s.database_server_id END,
+                      CASE WHEN s."default" THEN 'public' ELSE coalesce(s.name, 'public') END
+                 FROM public.switchman_shards s
+                 LEFT JOIN public.switchman_shards d ON d."default"
+                WHERE s.id = $1"#,
+        ).bind(id).bind(local_server())
+            .fetch_one(pool).await?,
+        None => (None, "public".into()),
+    };
+    let mut tx = server_pool(pool, server.as_deref())?.begin().await?;
+    if read_only {
+        sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT set_config('search_path', quote_ident(nspname) || ', pg_temp', true)
+           FROM pg_namespace WHERE nspname::text = $1",
+    ).bind(schema).fetch_one(&mut *tx).await?;
     Ok(tx)
+}
+
+pub async fn read_on(pool: &PgPool, id: Option<i64>) -> Result<Transaction, sqlx::Error> {
+    transaction(pool, id, true).await
+}
+
+/// Own a write transaction on the shard of the parent record. Inputs and
+/// returned IDs in the web layer remain relative to the login shard.
+pub struct WriteScope {
+    pub tx: Transaction,
+    login: i64,
+    active: i64,
+}
+
+impl WriteScope {
+    pub async fn for_parent(pool: &PgPool, parent: i64) -> Result<Self, sqlx::Error> {
+        let active = GlobalId(parent).shard();
+        let (login, target) = if active == 0 {
+            (0, None)
+        } else {
+            let login = default_shard_id(pool).await?;
+            if login == 0 {
+                return Err(sqlx::Error::RowNotFound);
+            }
+            (login, Some(active))
+        };
+        let tx = transaction(pool, target, false).await?;
+        Ok(Self { tx, login, active })
+    }
+
+    pub fn stored(&self, id: i64) -> Result<i64, sqlx::Error> {
+        relative_to(id, self.login, self.active)
+    }
+
+    pub fn returned(&self, id: i64) -> Result<i64, sqlx::Error> {
+        relative_to(id, self.active, self.login)
+    }
+}
+
+/// Translate a Switchman key between two active shards. Already-global
+/// references to a third shard are unchanged.
+pub fn relative_to(id: i64, source: i64, target: i64) -> Result<i64, sqlx::Error> {
+    let global = id / IDS_PER_SHARD;
+    if global != 0 {
+        return Ok(if global.unsigned_abs() == target as u64 { id % IDS_PER_SHARD } else { id });
+    }
+    if source == target || id == 0 {
+        return Ok(id);
+    }
+    source.checked_mul(IDS_PER_SHARD)
+        .and_then(|base| base.checked_add(id.abs()))
+        .map(|value| value * id.signum())
+        .ok_or_else(|| sqlx::Error::Protocol("Switchman ID out of range".into()))
 }
 
 /// SwitchmanInstJobs resolves the default shard's explicit destination
 /// first, then the first configured job shard, then the default itself.
 pub async fn job_transaction(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
     let id: Option<i64> = sqlx::query_scalar(
         r#"SELECT delayed_jobs_shard_id FROM public.switchman_shards
            WHERE delayed_jobs_shard_id IS NOT NULL
            ORDER BY "default" DESC, delayed_jobs_shard_id LIMIT 1"#,
-    ).fetch_optional(&mut *tx).await?;
-    activate(&mut tx, id).await?;
-    Ok(tx)
+    ).fetch_optional(pool).await?;
+    transaction(pool, id, false).await
 }
 
-async fn activate(conn: &mut sqlx::PgConnection, id: Option<i64>) -> Result<(), sqlx::Error> {
-    if let Some(id) = id {
-        let schema: String = sqlx::query_scalar(
-            r#"SELECT quote_ident(n.nspname) FROM public.switchman_shards s
-               JOIN pg_namespace n ON n.nspname = CASE WHEN s."default" THEN 'public' ELSE s.name END
-               WHERE s.id=$1"#,
-        ).bind(id).fetch_one(&mut *conn).await?;
-        sqlx::query("SELECT set_config('search_path', $1, true)").bind(schema).execute(&mut *conn).await?;
-    }
-    Ok(())
-}
+#[cfg(test)]
+#[path = "shard_gate.rs"]
+mod shard_gate;

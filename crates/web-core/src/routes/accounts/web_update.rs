@@ -47,13 +47,13 @@ pub async fn enqueue_invalidate_inherited_caches(
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
-    let global_id = crate::routes::speedgrader::common::global_id(pool, account_id).await?;
+    let global_id = canvas_core::id::GlobalId(crate::routes::speedgrader::common::global_id(pool, account_id).await?);
     // queued from an Account instance onto the class: an outside sender
     let mut pm = PerformableMethod::on_class("Account", "invalidate_inherited_caches").sender(rjob::Sender::Other);
-    pm.args = vec![canvas_core::yaml::RubyValue::ActiveRecord { class: "Account".into(), id: account_id }, canvas_core::yaml::RubyValue::Array(keys)];
+    pm.args = vec![canvas_core::yaml::RubyValue::ActiveRecord { class: "Account".into(), id: global_id.local() }, canvas_core::yaml::RubyValue::Array(keys)];
     let opts = RubyOptions {
-        singleton: Some(format!("Account.invalidate_inherited_caches_{global_id}")),
-        shard_id: rjob::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+        singleton: Some(format!("Account.invalidate_inherited_caches_{}", global_id.0)),
+        shard_id: rjob::shard_id_from_default(global_id.shard()),
         ..Default::default()
     };
     let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;

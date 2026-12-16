@@ -492,8 +492,9 @@ pub async fn update_account_row(
     course_template_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.accounts
+        "UPDATE accounts
          SET name = $2,
              sis_source_id = $3,
              default_time_zone = $4,
@@ -509,7 +510,7 @@ pub async fn update_account_row(
                 default_group_storage_quota, allowed_services, settings, course_template_id)
                IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(name)
     .bind(sis_source_id)
     .bind(default_time_zone)
@@ -518,11 +519,11 @@ pub async fn update_account_row(
     .bind(default_group_storage_quota)
     .bind(allowed_services)
     .bind(settings)
-    .bind(course_template_id)
+    .bind(course_template_id.map(|id| scope.stored(id)).transpose()?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// Update `accounts.settings` and `updated_at` only.
@@ -532,13 +533,14 @@ pub async fn update_account_settings(
     settings: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(settings)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// Check if an active account with the given `sis_source_id` already exists in `root_account_id`
@@ -579,33 +581,35 @@ pub async fn create_sub_account(
     default_user_storage_quota: Option<i64>,
     default_group_storage_quota: Option<i64>,
     uuid: &str,
-    lti_context_id: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "INSERT INTO public.accounts (
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent_account_id).await?;
+    let id = sqlx::query_scalar(
+        "INSERT INTO accounts (
              name, parent_account_id, root_account_id, workflow_state,
              sis_source_id, default_storage_quota, default_user_storage_quota,
-             default_group_storage_quota, uuid, lti_context_id, lti_guid,
+             default_group_storage_quota, uuid, lti_guid,
              stuck_sis_fields, account_calendar_subscription_type, account_calendar_visible,
              created_at, updated_at
          )
-         VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, $8 || ':canvas-lms',
-                 'name,parent_account_id', 'manual', false, $10, $10)
+         VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8, $8 || ':canvas-lms',
+                 'name,parent_account_id', 'manual', false, $9, $9)
          RETURNING id",
     )
     .bind(name.replace('\r', ""))
-    .bind(parent_account_id)
-    .bind(root_account_id)
+    .bind(scope.stored(parent_account_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(sis_source_id)
     .bind(default_storage_quota)
     .bind(default_user_storage_quota)
     .bind(default_group_storage_quota)
     .bind(uuid)
-    .bind(lti_context_id)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?;
+    let id = scope.returned(id)?;
+    scope.tx.commit().await?;
+    Ok(id)
 }
 
 pub async fn update_sub_account(
@@ -618,8 +622,9 @@ pub async fn update_sub_account(
     stuck_sis_fields: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.accounts
+        "UPDATE accounts
          SET name = $2,
              default_storage_quota = $3,
              default_user_storage_quota = $4,
@@ -628,16 +633,16 @@ pub async fn update_sub_account(
              updated_at = $7
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(name)
     .bind(default_storage_quota)
     .bind(default_user_storage_quota)
     .bind(default_group_storage_quota)
     .bind(stuck_sis_fields)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 pub async fn sub_account_has_active_courses(

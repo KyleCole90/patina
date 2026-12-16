@@ -1025,7 +1025,6 @@ pub(super) async fn manual_course_account(call: &Call, root: &AccountRow) -> Res
             a
         } else {
             let uuid = generate_uuid();
-            let lti_ctx = generate_uuid();
             let new_id = adb::create_sub_account(
                 pool,
                 "Manually-Created Courses",
@@ -1036,7 +1035,6 @@ pub(super) async fn manual_course_account(call: &Call, root: &AccountRow) -> Res
                 None,
                 None,
                 &uuid,
-                &lti_ctx,
                 now,
             )
             .await?;
@@ -2195,7 +2193,6 @@ async fn create_sub_account_action(
     let g_quota = parse_quota("default_group_storage_quota_mb");
 
     let uuid = generate_uuid();
-    let lti_ctx = generate_uuid();
     let now = call.ctx.clock.now_naive();
     let new_id = adb::create_sub_account(
         pool,
@@ -2207,7 +2204,6 @@ async fn create_sub_account_action(
         u_quota,
         g_quota,
         &uuid,
-        &lti_ctx,
         now,
     )
     .await?;

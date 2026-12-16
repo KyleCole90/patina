@@ -31,9 +31,8 @@ WITH columns AS (
            ELSE quote_ident(col) END, ', ' ORDER BY attnum),
          s.name, tbl, key, key, $2) AS projection, key
     FROM columns
-    CROSS JOIN public.switchman_shards s
+    CROSS JOIN unnest($1::bigint[], $4::text[]) AS s(id, name)
     CROSS JOIN LATERAL (SELECT CASE WHEN tbl = 'enrollment_states' THEN 'enrollment_id' ELSE 'id' END AS key) k
-   WHERE s.id = ANY($1) AND NOT s."default"
    GROUP BY tbl, s.id, s.name, key
 )
 SELECT format('CREATE TEMP VIEW %I AS SELECT * FROM public.%I WHERE %I < %s UNION ALL %s;',

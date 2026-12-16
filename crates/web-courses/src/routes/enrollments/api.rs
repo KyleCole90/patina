@@ -2721,9 +2721,22 @@ pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> 
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let course = match api_find_course(&call, &raw_course).await? {
-        Ok(c) => c,
-        Err(res) => return Ok(res),
+    let pool = call.ctx.app.db.default_pool();
+    let course = if let Some(id) = canvas_core::id::GlobalId::parse(&raw_course)
+        && id.shard() != 0
+    {
+        let Some(id) = canvas_db::shards::relative_id(pool, id.0).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let Some(course) = store::scoped_course(pool, id).await?.filter(|c| c.workflow_state != "deleted") else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        course
+    } else {
+        match api_find_course(&call, &raw_course).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(res),
+        }
     };
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let scope = GroupScope {
@@ -2770,8 +2783,11 @@ pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> 
         crate::api::find::where_id(&raw_course),
         crate::api::find::where_id(&raw_user),
     ) {
-        let pool = call.ctx.app.db.default_pool();
-        store::set_last_attended(pool, course_id, user_id, at).await?;
+        if canvas_db::shards::relative_id(pool, course_id).await? == Some(course.id)
+            && let Some(user) = canvas_db::shards::relative_id(pool, user_id).await?
+        {
+            store::set_last_attended(pool, course.id, user, at).await?;
+        }
     }
     Ok(call.json(json!({ "date": crate::time_parse::wide_oj_time(&zone, at) })))
 }
