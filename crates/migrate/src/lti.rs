@@ -1,0 +1,173 @@
+use crate::Result;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, query, query_as};
+
+fn dimensions(value: &mut Value) {
+    for name in [
+        "selection_height",
+        "selection_width",
+        "launch_height",
+        "launch_width",
+    ] {
+        if let Some(n) = value[name]
+            .as_str()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            value[name] = json!(n);
+        }
+    }
+}
+fn custom_fields(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        for field in fields
+            .values_mut()
+            .filter(|v| !v.is_null() && !v.is_string())
+        {
+            *field = Value::String(field.to_string());
+        }
+    }
+}
+
+fn clean(config: &mut Value) {
+    if config["redirect_uris"] == json!([]) && !config["target_link_uri"].is_null() {
+        config["redirect_uris"] = json!([config["target_link_uri"]]);
+    }
+    dimensions(&mut config["launch_settings"]);
+    custom_fields(&mut config["custom_fields"]);
+    if config["target_link_uri"].as_str().unwrap_or("").is_empty() {
+        if let Some(uri) = config["placements"].as_array().and_then(|ps| {
+            ps.iter()
+                .find_map(|p| p["target_link_uri"].as_str().filter(|s| !s.is_empty()))
+        }) {
+            config["target_link_uri"] = json!(uri);
+        }
+    }
+    if matches!(
+        config["public_jwk"].to_string().as_str(),
+        "[]" | "{}" | "\"\""
+    ) {
+        config["public_jwk"] = Value::Null;
+    }
+    if !matches!(
+        config["privacy_level"].as_str(),
+        Some("public" | "email_only" | "name_only" | "anonymous")
+    ) {
+        config["privacy_level"] = json!("anonymous");
+    }
+    if let Some(placements) = config["placements"].as_array_mut() {
+        for p in placements.iter_mut().filter(|p| p.is_object()) {
+            dimensions(p);
+            for k in ["enabled", "use_tray"] {
+                if let Some(v) = p.get_mut(k) {
+                    match v.to_string().trim_matches('"').to_lowercase().as_str() {
+                        "1" | "yes" | "true" | "on" => *v = json!(true),
+                        "0" | "no" | "false" | "off" => *v = json!(false),
+                        _ => {}
+                    }
+                }
+            }
+            if p["windowTarget"] != "_blank" {
+                p.as_object_mut().unwrap().remove("windowTarget");
+            }
+            if p.get("default").is_some() && p["default"] != "disabled" {
+                p["default"] = json!("enabled");
+            }
+            if p["visibility"] == "admin" {
+                p["visibility"] = json!("admins");
+            }
+            if let Some(fields) = p.get_mut("custom_fields") {
+                custom_fields(fields);
+            }
+        }
+    }
+}
+
+fn apply(config: &mut Value, overlay: &Value) {
+    for key in [
+        "title",
+        "description",
+        "domain",
+        "custom_fields",
+        "target_link_uri",
+        "oidc_initiation_url",
+        "privacy_level",
+    ] {
+        if let Some(v) = overlay.get(key) {
+            config[key] = v.clone();
+        }
+    }
+    for key in ["icon_url", "message_settings"] {
+        if let Some(v) = overlay.get(key) {
+            config["launch_settings"][key] = v.clone();
+        }
+    }
+    if let Some(scopes) = config["scopes"].as_array_mut() {
+        let mut seen = Vec::new();
+        scopes.retain(|s| {
+            if overlay["disabled_scopes"]
+                .as_array()
+                .is_some_and(|a| a.contains(s))
+                || seen.contains(s)
+            {
+                return false;
+            }
+            seen.push(s.clone());
+            true
+        });
+    }
+    if let Some(placements) = config["placements"].as_array_mut() {
+        for p in placements {
+            let Some(name) = p["placement"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(attrs) = overlay["placements"][&name].as_object() {
+                p.as_object_mut().unwrap().extend(attrs.clone());
+            }
+            if overlay["disabled_placements"]
+                .as_array()
+                .is_some_and(|a| a.contains(&json!(name)))
+            {
+                p["enabled"] = json!(false);
+            }
+        }
+    }
+}
+
+pub async fn update(db: &mut PgConnection, merge: bool) -> Result<()> {
+    let rows: Vec<(i64, String, Option<i64>, Option<String>)> = query_as(
+        "SELECT c.id,to_jsonb(c)::text,o.id,o.data::text FROM lti_tool_configurations c
+         LEFT JOIN lti_registrations r ON r.id=c.lti_registration_id
+         LEFT JOIN lti_overlays o ON o.registration_id=r.id AND o.account_id=r.account_id AND $1
+         WHERE NOT $1 OR o.data<>'{}'::jsonb ORDER BY c.id",
+    )
+    .bind(merge)
+    .fetch_all(&mut *db)
+    .await?;
+    for (id, raw, overlay_id, data) in rows {
+        let original: Value = serde_json::from_str(&raw)?;
+        let mut config = original.clone();
+        if let Some(data) = data {
+            apply(&mut config, &serde_json::from_str(&data)?);
+        }
+        clean(&mut config);
+        if config != original {
+            query("UPDATE lti_tool_configurations c SET title=v.title,description=v.description,domain=v.domain,
+                target_link_uri=v.target_link_uri,oidc_initiation_url=v.oidc_initiation_url,custom_fields=v.custom_fields,
+                scopes=v.scopes,redirect_uris=v.redirect_uris,public_jwk=v.public_jwk,privacy_level=v.privacy_level,
+                launch_settings=v.launch_settings,placements=v.placements,updated_at=now()
+                FROM jsonb_populate_record(NULL::lti_tool_configurations,$1::text::jsonb) v WHERE c.id=$2")
+                .bind(config.to_string()).bind(id).execute(&mut *db).await?;
+        }
+        if let Some(overlay) = overlay_id {
+            query("INSERT INTO lti_overlay_versions(account_id,lti_overlay_id,created_by_id,diff,created_at,updated_at,root_account_id,caused_by_reset)
+                SELECT account_id,id,updated_by_id,(SELECT jsonb_agg(jsonb_build_array('-',key,value) ORDER BY key)
+                    FROM jsonb_each(data)),now(),now(),root_account_id,true FROM lti_overlays WHERE id=$1")
+                .bind(overlay).execute(&mut *db).await?;
+            query("UPDATE lti_overlays SET data='{}',updated_at=now() WHERE id=$1")
+                .bind(overlay)
+                .execute(&mut *db)
+                .await?;
+        }
+    }
+    Ok(())
+}

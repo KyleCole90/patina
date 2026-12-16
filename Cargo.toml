@@ -6,6 +6,7 @@ members = [
     "crates/db",
     "crates/flags",
     "crates/jobs",
+    "crates/migrate",
     "crates/policy",
     "crates/serializers",
     "crates/server",

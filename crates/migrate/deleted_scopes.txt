@@ -1,0 +1,16 @@
+url:GET|/api/v1/accounts/:account_id/app_center/apps/:app_id/reviews
+url:GET|/api/v1/accounts/:account_id/app_center/apps/:app_id/reviews/self
+url:POST|/api/v1/accounts/:account_id/app_center/apps/:app_id/reviews/self
+url:GET|/api/v1/accounts/:account_id/outcome_groups/:id/available_outcomes
+url:POST|/api/v1/accounts/:account_id/outcome_groups/:id/batch
+url:GET|/api/v1/courses/:course_id/app_center/apps/:app_id/reviews
+url:GET|/api/v1/courses/:course_id/app_center/apps/:app_id/reviews/self
+url:POST|/api/v1/courses/:course_id/app_center/apps/:app_id/reviews/self
+url:GET|/api/v1/courses/:course_id/outcome_groups/:id/available_outcomes
+url:POST|/api/v1/courses/:course_id/outcome_groups/:id/batch
+url:GET|/api/v1/global/outcome_groups/:id/available_outcomes
+url:POST|/api/v1/global/outcome_groups/:id/batch
+url:DELETE|/api/v1/groups/:group_id/followers/self
+url:PUT|/api/v1/groups/:group_id/followers/self
+url:DELETE|/api/v1/users/:user_id/followers/self
+url:PUT|/api/v1/users/:user_id/followers/self
