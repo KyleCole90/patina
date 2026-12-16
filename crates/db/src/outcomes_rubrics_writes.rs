@@ -87,6 +87,11 @@ pub async fn upsert_outcome_proficiency(
 
     for (idx, r) in ratings.iter().enumerate() {
         if let Some(ex) = existing_ratings.get(idx) {
+            if ex.description == r.description && ex.points == r.points && ex.mastery == r.mastery
+                && ex.color == r.color && ex.workflow_state == "active"
+            {
+                continue;
+            }
             sqlx::query(
                 "UPDATE outcome_proficiency_ratings \
                  SET description = $2, points = $3, mastery = $4, color = $5, \

@@ -7,18 +7,14 @@
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_db::outcomes_rubrics_rows::{self as db, OutcomeProficiencyRatingRow};
-use canvas_db::outcomes_rubrics_writes::{self as writes, RatingInput};
-use canvas_jobs::queue::Strand;
-use canvas_jobs::ruby::{
-    PerformableMethod, RubyJob, RubyOptions, enqueue as enqueue_ruby_job, shard_id_from_default,
-};
+use canvas_db::outcomes_rubrics_rows::OutcomeProficiencyRatingRow;
+use canvas_db::outcomes_rubrics_writes::RatingInput;
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    ContextObj, Outcome, Perm, ScopeKind, json_number_f64, load_context,
+    Outcome, Perm, ScopeKind, json_number_f64, load_context,
     resolved_outcome_proficiency, scope_for_context, unauthorized,
 };
 use crate::AppState;
@@ -125,13 +121,6 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
         return Ok(unauthorized(&call));
     }
 
-    let root_id = ctx.root_account_id(call.ctx.domain_root_account.id);
-    let (ct, cid) = ctx.context_pair().expect("only called for a Course or an Account");
-    let pool = call.ctx.app.db.default_pool();
-
-    let mastery_scales_on = perm
-        .account_feature_enabled(root_id, "account_level_mastery_scales")
-        .await?;
     let raw_ratings = match call.params.value("ratings") {
         Some(Param::List(items)) => items,
         None | Some(Param::Null) => {
@@ -254,60 +243,6 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
         return Ok(unprocessable(&call, errors));
     }
 
-    let previous = match db::find_outcome_proficiency(pool, ct, cid, false).await? {
-        Some(prof) => db::proficiency_ratings(pool, prof.id).await?,
-        None => vec![],
-    };
-    // Rating after_commit runs on update only. Newly inserted and removed
-    // ratings affect the scale but do not enqueue student recalculation.
-    let score_changed = previous
-        .iter()
-        .zip(&inputs)
-        .any(|(a, b)| a.points != b.points || a.mastery != b.mastery);
-    let changed = score_changed
-        || previous.len() != inputs.len()
-        || previous
-            .iter()
-            .zip(&inputs)
-            .any(|(a, b)| a.description != b.description || a.color != b.color);
-    let rollup = score_changed
-        && matches!(ctx, ContextObj::Course(_))
-        && perm.site_admin_feature_enabled("outcomes_rollup_propagation").await?;
-    if !changed {
-        return Ok(call.json(ratings_json(&previous)));
-    }
-    let now = call.ctx.clock.now_naive();
-    let (prof, final_ratings) =
-        writes::upsert_outcome_proficiency(pool, ct, cid, root_id, &inputs, now).await?;
-
-    if rollup {
-        super::callbacks::enqueue_course_rollups(pool, cid, now)
-            .await
-            .map_err(Fallback::after_write)?;
-    }
-    if mastery_scales_on && call.ctx.app.test_mode {
-        super::callbacks::update_mastery_scales(&call, &perm, (ct, cid), now)
-            .await
-            .map_err(Fallback::after_write)?;
-    } else if mastery_scales_on {
-        let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
-        let prof_gid = default_shard * 10_000_000_000_000 + prof.id;
-        let shard_id = shard_id_from_default(default_shard);
-        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
-            "OutcomeProficiency",
-            prof.id,
-            "update_associated_rubrics",
-        ));
-        let opts = RubyOptions {
-            strand: Strand::One(format!("update_rubrics_from_mastery_scales_{prof_gid}")),
-            shard_id,
-            ..RubyOptions::default()
-        };
-        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
-        enqueue_ruby_job(&mut conn, &job, &opts, now)
-            .await
-            .map_err(Fallback::after_write)?;
-    }
-
-    Ok(call.json(ratings_json(&final_ratings)))
+    let saved = super::callbacks::save_proficiency(&call, &perm, &ctx, &inputs).await?;
+    Ok(call.json(ratings_json(&saved.ratings)))
 }

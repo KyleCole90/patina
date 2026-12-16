@@ -327,3 +327,117 @@ pub async fn enqueue_student_rollups(
     }
     Ok(())
 }
+
+/// OutcomeProficiency#replace_ratings, including both after-commit callbacks.
+pub async fn save_proficiency(
+    call: &Call,
+    perm: &Perm<'_>,
+    ctx: &super::common::ContextObj,
+    inputs: &[canvas_db::outcomes_rubrics_writes::RatingInput],
+) -> Result<super::common::ResolvedProficiency, Fallback> {
+    use super::common::{ContextObj, ResolvedProficiency};
+    use canvas_db::{outcomes_rubrics_rows as db, outcomes_rubrics_writes as writes};
+    use canvas_jobs::queue::Strand;
+
+    let root_id = ctx.root_account_id(call.ctx.domain_root_account.id);
+    let (ct, cid) = ctx.context_pair().expect("only called for a Course or an Account");
+    let pool = call.ctx.app.db.default_pool();
+
+    let mastery_scales_on = perm
+        .account_feature_enabled(root_id, "account_level_mastery_scales")
+        .await?;
+    let prior = db::find_outcome_proficiency(pool, ct, cid, false).await?;
+    let previous = match &prior {
+        Some(prof) => db::proficiency_ratings(pool, prof.id).await?,
+        None => vec![],
+    };
+    // Rating after_commit runs on update only. Newly inserted and removed
+    // ratings affect the scale but do not enqueue student recalculation.
+    let score_changed = previous
+        .iter()
+        .zip(inputs)
+        .any(|(a, b)| a.points != b.points || a.mastery != b.mastery);
+    let changed = prior.as_ref().is_none_or(|p| p.workflow_state != "active")
+        || score_changed
+        || previous.len() != inputs.len()
+        || previous
+            .iter()
+            .zip(inputs)
+            .any(|(a, b)| a.description != b.description || a.color != b.color);
+    let rollup = score_changed
+        && matches!(ctx, ContextObj::Course(_))
+        && perm.site_admin_feature_enabled("outcomes_rollup_propagation").await?;
+    if !changed && let Some(row) = prior {
+        return Ok(ResolvedProficiency { row, ratings: previous });
+    }
+    let now = call.ctx.clock.now_naive();
+    let (prof, final_ratings) =
+        writes::upsert_outcome_proficiency(pool, ct, cid, root_id, inputs, now).await?;
+
+    if rollup {
+        enqueue_course_rollups(pool, cid, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if mastery_scales_on && call.ctx.app.test_mode {
+        update_mastery_scales(call, perm, (ct, cid), now)
+            .await
+            .map_err(Fallback::after_write)?;
+    } else if mastery_scales_on {
+        let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+        let prof_gid = default_shard * 10_000_000_000_000 + prof.id;
+        let shard_id = shard_id_from_default(default_shard);
+        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
+            "OutcomeProficiency",
+            prof.id,
+            "update_associated_rubrics",
+        ));
+        let opts = RubyOptions {
+            strand: Strand::One(format!("update_rubrics_from_mastery_scales_{prof_gid}")),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        enqueue_ruby_job(&mut conn, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+
+    Ok(ResolvedProficiency { row: prof, ratings: final_ratings })
+}
+
+async fn update_mastery_scales(
+    call: &Call,
+    perm: &Perm<'_>,
+    scope: (&str, i64),
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use super::common::{ContextObj, resolved_outcome_proficiency};
+    use canvas_db::outcomes_rubrics_rows as db;
+    let pool = call.ctx.app.db.default_pool();
+    let rubrics = wdb::updateable_rubrics(pool, None, Some(scope)).await.map_err(db_err)?;
+    for rubric in &rubrics {
+        let ctx = match (rubric.context_type.as_deref(), rubric.context_id) {
+            (Some("Course"), Some(id)) => db::find_course(pool, id).await.map_err(db_err)?.map(ContextObj::Course),
+            (Some("Account"), Some(id)) => db::find_account(pool, id)
+                .await
+                .map_err(db_err)?
+                .map(ContextObj::Account),
+            _ => None,
+        };
+        let Some(ctx) = ctx else { continue };
+        let Some(scale) = resolved_outcome_proficiency(call, perm, &ctx)
+            .await
+            .map_err(Fallback::after_write)?
+        else {
+            continue;
+        };
+        let mut ids = super::rubrics_writes::IdGen::new(rubric.id);
+        update_criteria(pool, rubric, now, |criterion| {
+            apply_mastery_scale(criterion, &scale, &mut ids);
+        })
+        .await
+        .map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
