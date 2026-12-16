@@ -366,11 +366,9 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let domain_root = call.ctx.domain_root_account.id;
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    super::api_items::load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
 
-    let (mut gscope, cw_scope) = match &mrows.assignment_rows {
-        Some(ar) => ar.policy_scopes(target_user, domain_root),
-        None => (GroupScope::default(), Default::default()),
-    };
+    let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
     if let Some(u) = target_user {
         gscope.users.push(UserId(u));
     }
@@ -381,7 +379,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let mut ser_perm = ModPerm::load(
         &call,
         gscope,
-        mrows.assignment_rows.as_ref().map(|_| &cw_scope),
+        (mrows.assignment_rows.is_some() || !cw_scope.discussion_topics.is_empty()).then_some(&cw_scope),
         &page_mod_ids,
         &[],
     )
@@ -403,7 +401,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let origin = call.origin.clone();
 
     let out: Result<Vec<Value>, Fallback> = ser_perm
-        .ask(|p| {
+        .project(&call, |p| {
             let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
                 p,
                 rows: &ar.base,
@@ -533,11 +531,9 @@ async fn show_action(
     let domain_root = call.ctx.domain_root_account.id;
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    super::api_items::load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
 
-    let (mut gscope, cw_scope) = match &mrows.assignment_rows {
-        Some(ar) => ar.policy_scopes(target_user, domain_root),
-        None => (GroupScope::default(), Default::default()),
-    };
+    let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
     if let Some(u) = target_user {
         gscope.users.push(UserId(u));
     }
@@ -548,7 +544,7 @@ async fn show_action(
     let mut ser_perm = ModPerm::load(
         &call,
         gscope,
-        mrows.assignment_rows.as_ref().map(|_| &cw_scope),
+        (mrows.assignment_rows.is_some() || !cw_scope.discussion_topics.is_empty()).then_some(&cw_scope),
         &[cm.id],
         &[],
     )
@@ -570,7 +566,7 @@ async fn show_action(
     let origin = call.origin.clone();
 
     let obj: Result<Map<String, Value>, Fallback> = ser_perm
-        .ask(|p| {
+        .project(&call, |p| {
             let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
                 p,
                 rows: &ar.base,

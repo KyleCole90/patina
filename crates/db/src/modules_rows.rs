@@ -536,7 +536,7 @@ pub struct AttachmentMeta {
     /// The `thumb` thumbnail (`has_one :thumbnail`) and a `media_objects` row.
     pub thumb_id: Option<i64>,
     pub thumb_uuid: Option<String>,
-    pub has_media_object: bool,
+    pub media_id: Option<String>,
     /// The folder and its ancestors: `[{locked, lock_at, unlock_at, workflow_state}]`.
     pub folder_chain_json: Option<String>,
     pub tag_module_states: Vec<String>,
@@ -635,7 +635,6 @@ pub struct ExternalToolMeta {
 pub struct EstimatedDurationRow {
     pub id: i64,
     pub duration_secs: Option<i64>,
-    pub has_ym: bool,
     pub content_tag_id: Option<i64>,
     pub assignment_id: Option<i64>,
     pub attachment_id: Option<i64>,
@@ -1798,9 +1797,9 @@ pub async fn wiki_pages_meta(
                 ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'WikiPage' AND t.content_id = wp.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
-                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites, E' \n\r\t'), '') NOT IN ('', '--- []')
                              OR (COALESCE(cm.require_sequential_progress, false)
-                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []')) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                                 AND COALESCE(btrim(cm.completion_requirements, E' \n\r\t'), '') NOT IN ('', '--- []')) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'WikiPage' AND t.content_id = wp.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
                 ARRAY(SELECT COALESCE(t.context_module_id, 0) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
@@ -1893,8 +1892,8 @@ pub async fn attachments_meta(
                  WHERE th.parent_id = attachments.id AND th.thumbnail = 'thumb' ORDER BY th.id LIMIT 1) AS thumb_id,
                 (SELECT th.uuid FROM public.thumbnails th
                  WHERE th.parent_id = attachments.id AND th.thumbnail = 'thumb' ORDER BY th.id LIMIT 1) AS thumb_uuid,
-                EXISTS (SELECT 1 FROM public.media_objects mo WHERE mo.attachment_id = attachments.id)
-                  AS has_media_object,
+                (SELECT mo.media_id FROM public.media_objects mo WHERE mo.attachment_id = attachments.id
+                 ORDER BY mo.id LIMIT 1) AS media_id,
                 (WITH RECURSIVE ch AS (
                    SELECT f.id, f.parent_folder_id, f.locked, f.lock_at, f.unlock_at, f.workflow_state, 0 AS depth
                    FROM public.folders f WHERE f.id = attachments.folder_id
@@ -1910,9 +1909,9 @@ pub async fn attachments_meta(
                 ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'Attachment' AND t.content_id = attachments.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
-                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites, E' \n\r\t'), '') NOT IN ('', '--- []')
                              OR (COALESCE(cm.require_sequential_progress, false)
-                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []'))
+                                 AND COALESCE(btrim(cm.completion_requirements, E' \n\r\t'), '') NOT IN ('', '--- []'))
                       FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'Attachment' AND t.content_id = attachments.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
@@ -1962,9 +1961,9 @@ pub async fn quizzes_meta(
                 ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
-                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites, E' \n\r\t'), '') NOT IN ('', '--- []')
                              OR (COALESCE(cm.require_sequential_progress, false)
-                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []'))
+                                 AND COALESCE(btrim(cm.completion_requirements, E' \n\r\t'), '') NOT IN ('', '--- []'))
                       FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
@@ -2003,9 +2002,9 @@ pub async fn discussions_meta(
                 ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'DiscussionTopic' AND t.content_id = discussion_topics.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
-                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites, E' \n\r\t'), '') NOT IN ('', '--- []')
                              OR (COALESCE(cm.require_sequential_progress, false)
-                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []'))
+                                 AND COALESCE(btrim(cm.completion_requirements, E' \n\r\t'), '') NOT IN ('', '--- []'))
                       FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
                        WHERE t.content_type = 'DiscussionTopic' AND t.content_id = discussion_topics.id AND t.tag_type = 'context_module'
                          AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
@@ -2180,7 +2179,6 @@ pub async fn estimated_durations_batch(
                 (EXTRACT(EPOCH FROM duration)
                  - EXTRACT(YEAR FROM duration) * 648
                  + EXTRACT(MONTH FROM duration) * 37746)::bigint AS duration_secs,
-                false AS has_ym,
                 content_tag_id, assignment_id, attachment_id, quiz_id, wiki_page_id, discussion_topic_id
          FROM public.estimated_durations
          WHERE content_tag_id = ANY($1)

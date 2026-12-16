@@ -186,6 +186,9 @@ pub async fn page_course_id(
 
 impl From<Unported> for Fallback {
     fn from(error: Unported) -> Fallback {
+        if error == Unported::KALTURA_CONFIG {
+            return Fallback::raised("NoMethodError", "undefined method '[]' for nil".into());
+        }
         if error == Unported::JWT_KEY {
             return Fallback::raised("RuntimeError", crate::security_yml::assignment_key_error().into());
         }

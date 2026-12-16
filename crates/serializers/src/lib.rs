@@ -37,6 +37,8 @@ pub mod user;
 pub struct Unported(pub &'static str);
 
 impl Unported {
+    /// CanvasKaltura::ClientV3.new indexes the configuration even when nil.
+    pub const KALTURA_CONFIG: Self = Self("nil Kaltura configuration");
     pub const JWT_KEY: Self = Self("assignment secure_params signing key");
 }
 

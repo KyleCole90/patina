@@ -25,6 +25,89 @@ use super::{ModPerm, Outcome, accept_language, bad_request_msg, check_english, c
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
 
+/// Content can occur in several modules. Rails stops checking at the
+/// first accessible tag and uses the first module when all are locked.
+pub(super) async fn load_content_locks(
+    call: &Call,
+    need: &ModuleNeed,
+    rows: &mut ModuleRows,
+    perm: &mut ModPerm<'_>,
+) -> Result<(), Fallback> {
+    if !need.include_content_details {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if rows.attachments.values().any(|a| a.thumb_id.is_none() && a.media_id.is_some()) {
+        if let Some(config) = crate::routes::files::kaltura_config(pool).await? {
+            for (&id, a) in &rows.attachments {
+                if let Some(media) = &a.media_id {
+                    rows.media_thumbnails.insert(id, config.thumbnail_url(media, 140, 100, "ffffff", 2)?);
+                }
+            }
+        }
+    }
+    let viewer = need.viewer.map(UserId);
+    if perm.ask(|p| p.grants(&p.facts.courses[&CourseId(need.course_id)], viewer, "read_as_admin")).await? {
+        return Ok(());
+    }
+    rows.viewer_observer = Some(match need.viewer {
+        Some(id) => canvas_db::enrollments_store::user_has_been_observer(pool, need.course_id, id).await?,
+        None => false,
+    });
+    if let (Some(uid), Some(ar)) = (need.viewer, &mut rows.assignment_rows) {
+        let mut locks = HashMap::new();
+        for a in ar.assignments.values().filter(|a| a.could_be_locked) {
+            if ar.modulable_tags(a).is_some_and(|tags| tags.iter().any(|tag| {
+                ar.context_modules.get(&tag.context_module_id).is_some_and(|cm| {
+                    cm.require_sequential_progress == Some(true)
+                        || cm.prerequisites.as_deref().is_some_and(|p| !p.trim().is_empty() && p.trim() != "--- []")
+                })
+            })) {
+                locks.extend(super::progression::assignment_gated_locks(&call.ctx, need.course_id, uid, ar, a.id).await?);
+            }
+        }
+        ar.module_tag_locks = Some(locks);
+    }
+
+    let mut items = Vec::new();
+    let mut add = |kind, id, gated: &[bool]| {
+        if gated.len() > 1 || gated.contains(&true) {
+            items.push((kind, id));
+        }
+    };
+    for (&id, a) in &rows.attachments {
+        if a.could_be_locked == Some(true) {
+            add("Attachment", id, &a.tag_module_gated);
+        }
+    }
+    for (&id, w) in &rows.wiki_pages {
+        if w.could_be_locked == Some(true) {
+            add("WikiPage", id, &w.tag_module_gated);
+        }
+    }
+    for (&id, q) in &rows.quizzes {
+        add("Quizzes::Quiz", id, &q.tag_module_gated);
+    }
+    for (&id, d) in &rows.discussions {
+        if d.assignment_id.is_none() {
+            add("DiscussionTopic", id, &d.tag_module_gated);
+        }
+    }
+    let facts = canvas_policy::module_lock::load_module_locks(pool, &items, viewer.as_slice()).await?;
+    for (kind, id) in items {
+        let lock = match need.viewer {
+            Some(uid) => super::progression::item_locked(&call.ctx, &facts, kind, id, uid, false).await?,
+            // Anonymous viewers cannot create a progression.
+            None => perm.ask(|p| match p.item_locked_by_module(&facts, kind, id, None, false) {
+                canvas_policy::module_lock::ModuleLockOutcome::Locked(info) => Some(info),
+                _ => None,
+            }).await?,
+        };
+        rows.content_locks.insert((kind, id), lock);
+    }
+    Ok(())
+}
+
 pub(crate) async fn item_sequence(
     State(app): State<AppState>,
     Path(course): Path<String>,
@@ -347,30 +430,8 @@ async fn index_action(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
-    // Contentless tag locks read the progression evaluated above for the student.
-    if let (Some(sid), true, Some(_)) = (student, inc_details, prog.as_ref()) {
-        if target_user == Some(sid) {
-            mrows.viewer_observer =
-                Some(canvas_db::enrollments_store::user_has_been_observer(pool, course.id, sid).await?);
-        }
-    }
-    // `ContextModule#available_for?` for this module's tags, from the evaluated progression,
-    // so assignment locks in a gated module don't need Rails.
-    if let (Some(ar), Some(p)) = (mrows.assignment_rows.as_mut(), prog.as_ref()) {
-        let mut locks = HashMap::new();
-        for t in ar.module_tags.values().flatten() {
-            if t.context_module_id == cm.id {
-                let seq_locked = cm.require_sequential_progress == Some(true)
-                    && t.position.zip(p.current_position).is_some_and(|(tp, cp)| cp < tp);
-                locks.insert(t.id, p.workflow_state == "locked" || seq_locked);
-            }
-        }
-        ar.module_tag_locks = Some(locks);
-    }
-    let (mut gscope, cw_scope) = match &mrows.assignment_rows {
-        Some(ar) => ar.policy_scopes(target_user, domain_root),
-        None => (GroupScope::default(), Default::default()),
-    };
+    load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
+    let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
     if let Some(u) = target_user {
         gscope.users.push(UserId(u));
     }
@@ -378,7 +439,7 @@ async fn index_action(
     let mut ser_perm = ModPerm::load(
         &call,
         gscope,
-        mrows.assignment_rows.as_ref().map(|_| &cw_scope),
+        (mrows.assignment_rows.is_some() || !cw_scope.discussion_topics.is_empty()).then_some(&cw_scope),
         &[cm.id],
         &page_tag_ids,
     )
@@ -419,7 +480,7 @@ async fn index_action(
     };
 
     let out: Result<Vec<Value>, Fallback> = ser_perm
-        .ask(|p| {
+        .project(&call, |p| {
             let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
                 p,
                 rows: &ar.base,
@@ -616,17 +677,8 @@ async fn show_action(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
-    // Contentless tag locks read the progression evaluated above for the student.
-    if let (Some(sid), true, Some(_)) = (student, inc_details, prog.as_ref()) {
-        if target_user == Some(sid) {
-            mrows.viewer_observer =
-                Some(canvas_db::enrollments_store::user_has_been_observer(pool, course.id, sid).await?);
-        }
-    }
-    let (mut gscope, cw_scope) = match &mrows.assignment_rows {
-        Some(ar) => ar.policy_scopes(target_user, domain_root),
-        None => (GroupScope::default(), Default::default()),
-    };
+    load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
+    let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
     if let Some(u) = target_user {
         gscope.users.push(UserId(u));
     }
@@ -634,7 +686,7 @@ async fn show_action(
     let mut ser_perm = ModPerm::load(
         &call,
         gscope,
-        mrows.assignment_rows.as_ref().map(|_| &cw_scope),
+        (mrows.assignment_rows.is_some() || !cw_scope.discussion_topics.is_empty()).then_some(&cw_scope),
         &[cm.id],
         &[tag.id],
     )
@@ -646,7 +698,7 @@ async fn show_action(
     let origin = call.origin.clone();
 
     let obj: Result<Map<String, Value>, Fallback> = ser_perm
-        .ask(|p| {
+        .project(&call, |p| {
             let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
                 p,
                 rows: &ar.base,

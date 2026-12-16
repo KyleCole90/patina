@@ -149,10 +149,10 @@ pub struct ModuleRows {
     pub assignment_ids_with_subs: HashSet<i64>,
     pub quiz_ids_with_subs: HashSet<i64>,
     pub discussion_ids_with_entries: HashSet<i64>,
-    /// `content_tag_id` -> `(secs, has_ym)`
-    pub tag_durations: HashMap<i64, (i64, bool)>,
+    /// Durations in seconds, including the database projection of calendar units.
+    pub tag_durations: HashMap<i64, i64>,
     /// Content-level durations keyed by `(content_type, content_id)`.
-    pub content_durations: HashMap<(&'static str, i64), (i64, bool)>,
+    pub content_durations: HashMap<(&'static str, i64), i64>,
     /// DA-filtered visible IDs when `filter_da` was requested.
     pub da_filtered: bool,
     pub da_has_selective_release: bool,
@@ -165,14 +165,34 @@ pub struct ModuleRows {
     /// `HostUrl.default_host`, for local-storage thumbnail URLs in `content_details`;
     /// `None` leaves files with thumbnails unported.
     pub thumbnail_host: Option<String>,
+    pub media_thumbnails: HashMap<i64, String>,
     pub attachment_rows: Option<AttachmentRows>,
     /// Progressions for `viewer` across loaded modules (used by `locked_for?`).
     pub viewer_progressions: HashMap<i64, ProgressionRow>,
     /// `Course#user_has_been_observer?(viewer)`; `None` leaves gated contentless tags unported.
     pub viewer_observer: Option<bool>,
+    /// The first locking module, or an accessible tag, after evaluating progressions.
+    pub content_locks: HashMap<(&'static str, i64), Option<canvas_policy::module_lock::LockedModuleInfo>>,
 }
 
 impl ModuleRows {
+    pub fn policy_scopes(
+        &self,
+        viewer: Option<i64>,
+        domain_root: i64,
+    ) -> (
+        canvas_policy::enrollment_facts::GroupScope,
+        canvas_policy::coursework_facts::CourseworkScope,
+    ) {
+        let (groups, mut coursework) = self.assignment_rows.as_ref()
+            .map(|rows| rows.policy_scopes(viewer, domain_root))
+            .unwrap_or_default();
+        coursework.discussion_topics.extend(self.discussions.values()
+            .filter(|d| d.assignment_id.is_none() && (d.has_active_overrides || d.root_topic_id.is_some()))
+            .map(|d| d.id));
+        (groups, coursework)
+    }
+
     pub async fn load(
         pool: &canvas_db::PgPool,
         need: &ModuleNeed,
@@ -286,24 +306,24 @@ impl ModuleRows {
             for d in durs {
                 let Some(secs) = d.duration_secs else { continue };
                 if let Some(tid) = d.content_tag_id {
-                    r.tag_durations.insert(tid, (secs, d.has_ym));
+                    r.tag_durations.insert(tid, secs);
                 }
                 if let Some(id) = d.assignment_id {
-                    r.content_durations.insert(("Assignment", id), (secs, d.has_ym));
+                    r.content_durations.insert(("Assignment", id), secs);
                 }
                 if let Some(id) = d.attachment_id {
-                    r.content_durations.insert(("Attachment", id), (secs, d.has_ym));
+                    r.content_durations.insert(("Attachment", id), secs);
                 }
                 if let Some(id) = d.wiki_page_id {
-                    r.content_durations.insert(("WikiPage", id), (secs, d.has_ym));
+                    r.content_durations.insert(("WikiPage", id), secs);
                 }
                 if let Some(id) = d.discussion_topic_id {
                     r.content_durations
-                        .insert(("DiscussionTopic", id), (secs, d.has_ym));
+                        .insert(("DiscussionTopic", id), secs);
                 }
                 if let Some(id) = d.quiz_id {
                     r.content_durations
-                        .insert(("Quizzes::Quiz", id), (secs, d.has_ym));
+                        .insert(("Quizzes::Quiz", id), secs);
                 }
             }
         }
@@ -355,7 +375,8 @@ impl ModuleRows {
                     .iter()
                     .copied()
                     .chain(r.discussions.values().filter_map(|d| d.assignment_id))
-                    .chain(r.quizzes.values().filter_map(|q| q.assignment_id)),
+                    .chain(r.quizzes.values().filter_map(|q| q.assignment_id))
+                    .chain(r.wiki_pages.values().filter_map(|p| p.assignment_id)),
             );
             if !detail_asg_ids.is_empty() {
                 let aneed = AssignmentNeed {
@@ -386,7 +407,7 @@ impl ModuleRows {
         Ok(r)
     }
 
-    pub fn estimated_duration_secs(&self, tag: &ContentTagRow) -> Result<Option<i64>, Unported> {
+    pub fn estimated_duration_secs(&self, tag: &ContentTagRow) -> Option<i64> {
         let ct = tag.content_type_str();
         let content_dur = match ct {
             "Attachment" | "Assignment" | "WikiPage" | "Quizzes::Quiz" | "DiscussionTopic" => {
@@ -395,12 +416,7 @@ impl ModuleRows {
             }
             _ => None,
         };
-        let dur = content_dur.or_else(|| self.tag_durations.get(&tag.id).copied());
-        match dur {
-            None => Ok(None),
-            Some((_, true)) => Err(Unported("estimated_duration year/month interval")),
-            Some((secs, false)) => Ok(Some(secs)),
-        }
+        content_dur.or_else(|| self.tag_durations.get(&tag.id).copied())
     }
 }
 
@@ -557,7 +573,7 @@ impl<'a> ModuleView<'a> {
         if inc_durations && args.can_have_estimated_time {
             let mut sum: i64 = 0;
             for t in &tags {
-                if let Some(s) = self.rows.estimated_duration_secs(t)? {
+                if let Some(s) = self.rows.estimated_duration_secs(t) {
                     sum += s;
                 }
             }
@@ -687,10 +703,10 @@ impl<'a> ModuleView<'a> {
                 .wiki_pages
                 .get(&cid)
                 .ok_or(Unported("wiki_page not loaded"))?;
-            if wp.lookup_slug.is_some() && wp.lookup_slug != wp.url {
-                return Err(Unported("wiki_page permanent_page_links lookup").into());
-            }
-            let url = wp.url.as_deref().unwrap_or("");
+            let url = match wp.lookup_slug.as_deref() {
+                Some(slug) if self.p.feature_enabled(self.p.site_admin(), "permanent_page_links") => slug,
+                _ => wp.url.as_deref().unwrap_or(""),
+            };
             wiki_url_opt = Some(url);
             h.insert("page_url".into(), Value::String(url.to_string()));
             h.insert("publish_at".into(), time(wp.publish_at));
@@ -818,7 +834,7 @@ impl<'a> ModuleView<'a> {
         if args.can_have_estimated_time
             && args.includes.iter().any(|s| s == "estimated_durations")
         {
-            let dur = match self.rows.estimated_duration_secs(tag)? {
+            let dur = match self.rows.estimated_duration_secs(tag) {
                 Some(s) if s != 0 => Value::String(format_iso8601_duration(s)),
                 _ => Value::Null,
             };
@@ -827,7 +843,9 @@ impl<'a> ModuleView<'a> {
 
         // mastery_paths
         if args.includes.iter().any(|s| s == "mastery_paths") {
-            return Err(Unported("module_item_json mastery_paths").into());
+            // Only index passes conditional_release_rules. It projects
+            // those separately. Show calls rules_for(nil, nil, nil).
+            h.insert("mastery_paths".into(), Value::Null);
         }
 
         Ok(h)
@@ -852,6 +870,8 @@ impl<'a> ModuleView<'a> {
         for_admin: bool,
         progression: Option<&ProgressionRow>,
     ) -> Json {
+        let evaluated = tag.content_type.as_deref().zip(tag.content_id)
+            .and_then(|key| self.rows.content_locks.get(&key));
         // `locked_by_module_item?` for content tagged in modules: `Some(false)` when a tag is
         // known open, `Some(true)` when every tag is known locked and the first tag is in
         // `cm`, `None` when Rails' progressions are needed.
@@ -861,6 +881,9 @@ impl<'a> ModuleView<'a> {
                              mod_ids: &[i64],
                              positions: &[Option<i32>]|
          -> Option<bool> {
+            if let Some(lock) = evaluated {
+                return Some(lock.is_some());
+            }
             if states.is_empty() {
                 return Some(false);
             }
@@ -897,14 +920,27 @@ impl<'a> ModuleView<'a> {
             unlock_at: None,
             lock_at: None,
             can_view: None,
-            context_module: Some(crate::locked_for::ContextModuleLock {
-                id: cm.id,
-                name: cm.name.clone(),
-                context_type: cm.context_type.clone(),
-                context_id: cm.context_id,
-                workflow_state: cm.workflow_state.clone(),
-                unlock_at: cm.unlock_at,
+            context_module: Some(match evaluated.and_then(Option::as_ref) {
+                Some(m) => ContextModuleLock {
+                    id: m.id, name: m.name.clone(), context_type: m.context_type.clone(),
+                    context_id: m.context_id, workflow_state: m.workflow_state.clone(), unlock_at: m.unlock_at,
+                },
+                None => ContextModuleLock {
+                    id: cm.id, name: cm.name.clone(), context_type: cm.context_type.clone(),
+                    context_id: cm.context_id, workflow_state: cm.workflow_state.clone(), unlock_at: cm.unlock_at,
+                },
             }),
+            manually_locked: None,
+            missing_permission: None,
+        };
+        let paced = self.p.facts.courses.get(&CourseId(cm.context_id))
+            .is_some_and(|c| c.settings.truthy("enable_course_paces"));
+        let date_lock = |asset_string, unlock_at, lock_at, can_view| LockInfo {
+            asset_string,
+            unlock_at,
+            lock_at,
+            can_view,
+            context_module: None,
             manually_locked: None,
             missing_permission: None,
         };
@@ -968,8 +1004,10 @@ impl<'a> ModuleView<'a> {
                     // `authenticated_thumbnail_url` -> `Attachment#thumbnail_url`: nil without a
                     // `thumb` thumbnail or a media object (not inst-fs hosted in this setup).
                     // `Thumbnail#cached_s3_url` on local storage: `local_storage_path`.
-                    let thumb = match (att.thumb_id, att.has_media_object, self.rows.thumbnail_host.as_deref()) {
-                        (None, false, _) => Value::Null,
+                    let thumb = match (att.thumb_id, att.media_id.as_ref(), self.rows.thumbnail_host.as_deref()) {
+                        (None, None, _) => Value::Null,
+                        (None, Some(_), _) => Value::String(self.rows.media_thumbnails.get(&cid)
+                            .ok_or(Unported::KALTURA_CONFIG)?.clone()),
                         (Some(tid), _, Some(host)) => {
                             let root = cm.root_account_id.unwrap_or(self.domain_root);
                             let mut url = format!("http://{host}/images/thumbnails/show/{tid}");
@@ -1007,9 +1045,7 @@ impl<'a> ModuleView<'a> {
                             Some(false) => None,
                             Some(true) => {
                                 let mut li = module_lock(asset.clone());
-                                if cm.unlock_at.is_some_and(|u| u > self.now) {
-                                    li.unlock_at = cm.unlock_at;
-                                }
+                                li.unlock_at = li.context_module.as_ref().and_then(|m| m.unlock_at).filter(|u| *u > self.now);
                                 Some(li)
                             }
                         }
@@ -1038,9 +1074,6 @@ impl<'a> ModuleView<'a> {
                 // content_details reads the page's attributes, even for a graded page.
                 // The assignment participates only in the non-admin lock check.
                 let admin = self.cm_can(cm.id, "read_as_admin");
-                if (wp.assignment_id.is_some() || wp.only_visible_to_overrides) && !admin {
-                    return Err(Unported("content_details wiki_page overrides/graded"));
-                }
                 if let Some(u) = wp.unlock_at {
                     details.insert("unlock_at".into(), time(Some(u)));
                 }
@@ -1048,19 +1081,24 @@ impl<'a> ModuleView<'a> {
                     details.insert("lock_at".into(), time(Some(l)));
                 }
                 if !for_admin {
+                    let (asset, unlock, lock) = match wp.assignment_id {
+                        Some(id) if !admin => {
+                            let (_, unlock, lock) = self.overridden_assignment_dates(id)?;
+                            (format!("assignment_{id}"), unlock, lock)
+                        }
+                        _ => (format!("wiki_page_{cid}"), wp.unlock_at, wp.lock_at),
+                    };
                     let lock_info = if admin {
                         None
-                    } else if wp.unlock_at.is_some_and(|u| u > self.now)
-                        || wp.lock_at.is_some_and(|l| l < self.now)
+                    } else if !paced && unlock.is_some_and(|u| u > self.now) {
+                        Some(date_lock(asset, unlock, None, None))
+                    } else if wp.could_be_locked == Some(true)
+                        && module_status(&wp.tag_module_states, &wp.tag_module_unlocks, &wp.tag_module_gated, &wp.tag_module_ids, &wp.tag_positions)
+                            .ok_or(Unported("content_details wiki_page locked_for non-admin"))?
                     {
-                        return Err(Unported("content_details wiki_page locked_for non-admin"));
-                    } else if wp.could_be_locked == Some(true) {
-                        // `locked_by_module_item?`
-                        match module_status(&wp.tag_module_states, &wp.tag_module_unlocks, &wp.tag_module_gated, &wp.tag_module_ids, &wp.tag_positions) {
-                            None => return Err(Unported("content_details wiki_page locked_for non-admin")),
-                            Some(true) => Some(module_lock(format!("wiki_page_{cid}"))),
-                            Some(false) => None,
-                        }
+                        Some(module_lock(format!("wiki_page_{cid}")))
+                    } else if !paced && lock.is_some_and(|l| l < self.now) {
+                        Some(date_lock(asset, None, lock, None))
                     } else {
                         None
                     };
@@ -1085,21 +1123,6 @@ impl<'a> ModuleView<'a> {
                     .ok_or(Unported("quiz not loaded"))?;
                 let q_admin = self.cm_can(cm.id, "read_as_admin");
                 let q_status = module_status(&q.tag_module_states, &q.tag_module_unlocks, &q.tag_module_gated, &q.tag_module_ids, &q.tag_positions);
-                if !q_admin {
-                    // Non-admins: overrides, manual unlocks, and assignment or module
-                    // locks change `overridden_for` / `locked_for?`; only the plain case is ported.
-                    // With overrides the assignment's dates are the quiz's overridden dates.
-                    let a_locks = !q.has_active_overrides
-                        && (q.assignment_unlock_at.is_some_and(|u| u > self.now)
-                            || q.assignment_lock_at.is_some_and(|l| l < self.now));
-                    if (q.has_active_overrides && q.assignment_id.is_none())
-                        || q_status.is_none()
-                        || q.assignment_has_module_tags
-                        || (a_locks && !q.unlock_at.is_some_and(|u| u > self.now) && !q.lock_at.is_some_and(|l| l <= self.now))
-                    {
-                        return Err(Unported("content_details for quiz non-admin"));
-                    }
-                }
                 // `item.overridden_for(user)`: a graded quiz's overrides are its assignment's.
                 let (q_due, q_unlock, q_lock) = match (q.has_active_overrides, q.assignment_id) {
                     (true, Some(aid)) => self.overridden_assignment_dates(aid)?,
@@ -1124,7 +1147,7 @@ impl<'a> ModuleView<'a> {
                     let manually_unlocked = self.viewer.is_some_and(|v| q.manually_unlocked_user_ids.contains(&v));
                     let lock_info = if manually_unlocked {
                         None
-                    } else if q_unlock.is_some_and(|u| u > self.now) {
+                    } else if !paced && q_unlock.is_some_and(|u| u > self.now) {
                         Some(LockInfo {
                             asset_string: q_asset,
                             unlock_at: q_unlock,
@@ -1134,7 +1157,7 @@ impl<'a> ModuleView<'a> {
                             manually_locked: None,
                             missing_permission: None,
                         })
-                    } else if q_lock.is_some_and(|l| l <= self.now) {
+                    } else if !paced && q_lock.is_some_and(|l| l <= self.now) {
                         Some(LockInfo {
                             asset_string: q_asset,
                             unlock_at: None,
@@ -1144,8 +1167,13 @@ impl<'a> ModuleView<'a> {
                             manually_locked: None,
                             missing_permission: None,
                         })
-                    } else if !q_admin && q_status == Some(true) {
-                        // `locked_by_assignment?` reaches the same quiz module lock.
+                    } else if !q_admin && let Some(id) = q.assignment_id
+                        && let Some(av) = &self.assignment_view
+                        && let Some(a) = av.rows.assignments.get(&id)
+                        && let Some(lock) = av.assignment_lock_info(a)?
+                    {
+                        Some(lock)
+                    } else if !q_admin && q_status.ok_or(Unported("content_details for quiz non-admin"))? {
                         Some(module_lock(q_asset))
                     } else if !course.is_public
                         && !self.p.grants(course, self.viewer.map(UserId), "participate_as_student")
@@ -1185,27 +1213,26 @@ impl<'a> ModuleView<'a> {
                     self.assignment_content_details(aid, cm, "topic", for_admin, &mut details)?;
                 } else {
                     // Ungraded: `item` is the topic itself.
-                    if dt.has_active_overrides || dt.root_topic_id.is_some() {
-                        return Err(Unported("content_details for ungraded discussion"));
-                    }
-                    let unlock = dt.unlock_at.or(dt.delayed_post_at);
+                    let (unlock, lock) = self.p.facts.coursework.discussion_topics.get(&cid)
+                        .map(|topic| self.p.topic_overridden_dates(topic, self.me()))
+                        .unwrap_or((dt.unlock_at.or(dt.delayed_post_at), dt.lock_at));
                     if dt.locked == Some(true) {
                         details.insert("locked".into(), Value::Bool(true));
                     }
                     if let Some(u) = unlock {
                         details.insert("unlock_at".into(), time(Some(u)));
                     }
-                    if let Some(l) = dt.lock_at {
+                    if let Some(l) = lock {
                         details.insert("lock_at".into(), time(Some(l)));
                     }
                     if !for_admin {
                         // `DiscussionTopic#low_level_locked_for?(check_policies: true)`
                         let lock_info = if self.cm_can(cm.id, "read_as_admin") {
                             None
-                        } else if unlock.is_some_and(|u| u > self.now)
-                            || dt.lock_at.is_some_and(|l| l < self.now)
-                        {
-                            return Err(Unported("content_details for ungraded discussion"));
+                        } else if !paced && unlock.is_some_and(|u| u > self.now) {
+                            Some(date_lock(format!("discussion_topic_{cid}"), unlock, None, None))
+                        } else if !paced && lock.is_some_and(|l| l < self.now) {
+                            Some(date_lock(format!("discussion_topic_{cid}"), None, lock, Some(true)))
                         } else {
                             let topic_lock = LockInfo {
                                 asset_string: format!("discussion_topic_{cid}"),
@@ -1220,7 +1247,19 @@ impl<'a> ModuleView<'a> {
                                 None => return Err(Unported("content_details for ungraded discussion")),
                                 Some(true) => Some(module_lock(format!("discussion_topic_{cid}"))),
                                 Some(false) if dt.locked == Some(true) => Some(topic_lock),
-                                Some(false) => None,
+                                Some(false) => dt.root_topic_id
+                                    .and_then(|id| self.p.facts.coursework.discussion_topics.get(&id))
+                                    .and_then(|root| {
+                                        let (unlock, lock) = self.p.topic_overridden_dates(root, self.me());
+                                        let asset = format!("discussion_topic_{}", root.id);
+                                        if !paced && unlock.is_some_and(|u| u > self.now) {
+                                            Some(date_lock(asset, unlock, None, None))
+                                        } else if !paced && lock.is_some_and(|l| l < self.now) {
+                                            Some(date_lock(asset, None, lock, Some(true)))
+                                        } else {
+                                            root.locked.then(|| date_lock(asset, None, None, Some(true)))
+                                        }
+                                    }),
                             }
                         };
                         locked_json(
@@ -1261,21 +1300,9 @@ impl<'a> ModuleView<'a> {
             .assignment_view
             .as_ref()
             .ok_or(Unported("assignment_view not provided"))?;
-        if !av.rows.assignments.contains_key(&cid) {
-            return Err(Unported("assignment not loaded"));
-        }
-        let aj = av.assignment_json(&crate::assignment::AssignmentArgs {
-            assignment: cid,
-            include_discussion_topic: false,
-            override_dates: true,
-            ..Default::default()
-        })?;
-        let parse_t = |k: &str| {
-            aj.get(k)
-                .and_then(|v| v.as_str())
-                .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
-        };
-        Ok((parse_t("due_at"), parse_t("unlock_at"), parse_t("lock_at")))
+        let assignment = av.rows.assignments.get(&cid).ok_or(Unported("assignment not loaded"))?;
+        let (unlock, lock, due) = av.overridden_dates_for(assignment, self.viewer);
+        Ok((due, unlock, lock))
     }
 
     fn assignment_content_details(
@@ -1295,27 +1322,7 @@ impl<'a> ModuleView<'a> {
             .assignments
             .get(&cid)
             .ok_or(Unported("assignment not loaded"))?;
-        let has_overrides = av
-            .rows
-            .overrides
-            .iter()
-            .any(|o| o.assignment_id == Some(cid) && o.workflow_state == "active");
-        let (due_at, unlock_at, lock_at) = if !has_overrides {
-            (a.due_at, a.unlock_at, a.lock_at)
-        } else {
-            let aj = av.assignment_json(&crate::assignment::AssignmentArgs {
-                assignment: cid,
-                include_discussion_topic: false,
-                override_dates: true,
-                ..Default::default()
-            })?;
-            let parse_t = |k: &str| {
-                aj.get(k)
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
-            };
-            (parse_t("due_at"), parse_t("unlock_at"), parse_t("lock_at"))
-        };
+        let (unlock_at, lock_at, due_at) = av.overridden_dates_for(a, self.viewer);
         if let Some(d) = due_at {
             details.insert("due_at".into(), time(Some(d)));
         }
@@ -1605,19 +1612,4 @@ pub fn course_read_as_admin(p: &Policy<'_>, course_id: i64, viewer: Option<i64>)
         viewer.map(UserId),
         "read_as_admin",
     )
-}
-
-/// `locked_by_module_item?` is false for sure: no live module tags, or one tag whose module
-/// is deleted or active, already unlocked, and not gated by prerequisites or sequential
-/// progress. `false` means the answer needs progressions (or the lock hash).
-fn module_tags_leave_unlocked(
-    states: &[String],
-    unlocks: &[Option<chrono::NaiveDateTime>],
-    gated: &[bool],
-    now: chrono::NaiveDateTime,
-) -> bool {
-    states.is_empty()
-        || states.iter().zip(unlocks).zip(gated).any(|((st, u), g)| {
-            st == "deleted" || (st == "active" && !u.is_some_and(|u| u > now) && !g)
-        })
 }

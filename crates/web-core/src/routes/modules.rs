@@ -195,6 +195,12 @@ impl<'a> ModPerm<'a> {
         })
     }
 
+    /// Module item lock_explanation is formatted in the request's Time.zone.
+    pub async fn project<T>(&mut self, call: &Call, mut render: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
+        self.ask(|p| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || render(p))).await
+    }
+
     pub async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
         let (facts, now) = (&self.facts, self.now);
         Ok(self
