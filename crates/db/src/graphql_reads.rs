@@ -553,7 +553,7 @@ pub async fn student_submission(pool: &PgPool, id: i64) -> Result<Option<Student
                 s.points_deducted::float8 AS points_deducted, s.graded_anonymously, s.extra_attempts, s.workflow_state,
                 s.custom_grade_status_id, cgs.name AS custom_status_name, s.late_policy_status,
                 s.media_comment_id, s.attachment_id, s.attachment_ids, s.proxy_submitter_id,
-                s.resource_link_lookup_uuid, s.sticker, s.submission_type, s.submitted_at,
+                s.resource_link_lookup_uuid::text AS resource_link_lookup_uuid, s.sticker, s.submission_type, s.submitted_at,
                 s.turnitin_data, s.url, s.posted_at, s.posted_comments_at, s.excused,
                 s.grade_matches_current_submission, s.cached_due_date, s.cached_quiz_lti,
                 s.seconds_late_override, s.grader_id,

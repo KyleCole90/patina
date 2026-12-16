@@ -4810,7 +4810,7 @@ pub async fn recent_feedback_rows(
              a.grading_type,
              a.points_possible,
              a.submission_types,
-             a.settings AS assignment_settings,
+             a.settings::text AS assignment_settings,
              s.course_id,
              c.account_id AS course_account_id,
              c.name AS course_name,
