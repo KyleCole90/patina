@@ -1659,6 +1659,7 @@ pub fn is_xhr(headers: &axum::http::HeaderMap) -> bool {
 fn authorization_format(parts: &Parts) -> Option<&'static str> {
     use crate::api::format::{Format, negotiate};
     let path = match parts.uri.path().rsplit('/').next()?.rsplit_once('.') {
+        Some((_, ext)) if super::page_suffix(parts.uri.path()).is_some() => Format::Other(ext),
         Some((_, ext @ ("json" | "pdf" | "html" | "zip" | "js" | "txt"))) => Format::Other(ext),
         _ => Format::None,
     };

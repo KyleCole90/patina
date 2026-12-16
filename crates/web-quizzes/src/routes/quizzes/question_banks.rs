@@ -1180,7 +1180,7 @@ async fn bank_show_html_inner(
     raw_bank_id: String,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_ctx_id)?;
-    let raw_bank_id = crate::api::format::html_id(&raw_bank_id, "question_banks#show non-html format suffix")?.to_string();
+    let raw_bank_id = crate::api::format::split(&raw_bank_id)?.0.to_string();
     let ctx_id = bank_context_id(&req, kind, &raw_ctx_id).await?.ok_or_else(|| {
         Fallback::not_found_at(crate::page::error_pages::ErrorAt {
             legacy_math: true,
@@ -1383,6 +1383,7 @@ async fn bank_show_html_inner(
 
     let bookmarked = qdb::user_has_bookmarked_bank(pool, bank.id, me).await?;
     if !can_read_ctx && !bookmarked {
+        crate::page::html_denial(&req)?;
         let wrap: Box<dyn FnOnce(Page) -> Page + Send> = match (course_ctx, acct_ctx) {
             (Some(c), _) => Box::new(move |p| c.page(Page { legacy_math: true, env, ..p })),
             (None, Some(a)) => Box::new(move |p| a.page(Page { legacy_math: true, env, ..p })),
@@ -1410,6 +1411,22 @@ async fn bank_show_html_inner(
                 aq.question_data = Some(yaml);
             }
         }
+    }
+    if crate::page::missing_html_view(&req) {
+        // The action assigns @page_title before the implicit render.
+        let title = bank.title.clone();
+        let layout = move |mut page: Page| {
+            page.legacy_math = true;
+            page.title = title;
+            match (course_ctx, acct_ctx) {
+                (Some(ctx), _) => ctx.page(page),
+                (_, Some(ctx)) => ctx.page(page),
+                _ => unreachable!("bank context loaded above"),
+            }
+        };
+        let nf = page::error_pages::NotFound { layout: Some(Box::new(layout)), env, active_tab: None };
+        super::math::save(pool, math_changes, qdb::MathTarget::Bank(bank.id), req.ctx.clock.now_naive()).await;
+        return page::error_pages::render_not_acceptable(&mut { req }, Some(&shell), &headers, nf).await;
     }
     let total_pages = if all_aqs.is_empty() {
         1

@@ -722,7 +722,7 @@ pub async fn context_group_show_html(
     let context_type = if req.uri().path().starts_with("/courses/") { "Course" } else { "Account" };
     let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
     let routed = crate::api::format::segment(&context_id)
-        .and_then(|_| crate::api::format::html_id(&id, "groups#show non-html format suffix"))
+        .and_then(|_| crate::api::format::split(&id).map(|(id, _)| id))
         .map(str::to_string);
     page::serve(app, req, move |req| async move {
         let id = routed?;
@@ -777,7 +777,10 @@ async fn group_show_page(
     path_context: Option<&'static str>,
 ) -> Result<Response, Fallback> {
     let course_path = path_context == Some("Course");
-    let raw_id = crate::api::format::html_id(&raw_id, "groups#show non-html format suffix")?.to_string();
+    let raw_id = crate::api::format::split(&raw_id)?.0.to_string();
+    if req.ctx.login.is_none() && page::page_suffix(&req.path).is_some() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     // `find_group` takes a deleted group too: `head :unauthorized` for a
     // non-collaborative one, else a notice and its context's page
     if req.ctx.login.is_some()
@@ -801,6 +804,23 @@ async fn group_show_page(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
+    match page::page_suffix(&req.path) {
+        Some("json") => {
+            let xhr = page::error_pages::is_xhr(&headers);
+            let origin = req.base_url();
+            let call = crate::api::Call {
+                ctx: req.ctx,
+                params: req.params,
+                enc: crate::api::Encoding::from_headers(&headers),
+                origin,
+            };
+            let out = super::groups::show_action(call, gid.to_string(), req.accept_language, req.test_host).await;
+            let res = crate::routes::courses::non_api_json(out)?;
+            return Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res));
+        }
+        Some("html") | None => {}
+        Some(_) => return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Group", gid, None))),
+    }
     // `if params[:join]` / `if params[:leave]`: nil and false are falsy
     let truthy = |k: &str| {
         req.params.value(k).is_some_and(|v| !matches!(v, crate::api::Param::Null | crate::api::Param::Bool(false)))

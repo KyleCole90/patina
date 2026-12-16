@@ -252,7 +252,7 @@ pub async fn show(
     api::serve(app, req, move |call| show_action(call, group_id, lang, host)).await
 }
 
-async fn show_action(call: Call, raw_id: String, lang: Option<String>, host: Option<String>) -> Outcome {
+pub(super) async fn show_action(call: Call, raw_id: String, lang: Option<String>, host: Option<String>) -> Outcome {
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }

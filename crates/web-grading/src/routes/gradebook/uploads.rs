@@ -30,9 +30,10 @@ pub async fn show_by_id(
     req: Request,
 ) -> Response {
     // `new.html` is `gradebook_uploads#new`, which Rails routes first
-    if let Err(f) = crate::api::format::html_id(&id, "gradebook_uploads#show non-html format suffix") {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, f.0).await;
+    match crate::api::format::split(&id) {
+        Ok(("new", _)) => return super::pages::gradebook_uploads_new(State(app), Path(course_id), req).await,
+        Ok(_) => {}
+        Err(_) => return crate::api::format::no_route(&app, req).await,
     }
     show(State(app), Path(course_id), req).await
 }
@@ -87,6 +88,9 @@ async fn handle_show(
     let Some(progress) = db::find_progress(pool, upload.progress_id).await? else {
         return Err(Fallback::nil_method("id"));
     };
+    if crate::page::missing_html_view(&req) {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
+    }
     render_show(&req, &shell, ctx, &progress, referer.as_deref()).await
 }
 

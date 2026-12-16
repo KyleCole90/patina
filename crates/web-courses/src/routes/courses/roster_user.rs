@@ -554,6 +554,10 @@ pub(super) async fn page(
         }
     }
 
+    if let Some(res) = crate::page::missing_stream(&req, &shell, cid) {
+        return Ok(res);
+    }
+
     // `log_asset_access(@membership, "roster", "roster")`
     let membership_type = cdb::first_course_enrollment_type(pool, cid, me).await?;
     let _ = cdb::log_course_asset_access(

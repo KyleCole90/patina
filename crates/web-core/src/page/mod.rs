@@ -87,7 +87,7 @@ impl Req {
             user_agent: h("user-agent"),
             test_host: h("x-canvas-test-host").filter(|_| test),
             cdn_host: h("x-canvas-test-cdn-host").filter(|_| test),
-            html_format: format_of(parts) != Format::Other,
+            html_format: page_suffix(parts.uri.path()).map_or_else(|| format_of(parts) != Format::Other, |f| f == "html"),
             ctx,
         }
     }
@@ -523,7 +523,7 @@ fn before_actions(parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Re
     // a JSON or JS request to a page action renders something else, except
     // where the action has no `respond_to`
     let format = format_of(parts);
-    if any_format || answers_json_itself(parts.uri.path()) {
+    if any_format || page_suffix(parts.uri.path()).is_some() || answers_json_itself(parts.uri.path()) {
         return Ok(());
     }
     if parts.uri.path().ends_with(".json")

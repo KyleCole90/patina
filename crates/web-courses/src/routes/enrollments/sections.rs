@@ -1991,7 +1991,7 @@ pub async fn web_show_html(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let raw_id = crate::api::format::html_id(&raw_id, "sections#show non-html format suffix")?.to_string();
+    let raw_id = crate::api::format::split(&raw_id)?.0.to_string();
 
     let mut req = req;
     req.ctx.localized = true;
@@ -2079,6 +2079,9 @@ pub async fn web_show_html(
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     }
 
+    if matches!(crate::page::page_suffix(&req.path), Some(f) if f != "html") {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
+    }
     let (active_cnt, completed_cnt, pending_cnt, student_cnt) =
         store::section_show_enrollment_counts(pool, section.id).await?;
 

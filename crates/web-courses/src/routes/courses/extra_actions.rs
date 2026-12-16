@@ -1352,12 +1352,15 @@ async fn roster_user_page(
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let raw_id = crate::api::format::html_id(&raw_id, "roster_user non-html format suffix")?.to_string();
+    let raw_id = crate::api::format::split(&raw_id)?.0.to_string();
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
     if req.ctx.login.is_none() {
+        if crate::page::page_suffix(&req.path).is_some() {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
         // Public course access does not confer read_roster.
         let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
         return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie);
@@ -1367,6 +1370,7 @@ async fn roster_user_page(
     // `@domain_root_account` and the course's own root only where Rails does.
     let ctx = CourseShell::load_any_root(&req, &shell, cid, super::roster_user::RIGHTS).await?;
     if !ctx.can("read_roster") {
+        crate::page::html_denial(&req)?;
         // `authorized_action(@context, @current_user, :read_roster)`, before any `js_env`
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,

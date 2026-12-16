@@ -1759,6 +1759,9 @@ async fn handle_gradebook_uploads_new(
         }
     }
 
+    if crate::page::missing_html_view(&req) {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
+    }
     let l = shell.locale.as_str();
     let course_name = ctx.course.name.as_deref().unwrap_or("");
     let upload_gb = crate::i18n::t_inferred(l, "Upload Gradebook", &[]);

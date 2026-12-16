@@ -659,7 +659,7 @@ async fn course_rubrics_page(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     let rubric_id_opt = match rubric_id_opt {
-        Some(r) => Some(crate::api::format::html_id(&r, "rubrics#show non-html format suffix")?.to_string()),
+        Some(r) => Some(crate::api::format::split(&r)?.0.to_string()),
         None => None,
     };
     let course_id = course_param(&req, &raw_course).await?;
@@ -733,21 +733,24 @@ async fn course_rubrics_page(
         insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
     }
 
-    if !enhanced {
-        let rubric = if let Some(rid) = rubric_id_num {
-            let Some(rubric) = db::find_bookmarked_rubric(pool, "Course", course_id, rid).await? else {
-                let page = ctx.page(Page {
-                    env,
-                    context_in_env: true,
-                    active_tab: Some("rubrics".into()),
-                    ..Page::default()
-                });
-                return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
-            };
-            Some(rubric)
-        } else {
-            None
+    let rubric = if let Some(rid) = rubric_id_num {
+        let Some(rubric) = db::find_bookmarked_rubric(pool, "Course", course_id, rid).await? else {
+            let page = ctx.page(Page {
+                env,
+                context_in_env: true,
+                active_tab: Some("rubrics".into()),
+                ..Page::default()
+            });
+            return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
         };
+        Some(rubric)
+    } else {
+        None
+    };
+    if crate::page::missing_html_view(&req) {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("rubrics"))));
+    }
+    if !enhanced {
         let legacy = build_legacy_rubrics_page(
             &req,
             pool,
@@ -806,7 +809,7 @@ async fn account_rubrics_page(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_account)?;
     let rubric_id_opt = match rubric_id_opt {
-        Some(r) => Some(crate::api::format::html_id(&r, "rubrics#show non-html format suffix")?.to_string()),
+        Some(r) => Some(crate::api::format::split(&r)?.0.to_string()),
         None => None,
     };
     // `require_user` redirects to the login page before `require_context` looks the id up
@@ -878,21 +881,24 @@ async fn account_rubrics_page(
         insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
     }
 
-    if !enhanced {
-        let rubric = if let Some(rid) = rubric_id_num {
-            let Some(rubric) = db::find_bookmarked_rubric(pool, "Account", account_id, rid).await? else {
-                let page = ctx.page(Page {
-                    env,
-                    context_in_env: true,
-                    active_tab: Some("rubrics".into()),
-                    ..Page::default()
-                });
-                return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
-            };
-            Some(rubric)
-        } else {
-            None
+    let rubric = if let Some(rid) = rubric_id_num {
+        let Some(rubric) = db::find_bookmarked_rubric(pool, "Account", account_id, rid).await? else {
+            let page = ctx.page(Page {
+                env,
+                context_in_env: true,
+                active_tab: Some("rubrics".into()),
+                ..Page::default()
+            });
+            return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
         };
+        Some(rubric)
+    } else {
+        None
+    };
+    if crate::page::missing_html_view(&req) {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Account", account_id, Some("rubrics"))));
+    }
+    if !enhanced {
         let legacy = build_legacy_rubrics_page(
             &req,
             pool,
@@ -976,7 +982,7 @@ async fn user_rubrics_page(
     crate::api::format::segment(&raw_user)?;
     let rubric_id_opt = show.as_ref().map(|(id, _)| id);
     let rubric_id_opt = match rubric_id_opt {
-        Some(r) => Some(crate::api::format::html_id(&r, "rubrics#show non-html format suffix")?.to_string()),
+        Some(r) => Some(crate::api::format::split(&r)?.0.to_string()),
         None => None,
     };
     let is_show = rubric_id_opt.is_some();
@@ -989,6 +995,7 @@ async fn user_rubrics_page(
     };
     // `User` `:manage` is granted to the user alone
     if target_uid != shell.user.id {
+        crate::page::html_denial(&req)?;
         // `js_env` names the partner context only when the viewer can
         // `:read` or `:read_as_admin` the user.
         let current = viewer_reads_user(&req, shell.user.id, target_uid).await?.then(|| {
@@ -1122,6 +1129,9 @@ async fn user_rubrics_page(
                 Some("rubrics"),
             )));
         };
+        if crate::page::missing_html_view(&req) {
+            return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("User", target_uid, Some("rubrics"))));
+        }
         // `app/views/rubrics/show.html.erb:39` calls `@context.root_account.feature_enabled?(:instui_nav)`,
         // which raises `ActionView::Template::Error` (`NoMethodError: undefined method 'root_account' for an instance of User`).
         let rid_str = rubric_id_opt.as_deref().unwrap_or("");
@@ -2847,7 +2857,7 @@ async fn course_user_outcome_results_page(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let raw_user = crate::api::format::html_id(&raw_user, "outcomes#user_outcome_results non-html format suffix")?;
+    let raw_user = crate::api::format::split(&raw_user)?.0;
     let course_id = course_param(&req, &raw_course).await?;
     // `@context.users.find(user_id)`
     let user_id = crate::api::find::find_id(raw_user)?;
@@ -3042,5 +3052,8 @@ async fn course_user_outcome_results_page(
         right_side: Some(right_side),
         ..Page::default()
     });
+    if let Some(res) = crate::page::missing_stream(&req, &shell, course_id) {
+        return Ok(res);
+    }
     page::render(&req, &shell, page_spec).await
 }

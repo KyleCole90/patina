@@ -384,6 +384,16 @@ fn head_assets(
 }
 
 pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response, Fallback> {
+    // Rails looks up an HTML template for JS, without the HTML layout.
+    // Quiz lookup runs in a before_action. Its rescued 404 uses the full
+    // application layout even for a JS request.
+    let quiz_rescue = page.force_html_format && page.active_tab.as_deref() == Some("quizzes");
+    if super::page_suffix(&req.path) == Some("js") && !quiz_rescue {
+        let mut res = axum::response::Html(page.content).into_response();
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        return Ok(res);
+    }
     // the bare layout is the borderless one inside `<body class="bare-layout">`
     let bare = page.bare;
     page.borderless_lti |= bare;

@@ -24,6 +24,9 @@ where
     let cookie = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     page::serve(app, req, move |r| async move {
         if r.ctx.login.is_none() {
+            if page::page_suffix(&r.path).is_some() {
+                return Err(Fallback::LOGIN_REQUIRED);
+            }
             return redirect_to_login(&r, cookie.as_deref());
         }
         handler(r).await
