@@ -267,6 +267,10 @@ pub(super) fn parse_pace_params(
         Err(e) => return Ok(Err(e)),
     };
 
+    Ok(Ok(pace_attributes(cp, allow_item_id, parse_start_date)?))
+}
+
+fn pace_attributes(cp: &Param, allow_item_id: bool, parse_start_date: bool) -> Result<ParsedPaceParams, Fallback> {
     let permitted_scalar = |k: &str| cp.get(k).filter(|v| !matches!(v, Param::List(_) | Param::Hash(_)));
     let course_id = match permitted_scalar("course_id") {
         Some(v) => Some(parse_i64_param(Some(v))?),
@@ -395,7 +399,7 @@ pub(super) fn parse_pace_params(
         }
     };
 
-    Ok(Ok(ParsedPaceParams {
+    Ok(ParsedPaceParams {
         course_id,
         course_section_id,
         user_id,
@@ -408,7 +412,61 @@ pub(super) fn parse_pace_params(
         assignments_weighting,
         items,
         start_date_override,
-    }))
+    })
+}
+
+async fn assignable_items(pool: &canvas_db::PgPool, items_in: &[ParsedItemParam]) -> Result<bool, Fallback> {
+    let tag_ids: Vec<i64> = items_in.iter().filter_map(|i| i.module_item_id).collect();
+    let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
+    let bundle = TagBundle::load(pool, tags).await?;
+    for it in items_in {
+        let valid = it.module_item_id.is_some_and(|mid| {
+            bundle
+                .tags
+                .get(&mid)
+                .is_some_and(|t| t.tag_type.as_deref() == Some("context_module"))
+                && bundle.assignment_ids.contains_key(&mid)
+        });
+        if !valid {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Course#bulk_assign_enrollment_paces receives the already permitted
+/// attributes. Enrollment owns the course and user even if both are in
+/// the payload. Invalid saves skip publication and continue the batch.
+pub async fn assign_enrollment_paces(
+    pool: &canvas_db::PgPool, enrollments: Vec<(i64, i64, i64)>, attributes: &Param, now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    if enrollments.is_empty() {
+        return Ok(());
+    }
+    let parsed = pace_attributes(attributes, false, false)?;
+    let items = parsed.items.unwrap_or_default();
+    if parsed.course_section_id.flatten().is_some() || !assignable_items(pool, &items).await? {
+        return Ok(());
+    }
+    let end_date = parsed.end_date.as_ref().map(|d| require_pg_date("end_date", d)).transpose()?;
+    for (course_id, user_id, root_account_id) in enrollments {
+        let input = PaceWriteInput {
+            course_id, root_account_id, user_id: Some(user_id), course_section_id: None,
+            workflow_state: "active".into(), end_date,
+            exclude_weekends: parsed.exclude_weekends.unwrap_or(Some(true)),
+            hard_end_dates: parsed.hard_end_dates.unwrap_or(Some(false)),
+            selected_days_to_skip: parsed.selected_days_to_skip.clone().unwrap_or_else(|| vec!["sat".into(), "sun".into()]),
+            assignments_weighting: None,
+            time_to_complete_calendar_days: parsed.time_to_complete_calendar_days,
+        };
+        let item_inputs: Vec<_> = items.iter().map(|item| PaceModuleItemWriteInput {
+            id: None, module_item_id: item.module_item_id.unwrap(), duration: item.duration,
+            root_account_id: item.root_account_id.unwrap_or(root_account_id),
+        }).collect();
+        let pace = db::create_course_pace(pool, &input, &item_inputs, now).await?;
+        enqueue_course_pace_publish(pool, pace.id, None, now, now).await?;
+    }
+    Ok(())
 }
 
 /// `POST /api/v1/courses/:course_id/course_pacing/compress_dates` (`course_paces#compress_dates`).
@@ -649,21 +707,8 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     }
 
     let items_in = parsed.items.unwrap_or_default();
-    let tag_ids: Vec<i64> = items_in.iter().filter_map(|i| i.module_item_id).collect();
-    let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
-    let bundle = TagBundle::load(pool, tags).await?;
-    for it in &items_in {
-        let valid = it.module_item_id.is_some_and(|mid| {
-            bundle
-                .tags
-                .get(&mid)
-                .is_some_and(|t| t.tag_type.as_deref() == Some("context_module"))
-                && bundle.assignment_ids.contains_key(&mid)
-        });
-        if !valid {
-            errs.push("Course pace module items module item is not assignable");
-            break;
-        }
+    if !assignable_items(pool, &items_in).await? {
+        errs.push("Course pace module items module item is not assignable");
     }
     if !errs.is_empty() {
         return Ok(call.error(ApiError::Json(

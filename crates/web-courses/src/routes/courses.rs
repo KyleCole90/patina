@@ -26,6 +26,7 @@ mod notebook;
 mod locks;
 mod translation;
 mod writes;
+pub use writes::{invite_uninvited_students, release_mastery_paths_inline, remove_pacing_overrides_inline};
 pub(crate) use self_enroll::generate_code as generate_self_enrollment_code;
 pub(crate) use writes::recalculate_course_enrollment_states_of;
 

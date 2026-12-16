@@ -259,11 +259,15 @@ pub struct Perm<'a> {
 
 impl<'a> Perm<'a> {
     pub async fn load(call: &'a Call, scope: &GroupScope) -> Result<Perm<'a>, Fallback> {
-        let app = &call.ctx.app;
+        Self::load_for_context(&call.ctx, scope).await
+    }
+
+    pub async fn load_for_context(ctx: &'a crate::ctx::Ctx, scope: &GroupScope) -> Result<Perm<'a>, Fallback> {
+        let app = &ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = crate::site_admin::id(&call.ctx).await?;
+        let site_admin = crate::site_admin::id(ctx).await?;
         let mut scope = scope.clone();
-        scope.accounts.extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+        scope.accounts.extend([AccountId(site_admin), AccountId(ctx.domain_root_account.id)]);
         Ok(Perm {
             facts: load_groups(pool, &scope).await?,
             flags: PolicyFlags::new(&app.flags),
@@ -271,10 +275,10 @@ impl<'a> Perm<'a> {
                 pool,
                 registry: &app.flags,
                 site_admin_id: Some(site_admin),
-                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                domain_root_account_id: Some(ctx.domain_root_account.id),
                 local: app.test_mode,
             },
-            now: call.ctx.clock.now_naive(),
+            now: ctx.clock.now_naive(),
         })
     }
 

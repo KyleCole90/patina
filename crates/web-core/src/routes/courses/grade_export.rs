@@ -121,6 +121,20 @@ pub async fn send_grades(
     } else {
         recompute_student_scores(true, pool, course.id, RecomputeFrom::Controller, clock.now_naive()).await?;
     }
+    send_recomputed_grades(env, clock, course, publisher, root, config, ids, wait).await
+}
+
+pub async fn send_recomputed_grades(
+    env: &Env<'_>,
+    clock: Clock,
+    course: &db::CourseFull,
+    publisher: i64,
+    root: i64,
+    config: &Settings,
+    ids: &[i64],
+    wait: bool,
+) -> Result<Option<Failure>, Fallback> {
+    let pool = env.pool;
     let endpoint = config.str("publish_endpoint").unwrap_or_default();
     let format = config.str("format_type").unwrap_or("instructure_csv");
     if endpoint.trim().is_empty() || format != "instructure_csv" {

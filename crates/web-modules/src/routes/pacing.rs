@@ -21,6 +21,7 @@ mod context_paces;
 mod index_page;
 mod presenter;
 mod writes;
+pub use writes::assign_enrollment_paces;
 pub(crate) use writes::mastery_path_dates;
 
 pub(crate) use writes::update_course_pace_module_items;

@@ -1791,7 +1791,7 @@ async fn run_course_update(
                     }
                     // `do_offer` runs before the course saves
                     // write-safety: invites only uninvited students; Rails' rerun finds none
-                    invite_uninvited_students(&call, course.id).await?;
+                    invite_uninvited_students(&call.ctx, course.id).await?;
                     fields.workflow_state = "available".to_string();
                     mixed_event_audit = Some("published");
                 }
@@ -4485,7 +4485,7 @@ fn order_by_assignment(changes: &mut Map<String, Value>, cm: &indexmap::IndexMap
 /// "Course Pacing" ADHOC override is destroyed (an already deleted one saves
 /// nothing but still touches its assignment), then the assignments'
 /// due dates are recomputed with grades.
-pub(crate) async fn remove_pacing_overrides_inline(
+pub async fn remove_pacing_overrides_inline(
     pool: &canvas_db::PgPool,
     course_id: i64,
     root_account_id: i64,
@@ -4520,7 +4520,7 @@ pub(crate) async fn remove_pacing_overrides_inline(
     crate::routes::assignments::slm::recompute(pool, &run, now).await
 }
 
-pub(super) async fn release_mastery_paths_inline(
+pub async fn release_mastery_paths_inline(
     pool: &canvas_db::PgPool, course: i64, root: i64, zone: &crate::routes::calendar::tz::CalTz, now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_db::assignment_versions as av;
@@ -5556,7 +5556,7 @@ async fn handle_course_event_only(
             if !matches!(course.workflow_state.as_str(), "created" | "claimed" | "completed") {
                 return render_event_halt(call, course.id, "offer", &course.workflow_state, api_req, headers_opt, accept_json);
             }
-            invite_uninvited_students(call, course.id).await?;
+            invite_uninvited_students(&call.ctx, course.id).await?;
             let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course.id, "available", now)
                 .await
@@ -5999,9 +5999,9 @@ fn json_to_yaml(v: &Value) -> YamlVal {
 /// `invite!` on each `creation_pending` enrollment. Each enrollment loads its
 /// course afresh, so its state is computed against the unpublished course.
 /// Future-dated invitations receive a singleton reminder at availability.
-async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fallback> {
+pub async fn invite_uninvited_students(ctx: &crate::ctx::Ctx, course_id: i64) -> Result<(), Fallback> {
     use canvas_db::enrollments_store as estore;
-    let pool = call.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     let ids = cdb::course_creation_pending_enrollment_ids(pool, course_id).await?;
     if ids.is_empty() {
         return Ok(());
@@ -6010,7 +6010,7 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
     let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await?;
-    let now = call.ctx.clock.now_naive();
+    let now = ctx.clock.now_naive();
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let settings = Settings::parse(course.settings.as_deref());
     let restricted = super::course_inherited_bool(&settings, &chain, "restrict_student_future_view", false)?;
@@ -6041,7 +6041,7 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
                 effective: &st.0,
                 re_send: false,
             };
-            broadcast.plan(&call.ctx, &save).await?;
+            broadcast.plan(ctx, &save).await?;
         }
         plans.push((e, st, broadcast, remind));
     }
@@ -6070,7 +6070,7 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
     }
     tx.commit().await?;
     for (id, broadcast) in sends {
-        broadcast.send(&call.ctx, id).await?;
+        broadcast.send(ctx, id).await?;
     }
     Ok(())
 }

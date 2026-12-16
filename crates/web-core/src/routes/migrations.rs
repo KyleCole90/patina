@@ -754,9 +754,28 @@ pub async fn queue_migration_core(
     pool: &canvas_db::PgPool,
     now: chrono::NaiveDateTime,
     cm: &mut ContentMigrationRow,
+    ms: Vec<(RubyValue, RubyValue)>,
+    plugin: Option<QueuePlugin>,
+    root_account_settings: Option<&str>,
+) -> Result<Result<(), String>, Fallback> {
+    queue_migration_attempt(pool, now, cm, ms, plugin, root_account_settings, None).await
+}
+
+/// A blocked ContentMigration retries with its original deadline and plugin.
+pub struct MigrationRetry {
+    pub count: i64,
+    pub expires_at: chrono::NaiveDateTime,
+    pub plugin: RubyValue,
+}
+
+pub async fn queue_migration_attempt(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    cm: &mut ContentMigrationRow,
     mut ms: Vec<(RubyValue, RubyValue)>,
     plugin: Option<QueuePlugin>,
     root_account_settings: Option<&str>,
+    retry: Option<MigrationRetry>,
 ) -> Result<Result<(), String>, Fallback> {
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
@@ -766,25 +785,25 @@ pub async fn queue_migration_core(
     let mut progress_row = None;
     if !skip_job_progress {
         cm.progress = Some(0.0);
-        progress_row = Some(
-            db::reset_or_create_progress(
-                pool,
-                "ContentMigration",
-                cm.id,
-                "content_migration",
-                cm.user_id,
-                "queued",
-                now,
-            )
-            .await?,
-        );
+        // A retry often finds the progress already reset. Rails save! leaves
+        // updated_at alone until the progress changes or gets a new job ID.
+        if retry.is_some() {
+            progress_row = db::find_progress_by_contexts(pool, "ContentMigration", &[cm.id]).await?
+                .remove(&cm.id)
+                .filter(|p| p.workflow_state == "queued" && p.completion == Some(0.0) && p.user_id == cm.user_id);
+        }
+        if progress_row.is_none() {
+            progress_row = Some(db::reset_or_create_progress(
+                pool, "ContentMigration", cm.id, "content_migration", cm.user_id, "queued", now,
+            ).await?);
+        }
     }
 
     let exp_hours: i64 = db::setting_value(pool, "content_migration_job_expiration_hours")
         .await?
         .and_then(|s| s.parse().ok())
         .unwrap_or(48);
-    let expires_at = now + TimeDelta::hours(exp_hours);
+    let expires_at = retry.as_ref().map_or_else(|| now + TimeDelta::hours(exp_hours), |r| r.expires_at);
 
     // Check `blocked_by_current_migration?`
     let mtype = cm.migration_type.as_deref().unwrap_or("");
@@ -796,6 +815,25 @@ pub async fn queue_migration_core(
                 .unwrap_or(4);
             let cutoff = now - TimeDelta::hours(block_hours);
             if db::has_blocking_migration(pool, ct, cm.context_id, cm.id, cutoff).await? {
+                if retry.as_ref().is_some_and(|r| r.count > 5) {
+                    db::insert_migration_issue_dedup(
+                        pool, cm.id, "error", "There was an unexpected error, please contact support.",
+                        Some("Blocked by running migration"), None, now,
+                    ).await?;
+                    if let Some(progress) = progress_row {
+                        db::fail_progress(pool, progress.id, now).await?;
+                    }
+                    let was_failed = cm.workflow_state == "failed";
+                    let context_type = ct.clone();
+                    *cm = db::update_content_migration(
+                        pool, cm.id, "failed", cm.migration_settings.as_deref(), cm.started_at,
+                        cm.finished_at.or(Some(now)), cm.source_course_id, cm.attachment_id, cm.progress, now,
+                    ).await?;
+                    if !was_failed {
+                        db::unblock_next_queued_migration(pool, &context_type, cm.context_id, now).await?;
+                    }
+                    return Ok(Ok(()));
+                }
                 cm.workflow_state = "queued".into();
                 let ms_yaml = encode_settings(ms);
                 *cm = db::update_content_migration(
@@ -819,8 +857,8 @@ pub async fn queue_migration_core(
                 let run_at = now + TimeDelta::minutes(delay_mins);
                 let job = RubyJob::PerformableMethod(
                     PerformableMethod::on_record("ContentMigration", cm.id, "queue_migration")
-                        .arg(RubyValue::Nil)
-                        .kwarg("retry_count", RubyValue::Int(1))
+                        .arg(retry.as_ref().map_or(RubyValue::Nil, |r| r.plugin.clone()))
+                        .kwarg("retry_count", RubyValue::Int(retry.as_ref().map_or(1, |r| r.count + 1)))
                         .kwarg("expires_at", ruby_jobs::naive_utc_to_time_with_zone(expires_at))
                         // `delay` inside the migration's own method
                         .sender(ruby_jobs::Sender::SelfObject),
@@ -877,7 +915,8 @@ pub async fn queue_migration_core(
         hash_set_str(&mut ms, "overwrite_quizzes", RubyValue::Bool(default_ow));
     }
     if mtype == "common_cartridge_importer" && hash_get(&ms, "prefer_existing_tools").is_none() {
-        hash_set_str(&mut ms, "prefer_existing_tools", RubyValue::Bool(true));
+        // reverse_merge! prepends the default to the serialized hash.
+        ms.insert(0, (RubyValue::Str("prefer_existing_tools".into()), RubyValue::Bool(true)));
     }
     // `check_quiz_id_prepender` (Course and Account respond_to?(:assessment_questions))
     if matches!(cm.context_type.as_deref(), Some("Course") | Some("Account")) {
