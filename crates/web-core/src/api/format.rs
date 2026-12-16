@@ -69,19 +69,6 @@ pub fn api_id(raw: &str) -> Result<&str, Fallback> {
     }
 }
 
-/// [`split`] for an action whose HTML answer is ported: the id for no suffix
-/// or `.html`, and `Fallback(other)` for any other format, which Rails
-/// answers per action (a 406, a 400, a `MissingTemplate` 500, JSON).
-/// A suffixed id that isn't numeric (`new.html`, `syllabus.html`) can name
-/// a sibling route Rails matches first, so it gets `Fallback(other)` too.
-pub fn html_id<'a>(raw: &'a str, other: &'static str) -> Result<&'a str, Fallback> {
-    match split(raw)? {
-        (id, Format::None) => Ok(id),
-        (id, Format::Html) if numeric(id) => Ok(id),
-        _ => Err(Fallback(other)),
-    }
-}
-
 /// A plain or `shard~local` numeric id: no static route segment (`new`,
 /// `syllabus`) looks like one, so a suffixed id that isn't numeric can name
 /// a sibling route Rails matches first.
@@ -424,11 +411,6 @@ mod tests {
         }
         assert_eq!(segment("12").unwrap(), "12");
         assert_eq!(segment("12.html").unwrap_err().0, Fallback::NO_ROUTE.0);
-        assert_eq!(html_id("12.html", "x").unwrap(), "12");
-        assert_eq!(html_id("12.xml", "x").unwrap_err().0, "x");
-        assert_eq!(html_id("12.x.y", "x").unwrap_err().0, Fallback::NO_ROUTE.0);
-        assert_eq!(html_id("new.html", "x").unwrap_err().0, "x");
-        assert_eq!(html_id("new", "x").unwrap(), "new");
         assert_eq!(mime_symbol("xml"), "xml");
         assert_eq!(mime_symbol("txt"), "text");
         assert_eq!(mime_symbol("foo"), "");

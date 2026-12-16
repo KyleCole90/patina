@@ -605,6 +605,7 @@ fn answers_json_itself(path: &str) -> bool {
         || matches!(segs.as_slice(), ["assignments"] | ["assignments", _])
         || matches!(segs.as_slice(), ["courses", id] if matches!(id.split_once('.'), Some((cid, "json" | "xml")) if cid.parse::<i64>().is_ok()))
         || matches!(segs.as_slice(), ["courses", _, "search" | "assignments"])
+        || matches!(segs.as_slice(), ["courses", _, "assignments", _, "edit"])
         || matches!(segs.as_slice(), ["courses" | "groups", _, "discussion_topics", id, rest @ ..]
             if !matches!(rest, ["insights" | "edit"]) && id.split('.').next().is_some_and(|s| s.parse::<i64>().is_ok()))
 }

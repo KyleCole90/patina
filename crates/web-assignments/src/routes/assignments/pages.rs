@@ -226,6 +226,11 @@ pub async fn show_assignment(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    match crate::api::format::split(&id) {
+        Ok(("new", _)) => return new_assignment(State(app), Path(course), req).await,
+        Ok(("syllabus", _)) => return syllabus(State(app), Path(course), req).await,
+        _ => {}
+    }
     let headers = req.headers().clone();
     page::serve(app, req, move |req| show_assignment_inner(req, course, id, headers, false)).await
 }
@@ -262,6 +267,14 @@ pub async fn edit_assignment(
     let headers = req.headers().clone();
     let (parts, body) = req.into_parts();
     let facts = crate::rescue::RequestFacts::new(&parts);
+    if !page::html_format(&parts) {
+        return page::serve(app, Request::from_parts(parts, body), move |req| async move {
+            if req.ctx.login.is_none() {
+                return Err(Fallback::LOGIN_REQUIRED);
+            }
+            edit_assignment_inner(req, course, id, headers, facts).await
+        }).await;
+    }
     let req = Request::from_parts(parts, body);
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         edit_assignment_inner(req, course, id, headers, facts)
@@ -1932,7 +1945,7 @@ async fn show_unsupported_format(
     xhr: bool,
 ) -> Result<Response, Fallback> {
     let course_id = parse_id(raw_course, "course_id")?;
-    let asg_id = parse_id(raw_asg, "assignment_id")?;
+    let asg_id = crate::api::find::plain_id(raw_asg)?.unwrap_or(crate::api::find::NO_ROW);
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = canvas_db::courses_rows::course_by_id(pool, course_id)
         .await?
@@ -1975,11 +1988,11 @@ async fn show_assignment_inner(
     } else {
         match crate::api::format::split(&raw_asg)? {
             // `new.xml` is `assignments#new`: Rails routes it before `#show`
-            (id, crate::api::format::Format::Other(ext)) if crate::api::format::numeric(id) => {
+            (id, crate::api::format::Format::Other(ext)) => {
                 let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
                 return show_unsupported_format(&req, &headers, &raw_course, id, crate::api::format::mime_symbol(ext), xhr).await;
             }
-            _ => crate::api::format::html_id(&raw_asg, "assignments#show suffix on a non-numeric id")?,
+            (id, _) => id,
         }
     };
     let course_id = parse_id(&raw_course, "course_id")?;
@@ -5025,6 +5038,7 @@ async fn new_assignment_inner(
 
     let tab = editor_tab(&req, &shell, &ctx).await?;
     if !ctx.can("manage_assignments_add") {
+        crate::page::html_denial(&req)?;
         // `rce_js_env` ran first
         let env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
         return crate::routes::discussions::pages::render_course_unauthorized(
@@ -5041,6 +5055,11 @@ async fn new_assignment_inner(
         .await;
     }
 
+    if crate::page::missing_html_view(&req) {
+        return crate::page::error_pages::render_missing_template_at(
+            &mut req, &headers, crate::page::error_pages::ErrorAt::new("Course", course_id, Some(tab)),
+        ).await;
+    }
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
@@ -5109,6 +5128,9 @@ async fn edit_assignment_inner(
     let tab = editor_tab(&req, &shell, &ctx).await?;
     let can_update = assignment_perm(&req, &shell, course_id, asg.id, "update").await?;
     if !can_update {
+        if !req.html_format {
+            return Err(Fallback::UNAUTHORIZED);
+        }
         // `rce_js_env` ran first
         let env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
         return crate::routes::discussions::pages::render_course_unauthorized(
@@ -5191,6 +5213,16 @@ async fn edit_assignment_inner(
         }
     }
 
+    if !req.html_format {
+        // The classic editor constructs the rubric environment before
+        // looking up the edit template.
+        root_outcome_group_json_for_course(
+            &req, course_id, course_env.name.as_deref(), course_env.root_account_id, ctx.can("manage_outcomes"),
+        ).await?;
+        return crate::page::error_pages::render_missing_template_at(
+            &mut req, &headers, crate::page::error_pages::ErrorAt::new("Course", course_id, Some(tab)),
+        ).await;
+    }
     render_classic_edit_or_new(&req, &shell, &facts, ctx, tab, course_id, Some(asg_id)).await
 }
 
@@ -5384,7 +5416,15 @@ async fn render_classic_edit_or_new(
         include_needs_grading: true,
         ..AssignmentNeed::default()
     };
-    let rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
+    let mut rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
+    if let Some(a) = asg_id.and_then(|id| rows.assignments.get(&id))
+        && let Some(raw) = a.description.as_deref()
+    {
+        let html = rewrite_assignment_description(
+            req, shell, &fenv, &root_target, course_id, a.id, raw, Some(me), true,
+        ).await?;
+        rows.base.user_content.insert(format!("assignment_{}", a.id), (raw.to_owned(), Ok(html)));
+    }
     let (mut gscope, cw_scope) = rows.policy_scopes(Some(me), shell.root.id);
     gscope.accounts.push(AccountId(shell.site_admin));
 
@@ -5418,7 +5458,7 @@ async fn render_classic_edit_or_new(
     let (
         groups_json,
         existing_asg_json,
-        available_moderators,
+        mut available_moderators,
         can_manage_rubrics,
         mut readable_non_collab_groups,
     ) = pflags
@@ -5464,13 +5504,6 @@ async fn render_classic_edit_or_new(
                 .filter(|&&(uid, _)| p.grants(c_fact, Some(UserId(uid)), "select_final_grade"))
                 .map(|(uid, name)| json!({ "name": name, "id": uid }))
                 .collect();
-            if let Some(aid) = asg_id {
-                if let Some(fg_id) = rows.assignments.get(&aid).and_then(|a| a.final_grader_id) {
-                    if !mods.iter().any(|m| m.get("id").and_then(Value::as_i64) == Some(fg_id)) {
-                        return Err(Unported("assignments#edit inactive final_grader"));
-                    }
-                }
-            }
             let can_rubrics = if let Some(aid) = asg_id {
                 facts
                     .coursework
@@ -5484,10 +5517,11 @@ async fn render_classic_edit_or_new(
             let mut readable_nc: std::collections::HashSet<i64> = std::collections::HashSet::new();
             for (&gid, g) in &rows.groups {
                 if g.non_collaborative {
-                    let Some(pg) = p.facts.group_facts.groups.get(&gid) else {
-                        return Err(Unported("assignments#edit non_collaborative group not in policy"));
-                    };
-                    if p.grants(pg, Some(UserId(me)), "read") {
+                    // policy_scopes loads every group above. A concurrently
+                    // removed group cannot grant read access.
+                    if p.facts.group_facts.groups.get(&gid)
+                        .is_some_and(|pg| p.grants(pg, Some(UserId(me)), "read"))
+                    {
                         readable_nc.insert(gid);
                     }
                 }
@@ -5495,6 +5529,15 @@ async fn render_classic_edit_or_new(
             Ok::<_, Unported>((gjson, asg_json, mods, can_rubrics, readable_nc))
         })
         .await??;
+
+    // AbstractAssignment#available_moderators retains the selected grader
+    // even after an enrollment or permission change.
+    if let Some(id) = asg_id.and_then(|aid| rows.assignments.get(&aid)?.final_grader_id)
+        && !available_moderators.iter().any(|m| m["id"].as_i64() == Some(id))
+        && let Some(name) = canvas_db::groups_collab_store::user_name(pool, id).await?
+    {
+        available_moderators.push(json!({ "name": name, "id": id }));
+    }
 
     // Build `ASSIGNMENT_OVERRIDES` (with `include_names: true`)
     let overrides_json: Vec<Value> = if let Some(aid) = asg_id {
@@ -6625,6 +6668,7 @@ async fn syllabus_inner(
     {
         Shell::load_anonymous(&req).await?
     } else {
+        crate::page::html_denial(&req)?;
         // `authorized_action(@context, nil, [:read, :read_syllabus])`
         let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
         return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
@@ -6633,6 +6677,7 @@ async fn syllabus_inner(
     let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, SYLLABUS_RIGHTS, opts).await?;
     if !ctx.can("read") && !ctx.can("read_syllabus") {
+        crate::page::html_denial(&req)?;
         // `rce_js_env` ran first
         let env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
         return crate::routes::discussions::pages::render_course_unauthorized(
@@ -6643,6 +6688,9 @@ async fn syllabus_inner(
             crate::routes::discussions::pages::CourseUnauthOpts { env: env, active_tab: Some("assignments"), ..Default::default() },
         )
         .await;
+    }
+    if matches!(crate::page::page_suffix(&req.path), Some(f) if f != "html") {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("assignments"))));
     }
     if !ctx.tab_enabled(page::nav::TAB_SYLLABUS) {
         return crate::routes::discussions::pages::redirect_course_tab_disabled(
