@@ -1,4 +1,9 @@
 //! Grading callbacks that need the application's module progression engine.
+mod alert;
+mod asset;
+mod autograde;
+mod outsvc;
+mod text;
 use super::Call;
 use canvas_db::{module_events as events, modules_rows as modules};
 use canvas_jobs::ruby::RubyValue as R;
@@ -7,6 +12,12 @@ use canvas_web_core::Clock;
 use canvas_web_core::routes::modules::module_action::{self, ActionEnv};
 
 pub(super) const TAGS: &[&str] = &[
+    "Lti::AssetProcessorNotifier.notify_asset_processors",
+    "AutoGradeOrchestrationService#run_auto_grader",
+    "Assignment#call_outcome_alignment_service_clone",
+    "OutcomesService::Service.toggle_feature_flag",
+    "AssignmentUtil.process_due_date_reminder",
+    "Submission#extract_text",
     "Assignment.remove_user_as_final_grader_immediately",
     "Assignment#do_auto_peer_review",
     "Assignment#hide_submissions",
@@ -24,6 +35,30 @@ pub(super) const TAGS: &[&str] = &[
 ];
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if matches!(
+        call.tag.as_str(),
+        "AutoGradeOrchestrationService#run_auto_grader"
+    ) {
+        return autograde::perform(env, call).await;
+    }
+    if matches!(
+        call.tag.as_str(),
+        "Lti::AssetProcessorNotifier.notify_asset_processors"
+    ) {
+        return asset::perform(env, call).await;
+    }
+    if matches!(
+        call.method.as_str(),
+        "call_outcome_alignment_service_clone" | "toggle_feature_flag"
+    ) {
+        return outsvc::perform(env, call).await;
+    }
+    if call.tag == "AssignmentUtil.process_due_date_reminder" {
+        return alert::perform(env, call).await;
+    }
+    if call.tag == "Submission#extract_text" {
+        return text::perform(env, call).await;
+    }
     if call.tag == "Gradebook::FinalGradeOverrides.process_bulk_update" {
         return canvas_web_grading::routes::gradebook::update_overrides(super::app(), env, call)
             .await;
