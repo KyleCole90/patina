@@ -68,7 +68,7 @@ pub async fn grade_summary_show(
 ) -> Response {
     // the format is routed before `require_user`: `3.xml` logged out is a 401
     let user_id = match crate::api::format::segment(&course_id)
-        .and_then(|_| crate::api::format::html_id(&user_id, "gradebooks#grade_summary non-html format suffix"))
+        .and_then(|_| crate::api::format::split(&user_id).map(|(id, _)| id))
     {
         Ok(id) => id.to_string(),
         Err(f) => {
@@ -508,6 +508,9 @@ struct EffectiveAssignment<'a> {
 
 /// `render_unauthorized_action` in the course, on the grades tab.
 async fn refuse(req: &Req, shell: &Shell, headers: &axum::http::HeaderMap, ctx: CourseShell) -> Result<Response, Fallback> {
+    if crate::page::page_suffix(&req.path).is_some_and(|f| !matches!(f, "html" | "pdf")) {
+        return Err(Fallback::UNAUTHORIZED);
+    }
     let pool = req.ctx.app.db.default_pool();
     let env = canvas_db::page_env_store::course_env(pool, ctx.course.id)
         .await?
@@ -1844,6 +1847,9 @@ async fn handle_grade_summary(
     });
     // Grades adds its styles before the html_render K5 callback.
     page.css_bundles.rotate_right(1);
+    if let Some(res) = crate::page::missing_stream(&req, &shell, course_id) {
+        return Ok(res);
+    }
     let res = page::render(&req, &shell, page).await?;
     // `log_asset_access(["grades", @context], "grades", "other")`
     canvas_db::courses_rows::log_course_context_access(pool, me, course.id, course.root_account_id, "grades", "other", now)
