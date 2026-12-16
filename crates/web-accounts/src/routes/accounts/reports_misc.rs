@@ -1182,63 +1182,7 @@ async fn remove_user_inner(
     // fail before writing if the answer can't be printed
     user_to_json(&user_row, pronouns, &locale)?;
 
-    let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    {
-        use canvas_db::enrollments_store as es;
-        for (i, (eid, course_id, _)) in rs.enrollments.iter().enumerate() {
-            es::update_enrollment_workflow_state(&mut tx, *eid, "deleted", None, now).await?;
-            es::upsert_enrollment_state(&mut tx, *eid, account.id, "deleted", None, None, false, now).await?;
-            es::delete_student_allocation_rules(&mut tx, target_uid, *course_id).await?;
-            es::soft_delete_enrollment_scores(&mut tx, *eid, now).await?;
-            // Enrollment#destroy recalculates the user's remaining scores
-            // before destroying the next enrollment in the same course.
-            let remaining: Vec<_> = rs.enrollments[i + 1..].iter()
-                .filter_map(|(other, cid, _)| (cid == course_id).then_some(*other))
-                .collect();
-            if !remaining.is_empty() {
-                canvas_db::grade_calculator::recompute_remaining(
-                    pool, &mut tx, target_uid, *course_id, &remaining, now,
-                ).await?;
-            }
-        }
-    }
-    let mut courses: Vec<_> = rs.enrollments.iter().map(|(_, id, _)| *id).collect();
-    courses.sort_unstable();
-    courses.dedup();
-    canvas_db::fuc_tail3_rows::delete_submission_and_group_rows(
-        &mut tx, target_uid, courses, Some(account.id), now,
-    ).await?;
-    edb::remove_user_links(&mut tx, target_uid, now).await?;
-    for p in &pseudonyms {
-        let token = crate::ctx::random_alnum(20);
-        edb::delete_pseudonym_for_removal(&mut tx, p.id, &token, now).await?;
-    }
-    if !rs.other_roots {
-        edb::retire_user_channels(&mut tx, target_uid, now).await?;
-    }
-    edb::delete_root_user_associations(&mut tx, account.id, target_uid).await?;
-    if !rs.enrollments.is_empty() {
-        canvas_db::enrollments_store::touch_user(&mut tx, target_uid, now).await?;
-    }
-    tx.commit().await.map_err(Fallback::after_write)?;
-
-    // auditors, after the rows they name (as Rails' after_save hooks)
-    if canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await.map_err(Fallback::after_write)?.as_deref() != Some("true") {
-        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
-        let pid = std::process::id().to_string();
-        for p in &pseudonyms {
-            // `Canvas.infer_user` has no performing user here: 0
-            canvas_db::auth_rows::insert_pseudonym_audit(
-                pool, p.id, account.id, 0, "deleted", &hostname, &pid, &crate::page::uuid_v4(), None, now,
-            )
-            .await.map_err(Fallback::after_write)?;
-        }
-    }
-    for au in &rs.account_user_ids {
-        canvas_db::accounts_roles_rows::soft_delete_account_user(pool, *au, target_uid, account.id, me, false, &crate::page::uuid_v4(), now)
-            .await.map_err(Fallback::after_write)?;
-    }
+    apply_removal(&call.ctx, account.id, me, target_uid, &pseudonyms, &rs, None).await?;
 
     let row = edb::user_json_row(pool, target_uid).await.map_err(Fallback::after_write)?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut res = if web_html {
@@ -1260,6 +1204,96 @@ async fn remove_user_inner(
         add_flash_cookie(&call, &headers, &mut res, "notice", &message);
     }
     Ok(res)
+}
+
+/// Account::BulkUpdate has no controller response or current request.
+pub async fn bulk_remove_user(
+    ctx: &crate::ctx::Ctx,
+    me: i64,
+    target_uid: i64,
+) -> Result<bool, Fallback> {
+    let root = ctx.domain_root_account.id;
+    let pool = ctx.app.db.default_pool();
+    let mut pseudonyms = edb::active_pseudonyms_for_user(pool, target_uid).await?;
+    let site_admin = crate::site_admin::id(ctx).await?;
+    if !super::accounts_extra::can_remove_user(ctx, site_admin, root, me, target_uid, &pseudonyms).await? {
+        return Ok(false);
+    }
+    pseudonyms.retain(|p| p.account_id == root);
+    let scope = edb::remove_scope(pool, root, target_uid).await?;
+    apply_removal(ctx, root, me, target_uid, &pseudonyms, &scope, Some("MISSING")).await?;
+    Ok(true)
+}
+
+async fn apply_removal(
+    ctx: &crate::ctx::Ctx,
+    root: i64,
+    me: i64,
+    target_uid: i64,
+    pseudonyms: &[edb::RemovePseudonym],
+    rs: &edb::RemoveScope,
+    request_id: Option<&str>,
+) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let now = ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    {
+        use canvas_db::enrollments_store as es;
+        for (i, (eid, course_id, _)) in rs.enrollments.iter().enumerate() {
+            es::update_enrollment_workflow_state(&mut tx, *eid, "deleted", None, now).await?;
+            es::upsert_enrollment_state(&mut tx, *eid, root, "deleted", None, None, false, now).await?;
+            es::delete_student_allocation_rules(&mut tx, target_uid, *course_id).await?;
+            es::soft_delete_enrollment_scores(&mut tx, *eid, now).await?;
+            // Enrollment#destroy recalculates the user's remaining scores
+            // before destroying the next enrollment in the same course.
+            let remaining: Vec<_> = rs.enrollments[i + 1..].iter()
+                .filter_map(|(other, cid, _)| (cid == course_id).then_some(*other))
+                .collect();
+            if !remaining.is_empty() {
+                canvas_db::grade_calculator::recompute_remaining(
+                    pool, &mut tx, target_uid, *course_id, &remaining, now,
+                ).await?;
+            }
+        }
+    }
+    let mut courses: Vec<_> = rs.enrollments.iter().map(|(_, id, _)| *id).collect();
+    courses.sort_unstable();
+    courses.dedup();
+    canvas_db::fuc_tail3_rows::delete_submission_and_group_rows(
+        &mut tx, target_uid, courses, Some(root), now,
+    ).await?;
+    edb::remove_user_links(&mut tx, target_uid, now).await?;
+    for p in pseudonyms {
+        let token = crate::ctx::random_alnum(20);
+        edb::delete_pseudonym_for_removal(&mut tx, p.id, &token, now).await?;
+    }
+    if !rs.other_roots {
+        edb::retire_user_channels(&mut tx, target_uid, now).await?;
+    }
+    edb::delete_root_user_associations(&mut tx, root, target_uid).await?;
+    if !rs.enrollments.is_empty() {
+        canvas_db::enrollments_store::touch_user(&mut tx, target_uid, now).await?;
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
+
+    // auditors, after the rows they name (as Rails' after_save hooks)
+    if canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await.map_err(Fallback::after_write)?.as_deref() != Some("true") {
+        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
+        let pid = std::process::id().to_string();
+        for p in pseudonyms {
+            // `Canvas.infer_user` has no performing user here: 0
+            canvas_db::auth_rows::insert_pseudonym_audit(
+                pool, p.id, root, 0, "deleted", &hostname, &pid, &crate::page::uuid_v4(), request_id, now,
+            )
+            .await.map_err(Fallback::after_write)?;
+        }
+    }
+    for au in &rs.account_user_ids {
+        canvas_db::accounts_roles_rows::soft_delete_account_user(pool, *au, target_uid, root, me, false, &crate::page::uuid_v4(), now)
+            .await.map_err(Fallback::after_write)?;
+    }
+
+    Ok(())
 }
 
 /// `User#to_json`: every column but `serialization_excludes`, through the

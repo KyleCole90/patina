@@ -2292,11 +2292,12 @@ pub async fn user_live_pseudonyms(
 }
 
 /// `pseudo.suspend!` / `unsuspend!`.
-pub async fn set_pseudonym_state(pool: &PgPool, id: i64, state: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET workflow_state = $1, updated_at = $2 WHERE id = $3")
+pub async fn set_pseudonym_state(pool: &PgPool, id: i64, state: &str, token: Option<&str>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.pseudonyms SET workflow_state = $1, updated_at = $2, perishable_token = COALESCE($4, perishable_token) WHERE id = $3")
         .bind(state)
         .bind(now)
         .bind(id)
+        .bind(token)
         .execute(pool)
         .await
         .map(drop)

@@ -2884,7 +2884,7 @@ fn host_url_matches(url: &str, schemes: &[&str], suffix: &str) -> bool {
 
 /// users#update `event`: suspend or unsuspend each live login the current
 /// user can `:delete`, with its `Auditors::Pseudonym` record.
-async fn suspend_pseudonyms(call: &Call, me: i64, target_id: i64, event: &str, now: NaiveDateTime) -> Result<(), Fallback> {
+pub async fn suspend_pseudonyms(call: &Call, me: i64, target_id: i64, event: &str, now: NaiveDateTime) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let pseudos = db::user_live_pseudonyms(pool, target_id).await?;
     if pseudos.is_empty() {
@@ -2917,11 +2917,13 @@ async fn suspend_pseudonyms(call: &Call, me: i64, target_id: i64, event: &str, n
         if killswitch.as_deref() != Some("true") && (new_state == "suspended" || state == "suspended") {
             let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
             canvas_db::auth_rows::insert_pseudonym_audit(
-                pool, id, account_id, me, action, &hostname, &std::process::id().to_string(), &random_uuid_v4(), None, now,
+                pool, id, account_id, call.ctx.user_id().unwrap_or(0), action, &hostname,
+                &std::process::id().to_string(), &random_uuid_v4(), call.ctx.login.is_none().then_some("MISSING"), now,
             )
             .await?;
         }
-        db::set_pseudonym_state(pool, id, new_state, now).await?;
+        let token = call.ctx.login.is_none().then(|| crate::ctx::random_alnum(20));
+        db::set_pseudonym_state(pool, id, new_state, token.as_deref(), now).await?;
     }
     Ok(())
 }

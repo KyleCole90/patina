@@ -24,6 +24,7 @@ mod misc_api;
 mod notifications;
 pub(crate) mod pages;
 pub(crate) mod reports_misc;
+pub use reports_misc::bulk_remove_user;
 mod rate_limiting;
 mod roles;
 mod settings_page;

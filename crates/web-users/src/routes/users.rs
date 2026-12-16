@@ -23,6 +23,7 @@ mod pages;
 pub(crate) mod pg_error;
 pub(crate) mod prefs;
 pub(crate) mod profile_api;
+pub use profile_api::suspend_pseudonyms;
 pub(crate) mod profile_settings;
 mod profile_update;
 pub(crate) mod show_page;

@@ -999,19 +999,24 @@ fn turnitin_yaml(value: Yaml, anchor: u32) -> yaml::RubyValue {
             if !matches!(key, R::Symbol(s) if matches!(s.as_str(), "tool_proxy_created_at" | "tool_proxy_updated_at")) {
                 continue;
             }
-            if let R::Time(time) = value {
-                *value = submission_time(*time, &mut written, anchor);
-            } else if let R::Object { class, ivars } = value
-                && class == "ActiveSupport::TimeWithZone"
-                && let Some((_, zone)) = ivars.iter_mut().find(|(k, _)| matches!(k, R::Str(s) if s == "zone"))
-            {
-                // YAML decoding has expanded the alias.
-                *zone = if written { R::Alias(anchor) } else { R::Anchor(anchor, Box::new(zone.clone())) };
-                written = true;
-            }
+            restore_time_zone(value, &mut written, anchor);
         }
     }
     data
+}
+
+fn restore_time_zone(value: &mut yaml::RubyValue, written: &mut bool, anchor: u32) {
+    use yaml::RubyValue as R;
+    if let R::Time(time) = value {
+        *value = submission_time(*time, written, anchor);
+    } else if let R::Object { class, ivars } = value
+        && class == "ActiveSupport::TimeWithZone"
+        && let Some((_, zone)) = ivars.iter_mut().find(|(k, _)| matches!(k, R::Str(s) if s == "zone"))
+    {
+        // YAML decoding has expanded the alias.
+        *zone = if *written { R::Alias(anchor) } else { R::Anchor(anchor, Box::new(zone.clone())) };
+        *written = true;
+    }
 }
 
 fn submission_time(t: YamlTime, written: &mut bool, anchor: u32) -> yaml::RubyValue {
@@ -1145,7 +1150,6 @@ impl SubmissionFullRow {
     /// The in-memory `attributes` of [`Self::to_loaded_version_yaml`], for
     /// documents that embed them (the submission's stream item data).
     pub fn loaded_ruby_entries(&self, leading: &[&str]) -> Vec<(canvas_core::yaml::RubyValue, canvas_core::yaml::RubyValue)> {
-        use canvas_core::yaml::RubyValue as R;
         let mut entries = self.version_entries();
         let key_is = |k: &Yaml, name: &str| matches!(k, Yaml::Str(s) if s == name);
         let mut ordered = Vec::with_capacity(entries.len());
@@ -1155,14 +1159,25 @@ impl SubmissionFullRow {
             }
         }
         ordered.extend(entries);
+        Self::loaded_version_attributes(ordered)
+    }
+
+    /// Serialize historical attributes with the same time zone anchors
+    /// as a freshly loaded Submission, retaining the historical values.
+    pub fn loaded_version_attributes(ordered: Vec<(Yaml, Yaml)>) -> Vec<(yaml::RubyValue, yaml::RubyValue)> {
+        use canvas_core::yaml::RubyValue as R;
+        let key_is = |k: &Yaml, name: &str| matches!(k, Yaml::Str(s) if s == name);
         let mut zone_written = false;
         let out: Vec<(R, R)> = ordered
             .into_iter()
             .map(|(k, v)| {
                 let v = match v {
-                    Yaml::Time(t) => submission_time(t, &mut zone_written, 1),
                     other if key_is(&k, "turnitin_data") => turnitin_yaml(other, 2),
-                    other => R::from(other),
+                    other => {
+                        let mut value = R::from(other);
+                        restore_time_zone(&mut value, &mut zone_written, 1);
+                        value
+                    }
                 };
                 (R::from(k), v)
             })

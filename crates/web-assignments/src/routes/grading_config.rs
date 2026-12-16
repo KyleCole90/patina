@@ -8,6 +8,7 @@ mod pages;
 mod period_writes;
 mod periods;
 mod standard_writes;
+pub use standard_writes::regrade_affected_assignments;
 mod standards;
 mod used_locations;
 

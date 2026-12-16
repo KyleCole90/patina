@@ -1164,6 +1164,46 @@ async fn recompute_account_default_inline(
     gs_opt: Option<&Std>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
+    use canvas_db::rubrics_upload_tail as rdb;
+    let mut queue = vec![root_acct_id];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(aid) = queue.pop() {
+        if !visited.insert(aid) {
+            continue;
+        }
+        let courses = rdb::courses_using_account_default_grading(pool, aid).await?;
+        for cid in courses {
+            let asg_ids = rdb::affected_assignment_ids_for_course(pool, cid).await?;
+            if asg_ids.is_empty() {
+                continue;
+            }
+            regrade(pool, &asg_ids, gs_opt, now).await?;
+        }
+        let subs = rdb::sub_accounts_without_grading_standard(pool, aid).await?;
+        queue.extend(subs);
+    }
+    Ok(())
+}
+
+pub async fn regrade_affected_assignments(
+    pool: &canvas_db::PgPool,
+    asg_ids: &[i64],
+    standard: Option<i64>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let scheme = match standard {
+        Some(id) => Some(Std::read(rows::standard(pool, id).await?.ok_or(Fallback::NOT_FOUND)?)?),
+        None => None,
+    };
+    regrade(pool, asg_ids, scheme.as_ref(), now).await
+}
+
+async fn regrade(
+    pool: &canvas_db::PgPool,
+    asg_ids: &[i64],
+    gs_opt: Option<&Std>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
     use canvas_core::yaml::{self, Value as Y};
     use canvas_db::rubrics_upload_tail as rdb;
 
@@ -1180,107 +1220,100 @@ async fn recompute_account_default_inline(
         ),
     };
 
-    let mut queue = vec![root_acct_id];
-    let mut visited = std::collections::HashSet::new();
-    while let Some(aid) = queue.pop() {
-        if !visited.insert(aid) {
+    let subs = rdb::graded_submissions_for_assignments(pool, asg_ids).await?;
+    let mut sub_updates: Vec<(i64, String)> = Vec::new();
+    for sub in &subs {
+        let pp = sub.points_possible.unwrap_or(0.0);
+        if pp <= 0.0 {
             continue;
         }
-        let courses = rdb::courses_using_account_default_grading(pool, aid).await?;
-        for cid in courses {
-            let asg_ids = rdb::affected_assignment_ids_for_course(pool, cid).await?;
-            if asg_ids.is_empty() {
-                continue;
-            }
-            let subs = rdb::graded_submissions_for_assignments(pool, &asg_ids).await?;
-            let mut sub_updates: Vec<(i64, String)> = Vec::new();
-            for sub in &subs {
-                let pp = sub.points_possible.unwrap_or(0.0);
-                if pp <= 0.0 {
-                    continue;
-                }
-                let pct = (sub.score.unwrap_or(0.0) / pp) * 100.0;
-                let Some(new_grade) = rows::score_to_grade(&scheme, points_based, scaling_factor, pct) else {
-                    continue;
-                };
-                if sub.grade.as_deref() != Some(new_grade.as_str())
-                    || sub.published_grade.as_deref() != Some(new_grade.as_str())
-                {
-                    sub_updates.push((sub.id, new_grade));
-                }
-            }
-            rdb::update_submission_grades_bulk(pool, &sub_updates, now).await?;
+        let pct = (sub.score.unwrap_or(0.0) / pp) * 100.0;
+        let Some(new_grade) = rows::score_to_grade(&scheme, points_based, scaling_factor, pct) else {
+            continue;
+        };
+        if sub.grade.as_deref() != Some(new_grade.as_str())
+            || sub.published_grade.as_deref() != Some(new_grade.as_str())
+        {
+            sub_updates.push((sub.id, new_grade));
+        }
+    }
+    rdb::update_submission_grades_bulk(pool, &sub_updates, now).await?;
 
-            let versions = rdb::latest_submission_versions_for_assignments(pool, &asg_ids).await?;
-            for ver in &versions {
-                let pp = ver.points_possible.unwrap_or(0.0);
-                if pp <= 0.0 {
-                    continue;
+    let versions = rdb::latest_submission_versions_for_assignments(pool, asg_ids).await?;
+    if versions.is_empty() {
+        return Ok(());
+    }
+    // Version#model rehydrates an ActiveRecord in schema order.
+    let columns = rdb::submission_attribute_names(pool).await?;
+    let mut tx = pool.begin().await?;
+    for ver in &versions {
+        let pp = ver.points_possible.unwrap_or(0.0);
+        if pp <= 0.0 {
+            continue;
+        }
+        let Some(raw_yaml) = ver.yaml.as_deref() else {
+            continue;
+        };
+        // write-safety: yaml::decode, not conf_join's decode
+        let Ok(mut doc) = yaml::decode(raw_yaml) else {
+            continue;
+        };
+        let Y::Hash(ref mut pairs) = doc else {
+            continue;
+        };
+        let get_str = |ps: &[(Y, Y)], key: &str| -> Option<String> {
+            ps.iter().find_map(|(k, v)| {
+                let km = matches!(k, Y::Str(s) | Y::Symbol(s) if s == key);
+                if !km {
+                    return None;
                 }
-                let Some(raw_yaml) = ver.yaml.as_deref() else {
-                    continue;
-                };
-                // write-safety: yaml::decode, not conf_join's decode
-                let Ok(mut doc) = yaml::decode(raw_yaml) else {
-                    continue;
-                };
-                let Y::Hash(ref mut pairs) = doc else {
-                    continue;
-                };
-                let get_str = |ps: &[(Y, Y)], key: &str| -> Option<String> {
-                    ps.iter().find_map(|(k, v)| {
-                        let km = matches!(k, Y::Str(s) | Y::Symbol(s) if s == key);
-                        if !km {
-                            return None;
-                        }
-                        match v {
-                            Y::Str(s) => Some(s.clone()),
-                            _ => None,
-                        }
-                    })
-                };
-                let get_f64 = |ps: &[(Y, Y)], key: &str| -> Option<f64> {
-                    ps.iter().find_map(|(k, v)| {
-                        let km = matches!(k, Y::Str(s) | Y::Symbol(s) if s == key);
-                        if !km {
-                            return None;
-                        }
-                        match v {
-                            Y::Float(f) => Some(*f),
-                            Y::Int(i) => Some(*i as f64),
-                            Y::BigDecimal(s) => yaml::parse_bigdecimal(s).ok(),
-                            Y::Str(s) => s.parse::<f64>().ok(),
-                            _ => None,
-                        }
-                    })
-                };
-                let cur_grade = get_str(pairs, "grade");
-                if cur_grade.as_deref().is_none_or(|s| s.is_empty()) {
-                    continue;
+                match v {
+                    Y::Str(s) => Some(s.clone()),
+                    _ => None,
                 }
-                let cur_pub = get_str(pairs, "published_grade");
-                let sc = get_f64(pairs, "score").unwrap_or(0.0);
-                let pct = (sc / pp) * 100.0;
-                let Some(new_grade) = rows::score_to_grade(&scheme, points_based, scaling_factor, pct) else {
-                    continue;
-                };
-                if cur_grade.as_deref() == Some(new_grade.as_str())
-                    && cur_pub.as_deref() == Some(new_grade.as_str())
-                {
-                    continue;
+            })
+        };
+        let get_f64 = |ps: &[(Y, Y)], key: &str| -> Option<f64> {
+            ps.iter().find_map(|(k, v)| {
+                let km = matches!(k, Y::Str(s) | Y::Symbol(s) if s == key);
+                if !km {
+                    return None;
                 }
-                for (k, v) in pairs.iter_mut() {
-                    if matches!(k, Y::Str(s) | Y::Symbol(s) if s == "grade" || s == "published_grade") {
-                        *v = Y::Str(new_grade.clone());
-                    }
+                match v {
+                    Y::Float(f) => Some(*f),
+                    Y::Int(i) => Some(*i as f64),
+                    Y::BigDecimal(s) => yaml::parse_bigdecimal(s).ok(),
+                    Y::Str(s) => s.parse::<f64>().ok(),
+                    _ => None,
                 }
-                let updated_yaml = yaml::encode(&doc);
-                rdb::update_version_yaml(pool, ver.id, &updated_yaml).await?;
+            })
+        };
+        let cur_grade = get_str(pairs, "grade");
+        if cur_grade.as_deref().is_none_or(|s| s.is_empty()) {
+            continue;
+        }
+        let cur_pub = get_str(pairs, "published_grade");
+        let sc = get_f64(pairs, "score").unwrap_or(0.0);
+        let pct = (sc / pp) * 100.0;
+        let Some(new_grade) = rows::score_to_grade(&scheme, points_based, scaling_factor, pct) else {
+            continue;
+        };
+        if cur_grade.as_deref() == Some(new_grade.as_str())
+            && cur_pub.as_deref() == Some(new_grade.as_str())
+        {
+            continue;
+        }
+        for (k, v) in pairs.iter_mut() {
+            if matches!(k, Y::Str(s) | Y::Symbol(s) if s == "grade" || s == "published_grade") {
+                *v = Y::Str(new_grade.clone());
             }
         }
-        let subs = rdb::sub_accounts_without_grading_standard(pool, aid).await?;
-        queue.extend(subs);
+        pairs.sort_by_key(|(key, _)| columns.iter().position(|c| Some(c.as_str()) == key.as_str()).unwrap_or(usize::MAX));
+        let ordered = canvas_db::submissions_grading::SubmissionFullRow::loaded_version_attributes(std::mem::take(pairs));
+        let updated_yaml = yaml::encode_ruby(&yaml::RubyValue::Hash(ordered));
+        rdb::update_version_yaml(&mut tx, ver.id, &updated_yaml).await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

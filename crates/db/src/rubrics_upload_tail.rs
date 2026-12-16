@@ -306,15 +306,22 @@ pub async fn latest_submission_versions_for_assignments(
     .await
 }
 
+pub async fn submission_attribute_names(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = 'public.submissions'::regclass
+         AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+    ).fetch_all(pool).await
+}
+
 pub async fn update_version_yaml(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     version_id: i64,
     yaml: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.versions SET yaml = $2 WHERE id = $1")
         .bind(version_id)
         .bind(yaml)
-        .execute(pool)
+        .execute(conn)
         .await?;
     Ok(())
 }
