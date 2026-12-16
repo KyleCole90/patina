@@ -737,7 +737,10 @@ pub(crate) async fn prerender(
     if raw.trim().is_empty() || (!mobile && !needs_rewrite(raw)) {
         return;
     }
-    let out = rewrite(call, raw, c).await.map_err(|f| f.0);
+    let out = rewrite(call, raw, c).await.map_err(|error| match error {
+        Fallback::AFTER_WRITE => canvas_serializers::ProjectionError::DatabaseError,
+        _ => canvas_serializers::ProjectionError::RenderError,
+    });
     map.insert(location.to_string(), (raw.to_string(), out));
 }
 

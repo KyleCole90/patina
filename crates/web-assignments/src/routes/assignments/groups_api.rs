@@ -12,7 +12,7 @@ use canvas_db::serializer_assignment_rows as adb;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_serializers::Unported;
+use canvas_serializers::ProjectionError;
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::assignment_group::AssignmentGroupArgs;
 use serde_json::{Value, json};
@@ -263,7 +263,7 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
                 observed_users: false,
                 empty_visibility_when_everyone: false,
             })?;
-            Ok::<Value, Unported>(Value::Object(gj))
+            Ok::<Value, ProjectionError>(Value::Object(gj))
         })
         .await?;
 

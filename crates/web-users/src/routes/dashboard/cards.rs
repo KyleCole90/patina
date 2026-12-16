@@ -13,7 +13,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::course::CourseArgs;
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, ProjectionError, View};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -926,7 +926,7 @@ async fn list_favorite_courses_action(call: Call) -> Outcome {
     let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     let scope = rows.policy_scope(Some(me), call.ctx.domain_root_account.id);
     let mut perm = Perm::load(&call, &scope).await?;
-    let serialized: Result<Vec<Value>, Unported> = perm
+    let serialized: Result<Vec<Value>, ProjectionError> = perm
         .ask(|p| {
             let view = View {
                 p,

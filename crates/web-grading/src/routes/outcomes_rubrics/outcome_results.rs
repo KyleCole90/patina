@@ -19,7 +19,7 @@ use canvas_db::outcomes_rubrics_writes as writes;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, ProjectionError, View};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
@@ -1466,7 +1466,7 @@ async fn build_linked_users_json(
                     m.retain(|k, _| ALLOWED.contains(&k.as_str()));
                     Ok(Value::Object(m))
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await?
         .map_err(Fallback::from)?;

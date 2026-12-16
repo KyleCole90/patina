@@ -20,7 +20,7 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::enrollment::Opts;
 use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::{Need, Rows, ProjectionError};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
@@ -348,7 +348,7 @@ async fn render_enrollments_json(
                         tstate,
                         fgo_on,
                     )?;
-                    let render_user_obj = |uid: i64, user_enrs: Option<&[i64]>| -> Result<Map<String, Value>, Unported> {
+                    let render_user_obj = |uid: i64, user_enrs: Option<&[i64]>| -> Result<Map<String, Value>, ProjectionError> {
                         let mut user_obj = v.user_json(&UserArgs {
                             user: uid,
                             includes: &user_includes,
@@ -499,7 +499,7 @@ async fn render_enrollments_json(
                     }
                     Ok(Value::Object(out))
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await?
         .map_err(Into::into)

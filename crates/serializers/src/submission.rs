@@ -12,7 +12,7 @@ use crate::assignment::{AssignmentArgs, AssignmentView, api_user_content};
 use crate::avatar::cgi_escape;
 use crate::course::CourseArgs;
 use crate::user::UserArgs;
-use crate::{Json, Unported, opt, time};
+use crate::{Json, ProjectionError, opt, time};
 
 const SUBMISSION_JSON_FIELDS: &[&str] = &[
     "id",
@@ -43,7 +43,7 @@ const SUBMISSION_JSON_FIELDS: &[&str] = &[
 
 const SUBMISSION_JSON_METHODS: &[&str] = &["late", "missing", "seconds_late", "entered_grade", "entered_score"];
 
-const UNPORTED_INCLUDES: &[(&str, &str)] = &[
+const EXTRA_INCLUDES: &[(&str, &str)] = &[
     ("submission_history", "submission_json submission_history"),
     ("provisional_grades", "submission_json provisional_grades"),
     ("has_postable_comments", "submission_json has_postable_comments"),
@@ -111,9 +111,9 @@ fn has(list: &[String], name: &str) -> bool {
 impl AssignmentView<'_> {
     /// `Api::V1::Submission#submission_json`.
     pub fn submission_json(&self, args: &SubmissionArgs) -> Json {
-        for (inc, why) in UNPORTED_INCLUDES {
+        for (inc, why) in EXTRA_INCLUDES {
             if has(args.includes, inc) {
-                return Err(Unported(why));
+                return Err(ProjectionError::Missing(why));
             }
         }
         let s = self.submission_row(args.submission);
@@ -141,7 +141,7 @@ impl AssignmentView<'_> {
                 .feature_enabled(AccountId(self.course_account_id(course_id)), "peer_review_allocation_and_grading")
         {
             if a.peer_reviews && self.rows.peer_review_subs.contains_key(&a.id) && a.kind != "PeerReviewSubAssignment" {
-                return Err(Unported("submission_json peer_review_submissions"));
+                return Err(ProjectionError::Missing("submission_json peer_review_submissions"));
             }
             hash.insert("has_peer_review_submission".into(), false.into());
             hash.insert("peer_review_submission".into(), Value::Null);
@@ -229,7 +229,7 @@ impl AssignmentView<'_> {
         s: &adb::Submission,
         a: &adb::Assignment,
         args: &SubmissionArgs,
-    ) -> Result<(bool, Vec<Value>), Unported> {
+    ) -> Result<(bool, Vec<Value>), ProjectionError> {
         if !a.has_sub_assignments {
             return Ok((false, vec![]));
         }
@@ -238,7 +238,7 @@ impl AssignmentView<'_> {
             .checkpoints
             .as_ref()
             .and_then(|cp| cp.sub_submissions.get(&s.id))
-            .ok_or(Unported("submission_json sub_assignment_submissions"))?;
+            .ok_or(ProjectionError::Missing("submission_json sub_assignment_submissions"))?;
         let mut out = Vec::with_capacity(subs.len());
         for sub in subs {
             let sa = self.assignment_row(sub.assignment_id);
@@ -266,7 +266,7 @@ impl AssignmentView<'_> {
         s: &adb::Submission,
         a: &adb::Assignment,
         include_webhook_info: bool,
-    ) -> Result<Option<Value>, Unported> {
+    ) -> Result<Option<Value>, ProjectionError> {
         const WHY: &str = "submission turnitin_data";
         // `Submission#submission_history` copies the current `originality_data` onto each
         // version model, so a version renders the current row's data and attempt.
@@ -275,12 +275,12 @@ impl AssignmentView<'_> {
             return Ok(None);
         }
         let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(cur.turnitin_data.as_deref())
-            .map_err(|_| Unported(WHY))?;
+            .map_err(|_| ProjectionError::Missing(WHY))?;
         if td.provider_vericite {
             return self.vericite_data(s, a, &td).map(|_| None);
         }
         if self.rows.submissions_with_originality_reports.contains(&s.id) {
-            return Err(Unported(WHY));
+            return Err(ProjectionError::Missing(WHY));
         }
         // A lookup can populate webhook metadata while submitting work.
         // Submission#originality_data drops it before testing presence.
@@ -288,7 +288,7 @@ impl AssignmentView<'_> {
             return Ok(None);
         }
         if a.vericite_enabled || self.rows.assignments_with_tool_lookups.contains(&a.id) {
-            return Err(Unported(WHY));
+            return Err(ProjectionError::Missing(WHY));
         }
         if !self.can_view_report(s, "view_turnitin_report")? {
             return Ok(None);
@@ -326,9 +326,9 @@ impl AssignmentView<'_> {
 
     /// A history entry shares the current originality data but its own
     /// posting and grading state governs report visibility.
-    fn can_view_report(&self, s: &adb::Submission, right: &'static str) -> Result<bool, Unported> {
+    fn can_view_report(&self, s: &adb::Submission, right: &'static str) -> Result<bool, ProjectionError> {
         let fact = self.view.p.facts.coursework.submissions.get(&s.id)
-            .ok_or(Unported("submission report policy row"))?;
+            .ok_or(ProjectionError::Missing("submission report policy row"))?;
         let version = canvas_policy::coursework_facts::Submission {
             workflow_state: s.workflow_state.clone(),
             submission_type: s.submission_type.clone(),
@@ -351,12 +351,12 @@ impl AssignmentView<'_> {
         s: &adb::Submission,
         a: &adb::Assignment,
         td: &canvas_db::submissions_rows::LegacyTurnitinData,
-    ) -> Result<Option<Value>, Unported> {
+    ) -> Result<Option<Value>, ProjectionError> {
         // the turnitin side is refused without a non-vericite tool lookup
         if self.rows.assignments_with_tool_lookups.contains(&a.id)
             || self.rows.submissions_with_originality_reports.contains(&s.id)
         {
-            return Err(Unported("submission vericite_data"));
+            return Err(ProjectionError::Missing("submission vericite_data"));
         }
         if !a.vericite_enabled || td.vericite.is_empty() {
             return Ok(None);
@@ -388,7 +388,7 @@ impl AssignmentView<'_> {
                 .rows
                 .checkpoints
                 .as_ref()
-                .ok_or(Unported("submission_attempt_json discussion checkpoints"))?;
+                .ok_or(ProjectionError::Missing("submission_attempt_json discussion checkpoints"))?;
             if cp.needs_grading.contains(&s.id) {
                 let mut c = s.clone();
                 c.workflow_state = "pending_review".into();
@@ -506,7 +506,7 @@ impl AssignmentView<'_> {
         if !has(args.exclude_response_fields, "preview_url") && !self.assignment_anonymize_students(a) {
             // `quiz_submission_version || attempt.quiz_submission_version || attempt.version_number`
             let qs_version = match s.quiz_submission_id.and_then(|q| self.rows.quiz_submission_version.get(&q)) {
-                Some(Err(_)) => return Err(Unported("submission preview_url with quiz_submission_version")),
+                Some(Err(_)) => return Err(ProjectionError::Missing("submission preview_url with quiz_submission_version")),
                 Some(Ok(v)) => *v,
                 None => None,
             };
@@ -533,7 +533,7 @@ impl AssignmentView<'_> {
         // `hash["vericite_data"]` (VeriCite keeps its data in `turnitin_data` with a provider)
         if let Some(cur) = self.rows.submissions.get(&s.id).filter(|c| c.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty())) {
             let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(cur.turnitin_data.as_deref())
-                .map_err(|_| Unported("submission vericite_data"))?;
+                .map_err(|_| ProjectionError::Missing("submission vericite_data"))?;
             if td.provider_vericite {
                 if let Some(v) = self.vericite_data(s, a, &td)? {
                     hash.insert("vericite_data".into(), v);
@@ -545,7 +545,7 @@ impl AssignmentView<'_> {
             let has_atts = s.attachment_id.is_some()
                 || s.attachment_ids.as_deref().is_some_and(|x| !x.trim().is_empty());
             if has_atts {
-                return Err(Unported("submission attachments"));
+                return Err(ProjectionError::Missing("submission attachments"));
             }
         }
 
@@ -558,7 +558,7 @@ impl AssignmentView<'_> {
                 .checkpoints
                 .as_ref()
                 .and_then(|cp| cp.entries.get(&s.id))
-                .ok_or(Unported("submission discussion_entries"))?;
+                .ok_or(ProjectionError::Missing("submission discussion_entries"))?;
             hash.insert("discussion_entries".into(), Value::Array(entries.clone()));
         }
 
@@ -597,8 +597,8 @@ impl AssignmentView<'_> {
 
     /// `Api#media_comment_json({ media_id:, media_type: }, location:)` (an asset string);
     /// a hash has no title, so `display_name` is nil.
-    pub(crate) fn media_comment_json(&self, location: &str, media_id: &str, media_type: Option<&str>) -> Result<Value, Unported> {
-        let viewer = self.view.viewer.ok_or(Unported("submission media_comment without a viewer"))?;
+    pub(crate) fn media_comment_json(&self, location: &str, media_id: &str, media_type: Option<&str>) -> Result<Value, ProjectionError> {
+        let viewer = self.view.viewer.ok_or(ProjectionError::Missing("submission media_comment without a viewer"))?;
         let kind = crate::attachment::mime_class(media_type);
         let enc = |v: &str| cgi_escape(v);
         let location = self
@@ -685,7 +685,7 @@ impl AssignmentView<'_> {
         Some(left.max(0))
     }
 
-    fn submission_seconds_late(&self, s: &adb::Submission, a: &adb::Assignment) -> Result<i64, Unported> {
+    fn submission_seconds_late(&self, s: &adb::Submission, a: &adb::Assignment) -> Result<i64, ProjectionError> {
         if s.late_policy_status.as_deref() == Some("late") {
             return Ok(s.seconds_late_override.unwrap_or(0));
         }
@@ -701,7 +701,7 @@ impl AssignmentView<'_> {
                 .checkpoints
                 .as_ref()
                 .and_then(|cp| cp.completion_times.get(&s.id))
-                .ok_or(Unported("discussion checkpoint reply_to_entry seconds_late"))?
+                .ok_or(ProjectionError::Missing("discussion checkpoint reply_to_entry seconds_late"))?
         } else {
             None
         };
@@ -749,7 +749,7 @@ impl AssignmentView<'_> {
         s: &adb::Submission,
         a: &adb::Assignment,
         entered_score: Option<f64>,
-    ) -> Result<Option<String>, Unported> {
+    ) -> Result<Option<String>, ProjectionError> {
         if s.score == entered_score {
             return Ok(s.grade.clone());
         }
@@ -794,7 +794,7 @@ impl AssignmentView<'_> {
             || self.view.course_can(a.context_id, "view_all_grades")
     }
 
-    fn submission_status(&self, s: &adb::Submission, a: &adb::Assignment) -> Result<&'static str, Unported> {
+    fn submission_status(&self, s: &adb::Submission, a: &adb::Assignment) -> Result<&'static str, ProjectionError> {
         let needs_grading = s.submission_type.is_some()
             && (s.workflow_state == "pending_review"
                 || ((s.workflow_state == "submitted" || s.workflow_state == "graded")
@@ -819,7 +819,7 @@ impl AssignmentView<'_> {
         // `submission_type == "online_quiz" && quiz_submission.completed?` (nil raises)
         if s.submission_type.as_deref() == Some("online_quiz") {
             let Some(qs) = s.quiz_submission_id else {
-                return Err(Unported("submission_status online_quiz completion"));
+                return Err(ProjectionError::NilMethod("completed?"));
             };
             if self.rows.quiz_submissions_completed.contains(&qs) {
                 return Ok("submitted");

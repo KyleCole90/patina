@@ -12,7 +12,7 @@ use canvas_policy::{Features, Policy};
 use canvas_serializers::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json, folder_json,
 };
-use canvas_serializers::Unported;
+use canvas_serializers::ProjectionError;
 use canvas_web::api::Encoding;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -111,7 +111,7 @@ async fn setup() -> Option<Setup> {
     })
 }
 
-async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> {
+async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, ProjectionError> {
     let now = chrono::Utc::now().naive_utc();
     let a = &c.args;
     let includes = strings(&a["includes"]);
@@ -225,7 +225,7 @@ async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> 
 #[derive(Default)]
 struct Tally {
     matched: usize,
-    unported: BTreeMap<&'static str, usize>,
+    unported: BTreeMap<String, usize>,
     mismatched: Vec<String>,
 }
 
@@ -242,7 +242,7 @@ async fn compare(s: &Setup, tamper: bool, limit: usize) -> BTreeMap<String, Tall
                 c.json,
                 body
             )),
-            Err(Unported(why)) => *t.unported.entry(why).or_default() += 1,
+            Err(why) => *t.unported.entry(format!("{why:?}")).or_default() += 1,
         }
     }
     by_kind

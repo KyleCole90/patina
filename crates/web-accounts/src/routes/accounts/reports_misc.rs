@@ -655,7 +655,7 @@ async fn load_user_displays(
             let obj = v.user_display_json(uid, None, &[])?;
             map.insert(uid, Value::Object(obj));
         }
-        Ok::<_, canvas_serializers::Unported>(map)
+        Ok::<_, canvas_serializers::ProjectionError>(map)
     })
     .await?
     .map_err(Fallback::from)
@@ -756,7 +756,7 @@ pub(super) async fn report_attachments_by_id(
     use canvas_flags::Env as FlagEnv;
     use canvas_policy::Policy;
     use canvas_policy::files_facts::load_files;
-    use canvas_serializers::Unported;
+    use canvas_serializers::ProjectionError;
     use canvas_serializers::attachment::{AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json};
 
     if ids.is_empty() {
@@ -793,7 +793,7 @@ pub(super) async fn report_attachments_by_id(
             let mut m = HashMap::new();
             for &aid in &ids {
                 if !facts.files.attachments.contains_key(&aid) {
-                    return Err(Unported("account_report attachment policy facts"));
+                    return Err(ProjectionError::Missing("account_report attachment policy facts"));
                 }
                 let obj = attachment_json(&p, &arows, me, domain_root, &call.origin, aid, &url_opts, &att_opts)?;
                 m.insert(aid, Value::Object(obj));

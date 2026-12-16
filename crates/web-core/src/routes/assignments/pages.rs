@@ -14,7 +14,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
-use canvas_serializers::{Unported, View};
+use canvas_serializers::{ProjectionError, View};
 use chrono::{Datelike, NaiveDateTime};
 use minijinja::{Environment, context};
 use serde_json::{Map, Value, json};
@@ -252,7 +252,7 @@ pub async fn native_assignment_allowed(
             av.assignment_lock_info_unchecked(row).map(|l| l.is_none())
         }).await?;
         match lock {
-            Err(Unported(crate::routes::modules::progression::GATED_LOCK)) if rows.module_tag_locks.is_none() => {
+            Err(ProjectionError::AssignmentLock(_)) if rows.module_tag_locks.is_none() => {
                 rows.module_tag_locks = Some(crate::routes::modules::progression::assignment_gated_locks(
                     &req.ctx, course_id, shell.user.id, &rows, assignment_id,
                 ).await?);

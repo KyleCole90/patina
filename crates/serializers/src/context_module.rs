@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use crate::attachment::{AttachmentNeed, AttachmentRows};
 use crate::locked_for::{ContextModuleLock, LockInfo, locked_json};
-use crate::{Json, Unported, opt, time};
+use crate::{Json, ProjectionError, opt, time};
 
 pub const MAX_INLINE_ITEMS: usize = 100;
 
@@ -25,13 +25,13 @@ pub const MAX_INLINE_ITEMS: usize = 100;
 /// The web layer needs the offending value to reproduce a Ruby exception.
 #[derive(Debug)]
 pub enum ModuleError {
-    Unported(Unported),
+    Projection(ProjectionError),
     Stored(mdb::StoredYamlError),
 }
 
-impl From<Unported> for ModuleError {
-    fn from(e: Unported) -> Self {
-        Self::Unported(e)
+impl From<ProjectionError> for ModuleError {
+    fn from(e: ProjectionError) -> Self {
+        Self::Projection(e)
     }
 }
 
@@ -163,13 +163,13 @@ pub struct ModuleRows {
     /// Reused shared serializer rows for `content_details` on Assignments and Attachments.
     pub assignment_rows: Option<AssignmentRows>,
     /// `HostUrl.default_host`, for local-storage thumbnail URLs in `content_details`;
-    /// `None` leaves files with thumbnails unported.
+    /// Required for files with local thumbnails.
     pub thumbnail_host: Option<String>,
     pub media_thumbnails: HashMap<i64, String>,
     pub attachment_rows: Option<AttachmentRows>,
     /// Progressions for `viewer` across loaded modules (used by `locked_for?`).
     pub viewer_progressions: HashMap<i64, ProgressionRow>,
-    /// `Course#user_has_been_observer?(viewer)`; `None` leaves gated contentless tags unported.
+    /// `Course#user_has_been_observer?(viewer)`; required for gated contentless tags.
     pub viewer_observer: Option<bool>,
     /// The first locking module, or an accessible tag, after evaluating progressions.
     pub content_locks: HashMap<(&'static str, i64), Option<canvas_policy::module_lock::LockedModuleInfo>>,
@@ -469,7 +469,7 @@ impl<'a> ModuleView<'a> {
             .grants(self.p.context_module(module_id), self.me(), right)
     }
 
-    fn visible_tags_for_module(&self, module_id: i64) -> Result<Vec<&'a ContentTagRow>, Unported> {
+    fn visible_tags_for_module(&self, module_id: i64) -> Result<Vec<&'a ContentTagRow>, ProjectionError> {
         let is_teacher = self.cm_can(module_id, "read_as_admin");
         let ids = self
             .rows
@@ -514,7 +514,7 @@ impl<'a> ModuleView<'a> {
             .rows
             .modules
             .get(&args.module_id)
-            .ok_or(Unported("context_module not loaded"))?;
+            .ok_or(ProjectionError::Missing("context_module not loaded"))?;
 
         let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())?;
         let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())?;
@@ -638,16 +638,16 @@ impl<'a> ModuleView<'a> {
             .rows
             .tags
             .get(&args.tag_id)
-            .ok_or(Unported("content_tag not loaded"))?;
+            .ok_or(ProjectionError::Missing("content_tag not loaded"))?;
         let mid = args
             .module_id
             .or(tag.context_module_id)
-            .ok_or(Unported("content_tag missing context_module_id"))?;
+            .ok_or(ProjectionError::Missing("content_tag missing context_module_id"))?;
         let cm = self
             .rows
             .modules
             .get(&mid)
-            .ok_or(Unported("context_module not loaded"))?;
+            .ok_or(ProjectionError::Missing("context_module not loaded"))?;
 
         let ct = tag.content_type_str();
         let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())?;
@@ -697,12 +697,12 @@ impl<'a> ModuleView<'a> {
         // page_url + publish_at (WikiPage only has publish_at)
         let mut wiki_url_opt: Option<&str> = None;
         if ct == "WikiPage" {
-            let cid = tag.content_id.ok_or(Unported("wiki_page tag missing content_id"))?;
+            let cid = tag.content_id.ok_or(ProjectionError::Missing("wiki_page tag missing content_id"))?;
             let wp = self
                 .rows
                 .wiki_pages
                 .get(&cid)
-                .ok_or(Unported("wiki_page not loaded"))?;
+                .ok_or(ProjectionError::Missing("wiki_page not loaded"))?;
             let url = match wp.lookup_slug.as_deref() {
                 Some(slug) if self.p.feature_enabled(self.p.site_admin(), "permanent_page_links") => slug,
                 _ => wp.url.as_deref().unwrap_or(""),
@@ -715,7 +715,7 @@ impl<'a> ModuleView<'a> {
         // url (API endpoint)
         let api_url = match ct {
             "Quizzes::Quiz" | "Quiz" => {
-                let cid = tag.content_id.ok_or(Unported("quiz tag missing content_id"))?;
+                let cid = tag.content_id.ok_or(ProjectionError::Missing("quiz tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/quizzes/{}",
                     self.origin, cm.context_id, cid
@@ -724,7 +724,7 @@ impl<'a> ModuleView<'a> {
             "DiscussionTopic" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("discussion tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("discussion tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/discussion_topics/{}",
                     self.origin, cm.context_id, cid
@@ -733,7 +733,7 @@ impl<'a> ModuleView<'a> {
             "Assignment" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("assignment tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("assignment tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/assignments/{}",
                     self.origin, cm.context_id, cid
@@ -749,7 +749,7 @@ impl<'a> ModuleView<'a> {
             "Attachment" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("attachment tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("attachment tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/files/{}",
                     self.origin, cm.context_id, cid
@@ -950,22 +950,22 @@ impl<'a> ModuleView<'a> {
             "Assignment" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("assignment tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("assignment tag missing content_id"))?;
                 self.assignment_content_details(cid, cm, "assignment", for_admin, &mut details)?;
             }
             "Attachment" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("attachment tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("attachment tag missing content_id"))?;
                 let att = self
                     .rows
                     .attachments
                     .get(&cid)
-                    .ok_or(Unported("attachment not loaded"))?;
+                    .ok_or(ProjectionError::Missing("attachment not loaded"))?;
                 // `details[:usage_rights] = attachment.usage_rights`, rendered with its JSON root.
                 if let Some(raw) = att.usage_rights_json.as_deref() {
                     let ur: Value = serde_json::from_str(raw)
-                        .map_err(|_| Unported("content_details attachment usage_rights"))?;
+                        .map_err(|_| ProjectionError::Missing("content_details attachment usage_rights"))?;
                     details.insert("usage_rights".into(), json!({ "usage_rights": ur }));
                 }
                 if att.locked == Some(true) {
@@ -973,7 +973,7 @@ impl<'a> ModuleView<'a> {
                 }
                 // Folder chain (the file's folder first) for `hidden?` and `Folder.is_locked?`.
                 let chain: Vec<Value> = match att.folder_chain_json.as_deref() {
-                    Some(raw) => serde_json::from_str(raw).map_err(|_| Unported("attachment folder chain"))?,
+                    Some(raw) => serde_json::from_str(raw).map_err(|_| ProjectionError::Missing("attachment folder chain"))?,
                     None => vec![],
                 };
                 let ts = |v: &Value, k: &str| {
@@ -1007,7 +1007,7 @@ impl<'a> ModuleView<'a> {
                     let thumb = match (att.thumb_id, att.media_id.as_ref(), self.rows.thumbnail_host.as_deref()) {
                         (None, None, _) => Value::Null,
                         (None, Some(_), _) => Value::String(self.rows.media_thumbnails.get(&cid)
-                            .ok_or(Unported::KALTURA_CONFIG)?.clone()),
+                            .ok_or(ProjectionError::NilMethod("[]"))?.clone()),
                         (Some(tid), _, Some(host)) => {
                             let root = cm.root_account_id.unwrap_or(self.domain_root);
                             let mut url = format!("http://{host}/images/thumbnails/show/{tid}");
@@ -1017,7 +1017,7 @@ impl<'a> ModuleView<'a> {
                             }
                             Value::String(url)
                         }
-                        _ => return Err(Unported("content_details attachment thumbnail_url")),
+                        _ => return Err(ProjectionError::Missing("content_details attachment thumbnail_url")),
                     };
                     details.insert("thumbnail_url".into(), thumb);
                     // `Attachment#locked_for?(user, check_policies: true)`
@@ -1041,7 +1041,7 @@ impl<'a> ModuleView<'a> {
                         Some(plain(None, att.lock_at, None))
                     } else if att.could_be_locked == Some(true) {
                         match module_status(&att.tag_module_states, &att.tag_module_unlocks, &att.tag_module_gated, &att.tag_module_ids, &att.tag_positions) {
-                            None => return Err(Unported("content_details attachment lock_for non-admin")),
+                            None => return Err(ProjectionError::Missing("content_details attachment lock_for non-admin")),
                             Some(false) => None,
                             Some(true) => {
                                 let mut li = module_lock(asset.clone());
@@ -1065,12 +1065,12 @@ impl<'a> ModuleView<'a> {
             "WikiPage" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("wiki_page tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("wiki_page tag missing content_id"))?;
                 let wp = self
                     .rows
                     .wiki_pages
                     .get(&cid)
-                    .ok_or(Unported("wiki_page not loaded"))?;
+                    .ok_or(ProjectionError::Missing("wiki_page not loaded"))?;
                 // content_details reads the page's attributes, even for a graded page.
                 // The assignment participates only in the non-admin lock check.
                 let admin = self.cm_can(cm.id, "read_as_admin");
@@ -1094,7 +1094,7 @@ impl<'a> ModuleView<'a> {
                         Some(date_lock(asset, unlock, None, None))
                     } else if wp.could_be_locked == Some(true)
                         && module_status(&wp.tag_module_states, &wp.tag_module_unlocks, &wp.tag_module_gated, &wp.tag_module_ids, &wp.tag_positions)
-                            .ok_or(Unported("content_details wiki_page locked_for non-admin"))?
+                            .ok_or(ProjectionError::Missing("content_details wiki_page locked_for non-admin"))?
                     {
                         Some(module_lock(format!("wiki_page_{cid}")))
                     } else if !paced && lock.is_some_and(|l| l < self.now) {
@@ -1115,12 +1115,12 @@ impl<'a> ModuleView<'a> {
             "Quizzes::Quiz" | "Quiz" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("quiz tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("quiz tag missing content_id"))?;
                 let q = self
                     .rows
                     .quizzes
                     .get(&cid)
-                    .ok_or(Unported("quiz not loaded"))?;
+                    .ok_or(ProjectionError::Missing("quiz not loaded"))?;
                 let q_admin = self.cm_can(cm.id, "read_as_admin");
                 let q_status = module_status(&q.tag_module_states, &q.tag_module_unlocks, &q.tag_module_gated, &q.tag_module_ids, &q.tag_positions);
                 // `item.overridden_for(user)`: a graded quiz's overrides are its assignment's.
@@ -1173,7 +1173,7 @@ impl<'a> ModuleView<'a> {
                         && let Some(lock) = av.assignment_lock_info(a)?
                     {
                         Some(lock)
-                    } else if !q_admin && q_status.ok_or(Unported("content_details for quiz non-admin"))? {
+                    } else if !q_admin && q_status.ok_or(ProjectionError::Missing("content_details for quiz non-admin"))? {
                         Some(module_lock(q_asset))
                     } else if !course.is_public
                         && !self.p.grants(course, self.viewer.map(UserId), "participate_as_student")
@@ -1203,12 +1203,12 @@ impl<'a> ModuleView<'a> {
             "DiscussionTopic" => {
                 let cid = tag
                     .content_id
-                    .ok_or(Unported("discussion tag missing content_id"))?;
+                    .ok_or(ProjectionError::Missing("discussion tag missing content_id"))?;
                 let dt = self
                     .rows
                     .discussions
                     .get(&cid)
-                    .ok_or(Unported("discussion not loaded"))?;
+                    .ok_or(ProjectionError::Missing("discussion not loaded"))?;
                 if let Some(aid) = dt.assignment_id {
                     self.assignment_content_details(aid, cm, "topic", for_admin, &mut details)?;
                 } else {
@@ -1244,7 +1244,7 @@ impl<'a> ModuleView<'a> {
                                 missing_permission: None,
                             };
                             match module_status(&dt.tag_module_states, &dt.tag_module_unlocks, &dt.tag_module_gated, &dt.tag_module_ids, &dt.tag_positions) {
-                                None => return Err(Unported("content_details for ungraded discussion")),
+                                None => return Err(ProjectionError::Missing("content_details for ungraded discussion")),
                                 Some(true) => Some(module_lock(format!("discussion_topic_{cid}"))),
                                 Some(false) if dt.locked == Some(true) => Some(topic_lock),
                                 Some(false) => dt.root_topic_id
@@ -1295,12 +1295,12 @@ impl<'a> ModuleView<'a> {
     fn overridden_assignment_dates(
         &self,
         cid: i64,
-    ) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>), Unported> {
+    ) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>), ProjectionError> {
         let av = self
             .assignment_view
             .as_ref()
-            .ok_or(Unported("assignment_view not provided"))?;
-        let assignment = av.rows.assignments.get(&cid).ok_or(Unported("assignment not loaded"))?;
+            .ok_or(ProjectionError::Missing("assignment_view not provided"))?;
+        let assignment = av.rows.assignments.get(&cid).ok_or(ProjectionError::Missing("assignment not loaded"))?;
         let (unlock, lock, due) = av.overridden_dates_for(assignment, self.viewer);
         Ok((due, unlock, lock))
     }
@@ -1312,16 +1312,16 @@ impl<'a> ModuleView<'a> {
         item_type: &str,
         for_admin: bool,
         details: &mut Map<String, Value>,
-    ) -> Result<(), Unported> {
+    ) -> Result<(), ProjectionError> {
         let av = self
             .assignment_view
             .as_ref()
-            .ok_or(Unported("assignment_view not provided"))?;
+            .ok_or(ProjectionError::Missing("assignment_view not provided"))?;
         let a = av
             .rows
             .assignments
             .get(&cid)
-            .ok_or(Unported("assignment not loaded"))?;
+            .ok_or(ProjectionError::Missing("assignment not loaded"))?;
         let (unlock_at, lock_at, due_at) = av.overridden_dates_for(a, self.viewer);
         if let Some(d) = due_at {
             details.insert("due_at".into(), time(Some(d)));
@@ -1353,7 +1353,7 @@ impl<'a> ModuleView<'a> {
         &self,
         tag: &ContentTagRow,
         cm: &ContextModuleRow,
-    ) -> Result<Option<LockInfo>, Unported> {
+    ) -> Result<Option<LockInfo>, ProjectionError> {
         if cm.deleted() {
             return Ok(None);
         }
@@ -1361,9 +1361,9 @@ impl<'a> ModuleView<'a> {
             return Ok(None);
         }
         let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-            .map_err(|_| Unported("context_module prerequisites yaml"))?;
+            .map_err(|e| ProjectionError::ModuleYaml(Box::new(e)))?;
         let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Unported("context_module completion_requirements yaml"))?;
+            .map_err(|e| ProjectionError::ModuleYaml(Box::new(e)))?;
         let to_be_unlocked = cm.unlock_at.is_some_and(|u| u > self.now);
         let active_prereqs = prereqs
             .iter()
@@ -1400,14 +1400,14 @@ impl<'a> ModuleView<'a> {
             Some(true) => true,
             Some(false) => {
                 let Some(p) = self.rows.viewer_progressions.get(&cm.id) else {
-                    return Err(Unported("content_tag locked_for progression check"));
+                    return Err(ProjectionError::Missing("content_tag locked_for progression check"));
                 };
                 let seq_locked = tag.context_module_id == Some(cm.id)
                     && cm.require_sequential_progress == Some(true)
                     && p.current_position.zip(tag.position).is_some_and(|(cp, tp)| cp < tp);
                 p.workflow_state != "locked" && !seq_locked
             }
-            None => return Err(Unported("content_tag locked_for progression check")),
+            None => return Err(ProjectionError::Missing("content_tag locked_for progression check")),
         };
         if !available {
             return Ok(Some(lock(None)));

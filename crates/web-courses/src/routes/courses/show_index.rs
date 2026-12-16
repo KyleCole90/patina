@@ -9,7 +9,7 @@ use canvas_db::courses_rows::{self as cdb, UserCourseEnrollment};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::course::CourseArgs;
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::{Need, Rows, ProjectionError};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -698,7 +698,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
                     }
                     Ok(Value::Object(out))
                 })
-                .collect::<Result<Vec<Value>, Unported>>()
+                .collect::<Result<Vec<Value>, ProjectionError>>()
         })
         .await??;
 

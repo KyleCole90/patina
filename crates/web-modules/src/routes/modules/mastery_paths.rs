@@ -146,7 +146,7 @@ async fn assignment_jsons(
                 })?;
                 m.insert(id, Value::Object(aj));
             }
-            Ok::<_, canvas_serializers::Unported>(m)
+            Ok::<_, canvas_serializers::ProjectionError>(m)
         })
         .await?;
     Ok(out?)

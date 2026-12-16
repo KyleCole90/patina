@@ -843,7 +843,7 @@ async fn load_observed_users(
     let includes = vec!["avatar_url".to_string()];
     let excludes = vec!["pseudonym".to_string()];
     let origin = req.base_url();
-    let users_json: Result<Vec<Value>, canvas_serializers::Unported> = sflags
+    let users_json: Result<Vec<Value>, canvas_serializers::ProjectionError> = sflags
         .settle(&senv, |f| {
             let p = Policy::new(&sfacts, f, now);
             let view = canvas_serializers::View {

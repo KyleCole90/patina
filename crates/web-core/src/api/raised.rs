@@ -143,7 +143,7 @@ impl From<canvas_serializers::context_module::ModuleError> for Fallback {
     fn from(error: canvas_serializers::context_module::ModuleError) -> Self {
         use canvas_serializers::context_module::ModuleError;
         match error {
-            ModuleError::Unported(e) => e.into(),
+            ModuleError::Projection(e) => e.into(),
             ModuleError::Stored(e) => stored_yaml(e),
         }
     }

@@ -25,7 +25,7 @@ use canvas_jobs::ruby::{
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::{Need, Rows, ProjectionError};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -765,7 +765,7 @@ async fn students_action(call: Call, raw_course: String, is_api: bool, lang: Opt
                     })
                     .map(Value::Object)
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     let mut res = call.json(Value::Array(body));
@@ -869,7 +869,7 @@ async fn recent_students_action(call: Call, raw_course: String, lang: Option<Str
                     );
                     Ok(Value::Object(obj))
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
@@ -1033,7 +1033,7 @@ async fn content_share_users_action(
                     })
                     .map(Value::Object)
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     Ok(api::with_link(call.json(Value::Array(body)), &link))

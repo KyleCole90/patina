@@ -346,7 +346,7 @@ pub async fn conversation_message_json(
                         )?;
                         out.push(Value::Object(obj));
                     }
-                    Ok::<_, canvas_serializers::Unported>(out)
+                    Ok::<_, canvas_serializers::ProjectionError>(out)
                 })
                 .await?;
             rendered.map_err(Fallback::from)?

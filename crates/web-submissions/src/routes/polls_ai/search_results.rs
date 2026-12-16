@@ -18,7 +18,7 @@ use canvas_policy::{
     wiki_page::{WikiPageLockInfo, WikiScope, load_wiki},
 };
 use canvas_serializers::{
-    Unported, View,
+    ProjectionError, View,
     assignment::{AssignmentNeed, AssignmentRows, AssignmentView},
     discussion::{DiscussionNeed, DiscussionRows, DiscussionView},
 };
@@ -165,7 +165,7 @@ async fn assignment(e: &Env<'_>, course: i64, id: i64) -> Result<(bool, Option<S
             })
             .await?;
         match answer {
-            Err(Unported(modules::progression::GATED_LOCK)) if rows.module_tag_locks.is_none() => {
+            Err(ProjectionError::AssignmentLock(_)) if rows.module_tag_locks.is_none() => {
                 rows.module_tag_locks = Some(
                     modules::progression::assignment_gated_locks(
                         &e.call.ctx,

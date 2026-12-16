@@ -5,7 +5,7 @@ use canvas_policy::ids::AccountId;
 use serde_json::{Map, Value};
 
 use crate::course::tz_name;
-use crate::{Json, Unported, View, opt};
+use crate::{Json, ProjectionError, View, opt};
 
 /// `Account.time_zone_attribute_defaults[:default_time_zone]`: "America/Denver",
 /// or "UTC" under the Rails test harness (`rails_test_mode.rb`).
@@ -23,7 +23,7 @@ pub fn utc_default_time_zone() -> bool {
 }
 
 /// The includes `account_json` reads that the port doesn't build.
-const UNPORTED_INCLUDES: &[(&str, &str)] = &[
+const EXTRA_INCLUDES: &[(&str, &str)] = &[
     ("registration_settings", "account_json registration_settings"),
     ("services", "account_json services"),
     ("global_id", "account_json global_id"),
@@ -44,7 +44,7 @@ impl View<'_> {
     }
 
     /// `Account#default_time_zone`: its own, a root's default, or its root's.
-    pub(crate) fn default_time_zone(&self, id: i64) -> Result<String, Unported> {
+    pub(crate) fn default_time_zone(&self, id: i64) -> Result<String, ProjectionError> {
         let a = self.account_row(id);
         match (&a.default_time_zone, a.root_account_id) {
             (Some(z), _) => Ok(z.clone()),
@@ -89,8 +89,8 @@ impl View<'_> {
             json.insert("default_time_zone".into(), tz_name(&zone).into());
             return Ok(json);
         }
-        if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(includes, i)) {
-            return Err(Unported(why));
+        if let Some((_, why)) = EXTRA_INCLUDES.iter().find(|(i, _)| has(includes, i)) {
+            return Err(ProjectionError::Missing(why));
         }
         json.insert(
             "default_storage_quota_mb".into(),

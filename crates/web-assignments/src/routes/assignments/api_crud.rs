@@ -13,7 +13,7 @@ use canvas_db::assignment_versions as av;
 use canvas_db::assignments_store as store;
 use canvas_db::serializer_assignment_rows as adb;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_serializers::Unported;
+use canvas_serializers::ProjectionError;
 use canvas_serializers::assignment::{
     AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentSubmission, AssignmentView,
 };
@@ -216,7 +216,7 @@ async fn show_action(
                 .coursework
                 .assignments
                 .get(&asg_id)
-                .ok_or(Unported("assignment policy fact missing"))?;
+                .ok_or(ProjectionError::Missing("assignment policy fact missing"))?;
             if !p.grants(a_fact, me.map(UserId), "read") {
                 return Ok(Err(()));
             }

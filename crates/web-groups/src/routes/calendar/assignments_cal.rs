@@ -1201,7 +1201,7 @@ pub(super) async fn course_atom_assignments(
                 }
             }
         }
-        Ok::<_, canvas_serializers::Unported>(locked)
+        Ok::<_, canvas_serializers::ProjectionError>(locked)
     }).await??;
     Ok(rows.assignments.into_iter().map(|(id, row)| (id, FeedAssignment {
         row, applied_overrides: vec![], include_description: false, locked: locked.contains(&id),

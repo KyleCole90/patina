@@ -1072,9 +1072,6 @@ pub async fn item_locked(
     Ok(all_locked.then(|| first_cm.info()))
 }
 
-/// The serializer reason [`assignment_gated_locks`] resolves.
-pub const GATED_LOCK: &str = canvas_serializers::assignment::GATED_MODULE_LOCK;
-
 /// [`gated_tag_locks`] for the module tags of one loaded assignment.
 pub async fn assignment_gated_locks(
     ctx: &crate::ctx::Ctx,

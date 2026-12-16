@@ -5,10 +5,10 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
-use crate::{Json, Unported, View, opt, service_enabled, time};
+use crate::{Json, ProjectionError, View, opt, service_enabled, time};
 
 /// The includes `user_json` reads that the port doesn't build.
-const UNPORTED_INCLUDES: &[(&str, &str)] = &[
+const EXTRA_INCLUDES: &[(&str, &str)] = &[
     ("deleted_pseudonyms", "user_json deleted_pseudonyms"),
     ("avatar_state", "user_json avatar_state"),
     ("sections", "user_json sections"),
@@ -62,7 +62,7 @@ impl View<'_> {
         let args = UserArgs { user, includes: &[], course: None, enrollments: None, excludes: &[] };
         match self.user_json(&args) {
             Ok(json) => json,
-            Err(Unported(why)) => unreachable!("user_json with no includes: {why}"),
+            Err(error) => unreachable!("user_json with no includes: {error:?}"),
         }
     }
 
@@ -72,8 +72,8 @@ impl View<'_> {
             Some(RosterContext::Account(id)) => self.account_can(id, right),
             None => a.course.is_some_and(|id| self.course_can(id, right)),
         };
-        if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(a.includes, i)) {
-            return Err(Unported(why));
+        if let Some((_, why)) = EXTRA_INCLUDES.iter().find(|(i, _)| has(a.includes, i)) {
+            return Err(ProjectionError::Missing(why));
         }
         let u = self.user(a.user);
         let mut json = Map::new();
@@ -141,7 +141,7 @@ impl View<'_> {
         }
         if let Some(ids) = a.enrollments {
             if has(a.includes, "current_grading_period_scores") && !self.rows.current_period_scores_loaded {
-                return Err(Unported("grading periods"));
+                return Err(ProjectionError::Missing("grading periods"));
             }
             let opts = crate::enrollment::Opts {
                 user: u.id,
@@ -157,7 +157,7 @@ impl View<'_> {
         let personal = !has(a.excludes, "personal_info");
         if has(a.includes, "email") && personal {
             if a.course.is_none() && roster.is_none() {
-                return Err(Unported("user_json email without a context"));
+                return Err(ProjectionError::Missing("user_json email without a context"));
             }
             if can("read_email_addresses") {
                 json.insert("email".into(), opt(self.rows.emails.get(&u.id).cloned()));
@@ -202,7 +202,7 @@ impl View<'_> {
                     .collect(),
                 Some(_) => vec![],
                 None if self.rows.admin_analytics_tool => {
-                    return Err(Unported("roster custom links from an admin analytics tool"));
+                    return Err(ProjectionError::Missing("roster custom links from an admin analytics tool"));
                 }
                 None => vec![],
             };
@@ -221,23 +221,23 @@ impl View<'_> {
         excludes: &[String],
     ) -> Json {
         let uuid = has(includes, "uuid");
-        if let Some((_, why)) = UNPORTED_INCLUDES.iter().filter(|(i, _)| *i != "uuid").find(|(i, _)| has(includes, i)) {
-            return Err(Unported(why));
+        if let Some((_, why)) = EXTRA_INCLUDES.iter().filter(|(i, _)| *i != "uuid").find(|(i, _)| has(includes, i)) {
+            return Err(ProjectionError::Missing(why));
         }
         if includes.iter().any(|i| i != "uuid") {
-            return Err(Unported("user_json_in_account with includes"));
+            return Err(ProjectionError::Missing("user_json_in_account with includes"));
         }
         let mut json = self.user_json_in_account_bare(user, account, excludes);
         let u = self.user(user);
         if uuid {
             // `UserPastLtiId.uuid_for_user_in_context(user, account)`
             if u.has_past_lti_ids {
-                return Err(Unported("user_json past_uuid"));
+                return Err(ProjectionError::Missing("user_json past_uuid"));
             }
             json.insert("uuid".into(), opt(u.uuid.clone()));
             let root = self.rows.accounts.get(&self.domain_root).map(|a| a.row.uuid.clone());
             let Some(root_uuid) = root else {
-                return Err(Unported("user_json account_uuid"));
+                return Err(ProjectionError::Missing("user_json account_uuid"));
             };
             json.insert("account_uuid".into(), opt(root_uuid));
         }
@@ -316,7 +316,7 @@ impl View<'_> {
         let prefs = Settings::parse(u.preferences.as_deref());
         if prefs.truthy("fake_student") {
             if !self.rows.fake_students_loaded {
-                return Err(Unported("user_display_json fake_student"));
+                return Err(ProjectionError::Missing("user_display_json fake_student"));
             }
             if self.rows.fake_students.contains(&u.id) {
                 json.insert("fake_student".into(), true.into());
@@ -387,7 +387,7 @@ impl View<'_> {
     }
 
     /// `AvatarHelper.avatar_url_for_user(user, request, root_account: @domain_root_account)`.
-    pub fn avatar_url(&self, u: &User) -> Result<Option<String>, Unported> {
+    pub fn avatar_url(&self, u: &User) -> Result<Option<String>, ProjectionError> {
         let fallback = format!("{}/images/messages/avatar-50.png", self.origin);
         if !self.avatars_on(self.domain_root) {
             return Ok(Some(fallback));
@@ -426,7 +426,7 @@ impl View<'_> {
                 let tail = path.strip_prefix("images/thumbnails/").and_then(|t| t.split('\n').next());
                 if let Some(tail) = tail.filter(|t| !t.is_empty()) {
                     let Some(default_host) = self.rows.default_host.as_deref() else {
-                        return Err(Unported("avatar thumbnail on another domain"));
+                        return Err(ProjectionError::Missing("avatar thumbnail on another domain"));
                     };
                     if host == default_host && self.p.facts.default_account.0 == self.domain_root {
                         return Ok(Some(format!("{}/images/thumbnails/{tail}", self.origin)));

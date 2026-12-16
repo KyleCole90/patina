@@ -640,7 +640,7 @@ async fn allocate_action(
             let a = &arows.assignments[&asg.id];
             let vis = av.assignment_visible_to_user(a, Some(viewer));
             let lock = av.assignment_lock_info(a)?.map(|l| (l.unlock_at, l.lock_at));
-            Ok::<_, canvas_serializers::Unported>((vis, lock))
+            Ok::<_, canvas_serializers::ProjectionError>((vis, lock))
         })
         .await??;
     let flag_on = perm
@@ -1055,7 +1055,7 @@ async fn render_assessment_requests(
                     &av, &extras, ar, s, a, includes,
                 )?));
             }
-            Ok::<_, canvas_serializers::Unported>(arr)
+            Ok::<_, canvas_serializers::ProjectionError>(arr)
         })
         .await??;
 

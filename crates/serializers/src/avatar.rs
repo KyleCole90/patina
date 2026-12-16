@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 
 use crate::assignment::AssignmentView;
-use crate::{Json, Unported};
+use crate::{Json, ProjectionError};
 
 /// `User.avatar_fallback_url(fallback, request)` for a relative path on `origin`.
 pub fn avatar_fallback_url(fallback: Option<&str>, origin: &str) -> String {
@@ -293,7 +293,7 @@ pub fn avatar_url_json(
 
 impl AssignmentView<'_> {
     /// `Api::V1::Avatar#avatars_json_for_user(user)`.
-    pub fn avatars_json_for_user(&self, user_id: i64, api_request: bool) -> Result<Vec<Value>, Unported> {
+    pub fn avatars_json_for_user(&self, user_id: i64, api_request: bool) -> Result<Vec<Value>, ProjectionError> {
         let email = self.view.rows.emails.get(&user_id).map(String::as_str);
         let origin = self.view.origin;
         let key = self.encryption_key;
@@ -316,7 +316,7 @@ impl AssignmentView<'_> {
             .get(&user_id)
             .is_some_and(|pics| pics.iter().any(|p| p.has_thumbnail))
         {
-            return Err(Unported("avatar attachment_json"));
+            return Err(ProjectionError::Missing("avatar attachment_json"));
         }
 
         let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), origin);
@@ -343,7 +343,7 @@ impl AssignmentView<'_> {
         api_request: bool,
     ) -> Json {
         if kind == "attachment" {
-            return Err(Unported("avatar attachment_json"));
+            return Err(ProjectionError::Missing("avatar attachment_json"));
         }
         Ok(avatar_url_json(
             user_id,

@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use canvas_db::audit_rows::{self, AuthEventRow, AuthFilter, BookmarkCursor};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
-use canvas_serializers::{Need, Rows, Unported, time};
+use canvas_serializers::{Need, Rows, ProjectionError, time};
 use serde_json::{Value, json};
 
 use super::bookmark::{self, MergedPage, SimplePage, parse_query_time};
@@ -375,7 +375,7 @@ async fn render_compound(call: &Call, events: &[AuthEventRow], link: &str) -> Ou
     let mut perm = Perm::load(call, &scope).await?;
 
     let (logins_json, accounts_json, users_json) = perm
-        .ask(|p| -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), Unported> {
+        .ask(|p| -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), ProjectionError> {
             let v = view(call, p, &rows);
             let mut sis_rights: HashMap<i64, bool> = HashMap::new();
             let logins: Vec<Value> = pseudonyms

@@ -40,7 +40,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::{Need, Rows, ProjectionError};
 use serde_json::Value;
 
 use super::ported;
@@ -973,7 +973,7 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
                     }
                     Ok(Value::Object(json))
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     if log_roster {

@@ -22,7 +22,7 @@ use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{GroupJsonOpts, GroupNeed, GroupRows, group_json};
-use canvas_serializers::{Rows, Unported};
+use canvas_serializers::{Rows, ProjectionError};
 use serde_json::{Map, Value};
 
 use super::courses::{Perm, english, require_user, view};
@@ -289,7 +289,7 @@ pub async fn render_groups_json(
             groups
                 .iter()
                 .map(|g| group_json(&v, &gr, g.id, &opts))
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     Ok(out)

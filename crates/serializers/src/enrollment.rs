@@ -5,7 +5,7 @@ use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value};
 
 use crate::user::UserArgs;
-use crate::{Json, Unported, View, opt, time};
+use crate::{Json, ProjectionError, View, opt, time};
 
 /// `enrollment_json_opts` from `user_json`.
 pub struct Opts<'a> {
@@ -54,7 +54,7 @@ impl View<'_> {
         final_grade_override_enabled: Option<bool>,
     ) -> Json {
         let e = &self.rows.enrollments[&id];
-        let me = self.viewer.ok_or(Unported("enrollment_json without a viewer"))?;
+        let me = self.viewer.ok_or(ProjectionError::Missing("enrollment_json without a viewer"))?;
         let course = self.course(e.course_id);
         let section = &self.rows.sections[&e.course_section_id];
         let temp = self.p.feature_enabled(AccountId(course.row.root_account_id), "temporary_enrollments");
@@ -137,7 +137,7 @@ impl View<'_> {
             }
         }
         if has(includes, "can_be_removed") {
-            let ctx = context.ok_or(Unported("can_be_removed without a context"))?;
+            let ctx = context.ok_or(ProjectionError::Missing("can_be_removed without a context"))?;
             let sis_ok = !by_sis || self.course_can(ctx, "manage_account_settings") || self.course_can(ctx, "manage_sis");
             json.insert("can_be_removed".into(), (sis_ok && self.can_be_deleted_by(e, me, ctx)).into());
         }
@@ -146,7 +146,7 @@ impl View<'_> {
                 Some(state) => {
                     json.insert("temporary_enrollment_display_state".into(), state.into());
                 }
-                None => return Err(Unported("temporary_enrollment_display_state")),
+                None => return Err(ProjectionError::Missing("temporary_enrollment_display_state")),
             }
         }
         Ok(json)
@@ -200,7 +200,7 @@ impl View<'_> {
             None => match (fgo_setting, self.rows.final_grades_override.get(&e.course_id)) {
                 (false, _) => false,
                 (true, Some(&on)) => on,
-                (true, None) => return Err(Unported("final grade override")),
+                (true, None) => return Err(ProjectionError::Missing("final grade override")),
             },
         };
         let score = match period {
@@ -253,7 +253,7 @@ impl View<'_> {
     }
 
     /// `grade_permissions?(user, enrollment)`.
-    fn grade_permissions(&self, e: &Enrollment, me: i64) -> Result<bool, Unported> {
+    fn grade_permissions(&self, e: &Enrollment, me: i64) -> Result<bool, ProjectionError> {
         let hidden = self.course(e.course_id).settings.truthy("hide_final_grade");
         let p = self.p;
         let viewer = Some(UserId(me));

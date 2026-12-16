@@ -14,7 +14,7 @@ use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentR
 use canvas_serializers::assignment_group::AssignmentGroupArgs;
 use canvas_serializers::locked_for::locked_json;
 use canvas_serializers::submission::SubmissionArgs;
-use canvas_serializers::{Unported, View};
+use canvas_serializers::{ProjectionError, View};
 use canvas_web::api::Encoding;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
@@ -127,7 +127,7 @@ fn need(c: &Case) -> AssignmentNeed {
     }
 }
 
-fn run(av: &AssignmentView, c: &Case) -> Result<Value, Unported> {
+fn run(av: &AssignmentView, c: &Case) -> Result<Value, ProjectionError> {
     let a = &c.args;
     match c.kind.as_str() {
         "assignment" => {
@@ -272,7 +272,7 @@ async fn setup() -> Option<Setup> {
     })
 }
 
-async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> {
+async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, ProjectionError> {
     let now = c.now.unwrap_or_else(|| chrono::Utc::now().naive_utc());
     let mut rows = AssignmentRows::load(&s.pool, &need(c), s.domain_root, now).await.unwrap();
     if tamper {
@@ -344,7 +344,7 @@ async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> 
 #[derive(Default)]
 struct Tally {
     matched: usize,
-    unported: BTreeMap<&'static str, usize>,
+    unported: BTreeMap<String, usize>,
     mismatched: Vec<String>,
 }
 
@@ -393,7 +393,7 @@ async fn compare(s: &Setup, tamper: bool, limit_per_kind: usize) -> BTreeMap<Str
                 "viewer={:?} string_ids={} args={}\n  ruby {}\n  rust {}",
                 c.viewer, c.string_ids, c.args, c.json, body
             )),
-            Err(Unported(why)) => *t.unported.entry(why).or_default() += 1,
+            Err(why) => *t.unported.entry(format!("{why:?}")).or_default() += 1,
         }
     }
     by_kind

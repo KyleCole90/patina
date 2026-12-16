@@ -546,7 +546,7 @@ pub(super) async fn render_quiz_submissions_payload(
                         )?;
                         list.push(Value::Object(obj));
                     }
-                    Ok::<_, canvas_serializers::Unported>(list)
+                    Ok::<_, canvas_serializers::ProjectionError>(list)
                 })
                 .await?
                 .map_err(Fallback::from)?;
@@ -636,7 +636,7 @@ pub(super) async fn render_quiz_submissions_payload(
                         })?;
                         out.push(Value::Object(obj));
                     }
-                    Ok::<_, canvas_serializers::Unported>(out)
+                    Ok::<_, canvas_serializers::ProjectionError>(out)
                 })
                 .await?
                 .map_err(Fallback::from)?

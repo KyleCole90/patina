@@ -15,7 +15,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::user::UserArgs;
-use crate::{Json, Need, Unported, View, opt, time};
+use crate::{Json, Need, ProjectionError, View, opt, time};
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
     ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
@@ -334,7 +334,7 @@ pub fn group_json(view: &View<'_>, gr: &GroupRows, group_id: i64, opts: &GroupJs
         .unwrap_or_else(|| panic!("group {group_id} not loaded"));
 
     if has(opts.includes, "tabs") {
-        return Err(Unported("group_json tabs"));
+        return Err(ProjectionError::Missing("group_json tabs"));
     }
 
     let me = view.viewer.map(UserId);
@@ -367,7 +367,7 @@ pub fn group_json(view: &View<'_>, gr: &GroupRows, group_id: i64, opts: &GroupJs
     // `permissions` (added by api_json when include[]=permissions)
     if has(opts.includes, "permissions") {
         let Some(pg) = policy_group else {
-            return Err(Unported("group_json permissions without policy group"));
+            return Err(ProjectionError::Missing("group_json permissions without policy group"));
         };
         let can = |r: &str| view.p.grants(pg, me, r);
         let create_discussion_topic = can("create_forum") || can("moderate_forum");
@@ -387,7 +387,7 @@ pub fn group_json(view: &View<'_>, gr: &GroupRows, group_id: i64, opts: &GroupJs
         "Course" => "course_id",
         "Account" => "account_id",
         other => {
-            return Err(Unported(match other {
+            return Err(ProjectionError::Missing(match other {
                 _ => "group_json unknown context_type",
             }))
         }
@@ -522,7 +522,7 @@ pub fn group_json(view: &View<'_>, gr: &GroupRows, group_id: i64, opts: &GroupJs
     // include[]=can_access
     if has(opts.includes, "can_access") {
         let Some(pg) = policy_group else {
-            return Err(Unported("group_json can_access without policy group"));
+            return Err(ProjectionError::Missing("group_json can_access without policy group"));
         };
         hash.insert("can_access".into(), view.p.grants(pg, me, "read").into());
     }
@@ -530,7 +530,7 @@ pub fn group_json(view: &View<'_>, gr: &GroupRows, group_id: i64, opts: &GroupJs
     // include[]=can_message
     if has(opts.includes, "can_message") {
         let Some(pg) = policy_group else {
-            return Err(Unported("group_json can_message without policy group"));
+            return Err(ProjectionError::Missing("group_json can_message without policy group"));
         };
         hash.insert("can_message".into(), view.p.grants(pg, me, "send_messages").into());
     }
@@ -601,7 +601,7 @@ pub fn group_category_row_json(
         let id_key = match ct {
             "Course" => "course_id",
             "Account" => "account_id",
-            _ => return Err(Unported("group_category_json unknown context_type")),
+            _ => return Err(ProjectionError::Missing("group_category_json unknown context_type")),
         };
         hash.insert(id_key.into(), cid.into());
     }

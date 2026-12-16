@@ -10,7 +10,7 @@ use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::AccountId;
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
-use canvas_serializers::{Unported, View};
+use canvas_serializers::{ProjectionError, View};
 use serde_json::Value;
 
 use super::PageContext;
@@ -102,7 +102,7 @@ pub async fn page_assignments_json_for_req(
                     let ovs = match me {
                         Some(uid) => av
                             .overrides_for_viewer(aid, uid)
-                            .ok_or(Unported("wiki_page assignment_json overrides"))?,
+                            .ok_or(ProjectionError::Missing("wiki_page assignment_json overrides"))?,
                         None => vec![],
                     };
                     aj.insert(
@@ -111,7 +111,7 @@ pub async fn page_assignments_json_for_req(
                     );
                     Ok((aid, Value::Object(aj)))
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         }))
         .await?
         .map_err(Fallback::from)?;

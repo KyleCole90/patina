@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value};
 
-use crate::{Unported, opt, time};
+use crate::{ProjectionError, opt, time};
 
 /// A UTC time to its wall time in `Time.zone`.
 pub type ToLocal = Box<dyn Fn(NaiveDateTime) -> NaiveDateTime>;
@@ -106,7 +106,7 @@ pub fn locked_json(
     course_id: Option<i64>,
     origin: &str,
     now: NaiveDateTime,
-) -> Result<(), Unported> {
+) -> Result<(), ProjectionError> {
     insert_lock_fields(hash, lock_info, item_type, course_id, origin, now);
     Ok(())
 }
@@ -156,7 +156,7 @@ pub fn lock_explanation(
     course_id: Option<i64>,
     origin: &str,
     now: NaiveDateTime,
-) -> Result<String, Unported> {
+) -> Result<String, ProjectionError> {
     Ok(explanation(info, item_type, course_id, origin, now))
 }
 

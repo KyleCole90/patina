@@ -369,7 +369,7 @@ pub async fn render_submissions_for_viewer(
                 }
                 out.insert(sid, Value::Object(m));
             }
-            Ok::<_, canvas_serializers::Unported>((out, mark_ids))
+            Ok::<_, canvas_serializers::ProjectionError>((out, mark_ids))
         })
         .await??;
 

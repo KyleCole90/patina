@@ -20,7 +20,7 @@ use canvas_serializers::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
 };
 use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::{Need, Rows, ProjectionError};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{
@@ -858,7 +858,7 @@ async fn outstanding_index_action(
                     })?;
                     out.push(Value::Object(obj));
                 }
-                Ok::<_, Unported>(out)
+                Ok::<_, ProjectionError>(out)
             })
             .await?
             .map_err(Fallback::from)?
@@ -1173,7 +1173,7 @@ async fn submission_users_index_action(
                     }
                     out.push(Value::Object(obj));
                 }
-                Ok::<_, Unported>(out)
+                Ok::<_, ProjectionError>(out)
             })
             .await?
             .map_err(Fallback::from)?
@@ -1330,7 +1330,7 @@ async fn managed_quiz_data_action(
                         })?;
                         out.insert(uid, Value::Object(obj));
                     }
-                    Ok::<_, Unported>(out)
+                    Ok::<_, ProjectionError>(out)
                 })
                 .await?
                 .map_err(Fallback::from)?

@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use canvas_db::groups_collab_store as gdb;
 use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
-use canvas_serializers::{Rows, Unported};
+use canvas_serializers::{Rows, ProjectionError};
 use crate::api::Fallback;
 use crate::page::nav::esc;
 use crate::page;
@@ -95,7 +95,7 @@ pub async fn group_roster_page_with_headers(
         perm.ask(|p| {
             let v = super::view(&call, p, &rows);
             need.users.iter().map(|&id| Ok((id, v.avatar_url(v.user(id))?.unwrap_or_default())))
-                .collect::<Result<HashMap<_, _>, Unported>>()
+                .collect::<Result<HashMap<_, _>, ProjectionError>>()
         }).await??
     } else {
         HashMap::new()

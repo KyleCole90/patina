@@ -25,7 +25,7 @@ use crate::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
 };
 use crate::locked_for::{ContextModuleLock, LockInfo, lock_explanation, locked_json};
-use crate::{Json, Need, Rows, Unported, View, opt, time};
+use crate::{Json, Need, Rows, ProjectionError, View, opt, time};
 
 /// What a discussion topic / entry serializer batch needs loaded.
 #[derive(Clone, Debug, Default)]
@@ -97,6 +97,8 @@ pub struct DiscussionRows {
     pub ungraded_overrides: HashMap<i64, Vec<UngradedOverrideRow>>,
     /// Topics that have active `context_module` `content_tags`.
     pub topics_with_module_tags: HashSet<i64>,
+    /// Deep progression results for a topic embedded in assignment JSON.
+    pub evaluated_locks: HashMap<(i64, i64), canvas_policy::module_lock::ModuleLockOutcome>,
     /// Attachments referenced by `/files/<id>` links in topic/entry messages.
     pub rewrite_attachments: HashMap<i64, RewriteAttachmentRow>,
     pub has_brand_overrides: bool,
@@ -634,11 +636,11 @@ impl<'a> DiscussionView<'a> {
             .unwrap_or_else(|| panic!("discussion_entry {id} not loaded"))
     }
 
-    fn topic_context(&self, t: &TopicRow) -> Result<ContextKind, Unported> {
+    fn topic_context(&self, t: &TopicRow) -> Result<ContextKind, ProjectionError> {
         match t.context_type.as_str() {
             "Course" => Ok(ContextKind::Course(t.context_id)),
             "Group" => Ok(ContextKind::Group(t.context_id)),
-            _ => Err(Unported("discussion topic non-course/group context")),
+            _ => Err(ProjectionError::Missing("discussion topic non-course/group context")),
         }
     }
 
@@ -921,7 +923,7 @@ impl<'a> DiscussionView<'a> {
         &self,
         topic_id: i64,
         check_policies: bool,
-    ) -> Result<Option<LockInfo>, Unported> {
+    ) -> Result<Option<LockInfo>, ProjectionError> {
         if check_policies && self.topic_grants(topic_id, "read_as_admin") {
             return Ok(None);
         }
@@ -984,7 +986,7 @@ impl<'a> DiscussionView<'a> {
                     .is_some_and(|a| facts.courses.contains_key(&a.course_id));
                 match dt {
                     Some(dt) if loaded => self.view.p.topic_overridden_dates(dt, self.me()),
-                    _ => return Err(Unported("discussion_topic lock_info with assignment overrides")),
+                    _ => return Err(ProjectionError::Missing("discussion_topic lock_info with assignment overrides")),
                 }
             } else if let Some(a) = self.view.p.facts.coursework.assignments.get(&aid) {
                 (a.unlock_at, a.lock_at)
@@ -995,7 +997,7 @@ impl<'a> DiscussionView<'a> {
             if self.rows.topics_with_ungraded_overrides.contains(&t.id) {
                 // `overridden_for(user)` on the topic itself
                 let Some(dt) = self.view.p.facts.coursework.discussion_topics.get(&t.id) else {
-                    return Err(Unported("discussion_topic lock_info with ungraded overrides"));
+                    return Err(ProjectionError::Missing("discussion_topic lock_info with ungraded overrides"));
                 };
                 self.view.p.topic_overridden_dates(dt, self.me())
             } else {
@@ -1027,39 +1029,34 @@ impl<'a> DiscussionView<'a> {
             }));
         }
         if t.could_be_locked && self.rows.topics_with_module_tags.contains(&t.id) {
-            if t.context_type == "Course" {
-                match self.view.p.item_locked_by_module(
-                    &self.view.p.facts.wiki.module_locks,
-                    "DiscussionTopic",
-                    t.id,
-                    self.me(),
-                    true,
-                ) {
-                    canvas_policy::module_lock::ModuleLockOutcome::Unlocked => {}
-                    canvas_policy::module_lock::ModuleLockOutcome::Locked(m) => {
-                        return Ok(Some(LockInfo {
-                            asset_string,
-                            unlock_at: None,
-                            lock_at: None,
-                            can_view: None,
-                            context_module: Some(ContextModuleLock {
-                                id: m.id,
-                                name: m.name,
-                                context_type: m.context_type,
-                                context_id: m.context_id,
-                                workflow_state: m.workflow_state,
-                                unlock_at: m.unlock_at,
-                            }),
-                            manually_locked: None,
-                            missing_permission: None,
-                        }));
-                    }
-                    canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
-                        return Err(Unported("discussion_topic locked_by_module_item"));
-                    }
+            let user = self.me();
+            let evaluated = user.and_then(|u| self.rows.evaluated_locks.get(&(t.id, u.0)));
+            match evaluated.cloned().unwrap_or_else(|| self.view.p.item_locked_by_module(
+                &self.view.p.facts.wiki.module_locks, "DiscussionTopic", t.id, user, true,
+            )) {
+                canvas_policy::module_lock::ModuleLockOutcome::Unlocked => {}
+                canvas_policy::module_lock::ModuleLockOutcome::Locked(m) => {
+                    return Ok(Some(LockInfo {
+                        asset_string,
+                        unlock_at: None,
+                        lock_at: None,
+                        can_view: None,
+                        context_module: Some(ContextModuleLock {
+                            id: m.id,
+                            name: m.name,
+                            context_type: m.context_type,
+                            context_id: m.context_id,
+                            workflow_state: m.workflow_state,
+                            unlock_at: m.unlock_at,
+                        }),
+                        manually_locked: None,
+                        missing_permission: None,
+                    }));
                 }
-            } else {
-                return Err(Unported("discussion_topic locked_by_module_item"));
+                canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
+                    let uid = user.expect("only a signed-in user has a progression");
+                    return Err(ProjectionError::DiscussionLock { topic: t.id, user: uid.0 });
+                }
             }
         }
         if t.locked {
@@ -1084,7 +1081,7 @@ impl<'a> DiscussionView<'a> {
         user_id: Option<i64>,
         ctx: ContextKind,
         no_avatar_fallback: bool,
-    ) -> Result<Value, Unported> {
+    ) -> Result<Value, ProjectionError> {
         let Some(uid) = user_id else {
             return Ok(Value::Object(Map::new()));
         };
@@ -1108,7 +1105,7 @@ impl<'a> DiscussionView<'a> {
         Ok(Value::Object(m))
     }
 
-    fn podcast_url(&self, t: &TopicRow, ctx: ContextKind) -> Result<Value, Unported> {
+    fn podcast_url(&self, t: &TopicRow, ctx: ContextKind) -> Result<Value, ProjectionError> {
         if !t.podcast_enabled {
             return Ok(Value::Null);
         }
@@ -1124,14 +1121,14 @@ impl<'a> DiscussionView<'a> {
                 {
                     format!("course_{cuuid}")
                 } else {
-                    return Err(Unported("podcast_url missing course uuid"));
+                    return Err(ProjectionError::Missing("podcast_url missing course uuid"));
                 }
             }
             ContextKind::Group(gid) => {
                 if let Some(g) = self.rows.groups.get(&gid) {
                     format!("group_{}", g.uuid)
                 } else {
-                    return Err(Unported("podcast_url missing group uuid"));
+                    return Err(ProjectionError::Missing("podcast_url missing group uuid"));
                 }
             }
         };
@@ -1493,7 +1490,7 @@ impl<'a> DiscussionView<'a> {
         Ok(json)
     }
 
-    fn ungraded_discussion_overrides_json(&self, t: &TopicRow) -> Result<Value, Unported> {
+    fn ungraded_discussion_overrides_json(&self, t: &TopicRow) -> Result<Value, ProjectionError> {
         if self.view.viewer.is_none() || t.context_type == "Group" || t.is_announcement() {
             return Ok(Value::Null);
         }
@@ -1506,7 +1503,7 @@ impl<'a> DiscussionView<'a> {
                     && self.view.course_can(t.context_id, "read_as_admin");
                 // `Noop` overrides stay unless conditional release is off; ADHOC visibility
                 // for section-limited admins goes through `enrollments_visible_to`.
-                let viewer = self.me().ok_or(Unported("ungraded_discussion_overrides non-empty"))?;
+                let viewer = self.me().ok_or(ProjectionError::Missing("ungraded_discussion_overrides non-empty"))?;
                 let limited = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
                     e.user_id == viewer
                         && e.course_id == canvas_policy::ids::CourseId(t.context_id)
@@ -1515,18 +1512,18 @@ impl<'a> DiscussionView<'a> {
                 if ovs.iter().any(|o| o.set_type.as_deref() == Some("Noop"))
                     || (is_admin && limited && ovs.iter().any(|o| o.set_type.as_deref() == Some("ADHOC")))
                 {
-                    return Err(Unported("ungraded_discussion_overrides non-empty"));
+                    return Err(ProjectionError::Missing("ungraded_discussion_overrides non-empty"));
                 }
                 let ids = self
                     .view
                     .p
                     .topic_overrides_for_user(t.id, canvas_policy::ids::CourseId(t.context_id), viewer)
-                    .ok_or(Unported("ungraded_discussion_overrides non-empty"))?;
+                    .ok_or(ProjectionError::Missing("ungraded_discussion_overrides non-empty"))?;
                 let chosen = ids
                     .iter()
                     .map(|id| ovs.iter().find(|o| o.id == *id))
                     .collect::<Option<Vec<_>>>()
-                    .ok_or(Unported("ungraded_discussion_overrides non-empty"))?;
+                    .ok_or(ProjectionError::Missing("ungraded_discussion_overrides non-empty"))?;
                 // the synthetic section overrides skip every active section override
                 for ov in ovs {
                     if ov.set_type.as_deref() == Some("CourseSection") {
@@ -1754,7 +1751,7 @@ impl<'a> DiscussionView<'a> {
         location: &str,
         no_verifiers: bool,
         placeholder_host: bool,
-    ) -> Result<Option<String>, Unported> {
+    ) -> Result<Option<String>, ProjectionError> {
         let Some(s) = html else {
             return Ok(None);
         };
@@ -1768,7 +1765,7 @@ impl<'a> DiscussionView<'a> {
             return api_user_content(Some(s), self.rows.has_brand_overrides);
         }
         if self.rows.has_brand_overrides {
-            return Err(Unported("api_user_content brand overrides"));
+            return Err(ProjectionError::Missing("api_user_content brand overrides"));
         }
         let origin = if placeholder_host {
             "https://placeholder.invalid"
@@ -1810,7 +1807,7 @@ impl<'a> DiscussionView<'a> {
             return Ok(Some(rewritten));
         }
 
-        Err(Unported("api_user_content file link"))
+        Err(ProjectionError::Missing("api_user_content file link"))
     }
 
     fn rewrite_single_file_url(
@@ -2089,7 +2086,7 @@ fn extract_file_link_ids(html: &str, out: &mut Vec<i64>) {
 }
 
 /// Safe subset of `HtmlTextHelper#html_to_text(html, preserve_links: true)`.
-fn safe_html_to_text(html: Option<&str>) -> Result<Option<String>, Unported> {
+fn safe_html_to_text(html: Option<&str>) -> Result<Option<String>, ProjectionError> {
     let Some(s) = html else {
         return Ok(Some(String::new()));
     };
@@ -2104,7 +2101,7 @@ fn safe_html_to_text(html: Option<&str>) -> Result<Option<String>, Unported> {
             return Ok(Some(inner.trim().to_string()));
         }
     }
-    Err(Unported("html_to_text"))
+    Err(ProjectionError::Missing("html_to_text"))
 }
 
 /// `Api::V1::ExternalFeeds#external_feed_api_json`.

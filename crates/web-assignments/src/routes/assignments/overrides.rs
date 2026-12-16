@@ -14,7 +14,7 @@ use canvas_db::serializer_assignment_rows as adb;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_serializers::Unported;
+use canvas_serializers::ProjectionError;
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
@@ -159,12 +159,12 @@ fn visible_overrides_for_user<'a>(
     course_id: i64,
     asg_id: i64,
     user_id: i64,
-) -> Result<Vec<&'a adb::AssignmentOverride>, Unported> {
+) -> Result<Vec<&'a adb::AssignmentOverride>, ProjectionError> {
     let a = av
         .rows
         .assignments
         .get(&asg_id)
-        .ok_or(Unported("assignment not loaded"))?;
+        .ok_or(ProjectionError::Missing("assignment not loaded"))?;
     let c = &av.view.p.facts.courses[&CourseId(course_id)];
     let cw = &av.view.p.facts.coursework;
     let uid = UserId(user_id);
@@ -418,7 +418,7 @@ async fn index_action(call: Call, raw_course: String, raw_asg: String, lang: Opt
             };
             let ovs = visible_overrides_for_user(&av, course.id, asg_id, me)?;
             let out = av.assignment_overrides_json(&ovs)?;
-            Ok::<Vec<Value>, Unported>(out)
+            Ok::<Vec<Value>, ProjectionError>(out)
         })
         .await??;
 
@@ -490,7 +490,7 @@ async fn show_action(
             let Some(ov) = ovs.into_iter().find(|o| o.id == ov_id) else {
                 return Ok(None);
             };
-            Ok::<Option<Value>, Unported>(Some(Value::Object(av.assignment_override_json(ov)?)))
+            Ok::<Option<Value>, ProjectionError>(Some(Value::Object(av.assignment_override_json(ov)?)))
         })
         .await??;
 
@@ -578,7 +578,7 @@ async fn group_alias_action(
                 jwt_key,
             };
             let ovs = visible_overrides_for_user(&av, course_id, asg_id, me)?;
-            Ok::<Option<i64>, Unported>(
+            Ok::<Option<i64>, ProjectionError>(
                 ovs.into_iter()
                     .find(|o| o.set_type.as_deref() == Some("Group") && o.set_id == Some(group_id))
                     .map(|o| o.id),
@@ -671,7 +671,7 @@ async fn section_alias_action(
                 jwt_key,
             };
             let ovs = visible_overrides_for_user(&av, course_id, asg_id, me)?;
-            Ok::<Option<i64>, Unported>(
+            Ok::<Option<i64>, ProjectionError>(
                 ovs.into_iter()
                     .find(|o| o.set_type.as_deref() == Some("CourseSection") && o.set_id == Some(sec_id))
                     .map(|o| o.id),
@@ -801,7 +801,7 @@ async fn batch_retrieve_action(call: Call, raw_course: String, lang: Option<Stri
                 .iter()
                 .map(|&(aid, oid)| visible_by_oid.get(&(aid, oid)).cloned().unwrap_or(Value::Null))
                 .collect();
-            Ok::<Vec<Value>, Unported>(out)
+            Ok::<Vec<Value>, ProjectionError>(out)
         })
         .await??;
 
@@ -939,8 +939,8 @@ async fn serialize_one_override(call: &Call, course_id: i64, asg_id: i64, ov_id:
                 .overrides
                 .iter()
                 .find(|o| o.id == ov_id)
-                .ok_or(Unported("created/updated override not reloaded"))?;
-            Ok::<Value, Unported>(Value::Object(av.assignment_override_json(ov)?))
+                .ok_or(ProjectionError::Missing("created/updated override not reloaded"))?;
+            Ok::<Value, ProjectionError>(Value::Object(av.assignment_override_json(ov)?))
         })
         .await??;
     Ok(val)
@@ -1229,7 +1229,7 @@ async fn update_action(
             let ovs = visible_overrides_for_user(&av, course.id, asg_id, me)?;
             let found = ovs.into_iter().find(|o| o.id == ov_id).cloned();
             let visible = visible_user_ids_for(&av, course.id, me);
-            Ok::<(bool, Option<adb::AssignmentOverride>, HashSet<i64>), Unported>((true, found, visible))
+            Ok::<(bool, Option<adb::AssignmentOverride>, HashSet<i64>), ProjectionError>((true, found, visible))
         })
         .await??;
 
@@ -1522,7 +1522,7 @@ async fn destroy_action(
             let Some(ov) = ovs.into_iter().find(|o| o.id == ov_id) else {
                 return Ok((true, None));
             };
-            Ok::<(bool, Option<Value>), Unported>((true, Some(Value::Object(av.assignment_override_json(ov)?))))
+            Ok::<(bool, Option<Value>), ProjectionError>((true, Some(Value::Object(av.assignment_override_json(ov)?))))
         })
         .await??;
 
@@ -1996,7 +1996,7 @@ async fn batch_update_write(
                 out.insert(aid, ovs.into_iter().cloned().collect::<Vec<_>>());
             }
             let vis_u = visible_user_ids_for(&av, course_id, me);
-            Ok::<_, Unported>((out, vis_u))
+            Ok::<_, ProjectionError>((out, vis_u))
         })
         .await??;
 

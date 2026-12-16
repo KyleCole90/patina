@@ -26,7 +26,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Facts;
 use canvas_policy::ids::AccountId;
 use canvas_policy::Policy;
-use canvas_serializers::{Rows, Unported, View};
+use canvas_serializers::{Rows, ProjectionError, View};
 use crate::api::{ApiError, Call, Fallback, Params};
 use crate::policy_flags::PolicyFlags;
 
@@ -206,15 +206,44 @@ pub async fn page_course_id(
     crate::page::error_pages::not_found_page(req, headers, active_tab).await.map(Err)
 }
 
-impl From<Unported> for Fallback {
-    fn from(error: Unported) -> Fallback {
-        if error == Unported::KALTURA_CONFIG {
-            return Fallback::raised("NoMethodError", "undefined method '[]' for nil".into());
+impl From<ProjectionError> for Fallback {
+    fn from(error: ProjectionError) -> Self {
+        match error {
+            ProjectionError::SigningKey => Self::raised("RuntimeError", crate::security_yml::assignment_key_error().into()),
+            ProjectionError::NilMethod(method) => Self::nil_method(method),
+            ProjectionError::RecordNotFound => Self::NOT_FOUND,
+            ProjectionError::PreviewRoute(kind) => {
+                let prefix = crate::routes::files::ruby_underscore(&kind);
+                Self::raised("NoMethodError", format!(
+                    "undefined method '{prefix}_file_file_preview_url' for an instance of FilesController",
+                ))
+            }
+            ProjectionError::InvalidYaml(error) => crate::api::raised::yaml_err(*error),
+            ProjectionError::UnknownBlueprintClass(name) => {
+                Self::raised("NameError", format!("uninitialized constant {name}"))
+            }
+            ProjectionError::SerializedColumn { name, expected, raw } => {
+                use crate::api::raised;
+                let value = match raw.as_deref().map(raised::yaml).transpose() {
+                    Err(error) => return error,
+                    Ok(Some(val)) => match raised::yaml_json_utc(&val) {
+                        Ok(value) => value,
+                        Err(error) => return error,
+                    },
+                    Ok(None) => serde_json::Value::Null,
+                };
+                raised::serialization_type_mismatch(name, expected, value)
+            }
+            ProjectionError::ModuleYaml(e) => crate::api::raised::stored_yaml(*e),
+            ProjectionError::RenderError => Self::RAISED,
+            ProjectionError::DatabaseError => Self::AFTER_WRITE,
+            // A caller missed a preload or didn't settle its lock. Record the
+            // invariant failure locally. Retrying the request could repeat a write.
+            ProjectionError::Missing(_) | ProjectionError::AttachmentLock(_)
+            | ProjectionError::AssignmentLock(_) | ProjectionError::DiscussionLock { .. } => {
+                Self::after_write(error)
+            }
         }
-        if error == Unported::JWT_KEY {
-            return Fallback::raised("RuntimeError", crate::security_yml::assignment_key_error().into());
-        }
-        Fallback(error.0)
     }
 }
 

@@ -1,8 +1,8 @@
 //! The core API serializers (`lib/api/v1/{user,section}.rb`) as pure
 //! functions over rows loaded in batches ([`Rows`]) and one request's
 //! [`Policy`]. A serializer returns the JSON object Rails builds, keys in
-//! Rails' order, or [`Unported`] naming the input it doesn't model, so the
-//! caller can hand the request to Rails.
+//! Rails' order. A projection can request another module progression,
+//! report a stored-data error, or identify a missing caller preload.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -32,29 +32,77 @@ pub mod submissions_ext;
 pub mod sis;
 pub mod user;
 
-/// The serializer met an input the port doesn't model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unported(pub &'static str);
-
-impl Unported {
-    /// CanvasKaltura::ClientV3.new indexes the configuration even when nil.
-    pub const KALTURA_CONFIG: Self = Self("nil Kaltura configuration");
-    pub const JWT_KEY: Self = Self("assignment secure_params signing key");
+/// Projection is synchronous. The caller can load a requested lock and
+/// retry with the same rows. The other variants are terminal errors.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProjectionError {
+    AssignmentLock(i64),
+    AttachmentLock(i64),
+    DiscussionLock { topic: i64, user: i64 },
+    SigningKey,
+    RecordNotFound,
+    PreviewRoute(String),
+    InvalidYaml(Box<canvas_db::serializer_assignment_rows::YamlError>),
+    NilMethod(&'static str),
+    UnknownBlueprintClass(String),
+    SerializedColumn { name: &'static str, expected: &'static str, raw: Option<String> },
+    ModuleYaml(Box<canvas_db::modules_rows::StoredYamlError>),
+    /// The content renderer has already recorded the exception.
+    RenderError,
+    DatabaseError,
+    /// Invariant violation in the caller's batch of rows or policy facts.
+    Missing(&'static str),
 }
 
 /// `api_user_content` rendered ahead of serializing, by `location` (an asset
 /// string such as `assignment_12`): the raw HTML it was rendered from, and the
-/// output or the reason Rust can't render it.
-pub type PreRendered = HashMap<String, (String, Result<String, &'static str>)>;
+/// output or the exception raised while rendering it.
+pub type PreRendered = HashMap<String, (String, Result<String, ProjectionError>)>;
 
 /// The pre-rendered output for `raw` at `location`, if the web layer made one.
-pub(crate) fn pre_rendered(map: &PreRendered, location: &str, raw: Option<&str>) -> Option<Result<Option<String>, Unported>> {
+pub(crate) fn pre_rendered(map: &PreRendered, location: &str, raw: Option<&str>) -> Option<Result<Option<String>, ProjectionError>> {
     let raw = raw?;
     let (pre_raw, out) = map.get(location)?;
-    (pre_raw == raw).then(|| out.clone().map(Some).map_err(Unported))
+    (pre_raw == raw).then(|| out.clone().map(Some))
 }
 
-pub type Json = Result<Map<String, Value>, Unported>;
+pub type Json = Result<Map<String, Value>, ProjectionError>;
+
+/// Deserialize serialized attributes as Rails renders them, including nested
+/// times, symbols and non-string members of array columns.
+fn stored_json(raw: Option<&str>) -> Result<Value, ProjectionError> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else { return Ok(Value::Null) };
+    canvas_db::serializer_assignment_rows::decode_yaml(raw)
+        .and_then(|v| v.as_json_utc())
+        .map_err(|e| ProjectionError::InvalidYaml(Box::new(e)))
+}
+
+fn stored_hash(name: &'static str, raw: Option<&str>) -> Json {
+    match stored_json(raw)? {
+        Value::Null => Ok(Map::new()),
+        Value::Object(hash) => Ok(hash),
+        _ => Err(ProjectionError::SerializedColumn { name, expected: "Hash", raw: raw.map(str::to_owned) }),
+    }
+}
+
+#[cfg(test)]
+mod stored_columns {
+    use super::*;
+
+    #[test]
+    fn serialized_hash_preserves_nested_member_types() {
+        let hash = stored_hash("integration_data", Some("---\n:ids: [1, true, ~]")).unwrap();
+        assert_eq!(hash["ids"], serde_json::json!([1, true, null]));
+        assert!(stored_hash("integration_data", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wrong_column_type_keeps_the_original_input() {
+        assert_eq!(stored_hash("restrictions", Some("[]")), Err(ProjectionError::SerializedColumn {
+            name: "restrictions", expected: "Hash", raw: Some("[]".into()),
+        }));
+    }
+}
 
 pub struct Course {
     pub row: db::Course,
@@ -117,7 +165,7 @@ pub struct Rows {
     /// `Need::course_json` rows: the course columns `course_json` reads.
     pub course_details: HashMap<i64, cdb::Course>,
     /// `course_json`'s `tabs` (`tabs_available_json`) per course, when the
-    /// caller computed them; a missing course stays Unported.
+    /// caller computed them; load one entry per requested course.
     pub course_tabs: HashMap<i64, Value>,
     /// Course image and banner attachment URLs, resolved in the request's domain.
     pub course_attributes: HashMap<i64, Map<String, Value>>,
@@ -534,7 +582,7 @@ impl View<'_> {
         &self,
         course_id: i64,
         score: Option<f64>,
-    ) -> Result<Value, Unported> {
+    ) -> Result<Value, ProjectionError> {
         if !self.course_grading_standard_enabled(course_id) {
             return Ok(Value::Null);
         }
@@ -543,7 +591,7 @@ impl View<'_> {
 
     /// `grading_standard_or_default.score_to_grade(score)`, whether or not
     /// the course enables its grading standard.
-    pub(crate) fn course_standard_score_to_grade(&self, course_id: i64, score: Option<f64>) -> Result<Value, Unported> {
+    pub(crate) fn course_standard_score_to_grade(&self, course_id: i64, score: Option<f64>) -> Result<Value, ProjectionError> {
         let Some(score) = score else {
             return Ok(Value::Null);
         };
@@ -553,14 +601,14 @@ impl View<'_> {
     pub(crate) fn grade_on_standard(
         standard: Option<&canvas_db::grading_config_rows::Standard>,
         score: f64,
-    ) -> Result<String, Unported> {
+    ) -> Result<String, ProjectionError> {
         let grade = match standard {
             Some(std) => {
                 let data = canvas_db::grading_config_rows::parse_standard_data(
                     std.data.as_deref(),
                     std.version,
                 )
-                .ok_or(Unported("score_to_grade with unparseable grading standard"))?;
+                .ok_or(ProjectionError::Missing("score_to_grade with unparseable grading standard"))?;
                 canvas_db::grading_config_rows::score_to_grade(
                     &data,
                     std.points_based,
@@ -578,7 +626,7 @@ impl View<'_> {
         };
         match grade {
             Some(g) => Ok(g),
-            None => Err(Unported("score_to_grade empty grading standard")),
+            None => Err(ProjectionError::Missing("score_to_grade empty grading standard")),
         }
     }
 }

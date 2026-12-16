@@ -25,7 +25,7 @@ use crate::attachment::{
 };
 use crate::avatar::hmac_sha1_hex;
 use crate::submission::SubmissionArgs;
-use crate::{Json, Unported, opt, time};
+use crate::{Json, ProjectionError, opt, time};
 
 const DEFAULT_AVATAR_FALLBACK: &str = "/images/messages/avatar-50.png";
 
@@ -419,37 +419,20 @@ fn user_type_in_course(
     p: &Policy<'_>,
     course_id: i64,
     user_id: Option<i64>,
-) -> Result<Option<&'static str>, Unported> {
-    let Some(uid) = user_id else {
-        return Ok(None);
-    };
-    let Some(c) = p.facts.courses.get(&CourseId(course_id)) else {
-        return Ok(None);
-    };
-    let mut kind: Option<&'static str> = None;
-    for e in p
-        .facts
-        .enrollments
-        .iter()
-        .filter(|e| e.user == UserId(uid) && e.course == CourseId(course_id))
+) -> Option<&'static str> {
+    let uid = user_id?;
+    let c = p.facts.courses.get(&CourseId(course_id))?;
+    // CoursesHelper#user_type uses find_by(user:), even for a user
+    // with multiple roles in the course.
+    if let Some(e) = p.facts.enrollments.iter()
+        .find(|e| e.user == UserId(uid) && e.course == CourseId(course_id))
     {
-        let t = match e.kind {
+        return Some(match e.kind {
             EnrollmentType::Teacher => "teacher",
             EnrollmentType::Ta => "ta",
             EnrollmentType::Designer => "designer",
-            EnrollmentType::Student | EnrollmentType::StudentView | EnrollmentType::Observer => {
-                "student"
-            }
-        };
-        if let Some(prev) = kind {
-            if prev != t {
-                return Err(Unported("attachment preview_url enrollment_type tie"));
-            }
-        }
-        kind = Some(t);
-    }
-    if kind.is_some() {
-        return Ok(kind);
+            EnrollmentType::Student | EnrollmentType::StudentView | EnrollmentType::Observer => "student",
+        });
     }
     // `course.account_membership_allows(user)`: active account_user on course's account chain or site_admin.
     let mut accounts = Vec::new();
@@ -466,7 +449,7 @@ fn user_type_in_course(
             && au.user == UserId(uid)
             && (accounts.contains(&au.account) || au.account == AccountId(2))
     });
-    Ok(is_admin.then_some("admin"))
+    is_admin.then_some("admin")
 }
 
 /// Computes `SubmissionComment#avatar_path` (`/images/users/<id>-<hmac10>` or `/images/users/0`).
@@ -604,7 +587,7 @@ pub fn submission_comment_json(
 
     if can_read {
         let Some(aid) = comment.author_id else {
-            return Err(Unported("submission_comment nil author with read_author"));
+            return Err(ProjectionError::NilMethod("id"));
         };
         let ctx_id = comment.context_id.unwrap_or(asg.context_id);
         let author = av.view.user_display_json(aid, Some(ctx_id), &[])?;
@@ -630,15 +613,14 @@ pub fn indexed_rubric_assessment_json(
     let parsed = extras
         .parsed_rubric_assessments
         .get(&ra.id)
-        .ok_or(Unported("rubric_assessment not loaded"))?;
+        .ok_or(ProjectionError::Missing("rubric_assessment not loaded"))?;
     let criteria = parsed
         .as_ref()
-        .map_err(|_| Unported("rubric_assessment data yaml parse"))?;
+        .map_err(|_| ProjectionError::SerializedColumn { name: "data", expected: "Array", raw: ra.data.clone() })?;
     let mut out = Map::new();
     for c in criteria {
-        let Some(cid) = c.criterion_id.as_deref() else {
-            return Err(Unported("rubric_assessment missing criterion_id"));
-        };
+        // Ruby JSON stringifies the nil hash key as the empty string.
+        let cid = c.criterion_id.as_deref().unwrap_or_default();
         let mut entry = Map::new();
         entry.insert("rating_id".into(), opt(c.rating_id.clone()));
         if c.has_comments {
@@ -661,10 +643,10 @@ pub fn full_rubric_assessment_json_for_submissions(
     let parsed = extras
         .parsed_rubric_assessments
         .get(&ra.id)
-        .ok_or(Unported("rubric_assessment not loaded"))?;
+        .ok_or(ProjectionError::Missing("rubric_assessment not loaded"))?;
     let criteria = parsed
         .as_ref()
-        .map_err(|_| Unported("rubric_assessment data yaml parse"))?;
+        .map_err(|_| ProjectionError::SerializedColumn { name: "data", expected: "Array", raw: ra.data.clone() })?;
 
     // `api_json(..., only: API_ALLOWED_RUBRIC_ASSESSMENT_OUTPUT_FIELDS)` emits keys in `only:` order:
     // id, rubric_id, rubric_association_id, score, artifact_type, artifact_id, artifact_attempt, assessment_type, assessor_id
@@ -703,10 +685,7 @@ pub fn full_rubric_assessment_json_for_submissions(
                 am.insert("created_at".into(), time(assoc.created_at));
                 am.insert("updated_at".into(), time(assoc.updated_at));
                 am.insert("title".into(), opt(assoc.title.clone()));
-                if assoc.summary_data.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    return Err(Unported("rubric_association summary_data"));
-                }
-                am.insert("summary_data".into(), Value::Null);
+                am.insert("summary_data".into(), crate::stored_json(assoc.summary_data.as_deref())?);
                 am.insert("purpose".into(), assoc.purpose.clone().into());
                 am.insert("url".into(), opt(assoc.url.clone()));
                 am.insert("context_id".into(), assoc.context_id.into());
@@ -723,7 +702,7 @@ pub fn full_rubric_assessment_json_for_submissions(
         }
     }
 
-    let assessor_id = ra.assessor_id.ok_or(Unported("rubric_assessment nil assessor"))?;
+    let assessor_id = ra.assessor_id.ok_or(ProjectionError::RecordNotFound)?;
     let assessor = av.view.user(assessor_id);
     hash.insert("assessor_name".into(), opt(assessor.name.clone()));
     hash.insert(
@@ -858,7 +837,7 @@ fn build_submission_attachments(
     a: &adb::Assignment,
     includes: &[String],
     with_versioned: bool,
-) -> Result<Option<Vec<Value>>, Unported> {
+) -> Result<Option<Vec<Value>>, ProjectionError> {
     let mut ids: Vec<i64> = Vec::new();
     if with_versioned {
         // `attachment_ids_for_version`: `attachment_ids` plus `attachment_id`, uniq
@@ -916,7 +895,7 @@ fn build_submission_attachments(
         ..AttachmentUrlOpts::default()
     };
     let enrollment_type = if extras.canvadocs_enabled {
-        user_type_in_course(av.view.p, a.context_id, av.view.viewer)?
+        user_type_in_course(av.view.p, a.context_id, av.view.viewer)
     } else {
         None
     };
@@ -1027,7 +1006,7 @@ fn submission_attempt_json_with_qs_version(
     if handle_preview_here {
         // `attempt.quiz_submission_version`
         let qs_ver = match s.quiz_submission_id.and_then(|q| av.rows.quiz_submission_version.get(&q)) {
-            Some(Err(_)) => return Err(Unported("submission preview_url with quiz_submission_version")),
+            Some(Err(_)) => return Err(ProjectionError::Missing("submission preview_url with quiz_submission_version")),
             Some(Ok(v)) => *v,
             None => None,
         };
@@ -1135,12 +1114,12 @@ fn quiz_submission_attempt_json(
     a: &adb::Assignment,
     args: &SubmissionArgs<'_>,
     ver: &sdb::QuizSubVersionModel,
-) -> Result<Value, Unported> {
+) -> Result<Value, ProjectionError> {
     let Some(sub_id) = ver.submission_id else {
         return Ok(Value::Null);
     };
     if sub_id != s.id {
-        return Err(Unported("submission_json quiz submission_history other submission"));
+        return Err(ProjectionError::Missing("submission_json quiz submission_history other submission"));
     }
     let mut hash =
         submission_attempt_json_with_qs_version(av, extras, s, a, args, false, None, Some(ver.number))?;
@@ -1171,7 +1150,7 @@ fn quiz_submission_attempt_json(
 pub fn submission_history<'a>(
     s: &adb::Submission,
     versions: &'a [sdb::SubmissionVersionRow],
-) -> Result<Vec<(adb::Submission, Option<&'a sdb::SubmissionVersionRow>)>, Unported> {
+) -> Result<Vec<(adb::Submission, Option<&'a sdb::SubmissionVersionRow>)>, ProjectionError> {
     let mut selected: Vec<(adb::Submission, Option<&'a sdb::SubmissionVersionRow>)> = Vec::new();
     let mut seen_ts: HashSet<i64> = HashSet::new();
     for v in versions.iter().rev() {
@@ -1179,7 +1158,7 @@ pub fn submission_history<'a>(
             continue;
         };
         let model = sdb::parse_submission_version_yaml(s, raw)
-            .map_err(|_| Unported("submission_history version yaml"))?;
+            .map_err(|_| ProjectionError::Missing("submission_history version yaml"))?;
         if let Some(sat) = model.submitted_at {
             let secs = sat.and_utc().timestamp();
             if seen_ts.insert(secs) {
@@ -1191,7 +1170,7 @@ pub fn submission_history<'a>(
         if let Some(first) = versions.first() {
             if let Some(raw) = first.yaml.as_deref() {
                 let model = sdb::parse_submission_version_yaml(s, raw)
-                    .map_err(|_| Unported("submission_history version yaml"))?;
+                    .map_err(|_| ProjectionError::Missing("submission_history version yaml"))?;
                 selected.push((model, Some(first)));
             }
         }
@@ -1205,7 +1184,7 @@ pub fn submission_history<'a>(
 
 /// BasicLTI::QuizzesNextVersionedSubmission#grade_history. Launch URLs
 /// identify attempts, including regrades with the same URL.
-fn quizzes_next_history(versions: &[sdb::SubmissionVersionRow], hide_scores: bool) -> Result<Value, Unported> {
+fn quizzes_next_history(versions: &[sdb::SubmissionVersionRow], hide_scores: bool) -> Result<Value, ProjectionError> {
     const FIELDS: &[&str] = &[
         "id", "grade", "score", "submitted_at", "assignment_id", "user_id", "submission_type",
         "workflow_state", "updated_at", "grade_matches_current_submission", "graded_at",
@@ -1215,9 +1194,7 @@ fn quizzes_next_history(versions: &[sdb::SubmissionVersionRow], hide_scores: boo
     let mut by_url = HashMap::<String, usize>::new();
     for version in versions {
         let Some(raw) = version.yaml.as_deref() else { continue };
-        let value = adb::parse_yaml(raw).map_err(|_| Unported("submission_history version yaml"))?;
-        let Value::Object(mut attrs) = value.as_json_utc().map_err(|_| Unported("submission_history version yaml"))?
-            else { return Err(Unported("submission_history version yaml")) };
+        let mut attrs = crate::stored_hash("yaml", Some(raw))?;
         let Some(url) = attrs.get("url").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { continue };
         let index = *by_url.entry(url.to_owned()).or_insert(attempts.len());
         attrs.retain(|k, _| FIELDS.contains(&k.as_str()));
@@ -1257,7 +1234,7 @@ pub fn full_submission_json(
     av: &AssignmentView<'_>,
     extras: &SubmissionExtrasRows,
     args: &SubmissionArgs<'_>,
-) -> Result<(Map<String, Value>, bool), Unported> {
+) -> Result<(Map<String, Value>, bool), ProjectionError> {
     let s = av.submission_row(args.submission);
     let a = av.assignment_row(args.assignment);
     let course_id = a.context_id;
@@ -1279,13 +1256,13 @@ pub fn full_submission_json(
     if has_i("peer_review_submissions") {
         const WHY: &str = "submission_json peer_review_submissions";
         match extras.peer_review_allocation_and_grading {
-            None => return Err(Unported(WHY)),
+            None => return Err(ProjectionError::Missing(WHY)),
             Some(false) => {}
             Some(true) => {
                 // `assignment.peer_review_sub_assignment` raises NoMethodError on a
                 // PeerReviewSubAssignment; leave that 500 to Rails.
                 if a.peer_reviews && a.kind == "PeerReviewSubAssignment" {
-                    return Err(Unported(WHY));
+                    return Err(ProjectionError::Missing(WHY));
                 }
                 let prsa = av.rows.peer_review_subs.get(&a.id).filter(|_| {
                     a.peer_reviews && a.kind != "PeerReviewSubAssignment"
@@ -1300,7 +1277,7 @@ pub fn full_submission_json(
                         .collect();
                     // none ever raises in Rails
                     if mine.is_empty() {
-                        return Err(Unported(WHY));
+                        return Err(ProjectionError::Missing(WHY));
                     }
                     // `where(workflow_state: %w[submitted graded]).first` renders a nested
                     // `submission_json` with the other includes (only none are ported here)
@@ -1313,7 +1290,7 @@ pub fn full_submission_json(
                         let others: Vec<String> =
                             args.includes.iter().filter(|i| *i != "peer_review_submissions").cloned().collect();
                         if !others.is_empty() || !av.rows.submissions.contains_key(&nested_id) {
-                            return Err(Unported(WHY));
+                            return Err(ProjectionError::Missing(WHY));
                         }
                         let (nested, _) = full_submission_json(
                             av,
@@ -1349,14 +1326,14 @@ pub fn full_submission_json(
             // `submission.quiz_submission.versions.map { quiz_submission_attempt_json }`
             let versions = versions
                 .as_ref()
-                .map_err(|_| Unported("submission_json quiz submission_history"))?;
+                .map_err(|_| ProjectionError::Missing("submission_json quiz submission_history"))?;
             let history = versions
                 .iter()
                 .map(|ver| quiz_submission_attempt_json(av, extras, s, a, args, ver))
                 .collect::<Result<Vec<_>, _>>()?;
             hash.insert("submission_history".into(), Value::Array(history));
         } else if s.quiz_submission_id.is_some() && !extras.quiz_history_loaded {
-            return Err(Unported("submission_json quiz submission_history"));
+            return Err(ProjectionError::Missing("submission_json quiz submission_history"));
         } else {
             let root_id = AccountId(av.course_root_account_id(course_id));
             let versions = extras.versions_by_submission.get(&s.id).map(Vec::as_slice).unwrap_or_default();
@@ -1381,7 +1358,7 @@ pub fn full_submission_json(
         let map = extras
             .provisional_grades_json
             .as_ref()
-            .ok_or(Unported("submission_json provisional_grades"))?;
+            .ok_or(ProjectionError::Missing("submission_json provisional_grades"))?;
         if let Some(v) = map.get(&s.id) {
             hash.insert("provisional_grades".into(), v.clone());
         }

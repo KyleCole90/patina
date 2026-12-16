@@ -19,7 +19,7 @@ use canvas_policy::Policy;
 use canvas_serializers::group::{
     GroupJsonOpts, GroupNeed, GroupRows, group_category_json, group_category_row_json, group_json,
 };
-use canvas_serializers::{Rows, Unported, View};
+use canvas_serializers::{Rows, ProjectionError, View};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -444,7 +444,7 @@ async fn serialize_manage_categories(
             let mut list: Vec<Value> = categories
                 .iter()
                 .map(|c| group_category_json(&v, &gr, c.id, &includes, now).map(Value::Object))
-                .collect::<Result<_, Unported>>()?;
+                .collect::<Result<_, ProjectionError>>()?;
 
             if !uncategorized.is_empty() {
                 let virtual_cat = GroupCategoryRow {
@@ -475,11 +475,11 @@ async fn serialize_manage_categories(
                 let ugroups: Vec<Value> = uncategorized
                     .iter()
                     .map(|g| group_json(&v, &gr, g.id, &g_opts).map(Value::Object))
-                    .collect::<Result<_, Unported>>()?;
+                    .collect::<Result<_, ProjectionError>>()?;
                 ucat_json.insert("groups".into(), Value::Array(ugroups));
                 list.push(Value::Object(ucat_json));
             }
-            Ok::<_, Unported>(list)
+            Ok::<_, ProjectionError>(list)
         })
         .await??;
 

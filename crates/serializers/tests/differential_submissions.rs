@@ -20,7 +20,7 @@ use canvas_serializers::submissions_ext::{
     SubmissionExtrasNeed, SubmissionExtrasRows, anonymous_user_display_json, assessment_request_json,
     full_submission_json,
 };
-use canvas_serializers::{Unported, View};
+use canvas_serializers::{ProjectionError, View};
 use canvas_web::api::Encoding;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -98,7 +98,7 @@ async fn run_case(
     domain_root: i64,
     c: &Case,
     tamper: bool,
-) -> Result<String, Unported> {
+) -> Result<String, ProjectionError> {
     let asg_id = c.args["assignment"].as_i64().unwrap();
     let sub_id = c.args["submission"].as_i64().unwrap();
     let includes = strings(&c.args["includes"]);
@@ -270,7 +270,7 @@ async fn matches_rails_and_catches_tampering() {
     let cases = load_cases(Path::new(&cases_dir));
     let mut by_kind: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     let mut diffs = Vec::new();
-    let mut unported_reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut unported_reasons: BTreeMap<String, usize> = BTreeMap::new();
 
     for (i, c) in cases.iter().enumerate() {
         let entry = by_kind.entry(c.kind.clone()).or_default();
@@ -288,9 +288,9 @@ async fn matches_rails_and_catches_tampering() {
                     }
                 }
             }
-            Err(Unported(why)) => {
+            Err(why) => {
                 entry.2 += 1;
-                *unported_reasons.entry(why).or_default() += 1;
+                *unported_reasons.entry(format!("{why:?}")).or_default() += 1;
             }
         }
     }
@@ -306,7 +306,7 @@ async fn matches_rails_and_catches_tampering() {
     }
     println!("TOTAL: {total_m} match, {total_d} differ, {total_u} unported");
     if !unported_reasons.is_empty() {
-        println!("Unported reasons: {unported_reasons:?}");
+        println!("ProjectionError reasons: {unported_reasons:?}");
     }
     for d in &diffs {
         eprintln!("{d}");

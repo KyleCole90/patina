@@ -839,8 +839,7 @@ pub async fn render(
                 };
                 let text = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
                     canvas_serializers::locked_for::lock_explanation(&info, "file", course, &shell.base_url, now)
-                })
-                .map_err(|e| crate::page::error_pages::rust_bug(e.0.into()))?;
+                })?;
                 // only the module explanation is html_safe
                 if module.is_some() { text } else { h(&text) }
             }

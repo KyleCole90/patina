@@ -866,7 +866,7 @@ async fn web_redo_submission_action(
                 && can_manage
                 && sub.cached_due_date.is_some();
             if !can_r {
-                return Ok::<_, canvas_serializers::Unported>((false, false));
+                return Ok::<_, canvas_serializers::ProjectionError>((false, false));
             }
             let mut v = view(&call, p, &rows.base);
             v.viewer = Some(target_uid);

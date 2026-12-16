@@ -17,7 +17,7 @@ use canvas_serializers::discussion::{
     ContextKind, DiscussionNeed, DiscussionRows, DiscussionView, EntryArgs, TopicArgs,
     external_feed_api_json,
 };
-use canvas_serializers::{Unported, View};
+use canvas_serializers::{ProjectionError, View};
 use canvas_web::api::Encoding;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -105,7 +105,7 @@ async fn eval_case(
     domain_root: i64,
     site_admin: i64,
     c: &Case,
-) -> Result<String, Unported> {
+) -> Result<String, ProjectionError> {
     if c.kind == "external_feed" {
         let fid = c.args["external_feed"].as_i64().unwrap();
         let feed: ddb::ExternalFeedRow = sqlx::query_as(
@@ -195,7 +195,7 @@ async fn eval_case(
         missed: RefCell::new(HashSet::new()),
     };
 
-    let mut result = Err(Unported("did not settle"));
+    let mut result = Err(ProjectionError::Missing("did not settle"));
     for _ in 0..8 {
         let p = Policy::new(&facts, &flags, c.now);
         let view = View {
@@ -304,7 +304,7 @@ async fn matches_rails() {
     assert!(!cases.is_empty(), "no cases loaded");
 
     let mut by_kind: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-    let mut unported_reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut unported_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut diffs = Vec::new();
 
     for (idx, c) in cases.iter().enumerate() {
@@ -320,9 +320,9 @@ async fn matches_rails() {
                     }
                 }
             }
-            Err(Unported(why)) => {
+            Err(why) => {
                 entry.2 += 1;
-                *unported_reasons.entry(why).or_default() += 1;
+                *unported_reasons.entry(format!("{why:?}")).or_default() += 1;
             }
         }
     }
@@ -332,11 +332,11 @@ async fn matches_rails() {
         tot_m += m;
         tot_d += d;
         tot_u += u;
-        println!("{k}: {m} match, {d} differ, {u} Unported");
+        println!("{k}: {m} match, {d} differ, {u} ProjectionError");
     }
-    println!("TOTAL: {tot_m} match, {tot_d} differ, {tot_u} Unported");
+    println!("TOTAL: {tot_m} match, {tot_d} differ, {tot_u} ProjectionError");
     if !unported_reasons.is_empty() {
-        println!("Unported reasons: {unported_reasons:?}");
+        println!("ProjectionError reasons: {unported_reasons:?}");
     }
     for (idx, kind, viewer, sids, args, want, got) in &diffs {
         println!("\n--- DIFF #{idx} kind={kind} viewer={viewer:?} string_ids={sids} args={args} ---");

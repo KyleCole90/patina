@@ -146,7 +146,7 @@ async fn render_admins_json(
                 m.insert("workflow_state".into(), a.workflow_state.clone().into());
                 Ok(Value::Object(m))
             })
-            .collect::<Result<Vec<Value>, canvas_serializers::Unported>>()
+            .collect::<Result<Vec<Value>, canvas_serializers::ProjectionError>>()
     })
     .await?
     .map_err(Fallback::from)

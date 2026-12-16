@@ -7,7 +7,7 @@ use canvas_db::accounts_rows::{self as adb, CoursesApiFilter};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::course::CourseArgs;
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::{Need, Rows, ProjectionError};
 use serde_json::{Value, json};
 
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -611,7 +611,7 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                     }
                     Ok(Value::Object(obj))
                 })
-                .collect::<Result<Vec<Value>, Unported>>()
+                .collect::<Result<Vec<Value>, ProjectionError>>()
         })
         .await??;
 

@@ -2,14 +2,14 @@
 
 use serde_json::{Map, json};
 
-use crate::{Json, Unported, View, opt, time};
+use crate::{Json, ProjectionError, View, opt, time};
 
 impl View<'_> {
     /// `section_json(section, @current_user, session, includes)`.
     pub fn section_json(&self, id: i64, includes: &[String]) -> Json {
         let has = |name: &str| includes.iter().any(|i| i == name);
         if has("students") || has("passback_status") {
-            return Err(Unported("section_json students or passback_status"));
+            return Err(ProjectionError::Missing("section_json students or passback_status"));
         }
         let s = &self.rows.sections[&id];
         let course = self.course(s.course_id);

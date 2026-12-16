@@ -125,6 +125,12 @@ impl<'a> CwPerm<'a> {
             None => load_groups(pool, &scope).await?,
         };
         coursework_facts::load(pool, &mut facts, cw).await?;
+        if !cw.discussion_topics.is_empty() && !scope.courses.is_empty() {
+            let items: Vec<_> = cw.discussion_topics.iter().map(|&id| ("DiscussionTopic", id)).collect();
+            facts.wiki.module_locks = canvas_policy::module_lock::load_module_locks(
+                pool, &items, &scope.users,
+            ).await?;
+        }
         let zone = crate::time_parse::request_zone(ctx).await?;
         Ok(CwPerm {
             zone,
@@ -149,16 +155,23 @@ impl<'a> CwPerm<'a> {
         rows: &mut canvas_serializers::assignment::AssignmentRows,
         viewer: Option<i64>,
         mut render: impl FnMut(&Policy, &canvas_serializers::assignment::AssignmentRows)
-            -> Result<T, canvas_serializers::Unported>,
+            -> Result<T, canvas_serializers::ProjectionError>,
     ) -> Result<T, Fallback> {
-        use crate::routes::modules::progression::{GATED_LOCK, assignment_gated_locks};
+        use crate::routes::modules::progression::assignment_gated_locks;
         loop {
             let result = self.ask(|p| render(p, rows)).await?;
-            if matches!(result, Err(canvas_serializers::Unported(crate::routes::files::MODULE_GATED_ATTACHMENT))) {
-                let Some(id) = rows.discussion_rows.as_deref_mut()
-                    .and_then(|d| d.attachments.pending_module_lock.take()) else {
-                    return Ok(result?);
-                };
+            if let Err(canvas_serializers::ProjectionError::DiscussionLock { topic, user }) = result {
+                use canvas_policy::module_lock::ModuleLockOutcome;
+                let Some(drows) = rows.discussion_rows.as_deref_mut() else { return Ok(result?) };
+                let lock = crate::routes::modules::progression::item_locked_deep(
+                    &call.ctx, &self.facts.wiki.module_locks, "DiscussionTopic", topic, user,
+                ).await?;
+                drows.evaluated_locks.insert(
+                    (topic, user), lock.map_or(ModuleLockOutcome::Unlocked, ModuleLockOutcome::Locked),
+                );
+                continue;
+            }
+            if let Err(canvas_serializers::ProjectionError::AttachmentLock(id)) = result {
                 let locks = crate::routes::files::module_gate_locks(&call.ctx, &self.facts, id, viewer).await?;
                 let loaded = &mut self.facts.files.gated_tag_locks;
                 let before = loaded.len();
@@ -168,12 +181,10 @@ impl<'a> CwPerm<'a> {
                 }
                 continue;
             }
-            if !matches!(result, Err(canvas_serializers::Unported(GATED_LOCK))) {
-                return Ok(result?);
-            }
-            let (Some(uid), Some(id)) = (viewer, rows.pending_module_lock.take()) else {
+            let (Some(uid), Err(canvas_serializers::ProjectionError::AssignmentLock(id))) = (viewer, &result) else {
                 return Ok(result?);
             };
+            let id = *id;
             let course = rows.assignments[&id].context_id;
             let locks = assignment_gated_locks(&call.ctx, course, uid, rows, id).await?;
             let loaded = rows.module_tag_locks.get_or_insert_with(Default::default);

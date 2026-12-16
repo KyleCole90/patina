@@ -34,7 +34,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::group::{GroupNeed, GroupRows, group_category_json, group_membership_json};
 use canvas_serializers::user::{RosterContext, UserArgs};
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::{Need, Rows, ProjectionError};
 use serde_json::{Map, Value, json};
 
 use super::courses::{Perm, ruby_array, view};
@@ -608,7 +608,7 @@ pub(crate) async fn render_categories_json(
             categories
                 .iter()
                 .map(|c| group_category_json(&v, &gr, c.id, includes, now))
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     Ok(out)
@@ -648,7 +648,7 @@ async fn render_membership_results<T>(
             memberships
                 .iter()
                 .map(|m| render(&v, m))
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     Ok(out)
@@ -737,7 +737,7 @@ pub(crate) async fn render_users_with_extras(
                     }
                     Ok(Value::Object(map))
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         })
         .await??;
     Ok(body)

@@ -6,7 +6,7 @@ use canvas_policy::ids::AccountId;
 use serde_json::{Map, Value, json};
 
 use crate::enrollment::is_student;
-use crate::{Json, Unported, View, opt, time};
+use crate::{Json, ProjectionError, View, opt, time};
 
 /// `BASE_ATTRIBUTES`, the `only:` list before the includes.
 const BASE_ATTRIBUTES: &[&str] = &[
@@ -143,7 +143,7 @@ fn has(list: &[String], name: &str) -> bool {
 }
 
 /// A boolean `add_setting`: the stored value, else `default`.
-fn bool_setting(s: &canvas_policy::facts::Settings, key: &str, default: bool) -> Result<bool, Unported> {
+fn bool_setting(s: &canvas_policy::facts::Settings, key: &str, default: bool) -> Result<bool, ProjectionError> {
     match s.get(key) {
         None => Ok(default),
         Some(_) => Ok(s.truthy(key)),
@@ -350,7 +350,7 @@ impl View<'_> {
         if has_i("sections") {
             let enrollments = a
                 .enrollments
-                .ok_or(Unported("course_json sections without enrollments"))?;
+                .ok_or(ProjectionError::Missing("course_json sections without enrollments"))?;
             json.insert("sections".into(), self.course_sections_json(id, enrollments).into());
         }
         if has_i("total_students") {
@@ -359,7 +359,7 @@ impl View<'_> {
                 self.rows.student_counts.get(&id).copied().unwrap_or(0).into(),
             );
         }
-        let teachers = |active_only: bool| -> Result<Value, Unported> {
+        let teachers = |active_only: bool| -> Result<Value, ProjectionError> {
             let mut seen = vec![];
             for (user, active) in self.rows.teachers.get(&id).into_iter().flatten() {
                 if (*active || !active_only) && !seen.contains(user) {
@@ -379,7 +379,7 @@ impl View<'_> {
         }
         // `tabs_available_json`, computed by the caller
         if has_i("tabs") {
-            let tabs = self.rows.course_tabs.get(&a.course).ok_or(Unported("course_json tabs"))?;
+            let tabs = self.rows.course_tabs.get(&a.course).ok_or(ProjectionError::Missing("course_json tabs"))?;
             json.insert("tabs".into(), tabs.clone());
         }
         if let Some(locale) = &c.locale {
@@ -413,7 +413,7 @@ impl View<'_> {
         }
         // `course_url(course, host: HostUrl.context_host(course, request.host_with_port))`
         if has_i("html_url") {
-            let origin = self.rows.context_origin.as_deref().ok_or(Unported("course_json html_url"))?;
+            let origin = self.rows.context_origin.as_deref().ok_or(ProjectionError::Missing("course_json html_url"))?;
             json.insert("html_url".into(), format!("{origin}/courses/{}", c.id).into());
         }
         let zone = match &c.time_zone {
@@ -424,7 +424,7 @@ impl View<'_> {
 
         let mut nickname = friendly_name.filter(|v| a.prefer_friendly_name && v != &Value::Bool(false));
         if nickname.is_none() && self.viewer.is_some() && self.rows.viewer_nicknames {
-            let map = self.rows.viewer_course_nicknames.as_ref().ok_or(Unported("course nicknames"))?;
+            let map = self.rows.viewer_course_nicknames.as_ref().ok_or(ProjectionError::Missing("course nicknames"))?;
             nickname = map.get(&c.id).cloned().map(Value::from);
         }
         if let Some(n) = nickname.take() {
@@ -456,8 +456,7 @@ impl View<'_> {
                     );
                 }
                 Some((false, defaults, _)) => {
-                    let v = crate::assignment::yaml_hash_to_json_value(defaults.as_deref())
-                        .map_err(|_| Unported("blueprint default_restrictions"))?;
+                    let v = Value::Object(crate::stored_hash("default_restrictions", defaults.as_deref())?);
                     json.insert("blueprint_restrictions".into(), v);
                 }
                 None => {
@@ -480,7 +479,7 @@ impl View<'_> {
                         std.data.as_deref(),
                         std.version,
                     )
-                    .ok_or(Unported("grading_scheme with a grading standard"))?;
+                    .ok_or(ProjectionError::Missing("grading_scheme with a grading standard"))?;
                     let data: Vec<Value> = parsed.iter().map(|(n, v)| json!([n, v])).collect();
                     json.insert("grading_scheme".into(), data.into());
                     json.insert("points_based_grading_scheme".into(), std.points_based.into());
@@ -503,7 +502,7 @@ impl View<'_> {
                 .rows
                 .syllabus_versioning_enabled
                 .get(&account)
-                .ok_or(Unported("course_json syllabus_versioning flag"))?;
+                .ok_or(ProjectionError::Missing("course_json syllabus_versioning flag"))?;
             if flag_on && self.course_can(id, "manage_course_content_edit") {
                 let list = self
                     .rows
@@ -548,7 +547,7 @@ impl View<'_> {
                 .rows
                 .a11y_checker_stats_enabled
                 .get(&account)
-                .ok_or(Unported("course_json a11y_checker_account_statistics flag"))?;
+                .ok_or(ProjectionError::Missing("course_json a11y_checker_account_statistics flag"))?;
             if flag_on {
                 let val = match self.rows.accessibility_course_statistics.get(&id) {
                     None => Value::Null,
@@ -594,7 +593,7 @@ impl View<'_> {
             json.insert("enrollments".into(), list.into());
         }
         if has_i("needs_grading_count") {
-            let counts = self.rows.course_needs_grading.as_ref().ok_or(Unported("course_json needs_grading_count"))?;
+            let counts = self.rows.course_needs_grading.as_ref().ok_or(ProjectionError::Missing("course_json needs_grading_count"))?;
             if let Some(n) = counts.get(&a.course).copied().flatten() {
                 json.insert("needs_grading_count".into(), n.into());
             }
@@ -663,7 +662,7 @@ impl View<'_> {
     }
 
     /// `Course#image` / `#banner_image` from their settings.
-    fn course_image(&self, course: i64, s: &canvas_policy::facts::Settings, prefix: &'static str) -> Result<Value, Unported> {
+    fn course_image(&self, course: i64, s: &canvas_policy::facts::Settings, prefix: &'static str) -> Result<Value, ProjectionError> {
         if let Some(image) = self.rows.course_images.get(&(course, prefix)) {
             return Ok(opt(image.clone()));
         }
@@ -747,14 +746,14 @@ impl View<'_> {
     }
 
     /// `GradingPeriod.current_period_for(course)`'s id.
-    pub(crate) fn current_grading_period_id(&self, course: i64) -> Result<Option<i64>, Unported> {
+    pub(crate) fn current_grading_period_id(&self, course: i64) -> Result<Option<i64>, ProjectionError> {
         Ok(self.course_periods(course)?.current.map(|p| p.id))
     }
 
     /// `Course#grading_periods?`, `#weighted_grading_periods?`,
     /// `#display_totals_for_all_grading_periods?` and
     /// `CourseJson#current_grading_period`.
-    fn course_periods(&self, id: i64) -> Result<CoursePeriods<'_>, Unported> {
+    fn course_periods(&self, id: i64) -> Result<CoursePeriods<'_>, ProjectionError> {
         use chrono::Timelike;
         let groups = self.rows.period_groups.get(&id).map(Vec::as_slice).unwrap_or(&[]);
         let course_groups = groups.iter().filter(|g| g.course_group).count();
@@ -781,7 +780,7 @@ impl View<'_> {
     }
 
     /// `CourseJson#total_scores`.
-    fn total_scores(&self, e: &Enrollment, period_scores: bool, m: &mut Map<String, Value>) -> Result<(), Unported> {
+    fn total_scores(&self, e: &Enrollment, period_scores: bool, m: &mut Map<String, Value>) -> Result<(), ProjectionError> {
         let course = self.course(e.course_id);
         // `course.allow_final_grade_override?`
         let allow_override = if course
@@ -794,7 +793,7 @@ impl View<'_> {
                 .rows
                 .final_grades_override
                 .get(&e.course_id)
-                .ok_or(Unported("final grade override"))?
+                .ok_or(ProjectionError::Missing("final grade override"))?
         } else {
             false
         };
@@ -918,12 +917,8 @@ impl View<'_> {
 
 /// `MasterTemplate#default_restrictions_by_type_for_api`: class name keys
 /// become `table_name.singularize`.
-fn restrictions_by_type_for_api(raw: Option<&str>) -> Result<Value, Unported> {
-    let Value::Object(m) = crate::assignment::yaml_hash_to_json_value(raw)
-        .map_err(|_| Unported("blueprint default_restrictions_by_type"))?
-    else {
-        return Err(Unported("blueprint default_restrictions_by_type"));
-    };
+fn restrictions_by_type_for_api(raw: Option<&str>) -> Result<Value, ProjectionError> {
+    let m = crate::stored_hash("default_restrictions_by_type", raw)?;
     let mut out = serde_json::Map::new();
     for (class, v) in m {
         let key = match class.as_str() {
@@ -933,7 +928,7 @@ fn restrictions_by_type_for_api(raw: Option<&str>) -> Result<Value, Unported> {
             "Quizzes::Quiz" => "quiz",
             "WikiPage" => "wiki_page",
             "CoursePace" => "course_pace",
-            _ => return Err(Unported("blueprint restriction type")),
+            _ => return Err(ProjectionError::UnknownBlueprintClass(class)),
         };
         out.insert(key.into(), v);
     }

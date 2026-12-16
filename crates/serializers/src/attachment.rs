@@ -22,8 +22,8 @@
 //! let json = attachment_json(&p, &arows, viewer, domain_root, &origin, att_id, &opts)?;
 //! ```
 //!
-//! Any input the port does not model returns `Err(Unported("reason"))` so the
-//! route handler can fall back to Rails.
+//! An attachment blocked by prerequisites requests its progression from
+//! the caller before projecting download URLs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -34,7 +34,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value};
 
-use crate::{Json, Need, Rows, Unported, View, opt, time};
+use crate::{Json, Need, Rows, ProjectionError, View, opt, time};
 
 /// What an `attachment_json` / `folder_json` batch needs loaded from Postgres.
 #[derive(Clone, Debug, Default)]
@@ -56,8 +56,6 @@ pub struct AttachmentNeed {
 /// fixed number of queries regardless of list length.
 #[derive(Default)]
 pub struct AttachmentRows {
-    /// Set while serializing a nested attachment that needs a progression.
-    pub pending_module_lock: std::sync::OnceLock<i64>,
     pub attachments: HashMap<i64, AttachmentRow>,
     pub folders: HashMap<i64, FolderRow>,
     pub usage_rights: HashMap<i64, UsageRightsRow>,
@@ -82,7 +80,7 @@ pub struct AttachmentRows {
     pub blueprint_courses: HashMap<i64, fdb::BlueprintStatus>,
     /// `master_course_api_restriction_data` per attachment in a blueprint course
     /// (`None`: restrictions the port can't read).
-    pub blueprint_data: HashMap<i64, Option<Map<String, Value>>>,
+    pub blueprint_data: HashMap<i64, Result<Map<String, Value>, ProjectionError>>,
     /// `master_course_restricted_folder_ids`, when the folder list sets it.
     pub locked_folder_ids: Option<HashSet<i64>>,
 }
@@ -259,7 +257,7 @@ pub struct AttachmentOpts<'a> {
     /// `options[:submission_id]` passed into `attachment.canvadoc_url`.
     pub submission_id: Option<i64>,
     /// `include[]=avatar` from a controller with `Api::V1::Avatar#avatar_json`:
-    /// `api_request?`. `None` leaves that include unported.
+    /// `api_request?`. Required by the avatar include.
     pub avatar_api_request: Option<bool>,
 }
 
@@ -288,18 +286,15 @@ pub fn attachment_json(
     let me = viewer.map(UserId);
     let root_account_id = AccountId(a.root_account_id.unwrap_or(domain_root));
 
-    // Bail to Rails on unported features before building JSON.
+    // Avatar tokens require both the key and the request kind.
     if opts.includes.iter().any(|i| i == "avatar") && (opts.avatar_api_request.is_none() || opts.encryption_key.is_none()) {
-        return Err(Unported("attachment avatar_json"));
+        return Err(ProjectionError::Missing("attachment avatar_json"));
     }
     // Only objects preloaded by the matching course receive restrictions.
     let blueprint = if opts.blueprint_course_id.is_some_and(|cid| {
         a.context_type.as_deref() == Some("Course") && a.context_id == Some(cid)
     }) {
-        match arows.blueprint_data.get(&a.id) {
-            Some(None) => return Err(Unported("attachment blueprint course restrictions")),
-            data => data.cloned().flatten(),
-        }
+        arows.blueprint_data.get(&a.id).cloned().transpose()?
     } else {
         None
     };
@@ -357,8 +352,7 @@ pub fn attachment_json(
         p.attachment_locked_for(pa, me, true)
     };
     if matches!(&lock, Some(AttachmentLock::ContextModule { complex: true, .. })) {
-        arows.pending_module_lock.get_or_init(|| attachment_id);
-        return Err(Unported("attachment locked by module prerequisites"));
+        return Err(ProjectionError::AttachmentLock(attachment_id));
     }
     let downloadable = opts.skip_permission_checks || lock.is_none();
 
@@ -573,7 +567,7 @@ pub fn attachment_json(
         }
         // `construct_token(user, ...)`: `user.id` on nil raises
         let Some(uid) = viewer else {
-            return Err(Unported("attachment avatar_json without a user"));
+            return Err(ProjectionError::NilMethod("id"));
         };
         let url = match av.get("url") {
             Some(Value::String(u)) => u.clone(),
@@ -626,7 +620,7 @@ async fn blueprint_data(
     pool: &canvas_db::PgPool,
     attachments: &[fdb::AttachmentRow],
     courses: &HashMap<i64, fdb::BlueprintStatus>,
-) -> Result<HashMap<i64, Option<Map<String, Value>>>, canvas_db::Error> {
+) -> Result<HashMap<i64, Result<Map<String, Value>, ProjectionError>>, canvas_db::Error> {
     let mut out = HashMap::new();
     for (&cid, status) in courses {
         let atts: Vec<&fdb::AttachmentRow> = attachments
@@ -637,7 +631,7 @@ async fn blueprint_data(
             fdb::BlueprintStatus::Master => {
                 let Some(tid) = fdb::full_master_template_id(pool, cid).await? else {
                     atts.iter().for_each(|a| {
-                        out.insert(a.id, Some(Map::new()));
+                        out.insert(a.id, Ok(Map::new()));
                     });
                     continue;
                 };
@@ -648,7 +642,7 @@ async fn blueprint_data(
                 for a in &atts {
                     // The Rails preload assigns every tag in order, last one wins.
                     let raw = tags.iter().rev().find(|(m, _)| *m == mid(a.id)).and_then(|(_, r)| r.as_deref());
-                    let restrictions = restriction_hash(raw);
+                    let restrictions = crate::stored_hash("restrictions", raw);
                     out.insert(a.id, restrictions.map(|r| {
                         let mut m = Map::new();
                         m.insert("is_master_course_master_content".into(), Value::Bool(true));
@@ -670,12 +664,12 @@ async fn blueprint_data(
                 let tags = fdb::master_content_tag_restrictions(pool, None, &mids).await?;
                 for a in &atts {
                     let Some(mid) = a.migration_id.as_deref().filter(|m| m.starts_with("mastercourse_")) else {
-                        out.insert(a.id, Some(Map::new()));
+                        out.insert(a.id, Ok(Map::new()));
                         continue;
                     };
                     // The Rails preload assigns every tag in order, last one wins.
                     let raw = tags.iter().rev().find(|(m, _)| m == mid).and_then(|(_, r)| r.as_deref());
-                    let restrictions = restriction_hash(raw);
+                    let restrictions = crate::stored_hash("restrictions", raw);
                     out.insert(a.id, restrictions.map(|r| {
                         let mut m = Map::new();
                         m.insert("is_master_course_child_content".into(), Value::Bool(true));
@@ -696,23 +690,13 @@ async fn blueprint_data(
 }
 
 /// MasterContentTag validates the keys, but stores values verbatim.
-fn restriction_hash(raw: Option<&str>) -> Option<Map<String, Value>> {
-    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else { return Some(Map::new()) };
-    let value = canvas_db::serializer_assignment_rows::parse_yaml(raw).ok()?.as_json_utc().ok()?;
-    match value {
-        Value::Object(hash) => Some(hash),
-        Value::Null => Some(Map::new()),
-        _ => None,
-    }
-}
-
 fn truthy(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
 }
 
 /// Boolean projection retained for callers that only need the lock state.
 pub fn parse_restrictions(yaml: Option<&str>) -> Option<Vec<(String, bool)>> {
-    Some(restriction_hash(yaml)?.into_iter().map(|(k, v)| (k, truthy(&v))).collect())
+    Some(crate::stored_hash("restrictions", yaml).ok()?.into_iter().map(|(k, v)| (k, truthy(&v))).collect())
 }
 
 /// `Api::V1::Folders#folder_json(folder, user, session, opts)`.
@@ -952,14 +936,15 @@ fn build_enhanced_preview_url(
     downloadable: bool,
     url_opts: &AttachmentUrlOpts<'_>,
     opts: &AttachmentOpts<'_>,
-) -> Result<String, Unported> {
+) -> Result<String, ProjectionError> {
     let prefix = match (a.context_type.as_deref(), a.context_id) {
         (Some("Course"), Some(cid)) => format!("/courses/{cid}"),
         (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
         (Some("User"), Some(uid)) => format!("/users/{uid}"),
         (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
         (Some("AssessmentQuestion"), Some(qid)) => format!("/assessment_questions/{qid}"),
-        _ => return Err(Unported("enhanced_preview_url context")),
+        (Some(kind), Some(_)) => return Err(ProjectionError::PreviewRoute(kind.to_owned())),
+        _ => return Err(ProjectionError::NilMethod("id")),
     };
     let mut q: BTreeMap<&str, String> = BTreeMap::new();
     q.insert("annotate", "0".into());
@@ -1286,10 +1271,10 @@ fn canvadoc_preview_url(
     viewer: Option<i64>,
     domain_root: i64,
     opts: &AttachmentOpts<'_>,
-) -> Result<Option<String>, Unported> {
+) -> Result<Option<String>, ProjectionError> {
     let enabled = arows
         .canvadocs_enabled
-        .ok_or(Unported("attachment preview_url (canvadoc)"))?;
+        .ok_or(ProjectionError::Missing("attachment preview_url (canvadoc)"))?;
     if !enabled {
         return Ok(None);
     }
@@ -1302,7 +1287,7 @@ fn canvadoc_preview_url(
     }
     let key = opts
         .encryption_key
-        .ok_or(Unported("attachment preview_url (canvadoc)"))?;
+        .ok_or(ProjectionError::Missing("attachment preview_url (canvadoc)"))?;
     let mut entries = Map::new();
     entries.insert("enable_annotations".into(), opt(opts.enable_annotations));
     entries.insert("enrollment_type".into(), opt(opts.enrollment_type));

@@ -8,7 +8,7 @@ use canvas_db::audit_rows::{self, AuditCourse, CourseAuditFilter, CourseEventRow
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::course::CourseArgs;
-use canvas_serializers::{Need, Rows, Unported, time};
+use canvas_serializers::{Need, Rows, ProjectionError, time};
 use serde_json::{Map, Value, json};
 
 use super::auth::find_account;
@@ -266,7 +266,7 @@ async fn render_compound(
     let scope = rows.policy_scope(me, call.ctx.domain_root_account.id);
     let mut perm = Perm::load(call, &scope).await?;
     let (courses_json, users_json) = perm
-        .ask(|p| -> Result<(Vec<Value>, Vec<Value>), Unported> {
+        .ask(|p| -> Result<(Vec<Value>, Vec<Value>), ProjectionError> {
             let v = view(call, p, &rows);
             let courses: Vec<Value> = existing_courses
                 .iter()

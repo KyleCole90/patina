@@ -137,7 +137,7 @@ pub async fn serialize_users(
     let origin = shell.base_url.as_str();
     let inc_vec: Vec<String> = includes.iter().map(|s| (*s).to_string()).collect();
     let exc_vec: Vec<String> = excludes.iter().map(|s| (*s).to_string()).collect();
-    let out: Result<Vec<Value>, canvas_serializers::Unported> = pflags
+    let out: Result<Vec<Value>, canvas_serializers::ProjectionError> = pflags
         .settle(&fenv, |features| {
             let policy = Policy::new(&facts, features, now);
             let view = View {

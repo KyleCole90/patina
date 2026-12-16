@@ -22,7 +22,7 @@ use crate::avatar::{b64url_nopad, hmac_sha1_hex, hmac_sha256_bytes};
 use crate::discussion::{DiscussionNeed, DiscussionRows, DiscussionView, TopicArgs};
 use crate::locked_for::{ContextModuleLock, LockInfo, locked_json};
 use crate::submission::{SubmissionArgs, assignment_expects_submission, assignment_new_quizzes_anonymous_participants};
-use crate::{Json, Need, Rows, Unported, View, opt, time};
+use crate::{Json, Need, Rows, ProjectionError, View, opt, time};
 
 pub fn trunc_seconds(dt: NaiveDateTime) -> NaiveDateTime {
     dt.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(dt)
@@ -79,9 +79,6 @@ pub struct AssignmentNeed {
     pub include_avatars_for_users: Vec<i64>,
 }
 
-/// The `Unported` reason `assignment_lock_info` gives until `module_tag_locks` is filled.
-pub const GATED_MODULE_LOCK: &str = "locked_for module prerequisites or sequential progress";
-
 /// What `AssignmentsHelper#due_at` prints for an assignment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DueAtLabel {
@@ -123,11 +120,8 @@ pub struct AssignmentRows {
     pub module_tags: HashMap<(String, i64), Vec<adb::ContextModuleTag>>,
     pub context_modules: HashMap<i64, adb::ContextModule>,
     /// Module tag id -> locked, for tags gated by prerequisites or sequential progress
-    /// (computed by the caller from progressions); `None` keeps that case unported.
+    /// (computed by the caller from progressions); loaded on demand.
     pub module_tag_locks: Option<HashMap<i64, bool>>,
-    /// A projection can discover a prerequisite only after checking visibility,
-    /// viewer permissions and date overrides. Resolve just that assignment.
-    pub pending_module_lock: std::sync::OnceLock<i64>,
     /// The controller batches full submission_json only for visible assignments
     /// (read_state can write). Keep the array/scalar shape and grade statistics.
     pub defer_submissions: bool,
@@ -160,7 +154,7 @@ pub struct AssignmentRows {
     pub grading_periods: HashMap<i64, Vec<GradingPeriodRow>>,
     pub group_in_closed_grading_period: HashSet<i64>,
     pub discussion_rows: Option<Box<DiscussionRows>>,
-    /// Discussion checkpoint rows a submissions route preloads; `None` keeps them unported.
+    /// Discussion checkpoint rows a submissions route preloads; required for checkpoint responses.
     pub checkpoints: Option<Box<crate::submission::CheckpointRows>>,
     /// Blueprint child content restrictions YAML keyed by `migration_id`.
     pub mc_child_restrictions: HashMap<String, Option<String>>,
@@ -256,7 +250,7 @@ fn turnitin_val_to_bool(v: &Value) -> bool {
 pub fn turnitin_settings(
     raw_yaml: Option<&str>,
     default_originality: &str,
-) -> Result<Map<String, Value>, Unported> {
+) -> Result<Map<String, Value>, ProjectionError> {
     let parsed = yaml_hash_to_json_value(raw_yaml)?;
     let settings: Map<String, Value> = match parsed {
         Value::Object(m) if !m.is_empty() => m,
@@ -284,7 +278,7 @@ pub fn turnitin_settings(
 pub fn build_turnitin_settings_json(
     raw_yaml: Option<&str>,
     default_originality: &str,
-) -> Result<Map<String, Value>, Unported> {
+) -> Result<Map<String, Value>, ProjectionError> {
     let mut settings = turnitin_settings(raw_yaml, default_originality)?;
     for key in [
         "s_paper_check",
@@ -344,7 +338,7 @@ pub fn build_turnitin_settings_json(
 
 /// VeriCite shares the assignment's Turnitin column but has separate
 /// plugin defaults and a smaller set of keys exposed by the API.
-pub fn vericite_settings_json(raw: Option<&str>, plugin: Option<&str>) -> Result<Value, Unported> {
+pub fn vericite_settings_json(raw: Option<&str>, plugin: Option<&str>) -> Result<Value, ProjectionError> {
     let stored = yaml_hash_to_json_value(raw)?;
     let defaults = yaml_hash_to_json_value(plugin)?;
     let use_defaults = stored.as_object().is_none_or(Map::is_empty);
@@ -1109,8 +1103,8 @@ fn has(list: &[String], name: &str) -> bool {
 
 /// Safe subset of `Api#api_user_content`: returns `None`/blank unchanged, and
 /// returns plain text or a simple `<p>...</p>` with no entities/links/tags unchanged
-/// when no brand mobile overrides are configured. Everything else returns `Unported`.
-pub(crate) fn api_user_content(html: Option<&str>, has_brand_overrides: bool) -> Result<Option<String>, Unported> {
+/// when no brand mobile overrides are configured. The caller pre-renders other HTML.
+pub(crate) fn api_user_content(html: Option<&str>, has_brand_overrides: bool) -> Result<Option<String>, ProjectionError> {
     let Some(s) = html else {
         return Ok(None);
     };
@@ -1118,7 +1112,7 @@ pub(crate) fn api_user_content(html: Option<&str>, has_brand_overrides: bool) ->
         return Ok(Some(s.to_string()));
     }
     if has_brand_overrides {
-        return Err(Unported("api_user_content with brand overrides"));
+        return Err(ProjectionError::Missing("api_user_content with brand overrides"));
     }
     if is_plain_text_safe(s) {
         return Ok(Some(s.to_string()));
@@ -1128,7 +1122,7 @@ pub(crate) fn api_user_content(html: Option<&str>, has_brand_overrides: bool) ->
             return Ok(Some(s.to_string()));
         }
     }
-    Err(Unported("api_user_content"))
+    Err(ProjectionError::Missing("api_user_content"))
 }
 
 fn is_plain_text_safe(s: &str) -> bool {
@@ -1258,7 +1252,7 @@ impl AssignmentView<'_> {
         // Compute lock_info (needed both for `filter_attributes_for_user` and `locked_json`).
         let lock_info = self.assignment_lock_info(a)?;
         if lock_info.is_some() && non_utc_tz {
-            return Err(Unported("lock_explanation with non-UTC course timezone"));
+            return Err(ProjectionError::Missing("lock_explanation with non-UTC course timezone"));
         }
         let include_desc = match (&lock_info, self.view.viewer) {
             (None, _) => true,
@@ -1625,15 +1619,16 @@ impl AssignmentView<'_> {
         }
 
         // Allowed extensions
-        if let Some(exts) = adb::yaml_string_array(a.allowed_extensions.as_deref())
-            .map_err(|_| Unported("allowed_extensions YAML"))?
-        {
-            if !exts.is_empty() {
-                hash.insert(
-                    "allowed_extensions".into(),
-                    Value::Array(exts.into_iter().map(Value::String).collect()),
-                );
+        match crate::stored_json(a.allowed_extensions.as_deref())? {
+            Value::Null => {}
+            Value::Array(exts) => {
+                if !exts.is_empty() {
+                    hash.insert("allowed_extensions".into(), Value::Array(exts));
+                }
             }
+            _ => return Err(ProjectionError::SerializedColumn {
+                name: "allowed_extensions", expected: "Array", raw: a.allowed_extensions.clone(),
+            }),
         }
 
         // Assessment requests
@@ -1695,9 +1690,9 @@ impl AssignmentView<'_> {
                         .rows
                         .parsed_rubrics
                         .get(&rub.id)
-                        .ok_or(Unported("rubric not parsed"))?
+                        .ok_or(ProjectionError::Missing("rubric not parsed"))?
                         .as_ref()
-                        .map_err(|_| Unported("rubric data YAML"))?;
+                        .map_err(|_| ProjectionError::SerializedColumn { name: "data", expected: "Array", raw: rub.data.clone() })?;
                     hash.insert("rubric".into(), Value::Array(self.rubric_criteria_json(criteria)));
                     let mut rs = Map::new();
                     rs.insert("id".into(), rub.id.into());
@@ -1720,18 +1715,18 @@ impl AssignmentView<'_> {
                 .rows
                 .discussion_rows
                 .as_deref()
-                .ok_or(Unported("assignment_json discussion_topic rows missing"))?;
+                .ok_or(ProjectionError::Missing("assignment_json discussion_topic rows missing"))?;
             let topic_row = drows
                 .topics
                 .get(&dt.id)
-                .ok_or(Unported("assignment_json discussion_topic row missing"))?;
+                .ok_or(ProjectionError::Missing("assignment_json discussion_topic row missing"))?;
             // the topic's file needs files facts, which only some callers load
             // (`discussion_files_scope`)
             if topic_row
                 .attachment_id
                 .is_some_and(|att| !self.view.p.facts.files.attachments.contains_key(&att))
             {
-                return Err(Unported("assignment_json discussion_topic with attachment"));
+                return Err(ProjectionError::Missing("assignment_json discussion_topic with attachment"));
             }
             let dview = View {
                 p: self.view.p,
@@ -1993,7 +1988,7 @@ impl AssignmentView<'_> {
     }
 
     /// `Api::V1::Assignment#assignments_json`.
-    pub fn assignments_json(&self, assignment_ids: &[i64], base_args: &AssignmentArgs) -> Result<Vec<Value>, Unported> {
+    pub fn assignments_json(&self, assignment_ids: &[i64], base_args: &AssignmentArgs) -> Result<Vec<Value>, ProjectionError> {
         let mut out = Vec::with_capacity(assignment_ids.len());
         for &aid in assignment_ids {
             let mut a = base_args.clone();
@@ -2003,8 +1998,8 @@ impl AssignmentView<'_> {
         Ok(out)
     }
 
-    fn secure_params_jwt(&self, lti_context_id: &str, raw_description: Option<&str>, include_description: bool) -> Result<String, Unported> {
-        let key = self.jwt_key.ok_or(Unported::JWT_KEY)?;
+    fn secure_params_jwt(&self, lti_context_id: &str, raw_description: Option<&str>, include_description: bool) -> Result<String, ProjectionError> {
+        let key = self.jwt_key.ok_or(ProjectionError::SigningKey)?;
         let header = b64url_nopad(br#"{"typ":"JWT","alg":"HS256"}"#);
         let mut payload_map = Map::new();
         payload_map.insert("lti_assignment_id".into(), Value::String(lti_context_id.to_string()));
@@ -2037,7 +2032,7 @@ impl AssignmentView<'_> {
         Some(hmac_sha1_hex(self.encryption_key.as_bytes(), asset_string.as_bytes()))
     }
 
-    fn sis_assignment_requirements(&self, a: &adb::Assignment) -> Result<(bool, i64), Unported> {
+    fn sis_assignment_requirements(&self, a: &adb::Assignment) -> Result<(bool, i64), ProjectionError> {
         if !a.post_to_sis {
             return Ok((false, 255));
         }
@@ -2080,7 +2075,7 @@ impl AssignmentView<'_> {
         Ok((due_req, length))
     }
 
-    fn assignment_in_closed_grading_period(&self, a: &adb::Assignment) -> Result<bool, Unported> {
+    fn assignment_in_closed_grading_period(&self, a: &adb::Assignment) -> Result<bool, ProjectionError> {
         if !self
             .rows
             .course_extras
@@ -2232,7 +2227,7 @@ impl AssignmentView<'_> {
         quiz: Option<&adb::Quiz>,
         topic: Option<&adb::DiscussionTopic>,
         status: MasterCourseStatus,
-    ) -> Result<(), Unported> {
+    ) -> Result<(), ProjectionError> {
         const ASSIGNMENT_LOCK_KEYS: &[&str] = &[
             "content",
             "settings",
@@ -2467,7 +2462,7 @@ impl AssignmentView<'_> {
     }
 
     /// `AbstractAssignment#low_level_locked_for?(user, check_policies: true)` -> `Option<LockInfo>`.
-    pub fn assignment_lock_info(&self, a: &adb::Assignment) -> Result<Option<LockInfo>, Unported> {
+    pub fn assignment_lock_info(&self, a: &adb::Assignment) -> Result<Option<LockInfo>, ProjectionError> {
         if self.view.course_can(a.context_id, "read_as_admin") {
             return Ok(None);
         }
@@ -2475,7 +2470,7 @@ impl AssignmentView<'_> {
     }
 
     /// [`Self::assignment_lock_info`] without `check_policies` (`locked_for?(user)`).
-    pub fn assignment_lock_info_unchecked(&self, a: &adb::Assignment) -> Result<Option<LockInfo>, Unported> {
+    pub fn assignment_lock_info_unchecked(&self, a: &adb::Assignment) -> Result<Option<LockInfo>, ProjectionError> {
         let course_id = a.context_id;
         let now = self.view.p.now();
         let (unlock_at, lock_at, _) = self.overridden_dates_for(a, self.view.viewer);
@@ -2598,7 +2593,7 @@ impl AssignmentView<'_> {
 
     /// A quiz checks its own module tags even when its assignment has
     /// could_be_locked=false. The asset named in lock_info follows the caller.
-    fn module_item_lock(&self, a: &adb::Assignment, asset: &str) -> Result<Option<LockInfo>, Unported> {
+    fn module_item_lock(&self, a: &adb::Assignment, asset: &str) -> Result<Option<LockInfo>, ProjectionError> {
         let now = self.view.p.now();
         if let Some(tags) = self.modulable_tags(a) {
             // `locked_by_module_item?`: locked only when every tag is locked; the lock
@@ -2618,8 +2613,7 @@ impl AssignmentView<'_> {
                         Some(&l) => l,
                         None if self.view.viewer.is_none() => true,
                         None => {
-                            self.rows.pending_module_lock.get_or_init(|| a.id);
-                            return Err(Unported(GATED_MODULE_LOCK));
+                            return Err(ProjectionError::AssignmentLock(a.id));
                         }
                     }
                 } else {
@@ -2802,7 +2796,7 @@ impl AssignmentView<'_> {
     /// `AssignmentsHelper#due_at(assignment, user)` for the viewer: "Multiple Due Dates"
     /// when `multiple_due_dates_apply_to?` and `dates_hash_visible_to` has more than one
     /// date, else `single_due_at`'s date (`None`: "No Due Date").
-    pub fn due_at_label_date(&self, a: &adb::Assignment) -> Result<DueAtLabel, Unported> {
+    pub fn due_at_label_date(&self, a: &adb::Assignment) -> Result<DueAtLabel, ProjectionError> {
         let all = self.all_active_overrides_for(a);
         let uid = self.view.viewer;
         let multiple = match uid {
@@ -2845,14 +2839,14 @@ impl AssignmentView<'_> {
     }
 
     /// The `due_at`s of `dates_hash_visible_to(viewer)`, in its order.
-    pub fn visible_due_dates(&self, a: &adb::Assignment) -> Result<Vec<Option<NaiveDateTime>>, Unported> {
+    pub fn visible_due_dates(&self, a: &adb::Assignment) -> Result<Vec<Option<NaiveDateTime>>, ProjectionError> {
         self.dates_hash_visible_to(a)?
             .iter()
             .map(|d| match d.get("due_at").and_then(Value::as_str) {
                 None => Ok(None),
                 Some(s) => NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ")
                     .map(Some)
-                    .map_err(|_| Unported("due_at date format")),
+                    .map_err(|_| ProjectionError::Missing("due_at date format")),
             })
             .collect()
     }
@@ -3114,7 +3108,7 @@ impl AssignmentView<'_> {
     }
 
     /// `Api::V1::AssignmentOverride#assignment_overrides_json`.
-    pub fn assignment_overrides_json(&self, overrides: &[&adb::AssignmentOverride]) -> Result<Vec<Value>, Unported> {
+    pub fn assignment_overrides_json(&self, overrides: &[&adb::AssignmentOverride]) -> Result<Vec<Value>, ProjectionError> {
         let mut out = Vec::with_capacity(overrides.len());
         for &o in overrides {
             out.push(Value::Object(self.assignment_override_json(o)?));
@@ -3260,8 +3254,8 @@ impl AssignmentView<'_> {
                 m.insert("student_ids".into(), Value::Array(sids));
             }
             Some("Group") => {
-                let gid = o.set_id.ok_or(Unported("Group override without set_id"))?;
-                let g = self.rows.groups.get(&gid).ok_or(Unported("Group override group not loaded"))?;
+                let gid = o.set_id.ok_or(ProjectionError::Missing("Group override without set_id"))?;
+                let g = self.rows.groups.get(&gid).ok_or(ProjectionError::Missing("Group override group not loaded"))?;
                 m.insert("group_id".into(), gid.into());
                 m.insert("non_collaborative".into(), g.non_collaborative.into());
                 m.insert("group_category_id".into(), opt(g.group_category_id));
@@ -3281,7 +3275,7 @@ impl AssignmentView<'_> {
                 }
             }
             Some("CourseSection") => {
-                let sid = o.set_id.ok_or(Unported("CourseSection override without set_id"))?;
+                let sid = o.set_id.ok_or(ProjectionError::Missing("CourseSection override without set_id"))?;
                 // a caller's view may carry another serializer's base rows (the
                 // discussion edit page), so the override sections this crate loaded
                 // are the fallback
@@ -3291,7 +3285,7 @@ impl AssignmentView<'_> {
                     .sections
                     .get(&sid)
                     .or_else(|| self.rows.base.sections.get(&sid))
-                    .ok_or(Unported("CourseSection override section not loaded"))?;
+                    .ok_or(ProjectionError::Missing("CourseSection override section not loaded"))?;
                 m.insert("course_section_id".into(), sid.into());
                 m.insert("title".into(), s.name.clone().into());
             }
@@ -3307,7 +3301,7 @@ impl AssignmentView<'_> {
     }
 
     /// `DatesOverridable#dates_hash_visible_to(user)`.
-    fn dates_hash_visible_to(&self, a: &adb::Assignment) -> Result<Vec<Value>, Unported> {
+    fn dates_hash_visible_to(&self, a: &adb::Assignment) -> Result<Vec<Value>, ProjectionError> {
         let all_ovs = self.all_active_overrides_for(a);
         let observed = self.view.viewer.filter(|&uid| !self.user_has_been_admin(a.context_id, uid))
             .map(|uid| self.observed_students(a.context_id, uid)).unwrap_or_default();
@@ -3664,11 +3658,6 @@ pub(crate) fn simple_val_to_json(v: SimpleVal) -> Value {
     }
 }
 
-pub(crate) fn yaml_hash_to_json_value(raw: Option<&str>) -> Result<Value, Unported> {
-    let pairs = adb::parse_yaml_hash(raw).map_err(|_| Unported("integration_data YAML"))?;
-    let mut m = Map::new();
-    for (k, v) in pairs {
-        m.insert(k, simple_val_to_json(v));
-    }
-    Ok(Value::Object(m))
+pub(crate) fn yaml_hash_to_json_value(raw: Option<&str>) -> Result<Value, ProjectionError> {
+    crate::stored_hash("integration_data", raw).map(Value::Object)
 }

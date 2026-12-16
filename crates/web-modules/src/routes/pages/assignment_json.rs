@@ -3,7 +3,7 @@
 pub use canvas_web_core::routes::pages::assignment_json::*;
 use std::collections::HashMap;
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
-use canvas_serializers::{Unported, View};
+use canvas_serializers::{ProjectionError, View};
 use serde_json::Value;
 
 use super::PageContext;
@@ -78,7 +78,7 @@ pub(super) async fn page_assignments_json(
                     let ovs = match me {
                         Some(uid) => av
                             .overrides_for_viewer(aid, uid)
-                            .ok_or(Unported("wiki_page assignment_json overrides"))?,
+                            .ok_or(ProjectionError::Missing("wiki_page assignment_json overrides"))?,
                         None => vec![],
                     };
                     aj.insert(
@@ -87,7 +87,7 @@ pub(super) async fn page_assignments_json(
                     );
                     Ok((aid, Value::Object(aj)))
                 })
-                .collect::<Result<Vec<_>, Unported>>()
+                .collect::<Result<Vec<_>, ProjectionError>>()
         }))
         .await?
         .map_err(Fallback::from)?;

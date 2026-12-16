@@ -126,12 +126,12 @@ pub(super) async fn render(
             .await
             .map_err(crate::api::raised::db_err)?;
         match r {
-            Err(u) if u.0 == super::MODULE_GATED_ATTACHMENT && !retried => {
+            Err(canvas_serializers::ProjectionError::AttachmentLock(_)) if !retried => {
                 retried = true;
                 let locks = super::module_gate_locks(&call.ctx, &perm.facts, att.id, viewer).await?;
                 perm.facts.files.gated_tag_locks.extend(locks);
             }
-            r => break r.map_err(super::attachment_json_unported)?,
+            r => break r?,
         }
     };
 

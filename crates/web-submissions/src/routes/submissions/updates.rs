@@ -1686,7 +1686,7 @@ async fn render_updated_submission_json(
     }
 
     // Save & clear `media_comment_id` on comments so `submissions_ext.rs` does not
-    // return `Unported("submission_comment media_comment")` after DB mutation; we inject
+    // return `ProjectionError::Missing("submission_comment media_comment")` after DB mutation; we inject
     // `"media_comment"` directly into each serialized comment object below.
     let mut saved_comment_media: HashMap<i64, (String, Option<String>, Option<i64>)> =
         HashMap::new();
@@ -1753,7 +1753,7 @@ async fn render_updated_submission_json(
             }
             main.insert("all_submissions".into(), Value::Array(all_arr));
             let faa = p.feature_enabled(AccountId(domain_root), "file_association_access");
-            Ok::<_, canvas_serializers::Unported>((main, faa))
+            Ok::<_, canvas_serializers::ProjectionError>((main, faa))
         })
         .await??;
 
@@ -2824,7 +2824,7 @@ async fn create_submission_action(
                 } else {
                     None
                 };
-                Ok::<_, canvas_serializers::Unported>((main, faa, media_att))
+                Ok::<_, canvas_serializers::ProjectionError>((main, faa, media_att))
             })
             .await??;
         if let Some(b) = saved_body {

@@ -30,7 +30,7 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::assignment_group::AssignmentGroupArgs;
-use canvas_serializers::{Unported, View};
+use canvas_serializers::{ProjectionError, View};
 use chrono::{NaiveDateTime, Timelike};
 use minijinja::context;
 use serde_json::{Map, Value, json};
@@ -749,7 +749,7 @@ async fn student_group_filter_env(
             let v = View { p: &p, rows: &rows, viewer: me, domain_root: shell.root.id, origin: &origin };
             cats.iter()
                 .map(|c| group_category_json(&v, &gr, c.id, &includes, now).map(Value::Object))
-                .collect::<Result<Vec<Value>, Unported>>()
+                .collect::<Result<Vec<Value>, ProjectionError>>()
         })
         .await??;
 
@@ -2075,7 +2075,7 @@ async fn show_assignment_inner(
                 .coursework
                 .assignments
                 .get(&asg_id)
-                .ok_or(Unported("show assignment policy fact missing"))?;
+                .ok_or(ProjectionError::Missing("show assignment policy fact missing"))?;
             let can_read = p.grants(a_fact, me.map(UserId), "read");
             if !can_read {
                 return Ok((false, false, None, (None, None, None), false, false, false, false, false));
@@ -2104,7 +2104,7 @@ async fn show_assignment_inner(
             // the `submit` policy also needs `!locked_for?(user)`, module locks included
             let can_submit = p.grants(a_fact, me.map(UserId), "submit") && lock.is_none();
             let can_read_own_sub = p.grants(a_fact, me.map(UserId), "read_own_submission");
-            Ok::<_, Unported>((
+            Ok::<_, ProjectionError>((
                 true,
                 visible,
                 lock,
@@ -2118,13 +2118,10 @@ async fn show_assignment_inner(
         })
         .await?;
         match r {
-            Err(Unported(m))
-                if m == crate::routes::modules::progression::GATED_LOCK
-                    && rows.module_tag_locks.is_none() =>
-            {
-                let Some(uid) = me else { break Err(Unported(m)) };
+            Err(ProjectionError::AssignmentLock(id)) if rows.module_tag_locks.is_none() => {
+                let Some(uid) = me else { break Err(ProjectionError::AssignmentLock(id)) };
                 let locks = crate::routes::modules::progression::assignment_gated_locks(
-                    &req.ctx, course_id, uid, &rows, asg_id,
+                    &req.ctx, course_id, uid, &rows, id,
                 )
                 .await?;
                 rows.module_tag_locks = Some(locks);
@@ -5526,7 +5523,7 @@ async fn render_classic_edit_or_new(
                     }
                 }
             }
-            Ok::<_, Unported>((gjson, asg_json, mods, can_rubrics, readable_nc))
+            Ok::<_, ProjectionError>((gjson, asg_json, mods, can_rubrics, readable_nc))
         })
         .await??;
 

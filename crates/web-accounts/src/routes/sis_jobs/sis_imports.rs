@@ -23,7 +23,7 @@ use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
 };
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, ProjectionError, View};
 use chrono::TimeDelta;
 use serde_json::{Map, Value, json};
 
@@ -847,7 +847,7 @@ async fn serialize_batches_with_preflight(
                     let obj = attachment_json(&p, &arows, me, domain_root, &call.origin, aid, &url_opts, &att_opts)?;
                     m.insert(aid, Value::Object(obj));
                 }
-                Ok::<_, Unported>(m)
+                Ok::<_, ProjectionError>(m)
             })
             .await?
             .map_err(Fallback::from)?;
@@ -882,7 +882,7 @@ async fn serialize_batches_with_preflight(
                 let obj = v.user_json_in_account(uid, account_id, &[], &[])?;
                 map.insert(uid, Value::Object(obj));
             }
-            Ok::<_, Unported>(map)
+            Ok::<_, ProjectionError>(map)
         })
         .await?
         .map_err(Fallback::from)?

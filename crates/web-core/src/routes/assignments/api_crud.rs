@@ -20,7 +20,7 @@ use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_serializers::Unported;
+use canvas_serializers::ProjectionError;
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ pub async fn serialize_assignment(
                 include_peer_review,
                 ..AssignmentArgs::default()
             })?;
-            Ok::<Value, Unported>(Value::Object(aj))
+            Ok::<Value, ProjectionError>(Value::Object(aj))
         })
         .await?;
     Ok(val)

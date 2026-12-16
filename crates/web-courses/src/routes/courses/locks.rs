@@ -52,12 +52,12 @@ pub(super) async fn assignment_locks(
             let av = AssignmentView { view: &v, rows: arows, encryption_key: &ek, jwt_key: jk };
             ids.iter()
                 .map(|id| {
-                    let a = arows.assignments.get(id).ok_or(canvas_serializers::Unported("courses#locks assignment row"))?;
+                    let a = arows.assignments.get(id).ok_or(canvas_serializers::ProjectionError::Missing("courses#locks assignment row"))?;
                     // `assignment_for_user = overridden_for(user)`'s unlock_at
                     let (unlock_at, _, _) = av.overridden_dates_for(a, me);
                     Ok((av.assignment_lock_info_unchecked(a)?, unlock_at))
                 })
-                .collect::<Result<Vec<_>, canvas_serializers::Unported>>()
+                .collect::<Result<Vec<_>, canvas_serializers::ProjectionError>>()
         })
         .await?;
     // `assignment_for_user.touch_on_unlock_if_necessary`: a job for an

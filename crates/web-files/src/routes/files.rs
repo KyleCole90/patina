@@ -980,11 +980,11 @@ async fn single_attachment_obj(
         })
         .await?;
         match r {
-            Err(u) if u.0 == MODULE_GATED_ATTACHMENT && !retried => {
+            Err(canvas_serializers::ProjectionError::AttachmentLock(_)) if !retried => {
                 retried = true;
                 perm.facts.files.gated_tag_locks = module_gate_locks(&call.ctx, &perm.facts, att_id, viewer).await?;
             }
-            r => break r.map_err(attachment_json_unported)?,
+            r => break r?,
         }
     };
     if with_doc_preview && obj.get("locked_for_user") != Some(&Value::Bool(true)) {
@@ -5848,8 +5848,7 @@ async fn file_preview_page(
                     let zone = shell.zone()?;
                     let text = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
                         canvas_serializers::locked_for::lock_explanation(&info, "file", course, &shell.base_url, now)
-                    })
-                    .map_err(|e| crate::page::error_pages::rust_bug(e.0.into()))?;
+                    })?;
                     // only the module explanation is html_safe
                     if module.is_some() { text } else { h(&text) }
                 }

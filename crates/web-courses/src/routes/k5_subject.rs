@@ -20,7 +20,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
 use canvas_serializers::discussion::{ContextKind, DiscussionNeed, DiscussionRows, DiscussionView, TopicArgs};
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, ProjectionError, View};
 use chrono::{Duration, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
@@ -169,7 +169,7 @@ pub(crate) async fn load_course_observed_users(
     let includes = vec!["avatar_url".to_string()];
     let excludes = vec!["pseudonym".to_string()];
     let origin = req.base_url();
-    let users_json: Result<Vec<Value>, Unported> = sflags
+    let users_json: Result<Vec<Value>, ProjectionError> = sflags
         .settle(&senv, |f| {
             let p = Policy::new(&sfacts, f, now);
             let view = View {

@@ -3,6 +3,7 @@
 //! assignment_group,submission,locked,avatar}.rb`).
 
 use canvas_core::yaml::{self, Value as Yaml};
+pub use canvas_core::yaml::{Error as YamlError, decode as decode_yaml};
 use chrono::{NaiveDate, NaiveDateTime};
 use sqlx::{FromRow, PgPool};
 

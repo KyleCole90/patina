@@ -41,7 +41,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentSubmission, AssignmentView};
 use canvas_serializers::assignment_group::AssignmentGroupArgs;
-use canvas_serializers::Unported;
+use canvas_serializers::ProjectionError;
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 
@@ -992,7 +992,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                 })?;
                 out.push(Value::Object(gj));
             }
-            Ok::<Vec<Value>, Unported>(out)
+            Ok::<Vec<Value>, ProjectionError>(out)
         })
         .await?;
 
@@ -1432,7 +1432,7 @@ pub(super) async fn assignments_action_for_user(
                 encryption_key: &ek,
                 jwt_key: jk,
             };
-            Ok::<Vec<i64>, Unported>(
+            Ok::<Vec<i64>, ProjectionError>(
                 all_ids
                     .iter()
                     .copied()
@@ -1591,7 +1591,7 @@ pub(super) async fn assignments_action_for_user(
                 }
                 out.push(Value::Object(aj));
             }
-            Ok::<Vec<Value>, Unported>(out)
+            Ok::<Vec<Value>, ProjectionError>(out)
         })
         .await?;
 

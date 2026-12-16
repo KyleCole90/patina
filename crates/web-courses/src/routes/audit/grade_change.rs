@@ -18,7 +18,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::Policy;
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::course::CourseArgs;
-use canvas_serializers::{Need, Rows, Unported, time};
+use canvas_serializers::{Need, Rows, ProjectionError, time};
 use serde_json::{Map, Value, json};
 
 use crate::policy_flags::PolicyFlags;
@@ -674,7 +674,7 @@ async fn render_events(
         let scope = rows.policy_scope(me, call.ctx.domain_root_account.id);
         let mut perm = Perm::load(call, &scope).await?;
         let (courses_j, users_j) = perm
-            .ask(|p| -> Result<(Vec<Value>, Vec<Value>), Unported> {
+            .ask(|p| -> Result<(Vec<Value>, Vec<Value>), ProjectionError> {
                 let v = view(call, p, &rows);
                 let courses: Vec<Value> = existing_courses
                     .iter()
@@ -724,7 +724,7 @@ async fn render_events(
             .app
             .encryption_keys.current().as_str();
         let jwt_key = jwt_encryption_key()?;
-        ask_with_coursework(call, &gscope, &cw_scope, |p| -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), Unported> {
+        ask_with_coursework(call, &gscope, &cw_scope, |p| -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), ProjectionError> {
             let v = view(call, p, &arows.base);
             let av = AssignmentView {
                 view: &v,

@@ -1,6 +1,6 @@
 //! Differential gate: every case Ruby recorded (rust/scripts/serializers/run.sh)
 //! is rebuilt in Rust from the same DB and must match byte for byte. A case
-//! Rust declines (`Unported`) is counted, not compared.
+//! Rust declines (`ProjectionError`) is counted, not compared.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,7 +13,7 @@ use canvas_policy::enrollment_facts::load_groups;
 use canvas_policy::ids::AccountId;
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, ProjectionError, View};
 use canvas_web::api::Encoding;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -87,7 +87,7 @@ fn ids(v: &Value) -> Option<Vec<i64>> {
     v.as_array().map(|l| l.iter().map(|e| e.as_i64().unwrap()).collect())
 }
 
-fn run(v: &View, c: &Case) -> Result<serde_json::Map<String, Value>, Unported> {
+fn run(v: &View, c: &Case) -> Result<serde_json::Map<String, Value>, ProjectionError> {
     let a = &c.args;
     match c.kind.as_str() {
         "user" => {
@@ -159,7 +159,7 @@ async fn setup() -> Option<Setup> {
 }
 
 /// Rust's body for the case, or why it declined.
-async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> {
+async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, ProjectionError> {
     let mut rows = Rows::load(&s.pool, &need(c), s.domain_root).await.unwrap();
     if tamper {
         for u in rows.users.values_mut() {
@@ -208,7 +208,7 @@ async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> 
 #[derive(Default)]
 struct Tally {
     matched: usize,
-    unported: BTreeMap<&'static str, usize>,
+    unported: BTreeMap<String, usize>,
     mismatched: Vec<String>,
 }
 
@@ -219,7 +219,7 @@ async fn compare(s: &Setup, tamper: bool, limit: usize) -> BTreeMap<String, Tall
         match rebuild(s, c, tamper).await {
             Ok(body) if body == c.json => t.matched += 1,
             Ok(body) => t.mismatched.push(format!("{} {}\n  ruby {}\n  rust {}", c.viewer.unwrap_or(0), c.args, c.json, body)),
-            Err(Unported(why)) => *t.unported.entry(why).or_default() += 1,
+            Err(why) => *t.unported.entry(format!("{why:?}")).or_default() += 1,
         }
     }
     by_kind

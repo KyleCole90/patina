@@ -137,7 +137,7 @@ async fn serialize_assignments_map(
                 let j = av.assignment_json(&args)?;
                 map.insert(aid, Value::Object(j));
             }
-            Ok::<_, canvas_serializers::Unported>(map)
+            Ok::<_, canvas_serializers::ProjectionError>(map)
         })
         .await??;
     Ok(out)
@@ -457,7 +457,7 @@ async fn render_versions_json(
                 hash.insert("current_grader".into(), Value::String(cur_grader_name));
                 results.push(hash);
             }
-            Ok::<_, canvas_serializers::Unported>(results)
+            Ok::<_, canvas_serializers::ProjectionError>(results)
         })
         .await??;
 

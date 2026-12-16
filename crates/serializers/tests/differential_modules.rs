@@ -15,7 +15,7 @@ use canvas_policy::{Features, Policy};
 use canvas_serializers::assignment::AssignmentView;
 use canvas_serializers::context_module::{ModuleArgs, ModuleItemArgs, ModuleNeed, ModuleRows, ModuleView};
 use canvas_serializers::context_module::ModuleError;
-use canvas_serializers::{Unported, View};
+use canvas_serializers::View;
 use canvas_web::api::Encoding;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -143,7 +143,7 @@ async fn modules_serializers_match_rails() {
 
     let mut known_flags: HashMap<(AccountId, String), (bool, bool)> = HashMap::new();
     let mut matched = 0usize;
-    let mut unported: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut unported: BTreeMap<String, usize> = BTreeMap::new();
     let mut diffs = Vec::new();
     let mut by_kind: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
 
@@ -322,8 +322,8 @@ async fn modules_serializers_match_rails() {
                 }
             }
             Err(ModuleError::Stored(e)) => panic!("unexpected module YAML error: {e}"),
-            Err(ModuleError::Unported(Unported(reason))) => {
-                *unported.entry(reason).or_default() += 1;
+            Err(ModuleError::Projection(reason)) => {
+                *unported.entry(format!("{reason:?}")).or_default() += 1;
                 entry.2 += 1;
             }
         }
@@ -340,7 +340,7 @@ async fn modules_serializers_match_rails() {
         println!("  {k}: {m} match, {d} differ, {u} unported");
     }
     for (reason, cnt) in &unported {
-        println!("  Unported({reason}): {cnt}");
+        println!("  Error({reason}): {cnt}");
     }
     if !diffs.is_empty() {
         for d in diffs.iter().take(15) {

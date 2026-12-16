@@ -1227,7 +1227,7 @@ async fn show_action(
             let ps = p.facts.coursework.submissions.get(&sub_id);
             let can_read = ps.is_some_and(|s| p.grants(s, me, "read"));
             if !can_read {
-                return Ok::<_, canvas_serializers::Unported>(Err(false));
+                return Ok::<_, canvas_serializers::ProjectionError>(Err(false));
             }
             let admin_or_grade = p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_grades");
             let v = view(&call, p, &rows.base);
@@ -1461,7 +1461,7 @@ async fn gradeable_students_action(
                         &[],
                     )?));
                 }
-                Ok::<_, canvas_serializers::Unported>(arr)
+                Ok::<_, canvas_serializers::ProjectionError>(arr)
             })
             .await??
     } else {
@@ -1842,7 +1842,7 @@ async fn multiple_gradeable_students_action(
                 disp.insert("assignment_ids".into(), json!(aids));
                 arr.push(Value::Object(disp));
             }
-            Ok::<_, canvas_serializers::Unported>(arr)
+            Ok::<_, canvas_serializers::ProjectionError>(arr)
         })
         .await??;
 

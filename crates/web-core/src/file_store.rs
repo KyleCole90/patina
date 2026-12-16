@@ -1339,12 +1339,12 @@ pub async fn complete_upload_finish(
             .await
             .map_err(crate::api::raised::db_err)?;
         match r {
-            Err(u) if u.0 == crate::routes::MODULE_GATED_ATTACHMENT && !retried => {
+            Err(canvas_serializers::ProjectionError::AttachmentLock(_)) if !retried => {
                 retried = true;
                 let locks = crate::routes::module_gate_locks(&call.ctx, &facts, att.id, viewer).await?;
                 facts.files.gated_tag_locks.extend(locks);
             }
-            r => break r.map_err(crate::routes::attachment_json_unported)?,
+            r => break r?,
         }
     };
 

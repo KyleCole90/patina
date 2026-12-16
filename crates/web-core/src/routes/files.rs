@@ -175,21 +175,18 @@ pub async fn render_attachment_ids(
                 })
                 .await?;
             match r {
-                Err(u) if u.0 == MODULE_GATED_ATTACHMENT && !retried => {
+                Err(canvas_serializers::ProjectionError::AttachmentLock(_)) if !retried => {
                     retried = true;
                     let locks = module_gate_locks(&call.ctx, &perm.facts, aid, viewer).await?;
                     perm.facts.files.gated_tag_locks.extend(locks);
                 }
-                r => break r.map_err(attachment_json_unported)?,
+                r => break r?,
             }
         };
         out.push(Value::Object(obj));
     }
     Ok(out)
 }
-
-/// The serializer reason [`attachment_gated_tag_locks`] resolves.
-pub const MODULE_GATED_ATTACHMENT: &str = "attachment locked by module prerequisites";
 
 /// What `attachment_json` raises in a FilesController action before the
 /// serializer runs: `include[]=avatar` with no user (`construct_token`'s
@@ -243,19 +240,6 @@ pub fn ruby_underscore(class: &str) -> String {
         }
     }
     out
-}
-
-/// File actions load the user, encryption key and Canvadocs status, check
-/// preview URL contexts and retry module locks above. A non-Hash stored
-/// in MasterContentTag#restrictions fails Rails' typed deserialization.
-pub fn attachment_json_unported(u: canvas_serializers::Unported) -> Fallback {
-    match u.0 {
-        "attachment blueprint course restrictions" => Fallback::raised(
-            "ActiveRecord::SerializationTypeMismatch",
-            "can't load `restrictions`: was supposed to be a Hash".into(),
-        ),
-        reason => Fallback::raised("RuntimeError", format!("attachment serialization failed: {reason}")),
-    }
 }
 
 /// [`attachment_gated_tag_locks`] for any viewer: with no user each gated
