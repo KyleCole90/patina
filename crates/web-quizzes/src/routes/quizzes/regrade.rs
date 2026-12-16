@@ -157,13 +157,27 @@ impl Run {
         pool: &PgPool,
         quiz: &QuizRow,
         submission: &QuizSubmissionRow,
-        mut current: Attempt,
+        current: Attempt,
         origin: &str,
     ) -> Result<Option<Self>, Fallback> {
         let version = db::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
         let Some((id, first)) = db::current_regrade_run(pool, quiz.id, version).await? else {
             return Ok(None);
         };
+        let mut run = Self::plan_version(pool, quiz, submission, current, id, version, false).await?;
+        run.broadcast = Self::for_batch(pool, quiz, id, first, origin).await?.broadcast;
+        Ok(Some(run))
+    }
+
+    pub async fn plan_version(
+        pool: &PgPool,
+        quiz: &QuizRow,
+        submission: &QuizSubmissionRow,
+        mut current: Attempt,
+        id: i64,
+        version: i64,
+        saved_attempt: bool,
+    ) -> Result<Self, Fallback> {
         let mut keys = HashMap::new();
         for (qid, option) in db::current_regrade_options(pool, quiz.id, version).await? {
             let question = db::find_active_quiz_question(pool, quiz.id, qid)
@@ -185,13 +199,16 @@ impl Run {
         }
         let mut changed = current.rescore(&keys)?;
         let mut versions = Vec::new();
-        let mut seen = HashSet::from([i64::from(submission.attempt.unwrap_or(0))]);
+        let mut seen = HashSet::new();
+        if !saved_attempt {
+            seen.insert(i64::from(submission.attempt.unwrap_or(0)));
+        }
         for (number, raw) in db::quiz_submission_versions_raw(pool, submission.id)
             .await?
             .into_iter()
             .rev()
         {
-            let mut model = crate::api::raised::yaml(&raw)?;
+            let model = crate::api::raised::yaml(&raw)?;
             let attempt = model.get("attempt").and_then(Y::as_i64).unwrap_or_default();
             if !seen.insert(attempt) {
                 continue;
@@ -204,14 +221,30 @@ impl Run {
                 score,
             };
             changed |= old.rescore(&keys)?;
-            if let Y::Hash(attrs) | Y::HashWithIndifferentAccess(attrs) = &mut model {
-                hash_set(attrs, "score_before_regrade", Y::Float(original));
-                hash_set(attrs, "score", Y::Float(old.score));
-                hash_set(attrs, "submission_data", old.answers);
-                hash_set(attrs, "quiz_data", old.questions);
+            // Keep the time zone and alias identities of the saved attempt.
+            use yaml::RubyValue as R;
+            let mut saved = yaml::decode_ruby(&raw)
+                .map_err(|e| Fallback::raised("RuntimeError", e.to_string()))?;
+            if let R::Hash(attrs) | R::HashWithIndifferentAccess(attrs) = &mut saved {
+                for (key, value) in attrs.iter_mut() {
+                    let (R::Str(name) | R::Symbol(name)) = key else { continue };
+                    match name.as_str() {
+                        "score_before_regrade" => *value = R::Float(original),
+                        "score" => *value = R::Float(old.score),
+                        "submission_data" => *value = R::from(old.answers.clone()),
+                        "quiz_data" => *value = R::from(old.questions.clone()),
+                        _ => {}
+                    }
+                }
             }
-            versions.push((number, yaml::encode(&model)));
+            versions.push((number, yaml::encode_ruby(&saved)));
         }
+        Ok(Self { id, versions, current: changed.then_some(current), broadcast: None })
+    }
+
+    pub async fn for_batch(
+        pool: &PgPool, quiz: &QuizRow, id: i64, first: bool, origin: &str,
+    ) -> Result<Self, Fallback> {
         let broadcast = if first
             && let Some(n) = notify::notification_by_name(pool, "Quiz Regrade Finished").await?
         {
@@ -235,12 +268,7 @@ impl Run {
         } else {
             None
         };
-        Ok(Some(Self {
-            id,
-            versions,
-            current: changed.then_some(current),
-            broadcast,
-        }))
+        Ok(Self { id, versions: Vec::new(), current: None, broadcast })
     }
 
     pub async fn start(
@@ -250,12 +278,17 @@ impl Run {
         now: NaiveDateTime,
     ) -> Result<i64, Fallback> {
         let run = db::start_regrade_run(pool, self.id, now).await?;
+        self.update_versions(pool, qs_id).await?;
+        Ok(run)
+    }
+
+    pub async fn update_versions(&self, pool: &PgPool, qs_id: i64) -> Result<(), Fallback> {
         if self.current.is_some() {
             for (number, data) in &self.versions {
                 db::update_quiz_submission_version_yaml(pool, qs_id, *number, data).await?;
             }
         }
-        Ok(run)
+        Ok(())
     }
 
     pub async fn finish(

@@ -1236,3 +1236,6 @@ pub(super) async fn generate(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<
         report.remove("multiple_attempts_exist").unwrap_or(Value::Bool(false)),
     ))
 }
+
+mod csv;
+pub use csv::{CsvStudent, statistics_csv};

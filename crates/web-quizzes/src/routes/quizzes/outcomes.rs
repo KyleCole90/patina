@@ -96,8 +96,23 @@ impl Outcomes {
             return Ok(None);
         }
 
+        out.calculate(ctx, course, quiz, questions, answers, alignments).await?;
+        Ok(Some(out))
+    }
+
+    async fn calculate(
+        &mut self,
+        ctx: &Ctx,
+        course: &Course,
+        quiz: &QuizRow,
+        questions: &[Y],
+        answers: &Y,
+        alignments: Vec<QuizAlignment>,
+    ) -> Result<(), Fallback> {
+        let pool = ctx.app.db.default_pool();
+        let user = self.row.user;
         let site = crate::site_admin::id_at(&ctx.app, ctx.clock.now_naive()).await?;
-        out.rollup = flag_enabled(
+        self.rollup = flag_enabled(
             ctx,
             ContextRef::Account(site),
             "outcomes_rollup_propagation",
@@ -176,13 +191,13 @@ impl Outcomes {
                 percent,
                 mastery: percent.zip(key.mastery_score).map(|(p, m)| p >= m),
             };
-            out.grades.push(ResultSet {
+            self.grades.push(ResultSet {
                 key,
                 grade,
                 questions: items,
             });
         }
-        Ok(Some(out))
+        Ok(())
     }
 
     pub async fn save(self, pool: &PgPool, now: NaiveDateTime) -> Result<(), Fallback> {
@@ -294,4 +309,67 @@ impl Outcomes {
         }
         Ok(())
     }
+}
+
+/// Delayed SubmissionGrader jobs name the attempt that was graded, which
+/// can already have moved into the submission's version history.
+pub async fn update_outcomes(
+    ctx: &Ctx,
+    course: &Course,
+    quiz: &QuizRow,
+    qs: &QuizSubmissionRow,
+    ids: &[i64],
+    attempt: i32,
+) -> Result<(), Fallback> {
+    use canvas_core::yaml;
+    let pool = ctx.app.db.default_pool();
+    let alignments = db::quiz_alignments(pool, ids).await?;
+    if alignments.is_empty() {
+        return Ok(());
+    }
+    let decode = |text: &str| yaml::decode(text)
+        .map_err(|e| Fallback::raised("RuntimeError", e.to_string()));
+    let (questions, answers, finished) = if qs.attempt == Some(attempt) {
+        if !matches!(qs.workflow_state.as_str(), "complete" | "graded") {
+            return Ok(());
+        }
+        (decode(qs.quiz_data.as_deref().unwrap_or(""))?,
+         decode(qs.submission_data.as_deref().unwrap_or(""))?, qs.finished_at)
+    } else {
+        let mut saved = None;
+        for (_, raw) in db::quiz_submission_versions_raw(pool, qs.id).await?.into_iter().rev() {
+            let version = decode(&raw)?;
+            if version.get("attempt").and_then(Y::as_i64) == Some(i64::from(attempt)) {
+                saved = Some(version);
+                break;
+            }
+        }
+        let version = saved.ok_or_else(|| Fallback::raised("RuntimeError", "Missing quiz attempt".to_owned()))?;
+        if !matches!(version.get("workflow_state").and_then(Y::as_str), Some("complete" | "graded")) {
+            return Ok(());
+        }
+        let field = |key: &str| match version.get(key) {
+            Some(Y::Str(raw)) => decode(raw),
+            other => Ok(other.cloned().unwrap_or(Y::Nil)),
+        };
+        let finished = version.get("finished_at").and_then(crate::routes::dashboard::page_views::yaml_time_to_naive);
+        (field("quiz_data")?, field("submission_data")?, finished)
+    };
+    let user = qs.user_id.ok_or_else(|| Fallback::raised("RuntimeError", "Missing quiz user".to_owned()))?;
+    let mut results = Outcomes {
+        row: QuizOutcomeAttempt {
+            submission: qs.id,
+            quiz: quiz.id,
+            course: course.id,
+            root_account: course.root_account_id,
+            user,
+            attempt,
+            finished,
+        },
+        delayed: vec![],
+        grades: vec![],
+        rollup: false,
+    };
+    results.calculate(ctx, course, quiz, questions.as_array().unwrap_or_default(), &answers, alignments).await?;
+    results.save(pool, ctx.clock.now_naive()).await
 }

@@ -1078,3 +1078,39 @@ pub async fn apply_quiz_links(
     }
     Ok(())
 }
+/// The worker and the outstanding-submissions endpoint use the same
+/// autosubmission checks, answer grading, versioning and module callbacks.
+pub async fn grade_pending(
+    ctx: &crate::Ctx,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    submissions: Vec<QuizSubmissionRow>,
+    timer_disabled: bool,
+    by_course: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let mut pending = Vec::new();
+    for sub in submissions {
+        if submission_needs_grading_full(
+            pool,
+            course.id,
+            quiz,
+            &sub,
+            now,
+            timer_disabled,
+            false,
+            false,
+        )
+        .await?
+        {
+            pending.push(sub);
+        }
+    }
+    for sub in pending {
+        super::submit::grade_pending_submission(
+            ctx, "http://localhost", course, quiz, sub, now, by_course,
+        ).await?;
+    }
+    Ok(())
+}

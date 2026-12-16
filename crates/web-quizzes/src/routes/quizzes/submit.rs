@@ -398,6 +398,18 @@ pub(super) async fn grade_outstanding(
     qs: QuizSubmissionRow,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    grade_pending_submission(ctx, origin, course, quiz, qs, now, false).await
+}
+
+pub(super) async fn grade_pending_submission(
+    ctx: &crate::ctx::Ctx,
+    origin: &str,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    qs: QuizSubmissionRow,
+    now: NaiveDateTime,
+    by_course: bool,
+) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     let stored = match decode_yaml_json(qs.submission_data.as_deref())? {
         Some(Value::Object(m)) => m,
@@ -411,11 +423,7 @@ pub(super) async fn grade_outstanding(
         _ => Map::new(),
     };
     let tags = super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?;
-    let mode = if qs.is_completed() {
-        Completion::OutstandingCompleted
-    } else {
-        Completion::Outstanding
-    };
+    let mode = Completion::Outstanding { by_course, completed: qs.is_completed() };
     complete(ctx, origin, course, quiz, qs, stored, Map::new(), &tags, mode, now).await
 }
 
@@ -427,9 +435,9 @@ pub(super) async fn grade_outstanding(
 pub(super) enum Completion {
     Web { generated: bool },
     Api,
-    Outstanding,
-    /// `needs_grading?` checked `completed? && !graded?`, reading `submission_data` first.
-    OutstandingCompleted,
+    /// Course-level eager loading leaves quiz_id in column order. Checking
+    /// completed? && !graded? reads submission_data before scoring.
+    Outstanding { by_course: bool, completed: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,7 +472,7 @@ async fn complete(
             e < cutoff.into() && !quiz.disable_timer_autosubmission
         });
     let (snap, params_hash, event) = match mode {
-        Completion::Outstanding | Completion::OutstandingCompleted => (None, stored, None),
+        Completion::Outstanding { .. } => (None, stored, None),
         Completion::Api => {
             // `complete!` with no data: `snapshot!({}, full_snapshot: true)` merges the
             // answers into a plain `{}` (a Hash, not indifferent access)
@@ -499,13 +507,13 @@ async fn complete(
     // `finished_at ||= opts[:finished_at] || Time.zone.now` (grade_by_ids passes
     // `finished_at_fallback`: `[end_at, now].min`)
     let finished_at = match mode {
-        Completion::Outstanding | Completion::OutstandingCompleted => {
+        Completion::Outstanding { .. } => {
             qs.finished_at.unwrap_or_else(|| qs.end_at.and_then(|e| e.min(now.into()).naive()).unwrap_or(now))
         }
         _ => qs.finished_at.unwrap_or(now),
     };
     // `[end_at, now].min` keeps `end_at` on a tie
-    let finished_is_end_at = matches!(mode, Completion::Outstanding | Completion::OutstandingCompleted)
+    let finished_is_end_at = matches!(mode, Completion::Outstanding { .. })
         && qs.finished_at.is_none()
         && qs.end_at.is_some_and(|e| e <= now.into());
 
@@ -969,8 +977,14 @@ fn graded_leading(mode: Completion) -> &'static [&'static str] {
     match mode {
         Completion::Web { .. } => &["quiz_id", "id", "submission_data", "manually_scored", "score"],
         Completion::Api => &["quiz_id", "id", "manually_scored", "score", "submission_data"],
-        Completion::Outstanding => &["quiz_id", "manually_scored", "score", "submission_data"],
-        Completion::OutstandingCompleted => &["quiz_id", "submission_data", "manually_scored", "score"],
+        Completion::Outstanding { by_course, completed } => {
+            let attrs: &'static [&'static str] = if completed {
+                &["quiz_id", "submission_data", "manually_scored", "score"]
+            } else {
+                &["quiz_id", "manually_scored", "score", "submission_data"]
+            };
+            &attrs[usize::from(by_course)..]
+        }
     }
 }
 
@@ -1204,4 +1218,107 @@ pub(super) async fn insert_answered_event(
         .await?;
     }
     Ok(())
+}
+
+/// One QuizRegradeRun covers all affected submissions. The original quiz
+/// version selects the regrade even if the teacher has published again.
+pub async fn regrade_quiz(
+    ctx: &crate::Ctx,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    version: i64,
+) -> Result<(), Fallback> {
+    use super::module_action::{self, Action};
+    use super::regrade::{Attempt, Run};
+    let pool = ctx.app.db.default_pool();
+    let now = ctx.clock.now_naive();
+    let Some((id, first)) = qdb::current_regrade_run(pool, quiz.id, version).await? else {
+        return Ok(());
+    };
+    let host = crate::routes::modules::default_host(ctx).unwrap_or_default();
+    let origin = format!("http://{host}");
+    let tags = module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?;
+    let assignment = match quiz.assignment_id {
+        Some(id) => qdb::assignment_is_online_quiz(pool, id).await?,
+        None => false,
+    };
+    let run_id = qdb::start_regrade_run(pool, id, now).await?;
+    let finish = Run::for_batch(pool, quiz, id, first, &origin).await?;
+    for qs in qdb::list_completed_quiz_submissions_for_quiz(pool, quiz.id).await? {
+        let decode =
+            |s: &Option<String>| crate::api::raised::yaml(s.as_deref().unwrap_or("--- []"));
+        let attempt = Attempt {
+            answers: decode(&qs.submission_data)?,
+            questions: decode(&qs.quiz_data)?,
+            score: qs.score.unwrap_or_default(),
+        };
+        let run = Run::plan_version(pool, quiz, &qs, attempt, id, version, true).await?;
+        let Some(current) = &run.current else {
+            continue;
+        };
+        run.update_versions(pool, qs.id).await?;
+        let kept = kept_score(pool, quiz, &qs, current.score).await?;
+        let mut saved = qdb::save_regraded_attempt(
+            pool,
+            qs.id,
+            &yaml::encode(&current.answers),
+            &yaml::encode(&current.questions),
+            current.score,
+            kept,
+            now,
+        )
+        .await?;
+        let linked = assignment && qs.user_id.is_some();
+        if linked {
+            saved = save_assignment_grade(ctx, course, quiz, saved, false, now).await?;
+        }
+        let Yaml::Hash(mut attrs) = version_yaml(
+            &qs,
+            &saved,
+            current.answers.clone(),
+            current.questions.clone(),
+            now,
+        ) else {
+            unreachable!()
+        };
+        let mut fields = Vec::with_capacity(attrs.len());
+        for name in [
+            "score",
+            "score_before_regrade",
+            "quiz_data",
+            "workflow_state",
+            "submission_id",
+            "quiz_points_possible",
+            "kept_score",
+            "root_account_id",
+        ] {
+            if name == "submission_id" && !linked {
+                continue;
+            }
+            if let Some(i) = attrs.iter().position(|(k, _)| k.as_str() == Some(name)) {
+                fields.push(attrs.remove(i));
+            }
+        }
+        fields.extend(attrs);
+        let raw = version_in_order(fields, None);
+        qdb::insert_quiz_submission_version(pool, qs.id, &raw, now).await?;
+        if let Some(uid) = qs.user_id {
+            for action in [Action::Scored, Action::Submitted] {
+                module_action::run(
+                    ctx,
+                    &tags,
+                    course.id,
+                    quiz.assignment_id,
+                    uid,
+                    action,
+                    Some(kept),
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+    finish
+        .finish(pool, run_id, course.root_account_id, now)
+        .await
 }
