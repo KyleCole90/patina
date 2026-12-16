@@ -279,6 +279,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "canvas-console"
+version = "0.1.0"
+dependencies = [
+ "canvas-core",
+ "canvas-db",
+ "canvas-flags",
+ "canvas-jobs",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "canvas-core"
 version = "0.1.0"
 dependencies = [
