@@ -12,7 +12,6 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use canvas_core::yaml::{self, Value as YamlValue};
 use canvas_db::grade_calculator::ruby_round;
-use canvas_db::notify_store as ns;
 use canvas_db::rubric_assessments_extra as edb;
 use canvas_db::speedgrader_rows as db;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -576,7 +575,7 @@ async fn remind_action(
         } else {
             "Peer Review Invitation"
         };
-        notifications::plan(pool, notif_name, &[ar.assessor_id], info.course_root_account_id)
+        notifications::plan_context(pool, notif_name, &[ar.assessor_id], info.course_root_account_id, &[info.course_id])
             .await?
     } else {
         None
@@ -642,17 +641,24 @@ async fn remind_action(
             )
         };
         let msgs: Vec<_> = plan.deliveries.iter().map(|_| rendered.clone()).collect();
-        ns::write(
-            pool,
-            &notif,
-            &plan,
-            "Course",
-            info.course_id,
-            Some(info.course_root_account_id),
-            &msgs,
-            now,
-        )
-        .await?;
+        notifications::write_notice_in_zone(
+            pool, &notif, &plan, ("Course", info.course_id), ("AssessmentRequest", ar.id),
+            Some(info.course_root_account_id), &msgs, now, ("Etc/UTC", now), |_| {
+                if assoc.workflow_state == "active" {
+                    let title = info.assignment_title.as_deref().unwrap_or("");
+                    let course = info.course_name.as_deref().unwrap_or("");
+                    (rendered.subject.clone(), rendered.url.clone(), format!("\nYou've been reminded to assess: {title}, {course}:\n"))
+                } else {
+                    let link = format!("{}/courses/{}/assignments/{}/submissions/{}", call.origin, info.course_id, info.assignment_id, info.user_id);
+                    let reviewee = if info.anonymous_peer_reviews.unwrap_or(false) {
+                        "Anonymous User"
+                    } else {
+                        user_rows.first().and_then(|u| u.name.as_deref()).unwrap_or_default()
+                    };
+                    (rendered.subject.clone(), Some(link.clone()), format!("\nYou've been invited to peer review {reviewee}. Follow this link to review them: {link}.\n"))
+                }
+            },
+        ).await.map_err(Fallback::after_write)?;
     }
 
     Ok(call.json(json!({ "assessment_request": assessment_request_json(&updated) })))

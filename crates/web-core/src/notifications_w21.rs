@@ -6,7 +6,7 @@ use canvas_db::notify_w21_rows as w21db;
 use chrono::NaiveDateTime;
 
 use crate::api::Fallback;
-use crate::notifications::{base_url, layout, plan};
+use crate::notifications::{base_url, layout, plan_context};
 use crate::inflector::titleize;
 
 fn html_escape(s: &str) -> String {
@@ -257,7 +257,7 @@ pub async fn plan_group_membership(
         }
         _ => vec![user_id],
     };
-    let Some((notif, plan_res)) = plan(pool, notif_name, &recipients, root_account_id).await? else {
+    let Some((notif, plan_res)) = plan_context(pool, notif_name, &recipients, root_account_id, if context_type == "Course" { std::slice::from_ref(&context_id) } else { &[] }).await? else {
         return Ok(None);
     };
     let table = if context_type == "Account" { "accounts" } else { "courses" };
@@ -286,7 +286,7 @@ impl GroupMembershipBroadcast {
         ctx: &crate::ctx::Ctx,
         membership_id: i64,
         now: NaiveDateTime,
-    ) -> Result<(), canvas_db::Error> {
+    ) -> Result<(), Fallback> {
         let base = base_url(ctx);
         let seg = if self.context_type == "Account" { "accounts" } else { "courses" };
         let group_link = format!("{base}/{seg}/{}/groups/{}", self.context_id, self.group_id);
@@ -296,10 +296,9 @@ impl GroupMembershipBroadcast {
         } else {
             self.context_name.clone()
         };
-        let rendered = if self.plan.deliveries.is_empty() {
-            Vec::new()
-        } else {
-            let r = match self.kind {
+        let summary;
+        let r = {
+            match self.kind {
                 GroupMembershipNotice::NewAccepted => {
                     let sentence = if self.context_type == "Account" {
                         format!(
@@ -312,6 +311,7 @@ impl GroupMembershipBroadcast {
                             self.context_name, self.group_name
                         )
                     };
+                    summary = format!("\n{sentence}\n");
                     let tb = format!(
                         "\nNew Group Membership: {}\n\n{sentence}\n\nYou can check out the group by clicking this link: {group_link}\n",
                         self.group_name
@@ -346,6 +346,7 @@ impl GroupMembershipBroadcast {
                             self.group_name, self.context_name
                         )
                     };
+                    summary = format!("\n{sentence}\n");
                     let tb = format!(
                         "\nNew Group Membership: {}\n\n{sentence}\n\nYou can check out the group by clicking this link: {group_link}.\n",
                         self.group_name
@@ -380,6 +381,7 @@ impl GroupMembershipBroadcast {
                             self.group_name, self.context_name
                         )
                     };
+                    summary = format!("\n{sentence}\n");
                     let tb = format!(
                         "\nGroup Request Accepted: {}\n{sentence}\n\nYou can check out the group by clicking this link: {group_link}.\n",
                         self.group_name
@@ -414,6 +416,7 @@ impl GroupMembershipBroadcast {
                             self.group_name, self.context_name
                         )
                     };
+                    summary = format!("\n{sentence}\n");
                     let tb = format!(
                         "\nGroup Request Rejected: {}\n{sentence}\n\nYou can check out other groups by clicking this link: {groups_link}\n",
                         self.group_name
@@ -448,6 +451,7 @@ impl GroupMembershipBroadcast {
                             self.group_name, self.context_name, self.member_name
                         )
                     };
+                    summary = format!("\n{sentence}\n");
                     let tb = format!(
                         "\nNew Student Group: {}\n\n{sentence}\n\nYou can see details for this group by clicking this link: {group_link}.\n",
                         self.group_name
@@ -470,20 +474,17 @@ impl GroupMembershipBroadcast {
                         reply_to_name: None,
                     }
                 }
-            };
-            vec![r; self.plan.deliveries.len()]
+            }
         };
-        ns::write(
-            pool,
-            &self.notif,
-            &self.plan,
-            "GroupMembership",
-            membership_id,
-            Some(self.root_account_id),
-            &rendered,
-            now,
-        )
-        .await?;
-        Ok(())
+        crate::notifications::write_notice(
+            pool, &self.notif, &self.plan, ("GroupMembership", membership_id), Some(self.root_account_id),
+            &vec![r.clone(); self.plan.deliveries.len()], now, |_| {
+                let subject = match self.kind {
+                    GroupMembershipNotice::RejectedFromRequested => format!("Group Membership Rejected for {}", self.group_name),
+                    _ => r.subject.clone(),
+                };
+                (subject, r.url.clone(), summary.clone())
+            },
+        ).await
     }
 }

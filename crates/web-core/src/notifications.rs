@@ -173,6 +173,19 @@ impl Zones {
     }
 }
 
+/// Message#get_template uses the text email when there is no summary
+/// template. Message#populate_body only adds the footer on actual email.
+pub fn email_summary(base: &str, mut mail: Rendered) -> (String, Option<String>, String) {
+    if let Some(body) = mail.body.strip_suffix(&with_footer(base, "")) {
+        mail.body.truncate(body.len());
+    }
+    (mail.subject, mail.url, mail.body)
+}
+
+pub fn recipients(plan: &Plan) -> impl Iterator<Item = i64> + '_ {
+    plan.deliveries.iter().map(|d| d.user_id).chain(plan.summaries.iter().map(|s| s.user_id))
+}
+
 /// Every message's origin (`HostUrl.protocol` is http in test).
 pub fn base_url(ctx: &crate::ctx::Ctx) -> String {
     format!("http://{}", ctx.test_host.as_deref().unwrap_or("localhost"))
@@ -261,7 +274,7 @@ pub fn with_footer_loc(base: &str, locale: &str, body: &str) -> String {
 }
 
 /// `CanvasTextHelper.truncate_text(text, max_length:)`.
-fn truncate_text(s: &str, max_length: usize) -> String {
+pub fn truncate_text(s: &str, max_length: usize) -> String {
     if s.chars().count() <= max_length {
         return s.to_string();
     }
@@ -319,11 +332,51 @@ pub async fn plan(
     users: &[i64],
     root_account_id: i64,
 ) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
-    let item = plan_context(pool, name, users, root_account_id, &[]).await?;
-    if item.as_ref().is_some_and(|(_, p)| !p.summaries.is_empty()) {
-        return Err(Fallback("notification: summary message"));
+    plan_context(pool, name, users, root_account_id, &[]).await
+}
+
+/// Broadcasts whose templates do not create dashboard stream items.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_notice(
+    pool: &canvas_db::PgPool,
+    n: &Notification,
+    p: &Plan,
+    asset: (&str, i64),
+    root: Option<i64>,
+    rendered: &[Rendered],
+    now: chrono::NaiveDateTime,
+    summary: impl Fn(i64) -> (String, Option<String>, String),
+) -> Result<(), Fallback> {
+    write_notice_in_zone(pool, n, p, asset, asset, root, rendered, now, ("Etc/UTC", now), summary).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_notice_in_zone(
+    pool: &canvas_db::PgPool,
+    n: &Notification,
+    p: &Plan,
+    asset: (&str, i64),
+    delayed: (&str, i64),
+    root: Option<i64>,
+    rendered: &[Rendered],
+    now: chrono::NaiveDateTime,
+    zone: (&str, chrono::NaiveDateTime),
+    summary: impl Fn(i64) -> (String, Option<String>, String),
+) -> Result<(), Fallback> {
+    if p.summaries.is_empty() {
+        ns::write_in_zone(pool, n, p, asset.0, asset.1, root, rendered, now, zone.0, zone.1).await?;
+        return Ok(());
     }
-    Ok(item)
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let mut summaries = Vec::with_capacity(p.summaries.len());
+    for recipient in &p.summaries {
+        let (subject, url, body) = summary(recipient.user_id);
+        summaries.push(ns::SummaryText {
+            subject, url, body, send_at: summary_send_at(recipient, shard, now)?,
+        });
+    }
+    ns::write_messages(pool, n, p, asset.0, asset.1, root, rendered, &summaries, delayed, now, zone).await?;
+    Ok(())
 }
 
 pub async fn plan_context(
@@ -718,16 +771,16 @@ pub async fn plan_context_announcement(
     };
 
     let mut items = Vec::new();
-    if let Some(p) = plan(pool, "New Announcement", &recipients, f.root_account_id).await? {
+    if let Some(p) = plan_context(pool, "New Announcement", &recipients, f.root_account_id, &[f.course_id]).await? {
         items.push(p);
     }
     if let Some(author) = f.author {
-        if let Some(p) = plan(pool, "Announcement Created By You", &[author], f.root_account_id).await? {
+        if let Some(p) = plan_context(pool, "Announcement Created By You", &[author], f.root_account_id, &[f.course_id]).await? {
             items.push(p);
         }
     }
     let mut can_reply_users = std::collections::HashSet::new();
-    if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+    if items.iter().any(|(_, p)| !p.deliveries.is_empty() || !p.summaries.is_empty()) {
         let msg = f.message.unwrap_or("");
         validate_simple_html(msg, true)?;
         let comments_disabled = ns::course_locks_announcements(pool, f.course_id).await?;
@@ -790,7 +843,11 @@ impl AnnouncementBroadcast {
                 }
                 out
             };
-            ns::write(pool, n, p, "DiscussionTopic", topic_id, Some(self.root_account_id), &rendered, now).await?;
+            write_notice(pool, n, p, ("DiscussionTopic", topic_id), Some(self.root_account_id), &rendered, now, |_| {
+                let text = canvas_a11y::html_text::message_text(raw, base).unwrap_or_default();
+                let link = format!("{base}/{}/announcements/{topic_id}", self.context_path);
+                (format!("{title}: {}", self.course_name), Some(link), format!("\n{}\n", truncate_text(&text, 500)))
+            }).await?;
         }
         Ok(())
     }
@@ -854,6 +911,43 @@ fn announcement_created_by_you(
     }
 }
 
+pub fn event_time(
+    start_at: Option<chrono::NaiveDateTime>,
+    end_at: Option<chrono::NaiveDateTime>,
+    now: chrono::NaiveDateTime,
+) -> String {
+    let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
+    match (start_at, end_at) {
+        (None, None) => "No Time Set".to_string(),
+        (Some(s), None) => dt(s),
+        (Some(s), Some(e)) if e == s => dt(s),
+        (Some(s), Some(e)) => format!("from {} to {}", dt(s), dt(e)),
+        (None, Some(e)) => format!("from  to {}", dt(e)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn event_summary(
+    zone: &CalTz,
+    base: &str,
+    path: &str,
+    course: &str,
+    event: &canvas_db::calendar_rows::CalendarEventRow,
+    changed: bool,
+    recurrence: Option<&str>,
+    now: chrono::NaiveDateTime,
+) -> (String, Option<String>, String) {
+    let title = event.title.as_deref().unwrap_or_default();
+    let subject = if changed { format!("Event Date Changed: {title}, {course}") } else { format!("New Event - {title}, {course}") };
+    let link = format!("{base}{path}/calendar_events/{}", event.id);
+    let when = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), || event_time(event.start_at, event.end_at, now));
+    let mut body = format!("\n  {when}\n");
+    if let Some(rule) = recurrence {
+        body.push_str(&format!("  {rule}\n"));
+    }
+    (subject, Some(link), body)
+}
+
 /// `event_date_changed.email.erb` and `.email.html.erb` for a course event, in UTC.
 pub fn event_date_changed(
     base: &str,
@@ -866,14 +960,7 @@ pub fn event_date_changed(
     now: chrono::NaiveDateTime,
 ) -> Rendered {
     let link = format!("{base}{ctx_path}/calendar_events/{event_id}");
-    let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
-    let when = match (start_at, end_at) {
-        (None, None) => "No Time Set".to_string(),
-        (Some(s), None) => dt(s),
-        (Some(s), Some(e)) if e == s => dt(s),
-        (Some(s), Some(e)) => format!("from {} to {}", dt(s), dt(e)),
-        (None, Some(e)) => format!("from  to {}", dt(e)),
-    };
+    let when = event_time(start_at, end_at, now);
     let sentence = format!("The event, {title}, for the course, {course_name}, has changed times. It's now:");
     let body = format!("\n{sentence}\n\n  {when}\n\nYou can see details here:\n{link}\n");
     let inner = format!(
@@ -923,14 +1010,7 @@ pub fn new_event_created_with_rrule(
     now: chrono::NaiveDateTime,
 ) -> Rendered {
     let link = format!("{base}{ctx_path}/calendar_events/{event_id}");
-    let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
-    let when = match (start_at, end_at) {
-        (None, None) => "No Time Set".to_string(),
-        (Some(s), None) => dt(s),
-        (Some(s), Some(e)) if e == s => dt(s),
-        (Some(s), Some(e)) => format!("from {} to {}", dt(s), dt(e)),
-        (None, Some(e)) => format!("from  to {}", dt(e)),
-    };
+    let when = event_time(start_at, end_at, now);
     let sentence = format!("There's a new event scheduled for {course_name} that you should be aware of:");
     let body = match rrule_nl {
         Some(nl) => format!("\n{sentence}\n\n{title}\n\n  {when}\n  {nl}\n\nYou can see details here:\n{link}\n"),
@@ -960,6 +1040,24 @@ pub fn new_event_created_with_rrule(
         from_name: Some(course_name.to_string()),
         reply_to_name: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn conference_notice(
+    pool: &canvas_db::PgPool, n: &Notification, plan: &Plan, id: i64, root: i64,
+    mail: Rendered, title: &str, now: chrono::NaiveDateTime, zone: (&str, chrono::NaiveDateTime),
+) -> Result<(), Fallback> {
+    let asset = ("WebConference", id);
+    let rendered = vec![mail.clone(); plan.deliveries.len()];
+    write_notice_in_zone(pool, n, plan, asset, asset, Some(root), &rendered, now, zone, |_| {
+        let name = mail.from_name.as_deref().unwrap_or_default();
+        let body = if n.name == "Web Conference Recording Ready" {
+            format!("\nYour recording of {title} for {name} is ready.\n")
+        } else {
+            format!("\nYou've been invited to participate in a web conference, {title} for {name}.\n")
+        };
+        (mail.subject.clone(), mail.url.clone(), body)
+    }).await
 }
 
 /// `web_conference_invitation.email.erb` and `.email.html.erb` for a course conference.
@@ -1089,7 +1187,7 @@ pub struct AppointmentGroupMsg<'a> {
 
 /// `date_string(start_at, end_at, :no_words)` (`TextHelper.date_string`) in
 /// the `locked_for::in_zone` zone.
-fn date_range_no_words(start: Option<chrono::NaiveDateTime>, end: Option<chrono::NaiveDateTime>, now: chrono::NaiveDateTime) -> String {
+pub fn date_range_no_words(start: Option<chrono::NaiveDateTime>, end: Option<chrono::NaiveDateTime>, now: chrono::NaiveDateTime) -> String {
     let Some(s) = start else { return String::new() };
     let local = canvas_serializers::locked_for::local;
     let now = local(now);
@@ -1756,6 +1854,7 @@ fn announcement_reply(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
 /// available course, planned before the topic's writes.
 pub struct TopicBroadcast {
     users: Vec<i64>,
+    course: Option<i64>,
     item: (Notification, Plan),
     /// `polymorphic_url([asset.context, asset])`'s context segment: `courses/1`
     context_path: String,
@@ -1845,14 +1944,14 @@ pub async fn plan_new_topic_for_participants(
         Some(sids) => canvas_db::graphql_wave10::filter_users_with_section_visibility(pool, course_id, sids, &users).await?,
         None => users,
     };
-    let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? else {
+    let Some(item) = plan_context(pool, "New Discussion Topic", &users, root_account_id, &[course_id]).await? else {
         return Ok(None);
     };
-    if !item.1.deliveries.is_empty() {
+    if !item.1.deliveries.is_empty() || !item.1.summaries.is_empty() {
         validate_simple_html(message.unwrap_or(""), false)?;
     }
     let context_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
-    Ok(Some(TopicBroadcast { users, item, context_path: format!("courses/{course_id}"), context_name, root_account_id }))
+    Ok(Some(TopicBroadcast { users, course: Some(course_id), item, context_path: format!("courses/{course_id}"), context_name, root_account_id }))
 }
 
 /// Groups outside a course use the group's availability, members and
@@ -1899,19 +1998,19 @@ pub async fn plan_account_group_notice(
     if announcement {
         let mut items = Vec::new();
         for (name, recipients) in [("New Announcement", users.as_slice()), ("Announcement Created By You", &[author][..])] {
-            if let Some(item) = plan(pool, name, recipients, root_account_id).await? {
+            if let Some(item) = plan_context(pool, name, recipients, root_account_id, &[]).await? {
                 items.push(item);
             }
         }
-        if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+        if items.iter().any(|(_, p)| !p.deliveries.is_empty() || !p.summaries.is_empty()) {
             validate_simple_html(message.unwrap_or(""), true)?;
         }
         Ok((Some(AnnouncementBroadcast { items, context_path, course_name: group.name, root_account_id, can_reply_users }), None))
-    } else if let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? {
-        if !item.1.deliveries.is_empty() {
+    } else if let Some(item) = plan_context(pool, "New Discussion Topic", &users, root_account_id, &[]).await? {
+        if !item.1.deliveries.is_empty() || !item.1.summaries.is_empty() {
             validate_simple_html(message.unwrap_or(""), false)?;
         }
-        Ok((None, Some(TopicBroadcast { users, item, context_path, context_name: group.name, root_account_id })))
+        Ok((None, Some(TopicBroadcast { users, course: None, item, context_path, context_name: group.name, root_account_id })))
     } else {
         Ok((None, None))
     }
@@ -1949,14 +2048,14 @@ pub async fn plan_new_group_topic(
             .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "read_forum")))
             .collect()
     };
-    let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? else {
+    let Some(item) = plan_context(pool, "New Discussion Topic", &users, root_account_id, &[course_id]).await? else {
         return Ok(None);
     };
-    if !item.1.deliveries.is_empty() {
+    if !item.1.deliveries.is_empty() || !item.1.summaries.is_empty() {
         validate_simple_html(message.unwrap_or(""), false)?;
     }
     let context_name = ns::names(pool, "groups", &[group_id]).await?.pop().unwrap_or_default();
-    Ok(Some(TopicBroadcast { users, item, context_path: format!("groups/{group_id}"), context_name, root_account_id }))
+    Ok(Some(TopicBroadcast { users, course: Some(course_id), item, context_path: format!("groups/{group_id}"), context_name, root_account_id }))
 }
 
 impl TopicBroadcast {
@@ -1964,7 +2063,7 @@ impl TopicBroadcast {
     /// the parent planned. Resolve the parent's policies again after it.
     pub async fn refresh_policies(&mut self, pool: &canvas_db::PgPool) -> Result<(), crate::api::Fallback> {
         if !self.item.1.policies.is_empty() {
-            if let Some(item) = plan(pool, "New Discussion Topic", &self.users, self.root_account_id).await? {
+            if let Some(item) = plan_context(pool, "New Discussion Topic", &self.users, self.root_account_id, self.course.as_slice()).await? {
                 self.item = item;
             }
         }
@@ -1979,7 +2078,7 @@ impl TopicBroadcast {
         title: &str,
         message: Option<&str>,
         now: chrono::NaiveDateTime,
-    ) -> Result<(), canvas_db::Error> {
+    ) -> Result<(), Fallback> {
         let (n, p) = &self.item;
         let rendered = if p.deliveries.is_empty() {
             Vec::new()
@@ -1987,7 +2086,11 @@ impl TopicBroadcast {
             let r = new_discussion_topic(base, &self.context_path, &self.context_name, topic_id, title, message.unwrap_or(""));
             vec![r; p.deliveries.len()]
         };
-        ns::write(pool, n, p, "DiscussionTopic", topic_id, Some(self.root_account_id), &rendered, now).await?;
+        write_notice(pool, n, p, ("DiscussionTopic", topic_id), Some(self.root_account_id), &rendered, now, |_| {
+            let text = canvas_a11y::html_text::message_text(message.unwrap_or_default(), base).unwrap_or_default();
+            let link = format!("{base}/{}/discussion_topics/{topic_id}", self.context_path);
+            (format!("New Discussion - {title}: {}", self.context_name), Some(link), format!("\n  {}\n", truncate_text(&text, 200)))
+        }).await?;
         Ok(())
     }
 }
@@ -3164,7 +3267,7 @@ pub async fn send_submission_comment_notifications(
             recips.retain(|&u| u != ev.author_id);
             if !recips.is_empty() {
                 if let Some((notif, plan)) =
-                    plan(pool, "Submission Comment", &recips, ev.root_account_id).await?
+                    plan_context(pool, "Submission Comment", &recips, ev.root_account_id, &[ev.course_id]).await?
                 {
                     let link = if a2_student {
                         format!("{base}/courses/{}/assignments/{}", ev.course_id, ev.assignment_id)
@@ -3272,7 +3375,7 @@ pub async fn send_submission_comment_notifications(
         recips.dedup();
         if !recips.is_empty() {
             if let Some((notif, plan)) =
-                plan(pool, "Submission Comment For Teacher", &recips, ev.root_account_id)
+                plan_context(pool, "Submission Comment For Teacher", &recips, ev.root_account_id, &[ev.course_id])
                     .await
                     .map_err(Fallback::after_write)?
             {

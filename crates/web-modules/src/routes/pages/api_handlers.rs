@@ -1392,8 +1392,8 @@ async fn perform_save(
     }
 
     // `broadcast_notifications` after the commit
-    if let Some((notification, plan, root, rendered)) = &broadcast {
-        canvas_db::notify_store::write(pool, notification, plan, "WikiPage", saved.id, Some(*root), rendered, now)
+    if let Some((notification, plan, root, rendered, summary)) = &broadcast {
+        crate::notifications::write_notice(pool, notification, plan, ("WikiPage", saved.id), Some(*root), rendered, now, |_| summary.clone().expect("planned summary"))
             .await.map_err(Fallback::after_write)?;
     }
 
@@ -1408,6 +1408,7 @@ type WikiBroadcast = (
     canvas_db::notify_store::Plan,
     i64,
     Vec<canvas_db::notify_store::Rendered>,
+    Option<(String, Option<String>, String)>,
 );
 
 /// `WikiPage#ensure_unique_title`'s `to_cased_title`:
@@ -1524,7 +1525,7 @@ async fn plan_updated_wiki_page(
             )
         }
     };
-    let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users, root_account_id).await? else {
+    let Some((n, plan)) = crate::notifications::plan_context(pool, "Updated Wiki Page", &users, root_account_id, if ctx_type == "Course" { std::slice::from_ref(&ctx_id) } else { &[] }).await? else {
         return Ok(None);
     };
     Ok(Some(WikiAudience { n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students }))
@@ -1558,7 +1559,19 @@ impl WikiAudience {
             }
             rendered.push(slot.as_ref().expect("rendered for audience").clone());
         }
-        Ok((n, plan, root_account_id, rendered))
+        let summary = if plan.summaries.is_empty() {
+            None
+        } else {
+            let text = canvas_a11y::html_text::message_text(new_body.unwrap_or_default(), &base)
+                .map_err(|_| Fallback::raised("SystemStackError", "stack level too deep".into()))?;
+            let seg = if ctx_type == "Group" { "groups" } else { "courses" };
+            Some((
+                format!("Updated Page: {}, {ctx_name}", crate::inflector::titleize(planned_title)),
+                Some(format!("{base}/{seg}/{ctx_id}/pages/{planned_url}")),
+                format!("\n{}\n", crate::notifications::truncate_text(&text, 200)),
+            ))
+        };
+        Ok((n, plan, root_account_id, rendered, summary))
     }
 }
 

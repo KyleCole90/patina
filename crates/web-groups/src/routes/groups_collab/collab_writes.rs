@@ -651,47 +651,25 @@ pub(super) async fn save_document(
         let collab_rows = canvas_db::notify_w21_rows::collaborator_rows_for_collab(pool, collab_id).await?;
         let gmail_map: std::collections::HashMap<i64, Option<String>> = invited_gmails.into_iter().collect();
         for (cid, uid_opt, gid_opt) in collab_rows {
-            if let Some(uid) = uid_opt {
-                if let Some((n, p)) = user_collab_plans.remove(&uid) {
-                    let rendered = if p.deliveries.is_empty() {
-                        Vec::new()
+            let (invitation, gmail) = if let Some(uid) = uid_opt {
+                (user_collab_plans.remove(&uid), gmail_map.get(&uid).and_then(|o| o.as_deref()))
+            } else {
+                (gid_opt.and_then(|gid| group_collab_plans.remove(&gid)), None)
+            };
+            if let Some((n, p)) = invitation {
+                let r = crate::notifications_w21::collaboration_invitation(
+                    &base, ctx_type, ctx_id, &ctx_name, collab_id, &title, user_short.as_deref(), service, gmail,
+                );
+                let rendered = vec![r.clone(); p.deliveries.len()];
+                crate::notifications::write_notice(pool, &n, &p, ("Collaborator", cid), Some(root_account_id), &rendered, now, |_| {
+                    let email = gmail.unwrap_or_default();
+                    let body = if let Some(user) = &user_short {
+                        format!("\n\nYou've been invited to collaborate on a document, {title} for\n{ctx_name}.  The document was created by {user}\nin {service} and you were invited using your email address, {email}.\n\n")
                     } else {
-                        let gmail = gmail_map.get(&uid).and_then(|o| o.as_deref());
-                        let r = crate::notifications_w21::collaboration_invitation(
-                            &base,
-                            ctx_type,
-                            ctx_id,
-                            &ctx_name,
-                            collab_id,
-                            &title,
-                            user_short.as_deref(),
-                            service,
-                            gmail,
-                        );
-                        vec![r; p.deliveries.len()]
+                        format!("\nYou've been invited to collaborate on a document, {title} for\n{ctx_name}.  The document was created in {service}\nand you were invited using your email address, {email}.\n\n\n")
                     };
-                    canvas_db::notify_store::write(pool, &n, &p, "Collaborator", cid, Some(root_account_id), &rendered, now).await?;
-                }
-            } else if let Some(gid) = gid_opt {
-                if let Some((n, p)) = group_collab_plans.remove(&gid) {
-                    let rendered = if p.deliveries.is_empty() {
-                        Vec::new()
-                    } else {
-                        let r = crate::notifications_w21::collaboration_invitation(
-                            &base,
-                            ctx_type,
-                            ctx_id,
-                            &ctx_name,
-                            collab_id,
-                            &title,
-                            user_short.as_deref(),
-                            service,
-                            None,
-                        );
-                        vec![r; p.deliveries.len()]
-                    };
-                    canvas_db::notify_store::write(pool, &n, &p, "Collaborator", cid, Some(root_account_id), &rendered, now).await?;
-                }
+                    (r.subject.clone(), r.url.clone(), body)
+                }).await.map_err(Fallback::after_write)?;
             }
         }
     }

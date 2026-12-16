@@ -464,9 +464,9 @@ pub struct WriteCtx<'a> {
     pub asset_has_context: bool,
 }
 
-/// [`write_full`] with the delayed messages' and stream instances' contexts given.
+/// Broadcasts with immediate and delayed channels, before optional dashboard dispatch.
 #[allow(clippy::too_many_arguments)]
-pub async fn write_full_ctx(
+pub async fn write_messages(
     pool: &PgPool,
     n: &Notification,
     plan: &Plan,
@@ -475,10 +475,9 @@ pub async fn write_full_ctx(
     root_account_id: Option<i64>,
     rendered: &[Rendered],
     summaries: &[SummaryText],
-    dashboard: &[Rendered],
-    stream: &StreamCtx<'_>,
-    ctx: &WriteCtx<'_>,
+    delayed: (&str, i64),
     now: NaiveDateTime,
+    zone: (&str, NaiveDateTime),
 ) -> Result<Vec<i64>, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     update_channel_roots(&mut conn, plan, now).await?;
@@ -521,8 +520,8 @@ pub async fn write_full_ctx(
         )
         .bind(n.id)
         .bind(policy_id)
-        .bind(ctx.delayed.1)
-        .bind(ctx.delayed.0)
+        .bind(delayed.1)
+        .bind(delayed.0)
         .bind(sm.channel_id)
         .bind(sm.frequency)
         .bind(now)
@@ -541,7 +540,26 @@ pub async fn write_full_ctx(
         bouncing: plan.bouncing.clone(),
         ..Plan::default()
     };
-    let ids = write(pool, n, &immediate, context_type, context_id, root_account_id, rendered, now).await?;
+    write_in_zone(pool, n, &immediate, context_type, context_id, root_account_id, rendered, now, zone.0, zone.1).await
+}
+
+/// [`write_full`] with the delayed messages' and stream instances' contexts given.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_full_ctx(
+    pool: &PgPool,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    summaries: &[SummaryText],
+    dashboard: &[Rendered],
+    stream: &StreamCtx<'_>,
+    ctx: &WriteCtx<'_>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let ids = write_messages(pool, n, plan, context_type, context_id, root_account_id, rendered, summaries, ctx.delayed, now, ("Etc/UTC", now)).await?;
     // `dispatch_dashboard_messages`: one `StreamItem` per message, then its instance
     // and the user touch (`StreamItem.generate_all`)
     for (&uid, r) in plan.dashboard.iter().zip(dashboard) {

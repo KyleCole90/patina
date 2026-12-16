@@ -387,7 +387,7 @@ impl AgPlan {
             None => None,
         };
         let base = crate::notifications::base_url(&call.ctx);
-        let rendered = self.zones.render_by(&self.plan, |uid| {
+        let render = |uid| {
             let subject_courses = self.user_courses.get(&uid).map(String::as_str).unwrap_or("");
             let body_courses = if self.group_category_name.is_some() {
                 self.first_course_name.as_str()
@@ -417,8 +417,21 @@ impl AgPlan {
                     crate::notifications::appointment_group_deleted(&base, &msg, reason.as_deref(), now)
                 }
             }
-        });
-        ns::write(pool, &self.n, &self.plan, "AppointmentGroup", ag.id, Some(self.root_account_id), &rendered, now).await?;
+        };
+        let rendered = self.zones.render_by(&self.plan, render);
+        crate::notifications::write_notice(pool, &self.n, &self.plan, ("AppointmentGroup", ag.id), Some(self.root_account_id), &rendered, now, |uid| {
+            canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(self.zones.of(uid)), || {
+                let mail = render(uid);
+                let title = ag.title.as_deref().unwrap_or_default();
+                let dates = crate::notifications::date_range_no_words(ag.start_at, ag.end_at, now);
+                let body = match self.kind {
+                    AgNotice::Published => format!("\nTime slots for \"{title}\" are now available for signup ({dates}).\n"),
+                    AgNotice::Updated => format!("\nTime slots have been added to \"{title}\" and are available for signup ({dates}).\n"),
+                    AgNotice::Deleted(_) => return crate::notifications::email_summary(&base, mail),
+                };
+                (mail.subject, mail.url, body)
+            })
+        }).await?;
         Ok(())
     }
 }
@@ -461,10 +474,10 @@ async fn plan_ag_notice(call: &Call, course_ids: &[i64], subs: AgSubParts, kind:
     }
     let users = ns::ag_possible_users(pool, course_ids, &section_ids, group_category.as_ref().map(|(id, _)| *id)).await?;
     let root_account_id = ns::course_root_account_id(pool, first_course_id).await?;
-    let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id).await? else {
+    let Some((n, plan)) = crate::notifications::plan_context(pool, name, &users, root_account_id, course_ids).await? else {
         return Ok(None);
     };
-    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+    let recipients: Vec<i64> = crate::notifications::recipients(&plan).collect();
     let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
     let first_course_name = ns::names(pool, "courses", &[first_course_id]).await?.pop().unwrap_or_default();
     let mut user_courses = std::collections::HashMap::new();

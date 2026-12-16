@@ -302,29 +302,14 @@ async fn serve_recording_ready(
                     .pop()
                     .unwrap_or_default();
                 let base = crate::notifications::base_url(&call.ctx);
-                let rendered = if plan.deliveries.is_empty() {
-                    Vec::new()
-                } else {
-                    let r = crate::notifications_w21::web_conference_recording_ready(
+                let r = crate::notifications_w21::web_conference_recording_ready(
                         &base,
                         kind.type_name(),
                         ctx_id,
                         &ctx_name,
                         conf.title.as_deref().unwrap_or(""),
                     );
-                    vec![r; plan.deliveries.len()]
-                };
-                canvas_db::notify_store::write(
-                    pool,
-                    &n,
-                    &plan,
-                    "WebConference",
-                    conf.id,
-                    Some(conf.root_account_id),
-                    &rendered,
-                    now,
-                )
-                .await?;
+                crate::notifications::conference_notice(pool, &n, &plan, conf.id, conf.root_account_id, r, conf.title.as_deref().unwrap_or(""), now, ("Etc/UTC", now)).await?;
             }
             let mut res = (StatusCode::ACCEPTED, "[]").into_response();
             res.headers_mut().insert(
@@ -1166,8 +1151,7 @@ async fn update_action(
         let ctx_name = canvas_db::notify_store::names(pool, tbl, &[ctx_id]).await?.pop().unwrap_or_default();
         let base = crate::notifications::base_url(&call.ctx);
         let r_inv = super::conf_writes::render_conference_invitation(&base, &kind.path(ctx_id), &ctx_name, &title);
-        let rendered = vec![r_inv; plan.deliveries.len()];
-        canvas_db::notify_store::write_in_zone(pool, &n, &plan, "WebConference", conf.id, Some(root_account_id), &rendered, now, &tz.iana, tz.utc_to_local(now))
+        crate::notifications::conference_notice(pool, &n, &plan, conf.id, root_account_id, r_inv, &title, now, (&tz.iana, tz.utc_to_local(now)))
             .await
             .map_err(Fallback::after_write)?;
     }

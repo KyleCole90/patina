@@ -2037,7 +2037,9 @@ impl NewEventBroadcast {
             r.from_name = Some(self.ctx.from_name.clone());
             r
         });
-        canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", row.id, self.root_account_id, &rendered, now)
+        crate::notifications::write_notice(pool, &self.n, &self.plan, ("CalendarEvent", row.id), self.root_account_id, &rendered, now, |uid| {
+            crate::notifications::event_summary(self.zones.of(uid), &base, &self.ctx.path, &self.ctx.name, row, false, rrule_nl.as_deref(), now)
+        })
             .await?;
         Ok(())
     }
@@ -2132,10 +2134,10 @@ async fn plan_new_event_for_ctx(call: &Call, ctx: ContextRef, viewer: i64) -> Re
     let Some(mut bc) = broadcast_ctx(call, ctx).await? else { return Ok(None) };
     bc.participants.retain(|u| *u != viewer);
     let root_account_id = bc.root_account_id;
-    let Some((n, plan)) = crate::notifications::plan(pool, "New Event Created", &bc.participants, root_account_id.unwrap_or(0)).await? else {
+    let Some((n, plan)) = crate::notifications::plan_context(pool, "New Event Created", &bc.participants, root_account_id.unwrap_or(0), match &ctx { ContextRef::Course(id) => std::slice::from_ref(id), _ => &[] }).await? else {
         return Ok(None);
     };
-    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).chain(plan.summaries.iter().map(|d| d.user_id)).collect();
     let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id.unwrap_or(0)).await?;
     Ok(Some(NewEventBroadcast { n, plan, zones, root_account_id, ctx: bc }))
 }
@@ -2184,7 +2186,9 @@ impl DateChangedBroadcast {
             r.from_name = Some(self.ctx.from_name.clone());
             r
         });
-        canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", head.id, self.root_account_id, &rendered, now)
+        crate::notifications::write_notice(pool, &self.n, &self.plan, ("CalendarEvent", head.id), self.root_account_id, &rendered, now, |uid| {
+            crate::notifications::event_summary(self.zones.of(uid), &base, &self.ctx.path, &self.ctx.name, &head, true, None, now)
+        })
             .await?;
         Ok(())
     }
@@ -2211,10 +2215,10 @@ pub(crate) async fn plan_date_changed_for_event(
     let Some(mut bc) = broadcast_ctx(call, ctx).await? else { return Ok(None) };
     bc.participants.retain(|u| Some(*u) != updating_user);
     let root_account_id = bc.root_account_id;
-    let Some((n, plan)) = crate::notifications::plan(pool, "Event Date Changed", &bc.participants, root_account_id.unwrap_or(0)).await? else {
+    let Some((n, plan)) = crate::notifications::plan_context(pool, "Event Date Changed", &bc.participants, root_account_id.unwrap_or(0), match &ctx { ContextRef::Course(id) => std::slice::from_ref(id), _ => &[] }).await? else {
         return Ok(None);
     };
-    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).chain(plan.summaries.iter().map(|d| d.user_id)).collect();
     let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id.unwrap_or(0)).await?;
     Ok(Some(DateChangedBroadcast {
         n,
@@ -3524,42 +3528,46 @@ impl ReservationBroadcast {
         let pool = call.ctx.app.db.default_pool();
         let base = crate::notifications::base_url(&call.ctx);
         for (n, plan, canceled) in &self.parts {
-            let rendered = match &self.msg {
-                None => Vec::new(),
-                Some(m) => {
-                    let slots = match m.ppa {
-                        Some(ppa) if *canceled => Some(ns::available_slots_current(pool, m.ag_id, ppa, now, 0).await?),
-                        _ => None,
-                    };
-                    m.zones.render_by(plan, |uid| {
-                        let uc = m.user_courses.get(&uid).map(String::as_str).unwrap_or("");
-                        let body_courses = if m.group_attendees.is_some() {
-                            m.first_course_name.as_str()
-                        } else {
-                            uc
-                        };
-                        let msg = crate::notifications::ReservationMsg {
-                            ag_id: m.ag_id,
-                            title: &m.title,
-                            start_at: m.start_at,
-                            attendee: &m.attendee,
-                            group_attendees: m.group_attendees.as_deref(),
-                            subject_courses: uc,
-                            body_courses,
-                            available_slots: slots,
-                            updating_user: &m.updating_user,
-                            cancel_reason: m.cancel_reason.as_deref(),
-                        };
-                        if *canceled {
-                            let can_read = m.readers.contains(&uid);
-                            crate::notifications::appointment_canceled_by_user(&base, &msg, can_read, now)
-                        } else {
-                            crate::notifications::appointment_deleted_for_user(&base, &msg, m.ag_active, now)
-                        }
-                    })
+            let Some(m) = &self.msg else {
+                ns::write(pool, n, plan, "CalendarEvent", event_id, self.root_account_id, &[], now).await?;
+                continue;
+            };
+            let slots = match m.ppa {
+                Some(ppa) if *canceled => Some(ns::available_slots_current(pool, m.ag_id, ppa, now, 0).await?),
+                _ => None,
+            };
+            let render = |uid| {
+                let uc = m.user_courses.get(&uid).map(String::as_str).unwrap_or("");
+                let body_courses = if m.group_attendees.is_some() {
+                    m.first_course_name.as_str()
+                } else {
+                    uc
+                };
+                let msg = crate::notifications::ReservationMsg {
+                    ag_id: m.ag_id,
+                    title: &m.title,
+                    start_at: m.start_at,
+                    attendee: &m.attendee,
+                    group_attendees: m.group_attendees.as_deref(),
+                    subject_courses: uc,
+                    body_courses,
+                    available_slots: slots,
+                    updating_user: &m.updating_user,
+                    cancel_reason: m.cancel_reason.as_deref(),
+                };
+                if *canceled {
+                    let can_read = m.readers.contains(&uid);
+                    crate::notifications::appointment_canceled_by_user(&base, &msg, can_read, now)
+                } else {
+                    crate::notifications::appointment_deleted_for_user(&base, &msg, m.ag_active, now)
                 }
             };
-            ns::write(pool, n, plan, "CalendarEvent", event_id, self.root_account_id, &rendered, now).await?;
+            let rendered = m.zones.render_by(plan, render);
+            crate::notifications::write_notice(pool, n, plan, ("CalendarEvent", event_id), self.root_account_id, &rendered, now, |uid| {
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(m.zones.of(uid)), || {
+                    crate::notifications::email_summary(&base, render(uid))
+                })
+            }).await?;
         }
         Ok(())
     }
@@ -3679,18 +3687,18 @@ pub(super) async fn plan_reservation_delete(
     if canceled_by_user {
         let mut users = instructors.clone();
         users.extend(by_user_observers);
-        if let Some((n, plan)) = crate::notifications::plan(pool, names[0], &users, root_account_id.unwrap_or(0)).await? {
+        if let Some((n, plan)) = crate::notifications::plan_context(pool, names[0], &users, root_account_id.unwrap_or(0), &facts.all_course_ids).await? {
             parts.push((n, plan, true));
         }
     }
     for_user.retain(|u| *u != updating_user);
-    if let Some((n, plan)) = crate::notifications::plan(pool, names[1], &for_user, root_account_id.unwrap_or(0)).await? {
+    if let Some((n, plan)) = crate::notifications::plan_context(pool, names[1], &for_user, root_account_id.unwrap_or(0), &facts.all_course_ids).await? {
         parts.push((n, plan, false));
     }
     if parts.is_empty() {
         return Ok(None);
     }
-    let recipients: Vec<i64> = parts.iter().flat_map(|(_, p, _)| p.deliveries.iter().map(|d| d.user_id)).collect();
+    let recipients: Vec<i64> = parts.iter().flat_map(|(_, p, _)| crate::notifications::recipients(p)).collect();
     if recipients.is_empty() {
         return Ok(Some(ReservationBroadcast { root_account_id, parts, msg: None }));
     }
@@ -4146,6 +4154,7 @@ struct ReservedBroadcast {
     readers: Vec<i64>,
     title: String,
     start_at: Option<chrono::NaiveDateTime>,
+    end_at: Option<chrono::NaiveDateTime>,
     attendee: String,
     group_attendees: Option<String>,
     updating_user: String,
@@ -4163,30 +4172,45 @@ impl ReservedBroadcast {
         };
         let base = crate::notifications::base_url(&call.ctx);
         for (n, plan, by_user) in &self.items {
-            let rendered =
-                self.zones.render_by(plan, |uid| {
-                    let can_read = self.readers.contains(&uid);
-                    let uc = self.user_courses.get(&uid).map(String::as_str).unwrap_or("");
-                    let body_courses = if self.group_attendees.is_some() {
-                        self.first_course_name.as_str()
+            let render = |uid| {
+                let can_read = self.readers.contains(&uid);
+                let uc = self.user_courses.get(&uid).map(String::as_str).unwrap_or("");
+                let body_courses = if self.group_attendees.is_some() {
+                    self.first_course_name.as_str()
+                } else {
+                    uc
+                };
+                let msg = crate::notifications::ReservationMsg {
+                    ag_id: self.ag_id,
+                    title: &self.title,
+                    start_at: self.start_at,
+                    attendee: &self.attendee,
+                    group_attendees: self.group_attendees.as_deref(),
+                    subject_courses: uc,
+                    body_courses,
+                    available_slots: slots,
+                    updating_user: &self.updating_user,
+                    cancel_reason: None,
+                };
+                crate::notifications::appointment_reserved(&base, &msg, reservation_id, *by_user, can_read, now)
+            };
+            let rendered = self.zones.render_by(plan, render);
+            crate::notifications::write_notice(pool, n, plan, ("CalendarEvent", reservation_id), self.root_account_id, &rendered, now, |uid| {
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(self.zones.of(uid)), || {
+                    let mail = render(uid);
+                    if *by_user {
+                        return crate::notifications::email_summary(&base, mail);
+                    }
+                    let course = if self.group_attendees.is_some() {
+                        &self.first_course_name
                     } else {
-                        uc
+                        self.user_courses.get(&uid).map(String::as_str).unwrap_or("")
                     };
-                    let msg = crate::notifications::ReservationMsg {
-                        ag_id: self.ag_id,
-                        title: &self.title,
-                        start_at: self.start_at,
-                        attendee: &self.attendee,
-                        group_attendees: self.group_attendees.as_deref(),
-                        subject_courses: uc,
-                        body_courses,
-                        available_slots: slots,
-                        updating_user: &self.updating_user,
-                        cancel_reason: None,
-                    };
-                    crate::notifications::appointment_reserved(&base, &msg, reservation_id, *by_user, can_read, now)
-                });
-            ns::write(pool, n, plan, "CalendarEvent", reservation_id, self.root_account_id, &rendered, now).await?;
+                    let when = crate::notifications::event_time(self.start_at, self.end_at, now);
+                    let body = format!("\n{} has signed you up for \"{}\" ({when}).\n", self.updating_user, self.title);
+                    (format!("{} ({course})", mail.subject), mail.url, body)
+                })
+            }).await?;
         }
         Ok(())
     }
@@ -4248,8 +4272,8 @@ async fn plan_reserved(
         lists.push((names[1], for_user, false));
     }
     for (name, users, by_user) in lists {
-        if let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id.unwrap_or(0)).await? {
-            recipients.extend(plan.deliveries.iter().map(|d| d.user_id));
+        if let Some((n, plan)) = crate::notifications::plan_context(pool, name, &users, root_account_id.unwrap_or(0), &facts.all_course_ids).await? {
+            recipients.extend(crate::notifications::recipients(&plan));
             items.push((n, plan, by_user));
         }
     }
@@ -4277,6 +4301,7 @@ async fn plan_reserved(
         readers,
         title: slot.title.clone().unwrap_or_default(),
         start_at: slot.start_at,
+        end_at: slot.end_at,
         attendee: attendee_name,
         group_attendees,
         updating_user: ns::names(pool, "users", &[viewer]).await?.pop().unwrap_or_default(),

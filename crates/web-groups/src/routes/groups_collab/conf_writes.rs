@@ -580,8 +580,7 @@ async fn create_action(
         let ctx_name = canvas_db::notify_store::names(pool, tbl, &[ctx.id]).await?.pop().unwrap_or_default();
         let base = crate::notifications::base_url(&call.ctx);
         let r = render_conference_invitation(&base, &ctx.path(), &ctx_name, &title);
-        let rendered = vec![r; plan.deliveries.len()];
-        canvas_db::notify_store::write_in_zone(pool, &n, &plan, "WebConference", conf_id, Some(ctx.root_account_id), &rendered, now, &tz.iana, tz.utc_to_local(now))
+        crate::notifications::conference_notice(pool, &n, &plan, conf_id, ctx.root_account_id, r, &title, now, (&tz.iana, tz.utc_to_local(now)))
             .await?;
     }
     if html {
@@ -641,8 +640,8 @@ async fn plan_conference_event(
     if new_event && ns::course_available(pool, course_id).await? {
         let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
         let root = ns::course_root_account_id(pool, course_id).await?;
-        if let Some((n, plan)) = crate::notifications::plan(pool, "New Event Created", &users, root).await? {
-            let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+        if let Some((n, plan)) = crate::notifications::plan_context(pool, "New Event Created", &users, root, &[course_id]).await? {
+            let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).chain(plan.summaries.iter().map(|d| d.user_id)).collect();
             let zones = crate::notifications::Zones::load(pool, &recipients, root).await?;
             let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
             broadcast = Some((n, plan, course_name, root, zones));
@@ -716,7 +715,9 @@ async fn save_conference_event(
                 now,
             )
         });
-        canvas_db::notify_store::write(pool, n, p, "CalendarEvent", row.id, Some(*root), &rendered, now).await?;
+        crate::notifications::write_notice(pool, n, p, ("CalendarEvent", row.id), Some(*root), &rendered, now, |uid| {
+            crate::notifications::event_summary(zones.of(uid), &base, &format!("/courses/{course_id}"), course_name, &row, false, None, now)
+        }).await?;
     }
     Ok(())
 }
@@ -1787,8 +1788,7 @@ pub(crate) async fn sync_event_conference_in(
             }
             _ => unreachable!("EventCtx::of is a course or group"),
         };
-        let rendered = vec![r; plan.deliveries.len()];
-        canvas_db::notify_store::write_in_zone(pool, &n, &plan, "WebConference", conf_id, Some(root), &rendered, now, &tz.iana, tz.utc_to_local(now)).await?;
+        crate::notifications::conference_notice(pool, &n, &plan, conf_id, root, r, &title, now, (&tz.iana, tz.utc_to_local(now))).await?;
     }
     Ok(invitees)
 }

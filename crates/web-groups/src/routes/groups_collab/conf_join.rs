@@ -310,23 +310,8 @@ async fn join(
             .pop()
             .unwrap_or_default();
         let base = crate::notifications::base_url(&req.ctx);
-        let rendered = if plan.deliveries.is_empty() {
-            Vec::new()
-        } else {
-            let r = crate::notifications::web_conference_invitation(&base, ctx_id, &ctx_name, &row.title);
-            vec![r; plan.deliveries.len()]
-        };
-        canvas_db::notify_store::write(
-            pool,
-            &n,
-            &plan,
-            "WebConference",
-            row.id,
-            Some(root_account_id),
-            &rendered,
-            now,
-        )
-        .await?;
+        let r = crate::notifications::web_conference_invitation(&base, ctx_id, &ctx_name, &row.title);
+        crate::notifications::conference_notice(pool, &n, &plan, row.id, root_account_id, r, &row.title, now, ("Etc/UTC", now)).await?;
     }
 
     // `craft_url`: `(initiate_conference and touch) or return nil`, then

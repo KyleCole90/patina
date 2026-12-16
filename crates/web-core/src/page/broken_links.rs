@@ -126,7 +126,7 @@ pub async fn deliver(pool: &canvas_db::PgPool, res: &mut axum::response::Respons
     let Some(pending) = res.extensions_mut().remove::<std::sync::Arc<Pending>>() else { return };
     let Pending { link: b, base, url, path, now } = pending.as_ref();
     let a = &b.asset;
-    let Ok(Some((n, plan))) = notifications::plan(pool, "Content Link Error", &b.recipients, a.root_id).await else { return };
+    let Ok(Some((n, plan))) = notifications::plan_context(pool, "Content Link Error", &b.recipients, a.root_id, &[b.context]).await else { return };
     let mut msg = if b.inaccessible {
         "In %{asset_link}, students are clicking %{bad_link} to content they cannot access."
     } else {
@@ -157,5 +157,8 @@ pub async fn deliver(pool: &canvas_db::PgPool, res: &mut axum::response::Respons
         reply_to_name: None,
     };
     let rendered = vec![rendered; plan.deliveries.len()];
-    let _ = store::write(pool, &n, &plan, b.kind, a.id, Some(a.root_id), &rendered, *now).await;
+    let _ = notifications::write_notice(pool, &n, &plan, (b.kind, a.id), Some(a.root_id), &rendered, *now, |_| {
+        (format!("Content Link Error - {}", a.title), Some(validator.clone()),
+         format!("\n\n{html}\n\nTo check for other broken links, visit the Course Link Validator"))
+    }).await;
 }
