@@ -671,7 +671,7 @@ pub async fn insert_live_assessment_result(
     user_id: i64,
     assessor_id: i64,
     passed: bool,
-    assessed_at: NaiveDateTime,
+    assessed_at: crate::civil_date::WideTime,
 ) -> Result<LiveAssessmentResultRow, Error> {
     sqlx::query_as(
         "INSERT INTO public.live_assessments_results \
@@ -712,7 +712,7 @@ pub async fn upsert_live_assessment_submission(
     user_id: i64,
     possible: f64,
     score: f64,
-    assessed_at: NaiveDateTime,
+    assessed_at: crate::civil_date::WideTime,
     now: NaiveDateTime,
 ) -> Result<i64, Error> {
     let existing: Option<i64> = sqlx::query_scalar(
@@ -769,7 +769,7 @@ pub struct LiveAssessmentOutcomeResult<'a> {
     pub root_account_id: i64,
     pub assessment_id: i64,
     pub submission_id: i64,
-    pub assessed_at: NaiveDateTime,
+    pub assessed_at: crate::civil_date::WideTime,
     pub score: f64,
     pub possible: f64,
     pub percent: f64,

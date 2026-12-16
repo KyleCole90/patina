@@ -370,7 +370,7 @@ pub struct LiveAssessmentResultRow {
     pub assessor_id: i64,
     pub assessment_id: i64,
     pub passed: bool,
-    pub assessed_at: NaiveDateTime,
+    pub assessed_at: crate::civil_date::WideTime,
 }
 
 #[derive(Clone, Debug, FromRow)]

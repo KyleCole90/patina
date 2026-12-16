@@ -16,10 +16,11 @@ use canvas_jobs::ruby::{
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use chrono::NaiveDateTime;
+use crate::time_parse::WideTime;
 use serde_json::{Value, json};
 
 use super::common::{
-    Outcome, OutcomeCriterion, Perm, ScopeKind, iso8601_utc, jsonapi_meta, load_context, parse_id,
+    Outcome, OutcomeCriterion, Perm, ScopeKind, jsonapi_meta, load_context, parse_id,
     reject, scope_for_context, unauthorized,
 };
 use crate::AppState;
@@ -90,7 +91,7 @@ fn serialize_results(items: &[LiveAssessmentResultRow]) -> Value {
             json!({
                 "id": r.id.to_string(),
                 "passed": r.passed,
-                "assessed_at": iso8601_utc(r.assessed_at),
+                "assessed_at": r.assessed_at.utc_iso(),
                 "links": {
                     "user": r.user_id.to_string(),
                     "assessor": r.assessor_id.to_string(),
@@ -271,8 +272,8 @@ async fn index_results(
 }
 
 /// `assessed_at:` from the param: the time-zone-aware attribute cast.
-fn parse_assessed_at(zone: &CalTz, now: NaiveDateTime, p: Option<&Param>) -> Option<NaiveDateTime> {
-    crate::time_parse::ar_cast(zone, p.and_then(Param::text)?, now)
+fn parse_assessed_at(zone: &CalTz, now: NaiveDateTime, p: Option<&Param>) -> Option<WideTime> {
+    crate::time_parse::wide_ar_cast(zone, p.and_then(Param::text)?, now)
 }
 
 async fn create_results(
@@ -309,7 +310,7 @@ async fn create_results(
     let now = call.ctx.clock.now_naive();
 
     let mut grouped_order: Vec<i64> = Vec::new();
-    let mut grouped: std::collections::HashMap<i64, Vec<(bool, NaiveDateTime)>> =
+    let mut grouped: std::collections::HashMap<i64, Vec<(bool, WideTime)>> =
         std::collections::HashMap::new();
     // `group_by { |result| result[:links] and result[:links][:user] }`,
     // then each group in turn inside the transaction
@@ -425,7 +426,7 @@ async fn create_results(
                         .iter()
                         .map(|r| r.assessed_at)
                         .max()
-                        .unwrap_or(now);
+                        .unwrap_or_else(|| now.into());
                     let sub_id = writes::upsert_live_assessment_submission(
                         pool,
                         assessment.id,
