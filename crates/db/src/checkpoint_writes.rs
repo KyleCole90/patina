@@ -540,11 +540,12 @@ pub async fn delete_assignment_smart_alert(pool: &PgPool, assignment_id: i64) ->
         .map(drop)
 }
 
-/// `assignment.sub_assignments` (active) with their groups, by id.
+/// `assignment.sub_assignments` (active) with their groups. Rails imposes no order here,
+/// so keep the database order for the checkpoint destroy versions.
 pub async fn active_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Vec<(i64, Option<i64>)>, Error> {
     sqlx::query_as(
         "SELECT id, assignment_group_id FROM assignments WHERE parent_assignment_id = $1 AND type = 'SubAssignment' \
-           AND workflow_state <> 'deleted' ORDER BY id",
+           AND workflow_state <> 'deleted'",
     )
     .bind(parent_id)
     .fetch_all(pool)
