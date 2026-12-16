@@ -1,6 +1,7 @@
 //! Delayed::Periodic audit and the per-database fan-out callbacks in
 //! config/initializers/periodic_jobs.rb. Times are UTC on the default DB.
-use chrono::{Datelike, NaiveDateTime, TimeDelta, Timelike};
+mod cron;
+use chrono::{Datelike, NaiveDateTime, TimeDelta};
 use sqlx::PgConnection;
 
 use crate::queue::{EnqueueError, Strand};
@@ -98,26 +99,6 @@ pub(crate) fn tags() -> impl Iterator<Item = &'static str> {
     SCHEDULES.iter().filter(|s| !s.target.is_empty()).map(|s| s.tag)
 }
 
-// The fixed Canvas expressions use lists, ranges and steps. Compile them
-// into minute/hour/day masks once per next-time calculation.
-fn mask(field: &str, end: u32) -> u64 {
-    let mut bits = 0;
-    for item in field.split(',') {
-        let (range, step) = item.split_once('/').unwrap_or((item, "1"));
-        let (start, stop) = match range {
-            "*" => (0, end),
-            _ => {
-                let (a, b) = range.split_once('-').unwrap_or((range, range));
-                (a.parse().unwrap(), b.parse().unwrap())
-            }
-        };
-        for n in (start..=stop).step_by(step.parse().unwrap()) {
-            bits |= 1 << n;
-        }
-    }
-    bits
-}
-
 // ActiveSupport::TimeZone#utc_offset uses the zone's base offset,
 // excluding daylight saving. Canvas stores its default clock in UTC.
 fn local_delay(zone: &str, now: NaiveDateTime) -> TimeDelta {
@@ -137,6 +118,32 @@ fn local_delay(zone: &str, now: NaiveDateTime) -> TimeDelta {
     TimeDelta::seconds((-i64::from(offset)).rem_euclid(86_400))
 }
 
+// Read only the selected scalar, so an unrelated password or arbitrary
+// Ruby expression in database.yml is never evaluated by the worker.
+fn timezone_value(value: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    fn quoted(input: &str) -> Option<&str> {
+        let input = input.trim();
+        let quote = input.chars().next()?;
+        if !matches!(quote, '\'' | '"') {
+            return None;
+        }
+        input.strip_prefix(quote)?.strip_suffix(quote)
+    }
+    let Some(expr) = value.trim().strip_prefix("<%=") else {
+        return Some(value.to_owned());
+    };
+    let expr = expr.strip_suffix("%>")?.trim();
+    if let Some(args) = expr.strip_prefix("ENV.fetch(").and_then(|v| v.strip_suffix(')')) {
+        let (key, default) = args.split_once(',').map_or((args, None), |(k, d)| (k, quoted(d)));
+        lookup(quoted(key)?).or_else(|| default.map(str::to_owned))
+    } else {
+        let (key, default) = expr
+            .split_once("||")
+            .map_or((expr, None), |(k, d)| (k.trim(), quoted(d)));
+        lookup(quoted(key.strip_prefix("ENV[")?.strip_suffix(']')?)?).or_else(|| default.map(str::to_owned))
+    }
+}
+
 fn database_zone(database: &str) -> Option<String> {
     if let Ok(name) = std::env::var("CANVAS_DATABASE_TIMEZONE") {
         return Some(name);
@@ -144,44 +151,34 @@ fn database_zone(database: &str) -> Option<String> {
     let root = std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into());
     let config = std::fs::read_to_string(std::path::PathBuf::from(root).join("config/database.yml")).ok()?;
     let doc = canvas_core::yaml::decode(&config).ok()?;
-    doc.get(database)?.get("timezone")?.as_str().map(str::to_owned)
+    timezone_value(doc.get(database)?.get("timezone")?.as_str()?, |key| {
+        std::env::var(key).ok()
+    })
 }
 
 impl Schedule {
-    fn next(&self, now: NaiveDateTime) -> NaiveDateTime {
-        let mut fields = self.cron.split_whitespace();
-        let minutes = mask(fields.next().unwrap(), 59);
-        let hours = mask(fields.next().unwrap(), 23);
-        let days = mask(fields.next().unwrap(), 31);
-        let months = mask(fields.next().unwrap(), 12);
-        let weekdays = mask(fields.next().unwrap(), 6);
-        let mut t = now.with_second(0).unwrap().with_nanosecond(0).unwrap() + TimeDelta::minutes(1);
-        loop {
-            if days & (1 << t.day()) == 0
-                || months & (1 << t.month()) == 0
-                || weekdays & (1 << t.weekday().num_days_from_sunday()) == 0
-            {
-                t = t.date().succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap();
-            } else if hours & (1 << t.hour()) == 0 {
-                t = t.with_minute(0).unwrap() + TimeDelta::hours(1);
-            } else if minutes & (1 << t.minute()) == 0 {
-                t += TimeDelta::minutes(1);
-            } else {
-                return t;
-            }
-        }
-    }
-
     async fn schedule(
         &self,
         conn: &mut PgConnection,
         now: NaiveDateTime,
         shard_id: Option<i64>,
+        overrides: &std::collections::HashMap<String, cron::Cron>,
     ) -> Result<(), sqlx::Error> {
+        let name = self.tag.trim_start_matches("periodic: ");
+        let default;
+        let schedule = if let Some(schedule) = overrides.get(name) {
+            schedule
+        } else {
+            default = cron::Cron::parse(self.cron).expect("built-in Canvas schedule");
+            &default
+        };
+        let next = schedule
+            .next(now)
+            .ok_or_else(|| sqlx::Error::Configuration(format!("No next run for {name}").into()))?;
         sqlx::query("INSERT INTO delayed_jobs (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts, shard_id, singleton)
             VALUES ($1, $2, $3, $4, $5, $5, $6, 1, $7, $6)
             ON CONFLICT (singleton) WHERE singleton IS NOT NULL AND locked_by IS NULL DO NOTHING")
-            .bind(self.priority).bind(self.handler).bind(ruby::CANVAS_QUEUE).bind(self.next(now))
+            .bind(self.priority).bind(self.handler).bind(ruby::CANVAS_QUEUE).bind(next)
             .bind(now).bind(self.tag).bind(shard_id).execute(conn).await?;
         Ok(())
     }
@@ -260,6 +257,7 @@ impl Schedule {
 }
 
 pub async fn audit(env: &Env<'_>) -> Result<(), sqlx::Error> {
+    let overrides = cron::overrides(env.local)?;
     let shard_id = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
     let mut tx = env.pool.begin().await?;
     let acquired: bool =
@@ -271,7 +269,7 @@ pub async fn audit(env: &Env<'_>) -> Result<(), sqlx::Error> {
             if job.target.is_empty() && !crate::registry::tags().any(|tag| tag == job.tag) {
                 continue;
             }
-            job.schedule(&mut tx, env.now(), shard_id).await?;
+            job.schedule(&mut tx, env.now(), shard_id, &overrides).await?;
         }
     }
     tx.commit().await
@@ -308,13 +306,32 @@ pub(crate) async fn perform(
     };
     // Delayed::Periodic#perform reschedules in ensure, including on failure.
     let mut conn = env.pool.acquire().await?;
-    job.schedule(&mut conn, env.now(), shard_id).await?;
+    job.schedule(&mut conn, env.now(), shard_id, &cron::overrides(env.local)?)
+        .await?;
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_database_timezone_from_env_and_literal_defaults() {
+        let lookup = |k: &str| (k == "TZ").then(|| "America/Phoenix".to_string());
+        for (expr, expected) in [
+            ("<%= ENV.fetch('TZ', 'UTC') %>", Some("America/Phoenix")),
+            (
+                "<%= ENV.fetch('MISSING', 'America/New_York') %>",
+                Some("America/New_York"),
+            ),
+            (r#"<%= ENV["MISSING"] || "UTC" %>"#, Some("UTC")),
+            ("<%= ENV['TZ'] %>", Some("America/Phoenix")),
+            ("<%= other_config() %>", None),
+            ("Europe/Paris", Some("Europe/Paris")),
+        ] {
+            assert_eq!(timezone_value(expr, lookup).as_deref(), expected);
+        }
+    }
 
     #[test]
     fn local_night_rolls_eastern_zones_forward_to_tomorrow() {
@@ -338,7 +355,10 @@ mod tests {
             ("StreamItem.destroy_stream_items", "2026-07-04T18:45:00"),
         ] {
             let job = SCHEDULES.iter().find(|s| s.tag == format!("periodic: {name}")).unwrap();
-            assert_eq!(job.next(now), next.parse::<NaiveDateTime>().unwrap());
+            assert_eq!(
+                cron::Cron::parse(job.cron).unwrap().next(now).unwrap(),
+                next.parse::<NaiveDateTime>().unwrap()
+            );
         }
     }
 }
