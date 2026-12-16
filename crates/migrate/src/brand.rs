@@ -52,7 +52,8 @@ fn shade(color: &str, percent: i32) -> Result<String> {
     Ok(result)
 }
 
-pub async fn regenerate(db: &mut PgConnection) -> Result<()> {
+pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> {
+    let cdn = crate::cdn::Bucket::load(environment)?;
     let (digest, defaults): (String, Defaults) =
         serde_json::from_str(include_str!("../brand.json"))?;
     let root = PathBuf::from(
@@ -113,22 +114,26 @@ pub async fn regenerate(db: &mut PgConnection) -> Result<()> {
                 value(&defaults, &variables, name, true),
             )?;
         }
-        let dir = root.join(id);
+        let dir = root.join(&id);
         fs::create_dir_all(&dir)?;
         let json = format!("{{{}}}", json.join(","))
             .replace('&', "\\u0026")
             .replace('<', "\\u003c")
             .replace('>', "\\u003e");
         let file = |ext: &str| dir.join(format!("variables-{digest}.{ext}"));
-        fs::write(file("json"), &json)?;
-        fs::write(
-            file("js"),
-            format!("CANVAS_ACTIVE_BRAND_VARIABLES = {json};"),
-        )?;
-        fs::write(
-            file("css"),
-            format!(":root {{\n        {}\n      }}", css.join("\n")),
-        )?;
+        let js = format!("CANVAS_ACTIVE_BRAND_VARIABLES = {json};");
+        let css = format!(":root {{\n        {}\n      }}", css.join("\n"));
+        for (ext, mime, body) in [
+            ("json", "application/json", json),
+            ("js", "text/javascript", js),
+            ("css", "text/css; charset=utf-8", css),
+        ] {
+            let path = file(ext);
+            fs::write(&path, body)?;
+            if let Some(bucket) = &cdn {
+                bucket.upload(&path, &id, mime)?;
+            }
+        }
     }
     Ok(())
 }

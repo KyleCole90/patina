@@ -3,13 +3,15 @@ use sqlx::{Connection, Executor, PgConnection, query, query_scalar};
 use std::{collections::HashSet, env, time::Instant};
 
 mod brand;
-mod content;
+mod cdn;
+
 mod data;
-mod fixups;
-mod lti;
+mod extensions;
+mod installer;
+
 mod partitions;
 mod setup;
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+use canvas_migrate::Result;
 
 struct Migration {
     version: &'static str,
@@ -61,28 +63,11 @@ impl Migration {
         let start = Instant::now();
         println!("{:=<79}", format!("==  {}: migrating ", self.name));
         if self.atomic {
-            db.execute("BEGIN").await?;
-        }
-        data::run(db, self.version, environment, schema).await?;
-        // Rails runs concurrent indexes outside a transaction. Preserve statement
-        // boundaries without splitting semicolons inside PL/pgSQL functions.
-        for statement in self
-            .sql
-            .split("-- statement\n")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            db.execute(qualify(statement, schema).as_str()).await?;
-        }
-        if self.version == "20101210192618" {
-            metadata(db, "guard_dangerous_changes_installed", "true").await?;
-        }
-        query("INSERT INTO schema_migrations(version) VALUES ($1)")
-            .bind(self.version)
-            .execute(&mut *db)
-            .await?;
-        if self.atomic {
-            db.execute("COMMIT").await?;
+            let mut tx = db.begin().await?;
+            self.execute(&mut tx, schema, environment).await?;
+            tx.commit().await?;
+        } else {
+            self.execute(db, schema, environment).await?;
         }
         println!(
             "{:=<79}\n",
@@ -92,6 +77,37 @@ impl Migration {
                 start.elapsed().as_secs_f64()
             )
         );
+        Ok(())
+    }
+
+    async fn execute(&self, db: &mut PgConnection, schema: &str, environment: &str) -> Result<()> {
+        data::run(db, self.version, environment, schema).await?;
+        // Rails runs concurrent indexes outside a transaction. Preserve statement
+        // boundaries without splitting semicolons inside PL/pgSQL functions.
+        for statement in self
+            .sql
+            .split("-- statement\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let sql = extensions::resolve(
+                db,
+                qualify(statement, schema),
+                schema,
+                environment == "production",
+            )
+            .await?;
+            if !sql.trim().is_empty() {
+                db.execute(sql.as_str()).await?;
+            }
+        }
+        if self.version == "20101210192618" {
+            metadata(db, "guard_dangerous_changes_installed", "true").await?;
+        }
+        query("INSERT INTO schema_migrations(version) VALUES ($1)")
+            .bind(self.version)
+            .execute(&mut *db)
+            .await?;
         Ok(())
     }
 }
@@ -167,8 +183,11 @@ async fn migrate(url: &str, schema: &str, environment: &str, tag: &str) -> Resul
                 .map_err(|e| format!("{schema}/{} {}: {e}", m.version, m.name))?;
         }
     }
+    if environment != "test" {
+        canvas_migrate::invalidate("rails80:schema_cache")?;
+    }
     if setup {
-        setup::test(&mut db).await?;
+        setup::install(&mut db, environment).await?;
     }
     db.close().await?;
     Ok(())
@@ -214,11 +233,10 @@ async fn main() -> Result<()> {
     if create {
         tag = "all".into();
     }
-    if !matches!(environment.as_str(), "test" | "development")
+    if !matches!(environment.as_str(), "test" | "development" | "production")
         || !(matches!(tag.as_str(), "all" | "predeploy" | "postdeploy")
-            || (environment == "test"
-                && tag == "initial_setup"
-                && env::var_os("CANVAS_LMS_ADMIN_EMAIL").is_none()))
+            || (matches!(tag.as_str(), "initial_setup" | "generate_security_key")
+                && schemas == ["public"]))
         || schemas.iter().any(|s| {
             s.is_empty()
                 || s.len() > 63
@@ -229,7 +247,11 @@ async fn main() -> Result<()> {
                 || s == "information_schema"
         })
     {
-        return Err("usage: canvas-migrate test|development [all|predeploy|postdeploy|prepare|initial_setup [schema ...]]".into());
+        return Err("usage: canvas-migrate test|development|production [all|predeploy|postdeploy|prepare|initial_setup|generate_security_key [schema ...]]".into());
+    }
+    if tag == "generate_security_key" {
+        installer::security(&environment)?;
+        return Ok(());
     }
     let url = env::var("DATABASE_URL")?;
     if create {

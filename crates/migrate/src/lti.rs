@@ -1,4 +1,5 @@
-use crate::Result;
+use crate::{Result, jobs};
+use canvas_jobs::ruby::{self, RubyJob, Sender};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, query, query_as};
 
@@ -82,7 +83,7 @@ fn clean(config: &mut Value) {
     }
 }
 
-fn apply(config: &mut Value, overlay: &Value) {
+pub(super) fn apply(config: &mut Value, overlay: &Value) {
     for key in [
         "title",
         "description",
@@ -133,16 +134,28 @@ fn apply(config: &mut Value, overlay: &Value) {
     }
 }
 
-pub async fn update(db: &mut PgConnection, merge: bool) -> Result<()> {
+pub async fn update(
+    db: &mut PgConnection,
+    merge: bool,
+    local: bool,
+    bounds: (i64, i64),
+    receiver: Option<&canvas_jobs::ruby::RubyValue>,
+) -> Result<()> {
     let rows: Vec<(i64, String, Option<i64>, Option<String>)> = query_as(
         "SELECT c.id,to_jsonb(c)::text,o.id,o.data::text FROM lti_tool_configurations c
          LEFT JOIN lti_registrations r ON r.id=c.lti_registration_id
          LEFT JOIN lti_overlays o ON o.registration_id=r.id AND o.account_id=r.account_id AND $1
-         WHERE NOT $1 OR o.data<>'{}'::jsonb ORDER BY c.id",
+         WHERE (NOT $1 OR o.data<>'{}'::jsonb) AND (CASE WHEN $1 THEN r.id ELSE c.id END) BETWEEN $2 AND $3 ORDER BY c.id",
     )
-    .bind(merge)
+    .bind(merge).bind(bounds.0).bind(bounds.1)
     .fetch_all(&mut *db)
     .await?;
+    let mut report = String::new();
+    let sender = if local {
+        Sender::SelfObject
+    } else {
+        Sender::Bypass
+    };
     for (id, raw, overlay_id, data) in rows {
         let original: Value = serde_json::from_str(&raw)?;
         let mut config = original.clone();
@@ -150,6 +163,12 @@ pub async fn update(db: &mut PgConnection, merge: bool) -> Result<()> {
             apply(&mut config, &serde_json::from_str(&data)?);
         }
         clean(&mut config);
+        if config["public_jwk"].is_null()
+            && config["public_jwk_url"].as_str().is_none_or(str::is_empty)
+        {
+            eprintln!("Skipping invalid LTI configuration {id}: missing public key");
+            continue;
+        }
         if config != original {
             query("UPDATE lti_tool_configurations c SET title=v.title,description=v.description,domain=v.domain,
                 target_link_uri=v.target_link_uri,oidc_initiation_url=v.oidc_initiation_url,custom_fields=v.custom_fields,
@@ -157,11 +176,44 @@ pub async fn update(db: &mut PgConnection, merge: bool) -> Result<()> {
                 launch_settings=v.launch_settings,placements=v.placements,updated_at=now()
                 FROM jsonb_populate_record(NULL::lti_tool_configurations,$1::text::jsonb) v WHERE c.id=$2")
                 .bind(config.to_string()).bind(id).execute(&mut *db).await?;
+            if !merge {
+                let base = jobs::shard(db).await? * 10_000_000_000_000;
+                report.push_str(&format!("{}\n", base + id));
+                if let Some(key) = config["developer_key_id"].as_i64() {
+                    let account: Option<i64> =
+                        sqlx::query_scalar("SELECT account_id FROM developer_keys WHERE id=$1")
+                            .bind(key)
+                            .fetch_one(&mut *db)
+                            .await?;
+                    if let Some(account) = account {
+                        let (job, opts) = ruby::developer_key_manage_external_tools(
+                            key,
+                            Some(base + account),
+                            "update_tools_on_active_shard!",
+                            account,
+                            chrono::Utc::now().timestamp(),
+                            None,
+                        );
+                        if let RubyJob::PerformableMethod(pm) = job {
+                            jobs::send(db, pm.sender(sender), opts).await?;
+                        }
+                    }
+                }
+            }
+            if ["title", "tool_id", "domain", "target_link_uri"]
+                .iter()
+                .any(|&k| config[k] != original[k])
+            {
+                let (job, opts) = ruby::update_unified_tool_id("Lti::ToolConfiguration", id, None);
+                if let RubyJob::PerformableMethod(pm) = job {
+                    jobs::send(db, pm.sender(sender), opts).await?;
+                }
+            }
         }
         if let Some(overlay) = overlay_id {
             query("INSERT INTO lti_overlay_versions(account_id,lti_overlay_id,created_by_id,diff,created_at,updated_at,root_account_id,caused_by_reset)
                 SELECT account_id,id,updated_by_id,(SELECT jsonb_agg(jsonb_build_array('-',key,value) ORDER BY key)
-                    FROM jsonb_each(data)),now(),now(),root_account_id,true FROM lti_overlays WHERE id=$1")
+                    FROM jsonb_each(data)),now(),now(),root_account_id,true FROM lti_overlays WHERE id=$1 AND updated_by_id IS NOT NULL")
                 .bind(overlay).execute(&mut *db).await?;
             query("UPDATE lti_overlays SET data='{}',updated_at=now() WHERE id=$1")
                 .bind(overlay)
@@ -169,5 +221,153 @@ pub async fn update(db: &mut PgConnection, merge: bool) -> Result<()> {
                 .await?;
         }
     }
+    crate::audit::write(
+        db,
+        "DataFixup::CleanLtiToolConfigurations",
+        &report,
+        local,
+        receiver,
+    )
+    .await
+}
+
+pub async fn inherit(
+    db: &mut PgConnection,
+    forced: bool,
+    local: bool,
+    bounds: (i64, i64),
+    receiver: Option<&canvas_jobs::ruby::RubyValue>,
+) -> Result<()> {
+    let copies: Vec<(i64, i64, i64, i64)> = query_as(include_str!("../sql/inherited.sql"))
+        .bind(forced)
+        .bind(bounds.0)
+        .bind(bounds.1)
+        .fetch_all(&mut *db)
+        .await?;
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let base = jobs::shard(db).await? * 10_000_000_000_000;
+    let mut report = String::new();
+    for group in copies.chunk_by(|a, b| forced && a.0 == b.0) {
+        let mut changes = Vec::new();
+        for &(account, copy, template, config) in group {
+            let (job, opts) = ruby::update_unified_tool_id("Lti::ToolConfiguration", config, None);
+            if let RubyJob::PerformableMethod(pm) = job {
+                jobs::send(
+                    db,
+                    pm.sender(if local {
+                        Sender::SelfObject
+                    } else {
+                        Sender::Bypass
+                    }),
+                    opts,
+                )
+                .await?;
+            }
+            changes.push([copy + base, template + base, account + base]);
+        }
+        if forced {
+            report.push_str(&format!("{changes:?}\n"));
+        } else {
+            report.push_str(&format!("{:?}\n", changes[0]));
+        }
+    }
+    let class = if forced {
+        "DataFixup::Lti::BackfillForcedOnRegistrations"
+    } else {
+        "DataFixup::Lti::BackfillInheritedRegistrations"
+    };
+    crate::audit::write(db, class, &report, local, receiver).await
+}
+
+pub async fn unified_id(db: &mut PgConnection, id: i64) -> Result<()> {
+    let row: Option<(String, Option<String>, Option<String>, String)> = query_as(
+        "SELECT title,tool_id,domain,target_link_uri FROM lti_tool_configurations WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((name, tool, domain, uri)) = row else {
+        return Ok(());
+    };
+    if let Some(unified) = lookup(
+        [
+            Some(&name),
+            tool.as_deref(),
+            domain.as_deref(),
+            Some("1.3"),
+            Some(&uri),
+        ],
+        None,
+    )
+    .await?
+    {
+        query("UPDATE lti_tool_configurations SET unified_tool_id=$1 WHERE id=$2")
+            .bind(unified)
+            .bind(id)
+            .execute(db)
+            .await?;
+    }
     Ok(())
+}
+
+pub async fn lookup(
+    [name, tool, domain, version, uri]: [Option<&str>; 5],
+    redirect: Option<&str>,
+) -> Result<Option<String>> {
+    use canvas_web_core::{
+        canvas_http,
+        routes::{lti::crypto::sign_jwt_hs256, users::profile_settings::url_encode_query_val},
+    };
+    let Ok(endpoint) = std::env::var("CANVAS_LEARN_PLATFORM_ENDPOINT") else {
+        return Ok(None);
+    };
+    let secret = std::env::var("CANVAS_LEARN_PLATFORM_SECRET")?;
+    if secret.is_empty() {
+        return Err("Missing LearnPlatform secret".into());
+    }
+    let issuer =
+        std::env::var("CANVAS_LEARN_PLATFORM_SERVICE").unwrap_or_else(|_| "interop".into());
+    let token = sign_jwt_hs256(
+        &json!({"iss":issuer,"exp":chrono::Utc::now().timestamp()+300}),
+        &secret,
+    );
+    let params = [
+        ("lti_name", name),
+        ("lti_tool_id", tool),
+        ("lti_domain", domain),
+        ("lti_version", version),
+        ("lti_url", uri),
+        ("integration_type", None),
+        ("lti_redirect_url", redirect),
+    ];
+    let query_string = params
+        .into_iter()
+        .map(|(k, v)| {
+            v.map_or_else(
+                || k.to_owned(),
+                |v| format!("{k}={}", url_encode_query_val(v)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!(
+        "{}/api/v2/lti/global_products/unified_tool_id?{query_string}",
+        endpoint.trim_end_matches('/')
+    );
+    if let Ok(response) = canvas_http::service_request(
+        "GET",
+        &url,
+        &[("Authorization", &format!("Bearer {token}"))],
+        &[],
+    )
+    .await
+        && (200..300).contains(&response.status)
+        && let Some(unified) =
+            serde_json::from_slice::<Value>(&response.body)?["unified_tool_id"].as_str()
+    {
+        return Ok(Some(unified.to_owned()));
+    }
+    Ok(None)
 }

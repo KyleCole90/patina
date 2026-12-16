@@ -10,7 +10,7 @@ WITH templates AS (
     JOIN lti_registration_account_bindings b ON b.registration_id=t.id AND b.workflow_state='on'
     JOIN accounts a ON CASE WHEN $1 THEN b.account_id=t.account_id AND a.workflow_state<>'deleted'
                            ELSE a.id=b.account_id END
-    WHERE a.root_account_id=0 AND a.id BETWEEN 1 AND 9999999999999 AND a.id<>t.account_id
+    WHERE (CASE WHEN $1 THEN a.id ELSE b.id END) BETWEEN $2 AND $3 AND a.root_account_id=0 AND a.id BETWEEN 1 AND 9999999999999 AND a.id<>t.account_id
         AND NOT EXISTS(SELECT FROM lti_registrations copy WHERE copy.account_id=a.id
             AND copy.template_registration_id=t.id AND copy.workflow_state<>'deleted')
         AND EXISTS(SELECT FROM lti_tool_configurations c WHERE c.lti_registration_id=t.id)
@@ -29,18 +29,32 @@ WITH templates AS (
         c.placements,c.public_jwk,c.scopes,c.redirect_uris
     FROM copies copy JOIN templates t ON t.id=copy.template_registration_id
     JOIN lti_tool_configurations c ON c.lti_registration_id=t.id
+    RETURNING id,lti_registration_id
 ), overlays AS (
     INSERT INTO lti_overlays(account_id,root_account_id,registration_id,created_at,updated_at)
     SELECT account_id,account_id,id,now(),now() FROM copies
-), keys AS (
+), old_keys AS (
+    UPDATE developer_key_account_bindings k SET workflow_state='on'
+    FROM eligible e WHERE k.account_id=e.target AND k.developer_key_id=e.key_id
+    RETURNING k.id,k.account_id,k.developer_key_id
+), new_keys AS (
     INSERT INTO developer_key_account_bindings(account_id,root_account_id,developer_key_id,workflow_state,created_at,updated_at)
-    SELECT target,target,key_id,'on',now(),now() FROM eligible
-    ON CONFLICT (account_id,developer_key_id) DO UPDATE SET workflow_state='on'
+    SELECT target,target,key_id,'on',now(),now() FROM eligible e
+    WHERE NOT EXISTS(SELECT FROM old_keys k WHERE k.account_id=e.target AND k.developer_key_id=e.key_id)
     RETURNING id,account_id,developer_key_id
+), keys AS (
+    SELECT * FROM old_keys UNION ALL SELECT * FROM new_keys
+), old_bindings AS (
+    UPDATE lti_registration_account_bindings b SET workflow_state='on',developer_key_account_binding_id=k.id,updated_by_id=NULL
+    FROM eligible e JOIN keys k ON k.account_id=e.target AND k.developer_key_id=e.key_id
+    WHERE b.account_id=e.target AND b.registration_id=e.template_id
+    RETURNING b.account_id,b.registration_id
+), new_bindings AS (
+    INSERT INTO lti_registration_account_bindings(account_id,root_account_id,registration_id,developer_key_account_binding_id,
+        workflow_state,created_at,updated_at)
+    SELECT e.target,e.target,e.template_id,k.id,'on',now(),now() FROM eligible e
+    JOIN keys k ON k.account_id=e.target AND k.developer_key_id=e.key_id
+    WHERE NOT EXISTS(SELECT FROM old_bindings b WHERE b.account_id=e.target AND b.registration_id=e.template_id)
 )
-INSERT INTO lti_registration_account_bindings(account_id,root_account_id,registration_id,developer_key_account_binding_id,
-    workflow_state,created_at,updated_at)
-SELECT e.target,e.target,e.template_id,k.id,'on',now(),now() FROM eligible e
-JOIN keys k ON k.account_id=e.target AND k.developer_key_id=e.key_id
-ON CONFLICT (account_id,registration_id) DO UPDATE SET workflow_state='on',
-    developer_key_account_binding_id=excluded.developer_key_account_binding_id,updated_by_id=NULL
+SELECT c.account_id,c.id,c.template_registration_id,t.id FROM copies c
+JOIN configs t ON t.lti_registration_id=c.id ORDER BY c.account_id,c.template_registration_id

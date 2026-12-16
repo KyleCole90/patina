@@ -132,8 +132,8 @@ fn syllabus(html: &str) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-pub async fn clean_syllabi(db: &mut PgConnection) -> Result<()> {
-    let rows:Vec<(i64,String)>=query_as("SELECT id,syllabus_body FROM courses WHERE syllabus_body ~ 'external_link_icon|file_download_btn|ally-accessibility-score-indicator-image|preview_container|youtubed|instructure_inline_media_comment'").fetch_all(&mut *db).await?;
+pub async fn clean_syllabi(db: &mut PgConnection, bounds: (i64, i64)) -> Result<()> {
+    let rows:Vec<(i64,String)>=query_as("SELECT id,syllabus_body FROM courses WHERE id BETWEEN $1 AND $2 AND syllabus_body ~ 'external_link_icon|file_download_btn|ally-accessibility-score-indicator-image|preview_container|youtubed|instructure_inline_media_comment'").bind(bounds.0).bind(bounds.1).fetch_all(&mut *db).await?;
     for (id, html) in rows {
         let corrected = syllabus(&html)?;
         if corrected != html {
@@ -147,51 +147,61 @@ pub async fn clean_syllabi(db: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-pub async fn associate(db: &mut PgConnection, courses: bool, test: bool) -> Result<()> {
+pub const ASSETS: &[(&str, &str, &str, bool)] = &[
+    ("assignments", "description", "Assignment", true),
+    ("discussion_topics", "message", "DiscussionTopic", true),
+    ("discussion_entries", "message", "DiscussionEntry", false),
+    ("submissions", "body", "Submission", false),
+    ("wiki_pages", "body", "WikiPage", true),
+    (
+        "terms_of_service_contents",
+        "content",
+        "TermsOfServiceContent",
+        false,
+    ),
+    ("learning_outcomes", "description", "LearningOutcome", true),
+    ("calendar_events", "description", "CalendarEvent", true),
+    (
+        "account_notifications",
+        "message",
+        "AccountNotification",
+        false,
+    ),
+    (
+        "learning_outcome_groups",
+        "description",
+        "LearningOutcomeGroup",
+        true,
+    ),
+    ("quizzes", "description", "Quizzes::Quiz", true),
+    (
+        "quiz_questions",
+        "question_data",
+        "Quizzes::QuizQuestion",
+        false,
+    ),
+    (
+        "quiz_submissions",
+        "submission_data",
+        "Quizzes::QuizSubmission",
+        false,
+    ),
+    ("courses", "syllabus_body", "Course", false),
+];
+
+pub async fn associate(
+    db: &mut PgConnection,
+    courses: bool,
+    default_enabled: bool,
+    ids: Option<&[i64]>,
+    model: Option<(&str, &str)>,
+) -> Result<()> {
     // Trusted SQL identifiers only. The asset's root account controls the feature flag.
-    let assets = &[
-        ("assignments", "description", "Assignment", true),
-        ("discussion_topics", "message", "DiscussionTopic", true),
-        ("discussion_entries", "message", "DiscussionEntry", false),
-        ("submissions", "body", "Submission", false),
-        ("wiki_pages", "body", "WikiPage", true),
-        (
-            "terms_of_service_contents",
-            "content",
-            "TermsOfServiceContent",
-            false,
-        ),
-        ("learning_outcomes", "description", "LearningOutcome", true),
-        ("calendar_events", "description", "CalendarEvent", true),
-        (
-            "account_notifications",
-            "message",
-            "AccountNotification",
-            false,
-        ),
-        (
-            "learning_outcome_groups",
-            "description",
-            "LearningOutcomeGroup",
-            true,
-        ),
-        ("quizzes", "description", "Quizzes::Quiz", true),
-        (
-            "quiz_questions",
-            "question_data",
-            "Quizzes::QuizQuestion",
-            false,
-        ),
-        (
-            "quiz_submissions",
-            "submission_data",
-            "Quizzes::QuizSubmission",
-            false,
-        ),
-        ("courses", "syllabus_body", "Course", false),
-    ];
     let host = std::env::var("CANVAS_HOST").unwrap_or_else(|_| "canvas-lms".into());
-    for &(table, column, kind, context) in assets {
+    for &(table, column, kind, context) in ASSETS {
+        if model.is_some_and(|m| m != (kind, column)) {
+            continue;
+        }
         if (table == "courses") != courses {
             continue;
         }
@@ -211,13 +221,14 @@ pub async fn associate(db: &mut PgConnection, courses: bool, test: bool) -> Resu
             LEFT JOIN feature_flags f ON f.context_type='Account' AND f.context_id={root}
                 AND f.feature='allow_attachment_association_creation'
             WHERE (a.{column} LIKE '%/files/%' OR a.{column} LIKE '%/media_attachments_iframe/%')
-                AND coalesce(f.state IN ('on','allowed_on'),$1) AND a.id>$2 ORDER BY a.id LIMIT 500");
+                AND coalesce(f.state IN ('on','allowed_on'),$1) AND ($3::bigint[] IS NULL OR a.id=ANY($3)) AND a.id>$2 ORDER BY a.id LIMIT 500");
         let mut last = i64::MIN;
         loop {
             type Asset = (i64, String, Option<i64>, Option<String>, Option<i64>);
             let rows: Vec<Asset> = query_as(&sql)
-                .bind(!test)
+                .bind(default_enabled)
                 .bind(last)
+                .bind(ids)
                 .fetch_all(&mut *db)
                 .await?;
             if rows.is_empty() {

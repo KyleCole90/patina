@@ -7,7 +7,10 @@ pub async fn run(
     environment: &str,
     schema: &str,
 ) -> Result<()> {
-    crate::fixups::run(db, version, environment == "test").await?;
+    if version == "20260203134857" && environment == "development" {
+        crate::setup::account(db, false).await?;
+    }
+    canvas_migrate::run(db, version, environment).await?;
     match version {
         "20101201000099" => {
             let old: bool = query_scalar(
@@ -27,12 +30,15 @@ pub async fn run(
                 SELECT 0,'Dummy Root Account',now(),now(),'deleted',0,true,uuid,'name',uuid || ':canvas-lms' FROM token
                 ON CONFLICT (id) DO NOTHING;
                 SET CONSTRAINTS fk_rails_5de7ad5dec IMMEDIATE;").await?;
-            if schema=="public"{
+            if schema == "public" {
                 db.execute("INSERT INTO switchman_shards(\"default\",created_at,updated_at)
                 SELECT true,now(),now() WHERE NOT EXISTS(SELECT FROM switchman_shards WHERE \"default\")").await?;
             }
             if environment != "test" {
                 db.execute(include_str!("../sql/development.sql")).await?;
+                if environment == "production" {
+                    canvas_migrate::jobs::initial(db).await?;
+                }
             }
         }
         "20141109202906" => partitions::create(db, schema).await?,
@@ -50,7 +56,9 @@ pub async fn run(
                 }
             }
         }
-        "937157303960263479" | "937157303960263480" => crate::brand::regenerate(db).await?,
+        "937157303960263479" | "937157303960263480" => {
+            crate::brand::regenerate(db, environment).await?
+        }
         "20260331180231" | "20260427000000" if environment != "test" && schema == "public" => {
             let name = if version == "20260331180231" {
                 "Pseudonym Suspended After Failed Login"
@@ -58,9 +66,6 @@ pub async fn run(
                 "Access Token Expiring Soon"
             };
             sqlx::query("INSERT INTO notifications(name,subject,category,delay_for,created_at,updated_at,priority) SELECT $1,'No Subject','Registration',0,now(),now(),true WHERE NOT EXISTS(SELECT FROM notifications WHERE name=$1)").bind(name).execute(&mut *db).await?;
-        }
-        "20260203134857" if environment != "test" => {
-            crate::setup::account(db, false).await?;
         }
         "99999999999999999999" => {
             db.execute(include_str!("../sql/test_empty.sql")).await?;

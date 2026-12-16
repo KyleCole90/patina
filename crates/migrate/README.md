@@ -15,7 +15,9 @@ canvas-migrate test prepare
 canvas-migrate test predeploy
 canvas-migrate test postdeploy
 canvas-migrate test all public shard10
-canvas-migrate development
+canvas-migrate development initial_setup
+canvas-migrate production predeploy
+canvas-migrate production postdeploy
 ```
 
 * `prepare` creates the named database if missing and applies migrations.
@@ -36,11 +38,49 @@ canvas-migrate development
   run `canvas-migrate test prepare`, then clone that DB with PostgreSQL
   CREATE DATABASE ... TEMPLATE while no connections are open. The
   parallel spec harness still owns its shared template and slot resets.
-* Production, interactive installer prompts, security.yml generation,
-  CDN uploads, Redis invalidation, and down migrations are outside this
-  executable. Use the existing deployment workflow for those operations.
-  Do not run against a live populated installation. Populated data fixes
-  have less verification than fresh installs.
+* Production writes delayed jobs. Set CANVAS_DATABASE_SERVER_ID to the
+  Switchman server ID for stranded jobs (defaults to production). The Rust
+  worker must register `canvas_migrate::HANDLERS` alongside its domain
+  handlers. Migration operations schedule bounded process_range jobs.
+  Verify the worker configuration and rehearsal results before switching
+  a deployment.
+* The runner discovers installed pg_trgm and vector namespaces from
+  pg_extension. It skips vector migrations when the extension is unavailable
+  and omits trigram indexes if pg_trgm cannot be installed. Down migrations
+  and shared harness changes remain outside this CLI.
+
+## First installation
+
+Use a fresh database. Start with a plain YAML security configuration at
+config/security.yml or CANVAS_SECURITY_CONFIG. The generate_security_key
+command takes the environment as its first argument and requires no database.
+It replaces a missing or short encryption_key in that section and writes
+the YAML with mode 0600. It preserves an existing key of at least 20
+characters. If the file is absent, supply ENCRYPTION_KEY. Initial setup
+checks the key against the database and refuses a populated installation.
+
+Development and production initial_setup prompt for an administrator,
+account name and usage statistics. To automate, set CANVAS_LMS_ADMIN_EMAIL,
+CANVAS_LMS_ADMIN_PASSWORD, CANVAS_LMS_ACCOUNT_NAME and
+CANVAS_LMS_STATS_COLLECTION (opt_in, anonymized or opt_out). Keep credentials
+out of command lines. Test setup defaults to no administrator and opt_out.
+Pass CANVAS_SECURITY_CONFIG explicitly to initialize the key hash in test
+when comparing against a separate Rails boot.
+
+## Services
+
+* Configure CANVAS_REDIS_HOST for cache invalidation. The CLI uses the
+  same Redis client as the web service. Audit files use local storage under
+  CANVAS_ROOT. Use the same storage for the worker and migration command.
+* For S3 brand uploads configure the environment section of
+  config/canvas_cdn.yml or CANVAS_CDN_CONFIG with bucket, region,
+  aws_access_key_id and aws_secret_access_key. CANVAS_CDN_BUCKET, AWS_REGION,
+  AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY override those fields.
+  CANVAS_CDN_ENDPOINT selects a path-style endpoint for testing. Uploads
+  require curl with AWS SigV4 support and remove local files after success.
+* For LearnPlatform unified IDs supply CANVAS_LEARN_PLATFORM_ENDPOINT
+  and CANVAS_LEARN_PLATFORM_SECRET to the worker. The default service
+  name is interop, configurable via CANVAS_LEARN_PLATFORM_SERVICE.
 
 ## Audit and parity checks
 
@@ -65,3 +105,21 @@ nonces. Compare the migration names in stdout separately. Each process
 should apply zero migrations after the other. A Rails boot on an already
 populated schema can also initialize encryption_key_hash and consume
 Switchman sequence values independently of migration execution.
+
+Use the fixture SQL only on disposable clones. It removes migration history
+for selected fixes. Load fixtures/populated.sql on a fresh development
+initial_setup with an administrator, then clone the result for each runner.
+For the queue comparison, also load fixtures/production.sql and change
+ar_internal_metadata.environment to production before cloning. For LTI
+inheritance, start from the migrated development fixture and apply
+fixtures/inherited.sql, optionally followed by fixtures/forced.sql. Compare
+before running workers. The comparison checks queued YAML, relative run
+times, callback rows and serialized submission versions. It normalizes
+generated credentials, tokens, timestamps and operation times.
+
+For a second production worker comparison apply fixtures/checkpoints.sql
+after migration. Rails uses the account flag to decide whether creating the
+child submission should also create the parent. Invoke jobs in ID order
+on each clone before comparing snapshots. Compare range handlers on a
+fresh pair of clones of the first worker result. Run due jobs only when
+testing the live worker, since audit cleanup is scheduled 90 days later.

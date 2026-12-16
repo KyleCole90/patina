@@ -13,7 +13,7 @@ WITH affected AS (
     JOIN courses c ON c.id=e.course_id JOIN enrollment_terms t ON t.id=c.enrollment_term_id
     LEFT JOIN course_sections section ON section.id=e.course_section_id
     LEFT JOIN enrollment_dates_overrides o ON o.enrollment_term_id=t.id AND o.enrollment_type=e.type
-    WHERE e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment')
+    WHERE e.id BETWEEN $1 AND $2 AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment')
       AND e.workflow_state IN ('active','invited') AND s.state IN ('completed','inactive')
       AND s.state_is_current AND s.updated_at BETWEEN '2026-03-12 20:00' AND '2026-04-15 06:00'
       AND c.workflow_state='available' AND c.restrict_enrollments_to_course_dates
@@ -24,7 +24,7 @@ WITH affected AS (
         least(begins,ends,CASE WHEN use_term THEN least(term_start,term_end) END) AS earliest
     FROM affected
 ), changed AS (
-    UPDATE enrollment_states s SET state_is_current=true,lock_version=s.lock_version+2,
+    UPDATE enrollment_states s SET state_is_current=true,access_is_current=true,lock_version=s.lock_version+2,
         state=CASE WHEN within_dates OR within_term THEN workflow_state
                    WHEN earliest<now() THEN 'completed' ELSE 'pending_'||workflow_state END,
         state_started_at=CASE WHEN within_dates THEN begins WHEN within_term THEN term_start
@@ -35,4 +35,4 @@ WITH affected AS (
     FROM ranges r WHERE s.enrollment_id=r.id
     RETURNING r.user_id,r.state AS old_state,s.state
 )
-UPDATE users SET updated_at=now() WHERE id IN (SELECT user_id FROM changed WHERE old_state<>state)
+UPDATE users SET updated_at=now() WHERE id IN (SELECT user_id FROM changed WHERE old_state<>state) RETURNING id

@@ -15,3 +15,7 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono"] }
 tokio = { version = "1", features = ["rt", "macros"] }
+canvas-jobs = { path = "../jobs" }
+canvas-web-core = { path = "../web-core" }
+sha1 = "0.10"
+libc = "0.2"

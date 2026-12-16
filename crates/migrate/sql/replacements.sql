@@ -7,5 +7,5 @@ UPDATE attachment_associations aa SET attachment_id=(
     )
     SELECT id FROM chain ORDER BY depth DESC LIMIT 1
 )
-FROM attachments a WHERE a.id=aa.attachment_id AND a.file_state='deleted'
+FROM attachments a WHERE aa.id BETWEEN $1 AND $2 AND a.id=aa.attachment_id AND a.file_state='deleted'
     AND a.replacement_attachment_id IS NOT NULL
