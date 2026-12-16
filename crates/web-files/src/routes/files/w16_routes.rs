@@ -31,7 +31,7 @@ pub(super) async fn api_create_success_cors(State(_app): State<AppState>, req: R
     res
 }
 
-fn apply_open_cors(headers: &mut HeaderMap, origin: Option<&HeaderValue>) {
+pub(super) fn apply_open_cors(headers: &mut HeaderMap, origin: Option<&HeaderValue>) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         origin.cloned().unwrap_or_else(|| HeaderValue::from_static("")),

@@ -607,7 +607,10 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn files_api_upload(State(app): State<AppState>, req: Request) -> Response {
-    file_store::receive_upload(app, req).await
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let mut response = file_store::receive_upload(app, req).await;
+    w16_routes::apply_open_cors(response.headers_mut(), origin.as_ref());
+    response
 }
 
 #[derive(Clone, Debug)]

@@ -968,18 +968,23 @@ pub async fn receive_upload(app: AppState, req: axum::extract::Request) -> Respo
             }
             resp
         }
-        Err(Fallback(why)) => {
-            crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await
-        }
+        Err(()) => crate::after_write::respond(&app, &parts, Body::from(bytes)).await,
     }
+}
+
+// The upload endpoint runs outside the normal action wrapper. Storage
+// configuration already records its exception with Fallback::raised.
+// Record IO and SQL errors here so a failed upload is never replayed.
+fn upload_error(error: impl std::fmt::Debug + 'static) {
+    crate::after_write::note_error(&error, &error);
 }
 
 async fn receive_upload_inner(
     app: &AppState,
     parts: &axum::http::request::Parts,
     bytes: &[u8],
-) -> Result<Response, Fallback> {
-    let store = LocalStore::from_env(app.test_mode)?;
+) -> Result<Response, ()> {
+    let store = LocalStore::from_env(app.test_mode).map_err(|_| ())?;
     let now = crate::ctx::request_clock(app, &parts.headers).now_naive();
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     let ct = h("content-type").unwrap_or("");
@@ -1013,7 +1018,7 @@ async fn receive_upload_inner(
     };
 
     let pool = app.db.default_pool();
-    let Some(att) = fdb::attachment_by_id(pool, att_id).await? else {
+    let Some(att) = fdb::attachment_by_id(pool, att_id).await.map_err(upload_error)? else {
         return Ok(StatusCode::BAD_REQUEST.into_response_empty());
     };
     if !matches!(
@@ -1059,7 +1064,7 @@ async fn receive_upload_inner(
     let stored_fname = replacement_filename(&fname, now);
     let stored = store
         .write(att.id, &stored_fname, &uploaded.bytes)
-        .map_err(Fallback::after_write)?;
+        .map_err(upload_error)?;
 
     let att = fdb::update_uploaded_attachment(
         pool,
@@ -1071,7 +1076,7 @@ async fn receive_upload_inner(
         &stored.md5,
         now,
     )
-    .await.map_err(Fallback::after_write)?;
+    .await.map_err(upload_error)?;
 
     let scheme = h("x-forwarded-proto").unwrap_or("http");
     let host = h("host").unwrap_or("localhost");
