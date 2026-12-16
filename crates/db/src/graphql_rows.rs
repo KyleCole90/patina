@@ -2024,3 +2024,41 @@ pub async fn change_public_setting(
     };
     query.fetch_optional(pool).await
 }
+
+#[derive(FromRow)]
+pub struct InstitutionalTag {
+    pub id: i64,
+    pub category_id: Option<i64>,
+    pub name: String,
+    pub description: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub associations_count: i64,
+}
+
+/// Category counts exclude inactive tags. Both loaders exclude inactive associations.
+pub async fn institutional_tag(
+    pool: &PgPool, id: i64, category: bool,
+) -> Result<Option<InstitutionalTag>, sqlx::Error> {
+    let query = if category {
+        "SELECT id, NULL::bigint AS category_id, name, description, workflow_state, created_at, updated_at,
+           (SELECT COUNT(*) FROM public.institutional_tag_associations a
+            JOIN public.institutional_tags t ON t.id = a.institutional_tag_id
+            WHERE t.category_id = c.id AND t.workflow_state = 'active' AND a.workflow_state = 'active') AS associations_count
+         FROM public.institutional_tag_categories c WHERE id = $1"
+    } else {
+        "SELECT id, category_id, name, description, workflow_state, created_at, updated_at,
+           (SELECT COUNT(*) FROM public.institutional_tag_associations a
+            WHERE a.institutional_tag_id = t.id AND a.workflow_state = 'active') AS associations_count
+         FROM public.institutional_tags t WHERE id = $1"
+    };
+    sqlx::query_as(query).bind(id).fetch_optional(pool).await
+}
+
+pub async fn assignment_group_timestamps(
+    pool: &PgPool, id: i64,
+) -> Result<Option<(NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as("SELECT created_at, updated_at FROM public.assignment_groups WHERE id = $1")
+        .bind(id).fetch_optional(pool).await
+}

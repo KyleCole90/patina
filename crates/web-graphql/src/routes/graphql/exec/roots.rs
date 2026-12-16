@@ -1,6 +1,7 @@
 //! Scalar fields on object roots. Check the entire selection before
 //! loading anything, then reuse the same node permissions as projections.
 
+mod objects;
 mod settings;
 
 use super::super::{GqlRequest, Outcome, helpers, ops_reads, variable_errors};
@@ -15,6 +16,9 @@ struct Root<'a> {
 }
 
 fn supported(kind: &str, field: &Sel) -> bool {
+    if objects::supported(kind, field) {
+        return true;
+    }
     if field.sub || !field.args.is_empty() {
         return false;
     }
@@ -333,7 +337,19 @@ async fn resolve(
             if node.is_null() {
                 return Ok(Value::Null);
             }
-            node
+            if field
+                .children
+                .iter()
+                .any(|c| applies(c, kind) && objects::supported(kind, c))
+            {
+                let attrs = objects::attributes(req, kind, id, field).await?;
+                if attrs.is_null() {
+                    return Ok(Value::Null);
+                }
+                attrs
+            } else {
+                node
+            }
         }
     };
     let mut result = Map::new();
@@ -344,6 +360,13 @@ async fn resolve(
             "id" => json!(helpers::encode_relay_id(kind, id)),
             "_id" if kind == "MediaObject" => json!(raw),
             "_id" => json!(id.to_string()),
+            name if child.sub && !attrs[name].is_null() => Value::Object(
+                child
+                    .children
+                    .iter()
+                    .map(|c| (c.key.clone(), attrs[name][&c.name].clone()))
+                    .collect(),
+            ),
             name => attrs[name].clone(),
         };
         result.insert(child.key.clone(), value);
