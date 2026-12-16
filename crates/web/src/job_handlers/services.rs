@@ -16,10 +16,13 @@ const BOUNCE: &[&str] = &[
 const FAILURE: &[&str] = &["periodic: NotificationFailureProcessor.process"];
 const LIVE: &[&str] = &["periodic: Canvas::LiveEvents#heartbeat"];
 
-pub(super) fn inactive() -> Vec<&'static [&'static str]> {
-    let root = std::path::PathBuf::from(std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into())).join("config");
+pub(super) fn registered() -> Vec<&'static [&'static str]> {
+    let root =
+        std::path::PathBuf::from(std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into()))
+            .join("config");
     let absent = |name: &str| matches!(root.join(format!("{name}.yml")).try_exists(), Ok(false));
-    let mut tags = Vec::new();
+    let mut tags: Vec<&'static [&'static str]> =
+        vec![&["Assignment.clean_up_importing_assignments"]];
     if absent("incoming_mail") {
         tags.push(INCOMING);
     }
@@ -40,6 +43,22 @@ pub(super) fn inactive() -> Vec<&'static [&'static str]> {
 }
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if call.tag == "Assignment.clean_up_importing_assignments" {
+        let config = crate::dynamic_settings::find(None)
+            .tree("private")
+            .get_failsafe(Some(env.pool), super::app().test_mode, "new_quizzes.yml")
+            .await;
+        let minutes = config
+            .and_then(|text| canvas_core::yaml::decode(&text).ok())
+            .and_then(|doc| {
+                let value = doc.get("new_quizzes_importing_timeout_in_minutes")?;
+                value
+                    .as_i64()
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+            })
+            .unwrap_or(30);
+        return canvas_jobs::registry::expire_imports(env, minutes).await;
+    }
     // BounceNotificationProcessor.process fans out before the instance
     // enabled? check. A missing region contributes an empty suffix.
     if call.tag == BOUNCE[0] {
@@ -59,7 +78,11 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             vec![(R::Str("config".into()), config)],
             "process",
         )
-        .sender(if env.local { Sender::Other } else { Sender::Bypass });
+        .sender(if env.local {
+            Sender::Other
+        } else {
+            Sender::Bypass
+        });
         let opts = RubyOptions {
             priority: priority::LOW,
             shard_id: call.shard_id,

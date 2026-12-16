@@ -32,7 +32,7 @@ pub fn register(state: crate::AppState) {
         if !crate::dynamic_settings::use_consul(app().test_mode) {
             handlers.push(area!(rotation));
         }
-        for tags in services::inactive() {
+        for tags in services::registered() {
             handlers.push(WebHandlers {
                 tags,
                 perform: |env, call| Box::pin(services::perform(env, call)),

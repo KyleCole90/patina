@@ -308,19 +308,17 @@ async fn an_expired_job_fails_without_running() {
     assert!(t.row(id).await.is_none());
 }
 
-/// While Rails is in the path, both kinds of row share the table. Rust
-/// claims only `rust_queue`; a Ruby row on `canvas_queue` is never touched,
-/// and a Ruby handler that somehow reached a Rust worker fails rather than
-/// running.
+/// A Ruby tag without a registered handler stays on canvas_queue.
+/// The private Rust queue accepts only the native payload format.
 #[tokio::test]
-async fn rust_never_claims_ruby_jobs() {
+async fn unknown_ruby_tags_stay_unclaimed() {
     let t = T::new("separation").await;
     let ruby: i64 = sqlx::query_scalar(
         "INSERT INTO delayed_jobs (priority, handler, queue, run_at, created_at, updated_at, tag, strand) \
-         VALUES (0, $1, 'canvas_queue', now() - interval '1 minute', now(), now(), 'User#update_root_account_ids', $2) \
+         VALUES (0, $1, 'canvas_queue', now() - interval '1 minute', now(), now(), 'User#unregistered_test_method', $2) \
          RETURNING id",
     )
-    .bind("--- !ruby/struct:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:User 1\nmethod: :x\n")
+    .bind("--- !ruby/struct:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:User 1\nmethod: :unregistered_test_method\n")
     .bind(&t.name)
     .fetch_one(&t.pool)
     .await
