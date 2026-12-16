@@ -394,16 +394,22 @@ fn serial_batch_ruby_value(items: &[BatchItem]) -> RubyValue {
     // Psych anchors repeated references to Switchman::DefaultShard.instance (&1 / *1).
     let default_shard_count = items.iter().filter(|i| i.opts.shard_id.is_none()).count();
     let mut anchored_default_shard = false;
-    // BroadcastPolicy.notifier is a singleton. Psych preserves its identity
-    // across the delayed methods in the same batch.
-    let is_notifier = |item: &BatchItem| {
-        matches!(&item.job, RubyJob::PerformableMethod(PerformableMethod {
-            object: Target::Object { class, ivars }, ..
-        }) if class == "Notifier" && ivars.is_empty())
-    };
-    let share_notifier = items.iter().filter(|item| is_notifier(item)).count() > 1;
-    let notifier_anchor = if default_shard_count > 1 { 2 } else { 1 };
-    let mut anchored_notifier = false;
+    // Psych preserves class identity (e.g. DelayedMessage.summarize) and
+    // the singleton BroadcastPolicy.notifier across calls in a serial batch.
+    fn receiver(item: &BatchItem) -> Option<(&str, bool)> {
+        let RubyJob::PerformableMethod(method) = &item.job else { return None };
+        match &method.object {
+            Target::Class(name) => Some((name, true)),
+            Target::Object { class, ivars } if class == "Notifier" && ivars.is_empty() => Some((class, false)),
+            _ => None,
+        }
+    }
+    let mut references = BTreeMap::new();
+    for key in items.iter().filter_map(receiver) {
+        *references.entry(key).or_insert(0) += 1;
+    }
+    let mut anchors = BTreeMap::new();
+    let mut next_anchor = if default_shard_count > 1 { 2 } else { 1 };
 
     let set_entries: Vec<(RubyValue, RubyValue)> = items
         .iter()
@@ -431,14 +437,16 @@ fn serial_batch_ruby_value(items: &[BatchItem]) -> RubyValue {
                 }
             };
             let mut payload = item.job.to_ruby_value();
-            if share_notifier && is_notifier(item) {
+            if let Some(key) = receiver(item).filter(|key| references[key] > 1) {
                 if let RubyValue::Struct { fields, .. } = &mut payload {
                     let object = &mut fields[0].1;
-                    *object = if anchored_notifier {
-                        RubyValue::Alias(notifier_anchor)
+                    *object = if let Some(&anchor) = anchors.get(&key) {
+                        RubyValue::Alias(anchor)
                     } else {
-                        anchored_notifier = true;
-                        RubyValue::Anchor(notifier_anchor, Box::new(object.clone()))
+                        let anchor = next_anchor;
+                        next_anchor += 1;
+                        anchors.insert(key, anchor);
+                        RubyValue::Anchor(anchor, Box::new(object.clone()))
                     };
                 }
             }
