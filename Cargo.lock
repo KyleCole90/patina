@@ -326,6 +326,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "canvas-migrate"
+version = "0.1.0"
+dependencies = [
+ "canvas-core",
+ "chrono",
+ "crc32fast",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "canvas-policy"
 version = "0.1.0"
 dependencies = [
