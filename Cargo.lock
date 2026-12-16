@@ -300,6 +300,7 @@ dependencies = [
  "aes",
  "base64",
  "cbc",
+ "chrono",
  "flate2",
  "hmac",
  "icu_collator",
