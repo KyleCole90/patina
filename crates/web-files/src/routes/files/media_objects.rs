@@ -932,28 +932,6 @@ async fn serve_media_view(
     .await
 }
 
-async fn enqueue_details(
-    conn: &mut canvas_db::PgConnection,
-    id: i64,
-    shard_id: Option<i64>,
-    now: chrono::NaiveDateTime,
-    entry: Option<&str>,
-) -> Result<(), Fallback> {
-    use canvas_jobs::ruby as rj;
-    let (method, sender) = match entry {
-        Some(_) => ("retrieve_details", rj::Sender::Other),
-        None => ("retrieve_details_ensure_codecs", rj::Sender::SelfObject),
-    };
-    let job = rj::RubyJob::PerformableMethod(rj::PerformableMethod::on_record("MediaObject", id, method).sender(sender));
-    let opts = rj::RubyOptions {
-        shard_id,
-        singleton: entry.map(|mid| format!("retrieve_media_details:{mid}")),
-        ..Default::default()
-    };
-    rj::enqueue(conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
-    Ok(())
-}
-
 async fn discover(ctx: &crate::ctx::Ctx, cfg: &KalturaConfig, mid: &str) -> Result<MediaObjectRow, Fallback> {
     use super::kaltura::{Client, SessionType, get};
     let mut client = Client::new(ctx, cfg)?;

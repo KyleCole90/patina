@@ -174,3 +174,49 @@ async fn deleting_a_stream_asset_removes_only_its_own_instances() {
     .unwrap();
     assert_eq!(remaining, [(Some("Message".into()), Some(8))]);
 }
+#[tokio::test]
+async fn conversation_media_only_queues_codec_discovery_on_create() {
+    let url = std::env::var("CANVAS_RUST_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    PgTransactionManager::begin(&mut conn, None).await.unwrap();
+    drop(conn);
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 7, 2)
+        .unwrap()
+        .and_hms_opt(3, 4, 5)
+        .unwrap();
+    sqlx::query("INSERT INTO users (id,workflow_state,created_at,updated_at) VALUES(281608,'registered',$1,$1)")
+        .bind(now).execute(&pool).await.unwrap();
+    let mut id = None;
+    for _ in 0..2 {
+        let media = conversations::resolve_message_media_and_attachments(
+            &pool,
+            281608,
+            0,
+            &[],
+            Some("w28_conversation_audio"),
+            Some("audio"),
+            false,
+            false,
+            now,
+        )
+        .await
+        .unwrap();
+        let current = media.media_object_id.unwrap();
+        assert_eq!(*id.get_or_insert(current), current);
+    }
+    let expected = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("MediaObject", id.unwrap(), "retrieve_details_ensure_codecs")
+            .sender(canvas_jobs::ruby::Sender::SelfObject),
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM delayed_jobs WHERE tag=$1 AND handler=$2 AND run_at=$3 AND singleton IS NULL",
+    ).bind(expected.tag()).bind(expected.handler()).bind(now).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
+    let mut conn = pool.acquire().await.unwrap();
+    PgTransactionManager::rollback(&mut conn).await.unwrap();
+}

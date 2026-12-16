@@ -1774,7 +1774,7 @@ pub async fn resolve_message_media_and_attachments(
                     .await?
             }
             None => {
-                inbox_store::create_media_object_for_user(
+                let media = inbox_store::create_media_object_for_user(
                     pool,
                     mid,
                     mtype,
@@ -1782,7 +1782,13 @@ pub async fn resolve_message_media_and_attachments(
                     root_account_id,
                     now,
                 )
-                .await?
+                .await?;
+                let shard = canvas_jobs::ruby::shard_id_from_default(
+                    canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?,
+                );
+                let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+                crate::routes::files::media_objects::enqueue_details(&mut conn, media.id, shard, now, None).await?;
+                media
             }
         };
         media_object_id = Some(mo.id);
