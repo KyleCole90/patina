@@ -23,6 +23,7 @@ mod page_assignment;
 pub(crate) mod pages;
 mod relock;
 mod peer_assign;
+pub use peer_assign::auto_assign;
 pub(crate) mod rubric_views;
 mod unregistered;
 mod web_actions;

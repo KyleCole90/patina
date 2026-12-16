@@ -13,6 +13,10 @@ pub use canvas_web_core::routes::gradebook::*;
 mod bulk_writes;
 mod custom_columns;
 mod data_endpoints;
+mod export;
+mod final_overrides;
+pub use final_overrides::update_overrides;
+pub use export::generate_csv;
 mod grade_summary;
 mod history_api;
 pub(crate) mod pages;
@@ -394,17 +398,21 @@ pub(crate) struct Perms<'a> {
 
 impl<'a> Perms<'a> {
     pub async fn load(call: &'a Call, course: &CourseRow) -> Result<Self, Fallback> {
-        let pool = call.ctx.app.db.default_pool();
+        Self::for_user(
+            &call.ctx.app, course, call.ctx.login.as_ref().map(|l| l.user.id),
+            call.ctx.domain_root_account.id, call.ctx.clock.now_naive(),
+        ).await
+    }
+
+    async fn for_user(
+        app: &'a AppState, course: &CourseRow, user: Option<i64>, root: i64, now: chrono::NaiveDateTime,
+    ) -> Result<Self, Fallback> {
+        let pool = app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?
             .ok_or_else(|| Fallback::nil_method("id"))?
             .id;
-        let users = call
-            .ctx
-            .login
-            .as_ref()
-            .map(|l| vec![UserId(l.user.id)])
-            .unwrap_or_default();
+        let users = user.into_iter().map(UserId).collect();
         let facts = load(
             pool,
             &Scope {
@@ -420,17 +428,17 @@ impl<'a> Perms<'a> {
         .await?;
         let fenv = FlagEnv {
             pool,
-            registry: &call.ctx.app.flags,
+            registry: &app.flags,
             site_admin_id: Some(site_admin),
-            domain_root_account_id: Some(call.ctx.domain_root_account.id),
-            local: call.ctx.app.test_mode,
+            domain_root_account_id: Some(root),
+            local: app.test_mode,
         };
-        let pf = PolicyFlags::new(&call.ctx.app.flags);
+        let pf = PolicyFlags::new(&app.flags);
         Ok(Self {
             facts,
             fenv,
             pf,
-            now: call.ctx.clock.now_naive(),
+            now,
             site_admin,
         })
     }

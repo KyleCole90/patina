@@ -317,8 +317,31 @@ pub async fn recalculate_module_progressions(ctx: ActionEnv<'_>, assignment_id: 
         if ev::outdate_current_progressions(pool, cm.id, &student_ids).await? == 0 {
             continue;
         }
-        evaluate_all_progressions(ctx, &course, cm).await?;
+        evaluate_after_change(ctx, &course, cm).await?;
     }
+    Ok(())
+}
+
+/// ContextModule#relock_progressions and Assignment#recalculate_module_progressions
+/// use the same per-module singleton after invalidating a progression.
+pub async fn evaluate_after_change(ctx: ActionEnv<'_>, course: &CourseRow, cm: &mdb::ContextModuleRow) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
+
+    if ctx.app.test_mode {
+        return evaluate_all_progressions(ctx, course, cm).await;
+    }
+    let pool = ctx.app.db.default_pool();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global = |id| shard * canvas_core::id::IDS_PER_SHARD + id;
+    let job = RubyJob::PerformableMethod(PerformableMethod::on_record("ContextModule", cm.id, "evaluate_all_progressions"));
+    let opts = RubyOptions {
+        strand: canvas_jobs::queue::Strand::N("evaluate_module_progressions".into(), Some(global(course.id).to_string())),
+        singleton: Some(format!("evaluate_module_progressions:{}", global(cm.id))),
+        shard_id: ruby::shard_id_from_default(shard),
+        ..Default::default()
+    };
+    let mut conn = pool.acquire().await?;
+    ruby::enqueue(&mut conn, &job, &opts, ctx.clock.now_naive()).await.map_err(Fallback::after_write)?;
     Ok(())
 }
 

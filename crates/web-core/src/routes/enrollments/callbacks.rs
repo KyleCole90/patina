@@ -274,13 +274,7 @@ pub async fn transition_with_due_dates(
         }
         // `Assignment.remove_user_as_final_grader` (inline outside production)
         for &aid in &plan.final_grader_of {
-            let before = canvas_db::assignment_versions::load_attrs(pool, aid).await.map_err(Fallback::after_write)?;
-            store::clear_final_grader(pool, aid, now).await?;
-            let mut attrs = canvas_db::assignment_versions::load_attrs(pool, aid).await.map_err(Fallback::after_write)?;
-            if !before.same_except_updated_at(&attrs) {
-                attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
-                canvas_db::assignment_versions::insert_version_now(pool, aid, &attrs.version_yaml(&FINAL_GRADER_REMOVAL_LEAD), now).await?;
-            }
+            clear_final_grader(pool, aid, zone, now).await?;
         }
         Ok::<_, Fallback>(())
     };
@@ -602,3 +596,20 @@ pub const FINAL_GRADER_REMOVAL_LEAD: [&str; 14] = [
     "context_type",
     "points_possible",
 ];
+
+/// Save the assignment and its version for inline and queued removals.
+pub async fn clear_final_grader(
+    pool: &canvas_db::PgPool,
+    aid: i64,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let before = canvas_db::assignment_versions::load_attrs(pool, aid).await.map_err(Fallback::after_write)?;
+    store::clear_final_grader(pool, aid, now).await?;
+    let mut attrs = canvas_db::assignment_versions::load_attrs(pool, aid).await.map_err(Fallback::after_write)?;
+    if !before.same_except_updated_at(&attrs) {
+        attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+        canvas_db::assignment_versions::insert_version_now(pool, aid, &attrs.version_yaml(&FINAL_GRADER_REMOVAL_LEAD), now).await?;
+    }
+    Ok(())
+}

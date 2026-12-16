@@ -650,14 +650,22 @@ async fn complete(
 
 pub(super) async fn save_assignment_grade(
     ctx: &crate::ctx::Ctx, course: &canvas_db::serializer_rows::Course, quiz: &QuizRow,
+    row: QuizSubmissionRow, just_completed: bool, now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, Fallback> {
+    save_linked_grade(ctx.into(), Some(ctx), &ctx.request_id(), course, quiz, row, just_completed, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn save_linked_grade(
+    env: crate::routes::modules::module_action::ActionEnv<'_>, ctx: Option<&crate::Ctx>,
+    request_id: &str, course: &canvas_db::serializer_rows::Course, quiz: &QuizRow,
     mut row: QuizSubmissionRow, just_completed: bool, now: NaiveDateTime,
 ) -> Result<QuizSubmissionRow, Fallback> {
-    let pool = ctx.app.db.default_pool();
+    let pool = env.app.db.default_pool();
     let user_id = row.user_id.unwrap_or_default();
     let aid = quiz.assignment_id.unwrap_or(0);
     let post_manually =
         canvas_db::speedgrader_rows::assignment_post_manually(pool, course.id, aid).await?;
-    let request_id = ctx.request_id();
     let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
     let fields = QuizGradeFields {
         quiz_id: quiz.id,
@@ -668,7 +676,7 @@ pub(super) async fn save_assignment_grade(
         pending_review: row.workflow_state == "pending_review",
         attempt: row.attempt.unwrap_or(0),
         post_manually,
-        request_id: &request_id,
+        request_id,
         grader_id: None,
         just_completed,
         instance: if !just_completed && row.submission_id.is_none() {
@@ -678,8 +686,9 @@ pub(super) async fn save_assignment_grade(
         },
     };
     // `update_final_score`'s `multiple_module_actions`, inline outside production
-    let sub = crate::routes::modules::module_action::with_module_actions(
-        ctx,
+    let base = ctx.map(crate::notifications::base_url).unwrap_or_else(|| "http://localhost".into());
+    let sub = crate::routes::modules::module_action::with_module_actions_inner(
+        env, &base, ctx,
         sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
     )
     .await?

@@ -1033,7 +1033,18 @@ async fn update_linked_submissions(
         let mut conn = pool.acquire().await?;
         canvas_jobs::ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &opts, now)
             .await.map_err(Fallback::after_write)?;
-    } else if remove {
+        return Ok(());
+    }
+    apply_quiz_links((&call.ctx).into(), Some(&call.ctx), &call.ctx.request_id(), course, quiz_id, assignment_id, remove, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_quiz_links(
+    env: crate::routes::modules::module_action::ActionEnv<'_>, request: Option<&crate::Ctx>,
+    request_id: &str, course: &Course, quiz_id: i64, assignment_id: i64, remove: bool, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = env.app.db.default_pool();
+    if remove {
         use canvas_db::submissions_rows as sdb;
         let manual = canvas_db::assignments_store::assignment_post_manually(pool, course.id, assignment_id).await?;
         let affected = qdb::destroy_related_submissions(pool, quiz_id, assignment_id, now).await?;
@@ -1053,7 +1064,7 @@ async fn update_linked_submissions(
             let Some(user) = row.user_id else { continue };
             let new_link = row.submission_id.is_none().then_some(row.id);
             if matches!(row.workflow_state.as_str(), "complete" | "pending_review") {
-                super::submit::save_assignment_grade(&call.ctx, course, &quiz, row, false, now).await?;
+                super::submit::save_linked_grade(env, request, request_id, course, &quiz, row, false, now).await?;
             } else if row.submission_id.is_none() {
                 let sub = canvas_db::submissions_grading::find_or_create_submission_full(
                     pool, course.id, assignment_id, user, course.root_account_id, now,

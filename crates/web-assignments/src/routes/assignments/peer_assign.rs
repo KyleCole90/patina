@@ -29,6 +29,33 @@ fn ystr(s: Option<&str>) -> Y {
     s.map_or(Y::Nil, |s| Y::Str(s.to_string()))
 }
 
+struct ReviewContext<'a> {
+    app: &'a crate::AppState,
+    root: i64,
+    request: Option<&'a crate::Ctx>,
+}
+
+impl<'a> From<&'a Call> for ReviewContext<'a> {
+    fn from(call: &'a Call) -> Self {
+        Self { app: &call.ctx.app, root: call.ctx.domain_root_account.id, request: Some(&call.ctx) }
+    }
+}
+
+/// Assignment#do_auto_peer_review rechecks the saved options when the
+/// scheduled job runs. A manual assignment may already have completed it.
+pub async fn auto_assign(
+    app: &crate::AppState, course: i64, root: i64, assignment: i64, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let Some(a) = store::find_active_assignment_meta(app.db.default_pool(), course, assignment).await? else {
+        return Ok(());
+    };
+    if a.peer_reviews && a.automatic_peer_reviews && !a.peer_reviews_assigned {
+        let ctx = ReviewContext { app, root, request: None };
+        pair(&ctx, &a, 0, a.intra_group_peer_reviews, now).await?;
+    }
+    Ok(())
+}
+
 /// Pairs and writes the requests, then the assignment's save.
 /// Returns the requests made (`res`), in order.
 pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveDateTime) -> Result<Vec<i64>, Fallback> {
@@ -44,11 +71,20 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
         .map(|s| s.trim().chars().take_while(char::is_ascii_digit).collect::<String>())
         .and_then(|d| d.parse().ok())
         .unwrap_or(0);
+    let intra = call.params.value("intra_group_peer_reviews").and_then(|p| p.text()).is_some_and(|s| !s.trim().is_empty());
+    pair(&ReviewContext::from(call), &a, count_param, intra, now).await
+}
+
+async fn pair(
+    ctx: &ReviewContext<'_>, a: &store::AssignmentWriteMeta, count_param: i32, intra: bool, now: NaiveDateTime,
+) -> Result<Vec<i64>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let asg_id = a.id;
+    let course_id = a.context_id;
     let count = if count_param > 0 { Some(count_param) } else { a.peer_review_count };
     let Some(count) = count.filter(|c| *c > 0) else {
         return Ok(Vec::new());
     };
-    let intra = call.params.value("intra_group_peer_reviews").and_then(|p| p.text()).is_some_and(|s| !s.trim().is_empty());
     let mut subs = sdb::peer_review_submissions(pool, asg_id, course_id).await?;
     if !store::assignment_visible_to_everyone(pool, asg_id).await? {
         let ids = subs.iter().map(|s| s.user_id).collect::<Vec<_>>();
@@ -117,24 +153,24 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
             .collect();
         keyed.sort_by_key(|(k, _)| *k);
         for (_, to_assess) in keyed.into_iter().take(needed) {
-            let plan = Review::prepare(call, &a, sub.user_id).await?;
+            let plan = Review::plan(ctx, a, sub.user_id).await?;
             planned.push((plan, sub, to_assess));
             reviewers.entry(to_assess.id).or_default().push(sub.id);
             reviewing.entry(sub.id).or_default().push(to_assess.id);
         }
     }
     for (review, sub, to_assess) in planned {
-        let id = review.save(call, sub.id, to_assess.id, to_assess.user_id, now).await.map_err(Fallback::after_write)?;
+        let id = review.persist(ctx, sub.id, to_assess.id, to_assess.user_id, now).await.map_err(Fallback::after_write)?;
         made.push(id);
     }
     let assigned = next.is_none() || a.peer_reviews_assigned;
     if a.peer_review_count != Some(count) || a.intra_group_peer_reviews != intra || a.peer_reviews_assigned != assigned {
         sdb::mark_peer_reviews_assigned(pool, asg_id, count, intra, assigned, now).await?;
-        let mut lead = vec!["context_id"];
+        let mut lead = if ctx.request.is_some() { vec!["context_id"] } else { Vec::new() };
         if count_param > 0 {
             lead.push("peer_review_count");
         }
-        lead.push("intra_group_peer_reviews");
+        if ctx.request.is_some() { lead.push("intra_group_peer_reviews"); }
         if next.is_none() {
             lead.push("peer_reviews_assigned");
         }
@@ -148,7 +184,7 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
         }
     }
     if let Some(date) = next.filter(|_| a.peer_reviews && !assigned) {
-        super::api_crud::schedule_peer_review_at(call, asg_id, date, now).await.map_err(Fallback::after_write)?;
+        super::api_crud::schedule_peer_review_job(ctx.app, asg_id, date, now).await.map_err(Fallback::after_write)?;
     }
     Ok(made)
 }
@@ -180,7 +216,11 @@ pub(super) struct Review {
 
 impl Review {
     pub(super) async fn prepare(call: &Call, a: &store::AssignmentWriteMeta, reviewer: i64) -> Result<Self, Fallback> {
-        let pool = call.ctx.app.db.default_pool();
+        Self::plan(&ReviewContext::from(call), a, reviewer).await
+    }
+
+    async fn plan(ctx: &ReviewContext<'_>, a: &store::AssignmentWriteMeta, reviewer: i64) -> Result<Self, Fallback> {
+        let pool = ctx.app.db.default_pool();
         let rubric = rows::active_rubric_association_id_for_assignment(pool, a.id).await?;
         let child = if a.peer_reviews { rows::peer_review_sub_assignment_id(pool, a.id).await? } else { None };
         let mut notice = None;
@@ -188,21 +228,28 @@ impl Review {
         {
             let name = if rubric.is_some() { "Rubric Assessment Submission Reminder" } else { "Peer Review Invitation" };
             notice = notifications::plan_context(
-                pool, name, &[reviewer], a.root_account_id.unwrap_or(call.ctx.domain_root_account.id), &[a.context_id],
+                pool, name, &[reviewer], a.root_account_id.unwrap_or(ctx.root), &[a.context_id],
             ).await?;
         }
         Ok(Self { reviewer, rubric, child, notice })
     }
 
     pub(super) async fn save(self, call: &Call, reviewer_sub: i64, submission: i64, reviewee: i64, now: NaiveDateTime) -> Result<i64, Fallback> {
-        let pool = call.ctx.app.db.default_pool();
+        self.persist(&ReviewContext::from(call), reviewer_sub, submission, reviewee, now).await
+    }
+
+    async fn persist(self, ctx: &ReviewContext<'_>, reviewer_sub: i64, submission: i64, reviewee: i64, now: NaiveDateTime) -> Result<i64, Fallback> {
+        let pool = ctx.app.db.default_pool();
         let (ar, created) = rows::assign_peer_review_request(
             pool, submission, reviewee, reviewer_sub, self.reviewer, self.rubric, self.child, &securish_uuid(), now,
         ).await?;
         let info = edb::remind_submission_info(pool, submission).await?.ok_or(Fallback::AFTER_WRITE)?;
         let users = canvas_db::speedgrader_rows::users_by_ids(pool, &[reviewee]).await?;
         let user = users.first();
-        let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
+        let zone = match ctx.request {
+            Some(request) => crate::time_parse::request_zone(request).await.map_err(Fallback::after_write)?,
+            None => crate::routes::calendar::tz::CalTz::utc(),
+        };
         let data = av::stream_item_yaml(vec![
             ("id".into(), Y::Int(ar.id)),
             ("rubric_assessment_id".into(), ar.rubric_assessment_id.map_or(Y::Nil, Y::Int)),
@@ -232,16 +279,17 @@ impl Review {
             edb::delete_completed_ar_ignores(pool, ar.id, self.reviewer).await?;
         }
         if ar.workflow_state == "assigned" && let Some((notice, plan)) = self.notice {
+            let base = ctx.request.map(notifications::base_url).unwrap_or_else(|| "http://localhost".into());
             let course = info.course_name.as_deref().unwrap_or("");
             let anon = info.anonymous_peer_reviews.unwrap_or(false);
             let rendered = if self.rubric.is_some() {
                 notifications::rubric_assessment_submission_reminder(
-                    &notifications::base_url(&call.ctx), info.course_id, course, info.assignment_id, info.assignment_title.as_deref().unwrap_or(""),
+                    &base, info.course_id, course, info.assignment_id, info.assignment_title.as_deref().unwrap_or(""),
                     reviewee, anon, info.anonymous_id.as_deref(),
                 )
             } else {
                 notifications::peer_review_invitation(
-                    &notifications::base_url(&call.ctx), info.course_id, course, info.assignment_id, reviewee,
+                    &base, info.course_id, course, info.assignment_id, reviewee,
                     user.and_then(|u| u.name.as_deref()).unwrap_or(""), anon, info.anonymous_id.as_deref(),
                 )
             };
@@ -255,7 +303,7 @@ impl Review {
                     // Unlike the email template, the summary always links to
                     // the submission by user id, even for anonymous reviews.
                     let link = format!("{}/courses/{}/assignments/{}/submissions/{reviewee}",
-                        notifications::base_url(&call.ctx), info.course_id, info.assignment_id);
+                        base, info.course_id, info.assignment_id);
                     let name = if anon { "Anonymous User" } else { user.and_then(|u| u.name.as_deref()).unwrap_or("") };
                     let body = format!("\nYou've been invited to peer review {name}. Follow this link to review them: {link}.\n");
                     (Some(link), body)

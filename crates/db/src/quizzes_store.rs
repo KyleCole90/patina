@@ -6096,9 +6096,21 @@ pub async fn destroy_related_submissions(
 }
 
 pub async fn touch_linked_quiz_submission(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.quiz_submissions SET updated_at=$2,
-        quiz_points_possible=(SELECT points_possible FROM public.quizzes WHERE id=quiz_submissions.quiz_id) WHERE id=$1")
-        .bind(id).bind(now).execute(pool).await?;
+    // QuizSubmission belongs_to :submission, touch: true. Saving the
+    // newly linked attempt also fills a missing root account.
+    sqlx::query(
+        "WITH linked AS (
+           UPDATE public.quiz_submissions qs SET updated_at = $2,
+               quiz_points_possible = q.points_possible,
+               root_account_id = COALESCE(qs.root_account_id, q.root_account_id)
+           FROM public.quizzes q WHERE qs.id = $1 AND q.id = qs.quiz_id
+           RETURNING qs.submission_id
+         ) UPDATE public.submissions SET updated_at = $2 WHERE id IN (SELECT submission_id FROM linked)",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
