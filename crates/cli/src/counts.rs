@@ -59,11 +59,12 @@ fn append(
     Ok(())
 }
 
-pub async fn report(pool: &PgPool) -> Result<()> {
+pub async fn report(pool: &PgPool, url: &str, mode: &str) -> Result<()> {
     let (year, month, week, timestamp): (i32, i32, i32, i64) = sqlx::query_as(
         "SELECT extract(year from current_date-1)::int,extract(month from current_date-1)::int,
           extract(week from current_date-1)::int,extract(epoch from (current_date-1+time '23:59'))::bigint*1000")
         .fetch_one(pool).await?;
+    let default_id = canvas_db::settings::get(pool, "default_account_id").await?;
     let shard = canvas_db::shards::default_shard_id(pool).await?;
     let roots: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id,name,external_status FROM accounts WHERE root_account_id=0 AND id<>0
@@ -143,7 +144,105 @@ pub async fn report(pool: &PgPool) -> Result<()> {
             .bind(id)
             .execute(pool)
             .await?;
+            if kind == "counts_progressive_detailed"
+                && mode != "opt_out"
+                && default_id.as_deref() == Some(id.to_string().as_str())
+            {
+                // A failed delivery does not invalidate the saved snapshot.
+                if let Err(err) = submit(pool, url, mode, &name, &values).await {
+                    eprintln!("Statistics delivery failed: {err}");
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+async fn submit(pool: &PgPool, url: &str, mode: &str, name: &str, values: &Value) -> Result<()> {
+    let uuid = match canvas_db::settings::get(pool, "installation_uuid")
+        .await?
+        .filter(|s| !s.is_empty())
+    {
+        Some(value) => value,
+        None => {
+            let id: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
+                .fetch_one(pool)
+                .await?;
+            crate::setup::setting(url, "installation_uuid", &id)?;
+            id
+        }
+    };
+    let env = std::env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
+    let mut form = format!(
+        "collection_type={mode}&installation_uuid={}&report_type=counts_progressive_detailed&data={}&rails_env={}",
+        encode(&uuid),
+        encode(&values.to_string()),
+        encode(&env)
+    );
+    if mode == "opt_in" {
+        let email:String=sqlx::query_scalar(
+            "SELECT p.unique_id FROM account_users a JOIN pseudonyms p ON p.user_id=a.user_id
+             WHERE a.account_id=(SELECT value::bigint FROM settings WHERE name='site_admin_account_id')
+             AND a.workflow_state='active' AND p.workflow_state='active' ORDER BY a.user_id,p.id LIMIT 1")
+            .fetch_one(pool).await?;
+        form.push_str(&format!(
+            "&account_name={}&admin_email={}",
+            encode(name),
+            encode(&email)
+        ));
+    }
+    let endpoint = if env == "test" {
+        let target = std::env::var("CANVAS_STATS_COLLECTION_URL")?;
+        if !target.starts_with("http://127.0.0.1:") || target.contains('@') {
+            return Err("use a local test statistics endpoint".into());
+        }
+        target
+    } else {
+        "https://stats.instructure.com/stats_collection".to_owned()
+    };
+    crate::seed::send("POST", &endpoint, "", None, &form)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refreshes_current_month_and_trims_only_older_periods() {
+        let mut history = json!({"monthly": [{"year": 2025, "month": 12}]});
+        for (month, courses) in [(1, 4), (1, 7), (2, 12)] {
+            append(
+                &mut history,
+                "monthly",
+                json!({"year": 2026, "month": month}),
+                &json!({"courses": courses}),
+                2,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            history["monthly"],
+            json!([
+                {"year": 2026, "month": 1, "institutions": null, "courses": 7},
+                {"year": 2026, "month": 2, "institutions": null, "courses": 12}
+            ])
+        );
+    }
+
+    #[test]
+    fn form_values_cannot_inject_another_field() {
+        assert_eq!(encode("Café + X&name=Y"), "Caf%C3%A9%20%2B%20X%26name%3DY");
+    }
 }

@@ -93,3 +93,10 @@ pub async fn report(pool: &PgPool, path: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn csv_distinguishes_empty_strings_and_escapes_quotes() {
+    assert_eq!(csv(""), "\"\"");
+    assert_eq!(csv("North, \"West\""), "\"North, \"\"West\"\"\"");
+    assert_eq!(csv("a\nb"), "\"a\nb\"");
+}

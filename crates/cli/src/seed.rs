@@ -32,7 +32,13 @@ pub(crate) fn quoted(value: &str) -> String {
         .replace('\t', "\\t")
 }
 
-fn send(method: &str, url: &str, header: &str, token: Option<&str>, body: &str) -> Result<()> {
+pub(crate) fn send(
+    method: &str,
+    url: &str,
+    header: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Result<()> {
     let mut config = format!("data-raw = \"{}\"\n", quoted(body));
     if let Some(token) = token {
         if token.contains(['\r', '\n']) {

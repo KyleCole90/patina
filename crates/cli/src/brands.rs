@@ -285,3 +285,9 @@ pub async fn generate(pool: &PgPool, all: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shade_expands_short_hex_and_preserves_alpha() {
+    assert_eq!(shade("#0008", 10), "#19191988");
+    assert_eq!(shade("#FFFFFF", -10), "#E6E6E6");
+}

@@ -87,7 +87,9 @@ same database URL to the console. Redis uses `CANVAS_REDIS_HOST`,
   is for a migrated test DB with no administrator credentials. Use
   `db:initial_setup` for the migration and seed together. This requires
   `canvas-migrate` on PATH or a path in `CANVAS_MIGRATE`.
-* Set `CANVAS_LMS_ACCOUNT_NAME` for `db:configure_account_name` outside test.
+* Set `CANVAS_LMS_ACCOUNT_NAME` for `db:configure_account_name` and
+  `CANVAS_LMS_STATS_COLLECTION` for `db:configure_statistics_collection`
+  outside test. The latter refreshes account counts and historical series.
 * `db:set_ignored_columns[accounts,first+second]`,
   `db:get_ignored_columns[accounts]` and
   `db:clear_ignored_columns[accounts]` use the configured Consul service.
@@ -99,3 +101,7 @@ same database URL to the console. Redis uses `CANVAS_REDIS_HOST`,
 * **Destructive** `db:nuke` marks attachments deleted and cleans up
   related records before failing on PostgreSQL. The legacy SQLite
   reset is unavailable. Do not run this command on a live database.
+
+For `i18n:export`, use the desired working tree and a previous YAML file
+or Git revision. An empty base exports all strings. The CLI leaves the
+output in en.yml. Publishing and changing branches are manual.

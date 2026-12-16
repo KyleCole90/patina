@@ -153,6 +153,7 @@ fn run(task: &str) -> Result<()> {
         "db:initial_setup"
         | "db:nuke"
         | "db:configure_account_name"
+        | "db:configure_statistics_collection"
         | "db:load_initial_data"
         | "db:load_environment"
         | "db:reset_encryption_key_hash"
@@ -179,6 +180,7 @@ fn run(task: &str) -> Result<()> {
         "lint:render_json" => maintenance::lint(),
         "remove_schema_signature" | "remove_schema_sig" => maintenance::remove_signature(),
         "i18n:i18n_environment" => translations::ruby("environment"),
+        "i18n:export" => translations::export(),
         "i18n:check_rb" => translations::ruby("check"),
         "i18n:check" => translations::check(),
         "i18n:extract" | "i18n:generate" => translations::ruby("extract"),

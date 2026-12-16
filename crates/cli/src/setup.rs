@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn setting(url: &str, name: &str, value: &str) -> Result<()> {
+pub(crate) fn setting(url: &str, name: &str, value: &str) -> Result<()> {
     let line = format!("setting set {name} {}", serde_json::to_string(value)?);
     let status =
         Command::new(env::var_os("CANVAS_CONSOLE").unwrap_or_else(|| "canvas-console".into()))
@@ -209,17 +209,17 @@ pub async fn run(pool: &PgPool, url: &str, task: &str) -> Result<()> {
             return Err("Set CANVAS_LMS_ACCOUNT_NAME".into());
         }
     }
-    if initial {
+    if initial || task == "db:configure_statistics_collection" {
         let value = env::var("CANVAS_LMS_STATS_COLLECTION").unwrap_or_default();
         if value.is_empty() && !test {
             return Err("Set CANVAS_LMS_STATS_COLLECTION to opt_in, anonymized or opt_out".into());
         }
-        setting(
-            url,
-            "usage_statistics_collection",
-            if value.is_empty() { "opt_out" } else { &value },
-        )?;
-        crate::counts::report(pool).await?;
+        let mode = if value.is_empty() { "opt_out" } else { &value };
+        if !matches!(mode, "opt_in" | "opt_out" | "anonymized") {
+            return Err("invalid usage statistics mode".into());
+        }
+        setting(url, "usage_statistics_collection", mode)?;
+        crate::counts::report(pool, url, mode).await?;
     }
     let task = if initial { "db:generate_data" } else { task };
     if matches!(task, "db:configure_default_settings" | "db:generate_data") {

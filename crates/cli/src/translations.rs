@@ -255,6 +255,8 @@ end
 I18n.load_path += Dir["gems/*/config/locales/en.yml", "gems/plugins/*/config/locales/en.yml",
                       "config/locales/en.yml", "config/locales/locales.yml", "config/locales/community.csv"]
 def I18nliner.manual_translations
+  # Exports contain only the strings extracted from the two source trees.
+  return {} if ARGV.first == "export"
   I18n.available_locales
   I18n.backend.send(:translations)[:en]
 end
@@ -274,7 +276,7 @@ File.write(output, {"en" => data}.to_yaml(line_width: -1))
 
 pub fn ruby(mode: &str) -> Result<()> {
     let output = std::env::current_dir()?.join("config/locales/generated/en.yml");
-    if mode == "extract" {
+    if matches!(mode, "extract" | "export") {
         fs::create_dir_all(output.parent().unwrap())?;
     }
     let status = std::process::Command::new("bundle")
@@ -285,7 +287,7 @@ pub fn ruby(mode: &str) -> Result<()> {
     if !status.success() {
         return Err("Ruby translation check failed".into());
     }
-    if mode == "extract" {
+    if matches!(mode, "extract" | "export") {
         println!("Wrote new {}\n", output.display());
     }
     Ok(())
@@ -301,5 +303,103 @@ pub fn check() -> Result<()> {
     if !status.success() {
         return Err("JS translation check failed".into());
     }
+    Ok(())
+}
+
+fn prompt(message: &str) -> Result<String> {
+    use std::io::Write;
+    println!("{message}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        return Err("missing export input".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+// Reading the previous base directly avoids checking out another revision
+// over the operator's work. Extract from the active source tree only.
+pub fn export() -> Result<()> {
+    use std::process::Command;
+    let previous = loop {
+        let path = prompt("Enter path or hash of previous export base (omit to export all):")?;
+        if path.is_empty() {
+            break Vec::new();
+        }
+        if path.len() >= 7 && path.bytes().all(|b| b.is_ascii_hexdigit()) {
+            println!("Fetching previous export...");
+            let output = Command::new("git")
+                .args(["show", &format!("{path}:config/locales/generated/en.yml")])
+                .output()?;
+            if output.status.success() {
+                break output.stdout;
+            }
+            eprintln!("Commit contains no en.yml file");
+        } else {
+            println!("Loading previous export...");
+            if let Ok(text) = fs::read(path) {
+                break text;
+            }
+            eprintln!("Invalid path");
+        }
+    };
+    let branch = prompt("Enter local branch containing current en translations (default master):")?;
+    if !branch.is_empty() {
+        let active = Command::new("git")
+            .args(["branch", "--show-current"])
+            .output()?;
+        if !active.status.success() || String::from_utf8(active.stdout)?.trim() != branch {
+            return Err("Run export from the requested branch".into());
+        }
+    }
+    println!("Extracting current en translations...");
+    ruby("export")?;
+    println!(
+        "Exporting {} en translations...",
+        if previous.is_empty() {
+            "all"
+        } else {
+            "new/changed"
+        }
+    );
+    use std::io::Write;
+    let mut child = Command::new("bundle")
+        .args([
+            "exec",
+            "ruby",
+            "-e",
+            r#"
+require "active_support/all"
+require "i18n_tasks"
+Hash.include I18nTasks::HashExtensions
+base = STDIN.read
+old = base.empty? ? {} : YAML.safe_load(base).flatten_keys
+current = YAML.safe_load_file("config/locales/generated/en.yml").flatten_keys
+current.delete_if { |k, v| old[k] == v } unless base.empty?
+File.write("en.yml", current.expand_keys.to_yaml(line_width: -1))
+"#,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let sent = child.stdin.take().unwrap().write_all(&previous);
+    let status = child.wait()?;
+    sent?;
+    if !status.success() {
+        return Err("translation export failed".into());
+    }
+    loop {
+        match prompt("Commit and push current translations? (Y/N)")?
+            .to_lowercase()
+            .chars()
+            .next()
+        {
+            Some('n') => break,
+            Some('y') => {
+                return Err("Exported en.yml. This CLI does not publish Git changes.".into());
+            }
+            _ => {}
+        }
+    }
+    println!("Exported en.yml, dumped current translations (not committed)");
     Ok(())
 }
