@@ -5,14 +5,14 @@ use crate::time_parse::WideTime;
 use std::collections::{HashMap, HashSet};
 use canvas_core::yaml::{self, Value as YamlValue};
 use canvas_db::quizzes_store as qdb;
-use canvas_db::quizzes_store::{GradingPeriodRow, QuizAssignmentMeta, QuizOverrideRow, QuizRow, QuizSubmissionRow};
+use canvas_db::quizzes_store::{QuizAssignmentMeta, QuizOverrideRow, QuizRow, QuizSubmissionRow};
 use canvas_db::serializer_rows::Course;
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::locked_for::{LockInfo, insert_lock_fields};
-use chrono::{NaiveDateTime, Timelike};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Number, Value, json};
 
 use super::super::courses::Perm;
@@ -571,41 +571,9 @@ impl QuizRights {
     }
 }
 
-pub fn trunc_seconds(dt: NaiveDateTime) -> NaiveDateTime {
-    dt.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(dt)
-}
-
-pub fn grading_period_is_closed(gp: &GradingPeriodRow, now: NaiveDateTime) -> bool {
-    let close = gp.close_date.unwrap_or(gp.end_date);
-    now > close
-}
-
-pub fn grading_period_in_date_range(gp: &GradingPeriodRow, date: impl Into<WideTime>) -> bool {
-    let date = date.into();
-    let d = date.with_clock(trunc_seconds(date.representative));
-    WideTime::from(trunc_seconds(gp.start_date)) < d && d <= trunc_seconds(gp.end_date).into()
-}
-
-/// Exact port of `GradingPeriodHelper.date_in_closed_grading_period?(date, periods)`.
-pub fn date_in_closed_grading_period(
-    date: Option<impl Into<WideTime>>,
-    periods: &[GradingPeriodRow],
-    now: NaiveDateTime,
-) -> bool {
-    if periods.is_empty() {
-        return false;
-    }
-    match date {
-        None => periods
-            .iter()
-            .max_by_key(|p| p.end_date)
-            .is_some_and(|p| grading_period_is_closed(p, now)),
-        Some(d) => {
-            let d = d.into();
-            periods.iter().any(|p| grading_period_in_date_range(p, d) && grading_period_is_closed(p, now))
-        }
-    }
-}
+pub use canvas_serializers::assignment::{
+    date_in_closed_grading_period, grading_period_in_date_range, grading_period_is_closed, trunc_seconds,
+};
 
 /// `Quizzes::Quiz#due_for_any_student_in_closed_grading_period?`.
 pub async fn due_for_any_student_in_closed_grading_period(

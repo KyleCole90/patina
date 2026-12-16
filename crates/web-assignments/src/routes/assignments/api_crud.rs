@@ -187,6 +187,13 @@ async fn show_action(
         ..AssignmentNeed::default()
     };
     let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let webhook_info = if has_str(&includes, "webhook_info") {
+        let info = canvas_db::turnitin_rows::webhook_info(pool, asg_id, course.id, course.account_id).await?;
+        Some(info.as_ref().map(crate::api::raised::yaml_json_utc).transpose()?.unwrap_or(Value::Null))
+    } else {
+        None
+    };
+    rows.defer_submissions = include_submission;
     crate::user_content::prerender_assignments(&call, &mut rows, me).await;
     if let Some(d) = rows.discussion_rows.as_deref_mut() {
         crate::user_content::prerender_discussions(&call, d, me).await;
@@ -202,7 +209,7 @@ async fn show_action(
     let in_module = store::assignment_in_any_context_module(pool, asg_id).await?;
 
     let outcome = perm
-        .ask(|p| {
+        .project(&call, &mut rows, me, |p, rows| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let a_fact = p
                 .facts
@@ -216,19 +223,13 @@ async fn show_action(
             let v = view(&call, p, &rows.base);
             let av = AssignmentView {
                 view: &v,
-                rows: &rows,
+                rows,
                 encryption_key: &enc_key,
                 jwt_key,
             };
             let a_row = &rows.assignments[&asg_id];
             if !av.assignment_visible_to_viewer_with_observed(a_row, me) {
                 return Ok(Err(()));
-            }
-
-            if result_type_quiz
-                && p.feature_enabled(AccountId(course.root_account_id), "newquizzes_on_quiz_page")
-            {
-                return Err(Unported("assignments_api show quiz_json"));
             }
 
             // `context_module_action(:read)` updates `context_module_progressions` for non-admin
@@ -242,6 +243,11 @@ async fn show_action(
                 false
             };
 
+            if result_type_quiz
+                && p.feature_enabled(AccountId(course.root_account_id), "newquizzes_on_quiz_page")
+            {
+                return Ok(Ok((None, should_read_action)));
+            }
             let can = |r: &str| p.grants(c, me.map(UserId), r);
             let gran = can("manage_assignments_add")
                 || can("manage_assignments_edit")
@@ -271,7 +277,7 @@ async fn show_action(
                 include_score_statistics: has_str(&includes, "score_statistics"),
                 include_overrides,
                 include_can_submit,
-                include_webhook_info: has_str(&includes, "webhook_info"),
+                webhook_info: webhook_info.as_ref(),
                 include_ab_guid: has_str(&includes, "ab_guid"),
                 include_checkpoints: has_str(&includes, "checkpoints"),
                 include_peer_review: has_str(&includes, "peer_review"),
@@ -279,9 +285,9 @@ async fn show_action(
                 submission_includes: &includes,
                 ..AssignmentArgs::default()
             })?;
-            Ok(Ok((Value::Object(aj), should_read_action)))
+            Ok(Ok((Some(Value::Object(aj)), should_read_action)))
         })
-        .await??;
+        .await?;
 
     match outcome {
         Ok((body, should_read_action)) => {
@@ -314,6 +320,17 @@ async fn show_action(
                     .await;
                 }
             }
+            let Some(mut body) = body else {
+                return match crate::routes::quizzes::new_quiz_json_by_id(&call, course.id, asg_id).await? {
+                    Some(quiz) => Ok(call.json(quiz)),
+                    None => Ok(call.error(ApiError::NotFound)),
+                };
+            };
+            if include_submission {
+                let subs_by_asg = HashMap::from([(asg_id, sub_ids)]);
+                super::splice_full_submissions(&call, me, course.id, std::slice::from_mut(&mut body), &subs_by_asg, &includes, &[]).await?;
+            }
+            super::refresh_legacy_statistics(&call, course.id, course.root_account_id, &rows, std::slice::from_ref(&body)).await?;
             Ok(call.json(body))
         }
         Err(()) => Ok(unauthorized(&call)),

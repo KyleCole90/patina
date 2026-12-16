@@ -531,6 +531,7 @@ pub struct Quiz {
     pub workflow_state: String,
     pub lock_at: Option<NaiveDateTime>,
     pub unlock_at: Option<NaiveDateTime>,
+    pub manually_unlocked_user_ids: Vec<i64>,
     pub could_be_locked: bool,
 }
 
@@ -543,8 +544,11 @@ pub async fn quizzes_for_assignments(
     }
     sqlx::query_as(
         "SELECT id, assignment_id, quiz_type, anonymous_submissions, workflow_state,
-                lock_at, unlock_at, could_be_locked
-         FROM public.quizzes
+                lock_at, unlock_at, could_be_locked,
+                ARRAY(SELECT qs.user_id FROM public.quiz_submissions qs
+                      WHERE qs.quiz_id = q.id AND qs.manually_unlocked AND qs.user_id IS NOT NULL)
+                    AS manually_unlocked_user_ids
+         FROM public.quizzes q
          WHERE assignment_id = ANY($1)
          ORDER BY id",
     )

@@ -290,15 +290,7 @@ impl AssignmentView<'_> {
         if a.vericite_enabled || self.rows.assignments_with_tool_lookups.contains(&a.id) {
             return Err(Unported(WHY));
         }
-        if !std::ptr::eq(cur, s)
-            && !(self.view.course_can(a.context_id, "manage_grades")
-                || self.view.course_can(a.context_id, "view_all_grades"))
-        {
-            // the grant is evaluated on the version model's own grading state
-            return Err(Unported("submission_history turnitin_data"));
-        }
-        let fact = self.view.p.facts.coursework.submissions.get(&s.id).ok_or(Unported(WHY))?;
-        if !self.view.p.grants(fact, self.view.viewer.map(UserId), "view_turnitin_report") {
+        if !self.can_view_report(s, "view_turnitin_report")? {
             return Ok(None);
         }
         // `view_report_url("turnitin", asset_key)`
@@ -332,8 +324,28 @@ impl AssignmentView<'_> {
         Ok(Some(Value::Object(out)))
     }
 
+    /// A history entry shares the current originality data but its own
+    /// posting and grading state governs report visibility.
+    fn can_view_report(&self, s: &adb::Submission, right: &'static str) -> Result<bool, Unported> {
+        let fact = self.view.p.facts.coursework.submissions.get(&s.id)
+            .ok_or(Unported("submission report policy row"))?;
+        let version = canvas_policy::coursework_facts::Submission {
+            workflow_state: s.workflow_state.clone(),
+            submission_type: s.submission_type.clone(),
+            score: s.score,
+            submitted_at: s.submitted_at,
+            graded_at: s.graded_at,
+            posted_at: s.posted_at,
+            excused: s.excused.unwrap_or(false),
+            grade_matches_current_submission: s.grade_matches_current_submission,
+            grader_id: s.grader_id.map(UserId),
+            grading_period_id: s.grading_period_id,
+            ..fact.clone()
+        };
+        Ok(self.view.p.grants(&version, self.view.viewer.map(UserId), right))
+    }
+
     /// `vericite_data` for a VeriCite submission: present when the assignment has VeriCite on.
-    /// The viewer check (`can_view_plagiarism_report("vericite")`) is ported for course graders.
     fn vericite_data(
         &self,
         s: &adb::Submission,
@@ -349,8 +361,8 @@ impl AssignmentView<'_> {
         if !a.vericite_enabled || td.vericite.is_empty() {
             return Ok(None);
         }
-        if !(self.view.course_can(a.context_id, "manage_grades") || self.view.course_can(a.context_id, "view_all_grades")) {
-            return Err(Unported("submission vericite_data"));
+        if !self.can_view_report(s, "view_vericite_report")? {
+            return Ok(None);
         }
         let m: Map<String, Value> = td
             .vericite
@@ -473,7 +485,7 @@ impl AssignmentView<'_> {
             if !b.trim().is_empty() {
                 let rewritten = match crate::pre_rendered(
                     &self.rows.base.user_content,
-                    &format!("submission_{}", s.id),
+                    &format!("submission_{}_attempt_{:?}", s.id, s.attempt),
                     Some(&b),
                 ) {
                     Some(r) => r?,
@@ -757,7 +769,13 @@ impl AssignmentView<'_> {
                 };
                 Ok(Some(format!("{}%", round_if_whole(pct))))
             }
-            "letter_grade" | "gpa_scale" => Err(Unported("entered_grade score_to_grade with grading standard")),
+            "letter_grade" | "gpa_scale" => {
+                let standard = a.grading_standard_id
+                    .and_then(|id| self.rows.base.grading_standards.get(&id))
+                    .or_else(|| self.view.course_default_grading_standard(a.context_id));
+                let score = a.points_possible.filter(|pp| *pp > 0.0).map_or(es, |pp| es / pp * 100.0);
+                crate::View::grade_on_standard(standard, score).map(Some)
+            }
             _ => Ok(Some(round_if_whole(es))),
         }
     }

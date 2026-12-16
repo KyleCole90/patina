@@ -229,7 +229,7 @@ fn visible_overrides_for_user<'a>(
             && e.associated_user_id.is_some()
     });
     if is_observer {
-        return Err(Unported("overrides_for_assignment_and_user observer"));
+        return Ok(av.overrides_for_user(a, user_id, &all_ovs));
     }
 
     let mut out: Vec<&adb::AssignmentOverride> = Vec::new();

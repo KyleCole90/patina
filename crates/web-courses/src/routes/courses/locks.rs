@@ -7,7 +7,8 @@ use canvas_serializers::locked_for::LockInfo;
 use serde_json::Value;
 
 use crate::api::{Call, Fallback};
-use crate::routes::submissions::{SubPerm, sub_encryption_key, sub_jwt_key};
+use crate::routes::assignments::CwPerm;
+use crate::routes::submissions::{sub_encryption_key, sub_jwt_key};
 
 /// `locked_for?`'s answer: `false` or the lock hash.
 pub(super) fn lock_value(info: Option<LockInfo>) -> Value {
@@ -40,15 +41,15 @@ pub(super) async fn assignment_locks(
         viewer: me,
         ..AssignmentNeed::default()
     };
-    let arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let mut arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
     let (gs, cw) = arows.policy_scopes(me, domain_root);
-    let mut sperm = SubPerm::load(call, &gs, &cw, None).await?;
+    let mut perm = CwPerm::load(call, &gs, &cw).await?;
     let ek = sub_encryption_key(call)?.to_string();
     let jk = sub_jwt_key()?;
-    let evaluated = sperm
-        .ask(|p| {
+    let evaluated = perm
+        .project(call, &mut arows, me, |p, arows| {
             let v = super::view(call, p, &arows.base);
-            let av = AssignmentView { view: &v, rows: &arows, encryption_key: &ek, jwt_key: jk };
+            let av = AssignmentView { view: &v, rows: arows, encryption_key: &ek, jwt_key: jk };
             ids.iter()
                 .map(|id| {
                     let a = arows.assignments.get(id).ok_or(canvas_serializers::Unported("courses#locks assignment row"))?;
@@ -58,7 +59,7 @@ pub(super) async fn assignment_locks(
                 })
                 .collect::<Result<Vec<_>, canvas_serializers::Unported>>()
         })
-        .await??;
+        .await?;
     // `assignment_for_user.touch_on_unlock_if_necessary`: a job for an
     // unlock inside the hour, whether or not the assignment is locked
     for (&id, (_, u)) in ids.iter().zip(&evaluated) {

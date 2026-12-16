@@ -1203,13 +1203,61 @@ pub fn submission_history<'a>(
     Ok(selected)
 }
 
+/// BasicLTI::QuizzesNextVersionedSubmission#grade_history. Launch URLs
+/// identify attempts, including regrades with the same URL.
+fn quizzes_next_history(versions: &[sdb::SubmissionVersionRow], hide_scores: bool) -> Result<Value, Unported> {
+    const FIELDS: &[&str] = &[
+        "id", "grade", "score", "submitted_at", "assignment_id", "user_id", "submission_type",
+        "workflow_state", "updated_at", "grade_matches_current_submission", "graded_at",
+        "turnitin_data", "excused", "points_deducted", "grading_period_id", "late", "missing", "url",
+    ];
+    let mut attempts: Vec<Map<String, Value>> = Vec::new();
+    let mut by_url = HashMap::<String, usize>::new();
+    for version in versions {
+        let Some(raw) = version.yaml.as_deref() else { continue };
+        let value = adb::parse_yaml(raw).map_err(|_| Unported("submission_history version yaml"))?;
+        let Value::Object(mut attrs) = value.as_json_utc().map_err(|_| Unported("submission_history version yaml"))?
+            else { return Err(Unported("submission_history version yaml")) };
+        let Some(url) = attrs.get("url").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { continue };
+        let index = *by_url.entry(url.to_owned()).or_insert(attempts.len());
+        attrs.retain(|k, _| FIELDS.contains(&k.as_str()));
+        if index == attempts.len() {
+            attempts.push(attrs);
+        } else {
+            // The first version supplies the submission time, the latest supplies the grade.
+            let first = &mut attempts[index];
+            attrs.insert("submitted_at".into(), first.remove("submitted_at").unwrap_or(Value::Null));
+            *first = attrs;
+        }
+    }
+    // Ruby's greedy /\?.*=(\d+)&/ captures the last such parameter.
+    attempts.sort_by_key(|a| a["url"].as_str().and_then(|url| url.split_once('?'))
+        .and_then(|(_, q)| q.rsplit_once('&'))
+        .and_then(|(prefix, _)| prefix.rsplit('&').find_map(|param| {
+            let digits = param.rsplit_once('=')?.1;
+            digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse::<u64>().ok()).flatten()
+        })).unwrap_or(0));
+    let mut history = Vec::new();
+    for mut attempt in attempts {
+        if attempt.get("score").is_none_or(Value::is_null)
+            && attempt.get("workflow_state").and_then(Value::as_str) != Some("graded") {
+            continue;
+        }
+        if hide_scores {
+            for key in ["grade", "score", "points_deducted"] {
+                attempt.insert(key.into(), Value::Null);
+            }
+        }
+        history.push(Value::Object(attempt));
+    }
+    Ok(Value::Array(history))
+}
+
 pub fn full_submission_json(
     av: &AssignmentView<'_>,
     extras: &SubmissionExtrasRows,
     args: &SubmissionArgs<'_>,
 ) -> Result<(Map<String, Value>, bool), Unported> {
-    // Still unported includes:
-
     let s = av.submission_row(args.submission);
     let a = av.assignment_row(args.assignment);
     let course_id = a.context_id;
@@ -1310,24 +1358,21 @@ pub fn full_submission_json(
         } else if s.quiz_submission_id.is_some() && !extras.quiz_history_loaded {
             return Err(Unported("submission_json quiz submission_history"));
         } else {
-        let root_id = AccountId(av.course_root_account_id(course_id));
-        if av.assignment_is_quiz_lti(a)
-            && av.view.p.feature_enabled(root_id, "quizzes_next_submission_history")
-        {
-            return Err(Unported("submission_json quizzes_next submission_history"));
-        }
-        let versions = extras
-            .versions_by_submission
-            .get(&s.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let selected = submission_history(s, versions)?;
-        let mut history_json = Vec::with_capacity(selected.len());
-        for (ver, version) in &selected {
-            let hj = full_submission_attempt_json(av, extras, ver, a, args, true, version.and_then(|v| v.number))?;
-            history_json.push(Value::Object(hj));
-        }
-        hash.insert("submission_history".into(), Value::Array(history_json));
+            let root_id = AccountId(av.course_root_account_id(course_id));
+            let versions = extras.versions_by_submission.get(&s.id).map(Vec::as_slice).unwrap_or_default();
+            let history = if av.assignment_is_quiz_lti(a)
+                && av.view.p.feature_enabled(root_id, "quizzes_next_submission_history")
+            {
+                quizzes_next_history(versions, !av.submission_user_can_read_grade(s, a))?
+            } else {
+                let mut attempts = Vec::new();
+                for (ver, version) in submission_history(s, versions)? {
+                    let hj = full_submission_attempt_json(av, extras, &ver, a, args, true, version.and_then(|v| v.number))?;
+                    attempts.push(Value::Object(hj));
+                }
+                Value::Array(attempts)
+            };
+            hash.insert("submission_history".into(), history);
         }
     }
 

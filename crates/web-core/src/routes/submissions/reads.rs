@@ -301,6 +301,19 @@ pub async fn render_submissions_for_viewer(
         super::checkpoints::finish(&mut rows, cp);
     }
 
+    crate::user_content::prerender_submissions(call, &mut rows, viewer).await;
+    if has_str(includes, "assignment") {
+        crate::user_content::prerender_assignments(call, &mut rows, viewer).await;
+    }
+    for (id, versions) in &extras.versions_by_submission {
+        let Some(sub) = rows.submissions.get(id) else { continue };
+        for (attempt, _) in canvas_serializers::submissions_ext::submission_history(sub, versions)? {
+            if attempt.body != sub.body || attempt.attempt != sub.attempt {
+                crate::user_content::prerender_attempt(call, &mut rows.base, viewer, course_id, &attempt).await;
+            }
+        }
+    }
+
     // `course_json(..., ["html_url"])` names the course on `HostUrl.context_host`
     let scheme = call.origin.split_once("://").map_or("http", |(s, _)| s);
     rows.base.context_origin = crate::routes::modules::default_host(&call.ctx).map(|h| format!("{scheme}://{h}"));

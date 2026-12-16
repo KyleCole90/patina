@@ -253,7 +253,7 @@ impl Policy<'_> {
                         let gated = tag.has_prerequisites
                             || (tag.require_sequential_progress && tag.has_completion_requirements);
                         let resolved = self.facts.files.gated_tag_locks.get(&tag.tag_id).copied();
-                        let complex = gated && resolved.is_none();
+                        let complex = !unpublished && gated && resolved.is_none();
                         let locked = if course_admin {
                             false
                         } else if unpublished || future_unlock {
@@ -277,6 +277,12 @@ impl Policy<'_> {
                                 unlock_at: tag.module_unlock_at,
                                 complex,
                             });
+                        } else if complex {
+                            // A later prerequisite can still open the file. Keep
+                            // the first module for the eventual lock explanation.
+                            if let Some(AttachmentLock::ContextModule { complex, .. }) = &mut first_lock {
+                                *complex = true;
+                            }
                         }
                     }
                     if all_locked {

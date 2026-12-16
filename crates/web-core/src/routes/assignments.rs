@@ -141,6 +141,50 @@ impl<'a> CwPerm<'a> {
         })
     }
 
+    /// Progression lookups may insert rows. Defer them until the serializer
+    /// actually reaches a visible, gated assignment, as locked_for? does.
+    pub async fn project<T>(
+        &mut self,
+        call: &Call,
+        rows: &mut canvas_serializers::assignment::AssignmentRows,
+        viewer: Option<i64>,
+        mut render: impl FnMut(&Policy, &canvas_serializers::assignment::AssignmentRows)
+            -> Result<T, canvas_serializers::Unported>,
+    ) -> Result<T, Fallback> {
+        use crate::routes::modules::progression::{GATED_LOCK, assignment_gated_locks};
+        loop {
+            let result = self.ask(|p| render(p, rows)).await?;
+            if matches!(result, Err(canvas_serializers::Unported(crate::routes::files::MODULE_GATED_ATTACHMENT))) {
+                let Some(id) = rows.discussion_rows.as_deref_mut()
+                    .and_then(|d| d.attachments.pending_module_lock.take()) else {
+                    return Ok(result?);
+                };
+                let locks = crate::routes::files::module_gate_locks(&call.ctx, &self.facts, id, viewer).await?;
+                let loaded = &mut self.facts.files.gated_tag_locks;
+                let before = loaded.len();
+                loaded.extend(locks);
+                if loaded.len() == before {
+                    return Ok(result?);
+                }
+                continue;
+            }
+            if !matches!(result, Err(canvas_serializers::Unported(GATED_LOCK))) {
+                return Ok(result?);
+            }
+            let (Some(uid), Some(id)) = (viewer, rows.pending_module_lock.take()) else {
+                return Ok(result?);
+            };
+            let course = rows.assignments[&id].context_id;
+            let locks = assignment_gated_locks(&call.ctx, course, uid, rows, id).await?;
+            let loaded = rows.module_tag_locks.get_or_insert_with(Default::default);
+            let before = loaded.len();
+            loaded.extend(locks);
+            if loaded.len() == before {
+                return Ok(result?);
+            }
+        }
+    }
+
     pub async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
         let (facts, now, zone) = (&self.facts, self.now, &self.zone);
         Ok(self

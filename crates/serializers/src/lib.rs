@@ -119,6 +119,9 @@ pub struct Rows {
     /// `course_json`'s `tabs` (`tabs_available_json`) per course, when the
     /// caller computed them; a missing course stays Unported.
     pub course_tabs: HashMap<i64, Value>,
+    /// Course image and banner attachment URLs, resolved in the request's domain.
+    pub course_attributes: HashMap<i64, Map<String, Value>>,
+    pub course_images: HashMap<(i64, &'static str), Option<String>>,
     /// `course_json`'s `needs_grading_count` per course, when the caller
     /// computed it (`None` in the map: not a participating instructor).
     pub course_needs_grading: Option<HashMap<i64, Option<i64>>>,
@@ -544,7 +547,14 @@ impl View<'_> {
         let Some(score) = score else {
             return Ok(Value::Null);
         };
-        let grade = match self.course_default_grading_standard(course_id) {
+        Ok(Value::String(Self::grade_on_standard(self.course_default_grading_standard(course_id), score)?))
+    }
+
+    pub(crate) fn grade_on_standard(
+        standard: Option<&canvas_db::grading_config_rows::Standard>,
+        score: f64,
+    ) -> Result<String, Unported> {
+        let grade = match standard {
             Some(std) => {
                 let data = canvas_db::grading_config_rows::parse_standard_data(
                     std.data.as_deref(),
@@ -567,7 +577,7 @@ impl View<'_> {
             }
         };
         match grade {
-            Some(g) => Ok(Value::String(g)),
+            Some(g) => Ok(g),
             None => Err(Unported("score_to_grade empty grading standard")),
         }
     }

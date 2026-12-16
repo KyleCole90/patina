@@ -203,9 +203,15 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
         include_peer_review: include_assignments && has_str(&includes, "peer_review"),
         ..AssignmentNeed::default()
     };
-    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    rows.defer_submissions = include_submission;
+    crate::user_content::prerender_assignments(&call, &mut rows, me).await;
+    if let Some(d) = rows.discussion_rows.as_deref_mut() {
+        crate::user_content::prerender_discussions(&call, d, me).await;
+    }
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
-    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let files = rows.discussion_files_scope(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load_with_files(&call, &gscope, &cw_scope, files).await?;
     let enc_key = encryption_key(&call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
     let stringify_ids = call.enc.string_ids;
@@ -213,12 +219,12 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
     // Note: in Rails `AssignmentGroupsApiController#show`, `override_dates:` (not
     // `override_assignment_dates:`) is passed to `assignment_group_json`, so
     // `opts[:override_assignment_dates]` always defaults to `true`.
-    let body = perm
-        .ask(|p| {
+    let mut body = perm
+        .project(&call, &mut rows, me, |p, rows| {
             let v = view(&call, p, &rows.base);
             let av = AssignmentView {
                 view: &v,
-                rows: &rows,
+                rows,
                 encryption_key: &enc_key,
                 jwt_key,
             };
@@ -259,8 +265,12 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
             })?;
             Ok::<Value, Unported>(Value::Object(gj))
         })
-        .await??;
+        .await?;
 
+    if include_submission {
+        super::splice_full_submissions(&call, me, course.id, std::slice::from_mut(&mut body), &subs_by_asg, &includes, &[]).await?;
+    }
+    super::refresh_legacy_statistics(&call, course.id, course.root_account_id, &rows, std::slice::from_ref(&body)).await?;
     Ok(call.json(body))
 }
 

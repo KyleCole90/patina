@@ -13,7 +13,9 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::files_facts::FilesScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::NaiveDateTime;
+use canvas_db::civil_date::WideTime;
+use canvas_db::quizzes_store::GradingPeriodRow;
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use crate::avatar::{b64url_nopad, hmac_sha1_hex, hmac_sha256_bytes};
@@ -21,6 +23,42 @@ use crate::discussion::{DiscussionNeed, DiscussionRows, DiscussionView, TopicArg
 use crate::locked_for::{ContextModuleLock, LockInfo, locked_json};
 use crate::submission::{SubmissionArgs, assignment_expects_submission, assignment_new_quizzes_anonymous_participants};
 use crate::{Json, Need, Rows, Unported, View, opt, time};
+
+pub fn trunc_seconds(dt: NaiveDateTime) -> NaiveDateTime {
+    dt.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(dt)
+}
+
+pub fn grading_period_is_closed(gp: &GradingPeriodRow, now: NaiveDateTime) -> bool {
+    let close = gp.close_date.unwrap_or(gp.end_date);
+    now > close
+}
+
+pub fn grading_period_in_date_range(gp: &GradingPeriodRow, date: impl Into<WideTime>) -> bool {
+    let date = date.into();
+    let d = date.with_clock(trunc_seconds(date.representative));
+    WideTime::from(trunc_seconds(gp.start_date)) < d && d <= trunc_seconds(gp.end_date).into()
+}
+
+/// Exact port of `GradingPeriodHelper.date_in_closed_grading_period?(date, periods)`.
+pub fn date_in_closed_grading_period(
+    date: Option<impl Into<WideTime>>,
+    periods: &[GradingPeriodRow],
+    now: NaiveDateTime,
+) -> bool {
+    if periods.is_empty() {
+        return false;
+    }
+    match date {
+        None => periods
+            .iter()
+            .max_by_key(|p| p.end_date)
+            .is_some_and(|p| grading_period_is_closed(p, now)),
+        Some(d) => {
+            let d = d.into();
+            periods.iter().any(|p| grading_period_in_date_range(p, d) && grading_period_is_closed(p, now))
+        }
+    }
+}
 
 const ALL_DATES_LIMIT: usize = 25;
 
@@ -87,6 +125,12 @@ pub struct AssignmentRows {
     /// Module tag id -> locked, for tags gated by prerequisites or sequential progress
     /// (computed by the caller from progressions); `None` keeps that case unported.
     pub module_tag_locks: Option<HashMap<i64, bool>>,
+    /// A projection can discover a prerequisite only after checking visibility,
+    /// viewer permissions and date overrides. Resolve just that assignment.
+    pub pending_module_lock: std::sync::OnceLock<i64>,
+    /// The controller batches full submission_json only for visible assignments
+    /// (read_state can write). Keep the array/scalar shape and grade statistics.
+    pub defer_submissions: bool,
     pub score_statistics: HashMap<i64, adb::ScoreStatistic>,
     pub post_policies: Vec<adb::PostPolicy>,
     pub groups: HashMap<i64, adb::GroupRow>,
@@ -95,6 +139,9 @@ pub struct AssignmentRows {
     pub counts: HashMap<i64, adb::AssignmentCounts>,
     pub course_extras: HashMap<i64, adb::CourseExtras>,
     pub active_section_counts: HashMap<i64, i64>,
+    pub freezer_attributes: Vec<&'static str>,
+    pub rubric_guids: HashMap<i64, Vec<String>>,
+    pub durations: HashMap<i64, adb::AssignmentDuration>,
     pub active_plugins: HashSet<String>,
     pub vericite: Option<String>,
     pub has_brand_overrides: bool,
@@ -110,6 +157,7 @@ pub struct AssignmentRows {
     pub viewer_assessment_requests: HashMap<i64, Vec<adb::AssessmentRequestRow>>,
     pub account_turnitin: HashMap<i64, adb::AccountTurnitinRow>,
     pub in_closed_grading_period: HashSet<i64>,
+    pub grading_periods: HashMap<i64, Vec<GradingPeriodRow>>,
     pub group_in_closed_grading_period: HashSet<i64>,
     pub discussion_rows: Option<Box<DiscussionRows>>,
     /// Discussion checkpoint rows a submissions route preloads; `None` keeps them unported.
@@ -515,6 +563,11 @@ impl AssignmentRows {
         // 7. Rubrics + learning outcomes.
         let ras = adb::rubric_associations(pool, &asg_ids).await?;
         let rubric_ids = uniq(ras.iter().map(|ra| ra.rubric_id));
+        if !rubric_ids.is_empty() {
+            for (id, guid) in adb::rubric_guids(pool, &rubric_ids).await? {
+                r.rubric_guids.entry(id).or_default().push(guid);
+            }
+        }
         let rubrics = adb::rubrics(pool, &rubric_ids).await?;
         let mut outcome_ids = Vec::new();
         for rub in rubrics {
@@ -557,6 +610,20 @@ impl AssignmentRows {
             .into_iter()
             .collect();
 
+        if r.course_extras.values().any(|course| course.horizon_course) {
+            for duration in adb::assignment_durations(pool, &asg_ids).await? {
+                r.durations.insert(duration.assignment_id, duration);
+            }
+        }
+        if r.active_plugins.contains("assignment_freezer")
+            && let Some(raw) = canvas_db::assignments_store::assignment_freezer_settings(pool).await?
+        {
+            r.freezer_attributes = [
+                "title", "description", "lock_at", "points_possible", "grading_type", "submission_types",
+                "assignment_group_id", "allowed_extensions", "group_category_id", "notify_of_update",
+                "peer_reviews", "workflow_state",
+            ].into_iter().filter(|attr| adb::freezer_attr_enabled(&raw, attr)).collect();
+        }
         if r.active_plugins.contains("vericite") {
             r.vericite = canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "vericite")
                 .await?.and_then(|(settings, _)| settings);
@@ -638,6 +705,7 @@ impl AssignmentRows {
             if c_asgs.is_empty() {
                 continue;
             }
+            r.grading_periods.insert(cid, canvas_db::quizzes_store::course_grading_periods(pool, cid).await?);
             for aid in adb::assignments_in_closed_grading_period(pool, cid, &c_asgs, now).await? {
                 r.in_closed_grading_period.insert(aid);
             }
@@ -800,6 +868,16 @@ impl AssignmentRows {
             ..Need::default()
         };
         r.base = Rows::load(pool, &base_need, domain_root).await?;
+        // AbstractAssignment#grading_standard_or_default prefers the assignment
+        // standard to the course and account standards already loaded by Rows.
+        let extra = uniq(asgs.iter().filter_map(|a| a.grading_standard_id)
+            .filter(|id| *id > 0 && !r.base.grading_standards.contains_key(id)));
+        if !extra.is_empty() {
+            use canvas_db::grading_config_rows::{Scope, standards};
+            for standard in standards(pool, &Scope::Ids(extra)).await? {
+                r.base.grading_standards.insert(standard.id, standard);
+            }
+        }
         let acct_ids: Vec<i64> = r.base.accounts.keys().copied().collect();
         r.has_brand_overrides = adb::accounts_have_brand_overrides(pool, &acct_ids).await?;
         for trow in adb::accounts_turnitin_info(pool, &acct_ids).await? {
@@ -955,9 +1033,8 @@ pub struct AssignmentArgs<'a> {
     pub override_dates: bool,
     pub needs_grading_count_by_section: bool,
     pub exclude_response_fields: &'a [String],
-    pub include_planner_override: bool,
     pub include_can_edit: bool,
-    pub include_webhook_info: bool,
+    pub webhook_info: Option<&'a Value>,
     pub include_assessment_requests: bool,
     pub include_peer_review: bool,
     pub include_grades_published: bool,
@@ -1003,9 +1080,8 @@ impl Default for AssignmentArgs<'_> {
             override_dates: true,
             needs_grading_count_by_section: false,
             exclude_response_fields: &[],
-            include_planner_override: false,
             include_can_edit: false,
-            include_webhook_info: false,
+            webhook_info: None,
             include_assessment_requests: false,
             include_peer_review: false,
             include_grades_published: false,
@@ -1162,16 +1238,6 @@ impl AssignmentView<'_> {
     pub fn assignment_json_for(&self, a: &adb::Assignment, args: &AssignmentArgs) -> Json {
         let course_id = a.context_id;
         let now = self.view.p.now();
-
-        if args.include_planner_override {
-            return Err(Unported("assignment_json planner_override"));
-        }
-        if args.include_webhook_info {
-            return Err(Unported("assignment_json webhook_info"));
-        }
-        if self.rows.active_plugins.contains("assignment_freezer") {
-            return Err(Unported("assignment_freezer plugin"));
-        }
 
         // `lock_explanation` prints in `Time.zone`, which a caller without
         // `locked_for::in_zone` hasn't given; refuse the zones UTC would get wrong.
@@ -1392,6 +1458,14 @@ impl AssignmentView<'_> {
             hash.insert("vericite_settings".into(), vericite_settings_json(a.turnitin_settings.as_deref(), self.rows.vericite.as_deref())?);
         }
 
+        if self.rows.active_plugins.contains("assignment_freezer") {
+            let frozen = a.freeze_on_copy && a.copied
+                && (self.view.viewer.is_none() || !self.view.course_can(course_id, "manage_frozen_assignments"));
+            hash.insert("freeze_on_copy".into(), a.freeze_on_copy.into());
+            hash.insert("frozen".into(), (self.view.viewer.is_none() || frozen).into());
+            hash.insert("frozen_attributes".into(), if frozen { json!(self.rows.freezer_attributes) } else { json!([]) });
+        }
+
         let quiz = self.rows.quizzes.get(&a.id).filter(|_| a.submission_types.as_deref() == Some("online_quiz"));
         let is_quiz_asg = quiz.is_some_and(|q| q.quiz_type.as_deref() == Some("assignment"));
         hash.insert("is_quiz_assignment".into(), is_quiz_asg.into());
@@ -1494,6 +1568,10 @@ impl AssignmentView<'_> {
                     Value::String(assessment_launch_url(self.view.origin, course_id, a.id)),
                 );
             }
+        }
+
+        if let Some(info) = args.webhook_info {
+            hash.insert("webhook_info".into(), info.clone());
         }
 
         // `extract_peer_review_params`
@@ -1716,14 +1794,15 @@ impl AssignmentView<'_> {
                 };
                 if args.include_can_edit {
                     let can_edit = self.assignment_can_edit(a);
-                    let constrained = self.rows.course_extras.get(&course_id).is_some_and(|c| c.has_closed_grading_periods);
-                    if constrained {
-                        return Err(Unported("assignment_json can_edit with closed grading periods"));
-                    }
+                    let periods = self.rows.grading_periods.get(&course_id).map(Vec::as_slice).unwrap_or_default();
+                    let constrained = !periods.is_empty() && !self.course_account_membership_allows(course_id);
                     for d in &mut dates {
                         if let Value::Object(m) = d {
-                            m.insert("in_closed_grading_period".into(), false.into());
-                            m.insert("can_edit".into(), can_edit.into());
+                            let due = m.get("due_at").and_then(Value::as_str)
+                                .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok());
+                            let closed = date_in_closed_grading_period(due, periods, self.view.p.now());
+                            m.insert("in_closed_grading_period".into(), closed.into());
+                            m.insert("can_edit".into(), (can_edit && !(closed && constrained)).into());
                         }
                     }
                 }
@@ -1792,6 +1871,7 @@ impl AssignmentView<'_> {
                         if self.submission_eligible_for_score_statistics(sr, a) {
                             any_eligible = true;
                         }
+                        if self.rows.defer_submissions { continue; }
                         let sj = self.submission_json(&SubmissionArgs {
                             submission: sid,
                             assignment: a.id,
@@ -1807,27 +1887,25 @@ impl AssignmentView<'_> {
                 AssignmentSubmission::One(sid) => {
                     let sr = self.submission_row(sid);
                     single_sub = Some(sr);
-                    let sj = self.submission_json(&SubmissionArgs {
+                    let sj = if self.rows.defer_submissions { Map::new() } else { self.submission_json(&SubmissionArgs {
                         submission: sid,
                         assignment: a.id,
                         includes: args.submission_includes,
                         exclude_response_fields: args.exclude_response_fields,
                         ..SubmissionArgs::default()
-                    })?;
+                    })? };
                     hash.insert("submission".into(), Value::Object(sj));
                     should_show_stats = should_show_stats && self.submission_eligible_for_score_statistics(sr, a);
                 }
             }
             if should_show_stats {
                 if let Some(stats) = self.rows.score_statistics.get(&a.id) {
-                    if stats.median.is_none() {
-                        return Err(Unported("score_statistics without median triggers background job"));
-                    }
                     let mut sm = Map::new();
                     sm.insert("min".into(), round1(stats.minimum).into());
                     sm.insert("max".into(), round1(stats.maximum).into());
                     sm.insert("mean".into(), round1(stats.mean).into());
-                    if self.view.p.feature_enabled(self.view.p.site_admin(), "enhanced_grade_statistics") {
+                    // A missing median schedules a refresh after serialization.
+                    if stats.median.is_some() && self.view.p.feature_enabled(self.view.p.site_admin(), "enhanced_grade_statistics") {
                         sm.insert("upper_q".into(), round1(stats.upper_q.unwrap_or(0.0)).into());
                         sm.insert("median".into(), round1(stats.median.unwrap_or(0.0)).into());
                         sm.insert("lower_q".into(), round1(stats.lower_q.unwrap_or(0.0)).into());
@@ -1878,8 +1956,8 @@ impl AssignmentView<'_> {
         if args.include_ab_guid {
             if let Some(guids) = a.ab_guid.as_ref().filter(|g| !g.is_empty()) {
                 hash.insert("ab_guid".into(), json!(guids));
-            } else if active_ra.is_some() {
-                return Err(Unported("assignment_json ab_guid_through_rubric"));
+            } else if let Some(guids) = active_ra.and_then(|ra| self.rows.rubric_guids.get(&ra.rubric_id)) {
+                hash.insert("ab_guid".into(), json!(guids));
             } else {
                 hash.insert("ab_guid".into(), json!([]));
             }
@@ -1890,13 +1968,13 @@ impl AssignmentView<'_> {
             self.restrict_quantitative_data(course_id).into(),
         );
 
-        // `estimated_duration` only for horizon courses.
-        if self.view.rows.course_details.get(&course_id).is_some_and(|_| false) {
-            // Horizon check: `course.horizon_course?`
-        }
-        let acct = AccountId(self.course_account_id(course_id));
-        if self.view.p.horizon_account(acct) {
-            return Err(Unported("assignment_json horizon estimated_duration"));
+        if let Some(d) = self.rows.durations.get(&a.id)
+            && self.rows.course_extras.get(&course_id).is_some_and(|course| course.horizon_course)
+            && self.view.p.feature_enabled(AccountId(self.course_account_id(course_id)), "horizon_course_setting")
+        {
+            hash.insert("estimated_duration".into(), json!({
+                "id": d.id, "duration": d.duration, "created_at": time(Some(d.created_at)), "updated_at": time(Some(d.updated_at)),
+            }));
         }
 
         if args.include_peer_review {
@@ -1981,10 +2059,25 @@ impl AssignmentView<'_> {
             .p
             .inherited_setting(acct, "sis_assignment_name_length", false)
             .0;
-        if name_req {
-            return Err(Unported("sis_assignment_name_length_input setting"));
+        if !name_req {
+            return Ok((due_req, 255));
         }
-        Ok((due_req, 255))
+        // AssignmentUtil.assignment_max_name_length reads the inherited
+        // setting's :value, stopping at the first locked account.
+        let key = "sis_assignment_name_length_input";
+        let mut length = 0;
+        for id in self.view.p.chain(acct).into_iter().rev() {
+            let settings = &self.view.p.account(id).settings;
+            let Some(raw) = settings.get(key) else { continue };
+            let value = raw.as_hash().and_then(|h| h.iter().find_map(|(k,v)| {
+                matches!(k.as_str(), Some(":value" | "value")).then_some(v)
+            })).unwrap_or(raw);
+            length = value.as_i64().or_else(|| value.as_str()?.parse().ok()).unwrap_or(0);
+            if settings.inheritable(key).is_some_and(|(_, locked)| locked) {
+                break;
+            }
+        }
+        Ok((due_req, length))
     }
 
     fn assignment_in_closed_grading_period(&self, a: &adb::Assignment) -> Result<bool, Unported> {
@@ -2405,53 +2498,8 @@ impl AssignmentView<'_> {
                 missing_permission: None,
             }));
         }
-        if a.could_be_locked {
-            if let Some(tags) = self.modulable_tags(a) {
-                // `locked_by_module_item?`: locked only when every tag is locked; the lock
-                // names the first tag's module.
-                let mut all_locked = !tags.is_empty();
-                for tag in tags {
-                    let Some(cm) = self.rows.context_modules.get(&tag.context_module_id) else {
-                        all_locked = false;
-                        break;
-                    };
-                    let locked = if cm.workflow_state == "unpublished" || cm.unlock_at.is_some_and(|u| u > now) {
-                        true
-                    } else if cm.prerequisites.as_deref().is_some_and(|p| !p.trim().is_empty() && p.trim() != "--- []")
-                        || cm.require_sequential_progress == Some(true)
-                    {
-                        match self.rows.module_tag_locks.as_ref().and_then(|m| m.get(&tag.id)) {
-                            Some(&l) => l,
-                            None => return Err(Unported(GATED_MODULE_LOCK)),
-                        }
-                    } else {
-                        false
-                    };
-                    if !locked {
-                        all_locked = false;
-                        break;
-                    }
-                }
-                if all_locked {
-                    let cm = &self.rows.context_modules[&tags[0].context_module_id];
-                    return Ok(Some(LockInfo {
-                        asset_string,
-                        unlock_at: None,
-                        lock_at: None,
-                        can_view: None,
-                        context_module: Some(ContextModuleLock {
-                            id: cm.id,
-                            name: cm.name.clone(),
-                            context_type: cm.context_type.clone(),
-                            context_id: cm.context_id,
-                            workflow_state: cm.workflow_state.clone(),
-                            unlock_at: cm.unlock_at,
-                        }),
-                        manually_locked: None,
-                        missing_permission: None,
-                    }));
-                }
-            }
+        if a.could_be_locked && let Some(lock) = self.module_item_lock(a, &asset_string)? {
+            return Ok(Some(lock));
         }
         if !paces && lock_at.is_some_and(|l| l < now) {
             return Ok(Some(LockInfo {
@@ -2503,6 +2551,9 @@ impl AssignmentView<'_> {
         }
         if self.assignment_is_quiz(a) {
             let q = &self.rows.quizzes[&a.id];
+            if self.view.viewer.is_some_and(|uid| q.manually_unlocked_user_ids.contains(&uid)) {
+                return Ok(None);
+            }
             let q_asset = format!("quizzes:quiz_{}", q.id);
             if !paces && q.unlock_at.is_some_and(|u| u > now) {
                 return Ok(Some(LockInfo {
@@ -2526,6 +2577,9 @@ impl AssignmentView<'_> {
                     missing_permission: None,
                 }));
             }
+            if let Some(lock) = self.module_item_lock(a, &q_asset)? {
+                return Ok(Some(lock));
+            }
             let course_public = self.view.p.facts.courses[&CourseId(course_id)].is_public;
             if !course_public && !self.view.course_can(course_id, "participate_as_student") {
                 return Ok(Some(LockInfo {
@@ -2536,6 +2590,63 @@ impl AssignmentView<'_> {
                     context_module: None,
                     manually_locked: None,
                     missing_permission: Some("participate_as_student".into()),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A quiz checks its own module tags even when its assignment has
+    /// could_be_locked=false. The asset named in lock_info follows the caller.
+    fn module_item_lock(&self, a: &adb::Assignment, asset: &str) -> Result<Option<LockInfo>, Unported> {
+        let now = self.view.p.now();
+        if let Some(tags) = self.modulable_tags(a) {
+            // `locked_by_module_item?`: locked only when every tag is locked; the lock
+            // names the first tag's module.
+            let mut all_locked = !tags.is_empty();
+            for tag in tags {
+                let Some(cm) = self.rows.context_modules.get(&tag.context_module_id) else {
+                    all_locked = false;
+                    break;
+                };
+                let locked = if cm.workflow_state == "unpublished" || cm.unlock_at.is_some_and(|u| u > now) {
+                    true
+                } else if cm.prerequisites.as_deref().is_some_and(|p| !p.trim().is_empty() && p.trim() != "--- []")
+                    || cm.require_sequential_progress == Some(true)
+                {
+                    match self.rows.module_tag_locks.as_ref().and_then(|m| m.get(&tag.id)) {
+                        Some(&l) => l,
+                        None if self.view.viewer.is_none() => true,
+                        None => {
+                            self.rows.pending_module_lock.get_or_init(|| a.id);
+                            return Err(Unported(GATED_MODULE_LOCK));
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !locked {
+                    all_locked = false;
+                    break;
+                }
+            }
+            if all_locked {
+                let cm = &self.rows.context_modules[&tags[0].context_module_id];
+                return Ok(Some(LockInfo {
+                    asset_string: asset.to_owned(),
+                    unlock_at: None,
+                    lock_at: None,
+                    can_view: None,
+                    context_module: Some(ContextModuleLock {
+                        id: cm.id,
+                        name: cm.name.clone(),
+                        context_type: cm.context_type.clone(),
+                        context_id: cm.context_id,
+                        workflow_state: cm.workflow_state.clone(),
+                        unlock_at: cm.unlock_at,
+                    }),
+                    manually_locked: None,
+                    missing_permission: None,
                 }));
             }
         }
@@ -2690,109 +2801,47 @@ impl AssignmentView<'_> {
 
     /// `AssignmentsHelper#due_at(assignment, user)` for the viewer: "Multiple Due Dates"
     /// when `multiple_due_dates_apply_to?` and `dates_hash_visible_to` has more than one
-    /// date, else `single_due_at`'s date (`None`: "No Due Date"). Observers and users
-    /// with no enrollment are unported.
+    /// date, else `single_due_at`'s date (`None`: "No Due Date").
     pub fn due_at_label_date(&self, a: &adb::Assignment) -> Result<DueAtLabel, Unported> {
-        let Some(uid) = self.view.viewer else {
-            return Err(Unported("due_at without a user"));
-        };
-        if self.user_has_been_student(a.context_id, uid) {
-            let due = self.overridden_dates_for(a, Some(uid)).2;
-            if due.is_none() {
-                let all = self.all_active_overrides_for(a);
-                return Ok(DueAtLabel::Single(self.first_applied_due_at(a, uid, &all)?));
+        let all = self.all_active_overrides_for(a);
+        let uid = self.view.viewer;
+        let multiple = match uid {
+            Some(u) if self.user_has_been_student(a.context_id, u) => false,
+            Some(u) if self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
+                e.course_id == CourseId(a.context_id) && e.user_id == UserId(u)
+                    && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                    && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+            }) => {
+                let mut ids = HashSet::new();
+                for stu in self.observed_students(a.context_id, u) {
+                    let overrides = self.overrides_for_user(a, stu, &all);
+                    if overrides.is_empty() && !a.only_visible_to_overrides {
+                        ids.insert(None);
+                    }
+                    ids.extend(overrides.into_iter().map(|o| Some(o.id)));
+                }
+                ids.len() > 1
             }
-            return Ok(DueAtLabel::Single(due));
-        }
-        let observer = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
-            e.course_id == CourseId(a.context_id)
-                && e.user_id == UserId(uid)
-                && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
-        });
-        if observer {
-            return self.observer_due_at_label(a, uid);
-        }
-        if !self.user_has_been_admin(a.context_id, uid) {
-            return Err(Unported("due_at for a user without enrollments"));
-        }
-        // `all_dates_visible_to(user, include_module_overrides: false)`
-        let mut distinct = self.visible_due_dates(a)?;
-        distinct.sort();
-        distinct.dedup();
-        if distinct.len() > 1 {
+            Some(u) if self.user_has_been_admin(a.context_id, u) => {
+                let mut dates: HashSet<_> = self.overrides_for_user(a, u, &all).iter()
+                    .filter(|o| o.context_module_id.is_none())
+                    .map(|o| o.due_at.map(trunc_seconds)).collect();
+                if !a.only_visible_to_overrides {
+                    dates.insert(a.due_at.map(trunc_seconds));
+                }
+                dates.len() > 1
+            }
+            Some(u) if !self.user_has_no_enrollments(a.context_id, u) => false,
+            _ => all.len() + usize::from(!a.only_visible_to_overrides) > 1,
+        };
+        if multiple && self.dates_hash_visible_to(a)?.len() > 1 {
             return Ok(DueAtLabel::Multiple);
         }
-        // every visible date is the same, so the overridden due date is that date
-        Ok(DueAtLabel::Single(distinct.pop().flatten()))
-    }
-
-    /// `due_at` for an observer of exactly one student: `multiple_due_dates_apply_to?`
-    /// counts `all_dates_visible_to(student)`, one date per override that applies
-    /// to the student (or the base date), so with at most one such override it is
-    /// false and `single_due_at(observer)` takes the student's overridden date.
-    fn observer_due_at_label(&self, a: &adb::Assignment, uid: i64) -> Result<DueAtLabel, Unported> {
-        let cw = &self.view.p.facts.coursework;
-        let course = CourseId(a.context_id);
-        // `ObserverEnrollment.observed_students`: `context.student_enrollments` of the linked users
-        let mut observed: Vec<i64> = cw
-            .cw_enrollments
-            .iter()
-            .filter(|e| {
-                e.course_id == course
-                    && e.user_id == UserId(uid)
-                    && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                    && e.workflow_state != "deleted"
-            })
-            .filter_map(|e| e.associated_user_id.map(|u| u.0))
-            .filter(|&stu| {
-                cw.cw_enrollments.iter().any(|se| {
-                    se.course_id == course
-                        && se.user_id == UserId(stu)
-                        && matches!(
-                            se.kind,
-                            canvas_policy::facts::EnrollmentType::Student | canvas_policy::facts::EnrollmentType::StudentView
-                        )
-                        && !matches!(se.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
-                })
-            })
-            .collect();
-        observed.sort();
-        observed.dedup();
-        let [student] = observed[..] else {
-            return Err(Unported("due_at for an observer"));
-        };
-        let all_ovs = self.all_active_overrides_for(a);
-        let observer_adhoc = all_ovs.iter().any(|o| {
-            o.set_type.as_deref() == Some("ADHOC")
-                && self.rows.override_students.get(&o.id).is_some_and(|us| us.contains(&uid))
+        let due = self.overridden_dates_for(a, uid).2.or_else(|| {
+            self.overrides_for_user(a, uid?, &all).into_iter()
+                .take_while(|o| !o.unassign_item).find_map(|o| o.due_at)
         });
-        if observer_adhoc || self.overrides_for_user(a, student, &all_ovs).len() > 1 {
-            return Err(Unported("due_at for an observer"));
-        }
-        let due = self.overridden_dates_for(a, Some(uid)).2;
-        if due.is_none() {
-            return Ok(DueAtLabel::Single(self.first_applied_due_at(a, uid, &all_ovs)?));
-        }
         Ok(DueAtLabel::Single(due))
-    }
-
-    /// `single_due_at`'s `applied_overrides.filter_map(&:due_at).first` when
-    /// the overridden assignment has no due date. With several different
-    /// dates the first depends on the applicator's order, which stays unported.
-    fn first_applied_due_at(
-        &self,
-        a: &adb::Assignment,
-        uid: i64,
-        all_ovs: &[&adb::AssignmentOverride],
-    ) -> Result<Option<NaiveDateTime>, Unported> {
-        let mut dues: Vec<NaiveDateTime> = self.overrides_for_user(a, uid, all_ovs).iter().filter_map(|o| o.due_at).collect();
-        dues.sort();
-        dues.dedup();
-        if dues.len() > 1 {
-            return Err(Unported("single_due_at from applied override dates"));
-        }
-        Ok(dues.pop())
     }
 
     /// The `due_at`s of `dates_hash_visible_to(viewer)`, in its order.
@@ -2913,8 +2962,8 @@ impl AssignmentView<'_> {
             .collect()
     }
 
-    fn overrides_for_user<'r>(
-        &'r self,
+    pub fn overrides_for_user<'r>(
+        &self,
         a: &adb::Assignment,
         uid: i64,
         all_ovs: &[&'r adb::AssignmentOverride],
@@ -3005,7 +3054,7 @@ impl AssignmentView<'_> {
     }
 
     fn student_overrides<'r>(
-        &'r self,
+        &self,
         a: &adb::Assignment,
         uid: i64,
         all_ovs: &[&'r adb::AssignmentOverride],
@@ -3260,46 +3309,9 @@ impl AssignmentView<'_> {
     /// `DatesOverridable#dates_hash_visible_to(user)`.
     fn dates_hash_visible_to(&self, a: &adb::Assignment) -> Result<Vec<Value>, Unported> {
         let all_ovs = self.all_active_overrides_for(a);
-        if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
-            return Err(Unported("all_dates with context_module overrides"));
-        }
-        // `ObserverEnrollment.observed_students(context, user)`: the associated users of
-        // the viewer's observer enrollments (not rejected or deleted) who have a
-        // `student_enrollments` row (not rejected, completed, deleted or inactive).
-        let observed: Vec<i64> = match self.view.viewer {
-            Some(uid) if !self.user_has_been_admin(a.context_id, uid) => {
-                let cw = &self.view.p.facts.coursework;
-                let mut ids: Vec<i64> = Vec::new();
-                for e in &cw.cw_enrollments {
-                    if e.course_id == CourseId(a.context_id)
-                        && e.user_id == UserId(uid)
-                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                        && !matches!(e.workflow_state.as_str(), "rejected" | "deleted")
-                    {
-                        if let Some(stu) = e.associated_user_id {
-                            let is_student = cw.cw_enrollments.iter().any(|se| {
-                                se.course_id == CourseId(a.context_id)
-                                    && se.user_id == stu
-                                    && matches!(
-                                        se.kind,
-                                        canvas_policy::facts::EnrollmentType::Student
-                                            | canvas_policy::facts::EnrollmentType::StudentView
-                                    )
-                                    && !matches!(
-                                        se.workflow_state.as_str(),
-                                        "rejected" | "completed" | "deleted" | "inactive"
-                                    )
-                            });
-                            if is_student && !ids.contains(&stu.0) {
-                                ids.push(stu.0);
-                            }
-                        }
-                    }
-                }
-                ids
-            }
-            _ => Vec::new(),
-        };
+        let observed = self.view.viewer.filter(|&uid| !self.user_has_been_admin(a.context_id, uid))
+            .map(|uid| self.observed_students(a.context_id, uid)).unwrap_or_default();
+        let mut student_for_group = HashMap::new();
         // `observed_student_due_dates`: each observed student's `all_dates_visible_to`
         // (their overrides, plus the base dates when they have none), flattened and uniq'd.
         let mut observer_base: Option<bool> = None;
@@ -3311,9 +3323,8 @@ impl AssignmentView<'_> {
                 let mut base = false;
                 for &stu in &observed {
                     let so = self.overrides_for_user(a, stu, &all_ovs);
-                    // `as_hash_for(student)` drops a Group title the student can't read
-                    if so.iter().any(|o| o.set_type.as_deref() == Some("Group")) {
-                        return Err(Unported("all_dates for observer with group override"));
+                    for o in so.iter().filter(|o| o.set_type.as_deref() == Some("Group")) {
+                        student_for_group.entry(o.id).or_insert(stu);
                     }
                     if !a.only_visible_to_overrides && (so.is_empty() || self.user_has_been_admin(a.context_id, stu)) {
                         base = true;
@@ -3357,9 +3368,45 @@ impl AssignmentView<'_> {
         let mut section_override_ids: Vec<i64> = Vec::new();
         let mut result: Vec<(Option<NaiveDateTime>, Map<String, Value>)> = Vec::new();
 
+        // DatesOverridable#get_overridden_assignees counts duplicates
+        // before dropping unassignments. Only module targets lose ties.
+        let mut targets = HashMap::new();
+        let mut students = HashMap::new();
+        let mut per_override = HashMap::new();
+        if user_ovs.iter().any(|o| o.context_module_id.is_some()) {
+            for o in &user_ovs {
+                *targets.entry((&o.set_type, o.set_id)).or_insert(0usize) += 1;
+                if o.set_type.as_deref() == Some("ADHOC") {
+                    let projection = self.assignment_override_json(o)?;
+                    let ids: Vec<_> = projection["student_ids"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_i64).collect();
+                    for &id in &ids {
+                        *students.entry(id).or_insert(0usize) += 1;
+                    }
+                    per_override.insert(o.id, ids);
+                }
+            }
+        }
+        let duplicates = students.values().any(|&n| n > 1);
         for o in &user_ovs {
             if o.unassign_item {
                 continue;
+            }
+            let mut title = o.title.clone();
+            if o.context_module_id.is_some() {
+                match o.set_type.as_deref() {
+                    Some("CourseSection" | "Group") if targets[&(&o.set_type, o.set_id)] > 1 => continue,
+                    Some("ADHOC") => {
+                        let count = per_override[&o.id].iter().filter(|id| students[*id] == 1).count();
+                        if count == 0 && duplicates {
+                            continue;
+                        }
+                        if count > 0 {
+                            title = format!("{count} students");
+                        }
+                    }
+                    _ => {}
+                }
             }
             if o.set_type.as_deref() == Some("CourseSection") {
                 if let Some(sid) = o.set_id {
@@ -3371,7 +3418,8 @@ impl AssignmentView<'_> {
             m.insert("due_at".into(), time(o.due_at));
             m.insert("unlock_at".into(), time(o.unlock_at));
             m.insert("lock_at".into(), time(o.lock_at));
-            let hide_group_title = filter_group_titles
+            let student = student_for_group.get(&o.id).copied();
+            let hide_group_title = (filter_group_titles || student.is_some())
                 && o.set_type.as_deref() == Some("Group")
                 && o.set_id.is_some_and(|gid| {
                     !self
@@ -3381,10 +3429,10 @@ impl AssignmentView<'_> {
                         .group_facts
                         .groups
                         .get(&gid)
-                        .is_some_and(|pg| self.view.p.grants(pg, self.view.viewer.map(UserId), "read"))
+                        .is_some_and(|pg| self.view.p.grants(pg, student.or(self.view.viewer).map(UserId), "read"))
                 });
             if !hide_group_title {
-                m.insert("title".into(), o.title.clone().into());
+                m.insert("title".into(), title.into());
             }
             m.insert("set_type".into(), opt(o.set_type.clone()));
             m.insert("set_id".into(), opt(o.set_id));

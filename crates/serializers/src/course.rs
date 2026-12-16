@@ -8,15 +8,6 @@ use serde_json::{Map, Value, json};
 use crate::enrollment::is_student;
 use crate::{Json, Unported, View, opt, time};
 
-/// The includes `course_json` reads that the port doesn't build.
-const UNPORTED_INCLUDES: &[(&str, &str)] = &[
-    ("access_restricted_by_date", "course_json access_restricted_by_date"),
-    ("course_progress", "course_json course_progress"),
-    ("passback_status", "course_json passback_status"),
-    ("favorites", "course_json favorites"),
-    ("post_manually", "course_json post_manually"),
-];
-
 /// `BASE_ATTRIBUTES`, the `only:` list before the includes.
 const BASE_ATTRIBUTES: &[&str] = &[
     "id",
@@ -99,6 +90,14 @@ const COLUMNS: &[&str] = &[
     "career_learning_library_only",
 ];
 
+/// Columns that need a row beyond the normal course projection.
+pub fn extra_column(key: &str) -> bool {
+    COLUMNS.contains(&key) && !BASE_ATTRIBUTES.contains(&key)
+        && !matches!(key, "syllabus_body" | "public_description" | "conclude_at" | "allow_wiki_comments"
+            | "allow_student_forum_attachments" | "open_enrollment" | "self_enrollment"
+            | "restrict_enrollments_to_course_dates" | "storage_quota")
+}
+
 /// `GradingStandard.default_grading_scheme`.
 const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
     ("A", 0.94),
@@ -147,24 +146,31 @@ fn has(list: &[String], name: &str) -> bool {
 fn bool_setting(s: &canvas_policy::facts::Settings, key: &str, default: bool) -> Result<bool, Unported> {
     match s.get(key) {
         None => Ok(default),
-        Some(v) => v.as_bool().ok_or(Unported("a non-boolean course setting")),
+        Some(_) => Ok(s.truthy(key)),
     }
 }
 
-/// A string `add_setting` (`val.to_s.presence`).
-fn str_setting<'s>(s: &'s canvas_policy::facts::Settings, key: &str) -> Result<Option<&'s str>, Unported> {
-    match s.get(key) {
-        None => Ok(None),
-        Some(v) => Ok(Some(v.as_str().ok_or(Unported("a non-string course setting"))?).filter(|v| !v.is_empty())),
+/// Course.add_setting casts on assignment. Its getter returns the stored
+/// value, including older numeric and boolean settings.
+fn setting(s: &canvas_policy::facts::Settings, key: &str) -> Option<Value> {
+    let value = s.get(key)?;
+    if let Some(v) = value.as_bool() {
+        Some(v.into())
+    } else if let Some(v) = value.as_i64() {
+        Some(v.into())
+    } else if let Some(v) = value.as_f64() {
+        Some(v.into())
+    } else {
+        value.as_str().map(Value::from)
     }
 }
 
-/// `ActiveSupport::TimeZone[name].tzinfo.name` for the names the port knows.
-pub(crate) fn tz_name(name: &str) -> Result<&str, Unported> {
+/// TimeZoneHelper stores ActiveSupport names or a TZInfo identifier.
+/// Bare identifiers such as GMT and CET are valid too.
+pub(crate) fn tz_name(name: &str) -> &str {
     match name {
-        "UTC" => Ok("Etc/UTC"),
-        n if n.contains('/') => Ok(n),
-        n => rails_zone_iana(n).ok_or(Unported("a Rails time zone name")),
+        "UTC" => "Etc/UTC",
+        n => rails_zone_iana(n).unwrap_or(n),
     }
 }
 
@@ -186,9 +192,6 @@ impl View<'_> {
 
     /// `course_json(course, @current_user, session, includes, enrollments, prefer_friendly_name:)`.
     pub fn course_json(&self, a: &CourseArgs) -> Json {
-        if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(a.includes, i)) {
-            return Err(Unported(why));
-        }
         let column_includes: Vec<&str> = {
             let mut seen = vec![];
             for i in a.includes.iter().map(String::as_str) {
@@ -198,21 +201,6 @@ impl View<'_> {
             }
             seen
         };
-        if column_includes.iter().any(|i| {
-            !matches!(
-                *i,
-                "syllabus_body"
-                    | "public_description"
-                    | "conclude_at"
-                    | "allow_wiki_comments"
-                    | "allow_student_forum_attachments"
-                    | "open_enrollment"
-                    | "self_enrollment"
-                    | "restrict_enrollments_to_course_dates"
-            )
-        }) {
-            return Err(Unported("course_json include naming a column"));
-        }
         let id = a.course;
         let c = self.course_row(id);
         let course = self.course(id);
@@ -253,7 +241,10 @@ impl View<'_> {
                     "restrict_enrollments_to_course_dates".into(),
                     opt(c.restrict_enrollments_to_course_dates),
                 ),
-                _ => json.insert("public_description".into(), opt(c.public_description.clone())),
+                "public_description" => json.insert("public_description".into(), opt(c.public_description.clone())),
+                "storage_quota" => json.insert("storage_quota".into(), c.storage_quota.unwrap_or_else(|| self.storage_quota(account)).into()),
+                key => self.rows.course_attributes.get(&id).and_then(|attrs| attrs.get(key))
+                    .and_then(|v| json.insert(key.into(), v.clone())),
             };
         }
 
@@ -274,13 +265,13 @@ impl View<'_> {
         );
         json.insert("is_public_to_auth_users".into(), is_public_to_auth.into());
         json.insert("homeroom_course".into(), c.homeroom_course.into());
-        json.insert("course_color".into(), opt(str_setting(s, "course_color")?));
+        json.insert("course_color".into(), opt(setting(s, "course_color")));
         let elementary = self
             .p
             .inherited_setting(AccountId(account), "enable_as_k5_account", false)
             .0;
-        let friendly_name = if elementary { str_setting(s, "alt_name")? } else { None };
-        json.insert("friendly_name".into(), opt(friendly_name));
+        let friendly_name = if elementary { setting(s, "alt_name") } else { None };
+        json.insert("friendly_name".into(), opt(friendly_name.clone()));
         let hide_final_grades = bool_setting(s, "hide_final_grade", false)?;
         if has_i("hide_final_grades") && self.course_can(id, "update") {
             json.insert("hide_final_grades".into(), hide_final_grades.into());
@@ -297,16 +288,16 @@ impl View<'_> {
             json.insert("global_id".into(), gid.into());
         }
         if has_i("permissions") {
-            let create_discussion_topic = (self.course_can(id, "create_forum")
+            let mut create_discussion_topic = (self.course_can(id, "create_forum")
                 || self.course_can(id, "moderate_forum"))
                 && (self.course_can(id, "read_as_admin")
                     || bool_setting(s, "allow_student_discussion_topics", true)?);
-            // DiscussionTopic's `read_forum && moderate_forum && available_for?` grant
+            // A new DiscussionTopic is active, without locks or dates.
             if !create_discussion_topic
                 && self.course_can(id, "read_forum")
                 && self.course_can(id, "moderate_forum")
             {
-                return Err(Unported("course_json permissions moderator create"));
+                create_discussion_topic = true;
             }
             let create_announcement =
                 self.course_can(id, "read_announcements") && self.course_can(id, "moderate_forum");
@@ -429,12 +420,12 @@ impl View<'_> {
             Some(z) => z.clone(),
             None => self.default_time_zone(course.row.root_account_id)?,
         };
-        json.insert("time_zone".into(), tz_name(&zone)?.into());
+        json.insert("time_zone".into(), tz_name(&zone).into());
 
-        let mut nickname = friendly_name.filter(|_| a.prefer_friendly_name).map(str::to_string);
+        let mut nickname = friendly_name.filter(|v| a.prefer_friendly_name && v != &Value::Bool(false));
         if nickname.is_none() && self.viewer.is_some() && self.rows.viewer_nicknames {
             let map = self.rows.viewer_course_nicknames.as_ref().ok_or(Unported("course nicknames"))?;
-            nickname = map.get(&c.id).cloned();
+            nickname = map.get(&c.id).cloned().map(Value::from);
         }
         if let Some(n) = nickname.take() {
             let name = json["name"].clone();
@@ -442,12 +433,12 @@ impl View<'_> {
             json.insert("name".into(), n.into());
         }
         if has_i("course_image") {
-            json.insert("image_download_url".into(), self.course_image(s, "image")?);
+            json.insert("image_download_url".into(), self.course_image(id, s, "image")?);
         }
         if has_i("banner_image") {
             json.insert(
                 "banner_image_download_url".into(),
-                self.course_image(s, "banner_image")?,
+                self.course_image(id, s, "banner_image")?,
             );
         }
         if has_i("concluded") {
@@ -522,10 +513,10 @@ impl View<'_> {
                     .unwrap_or(&[]);
                 let mut out = Vec::with_capacity(list.len());
                 for v in list {
-                    let body = crate::assignment::api_user_content(
-                        v.syllabus_body.as_deref(),
-                        self.rows.has_brand_overrides,
-                    )?;
+                    let raw = v.syllabus_body.as_deref();
+                    let key = format!("course_syllabus_{id}_version_{}", v.number);
+                    let body = crate::pre_rendered(&self.rows.user_content, &key, raw)
+                        .unwrap_or_else(|| crate::assignment::api_user_content(raw, self.rows.has_brand_overrides))?;
                     let updated_at = match (&v.updated_at, &v.updated_at_raw) {
                         (Some(dt), _) => time(Some(*dt)),
                         (None, Some(s)) => Value::String(s.clone()),
@@ -623,14 +614,14 @@ impl View<'_> {
             }
             .into(),
         );
-        if let Some(format) = str_setting(s, "course_format")? {
+        if let Some(format) = setting(s, "course_format").filter(|v| v != &Value::Bool(false) && v.as_str().is_none_or(|s| !s.trim().is_empty())) {
             json.insert("course_format".into(), format.into());
         }
         json.insert(
             "restrict_enrollments_to_course_dates".into(),
             c.restrict_enrollments_to_course_dates.unwrap_or(false).into(),
         );
-        if let Some(v) = str_setting(s, "overridden_course_visibility")? {
+        if let Some(v) = setting(s, "overridden_course_visibility").filter(|v| v != &Value::Bool(false)) {
             json.insert("overridden_course_visibility".into(), v.into());
         }
         if period_scores {
@@ -672,11 +663,11 @@ impl View<'_> {
     }
 
     /// `Course#image` / `#banner_image` from their settings.
-    fn course_image(&self, s: &canvas_policy::facts::Settings, prefix: &str) -> Result<Value, Unported> {
-        if str_setting(s, &format!("{prefix}_id"))?.is_some() {
-            return Err(Unported("course image attachment"));
+    fn course_image(&self, course: i64, s: &canvas_policy::facts::Settings, prefix: &'static str) -> Result<Value, Unported> {
+        if let Some(image) = self.rows.course_images.get(&(course, prefix)) {
+            return Ok(opt(image.clone()));
         }
-        Ok(opt(str_setting(s, &format!("{prefix}_url"))?))
+        Ok(opt(setting(s, &format!("{prefix}_url"))))
     }
 
     /// `section_enrollments_json(enrollments)`, or the course's sections
@@ -767,32 +758,25 @@ impl View<'_> {
         use chrono::Timelike;
         let groups = self.rows.period_groups.get(&id).map(Vec::as_slice).unwrap_or(&[]);
         let course_groups = groups.iter().filter(|g| g.course_group).count();
-        if course_groups > 1 {
-            // `grading_period_groups.detect` has no ORDER BY
-            return Err(Unported("several active course grading period groups"));
-        }
         let Some(group) = groups.first() else {
             return Ok(CoursePeriods { has: false, weighted: false, display_totals: false, current: None });
         };
         // `GradingPeriod#date_for_comparison`: compared to the minute
         let minute = |t: chrono::NaiveDateTime| t.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(t);
         let now = minute(self.p.now());
-        let mut current = self
+        // GradingPeriod.current_period_for uses find(&:current?).
+        let current = self
             .rows
             .grading_periods
             .get(&group.id)
             .into_iter()
             .flatten()
-            .filter(|p| minute(p.start_date) < now && now <= minute(p.end_date));
-        let first = current.next();
-        if current.next().is_some() {
-            return Err(Unported("overlapping current grading periods"));
-        }
+            .find(|p| minute(p.start_date) < now && now <= minute(p.end_date));
         Ok(CoursePeriods {
             has: true,
             weighted: course_groups == 0 && group.weighted,
             display_totals: group.display_totals_for_all_grading_periods,
-            current: first,
+            current,
         })
     }
 

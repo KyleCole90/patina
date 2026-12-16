@@ -726,14 +726,15 @@ fn needs_rewrite(html: &str) -> bool {
 }
 
 /// Renders `raw` into `map` under `location` for a serializer to pick up.
-pub async fn prerender(
+pub(crate) async fn prerender(
     call: &Call,
+    mobile: bool,
     map: &mut canvas_serializers::PreRendered,
     location: &str,
     raw: &str,
     c: &Content<'_>,
 ) {
-    if !needs_rewrite(raw) {
+    if raw.trim().is_empty() || (!mobile && !needs_rewrite(raw)) {
         return;
     }
     let out = rewrite(call, raw, c).await.map_err(|f| f.0);
@@ -762,7 +763,7 @@ pub async fn prerender_assignments(
             viewer,
             is_public: false,
         };
-        prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
+        prerender(call, rows.base.has_brand_overrides, &mut rows.base.user_content, &location, &raw, &c).await;
     }
 }
 
@@ -773,28 +774,32 @@ pub async fn prerender_submissions(
     rows: &mut canvas_serializers::assignment::AssignmentRows,
     viewer: Option<i64>,
 ) {
-    let todo: Vec<(i64, i64, String)> = rows
-        .submissions
-        .values()
-        .filter_map(|s| {
-            let course = rows.assignments.get(&s.assignment_id)?.context_id;
-            Some((s.id, course, s.body.clone()?))
-        })
-        .collect();
-    for (id, course_id, raw) in todo {
-        if raw.trim().is_empty() {
-            continue;
+    for sub in rows.submissions.values() {
+        if let Some(a) = rows.assignments.get(&sub.assignment_id) {
+            prerender_attempt(call, &mut rows.base, viewer, a.context_id, sub).await;
         }
-        let location = format!("submission_{id}");
+    }
+}
+
+pub async fn prerender_attempt(
+    call: &Call,
+    rows: &mut canvas_serializers::Rows,
+    viewer: Option<i64>,
+    course: i64,
+    sub: &canvas_db::serializer_assignment_rows::Submission,
+) {
+    if let Some(raw) = &sub.body {
+        let location = format!("submission_{}", sub.id);
+        let key = format!("{location}_attempt_{:?}", sub.attempt);
         let c = Content {
             ctx_type: "Course",
-            ctx_id: course_id,
-            media_ctx: Some(("courses", course_id)),
+            ctx_id: course,
+            media_ctx: Some(("courses", course)),
             location: Some(&location),
             viewer,
             is_public: false,
         };
-        prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
+        prerender(call, rows.has_brand_overrides, &mut rows.user_content, &key, raw, &c).await;
     }
 }
 
@@ -816,7 +821,7 @@ pub async fn prerender_syllabi(call: &Call, rows: &mut canvas_serializers::Rows,
             viewer,
             is_public: false,
         };
-        prerender(call, &mut rows.user_content, &location, &raw, &c).await;
+        prerender(call, rows.has_brand_overrides, &mut rows.user_content, &location, &raw, &c).await;
     }
 }
 
@@ -849,7 +854,7 @@ pub async fn prerender_discussions(
             viewer,
             is_public: false,
         };
-        prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
+        prerender(call, rows.base.has_brand_overrides, &mut rows.base.user_content, &location, &raw, &c).await;
     }
     // a graded topic's nested `assignment_json` renders its description too
     prerender_assignments(call, &mut rows.assignments, viewer).await;

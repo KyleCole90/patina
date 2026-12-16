@@ -86,7 +86,7 @@ impl View<'_> {
         json.insert("uuid".into(), opt(a.uuid.clone()));
         let zone = self.default_time_zone(id)?;
         if read_only {
-            json.insert("default_time_zone".into(), tz_name(&zone)?.into());
+            json.insert("default_time_zone".into(), tz_name(&zone).into());
             return Ok(json);
         }
         if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(includes, i)) {
@@ -104,7 +104,7 @@ impl View<'_> {
             "default_group_storage_quota_mb".into(),
             (self.quota(id, |a| a.default_group_storage_quota, 50 * MB) / MB).into(),
         );
-        json.insert("default_time_zone".into(), tz_name(&zone)?.into());
+        json.insert("default_time_zone".into(), tz_name(&zone).into());
         if !root {
             let r = a.root_account_id;
             let read = self.account_can(r, "read_sis") || self.account_can(r, "manage_sis");

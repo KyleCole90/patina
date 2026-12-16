@@ -91,6 +91,17 @@ pub fn compute_course_progress_json(
     tags: &[(i64, i64, Option<i32>)],
     progs: &[cdb::ModuleProgressRow],
 ) -> Result<Value, Fallback> {
+    progress_json(course_id, origin, modules, tags, progs, progs)
+}
+
+fn progress_json(
+    course_id: i64,
+    origin: &str,
+    modules: &[canvas_db::modules_rows::ContextModuleRow],
+    tags: &[(i64, i64, Option<i32>)],
+    progs: &[cdb::ModuleProgressRow],
+    completion_times: &[cdb::ModuleProgressRow],
+) -> Result<Value, Fallback> {
     use std::collections::{HashMap, HashSet};
 
     let mut active_tag_ids_by_mod: HashMap<i64, HashSet<i64>> = HashMap::new();
@@ -124,7 +135,6 @@ pub fn compute_course_progress_json(
 
     let mut completed_seen: HashSet<ReqItem> = HashSet::new();
     let mut all_progs_completed = true;
-    let mut max_completed_at: Option<NaiveDateTime> = None;
 
     for p in progs {
         let mod_reqs = mod_reqs_map.get(&p.context_module_id);
@@ -151,11 +161,6 @@ pub fn compute_course_progress_json(
         if met_for_mod.len() < needed {
             all_progs_completed = false;
         }
-        if let Some(ca) = p.completed_at {
-            if max_completed_at.is_none_or(|prev| ca > prev) {
-                max_completed_at = Some(ca);
-            }
-        }
     }
 
     let current_module = modules.iter().find(|m| {
@@ -173,7 +178,7 @@ pub fn compute_course_progress_json(
         });
 
     let completed_at = if requirement_count > 0 && all_progs_completed {
-        max_completed_at.map(iso8601)
+        completion_times.iter().filter_map(|p| p.completed_at).max().map(iso8601)
     } else {
         None
     };
@@ -209,6 +214,15 @@ pub fn iso8601(dt: NaiveDateTime) -> String {
 /// modules after `evaluate_for` runs on each, while the completed count and
 /// `completed_at` read the progressions preloaded before.
 pub async fn course_progress_evaluated(call: &Call, course_id: i64, user_id: i64) -> Result<Value, Fallback> {
+    course_progress_with_preload(call, course_id, user_id, true).await
+}
+
+/// Show uses an ActiveRecord relation. Its maximum(:completed_at) query
+/// sees progressions evaluated by current_requirement_url, unlike index's
+/// preloaded array. Both count completed requirements before evaluation.
+pub async fn course_progress_with_preload(
+    call: &Call, course_id: i64, user_id: i64, preloaded: bool,
+) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let modules = cdb::course_active_modules(pool, course_id).await?;
     let module_based = modules.iter().any(|m| has_completion_requirements(m.completion_requirements.as_deref()));
@@ -219,12 +233,18 @@ pub async fn course_progress_evaluated(call: &Call, course_id: i64, user_id: i64
             }
         }));
     }
-    student_progress(call, course_id, user_id, true).await
+    progress_for_user(call, course_id, user_id, true, preloaded).await
 }
 
 /// CourseProgress uses the student's visible modules and items even when
 /// requested by an instructor. Read-only endpoints never evaluate progress.
 pub async fn student_progress(call: &Call, course_id: i64, user_id: i64, evaluate: bool) -> Result<Value, Fallback> {
+    progress_for_user(call, course_id, user_id, evaluate, false).await
+}
+
+async fn progress_for_user(
+    call: &Call, course_id: i64, user_id: i64, evaluate: bool, preloaded_rows: bool,
+) -> Result<Value, Fallback> {
     use crate::routes::modules;
     let pool = call.ctx.app.db.default_pool();
     let course = match crate::routes::modules::find_course(call, &course_id.to_string()).await? {
@@ -246,13 +266,16 @@ pub async fn student_progress(call: &Call, course_id: i64, user_id: i64, evaluat
     let tags: Vec<_> = tags.into_iter().filter_map(|tag| Some((tag.id, tag.context_module_id?, tag.position))).collect();
     let preloaded = cdb::course_module_progressions_for_users(pool, &mod_ids, &[user_id]).await?;
     let origin = format!("http://{}", modules::default_host(&call.ctx).unwrap_or_default());
-    let mut out = compute_course_progress_json(course_id, &origin, &visible, &tags, &preloaded)?;
     if !evaluate {
-        return Ok(out);
+        return compute_course_progress_json(course_id, &origin, &visible, &tags, &preloaded);
     }
     let now = call.ctx.clock.now_naive();
     modules::progression::evaluate_for_modules(pool, &mut perm, &course, &visible, user_id, now).await?;
     let evaluated = cdb::course_module_progressions_for_users(pool, &mod_ids, &[user_id]).await?;
+    // completed? enumerates the relation cached by requirements_completed.
+    // Only maximum(:completed_at) issues another query after evaluate_for.
+    let times = if preloaded_rows { &preloaded } else { &evaluated };
+    let mut out = progress_json(course_id, &origin, &visible, &tags, &preloaded, times)?;
     let current = compute_course_progress_json(course_id, &origin, &visible, &tags, &evaluated)?;
     if let (Some(o), Some(url)) = (out.as_object_mut(), current.get("next_requirement_url")) {
         o.insert("next_requirement_url".into(), url.clone());

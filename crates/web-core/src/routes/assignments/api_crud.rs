@@ -74,11 +74,11 @@ pub async fn serialize_assignment(
     let enc_key = encryption_key(call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
     let val = perm
-        .ask(|p| {
+        .project(call, &mut rows, me, |p, rows| {
             let v = view(call, p, &rows.base);
             let av = AssignmentView {
                 view: &v,
-                rows: &rows,
+                rows,
                 encryption_key: &enc_key,
                 jwt_key,
             };
@@ -91,7 +91,7 @@ pub async fn serialize_assignment(
             })?;
             Ok::<Value, Unported>(Value::Object(aj))
         })
-        .await??;
+        .await?;
     Ok(val)
 }
 

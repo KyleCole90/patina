@@ -56,6 +56,8 @@ pub struct AttachmentNeed {
 /// fixed number of queries regardless of list length.
 #[derive(Default)]
 pub struct AttachmentRows {
+    /// Set while serializing a nested attachment that needs a progression.
+    pub pending_module_lock: std::sync::OnceLock<i64>,
     pub attachments: HashMap<i64, AttachmentRow>,
     pub folders: HashMap<i64, FolderRow>,
     pub usage_rights: HashMap<i64, UsageRightsRow>,
@@ -355,6 +357,7 @@ pub fn attachment_json(
         p.attachment_locked_for(pa, me, true)
     };
     if matches!(&lock, Some(AttachmentLock::ContextModule { complex: true, .. })) {
+        arows.pending_module_lock.get_or_init(|| attachment_id);
         return Err(Unported("attachment locked by module prerequisites"));
     }
     let downloadable = opts.skip_permission_checks || lock.is_none();

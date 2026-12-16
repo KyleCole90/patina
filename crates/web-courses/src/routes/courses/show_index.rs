@@ -138,6 +138,7 @@ async fn api_show_action(
         }
     }
 
+    crate::after_write::note_context("Course", course.id);
     includes.push("hide_final_grades".into());
 
     let need = Need {
@@ -151,9 +152,6 @@ async fn api_show_action(
     apply_test_mode_default_tz(&call, &mut rows);
     super::load_final_grades_override(&call, &mut rows).await?;
     super::load_course_json_flags(&call, &mut rows, &includes).await?;
-    if includes.iter().any(|i| i == "syllabus_body") {
-        crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
-    }
     // `needs_grading_count` when an enrollment is a participating instructor's
     if includes.iter().any(|i| i == "needs_grading_count") {
         let states = cdb::enrollment_participation(pool, &enrollment_ids).await?;
@@ -181,21 +179,32 @@ async fn api_show_action(
     )
     .await?;
 
-    let mut extras = super::course_extras(&call, &mut rows, &includes, &[course.id], me).await?;
-    includes.retain(|s| !matches!(s.as_str(), "post_manually" | "favorites" | "passback_status"));
-    let mut body = perm
-        .ask(|p| {
-            let v = view(&call, p, &rows);
-            v.course_json(&CourseArgs {
-                course: course.id,
-                includes: &includes,
-                enrollments: Some(&enrollment_ids),
-                prefer_friendly_name: true,
+    let body = if includes.iter().any(|i| i == "access_restricted_by_date")
+        && canvas_db::serializer_course_rows::all_inactive(pool, &enrollment_ids).await?
+        && !perm.ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read_as_admin")).await?
+    {
+        json!({ "id": course.id, "access_restricted_by_date": true })
+    } else {
+        let mut extras = super::course_extras(&call, &mut rows, &includes, &[course.id], me).await?;
+        includes.retain(|s| !matches!(s.as_str(), "post_manually" | "favorites" | "passback_status"));
+        let mut body = perm
+            .ask(|p| {
+                let v = view(&call, p, &rows);
+                v.course_json(&CourseArgs {
+                    course: course.id,
+                    includes: &includes,
+                    enrollments: Some(&enrollment_ids),
+                    prefer_friendly_name: true,
+                })
             })
-        })
-        .await??;
+            .await??;
 
-    body.extend(extras.remove(&course.id).unwrap_or_default());
+        body.extend(extras.remove(&course.id).unwrap_or_default());
+        if includes.iter().any(|i| i == "course_progress") && let Some(uid) = me {
+            body.insert("course_progress".into(), super::misc::course_progress_with_preload(&call, course.id, uid, false).await?);
+        }
+        Value::Object(body)
+    };
     // `log_asset_access` on courses#show, once no Fallback can follow
     if let Some(uid) = me {
         let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
@@ -215,7 +224,7 @@ async fn api_show_action(
         .await;
     }
 
-    Ok(call.json(Value::Object(body)))
+    Ok(call.json(body))
 }
 
 /// `Assignments::NeedsGradingCountQuery` summed over the course's active
@@ -601,9 +610,6 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     apply_test_mode_default_tz(&call, &mut rows);
     super::load_final_grades_override(&call, &mut rows).await?;
     super::load_course_json_flags(&call, &mut rows, &includes).await?;
-    if includes.iter().any(|i| i == "syllabus_body") {
-        crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
-    }
     // `course_progress` is computed (and evaluated) for each course up front
     let extras = super::course_extras(call, &mut rows, &includes, &page_course_ids, Some(subject_user_id)).await?;
     let json_includes: Vec<String> = includes.iter()

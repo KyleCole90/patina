@@ -91,7 +91,29 @@ pub async fn load_course_json_flags(
         }
     }
     let want_a11y = includes.iter().any(|i| i == "accessibility_course_statistic");
+    if includes.iter().any(|i| i == "syllabus_body") {
+        crate::user_content::prerender_syllabi(call, rows, call.ctx.login.as_ref().map(|l| l.user.id)).await;
+    }
     let want_sv = includes.iter().any(|i| i == "syllabus_versions");
+    if want_sv {
+        let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+        for (&id, versions) in &rows.syllabus_versions {
+            let c = crate::user_content::Content {
+                ctx_type: "Course",
+                ctx_id: id,
+                media_ctx: Some(("courses", id)),
+                location: None,
+                viewer,
+                is_public: false,
+            };
+            for version in versions {
+                if let Some(raw) = &version.syllabus_body {
+                    let key = format!("course_syllabus_{id}_version_{}", version.number);
+                    crate::user_content::prerender(call, rows.has_brand_overrides, &mut rows.user_content, &key, raw, &c).await;
+                }
+            }
+        }
+    }
     if !want_a11y && !want_sv {
         return Ok(());
     }
@@ -324,12 +346,42 @@ pub async fn course_extras(
     if has("html_url") {
         rows.context_origin = Some(format!("http://{}", call.ctx.test_host.as_deref().unwrap_or("localhost")));
     }
+    let columns: Vec<_> = includes.iter().map(String::as_str)
+        .filter(|key| canvas_serializers::course::extra_column(key)).collect();
+    if !columns.is_empty() {
+        use crate::api::raised::{yaml, yaml_json_utc};
+        let attrs = canvas_db::serializer_course_rows::included_attributes(pool, page_course_ids, &columns).await?;
+        for (cid, key, raw) in attrs {
+            let value: serde_json::Value = serde_json::from_str(&raw).expect("PostgreSQL jsonb");
+            let value = match (key.as_str(), value.as_str()) {
+                ("settings" | "tab_configuration", Some(raw)) if !raw.is_empty() => yaml_json_utc(&yaml(raw)?)?,
+                ("settings", _) => json!({}),
+                ("tab_configuration", _) => json!([]),
+                ("stuck_sis_fields", raw) => json!(raw.unwrap_or_default().split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>()),
+                ("updated_at" | "archived_at" | "deleted_at", Some(t)) => {
+                    canvas_serializers::time(chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f").ok())
+                }
+                _ => value,
+            };
+            rows.course_attributes.entry(cid).or_default().insert(key, value);
+        }
+    }
     let mut extras = std::collections::HashMap::new();
-    let favorites = if has("favorites") && let Some(me) = subject {
+    let favorites = if has("favorites") && !page_course_ids.is_empty() {
+        let me = subject.ok_or_else(|| Fallback::nil_method("favorites"))?;
         Some(canvas_db::courses_rows::user_favorite_course_ids(pool, me).await?)
     } else { None };
     for &cid in page_course_ids {
         let mut extra = serde_json::Map::new();
+        for (include, prefix) in [("course_image", "image"), ("banner_image", "banner_image")] {
+            if has(include) && let Some(course) = rows.courses.get(&cid) {
+                let origin = format!("http://{}", call.ctx.test_host.as_deref().unwrap_or("localhost"));
+                let url = crate::routes::dashboard::resolve_course_image_setting(
+                    pool, cid, &course.settings, &origin, &format!("{prefix}_id"), &format!("{prefix}_url"),
+                ).await?;
+                rows.course_images.insert((cid, prefix), url);
+            }
+        }
         if let Some(ids) = &favorites {
             extra.insert("is_favorite".into(), json!(ids.contains(&cid)));
         }

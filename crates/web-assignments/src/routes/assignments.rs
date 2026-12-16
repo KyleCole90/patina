@@ -708,6 +708,55 @@ async fn period_assignment_ids(
     ))
 }
 
+/// `ScoreStatisticsGenerator.update_score_statistics_in_singleton`. Only
+/// refresh statistics the viewer was allowed to see, after rendering the
+/// original rows and after the last fallible projection.
+async fn refresh_legacy_statistics(
+    call: &Call,
+    course: i64,
+    root: i64,
+    rows: &AssignmentRows,
+    body: &[Value],
+) -> Result<(), Fallback> {
+    use canvas_jobs::queue::{OnConflict, Strand};
+    use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue};
+    if !rows.score_statistics.values().any(|s| s.median.is_none()) {
+        return Ok(());
+    }
+    let legacy = |a: &Value| {
+        a.get("score_statistics").is_some() && a.get("id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .and_then(|id| rows.score_statistics.get(&id))
+            .is_some_and(|s| s.median.is_none())
+    };
+    if !body.iter().any(|v| legacy(v) || v.get("assignments").and_then(Value::as_array)
+        .is_some_and(|assignments| assignments.iter().any(legacy))) {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    if call.ctx.app.test_mode {
+        return canvas_db::score_statistics::update(pool, course, now).await.map_err(Fallback::after_write);
+    }
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let base = shard * 10_000_000_000_000;
+    let delay = 10 + getrandom::u32().unwrap_or_default() % 121;
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_class("ScoreStatisticsGenerator", "update_score_statistics").arg(RubyValue::Int(course)),
+    );
+    let opts = RubyOptions {
+        singleton: Some(format!("ScoreStatisticsGenerator:{}", base + course)),
+        strand: Strand::N("ScoreStatisticsGenerator".into(), Some((base + root).to_string())),
+        run_at: Some(now + chrono::Duration::seconds(i64::from(delay))),
+        on_conflict: Some(OnConflict::Patient),
+        shard_id: ruby::shard_id_from_default(shard),
+        ..Default::default()
+    };
+    let mut conn = pool.acquire().await?;
+    ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(())
+}
+
 async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
     english(&call, lang.as_deref()).await?;
@@ -863,6 +912,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
         ..AssignmentNeed::default()
     };
     let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    rows.defer_submissions = include_submission;
     crate::user_content::prerender_assignments(&call, &mut rows, me).await;
 
     // `setup_master_course_restrictions` (needs read_as_admin) only when a manager sees assignments.
@@ -872,20 +922,22 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
         None
     };
 
+    if let Some(d) = rows.discussion_rows.as_deref_mut() {
+        crate::user_content::prerender_discussions(&call, d, me).await;
+    }
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
-    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let files = rows.discussion_files_scope(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load_with_files(&call, &gscope, &cw_scope, files).await?;
     let enc_key = encryption_key(&call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
     let stringify_ids = call.enc.string_ids;
 
-    let full_subs =
-        include_submission && includes.iter().any(|i| FULL_SUBMISSION_INCLUDES.contains(&i.as_str()));
     let mut body = perm
-        .ask(|p| {
+        .project(&call, &mut rows, me, |p, rows| {
             let v = view(&call, p, &rows.base);
             let av = AssignmentView {
                 view: &v,
-                rows: &rows,
+                rows,
                 encryption_key: &enc_key,
                 jwt_key,
             };
@@ -916,11 +968,6 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
             if !can_assessment_reqs {
                 eff_includes.retain(|i| i != "assessment_requests");
             }
-            if full_subs {
-                // Rendered below by the full submission serializer and spliced in.
-                eff_includes.retain(|i| !FULL_SUBMISSION_INCLUDES.contains(&i.as_str()));
-            }
-
             let mut out = Vec::with_capacity(page_groups.len());
             for &gid in page_groups {
                 let grp_asgs: Vec<i64> = visible_asgs
@@ -947,18 +994,15 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
             }
             Ok::<Vec<Value>, Unported>(out)
         })
-        .await??;
+        .await?;
 
-    if full_subs {
-        splice_full_submissions(&call, course.id, &mut body, &subs_by_asg, &includes, &excludes).await?;
+    if include_submission {
+        splice_full_submissions(&call, me, course.id, &mut body, &subs_by_asg, &includes, &excludes).await?;
     }
 
+    refresh_legacy_statistics(&call, course.id, course.root_account_id, &rows, &body).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
-
-/// Submission includes only the full `submission_json` (with comment and
-/// content-participation rows) serves.
-const FULL_SUBMISSION_INCLUDES: &[&str] = &["submission_comments", "read_state"];
 
 /// Replaces each rendered assignment's `submission` with the full
 /// `submission_json(params[:include])`, as `assignment_json` does in Rails
@@ -966,6 +1010,7 @@ const FULL_SUBMISSION_INCLUDES: &[&str] = &["submission_comments", "read_state"]
 /// already in the output are rendered.
 async fn splice_full_submissions(
     call: &Call,
+    viewer: Option<i64>,
     course_id: i64,
     body: &mut [Value],
     subs_by_asg: &HashMap<i64, Vec<i64>>,
@@ -975,34 +1020,31 @@ async fn splice_full_submissions(
     let asg_of = |a: &Value| a.get("id").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
     let mut asg_ids = Vec::new();
     let mut sub_ids = Vec::new();
-    for g in body.iter() {
-        for a in g.get("assignments").and_then(Value::as_array).into_iter().flatten() {
-            if a.get("submission").is_none() {
-                continue;
-            }
-            if let Some(aid) = asg_of(a) {
-                asg_ids.push(aid);
-                sub_ids.extend(subs_by_asg.get(&aid).into_iter().flatten().copied());
-            }
-        }
-    }
-    let rendered = crate::routes::submissions::render_submissions_batch(
-        call, course_id, &sub_ids, &asg_ids, &[], includes, None, excludes, false,
-    )
-    .await?;
-    for g in body.iter_mut() {
-        for a in g.get_mut("assignments").and_then(Value::as_array_mut).into_iter().flatten() {
+    let mut slots = Vec::new();
+    for item in body {
+        let assignments = if item.get("assignments").is_some_and(Value::is_array) {
+            item["assignments"].as_array_mut().unwrap().as_mut_slice()
+        } else {
+            std::slice::from_mut(item)
+        };
+        for a in assignments {
             let Some(aid) = asg_of(a) else { continue };
             let Some(slot) = a.get_mut("submission") else { continue };
             let ids = subs_by_asg.get(&aid).map(Vec::as_slice).unwrap_or(&[]);
-            *slot = if slot.is_array() {
-                Value::Array(ids.iter().filter_map(|sid| rendered.get(sid).cloned()).collect())
-            } else {
-                ids.first()
-                    .and_then(|sid| rendered.get(sid).cloned())
-                    .unwrap_or(Value::Null)
-            };
+            asg_ids.push(aid);
+            sub_ids.extend_from_slice(ids);
+            slots.push((slot, ids));
         }
+    }
+    let rendered = crate::routes::submissions::reads::render_submissions_for_viewer(
+        call, viewer, course_id, &sub_ids, &asg_ids, &[], includes, None, excludes, false, &[],
+    ).await?;
+    for (slot, ids) in slots {
+        *slot = if slot.is_array() {
+            Value::Array(ids.iter().filter_map(|sid| rendered.get(sid).cloned()).collect())
+        } else {
+            ids.first().and_then(|sid| rendered.get(sid).cloned()).unwrap_or(Value::Null)
+        };
     }
     Ok(())
 }
@@ -1481,27 +1523,32 @@ pub(super) async fn assignments_action_for_user(
         ..AssignmentNeed::default()
     };
     let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    rows.defer_submissions = include_submission;
     crate::user_content::prerender_assignments(&call, &mut rows, subject).await;
 
     let mc_status = if read_as_admin { master_course_status(&rows, course.id) } else { None };
 
+    if let Some(d) = rows.discussion_rows.as_deref_mut() {
+        crate::user_content::prerender_discussions(&call, d, subject).await;
+    }
     let (mut gscope, cw_scope) = rows.policy_scopes(subject, call.ctx.domain_root_account.id);
     if let Some(uid) = me {
         if !gscope.users.contains(&UserId(uid)) {
             gscope.users.push(UserId(uid));
         }
     }
-    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let files = rows.discussion_files_scope(subject, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load_with_files(&call, &gscope, &cw_scope, files).await?;
     let enc_key = encryption_key(&call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
-    let body = perm
-        .ask(|p| {
+    let mut body = perm
+        .project(&call, &mut rows, subject, |p, rows| {
             let mut v = view(&call, p, &rows.base);
             v.viewer = subject;
             let av = AssignmentView {
                 view: &v,
-                rows: &rows,
+                rows,
                 encryption_key: &enc_key,
                 jwt_key,
             };
@@ -1546,8 +1593,12 @@ pub(super) async fn assignments_action_for_user(
             }
             Ok::<Vec<Value>, Unported>(out)
         })
-        .await??;
+        .await?;
 
+    if include_submission {
+        splice_full_submissions(&call, subject, course.id, &mut body, &subs_by_asg, &includes, &[]).await?;
+    }
+    refresh_legacy_statistics(&call, course.id, course.root_account_id, &rows, &body).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 

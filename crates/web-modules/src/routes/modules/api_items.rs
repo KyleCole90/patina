@@ -56,7 +56,7 @@ pub(super) async fn load_content_locks(
     });
     if let (Some(uid), Some(ar)) = (need.viewer, &mut rows.assignment_rows) {
         let mut locks = HashMap::new();
-        for a in ar.assignments.values().filter(|a| a.could_be_locked) {
+        for a in ar.assignments.values().filter(|a| a.could_be_locked || ar.quizzes.contains_key(&a.id)) {
             if ar.modulable_tags(a).is_some_and(|tags| tags.iter().any(|tag| {
                 ar.context_modules.get(&tag.context_module_id).is_some_and(|cm| {
                     cm.require_sequential_progress == Some(true)
