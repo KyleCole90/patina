@@ -432,6 +432,7 @@ dependencies = [
  "canvas-db",
  "canvas-flags",
  "canvas-jobs",
+ "canvas-migrate",
  "canvas-policy",
  "canvas-serializers",
  "canvas-web-accounts",
