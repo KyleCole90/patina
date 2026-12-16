@@ -1,28 +1,29 @@
-# Wave 27 operator console
+# Canvas operator console, slot 12
 
-Slot 12, 2026-12-16 13:31–15:53 UTC. Inventory bf024810a58,
-lockfile 09edd8ef589 and 7e675282f4c, implementation bda52c6e504.
-One new crate, canvas-console (809 Rust implementation lines plus 66 test
-lines). No web changes. Console Fallback( lines stayed at zero.
-Of 30 inventoried operations, 0 had commands before and 30 have a command
-now, with the limits below. The binary is opt-in. See its README.
+The W27 inventory bf024810a58 counted 30 operator tasks. W27 added
+30 commands from zero in bda52c6e504. W28 expanded those same 30 in
+6a1ab5d9aad and added queue selection in 9dd6239e0b7. No new workspace
+crate. Locks 7a279d9a0aa, 7f90059e8c1 and ea55619cff7 add policy, web,
+indexmap, url, percent-encoding and zip dependencies. Fallback( stayed
+0 to 0. Opt in with canvas-console. Arbitrary Ruby evaluation is out of scope.
 
-- Reused canvas-db, flags, jobs and web-core callbacks and policy checks.
-  Settings writes are public in the console library for the CLI worker.
-- Two private copies of the slot seed, with gate_db row diffs, public schema
-  dumps, JSON stdout and exit status. 19 read/idle cases, 4 job mutations
-  and 19 additional cases matched after correcting report progress. Compared
-  generated values by shape and token hash, allowing clock and UUID changes.
-  Rails verified the reset password. A nonempty Rust scan matched Rails
-  apart from progress updated_at. Populated reads and Redis deletes passed.
-- 12 negative cases left rows unchanged. Four integration tests passed.
-  Negating the user lookup ID returned null and failed the comparison.
-  Evidence and separate gate scripts live in /scratch/wave27/tool-console.
+- Plugin JSON writes reuse web validators and secret encryption. Unlock
+  unsuspends, audits, rotates the perishable token and clears Redis.
+  Tokens use key bindings, scopes, TTLs, registration and masquerade policy.
+- All ID commands accept on SHARD_ID with local IDs. Separate-server and
+  schema collision checks passed. Schema-only shards reject operations
+  with public-qualified callbacks as listed in the README.
+- All queues support registered job dispatch. Unknown handlers stay queued.
+  All 20 report types completed on the private fixture. Compared rows,
+  schema, status, output and file hashes or ZIP contents against Rails,
+  allowing clocks, generated secrets, IDs and ZIP metadata. Several reports
+  had only headers or no results. This does not prove populated-data parity.
+- 41 jobs tests passed, 2 ignored. All 4 console tests, 19 regression cases,
+  12 invalid commands, scope mutation and Redis isolation checks passed.
+  Rails decrypted a plugin secret and verified the reset password. Evidence
+  and replay scripts are in /scratch/wave27/tool-console beside LOG.md.
 
-Plugin writes toggle disabled and preserve encrypted data. Cache clearing
-targets settings. Shard selection covers one ID lookup. Unlock clears the
-Redis throttle only. Token issuance covers enabled, expiring application
-keys without mandatory scopes. Job execution drains rust_queue only.
-Report execution queues the Rails-compatible job and needs a worker.
-Ruby program execution, other cache stores and plugin-specific validation
-remain outside these commands. Build and commit queues dominated elapsed time.
+Limits include English in-memory local exports with default options (SIS
+and provisioning select courses), external New Quizzes outcomes, notification
+delivery, TLS and Consul-event cache providers. Global keys select the
+first active login. See rust/crates/console/README.md for usage and risks.
