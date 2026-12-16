@@ -386,6 +386,22 @@ where
         }
     };
     let (outcome, body) = crate::rescue::with_request_body(body, action).await;
+    let failure = outcome.as_ref().ok().and_then(|res| res.extensions().get::<StreamFailure>().cloned());
+    if let Some(failure) = failure {
+        let path = parts.uri.path().rsplit_once('.').map_or(parts.uri.path(), |(path, _)| path);
+        let meta = parts.extensions.get::<crate::request_context::RequestContext>().map(|rc| {
+            rc.store_request_meta(parts.method.as_str(), path);
+            rc.add_meta("t", "Course");
+            rc.add_meta("i", failure.course);
+            rc.meta()
+        });
+        let now = crate::ctx::request_clock(&app, &parts.headers).now_naive();
+        if let Err(err) = crate::api::error_report::capture_at(
+            app.db.default_pool(), now, &parts, "ActionView::Template::Error", &failure.message, vec![], None, meta,
+        ).await {
+            return finish(app, parts, body, Err(Fallback::after_write(err))).await;
+        }
+    }
     // redirect_to runs flash.keep. Otherwise commit the discard in
     // the same cookie as the handler's writes, even on an error.
     let mut outcome = outcome;
@@ -433,6 +449,70 @@ pub struct FlashSwept;
 fn pending_otp_halts(ctx: &Ctx, parts: &Parts, any_format: bool, csrf_exempt: bool) -> bool {
     !any_format && (matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) || csrf_exempt)
         && ctx.session.as_ref().is_some_and(|s| s.pending_otp)
+}
+
+/// Routes where Journey captures a suffix on the last dynamic segment.
+/// Their actions negotiate after context lookup and authorization.
+pub fn page_suffix(path: &str) -> Option<&'static str> {
+    let (route, ext) = path.rsplit_once('.')?;
+    if ext.contains('/') {
+        return None;
+    }
+    let parts: Vec<_> = route.trim_start_matches('/').split('/').collect();
+    match parts.as_slice() {
+        ["groups", _]
+        | ["courses" | "accounts", _, "groups" | "question_banks", _]
+        | ["courses" | "accounts" | "users", _, "rubrics", _]
+        | ["courses", _, "users" | "grades" | "gradebook_uploads" | "sections" | "quizzes" | "assignments", _]
+        | ["courses", _, "outcomes", "users", _]
+        | ["courses", _, "quizzes", _, "take", "questions", _] => Some(crate::api::format::mime_symbol(ext)),
+        _ => None,
+    }
+}
+
+/// Before building an action-specific denial page, leave other formats
+/// to ApplicationController's shared authorization response.
+pub fn html_denial(req: &Req) -> Result<(), Fallback> {
+    match page_suffix(&req.path) {
+        Some("html" | "pdf") | None => Ok(()),
+        Some(_) => Err(Fallback::UNAUTHORIZED),
+    }
+}
+
+/// ImplicitRender raises UnknownFormat when only an HTML view exists.
+/// JS falls back to the HTML template, and an unknown extension leaves
+/// the lookup context's formats empty, allowing the default templates.
+pub fn missing_html_view(req: &Req) -> bool {
+    matches!(page_suffix(&req.path), Some(f) if !matches!(f, "" | "html" | "js"))
+}
+
+#[derive(Clone)]
+struct StreamFailure {
+    course: i64,
+    message: String,
+}
+
+/// An explicit streamed render has already committed its content type
+/// when ActionView fails to find the requested template.
+pub fn missing_stream(req: &Req, shell: &Shell, course: i64) -> Option<Response> {
+    use axum::http::{StatusCode, header, HeaderValue};
+    use axum::response::IntoResponse;
+    if !missing_html_view(req) {
+        return None;
+    }
+    let symbol = page_suffix(&req.path)?;
+    let (_, mime, _) = crate::api::format::MIME_SET.iter().find(|(s, ..)| *s == symbol)?;
+    let path = req.path.rsplit_once('.')?.0;
+    let (controller, action) = crate::route_actions::find("GET", path)?;
+    let layout = r#"call add_body_class for ["full-width"] in the controller when using streaming templates"#;
+    let views = include_str!("../../../web-courses/src/routes/courses/view_paths.txt");
+    let locale = &shell.locale;
+    let message = format!("{layout} caused by {layout} caused by Missing template {controller}/{action}, application/{action} with {{locale: [:{locale}], formats: [:{symbol}], variants: [], handlers: [:raw, :erb, :html, :builder, :ruby, :prawn]}}.\n\nSearched in:\n{views}");
+    let mut res = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    res.extensions_mut().insert(StreamFailure { course, message });
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Some(res)
 }
 
 fn before_actions(parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Result<(), Fallback> {
@@ -583,5 +663,22 @@ pub async fn account_id_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
         "default" => crate::site_admin::default_id(&req.ctx).await,
         "site_admin" => crate::site_admin::id(&req.ctx).await,
         _ => crate::api::find::account_id(&req.ctx, raw).await?.ok_or(Fallback::NOT_FOUND),
+    }
+}
+
+#[cfg(test)]
+mod suffix_tests {
+    use super::page_suffix;
+
+    #[test]
+    fn action_suffixes_only_apply_to_the_last_page_segment() {
+        assert_eq!(page_suffix("/courses/7/quizzes/2/take/questions/1.json"), Some("json"));
+        assert_eq!(page_suffix("/courses/7/gradebook_uploads/new.xhtml"), Some("html"));
+        assert_eq!(page_suffix("/accounts/7/rubrics/2.xyz"), Some(""));
+        assert_eq!(page_suffix("/groups/2.js"), Some("js"));
+        assert_eq!(page_suffix("/courses/7/users/2"), None);
+        assert_eq!(page_suffix("/courses/7.json/grades/2"), None);
+        assert_eq!(page_suffix("/api/v1/groups/2.json"), None);
+        assert_eq!(page_suffix("/courses/7/files/2.json"), None);
     }
 }
