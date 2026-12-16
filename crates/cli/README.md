@@ -84,9 +84,18 @@ same database URL to the console. Redis uses `CANVAS_REDIS_HOST`,
 * `db:create_default_accounts`, `db:configure_default_settings`,
   `db:load_notifications`, `db:evaluate_notification_templates` and
   `db:generate_data` initialize the built-in data. `db:load_initial_data`
-  is for a migrated test DB with no administrator credentials. Use
+  runs the setup tasks on a migrated database, including admin setup. Use
   `db:initial_setup` for the migration and seed together. This requires
   `canvas-migrate` on PATH or a path in `CANVAS_MIGRATE`.
+* `db:configure_admin` reads `CANVAS_LMS_ADMIN_EMAIL` and
+  `CANVAS_LMS_ADMIN_PASSWORD`. Without both values it prompts outside
+  test and skips setup in test. It checks the site admin account before
+  the default account, registers the user if needed, rotates the password
+  and grants both AccountAdmin roles. Only new logins get an email channel.
+  A rejected password prints a warning. In test, check stderr even on exit 0.
+* `db:create_user` stops at shard selection. Canvas disables
+  `Shard.activate!`, so selecting a shard returns NotImplementedError
+  and exits 1 without creating a user.
 * Set `CANVAS_LMS_ACCOUNT_NAME` for `db:configure_account_name` and
   `CANVAS_LMS_STATS_COLLECTION` for `db:configure_statistics_collection`
   outside test. The latter refreshes account counts and historical series.
@@ -98,6 +107,9 @@ same database URL to the console. Redis uses `CANVAS_REDIS_HOST`,
   `canvas:quizzes:create_event_partitions` creates missing monthly tables.
   `canvas:quizzes:dump_events[submission_id,output.json]` uses the Canvas
   question serializers to export the current submission attempt.
+* `canvas:quizzes:generate_events_from_snapshots[quiz_id]` reports the
+  snapshot count and exits 1 with the Rake task's undefined `events`
+  NameError. The CLI leaves the database unchanged, matching the rollback.
 * **Destructive** `db:nuke` marks attachments deleted and cleans up
   related records before failing on PostgreSQL. The legacy SQLite
   reset is unavailable. Do not run this command on a live database.

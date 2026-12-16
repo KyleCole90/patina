@@ -7,11 +7,10 @@ mod cdn;
 
 mod data;
 mod extensions;
-mod installer;
 
 mod partitions;
 mod setup;
-use canvas_migrate::Result;
+use canvas_migrate::{Result, installer};
 
 struct Migration {
     version: &'static str,

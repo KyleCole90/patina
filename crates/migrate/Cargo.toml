@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+canvas-db = { path = "../db" }
 canvas-a11y = { path = "../a11y" }
 html5ever = "0.36.1"
 markup5ever_rcdom = "0.36.0"

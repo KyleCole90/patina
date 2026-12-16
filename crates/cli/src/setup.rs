@@ -188,12 +188,10 @@ pub async fn run(pool: &PgPool, url: &str, task: &str) -> Result<()> {
     let initial = task == "db:load_initial_data";
     let test = env::var("RAILS_ENV").as_deref() == Ok("test");
     if initial {
-        if !test || env::var_os("CANVAS_LMS_ADMIN_EMAIL").is_some() {
-            return Err(
-                "Use canvas-migrate initial_setup for installation with an administrator".into(),
-            );
-        }
         accounts(pool).await?;
+    }
+    if initial || task == "db:configure_admin" {
+        crate::admin::configure(pool, test).await?;
     }
     if initial || task == "db:configure_account_name" {
         let name = env::var("CANVAS_LMS_ACCOUNT_NAME").unwrap_or_default();
@@ -325,4 +323,42 @@ pub async fn initial(pool: &PgPool, url: &str, environment: &str) -> Result<()> 
     evaluate(pool).await?;
     println!("\nInitial data loaded");
     Ok(())
+}
+
+// The shard selector is the only reachable part of db:create_user.
+// Canvas::DisableActivateBang raises before any user fields are read.
+pub async fn create_user(pool: &PgPool) -> Result<()> {
+    use std::io::{self, Write};
+    let shards: Vec<String> =
+        sqlx::query_scalar("SELECT coalesce(name,'public') FROM switchman_shards ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    let default = shards.first().ok_or("No shards available")?;
+    for (i, name) in shards.iter().enumerate() {
+        println!("{}. {name}", i + 1);
+    }
+    print!("({default}) Select a Shard: |{default}| ");
+    loop {
+        io::stdout().flush()?;
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input)? == 0 {
+            return Err(
+                "rake aborted!\nEOFError: The input stream is exhausted. (EOFError)".into(),
+            );
+        }
+        let choice = input.trim();
+        if choice.is_empty()
+            || shards.iter().any(|s| s == choice)
+            || choice
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=shards.len()).contains(&n))
+        {
+            return Err("rake aborted!\nNotImplementedError: NotImplementedError (NotImplementedError)\nCanvas::DisableActivateBang#activate!".into());
+        }
+        let choices = (1..=shards.len())
+            .map(|i| i.to_string())
+            .chain(shards.iter().cloned())
+            .collect::<Vec<_>>();
+        print!("You must choose one of [{}].\n?  ", choices.join(", "));
+    }
 }

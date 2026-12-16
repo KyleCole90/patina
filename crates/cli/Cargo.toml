@@ -9,6 +9,9 @@ name = "canvas"
 path = "src/main.rs"
 
 [dependencies]
+canvas-flags = { path = "../flags" }
+canvas-migrate = { path = "../migrate" }
+canvas-web-core = { path = "../web-core" }
 canvas-core = { path = "../core" }
 yaml-rust2 = "0.10"
 serde_json = { version = "1", features = ["preserve_order"] }

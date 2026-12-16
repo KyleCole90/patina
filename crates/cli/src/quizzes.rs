@@ -90,3 +90,18 @@ pub async fn dump(pool: &PgPool, args: &str) -> Result<()> {
     println!("Done. Bye!\n{line}");
     Ok(())
 }
+
+// The rake transaction rolls back when it reads the undefined local
+// variable "events". Count the same snapshots without firing insert hooks.
+pub async fn generate(pool: &PgPool, arg: Option<&str>) -> Result<()> {
+    let quiz = arg.and_then(|s| s.split(',').next()?.trim().parse::<i64>().ok());
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM quiz_submission_snapshots s
+         JOIN quiz_submissions q ON q.id=s.quiz_submission_id WHERE q.quiz_id=$1",
+    )
+    .bind(quiz)
+    .fetch_one(pool)
+    .await?;
+    println!("Generating {count} events...");
+    Err("rake aborted!\nNameError: undefined local variable or method 'events' for main (NameError)".into())
+}

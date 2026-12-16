@@ -1,4 +1,5 @@
 //! Opt-in Canvas tasks. Run from the application root.
+mod admin;
 mod assets;
 mod audit;
 mod brands;
@@ -54,6 +55,10 @@ fn database(task: &str, arg: Option<&str>) -> Result<()> {
                     brands::generate(&pool, task == "brand_configs:generate_and_upload_all").await
                 }
                 "db:initial_setup" => setup::initial(&pool, &cfg.url, &environment).await,
+                "db:create_user" => setup::create_user(&pool).await,
+                "canvas:quizzes:generate_events_from_snapshots" => {
+                    quizzes::generate(&pool, arg).await
+                }
                 "db:nuke" => setup::nuke(&pool).await,
                 "canvas:quizzes:dump_events" => quizzes::dump(&pool, arg.unwrap_or_default()).await,
                 "canvas:quizzes:create_event_partitions" => partitions::create(&pool).await,
@@ -86,7 +91,10 @@ fn run(task: &str) -> Result<()> {
         {
             return database(action, Some(values));
         }
-        if name == "canvas:quizzes:dump_events" {
+        if matches!(
+            name,
+            "canvas:quizzes:dump_events" | "canvas:quizzes:generate_events_from_snapshots"
+        ) {
             return database(name, Some(values));
         }
         if name == "doc:openapi" {
@@ -151,6 +159,9 @@ fn run(task: &str) -> Result<()> {
         }
         "db:generate_security_key" => setup::keys().map(|_| ()),
         "db:initial_setup"
+        | "db:configure_admin"
+        | "db:create_user"
+        | "canvas:quizzes:generate_events_from_snapshots"
         | "db:nuke"
         | "db:configure_account_name"
         | "db:configure_statistics_collection"

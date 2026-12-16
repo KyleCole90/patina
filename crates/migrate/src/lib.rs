@@ -2,6 +2,7 @@
 mod content;
 mod deployments;
 mod fixups;
+pub mod installer;
 pub mod jobs;
 mod lti;
 mod ranges;
