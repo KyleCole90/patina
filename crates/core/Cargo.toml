@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+libyaml-safer = "0.3"
 aes = "0.8"
 base64 = "0.22"
 cbc = { version = "0.1", features = ["alloc"] }

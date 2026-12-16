@@ -6,6 +6,7 @@
 pub mod defs;
 pub mod eval;
 pub mod hooks;
+pub mod policy;
 
 pub use defs::{AppliesTo, Definition, Environment, Registry, State};
 pub use eval::{Env, EvalError, Kind, Lookup, Resolved, Target};

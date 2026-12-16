@@ -6,34 +6,48 @@
 
 use serde_json::{Map, Value as Json};
 
-use crate::yaml::{self, Date, Time, Value};
+use crate::yaml::{self, Date, Error, Time, Value};
 
-/// A value whose JSON this port doesn't model; Rust falls back for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unmodeled(pub &'static str);
+fn binary(bytes: &[u8]) -> Result<String, Error> {
+    std::str::from_utf8(bytes).map(str::to_owned).map_err(|error| {
+        let at = error.valid_up_to();
+        let bad = bytes[at..].iter().take(5).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        Error::Raised("JSON::GeneratorError", format!("Invalid Unicode [{bad}] at {at}"))
+    })
+}
+
+/// Array#to_s and Hash#to_s inspect their members, including quotes on
+/// strings and the leading colon of a symbol.
+fn inspect(v: &Value) -> Result<String, Error> {
+    Ok(match v {
+        Value::Nil => "nil".into(),
+        Value::Str(s) => format!("{s:?}"),
+        Value::Binary(b) => format!("{:?}", binary(b)?),
+        Value::Symbol(s) => format!(":{s}"),
+        _ => v.key_to_s()?,
+    })
+}
 
 impl Value {
     /// `value.as_json` in Rails, a `TimeWithZone` in the zone it was stored with.
-    pub fn as_json(&self) -> Result<Json, Unmodeled> {
+    pub fn as_json(&self) -> Result<Json, Error> {
         self.to_json(Zone::Stored)
     }
 
     /// `value.as_json` with Canvas's `JsonTimeInUTC`: a `TimeWithZone` in UTC.
-    pub fn as_json_utc(&self) -> Result<Json, Unmodeled> {
+    pub fn as_json_utc(&self) -> Result<Json, Error> {
         self.to_json(Zone::Utc)
     }
 
-    fn to_json(&self, zone: Zone) -> Result<Json, Unmodeled> {
+    fn to_json(&self, zone: Zone) -> Result<Json, Error> {
         Ok(match self {
             Value::Nil => Json::Null,
             Value::Bool(b) => Json::Bool(*b),
             Value::Int(n) => Json::from(*n),
             Value::Float(x) => float(*x),
-            Value::BigDecimal(s) => float(yaml::parse_bigdecimal(s).map_err(|_| Unmodeled("BigDecimal"))?),
+            Value::BigDecimal(s) => float(yaml::parse_bigdecimal(s)?),
             Value::Str(s) | Value::Symbol(s) => Json::String(s.clone()),
-            Value::Binary(b) => Json::String(
-                String::from_utf8(b.clone()).map_err(|_| Unmodeled("binary string"))?,
-            ),
+            Value::Binary(b) => Json::String(binary(b)?),
             Value::Date(d) => Json::String(date(d)),
             Value::Time(t) => Json::String(xmlschema(t, "Z")),
             Value::DateTime(t) => Json::String(xmlschema(t, "+00:00")),
@@ -48,7 +62,7 @@ impl Value {
     }
 
     /// `key.to_s` for a hash key, as `Hash#as_json` stringifies keys.
-    pub fn key_to_s(&self) -> Result<String, Unmodeled> {
+    pub fn key_to_s(&self) -> Result<String, Error> {
         Ok(match self {
             Value::Nil => String::new(),
             Value::Bool(b) => b.to_string(),
@@ -56,7 +70,35 @@ impl Value {
             Value::Float(x) => float_to_s(*x),
             Value::Str(s) | Value::Symbol(s) => s.clone(),
             Value::Date(d) => date(d),
-            _ => return Err(Unmodeled("hash key")),
+            Value::Binary(b) => binary(b)?,
+            Value::BigDecimal(s) => s.split_once(':').map_or(s.as_str(), |(_, v)| v).into(),
+            Value::Time(t) => {
+                let offset = if t.utc {
+                    "UTC".to_owned()
+                } else {
+                    let sign = if t.utc_offset < 0 { '-' } else { '+' };
+                    let off = t.utc_offset.unsigned_abs();
+                    format!("{sign}{:02}{:02}", off / 3600, off / 60 % 60)
+                };
+                format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} {offset}",
+                    t.year, t.month, t.day, t.hour, t.min, t.sec)
+            }
+            Value::DateTime(t) => xmlschema(t, "+00:00"),
+            Value::Array(items) => format!("[{}]", items.iter().map(inspect).collect::<Result<Vec<_>, _>>()?.join(", ")),
+            Value::Hash(items) | Value::HashWithIndifferentAccess(items) => {
+                let fields = items.iter().map(|(k, v)| {
+                    let key = match k {
+                        Value::Symbol(s) => format!("{s}:"),
+                        _ => format!("{} =>", inspect(k)?),
+                    };
+                    Ok(format!("{key} {}", inspect(v)?))
+                }).collect::<Result<Vec<_>, Error>>()?;
+                format!("{{{}}}", fields.join(", "))
+            }
+            Value::Object { class, ivars } => match object(class, ivars, Zone::Stored)? {
+                Json::String(s) => s,
+                other => other.to_string(),
+            },
         })
     }
 }
@@ -99,7 +141,7 @@ enum Zone {
     Utc,
 }
 
-fn hash(entries: &[(Value, Value)], zone: Zone) -> Result<Json, Unmodeled> {
+fn hash(entries: &[(Value, Value)], zone: Zone) -> Result<Json, Error> {
     let mut map = Map::new();
     for (k, v) in entries {
         map.insert(k.key_to_s()?, v.to_json(zone)?);
@@ -111,13 +153,18 @@ fn ivar<'a>(ivars: &'a [(Value, Value)], name: &str) -> Option<&'a Value> {
     ivars.iter().find_map(|(k, v)| (k.as_str() == Some(name)).then_some(v))
 }
 
-fn object(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<Json, Unmodeled> {
+fn object(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<Json, Error> {
     match class {
         "ActiveSupport::TimeWithZone" => {
-            let (Some(Value::Time(utc)), Some(Value::Time(local))) =
-                (ivar(ivars, "utc"), ivar(ivars, "time"))
-            else {
-                return Err(Unmodeled("TimeWithZone"));
+            let (utc, local) = match (ivar(ivars, "utc"), ivar(ivars, "time")) {
+                (Some(Value::Time(utc)), Some(Value::Time(local))) => (utc, local),
+                (Some(Value::Time(t)), _) | (_, Some(Value::Time(t))) => {
+                    if ivar(ivars, "zone").is_none() {
+                        return Err(Error::Raised("NoMethodError", "undefined method 'period_for_utc' for nil".into()));
+                    }
+                    (t, t)
+                }
+                _ => return Err(Error::Raised("NoMethodError", "undefined method 'utc?' for nil".into())),
             };
             if let Zone::Utc = zone {
                 return Ok(Json::String(xmlschema(utc, "Z")));
@@ -132,15 +179,17 @@ fn object(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<Json, Unm
         }
         "ActiveSupport::TimeZone" => match ivar(ivars, "name") {
             Some(Value::Str(name)) => Ok(Json::String(name.clone())),
-            _ => Err(Unmodeled("TimeZone")),
+            _ => Err(Error::Raised("TZInfo::InvalidTimezoneIdentifier", "Invalid identifier: nil".into())),
         },
         "URI::HTTP" | "URI::HTTPS" => uri(class, ivars).map(Json::String),
+        "Class" => Ok(Json::String(ivar(ivars, "name").and_then(Value::as_str).unwrap_or_default().into())),
+        "StandardError" => Ok(Json::String(ivar(ivars, "message").and_then(Value::as_str).unwrap_or(class).into())),
         "OpenStruct" | "OpenObject" => hash(ivars, zone),
         "Set" => match ivar(ivars, "hash") {
             Some(Value::Hash(members)) => Ok(Json::Array(
                 members.iter().map(|(k, _)| k.to_json(zone)).collect::<Result<_, _>>()?,
             )),
-            _ => Err(Unmodeled("Set")),
+            _ => Err(Error::Raised("NoMethodError", "undefined method 'default=' for nil".into())),
         },
         _ => {
             // Object#as_json: instance_values
@@ -163,12 +212,12 @@ fn seconds(t: &Time) -> i64 {
 }
 
 /// `URI::Generic#to_s`.
-fn uri(class: &str, ivars: &[(Value, Value)]) -> Result<String, Unmodeled> {
+fn uri(class: &str, ivars: &[(Value, Value)]) -> Result<String, Error> {
     let get = |name| match ivar(ivars, name) {
         None | Some(Value::Nil) => Ok(None),
         Some(Value::Str(s)) => Ok(Some(s.clone())),
         Some(Value::Int(n)) => Ok(Some(n.to_string())),
-        _ => Err(Unmodeled("URI part")),
+        _ => Err(Error::Raised("TypeError", "no implicit conversion into String".into())),
     };
     let default_port = if class == "URI::HTTPS" { "443" } else { "80" };
     let mut s = String::new();
@@ -194,7 +243,14 @@ fn uri(class: &str, ivars: &[(Value, Value)]) -> Result<String, Unmodeled> {
             s.push_str(&port);
         }
     }
-    s.push_str(&get("path")?.unwrap_or_default());
+    if let Some(path) = get("path")? {
+        s.push_str(&path);
+    } else if get("opaque")?.is_none() {
+        if get("host")?.is_some() {
+            return Err(Error::Raised("NoMethodError", "undefined method 'empty?' for nil".into()));
+        }
+        return Err(Error::Raised("TypeError", "no implicit conversion of nil into String".into()));
+    }
     if let Some(q) = get("query")? {
         s.push('?');
         s.push_str(&q);

@@ -6,7 +6,7 @@
 //! strings (with Psych's quoting and libyaml's formatting), binary strings,
 //! symbols, `Date`, `Time`, `DateTime`, arrays, hashes,
 //! `!ruby/hash:ActiveSupport::HashWithIndifferentAccess`, and `!ruby/object:*`
-//! ivar mappings. Anything outside the subset is an error; nothing is guessed.
+//! ivar mappings. libyaml events preserve explicit tags and scalar styles.
 
 use base64::Engine as _;
 use std::collections::HashMap;
@@ -66,43 +66,31 @@ pub enum Value {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    Empty,
+    Raised(&'static str, String),
     Syntax(String),
     Unsupported(String),
     InvalidScalar(String),
-    TrailingContent,
     /// A tag naming a class Canvas's `SafeYAML` doesn't permit:
     /// `Psych::DisallowedClass`, "Tried to load unspecified class: <name>".
     Disallowed(String),
 }
 
 impl Error {
-    /// The exception class Canvas's `YAML.load` raises on the same input, or
-    /// `"unmodeled"` where Psych would load it but this codec can't.
     pub fn ruby_class(&self) -> &'static str {
         match self {
+            Error::Raised(class, _) => class,
             Error::Disallowed(_) => "Psych::DisallowedClass",
-            // libyaml accepts some layouts this parser rejects (deeper `- `
-            // lines folded into a plain scalar), so a syntax error here
-            // doesn't prove Psych raises too.
-            Error::Syntax(_)
-            | Error::TrailingContent
-            | Error::InvalidScalar(_)
-            | Error::Empty
-            | Error::Unsupported(_) => "unmodeled",
+            Error::Syntax(_) => "Psych::SyntaxError",
+            Error::InvalidScalar(_) => "TypeError",
+            Error::Unsupported(_) => "ArgumentError",
         }
-    }
-
-    /// Whether Canvas's Psych raises on this input too, so a request that
-    /// loads it answers Rails' 500 rather than going to Rails.
-    pub fn raised_in_rails_too(&self) -> bool {
-        self.ruby_class() != "unmodeled"
     }
 
     /// The `ErrorReport` message Rails records.
     pub fn ruby_message(&self) -> String {
         match self {
             Error::Disallowed(class) => format!("Tried to load unspecified class: {class}"),
+            Error::Raised(_, message) | Error::Syntax(message) => message.clone(),
             e => e.to_string(),
         }
     }
@@ -111,11 +99,10 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Empty => write!(f, "empty YAML input"),
+            Error::Raised(class, message) => write!(f, "{class}: {message}"),
             Error::Syntax(s) => write!(f, "YAML syntax error: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported YAML construct: {s}"),
             Error::InvalidScalar(s) => write!(f, "invalid YAML scalar: {s}"),
-            Error::TrailingContent => write!(f, "trailing content after YAML document"),
             Error::Disallowed(c) => write!(f, "Tried to load unspecified class: {c}"),
         }
     }
@@ -225,7 +212,13 @@ pub fn parse_bigdecimal(dump: &str) -> Result<f64, Error> {
 
 /// Decode a Psych YAML document into a [`Value`].
 pub fn decode(yaml: &str) -> Result<Value, Error> {
-    let mut parser = Parser::new(yaml);
+    // Psych receives a Ruby UTF-8 string, so a leading BOM counts
+    // towards the column of a following document marker.
+    let indented;
+    let mut parser = Parser::new(if let Some(rest) = yaml.strip_prefix('\u{feff}') {
+        indented = format!(" {rest}");
+        &indented
+    } else { yaml });
     parser.parse_document()
 }
 
@@ -332,1193 +325,94 @@ pub fn encode_ruby(value: &RubyValue) -> String {
 // ============================================================================
 
 struct Parser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+    events: libyaml_safer::Parser<&'a [u8]>,
     anchors: HashMap<String, Value>,
-}
-
-#[derive(Clone, Debug)]
-struct Props {
-    tag: Option<String>,
-    anchor: Option<String>,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-            anchors: HashMap::new(),
-        }
+        let mut events = libyaml_safer::Parser::new();
+        events.set_input(src.as_bytes());
+        Self { events, anchors: HashMap::new() }
     }
 
-    fn eof(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos + offset).copied()
-    }
-
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-
-    fn skip_spaces(&mut self) {
-        while self.peek() == Some(b' ') {
-            self.pos += 1;
-        }
-    }
-
-    fn skip_blank_and_comments(&mut self) {
-        loop {
-            let start = self.pos;
-            while matches!(self.peek(), Some(b' ' | b'\t')) {
-                self.pos += 1;
-            }
-            if self.peek() == Some(b'#') {
-                while let Some(b) = self.peek() {
-                    self.pos += 1;
-                    if b == b'\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
-                self.pos += 2;
-                continue;
-            }
-            if self.peek() == Some(b'\n') {
-                self.pos += 1;
-                continue;
-            }
-            self.pos = start;
-            break;
-        }
-    }
-
-    fn consume_line_end(&mut self) -> Result<(), Error> {
-        self.skip_spaces();
-        if self.peek() == Some(b'#') {
-            while let Some(b) = self.peek() {
-                if b == b'\n' || b == b'\r' {
-                    break;
-                }
-                self.pos += 1;
-            }
-        }
-        match self.peek() {
-            None => Ok(()),
-            Some(b'\n') => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(b'\r') if self.peek_at(1) == Some(b'\n') => {
-                self.pos += 2;
-                Ok(())
-            }
-            Some(b) => Err(Error::Syntax(format!(
-                "unexpected byte {:?} at offset {}",
-                b as char, self.pos
-            ))),
-        }
-    }
-
-    /// Column (0-based) of current position on its line.
-    fn current_col(&self) -> usize {
-        let mut i = self.pos;
-        while i > 0 && self.bytes[i - 1] != b'\n' {
-            i -= 1;
-        }
-        self.pos - i
-    }
-
-    /// Count leading spaces at start of current line (caller must be at col 0).
-    fn line_indent(&self) -> usize {
-        let mut n = 0;
-        while self.peek_at(n) == Some(b' ') {
-            n += 1;
-        }
-        n
-    }
-
-    fn is_doc_end(&self) -> bool {
-        self.rest().starts_with("...")
-            && matches!(self.peek_at(3), None | Some(b'\n' | b'\r' | b' ' | b'\t'))
-    }
-
-    fn is_doc_start(&self) -> bool {
-        self.rest().starts_with("---")
-            && matches!(self.peek_at(3), None | Some(b'\n' | b'\r' | b' ' | b'\t'))
+    fn event(&mut self) -> Result<libyaml_safer::EventData, Error> {
+        self.events.parse().map(|e| e.data).map_err(|e| {
+            let mark = e.problem_mark().unwrap_or_default();
+            let context = e.context().map(|c| format!(" {c}")).unwrap_or_default();
+            Error::Syntax(format!("(<unknown>): {}{context} at line {} column {}",
+                e.problem(), mark.line + 1, mark.column + 1))
+        })
     }
 
     fn parse_document(&mut self) -> Result<Value, Error> {
-        if self.src.is_empty() {
-            return Err(Error::Empty);
-        }
-        if self.src.trim().is_empty() {
+        use libyaml_safer::EventData::*;
+        self.event()?; // StreamStart
+        if matches!(self.event()?, StreamEnd) {
             return Ok(Value::Nil);
         }
-        self.skip_blank_and_comments();
-        // Optional %YAML directive
-        while self.rest().starts_with('%') {
-            while let Some(b) = self.peek() {
-                self.pos += 1;
-                if b == b'\n' {
-                    break;
-                }
-            }
-            self.skip_blank_and_comments();
-        }
-        if self.rest().starts_with('\u{feff}') {
-            return Err(Error::Unsupported("byte order mark".into()));
-        }
-        if self.is_doc_start() {
-            self.pos += 3;
-            self.skip_spaces();
-            if self.peek() == Some(b'#') {
-                while !matches!(self.peek(), None | Some(b'\n')) {
-                    self.pos += 1;
-                }
-            }
-        }
-
-        // Check for empty/nil root right after `---`
-        let val = if self.eof() {
-            Value::Nil
-        } else if self.peek() == Some(b'\n') || (self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n')) {
-            self.consume_line_end()?;
-            self.skip_blank_and_comments();
-            if self.eof() || self.is_doc_end() {
-                Value::Nil
-            } else {
-                let indent = self.line_indent();
-                self.pos += indent;
-                self.parse_node(indent as isize, false)?
-            }
-        } else {
-            self.parse_node(-1, true)?
-        };
-
-        self.skip_blank_and_comments();
-        // Psych.load returns the first document; what follows its end marker
-        // or the next `---` is never revived.
-        if self.is_doc_end() || self.is_doc_start() {
-            return Ok(val);
-        }
-        if !self.eof() {
-            return Err(Error::TrailingContent);
-        }
-        Ok(val)
+        let first = self.event()?;
+        let value = self.node(first, 0)?;
+        self.event()?; // DocumentEnd; Psych.load stops after the first document.
+        Ok(value)
     }
 
-    fn parse_props(&mut self) -> Result<Props, Error> {
-        let mut props = Props {
-            tag: None,
-            anchor: None,
-        };
-        loop {
-            self.skip_spaces();
-            match self.peek() {
-                Some(b'!') => {
-                    if props.tag.is_some() {
-                        return Err(Error::Syntax("duplicate tag".into()));
-                    }
-                    let start = self.pos;
-                    while let Some(b) = self.peek() {
-                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}') {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    props.tag = Some(self.src[start..self.pos].to_string());
+    fn node(&mut self, event: libyaml_safer::EventData, depth: usize) -> Result<Value, Error> {
+        use libyaml_safer::EventData::*;
+        if depth > 256 {
+            return Err(Error::Raised("SystemStackError", "stack level too deep".into()));
+        }
+        let (anchor, value) = match event {
+            Alias { anchor } => return self.anchors.get(&anchor).cloned().ok_or_else(||
+                Error::Raised("Psych::AnchorNotDefined", format!("An alias referenced an unknown anchor: {anchor}"))),
+            Scalar { anchor, tag, value, quoted_implicit, .. } =>
+                (anchor, self.apply_tag_scalar(tag.as_deref(), &value, quoted_implicit)?),
+            SequenceStart { anchor, tag, .. } => {
+                let mut items = Vec::new();
+                loop {
+                    let item = self.event()?;
+                    if matches!(item, SequenceEnd) { break; }
+                    items.push(self.node(item, depth + 1)?);
                 }
-                Some(b'&') => {
-                    if props.anchor.is_some() {
-                        return Err(Error::Syntax("duplicate anchor".into()));
-                    }
-                    self.pos += 1;
-                    let start = self.pos;
-                    while let Some(b) = self.peek() {
-                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'[' | b']' | b'{' | b'}') {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    if self.pos == start {
-                        return Err(Error::Syntax("empty anchor".into()));
-                    }
-                    props.anchor = Some(self.src[start..self.pos].to_string());
-                }
-                _ => break,
-            }
-        }
-        Ok(props)
-    }
-
-    /// Parse a YAML node. `parent_indent` is the indent of the enclosing container
-    /// (-1 at document root). `inline` is true when positioned on the same line as
-    /// `--- `, `- `, or `key: `.
-    fn parse_node(&mut self, parent_indent: isize, inline: bool) -> Result<Value, Error> {
-        self.skip_spaces();
-        if self.peek() == Some(b'*') {
-            self.pos += 1;
-            let start = self.pos;
-            while let Some(b) = self.peek() {
-                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}') {
-                    break;
-                }
-                self.pos += 1;
-            }
-            let name = &self.src[start..self.pos];
-            let val = self
-                .anchors
-                .get(name)
-                .cloned()
-                .ok_or_else(|| Error::Syntax(format!("unknown alias *{name}")))?;
-            if inline {
-                self.consume_line_end()?;
-            }
-            return Ok(val);
-        }
-
-        let start_pos = self.pos;
-        let props = self.parse_props()?;
-        self.skip_spaces();
-
-        // If properties were followed by newline, the node content begins on the next line.
-        if (props.tag.is_some() || props.anchor.is_some())
-            && matches!(self.peek(), None | Some(b'\n' | b'\r' | b'#'))
-        {
-            if props.tag.as_deref() == Some("!ruby/symbol") {
-                self.consume_line_end()?;
-                let v = Value::Symbol(String::new());
-                self.register_anchor(&props.anchor, &v);
-                return Ok(v);
-            }
-            self.consume_line_end()?;
-            self.skip_blank_and_comments();
-            if self.eof() || self.is_doc_end() {
-                let v = self.apply_tag_scalar(props.tag.as_deref(), "", false)?;
-                self.register_anchor(&props.anchor, &v);
-                return Ok(v);
-            }
-            let next_indent = self.line_indent();
-            // `key: &1` with its block sequence at the key's own indent
-            let seq_at_parent = next_indent as isize == parent_indent
-                && self.peek_at(next_indent) == Some(b'-')
-                && matches!(self.peek_at(next_indent + 1), None | Some(b' ' | b'\n' | b'\r'));
-            if (next_indent as isize) <= parent_indent && !seq_at_parent {
-                let v = self.apply_tag_scalar(props.tag.as_deref(), "", false)?;
-                self.register_anchor(&props.anchor, &v);
-                return Ok(v);
-            }
-            self.pos += next_indent;
-            return self.parse_node_body(next_indent, props, false);
-        }
-
-        // If properties sit inline on the first key of a block mapping (e.g. `!ruby/symbol '': 1`),
-        // rewind so `parse_block_map` attaches them to the key, not the mapping.
-        if (props.tag.is_some() || props.anchor.is_some()) && self.looks_like_mapping_key() {
-            self.pos = start_pos;
-            let col = self.current_col();
-            return self.parse_node_body(
-                col,
-                Props {
-                    tag: None,
-                    anchor: None,
-                },
-                inline,
-            );
-        }
-
-        let col = self.current_col();
-        self.parse_node_body(col, props, inline)
-    }
-
-    fn register_anchor(&mut self, anchor: &Option<String>, val: &Value) {
-        if let Some(a) = anchor {
-            self.anchors.insert(a.clone(), val.clone());
-        }
-    }
-
-    fn parse_node_body(&mut self, col: usize, props: Props, inline: bool) -> Result<Value, Error> {
-        let val = match self.peek() {
-            None | Some(b'\n' | b'\r' | b'#') => {
-                self.consume_line_end()?;
-                self.apply_tag_scalar(props.tag.as_deref(), "", false)?
-            }
-            Some(b'[') => {
-                let items = self.parse_flow_seq()?;
-                self.consume_line_end()?;
-                self.apply_tag_seq(props.tag.as_deref(), items)?
-            }
-            Some(b'{') => {
-                let entries = self.parse_flow_map()?;
-                self.consume_line_end()?;
-                self.apply_tag_map(props.tag.as_deref(), entries)?
-            }
-            Some(b'|' | b'>') => {
-                let s = self.parse_block_scalar(if inline {
-                    // For inline `key: |` or `- |`, the parent indent is the line's indent
-                    self.line_start_indent()
-                } else {
-                    col
-                })?;
-                self.apply_tag_scalar(props.tag.as_deref(), &s, true)?
-            }
-            Some(b'-') if matches!(self.peek_at(1), None | Some(b' ' | b'\n' | b'\r')) => {
-                let items = self.parse_block_seq(col)?;
-                self.apply_tag_seq(props.tag.as_deref(), items)?
-            }
-            _ => {
-                // Could be a block mapping or a scalar!
-                // Check if this starts a block mapping entry on the current line.
-                if self.looks_like_mapping_key() {
-                    let entries = self.parse_block_map(col)?;
-                    self.apply_tag_map(props.tag.as_deref(), entries)?
-                } else {
-                    let (raw, quoted) = self.parse_inline_scalar(col)?;
-                    self.apply_tag_scalar(props.tag.as_deref(), &raw, quoted)?
-                }
-            }
-        };
-        self.register_anchor(&props.anchor, &val);
-        Ok(val)
-    }
-
-    fn line_start_indent(&self) -> usize {
-        let mut start = self.pos;
-        while start > 0 && self.bytes[start - 1] != b'\n' {
-            start -= 1;
-        }
-        let mut n = 0;
-        while start + n < self.bytes.len() && self.bytes[start + n] == b' ' {
-            n += 1;
-        }
-        n
-    }
-
-    /// Returns true if the current position starts a block mapping key (`key: ...`).
-    fn looks_like_mapping_key(&self) -> bool {
-        let b = self.bytes;
-        let mut i = self.pos;
-        if i >= b.len() {
-            return false;
-        }
-        // Skip optional !tag / &anchor properties on the key
-        loop {
-            while i < b.len() && b[i] == b' ' {
-                i += 1;
-            }
-            if i < b.len() && (b[i] == b'!' || b[i] == b'&') {
-                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-                    i += 1;
-                }
-                continue;
-            }
-            break;
-        }
-        if i >= b.len() {
-            return false;
-        }
-        // A colon inside a flow collection belongs to that collection, not
-        // to a second block mapping entry on the same line.
-        if matches!(b[i], b'{' | b'[') {
-            return false;
-        }
-        let key_start = i;
-        if b[i] == b'?' && matches!(b.get(i + 1), None | Some(b' ' | b'\n' | b'\r')) {
-            return true;
-        }
-        if b[i] == b'\'' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\'' {
-                    if b.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                if b[i] == b'\n' {
-                    return false;
-                }
-                i += 1;
-            }
-            while i < b.len() && b[i] == b' ' {
-                i += 1;
-            }
-            return b.get(i) == Some(&b':')
-                && matches!(b.get(i + 1), None | Some(b' ' | b'\n' | b'\r'));
-        }
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                if b[i] == b'\n' {
-                    return false;
-                }
-                i += 1;
-            }
-            while i < b.len() && b[i] == b' ' {
-                i += 1;
-            }
-            return b.get(i) == Some(&b':')
-                && matches!(b.get(i + 1), None | Some(b' ' | b'\n' | b'\r'));
-        }
-        // Plain key: scan to end of line for `:` followed by space/newline/EOF
-        while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
-            if b[i] == b':' && matches!(b.get(i + 1), None | Some(b' ' | b'\n' | b'\r')) {
-                // Make sure key isn't empty (`:` alone)
-                return i > key_start;
-            }
-            if b[i] == b'#' && i > key_start && b[i - 1] == b' ' {
-                return false;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    fn parse_block_seq(&mut self, indent: usize) -> Result<Vec<Value>, Error> {
-        let mut items = Vec::new();
-        loop {
-            // Expect `-` at `indent`
-            if self.peek() != Some(b'-')
-                || !matches!(self.peek_at(1), None | Some(b' ' | b'\n' | b'\r'))
-            {
-                return Err(Error::Syntax(format!(
-                    "expected '-' in sequence at offset {}",
-                    self.pos
-                )));
-            }
-            self.pos += 1;
-            if self.peek() == Some(b' ') {
-                self.pos += 1;
-                // Parse inline item (its parent indent is `indent`)
-                let item = self.parse_node(indent as isize, true)?;
-                items.push(item);
-            } else {
-                // `-` followed by newline or EOF
-                self.consume_line_end()?;
-                self.skip_blank_and_comments();
-                if self.eof() || self.is_doc_end() {
-                    items.push(Value::Nil);
-                } else {
-                    let next_ind = self.line_indent();
-                    if next_ind > indent {
-                        self.pos += next_ind;
-                        items.push(self.parse_node(indent as isize, false)?);
-                    } else {
-                        items.push(Value::Nil);
-                    }
-                }
-            }
-
-            self.skip_blank_and_comments();
-            if self.eof() || self.is_doc_end() {
-                break;
-            }
-            let next_ind = self.line_indent();
-            if next_ind < indent {
-                break;
-            }
-            if next_ind > indent {
-                return Err(Error::Syntax(format!(
-                    "unexpected indentation {} (expected {}) at offset {}",
-                    next_ind, indent, self.pos
-                )));
-            }
-            if self.peek_at(next_ind) == Some(b'-')
-                && matches!(self.peek_at(next_ind + 1), None | Some(b' ' | b'\n' | b'\r'))
-            {
-                self.pos += next_ind;
-            } else {
-                break;
-            }
-        }
-        Ok(items)
-    }
-
-    fn parse_block_map(&mut self, indent: usize) -> Result<Vec<(Value, Value)>, Error> {
-        let mut entries = Vec::new();
-        loop {
-            let key = if self.peek() == Some(b'?')
-                && matches!(self.peek_at(1), None | Some(b' ' | b'\n' | b'\r'))
-            {
-                self.pos += 1;
-                if self.peek() == Some(b' ') {
-                    self.pos += 1;
-                }
-                let k = self.parse_node(indent as isize, true)?;
-                self.skip_blank_and_comments();
-                let next_ind = self.line_indent();
-                if next_ind != indent || self.peek_at(next_ind) != Some(b':') {
-                    return Err(Error::Syntax("expected ':' for complex mapping key".into()));
-                }
-                self.pos += next_ind + 1;
-                k
-            } else {
-                self.parse_mapping_key()?
-            };
-
-            // Now positioned right after `:`
-            if self.peek() == Some(b' ') {
-                self.pos += 1;
-                // Check if rest of line is empty/comment -> value is Nil or nested block
-                let save = self.pos;
-                self.skip_spaces();
-                if matches!(self.peek(), None | Some(b'\n' | b'\r' | b'#')) {
-                    self.consume_line_end()?;
-                    let val = self.parse_mapping_value_next_line(indent)?;
-                    insert_entry(&mut entries, key, val);
-                } else {
-                    self.pos = save;
-                    // libyaml: "mapping values are not allowed in this context"
-                    if self.peek() != Some(b'*') && self.looks_like_mapping_key() {
-                        return Err(Error::Syntax(
-                            "mapping values are not allowed in this context".into(),
-                        ));
-                    }
-                    let val = self.parse_node(indent as isize, true)?;
-                    insert_entry(&mut entries, key, val);
-                }
-            } else if matches!(self.peek(), None | Some(b'\n' | b'\r')) {
-                self.consume_line_end()?;
-                let val = self.parse_mapping_value_next_line(indent)?;
-                insert_entry(&mut entries, key, val);
-            } else {
-                return Err(Error::Syntax(format!(
-                    "expected space or newline after ':' at offset {}",
-                    self.pos
-                )));
-            }
-
-            self.skip_blank_and_comments();
-            if self.eof() || self.is_doc_end() {
-                break;
-            }
-            let next_ind = self.line_indent();
-            if next_ind < indent {
-                break;
-            }
-            if next_ind > indent {
-                return Err(Error::Syntax(format!(
-                    "unexpected indentation {} in mapping (expected {}) at offset {}",
-                    next_ind, indent, self.pos
-                )));
-            }
-            // Check if next line is actually another mapping entry (not a sequence `- `)
-            let save = self.pos;
-            self.pos += next_ind;
-            if !self.looks_like_mapping_key() {
-                self.pos = save;
-                break;
-            }
-        }
-        Ok(entries)
-    }
-
-    fn parse_mapping_value_next_line(&mut self, key_indent: usize) -> Result<Value, Error> {
-        self.skip_blank_and_comments();
-        if self.eof() || self.is_doc_end() {
-            return Ok(Value::Nil);
-        }
-        let next_ind = self.line_indent();
-        // A block sequence can sit at the SAME indent as the mapping key!
-        if next_ind == key_indent
-            && self.peek_at(next_ind) == Some(b'-')
-            && matches!(self.peek_at(next_ind + 1), None | Some(b' ' | b'\n' | b'\r'))
-        {
-            self.pos += next_ind;
-            return self.parse_node(key_indent as isize, false);
-        }
-        if next_ind > key_indent {
-            self.pos += next_ind;
-            return self.parse_node(key_indent as isize, false);
-        }
-        Ok(Value::Nil)
-    }
-
-    fn parse_mapping_key(&mut self) -> Result<Value, Error> {
-        let props = self.parse_props()?;
-        self.skip_spaces();
-        let (raw, quoted) = match self.peek() {
-            Some(b'\'') => (self.parse_single_quoted()?, true),
-            Some(b'"') => (self.parse_double_quoted()?, true),
-            _ => {
-                let start = self.pos;
-                while let Some(b) = self.peek() {
-                    if b == b':' && matches!(self.peek_at(1), None | Some(b' ' | b'\n' | b'\r')) {
-                        break;
-                    }
-                    if b == b'\n' || b == b'\r' {
-                        return Err(Error::Syntax("unterminated mapping key".into()));
-                    }
-                    self.pos += 1;
-                }
-                let s = self.src[start..self.pos].trim_end_matches(' ').to_string();
-                (s, false)
-            }
-        };
-        self.skip_spaces();
-        if self.peek() != Some(b':') {
-            return Err(Error::Syntax(format!(
-                "expected ':' after mapping key at offset {}",
-                self.pos
-            )));
-        }
-        self.pos += 1;
-        let v = self.apply_tag_scalar(props.tag.as_deref(), &raw, quoted)?;
-        self.register_anchor(&props.anchor, &v);
-        Ok(v)
-    }
-
-    fn parse_flow_seq(&mut self) -> Result<Vec<Value>, Error> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        loop {
-            self.skip_flow_ws();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return Ok(items);
-            }
-            if self.eof() {
-                return Err(Error::Syntax("unclosed flow sequence '['".into()));
-            }
-            items.push(self.parse_flow_node()?);
-            self.skip_flow_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(items);
-                }
-                _ => return Err(Error::Syntax("expected ',' or ']' in flow sequence".into())),
-            }
-        }
-    }
-
-    fn parse_flow_map(&mut self) -> Result<Vec<(Value, Value)>, Error> {
-        self.pos += 1; // '{'
-        let mut entries = Vec::new();
-        loop {
-            self.skip_flow_ws();
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                return Ok(entries);
-            }
-            if self.eof() {
-                return Err(Error::Syntax("unclosed flow mapping '{'".into()));
-            }
-            let key = self.parse_flow_node()?;
-            self.skip_flow_ws();
-            if self.peek() != Some(b':') {
-                return Err(Error::Syntax("expected ':' in flow mapping".into()));
-            }
-            self.pos += 1;
-            self.skip_flow_ws();
-            let val = if matches!(self.peek(), Some(b',' | b'}')) {
-                Value::Nil
-            } else {
-                self.parse_flow_node()?
-            };
-            insert_entry(&mut entries, key, val);
-            self.skip_flow_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(entries);
-                }
-                _ => return Err(Error::Syntax("expected ',' or '}' in flow mapping".into())),
-            }
-        }
-    }
-
-    fn skip_flow_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn parse_flow_node(&mut self) -> Result<Value, Error> {
-        self.skip_flow_ws();
-        let props = self.parse_props()?;
-        self.skip_flow_ws();
-        let val = match self.peek() {
-            Some(b'[') => {
-                let items = self.parse_flow_seq()?;
-                self.apply_tag_seq(props.tag.as_deref(), items)?
-            }
-            Some(b'{') => {
-                let entries = self.parse_flow_map()?;
-                self.apply_tag_map(props.tag.as_deref(), entries)?
-            }
-            Some(b'\'') => {
-                let s = self.parse_single_quoted()?;
-                self.apply_tag_scalar(props.tag.as_deref(), &s, true)?
-            }
-            Some(b'"') => {
-                let s = self.parse_double_quoted()?;
-                self.apply_tag_scalar(props.tag.as_deref(), &s, true)?
-            }
-            _ => {
-                let start = self.pos;
-                while let Some(b) = self.peek() {
-                    if matches!(b, b',' | b'[' | b']' | b'{' | b'}' | b'\n' | b'\r') {
-                        break;
-                    }
-                    if b == b':' && matches!(self.peek_at(1), None | Some(b' ' | b',' | b']' | b'}' | b'\n' | b'\r')) {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                let raw = self.src[start..self.pos].trim_end_matches([' ', '\t']);
-                self.apply_tag_scalar(props.tag.as_deref(), raw, false)?
-            }
-        };
-        self.register_anchor(&props.anchor, &val);
-        Ok(val)
-    }
-
-    fn parse_inline_scalar(&mut self, min_indent: usize) -> Result<(String, bool), Error> {
-        match self.peek() {
-            Some(b'\'') => {
-                let s = self.parse_single_quoted()?;
-                self.consume_line_end()?;
-                Ok((s, true))
-            }
-            Some(b'"') => {
-                let s = self.parse_double_quoted()?;
-                self.consume_line_end()?;
-                Ok((s, true))
-            }
-            _ => {
-                let s = self.parse_plain_scalar(min_indent)?;
-                Ok((s, false))
-            }
-        }
-    }
-
-    fn parse_plain_scalar(&mut self, _col: usize) -> Result<String, Error> {
-        let base_indent = self.line_start_indent();
-        let mut out = String::new();
-        let first_line = self.take_plain_line();
-        out.push_str(first_line);
-
-        // Multi-line plain scalar continuation (libyaml wraps long plain scalars at 80 cols)
-        loop {
-            if self.eof() {
-                break;
-            }
-            let save = self.pos;
-            let mut empty_lines = 0usize;
-            while !self.eof() {
-                let line_start = self.pos;
-                let ind = self.line_indent();
-                if matches!(self.peek_at(ind), Some(b'\n')) {
-                    self.pos = line_start + ind + 1;
-                    empty_lines += 1;
-                    continue;
-                }
-                if matches!(self.peek_at(ind), Some(b'\r')) && self.peek_at(ind + 1) == Some(b'\n') {
-                    self.pos = line_start + ind + 2;
-                    empty_lines += 1;
-                    continue;
-                }
-                break;
-            }
-            if self.eof() || self.is_doc_start() || self.is_doc_end() {
-                self.pos = save;
-                break;
-            }
-            let next_ind = self.line_indent();
-            if next_ind <= base_indent {
-                self.pos = save;
-                break;
-            }
-            // Check it's not a comment or a mapping key or sequence item
-            if matches!(self.peek_at(next_ind), Some(b'#')) {
-                self.pos = save;
-                break;
-            }
-            self.pos += next_ind;
-            if self.looks_like_mapping_key()
-                || (self.peek() == Some(b'-')
-                    && matches!(self.peek_at(1), None | Some(b' ' | b'\n' | b'\r')))
-            {
-                self.pos = save;
-                break;
-            }
-            if empty_lines == 0 {
-                out.push(' ');
-            } else {
-                for _ in 0..empty_lines {
-                    out.push('\n');
-                }
-            }
-            let cont = self.take_plain_line();
-            out.push_str(cont);
-        }
-        Ok(out)
-    }
-
-    fn take_plain_line(&mut self) -> &'a str {
-        let start = self.pos;
-        let mut end = start;
-        while let Some(b) = self.peek() {
-            if b == b'\n' {
-                self.pos += 1;
-                break;
-            }
-            if b == b'\r' && self.peek_at(1) == Some(b'\n') {
-                self.pos += 2;
-                break;
-            }
-            if b == b'#' && self.pos > start && self.bytes[self.pos - 1] == b' ' {
-                while let Some(c) = self.peek() {
-                    self.pos += 1;
-                    if c == b'\n' {
-                        break;
-                    }
-                }
-                break;
-            }
-            self.pos += 1;
-            end = self.pos;
-        }
-        self.src[start..end].trim_end_matches([' ', '\t'])
-    }
-
-    fn parse_single_quoted(&mut self) -> Result<String, Error> {
-        self.pos += 1; // opening '\''
-        let mut out = String::new();
-        while !self.eof() {
-            match self.peek().unwrap() {
-                b'\'' => {
-                    self.pos += 1;
-                    if self.peek() == Some(b'\'') {
-                        self.pos += 1;
-                        out.push('\'');
-                    } else {
-                        return Ok(out);
-                    }
-                }
-                b'\n' | b'\r' => {
-                    // YAML single-quoted line folding: trim trailing spaces on previous line,
-                    // count newlines: 1 newline -> single space, N>=2 newlines -> N-1 newlines.
-                    while out.ends_with([' ', '\t']) {
-                        out.pop();
-                    }
-                    let mut breaks = 0usize;
-                    loop {
-                        while matches!(self.peek(), Some(b' ' | b'\t')) {
-                            self.pos += 1;
-                        }
-                        if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
-                            self.pos += 2;
-                            breaks += 1;
-                        } else if self.peek() == Some(b'\n') {
-                            self.pos += 1;
-                            breaks += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if breaks == 1 {
-                        out.push(' ');
-                    } else {
-                        for _ in 0..(breaks - 1) {
-                            out.push('\n');
-                        }
-                    }
-                }
-                _ => {
-                    let ch = self.next_char()?;
-                    out.push(ch);
-                }
-            }
-        }
-        Err(Error::Syntax("unterminated single-quoted string".into()))
-    }
-
-    fn parse_double_quoted(&mut self) -> Result<String, Error> {
-        self.pos += 1; // opening '"'
-        let mut out = String::new();
-        while !self.eof() {
-            match self.peek().unwrap() {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| Error::Syntax("unterminated escape in double-quoted string".into()))?;
-                    self.pos += 1;
-                    match esc {
-                        b'0' => out.push('\0'),
-                        b'a' => out.push('\x07'),
-                        b'b' => out.push('\x08'),
-                        b't' | b'\t' => out.push('\t'),
-                        b'n' => out.push('\n'),
-                        b'v' => out.push('\x0b'),
-                        b'f' => out.push('\x0c'),
-                        b'r' => out.push('\r'),
-                        b'e' => out.push('\x1b'),
-                        b' ' => out.push(' '),
-                        b'"' => out.push('"'),
-                        b'/' => out.push('/'),
-                        b'\\' => out.push('\\'),
-                        b'N' => out.push('\u{0085}'),
-                        b'_' => out.push('\u{00A0}'),
-                        b'L' => out.push('\u{2028}'),
-                        b'P' => out.push('\u{2029}'),
-                        b'x' => out.push(self.parse_hex_char(2)?),
-                        b'u' => out.push(self.parse_hex_char(4)?),
-                        b'U' => out.push(self.parse_hex_char(8)?),
-                        b'\n' => {
-                            while matches!(self.peek(), Some(b' ' | b'\t')) {
-                                self.pos += 1;
+                let value = match tag.as_deref() {
+                    Some("!omap" | "tag:yaml.org,2002:omap") => {
+                        let mut entries = Vec::new();
+                        for item in items {
+                            if let Value::Hash(pairs) = item {
+                                for (k, v) in pairs { insert_entry(&mut entries, k, v); }
                             }
                         }
-                        b'\r' if self.peek() == Some(b'\n') => {
-                            self.pos += 1;
-                            while matches!(self.peek(), Some(b' ' | b'\t')) {
-                                self.pos += 1;
-                            }
-                        }
-                        other => {
-                            return Err(Error::Syntax(format!(
-                                "invalid escape \\{}",
-                                other as char
-                            )));
-                        }
+                        Value::Hash(entries)
                     }
-                }
-                b'\n' | b'\r' => {
-                    while out.ends_with([' ', '\t']) {
-                        out.pop();
-                    }
-                    let mut breaks = 0usize;
-                    loop {
-                        while matches!(self.peek(), Some(b' ' | b'\t')) {
-                            self.pos += 1;
-                        }
-                        if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
-                            self.pos += 2;
-                            breaks += 1;
-                        } else if self.peek() == Some(b'\n') {
-                            self.pos += 1;
-                            breaks += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if breaks == 1 {
-                        out.push(' ');
+                    Some(t) if t.starts_with("!ruby/array:") || t.starts_with("!seq:") =>
+                        return Err(Error::Disallowed(t.split_once(':').unwrap().1.into())),
+                    _ => Value::Array(items),
+                };
+                (anchor, value)
+            }
+            MappingStart { anchor, tag, .. } => {
+                let mut entries = Vec::new();
+                loop {
+                    let key = self.event()?;
+                    if matches!(key, MappingEnd) { break; }
+                    let literal = matches!(&key, Scalar { tag: Some(t), .. } if t == libyaml_safer::STR_TAG);
+                    let key = self.node(key, depth + 1)?;
+                    let val = self.event()?;
+                    let val = self.node(val, depth + 1)?;
+                    if literal {
+                        set_entry(&mut entries, key, val);
                     } else {
-                        for _ in 0..(breaks - 1) {
-                            out.push('\n');
-                        }
+                        insert_entry(&mut entries, key, val);
                     }
                 }
-                _ => {
-                    let ch = self.next_char()?;
-                    out.push(ch);
-                }
+                (anchor, self.apply_tag_map(tag.as_deref(), entries)?)
             }
+            _ => return Err(Error::Syntax("expected a YAML node".into())),
+        };
+        if let Some(name) = anchor {
+            self.anchors.insert(name, value.clone());
         }
-        Err(Error::Syntax("unterminated double-quoted string".into()))
-    }
-
-    fn parse_hex_char(&mut self, len: usize) -> Result<char, Error> {
-        if self.pos + len > self.bytes.len() {
-            return Err(Error::Syntax("truncated hex escape".into()));
-        }
-        let hex = &self.src[self.pos..self.pos + len];
-        self.pos += len;
-        let code = u32::from_str_radix(hex, 16)
-            .map_err(|_| Error::Syntax(format!("invalid hex escape {hex:?}")))?;
-        char::from_u32(code)
-            .ok_or_else(|| Error::Syntax(format!("invalid unicode scalar U+{code:X}")))
-    }
-
-    fn next_char(&mut self) -> Result<char, Error> {
-        let ch = self.rest().chars().next().ok_or(Error::Empty)?;
-        self.pos += ch.len_utf8();
-        Ok(ch)
-    }
-
-    fn parse_block_scalar(&mut self, parent_indent: usize) -> Result<String, Error> {
-        let folded = self.peek() == Some(b'>');
-        self.pos += 1; // '|' or '>'
-        let mut chomp = 0i8; // -1 = strip, 0 = clip, 1 = keep
-        let mut explicit_indent: Option<usize> = None;
-        loop {
-            match self.peek() {
-                Some(b'-') if chomp == 0 => {
-                    chomp = -1;
-                    self.pos += 1;
-                }
-                Some(b'+') if chomp == 0 => {
-                    chomp = 1;
-                    self.pos += 1;
-                }
-                Some(b @ b'1'..=b'9') if explicit_indent.is_none() => {
-                    explicit_indent = Some((b - b'0') as usize);
-                    self.pos += 1;
-                }
-                _ => break,
-            }
-        }
-        self.consume_line_end()?;
-
-        let mut content_indent: Option<usize> = explicit_indent.map(|n| parent_indent + n);
-        let mut lines: Vec<Option<String>> = Vec::new(); // None = empty line
-
-        while !self.eof() {
-            let line_start = self.pos;
-            let mut spaces = 0;
-            while self.peek_at(spaces) == Some(b' ') {
-                spaces += 1;
-            }
-            let at_eol = matches!(self.peek_at(spaces), None | Some(b'\n' | b'\r'));
-            if at_eol {
-                self.pos = line_start + spaces;
-                if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
-                    self.pos += 2;
-                } else if self.peek() == Some(b'\n') {
-                    self.pos += 1;
-                }
-                lines.push(None);
-                continue;
-            }
-
-            let ind = match content_indent {
-                Some(i) => i,
-                None => {
-                    if spaces <= parent_indent && parent_indent > 0 {
-                        self.pos = line_start;
-                        break;
-                    }
-                    if spaces == 0 && (self.is_doc_start() || self.is_doc_end()) {
-                        self.pos = line_start;
-                        break;
-                    }
-                    content_indent = Some(spaces);
-                    spaces
-                }
-            };
-
-            if spaces < ind {
-                self.pos = line_start;
-                break;
-            }
-
-            self.pos = line_start + ind;
-            let content_start = self.pos;
-            while let Some(b) = self.peek() {
-                if b == b'\n' || b == b'\r' {
-                    break;
-                }
-                self.pos += 1;
-            }
-            let line_str = self.src[content_start..self.pos].to_string();
-            if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
-                self.pos += 2;
-            } else if self.peek() == Some(b'\n') {
-                self.pos += 1;
-            }
-            lines.push(Some(line_str));
-        }
-
-        // Count trailing empty lines
-        let mut trailing_empty = 0usize;
-        while lines.last() == Some(&None) {
-            lines.pop();
-            trailing_empty += 1;
-        }
-
-        let mut out = String::new();
-        if !folded {
-            for (i, line) in lines.iter().enumerate() {
-                if i > 0 {
-                    out.push('\n');
-                }
-                if let Some(s) = line {
-                    out.push_str(s);
-                }
-            }
-        } else {
-            let mut prev_more_indented = false;
-            let mut pending_empty = 0usize;
-            for (i, line) in lines.iter().enumerate() {
-                match line {
-                    None => pending_empty += 1,
-                    Some(s) => {
-                        let more_indented = s.starts_with([' ', '\t']);
-                        if i > 0 {
-                            if pending_empty > 0 {
-                                for _ in 0..pending_empty {
-                                    out.push('\n');
-                                }
-                                if more_indented || prev_more_indented {
-                                    out.push('\n');
-                                }
-                            } else if more_indented || prev_more_indented {
-                                out.push('\n');
-                            } else {
-                                out.push(' ');
-                            }
-                        }
-                        pending_empty = 0;
-                        out.push_str(s);
-                        prev_more_indented = more_indented;
-                    }
-                }
-            }
-        }
-
-        if !lines.is_empty() || chomp == 1 {
-            match chomp {
-                -1 => {}
-                0 => {
-                    if !lines.is_empty() {
-                        out.push('\n');
-                    }
-                }
-                1 => {
-                    if !lines.is_empty() {
-                        out.push('\n');
-                    }
-                    for _ in 0..trailing_empty {
-                        out.push('\n');
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        Ok(out)
+        Ok(value)
     }
 
     fn apply_tag_scalar(&self, tag: Option<&str>, raw: &str, quoted: bool) -> Result<Value, Error> {
@@ -1532,34 +426,53 @@ impl<'a> Parser<'a> {
             }
             Some("!") if raw.is_empty() => Ok(Value::Nil),
             Some("!") | Some("!ruby/string") | Some("!str") | Some("!!str") | Some("tag:yaml.org,2002:str") => Ok(Value::Str(raw.to_string())),
-            Some("!!null") | Some("tag:yaml.org,2002:null") => Ok(Value::Nil),
+            Some("!ruby/string:ActiveSupport::SafeBuffer") => Ok(Value::Str(raw.into())),
+            Some("!ruby/class" | "!ruby/module") => {
+                if !PERMITTED_OBJECTS.contains(&raw) && !matches!(raw, "String" | "Array" | "Hash" | "Symbol" | "Time" | "Date" | "DateTime" | "BigDecimal") {
+                    return Err(Error::Disallowed(raw.into()));
+                }
+                Ok(Value::Object { class: "Class".into(), ivars: vec![(Value::Str("name".into()), Value::Str(raw.into()))] })
+            }
+            Some("!ruby/range") => Err(Error::Disallowed("Range".into())),
+            Some("!ruby/object:Complex") => Err(Error::Disallowed("Complex".into())),
+            Some("!ruby/object:Rational") => Err(Error::Disallowed("Rational".into())),
+            Some("!float" | "tag:yaml.org,2002:float") => match tokenize_scalar(raw)? {
+                Value::Int(n) => Ok(Value::Float(n as f64)),
+                Value::Float(n) => Ok(Value::Float(n)),
+                _ => raw.parse().map(Value::Float).map_err(|_| Error::Raised("ArgumentError", format!("invalid value for Float(): {raw:?}"))),
+            },
             Some("!ruby/symbol") | Some("!ruby/sym") => Ok(Value::Symbol(raw.to_string())),
             Some("!ruby/object:BigDecimal") => {
-                parse_bigdecimal(raw)?;
+                parse_bigdecimal(raw).map_err(|_| Error::Raised("TypeError", "load failed: invalid character in the marshaled string".into()))?;
                 Ok(Value::BigDecimal(raw.to_string()))
             }
             Some("!ruby/object:DateTime") => {
                 let t = parse_time(raw).ok_or_else(|| {
-                    Error::InvalidScalar(format!("invalid DateTime scalar {raw:?}"))
+                    Error::Raised("NoMethodError", "undefined method 'captures' for nil".into())
                 })?;
                 Ok(Value::DateTime(t))
             }
             Some("!binary") | Some("tag:yaml.org,2002:binary") => {
-                let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(&cleaned)
-                    .map_err(|_| Error::InvalidScalar(format!("invalid base64 in !binary")))?;
-                Ok(Value::Binary(decoded))
+                // Ruby unpack("m") skips non-alphabet bytes, accepts omitted
+                // padding and ignores a dangling group of six bits.
+                use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+                let mut cleaned: Vec<_> = raw.bytes().take_while(|&c| c != b'=')
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/')).collect();
+                if cleaned.len() % 4 == 1 { cleaned.pop(); }
+                let engine = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new()
+                    .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+                    .with_decode_allow_trailing_bits(true));
+                let decoded = engine.decode(cleaned).map_err(|e| Error::InvalidScalar(e.to_string()))?;
+                if decoded.is_ascii() {
+                    // Psych only emits !binary for non-ASCII byte strings.
+                    Ok(Value::Str(String::from_utf8(decoded).expect("ASCII")))
+                } else {
+                    Ok(Value::Binary(decoded))
+                }
             }
             Some("!ruby/regexp") => Err(Error::Disallowed("Regexp".into())),
-            Some(t) => Err(Error::Unsupported(format!("scalar tag {t}"))),
-        }
-    }
-
-    fn apply_tag_seq(&self, tag: Option<&str>, items: Vec<Value>) -> Result<Value, Error> {
-        match tag {
-            None | Some("!!seq") | Some("!ruby/array") => Ok(Value::Array(items)),
-            Some(t) => Err(Error::Unsupported(format!("sequence tag {t}"))),
+            Some(t) if t.starts_with("!ruby/string:") => Err(Error::Disallowed(t[13..].into())),
+            Some(_) => tokenize_scalar(raw),
         }
     }
 
@@ -1594,7 +507,16 @@ impl<'a> Parser<'a> {
                     ivars: entries,
                 })
             }
-            Some(t) => Err(Error::Unsupported(format!("mapping tag {t}"))),
+            Some("!ruby/exception:StandardError") => {
+                let mut ivars = entries;
+                if !ivars.iter().any(|(k, _)| k.as_str() == Some("backtrace")) {
+                    ivars.push((Value::Str("backtrace".into()), Value::Nil));
+                }
+                Ok(Value::Object { class: "StandardError".into(), ivars })
+            }
+            Some(t) if t.starts_with("!ruby/hash:") || t.starts_with("!ruby/exception:") =>
+                Err(Error::Disallowed(t.split_once(':').unwrap().1.into())),
+            _ => Ok(Value::Hash(entries)),
         }
     }
 }
@@ -1640,6 +562,10 @@ fn insert_entry(entries: &mut Vec<(Value, Value)>, key: Value, val: Value) {
             return;
         }
     }
+    set_entry(entries, key, val);
+}
+
+fn set_entry(entries: &mut Vec<(Value, Value)>, key: Value, val: Value) {
     match entries.iter_mut().find(|(k, _)| *k == key) {
         Some(slot) => slot.1 = val,
         None => entries.push((key, val)),
@@ -2202,7 +1128,13 @@ impl Emitter {
                 self.emit_block_map(entries, 0, false);
             }
             Value::Object { class, ivars } if !ivars.is_empty() => {
-                self.push_str(" !ruby/object:");
+                if class == "Class" {
+                    self.push_char(' ');
+                    self.emit_scalar(ivars[0].1.as_str().unwrap_or_default(), Some("!ruby/class"), ScalarStyle::SingleQuoted, 0, false);
+                    self.push_char('\n');
+                    return;
+                }
+                self.push_str(if class == "StandardError" { " !ruby/exception:" } else { " !ruby/object:" });
                 self.push_str(class);
                 self.push_char('\n');
                 self.emit_block_map(ivars, 0, false);
@@ -2316,7 +1248,16 @@ impl Emitter {
             if i > 0 || !first_inline {
                 self.push_indent(indent);
             }
-            self.emit_inline_value(k, indent, true);
+            if matches!(k, Value::Array(a) if !a.is_empty())
+                || k.as_hash().is_some_and(|h| !h.is_empty())
+                || matches!(k, Value::Object { ivars, .. } if !ivars.is_empty())
+            {
+                self.push_str("? ");
+                self.emit_ruby_seq_or_key_item(&RubyValue::from(k.clone()), indent);
+                self.push_indent(indent);
+            } else {
+                self.emit_inline_value(k, indent, true);
+            }
             self.push_char(':');
             match v {
                 Value::Array(sub) if !sub.is_empty() => {

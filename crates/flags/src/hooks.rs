@@ -46,37 +46,22 @@ impl VisibleOn {
             VisibleOn::ProjectLhotse => false,
             VisibleOn::Tier => true,
             VisibleOn::QuizzesNext => {
-                setting_present(root_settings(target)?, &["provision", "lti"])
+                setting_present(root_settings(target), &["provision", "lti"])
             }
             // the region predicates are false without a database region, which
             // test and OSS installs don't set, so only the override counts
             VisibleOn::DocviewerIwork => {
-                setting_present(root_settings(target)?, &["docviewer_enable_iwork_files"])
+                setting_present(root_settings(target), &["docviewer_enable_iwork_files"])
             }
             VisibleOn::UsageMetrics => {
-                setting_present(root_settings(target)?, &["enable_usage_metrics"])
+                setting_present(root_settings(target), &["enable_usage_metrics"])
             }
-            VisibleOn::Oak => env.local,
+            VisibleOn::Oak => oak_visible(env),
             VisibleOn::OakForUsers => {
-                let Kind::User(_) = target.kind else {
+                let (Kind::User(user), Some(root)) = (&target.kind, env.domain_root_account_id) else {
                     return Ok(false);
                 };
-                let Some(root) = env.domain_root_account_id else {
-                    return Ok(false);
-                };
-                if !env.local {
-                    return Err(EvalError::Unported("oak region check"));
-                }
-                // Oak::PermissionChecker.user_permitted?: every branch needs a
-                // grant; all false when no branch's root flag is on
-                let root = Target::account(env, root).await?;
-                for gate in ["ignite_agent_enabled", "oak_for_admins", "oak_for_teachers"] {
-                    if Box::pin(env.feature_enabled(&root, gate)).await? {
-                        // TODO(policy): manage_account_settings, access_oak, access_oak_teacher
-                        return Err(EvalError::Unported("Oak::PermissionChecker grants"));
-                    }
-                }
-                false
+                oak_visible(env) && oak_permitted(env, target, *user, root).await?
             }
             VisibleOn::OakForTeachers => Box::pin(env.feature_enabled(target, "oak_for_admins")).await?,
             VisibleOn::StudyAssist => Box::pin(env.feature_enabled(target, "study_assist")).await?,
@@ -100,11 +85,58 @@ async fn shadow_flag_enabled(env: &Env<'_>, target: &Target, flag: &str) -> Resu
     }
 }
 
-fn root_settings(target: &Target) -> Result<Option<&str>, EvalError> {
-    match &target.kind {
-        Kind::User(_) => Err(EvalError::Unported("User#root_account")),
-        _ => Ok(target.root_account.as_ref().and_then(|a| a.settings.as_deref())),
+// These hooks only apply to account and course definitions. Lookup
+// checks applies_to before dispatching the hook.
+fn root_settings(target: &Target) -> Option<&str> {
+    target.root_account.as_ref()?.settings.as_deref()
+}
+
+fn oak_visible(env: &Env<'_>) -> bool {
+    env.local || matches!(
+        std::env::var("CANVAS_DATABASE_REGION").as_deref(),
+        Ok("us-east-1" | "us-west-2" | "eu-central-1" | "eu-west-1" | "ap-southeast-2")
+    )
+}
+
+/// Oak::PermissionChecker.user_permitted? uses both account permissions
+/// and course permissions, including role overrides and inherited flags.
+async fn oak_permitted(env: &Env<'_>, target: &Target, id: i64, root_id: i64) -> Result<bool, EvalError> {
+    use canvas_policy::Policy;
+    use canvas_policy::facts::CourseState;
+    use canvas_policy::ids::{AccountId, UserId};
+    use canvas_policy::load::{Scope, load};
+
+    let root = Target::account(env, root_id).await?;
+    let legacy = Box::pin(env.feature_enabled(&root, "ignite_agent_enabled")).await?;
+    if legacy && Box::pin(env.feature_enabled(target, "ignite_agent_enabled_for_user")).await? {
+        return Ok(true);
     }
+    let admins = Box::pin(env.feature_enabled(&root, "oak_for_admins")).await?;
+    let teachers = Box::pin(env.feature_enabled(&root, "oak_for_teachers")).await?;
+    if !(legacy || admins || teachers) {
+        return Ok(false);
+    }
+    let user = UserId(id);
+    let account = AccountId(root_id);
+    let facts = load(env.pool, &Scope {
+        users: vec![user],
+        accounts: vec![account],
+        courses: vec![],
+    }).await?;
+    let Some(root) = facts.accounts.get(&account) else { return Ok(false) };
+    let now = chrono::Utc::now().naive_utc();
+    let mut flags = crate::policy::PolicyFlags::new(env.registry);
+    Box::pin(flags.settle(env, |features| {
+        let policy = Policy::new(&facts, features, now);
+        (legacy && policy.grants(root, Some(user), "manage_account_settings"))
+            || (admins && policy.grants(root, Some(user), "access_oak"))
+            || (teachers && facts.enrollments.iter().any(|e| {
+                e.user == user && facts.courses.get(&e.course).is_some_and(|course| {
+                    course.root_account == account && course.state != CourseState::Deleted
+                        && policy.grants(course, Some(user), "access_oak_teacher")
+                })
+            }))
+    })).await
 }
 
 /// `settings.dig(*path).present?` over the YAML Rails stores. Keys may be

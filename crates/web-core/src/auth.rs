@@ -537,7 +537,6 @@ async fn file_api_tokens_enabled(app: &App, root_id: i64) -> Result<bool, CtxErr
 fn eval_to_ctx(e: EvalError) -> CtxError {
     match e {
         EvalError::Db(db) => CtxError::Db(db),
-        EvalError::Unported(why) => CtxError::Unsupported(why),
     }
 }
 
@@ -549,7 +548,7 @@ pub async fn can_masquerade_with_pseudonym(
     root_id: i64,
     target_id: i64,
     masquerader_id: i64,
-) -> Result<(bool, Option<Pseudonym>), CtxError> {
+) -> Result<(bool, Option<Pseudonym>), EvalError> {
     let pool = app.db.default_pool();
     let target_pseudonym = pseudonyms::sis_for(pool, target_id, root_id).await?;
     if target_id == masquerader_id {
@@ -591,19 +590,16 @@ pub async fn can_masquerade_with_pseudonym(
         .settle(&env, |flags| {
             Policy::new(&facts, flags, now).grants(root_acc, Some(UserId(masquerader_id)), "become_user")
         })
-        .await
-        .map_err(eval_to_ctx)?;
+        .await?;
     if !can_become {
         return Ok((false, None));
     }
     let check_course_admin = match Target::load(&env, ContextRef::Account(root_id))
-        .await
-        .map_err(eval_to_ctx)?
+        .await?
     {
         Some(root_target) => env
             .feature_enabled(&root_target, "course_admin_role_masquerade_permission_check")
-            .await
-            .map_err(eval_to_ctx)?,
+            .await?,
         None => false,
     };
     let allowed = PolicyFlags::new(&app.flags)
@@ -615,8 +611,7 @@ pub async fn can_masquerade_with_pseudonym(
             (!check_course_admin || p.includes_subset_of_course_admin_permissions(tid, me, acc))
                 && p.has_subset_of_account_permissions_for_masquerade(tid, me, acc)
         })
-        .await
-        .map_err(eval_to_ctx)?;
+        .await?;
     Ok((allowed, if allowed { target_pseudonym } else { None }))
 }
 
@@ -634,11 +629,7 @@ pub async fn can_masquerade(
         masquerader_id,
     )
     .await
-    .map_err(|e| match e {
-        CtxError::Db(e) => crate::api::raised::db_err(e),
-        CtxError::Unsupported(why) => crate::api::Fallback(why),
-        _ => crate::api::Fallback("auth error"),
-    })?;
+    .map_err(crate::api::raised::db_err)?;
     Ok(allowed)
 }
 
@@ -690,7 +681,7 @@ async fn masquerade(
     }
     let pool = app.db.default_pool();
     let (allowed, target_pseudonym) =
-        can_masquerade_with_pseudonym(app, clock, root.id, target.id, login.user.id).await?;
+        can_masquerade_with_pseudonym(app, clock, root.id, target.id, login.user.id).await.map_err(eval_to_ctx)?;
     if allowed {
         return Ok(Some(Login {
             user: target,

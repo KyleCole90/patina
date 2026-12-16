@@ -10,8 +10,6 @@ use crate::defs::{AppliesTo, Definition, Registry, State};
 #[derive(Debug)]
 pub enum EvalError {
     Db(canvas_db::Error),
-    /// Rails would decide this with code the port doesn't have yet.
-    Unported(&'static str),
 }
 
 impl From<canvas_db::Error> for EvalError {

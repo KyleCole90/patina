@@ -5,6 +5,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+canvas-policy = { path = "../policy" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 canvas-db = { path = "../db" }
 serde_json = { version = "1", features = ["preserve_order"] }
 yaml-rust2 = "0.10"

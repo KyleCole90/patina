@@ -106,7 +106,9 @@ pub async fn masquerade_get(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("text/html; charset=utf-8"),
                 );
-                Ok(res)
+                Ok(crate::routes::auth::login_redirect::cache_buster(
+                    crate::page::error_pages::is_xhr(&headers), res,
+                ))
             }
             MasqueradeOutcome::HtmlNotFound => Ok(call.error(ApiError::NotFound)),
             MasqueradeOutcome::HtmlUnauthorized | MasqueradeOutcome::HtmlStudentView => Ok(unauthorized(&call)),

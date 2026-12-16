@@ -1,0 +1,68 @@
+//! Feature flag answers for crate `policy`. Its rules ask for flags
+//! synchronously, while flags load from the database, so [`PolicyFlags::settle`]
+//! runs a question, loads the flags it asked for, and asks again until no
+//! new flag comes up. Every answer is then the one Rails gives.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use crate::{Env, EvalError, Registry, Target};
+use canvas_policy::Features;
+use canvas_policy::ids::AccountId;
+
+type Key = (AccountId, String);
+
+pub struct PolicyFlags<'r> {
+    registry: &'r Registry,
+    /// `(feature_enabled?, feature_allowed?)` per account and flag.
+    known: HashMap<Key, (bool, bool)>,
+    /// Asked for but not loaded yet; answered false meanwhile.
+    missed: Mutex<HashSet<Key>>,
+}
+
+impl<'r> PolicyFlags<'r> {
+    pub fn new(registry: &'r Registry) -> PolicyFlags<'r> {
+        PolicyFlags { registry, known: HashMap::new(), missed: Mutex::default() }
+    }
+
+    /// `ask`'s answer once it reads only loaded flags.
+    pub async fn settle<T>(&mut self, env: &Env<'_>, mut ask: impl FnMut(&dyn Features) -> T) -> Result<T, EvalError> {
+        // Every non-final round adds at least one previously unseen
+        // (account, flag) from the policy facts and registry.
+        loop {
+            let answer = ask(&*self);
+            let missed: Vec<Key> = self.missed.get_mut().expect("policy flags").drain().collect();
+            if missed.is_empty() {
+                return Ok(answer);
+            }
+            for (account, flag) in missed {
+                let target = Target::account(env, account.0).await?;
+                let answer = (env.feature_enabled(&target, &flag).await?, env.feature_allowed(&target, &flag).await?);
+                self.known.insert((account, flag), answer);
+            }
+        }
+    }
+
+    fn get(&self, account: AccountId, flag: &str) -> (bool, bool) {
+        let key = (account, flag.to_string());
+        match self.known.get(&key) {
+            Some(&v) => v,
+            None => {
+                self.missed.lock().expect("policy flags").insert(key);
+                (false, false)
+            }
+        }
+    }
+}
+
+impl Features for PolicyFlags<'_> {
+    fn enabled(&self, account: AccountId, flag: &str) -> bool {
+        self.get(account, flag).0
+    }
+    fn allowed(&self, account: AccountId, flag: &str) -> bool {
+        self.get(account, flag).1
+    }
+    fn exists(&self, flag: &str) -> bool {
+        self.registry.exists(flag)
+    }
+}

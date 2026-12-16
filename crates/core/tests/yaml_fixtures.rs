@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use canvas_core::yaml::{self, Date, Error, Time, Value};
+use canvas_core::yaml::{self, Date, Time, Value};
 use serde_json::{Value as Json, json};
 
 fn fixture(name: &str) -> Json {
@@ -82,6 +82,7 @@ fn describe(v: &Value) -> Json {
                 .map(|(k, v)| json!([describe(k), describe(v)]))
                 .collect::<Vec<_>>()
         ]),
+        Value::Object { class, .. } if matches!(class.as_str(), "Class" | "StandardError") => json!(["object", class, []]),
         Value::Object { class, ivars } => json!([
             "object",
             class,
@@ -133,13 +134,13 @@ fn ruby_yaml_decodes_to_described_value_and_reencodes_identically() {
 
 #[test]
 fn errors_say_whether_rails_raises_too() {
-    assert_eq!(yaml::decode(""), Err(Error::Empty));
+    assert_eq!(yaml::decode(""), Ok(Value::Nil));
     assert_eq!(yaml::decode("   \n"), Ok(Value::Nil));
     let e = yaml::decode("--- !ruby/regexp /abc/\n").unwrap_err();
-    assert!(e.raised_in_rails_too());
+    assert_eq!(e.ruby_class(), "Psych::DisallowedClass");
     assert_eq!(e.ruby_message(), "Tried to load unspecified class: Regexp");
     assert_eq!(yaml::decode("--- 1\n...\nextra\n"), Ok(Value::Int(1)));
-    assert!(!yaml::decode("--- \"unterminated\n").unwrap_err().raised_in_rails_too());
+    assert_eq!(yaml::decode("--- \"unterminated\n").unwrap_err().ruby_class(), "Psych::SyntaxError");
 }
 
 #[test]
@@ -344,7 +345,6 @@ fn decodes_and_fails_like_canvas_psych() {
     let fixtures = fixture("psych_diff.json");
     let list = fixtures.as_array().unwrap();
     let mut failures = Vec::new();
-    let mut unmodeled = Vec::new();
     for f in list {
         let name = f["source"].as_str().unwrap();
         let src = f["yaml"].as_str().unwrap();
@@ -354,8 +354,6 @@ fn decodes_and_fails_like_canvas_psych() {
                 "{name}: Rails raised {class}, Rust decoded {}\n  {src:?}",
                 describe(&v)
             )),
-            // Rust hands it to Rails, which raises: the same outcome.
-            (Json::String(_), Err(e)) if !e.raised_in_rails_too() => {}
             (Json::String(class), Err(e)) => {
                 if e.ruby_class() != class {
                     failures.push(format!(
@@ -364,8 +362,6 @@ fn decodes_and_fails_like_canvas_psych() {
                     ));
                 }
             }
-            // Psych loads it and Rust can't: the caller keeps falling back.
-            (_, Err(e)) if !e.raised_in_rails_too() => unmodeled.push(format!("{name}: {e:?}")),
             (_, Err(e)) => failures.push(format!(
                 "{name}: Rails loaded it, Rust raised {} ({e:?})\n  {src:?}",
                 e.ruby_class()
@@ -390,7 +386,7 @@ fn decodes_and_fails_like_canvas_psych() {
                     ));
                 }
                 match (&f["json"], v.as_json()) {
-                    (Json::Null, _) if !f["json_error"].is_null() => {}
+                    (Json::Null, Err(e)) if f["json_error"] == e.ruby_class() => {}
                     (want, Ok(got)) if *want == got => {}
                     (want, got) => failures.push(format!(
                         "{name}: as_json\n  rails: {want}\n  rust:  {got:?}"
@@ -399,7 +395,6 @@ fn decodes_and_fails_like_canvas_psych() {
             }
         }
     }
-    eprintln!("{} cases Psych loads that Rust leaves to Rails:\n{}", unmodeled.len(), unmodeled.join("\n"));
     assert!(
         failures.is_empty(),
         "{} of {} cases differ from Psych:\n{}",
@@ -407,4 +402,23 @@ fn decodes_and_fails_like_canvas_psych() {
         list.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn stored_yaml_encodes_complex_keys_and_binary_like_rails() {
+    let doc = yaml::decode("? [a, 1, {a: yes}]\n: !!binary Zg\n").unwrap();
+    assert_eq!(doc.as_json().unwrap(), json!({"[\"a\", 1, {\"a\" => true}]": "f"}));
+    assert_eq!(yaml::encode(&doc), "---\n? - a\n  - 1\n  - a: true\n: f\n");
+    assert_eq!(yaml::decode(&yaml::encode(&doc)).unwrap(), doc);
+    let bytes = yaml::decode("!!binary Yf9i").unwrap();
+    let error = bytes.as_json().unwrap_err();
+    assert_eq!(error.ruby_class(), "JSON::GeneratorError");
+    assert_eq!(error.ruby_message(), "Invalid Unicode [ff 62] at 1");
+    assert_eq!(yaml::decode("!!int '012'").unwrap(), Value::Int(10));
+}
+
+#[test]
+fn time_with_zone_can_rebuild_a_missing_local_time() {
+    let doc = yaml::decode("!ruby/object:ActiveSupport::TimeWithZone\nzone: !ruby/object:ActiveSupport::TimeZone\n  name: UTC\nutc: 2023-01-01 00:00:00 Z").unwrap();
+    assert_eq!(doc.as_json().unwrap(), json!("2023-01-01T00:00:00Z"));
 }

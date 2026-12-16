@@ -3,42 +3,20 @@
 //! When Postgres raises on a statement, Rails raises on the same statement:
 //! `rescue_action_in_api`/`rescue_action_in_public` writes an `ErrorReport`
 //! and answers 500. Rust answers that 500 itself ([`Fallback::after_write`]);
-//! proxying would only make Rails run the same failing statement again. An
-//! error Rust alone hits, decoding a row say, is a port gap Rails doesn't
-//! share: that request still goes to Rails under `reason`.
+//! proxying would only make Rails run the same failing statement again.
 
 use crate::api::Fallback;
 use canvas_flags::EvalError;
 
-/// `.map_err(db_err)` on a database, policy-load or flag-evaluation call.
+/// Keep the original SQL error for ErrorReport, including a flag query's
+/// underlying error. A decode failure is a server bug, never a retry.
 pub fn db_err<E: std::fmt::Debug + 'static>(e: E) -> Fallback {
-    db_err_as(e, "db error")
-}
-
-/// [`db_err`] with the reason a Rust-only error falls back under.
-pub fn db_err_as<E: std::fmt::Debug + 'static>(e: E, reason: &'static str) -> Fallback {
-    let mut any: Box<dyn std::any::Any> = Box::new(e);
-    if let Some(flag) = any.downcast_mut::<EvalError>() {
-        match std::mem::replace(flag, EvalError::Unported("")) {
-            EvalError::Unported(why) => return Fallback(why),
-            EvalError::Db(e) => any = Box::new(e),
-        }
+    let any = &e as &dyn std::any::Any;
+    if let Some(EvalError::Db(db)) = any.downcast_ref::<EvalError>() {
+        crate::after_write::note_error(db, db);
+        return Fallback::AFTER_WRITE;
     }
-    match any.downcast::<canvas_db::Error>() {
-        Ok(e) if raised_in_rails_too(&e) => Fallback::after_write(*e),
-        _ => Fallback(reason),
-    }
-}
-
-/// Postgres raised, or the connection failed: Rails' statement fails alike.
-fn raised_in_rails_too(e: &canvas_db::Error) -> bool {
-    matches!(
-        e,
-        canvas_db::Error::Database(_)
-            | canvas_db::Error::Io(_)
-            | canvas_db::Error::PoolTimedOut
-            | canvas_db::Error::PoolClosed
-    )
+    Fallback::after_write(e)
 }
 
 /// `ActiveModel::Type::Integer#ensure_in_range` on a 4-byte column: the
@@ -118,28 +96,84 @@ pub fn implicit_name(v: &serde_json::Value) -> &'static str {
 
 /// `YAML.load` of a stored column, as Canvas's `SafeYAML` loads it.
 ///
-/// Psych failures known to the codec use the controller's own rescue.
-/// A parser limitation alone does not establish a Rails failure.
+/// Psych failures use the controller's own rescue.
 pub fn yaml(raw: &str) -> Result<canvas_core::yaml::Value, Fallback> {
-    canvas_core::yaml::decode(raw).map_err(yaml_err)
+    let mut value = canvas_core::yaml::decode(raw).map_err(yaml_err)?;
+    if raw.contains("TimeWithZone") {
+        complete_times(&mut value)?;
+    }
+    Ok(value)
+}
+
+/// TimeWithZone#init_with reconstructs a missing wall time from UTC, or
+/// vice versa. Use the calendar's Rails zone mapping and DST transitions.
+fn complete_times(value: &mut canvas_core::yaml::Value) -> Result<(), Fallback> {
+    use canvas_core::yaml::Value as Y;
+    use crate::routes::calendar::tz::CalTz;
+
+    let pairs = match value {
+        Y::Array(items) => return items.iter_mut().try_for_each(complete_times),
+        Y::Hash(pairs) | Y::HashWithIndifferentAccess(pairs) => pairs,
+        Y::Object { class, ivars } => {
+            if class == "ActiveSupport::TimeWithZone" {
+                let field = |key: &str| ivars.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v);
+                let time = |key| match field(key) {
+                    Some(Y::Time(t)) => crate::routes::auth::login::yaml_time_to_naive_utc(*t),
+                    _ => None,
+                };
+                let (utc, local) = (time("utc"), time("time"));
+                if utc.is_none() || local.is_none() {
+                    let name = match field("zone") {
+                        Some(Y::Object { ivars, .. }) => ivars.iter().find(|(k, _)| k.as_str() == Some("name"))
+                            .and_then(|(_, v)| v.as_str()),
+                        _ => None,
+                    };
+                    let Some(name) = name else {
+                        return Err(Fallback::nil_method(if utc.is_some() { "period_for_utc" } else { "utc?" }));
+                    };
+                    let zone = CalTz::try_resolve(name).ok_or_else(|| {
+                        Fallback::raised("TZInfo::InvalidTimezoneIdentifier", format!("Invalid identifier: {name}"))
+                    })?;
+                    let (utc, local) = match (utc, local) {
+                        (Some(utc), None) => (utc, zone.utc_to_local(utc)),
+                        (None, Some(local)) => (zone.local_to_utc(local), local),
+                        _ => return Err(Fallback::nil_method("utc?")),
+                    };
+                    // TimeWithZone#encode_with always writes utc, zone, time
+                    // in that order and uses the resolved TZInfo identifier.
+                    *ivars = vec![
+                        (Y::Str("utc".into()), canvas_db::assignment_versions::yaml_time(utc)),
+                        (Y::Str("zone".into()), Y::Object {
+                            class: "ActiveSupport::TimeZone".into(),
+                            ivars: vec![(Y::Str("name".into()), Y::Str(zone.iana))],
+                        }),
+                        (Y::Str("time".into()), canvas_db::assignment_versions::yaml_time(local)),
+                    ];
+                }
+            }
+            ivars
+        }
+        _ => return Ok(()),
+    };
+    for (key, val) in pairs {
+        complete_times(key)?;
+        complete_times(val)?;
+    }
+    Ok(())
 }
 
 /// `.map_err(raised::yaml_err)` on [`canvas_core::yaml::decode`].
 pub fn yaml_err(e: canvas_core::yaml::Error) -> Fallback {
-    if e.raised_in_rails_too() {
-        let mut message = e.ruby_message();
-        // For an unknown !ruby/object tag Psych preserves the NameError
-        // from constant resolution. ErrorReport joins the exception chain.
-        if let canvas_core::yaml::Error::Disallowed(class) = &e
-            && let Some(root) = class.split("::").next()
-            && !matches!(root, "Range" | "Regexp" | "Struct" | "Object" | "Hash" | "Array" | "String")
-        {
-            message.push_str(&format!(" caused by uninitialized constant {root}"));
-        }
-        Fallback::raised(e.ruby_class(), message)
-    } else {
-        Fallback(YAML_FALLBACK)
+    let mut message = e.ruby_message();
+    // For an unknown !ruby/object tag Psych preserves the NameError
+    // from constant resolution. ErrorReport joins the exception chain.
+    if let canvas_core::yaml::Error::Disallowed(class) = &e
+        && let Some(root) = class.split("::").next()
+        && !matches!(root, "Range" | "Regexp" | "Struct" | "Object" | "Hash" | "Array" | "String")
+    {
+        message.push_str(&format!(" caused by uninitialized constant {root}"));
     }
+    Fallback::raised(e.ruby_class(), message)
 }
 
 /// Canvas prepends JsonTimeInUTC to ActiveSupport::TimeWithZone. Explicit
@@ -152,25 +186,18 @@ pub fn yaml_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fall
 /// (`to_json` of the column or of the record): a `TimeWithZone` prints in
 /// the zone it was stored with, as Psych's `init_with` rebuilds it.
 pub fn yaml_as_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
-    v.as_json().map_err(unmodeled_yaml)
+    v.as_json().map_err(yaml_err)
 }
 
 /// `value.as_json` where `render json:` encodes the loaded value: Canvas's
 /// `JsonTimeInUTC` prints a `TimeWithZone` in UTC.
 pub fn yaml_json_utc(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
-    v.as_json_utc().map_err(unmodeled_yaml)
+    v.as_json_utc().map_err(yaml_err)
 }
 
 /// `key.to_s` for a loaded hash key (`stringify_keys`, `Hash#as_json`).
 pub fn yaml_key(k: &canvas_core::yaml::Value) -> Result<String, Fallback> {
-    k.key_to_s().map_err(unmodeled_yaml)
-}
-
-const YAML_FALLBACK: &str = "unmodeled stored YAML";
-
-fn unmodeled_yaml(error: canvas_core::yaml_json::Unmodeled) -> Fallback {
-    tracing::info!(shape = error.0, "unmodeled stored YAML value");
-    Fallback(YAML_FALLBACK)
+    k.key_to_s().map_err(yaml_err)
 }
 
 impl From<canvas_serializers::context_module::ModuleError> for Fallback {
