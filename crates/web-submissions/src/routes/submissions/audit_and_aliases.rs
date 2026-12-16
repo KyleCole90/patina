@@ -28,7 +28,6 @@ fn query_param(req: &Request, key: &str) -> Option<String> {
     form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
-        .filter(|v| !v.is_empty())
 }
 
 /// `request.format` is HTML (or `js` for an XHR): Rails ignores a missing or
@@ -328,13 +327,25 @@ fn split_text_format(raw: String) -> (String, bool) {
 // 3. `/courses/{course_id}/submissions` and `/courses/{course_id}/submissions/{id}`
 // ---------------------------------------------------------------------------
 
+async fn missing_course_assignment(app: AppState, req: Request, course: String, required: bool) -> Response {
+    serve_web(app, req, false, move |call| async move {
+        let ctx = match resolve_course_or_section(&call, Some(&course), None).await? {
+            Ok(ctx) => ctx,
+            Err(res) => return Ok(res),
+        };
+        let at = page::error_pages::ErrorAt::new("Course", ctx.course.id, None);
+        // index uses find(nil), show uses params.fetch.
+        Err(if required { Fallback::parameter_missing_at(at) } else { Fallback::not_found_at(at) })
+    }).await
+}
+
 pub(super) async fn course_submissions_index(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
     let Some(asg_id) = query_param(&req, "assignment_id") else {
-        return crate::proxy::forward(State(app), req).await;
+        return missing_course_assignment(app, req, course_id, false).await;
     };
     let lang = accept_language(&req);
     let wants_json = accepts_json(&req);
@@ -367,7 +378,7 @@ pub(super) async fn course_submissions_show(
     req: Request,
 ) -> Response {
     let Some(asg_id) = query_param(&req, "assignment_id") else {
-        return crate::proxy::forward(State(app), req).await;
+        return missing_course_assignment(app, req, course_id, true).await;
     };
     super::previews::preview_show(State(app), Path((course_id, asg_id, id)), req).await
 }
@@ -432,20 +443,32 @@ pub(super) async fn account_submissions_show(
     Path((account_id, _id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if query_param(&req, "assignment_id").is_none() {
-        // Rails raises `KeyError`/`ParameterMissing` -> 400
-        return crate::proxy::forward(State(app), req).await;
-    }
-    account_submissions_no_assignments(app, account_id, "show", req).await
+    account_submission_member(app, req, account_id, false).await
 }
 
 pub(super) async fn account_submissions_update(
     State(app): State<AppState>,
-    Path((_account_id, _id)): Path<(String, String)>,
+    Path((account_id, _id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    // Missing assignment_id -> 400 ParameterMissing; present -> 404 RecordNotFound on Account context
-    crate::proxy::forward(State(app), req).await
+    account_submission_member(app, req, account_id, true).await
+}
+
+async fn account_submission_member(app: AppState, req: Request, account: String, update: bool) -> Response {
+    if !update && query_param(&req, "assignment_id").is_some() {
+        return account_submissions_no_assignments(app, account, "show", req).await;
+    }
+    serve_web(app, req, update, move |call| async move {
+        let aid = api::find::account_id(&call.ctx, &account).await?.ok_or(Fallback::NOT_FOUND)?;
+        canvas_db::accounts::layout(call.ctx.app.db.default_pool(), aid).await?.ok_or(Fallback::NOT_FOUND)?;
+        let at = page::error_pages::ErrorAt::new("Account", aid, None);
+        // update scopes AbstractAssignment to the account, which owns none.
+        Err(if call.params.has("assignment_id") {
+            Fallback::not_found_at(at)
+        } else {
+            Fallback::parameter_missing_at(at)
+        })
+    }).await
 }
 
 async fn account_submissions_no_assignments(
