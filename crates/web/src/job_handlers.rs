@@ -5,6 +5,8 @@ use canvas_jobs::registry::{Call, WebHandlers, register_web};
 mod courses;
 mod grading;
 mod messaging;
+mod rotation;
+mod services;
 mod sis_accounts;
 
 static APP: std::sync::OnceLock<crate::AppState> = std::sync::OnceLock::new();
@@ -24,6 +26,19 @@ pub fn register(state: crate::AppState) {
             }
         };
     }
-    static HANDLERS: &[WebHandlers] = &[area!(courses), area!(grading), area!(messaging), area!(sis_accounts)];
-    register_web(HANDLERS);
+    static HANDLERS: std::sync::OnceLock<Vec<WebHandlers>> = std::sync::OnceLock::new();
+    register_web(HANDLERS.get_or_init(|| {
+        let mut handlers = vec![area!(courses), area!(grading), area!(messaging), area!(sis_accounts)];
+        if !crate::dynamic_settings::use_consul(app().test_mode) {
+            handlers.push(area!(rotation));
+        }
+        for tags in services::inactive() {
+            handlers.push(WebHandlers {
+                tags,
+                perform: |env, call| Box::pin(services::perform(env, call)),
+                on_permanent_failure: |_, _, _| Box::pin(async { Ok(()) }),
+            });
+        }
+        handlers
+    }));
 }
