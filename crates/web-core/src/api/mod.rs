@@ -535,20 +535,14 @@ where
     let Ok(bytes) = to_bytes(body, limit).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
-    let params = match parse_params(&parts, &bytes) {
-        Ok(mut p) => {
-            p.rack_override = parts.extensions.get::<Rerouted>().is_none()
-                && rack_method_override(&parts, original.as_ref().unwrap_or(&bytes))
-                    .is_some_and(|v| v != axum::http::Method::POST);
-            Ok(p)
-        }
-        Err(BodyFault::StackOverflow) => {
-            return crate::page::error_pages::stack_overflow(app, parts, bytes).await;
-        }
-        Err(BodyFault::ParseError(message)) => return parse_error(&app, parts, message).await,
-        Err(BodyFault::Failsafe) => return failsafe(),
+    let mut params = match request_params(&app, &parts, &bytes).await {
+        Ok(params) => params,
+        Err(response) => return response,
     };
-    run_parsed(app, parts, bytes, original, params, check_csrf, handler).await
+    params.rack_override = parts.extensions.get::<Rerouted>().is_none()
+        && rack_method_override(&parts, original.as_ref().unwrap_or(&bytes))
+            .is_some_and(|v| v != axum::http::Method::POST);
+    run_parsed(app, parts, bytes, original, Ok(params), check_csrf, handler).await
 }
 
 /// Run the API filters after an action-specific upload parser has
@@ -657,6 +651,23 @@ pub async fn finish_committed(
     }
     let raised = crate::after_write::RubyError { class: error.class, message: error.message };
     proxy::raised_after_write(app, parts, Body::from(bytes), raised).await
+}
+
+/// Decode Rack and Rails parameters before running controller filters.
+/// Web controllers share the API parser and its pre-dispatch error responses.
+pub async fn request_params(
+    app: &AppState,
+    parts: &Parts,
+    bytes: &axum::body::Bytes,
+) -> Result<Params, Response> {
+    match parse_params(parts, bytes) {
+        Ok(params) => Ok(params),
+        Err(BodyFault::StackOverflow) => {
+            Err(crate::page::error_pages::stack_overflow(app.clone(), parts.clone(), bytes.clone()).await)
+        }
+        Err(BodyFault::ParseError(message)) => Err(parse_error(app, parts.clone(), message).await),
+        Err(BodyFault::Failsafe) => Err(failsafe()),
+    }
 }
 
 /// Why [`parse_params`] stopped.
