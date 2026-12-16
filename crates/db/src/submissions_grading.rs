@@ -2346,6 +2346,7 @@ async fn save_submission_with_callbacks(
     // `new_version_needed?`: changes excluding updated_at, posted_at, processed,
     // grade_matches_current_submission, published_score, published_grade, lti_id
     let versionable_changed = score_changed
+        || sub.student_entered_score != before.student_entered_score
         || grade_changed
         || excused_changed
         || wf_changed
@@ -2440,7 +2441,8 @@ async fn save_submission_with_callbacks(
                 proxy_submitter_id = $38,
                 real_submitter_id = $39,
                 resource_link_lookup_uuid = $40::uuid,
-                quiz_submission_id = $41
+                quiz_submission_id = $41,
+                student_entered_score = CASE WHEN $42 THEN $43 ELSE student_entered_score END
              WHERE id = $1",
         )
         .bind(sub.id)
@@ -2484,6 +2486,8 @@ async fn save_submission_with_callbacks(
         .bind(sub.real_submitter_id)
         .bind(&sub.resource_link_lookup_uuid)
         .bind(sub.quiz_submission_id)
+        .bind(sub.student_entered_score != before.student_entered_score)
+        .bind(sub.student_entered_score)
         .execute(pool)
         .await?;
     }
@@ -2916,7 +2920,7 @@ pub async fn update_submission_score(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    save_loaded_submission(pool, submission_id, Some(score), false, post_manually, discussion_checkpoints_enabled, request_id, now).await
+    save_loaded_submission(pool, submission_id, LoadedChange::Score(score), false, post_manually, discussion_checkpoints_enabled, request_id, now).await
 }
 
 /// `submission.save!` with nothing assigned (`AbstractAssignment#update_submissions`
@@ -2930,7 +2934,7 @@ pub async fn resave_submission(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    save_loaded_submission(pool, submission_id, None, false, post_manually, discussion_checkpoints_enabled, request_id, now).await
+    save_loaded_submission(pool, submission_id, LoadedChange::Resave, false, post_manually, discussion_checkpoints_enabled, request_id, now).await
 }
 
 /// `resave_submission` for a submission `regrade_for_assignment_change` just
@@ -2943,14 +2947,37 @@ pub async fn resave_regraded_submission(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    save_loaded_submission(pool, submission_id, None, true, post_manually, discussion_checkpoints_enabled, request_id, now).await
+    save_loaded_submission(pool, submission_id, LoadedChange::Resave, true, post_manually, discussion_checkpoints_enabled, request_id, now).await
+}
+
+/// Grade Summary assigns the what-if score and calls Submission#save!,
+/// including user touch and current version refresh. The REST endpoint
+/// uses update_column and intentionally skips these callbacks.
+pub async fn save_student_entered_score(
+    pool: &PgPool,
+    submission_id: i64,
+    score: f64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    save_loaded_submission(
+        pool, submission_id, LoadedChange::StudentScore(score), false,
+        post_manually, discussion_checkpoints_enabled, "MISSING", now,
+    ).await
+}
+
+enum LoadedChange {
+    Resave,
+    Score(f64),
+    StudentScore(f64),
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn save_loaded_submission(
     pool: &PgPool,
     submission_id: i64,
-    score: Option<f64>,
+    change: LoadedChange,
     regraded: bool,
     post_manually: bool,
     discussion_checkpoints_enabled: bool,
@@ -2964,10 +2991,19 @@ async fn save_loaded_submission(
     let late_policy = load_late_policy(pool, course.id).await?;
     let mut sub = before.clone();
     // `update_submissions` saves with nothing assigned
-    let resave = score.is_none();
-    if let Some(score) = score {
-        sub.score = Some(score);
-    }
+    let resave = matches!(change, LoadedChange::Resave);
+    let first = match change {
+        LoadedChange::Score(score) => {
+            sub.score = Some(score);
+            "score"
+        }
+        LoadedChange::StudentScore(score) => {
+            sub.student_entered_score = Some(score);
+            "student_entered_score"
+        }
+        LoadedChange::Resave if regraded || asg.submission_types.as_deref() == Some("online_quiz") => "assignment_id",
+        LoadedChange::Resave => "score",
+    };
     save_submission_with_callbacks(
         pool,
         &course,
@@ -2980,11 +3016,7 @@ async fn save_loaded_submission(
             post_manually,
             discussion_checkpoints_enabled,
             request_id,
-            loaded_version_leading: Some(if resave && (regraded || asg.submission_types.as_deref() == Some("online_quiz")) {
-                &["assignment_id", "workflow_state", "grade"][..]
-            } else {
-                &["score", "workflow_state", "grade"][..]
-            }),
+            loaded_version_leading: Some(&[first, "workflow_state", "grade"]),
             suspend_assignment_callbacks: resave,
             ..SaveOpts::default()
         },
