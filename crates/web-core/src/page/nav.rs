@@ -156,14 +156,18 @@ impl Tab {
 impl Tab {
     /// The tab with its label in `locale`, as the `tabs_available` hash's
     /// `t("#tabs.home", "Home")` gives it. A tool's or link's label is the
-    /// tool's own; a built-in label the port can't key falls back.
+    /// tool's own.
     pub fn localized(&self, locale: &str) -> Result<Tab, Fallback> {
+        Ok(Tab { label: self.localized_label(locale), ..self.clone() })
+    }
+
+    pub fn localized_label(&self, locale: &str) -> String {
         if locale == "en" || !matches!(self.id, TabId::Builtin(_)) {
-            return Ok(self.clone());
+            return self.label.clone();
         }
         // The native Item Banks override already received the translated tool label.
         if self.is(TAB_ITEM_BANKS) && (self.href.ends_with("/banks") || self.href.ends_with("/item_banks")) {
-            return Ok(self.clone());
+            return self.label.clone();
         }
         if self.css_class == "conferences"
             && (self.href.starts_with("/courses/") || self.href.starts_with("/groups/"))
@@ -184,16 +188,15 @@ impl Tab {
             } else {
                 crate::i18n::t_inferred(locale, "%{conference_type_names}", &[("conference_type_names", &names.join(" "))])
             };
-            return Ok(Tab { label, ..self.clone() });
+            return label;
         }
         // A built-in without an explicit scope uses the inferred catalogue
         // key. Untranslated names are returned verbatim by I18n.
         let key = builtin_label_key(&self.href, &self.css_class, &self.label).unwrap_or("");
-        let label = match key {
+        match key {
             "" => crate::i18n::t_inferred(locale, &self.label, &[]),
             k => crate::i18n::t(locale, k, &self.label, &[]),
-        };
-        Ok(Tab { label, ..self.clone() })
+        }
     }
 }
 

@@ -108,10 +108,27 @@ pub fn is_ruby_blank(v: Option<&Value>) -> bool {
 }
 
 pub fn default_help_links(ada: bool, feedback: bool) -> Vec<Map<String, Value>> {
+    default_help_links_in(crate::api::locale::current(), ada, feedback)
+}
+
+pub fn default_help_links_in(locale: &str, ada: bool, feedback: bool) -> Vec<Map<String, Value>> {
     let everyone = json!(["user", "student", "teacher", "admin", "observer", "unenrolled"]);
     let mk = |available_to: Value, text: &str, subtext: &str, url: &str, id: &str, featured: bool, headline: &str| {
         let mut m = Map::new();
         m.insert("available_to".into(), available_to);
+        let (title, description) = match id {
+            "instructor_question" => ("help_dialog.instructor_question", "help_dialog.instructor_question_sub"),
+            "report_a_problem" => ("help_dialog.report_problem", "help_dialog.report_problem_sub"),
+            "ada_chatbot" => ("help_dialog.ada_chatbot", "help_dialog.ada_chatbot_sub"),
+            _ => ("help_dialog.search_the_canvas_guides", "help_dialog.canvas_help_sub"),
+        };
+        let text = crate::i18n::t(locale, title, text, &[]);
+        let subtext = crate::i18n::t(locale, description, subtext, &[]);
+        let (url, headline) = if id == "search_the_canvas_guides" {
+            (crate::i18n::t(locale, "community.guides_home", url, &[]), crate::i18n::t_inferred(locale, headline, &[]))
+        } else {
+            (url.to_owned(), headline.to_owned())
+        };
         m.insert("text".into(), json!(text));
         m.insert("subtext".into(), json!(subtext));
         m.insert("url".into(), json!(url));
@@ -150,6 +167,7 @@ pub fn default_help_links(ada: bool, feedback: bool) -> Vec<Map<String, Value>> 
             id != "report_a_problem" && id != "instructor_question"
         });
     }
+    all.sort_by_key(|link| link["is_featured"] != true);
     all
 }
 
@@ -186,6 +204,15 @@ pub fn account_help_links(
     ada: bool,
     feedback: bool,
 ) -> Result<Vec<Map<String, Value>>, Fallback> {
+    account_help_links_in(crate::api::locale::current(), raw_settings, ada, feedback)
+}
+
+pub fn account_help_links_in(
+    locale: &str,
+    raw_settings: Option<&str>,
+    ada: bool,
+    feedback: bool,
+) -> Result<Vec<Map<String, Value>>, Fallback> {
     let pairs: Vec<(YamlVal, YamlVal)> = match raw_settings.filter(|s| !s.trim().is_empty()) {
         None => Vec::new(),
         Some(raw) => match crate::api::raised::yaml(raw)? {
@@ -197,7 +224,7 @@ pub fn account_help_links(
     let get = |name: &str| pairs.iter().find(|(k, _)| yaml_key(k) == Some(name)).map(|(_, v)| v);
     let new_custom = get("new_custom_help_links")
         .is_some_and(|v| !matches!(v, YamlVal::Nil | YamlVal::Bool(false)));
-    let defaults = default_help_links(ada, feedback);
+    let defaults = default_help_links_in(locale, ada, feedback);
     let custom_links: Option<Vec<Map<String, Value>>> = match get("custom_help_links") {
         None | Some(YamlVal::Nil) | Some(YamlVal::Bool(false)) => None,
         Some(YamlVal::Array(arr)) if arr.is_empty() => Some(Vec::new()),

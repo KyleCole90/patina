@@ -121,6 +121,7 @@ pub async fn compute_course_tabs(
     let granted = |p: &str| {
         canvas_policy::facts::Course::right(p).is_some_and(|r| rights.get(r).copied().unwrap_or(false))
     };
+    let locale = crate::api::locale::current();
     let lti_next = flag_enabled(call, root, "lti_registrations_next").await?;
     // `include_external` is false for a homeroom
     let (tools, quiz_tools) = if k5_homeroom {
@@ -134,7 +135,7 @@ pub async fn compute_course_tabs(
             lti_next,
             flag_enabled(call, ctx, "analytics_2").await?,
             false,
-            "en",
+            locale,
             granted,
         )
         .await?
@@ -205,13 +206,14 @@ pub async fn compute_course_tabs(
         nav::course_tabs_full(&cf, &can, horizon, true, false, links)
     };
     // `NewQuizzesHelper.override_item_banks_tab`
+    let banks = crate::i18n::t(locale, "tabs.item_banks", "Item Banks", &[]);
     if ams || flag_enabled(call, ctx, "new_quizzes_native_experience").await? {
         let href = format!("/courses/{}/{}", course.id, if ams { "item_banks" } else { "banks" });
-        nav::override_item_banks(&mut tabs, "Item Banks", &href, ams);
+        nav::override_item_banks(&mut tabs, &banks, &href, ams);
     }
     // the item banks tab only for a user who may manage content or assignments
     if !nav::rights::GRANULAR_MANAGE_COURSE_CONTENT.iter().chain(nav::rights::GRANULAR_MANAGE_ASSIGNMENT).any(|r| can(r))
-        && let Some(at) = tabs.iter().position(|t| t.label == "Item Banks" && (t.external || t.id == TabId::Builtin(nav::TAB_ITEM_BANKS)))
+        && let Some(at) = tabs.iter().position(|t| t.label == banks && (t.external || t.id == TabId::Builtin(nav::TAB_ITEM_BANKS)))
     {
         tabs.remove(at);
     }
@@ -262,7 +264,7 @@ pub fn tab_to_json(
         tab.visibility.as_deref().unwrap_or("public")
     };
     m.insert("visibility".into(), json!(vis));
-    m.insert("label".into(), tab.raw_label.clone().unwrap_or_else(|| json!(tab.label)));
+    m.insert("label".into(), tab.raw_label.clone().unwrap_or_else(|| json!(tab.localized_label(crate::api::locale::current()))));
     m.insert("type".into(), json!(if tab.external { "external" } else { "internal" }));
     if tab.external {
         if let TabId::Tool(tool_id) = tab.id {

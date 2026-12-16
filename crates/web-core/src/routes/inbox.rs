@@ -67,7 +67,7 @@ pub fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
 }
 
 /// Common pre-checks for `ConversationsController` and `SearchController#recipients`:
-/// English locale check, `require_user`,
+/// Locale selection, `require_user`,
 /// no masquerading, and optional `reject_student_view_student`.
 pub async fn require_inbox_user<'a>(
     call: &'a Call,
@@ -207,11 +207,5 @@ pub fn format_pronouns(raw: Option<&str>, can_add_pronouns: bool) -> Value {
     if !can_add_pronouns {
         return Value::Null;
     }
-    match raw {
-        None => Value::Null,
-        Some("she_her") => json!("She/Her"),
-        Some("he_him") => json!("He/Him"),
-        Some("they_them") => json!("They/Them"),
-        Some(other) => json!(other),
-    }
+    json!(raw.map(|name| crate::i18n::pronouns(crate::api::locale::current(), name)))
 }

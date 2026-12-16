@@ -88,9 +88,31 @@ pub type RecordError<'a> = (&'a str, &'a str, &'a str);
 pub fn record_invalid(call: &super::Call, errors: &[RecordError]) -> Response {
     let list: Vec<Value> = errors
         .iter()
-        .map(|&(field, message, code)| json!({ "field": field, "message": message, "error_code": code }))
+        .map(|&(field, message, code)| json!({ "field": field, "message": record_message(message, code), "error_code": code }))
         .collect();
     call.error(super::ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": list })))
+}
+
+/// ActiveModel's stock validation messages. Custom messages and codes
+/// supplied by the controller pass through verbatim.
+fn record_message<'a>(message: &'a str, code: &str) -> std::borrow::Cow<'a, str> {
+    let locale = super::locale::current();
+    if locale == "en" {
+        return message.into();
+    }
+    let count = match (code, message) {
+        ("blank", "can't be blank") | ("invalid", "is invalid") |
+        ("inclusion", "is not included in the list") | ("not_a_number", "is not a number") |
+        ("taken", "has already been taken") | ("required", "must exist") => "",
+        ("greater_than_or_equal_to", "must be greater than or equal to 0") => "0",
+        ("less_than_or_equal_to", "must be less than or equal to 100") => "100",
+        ("too_long", "is too long (maximum is 255 characters)") => {
+            return crate::i18n::t_count(locale, "errors.messages.too_long",
+                "is too long (maximum is 1 character)", message, 255, &[]).into();
+        }
+        _ => return message.into(),
+    };
+    crate::i18n::t(locale, &format!("errors.messages.{code}"), message, &[("count", count)]).into()
 }
 
 pub fn record_errors(errors: &[RecordError]) -> Value {
@@ -99,7 +121,7 @@ pub fn record_errors(errors: &[RecordError]) -> Value {
         let attribute = if attr == "base" { Value::Null } else { attr.into() };
         let list = by.entry(attr.to_string()).or_insert_with(|| json!([]));
         if let Value::Array(list) = list {
-            list.push(json!({ "attribute": attribute, "message": message, "type": ty }));
+            list.push(json!({ "attribute": attribute, "message": record_message(message, ty), "type": ty }));
         }
     }
     json!({ "errors": by })

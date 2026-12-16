@@ -588,7 +588,7 @@ where
                                     // write-safety-reset: a token session returned above. A login refusal precedes action writes.
                                     // API actions such as course settings also list LTI placements.
                                     let tools = crate::page::rce::DisplayTools::new(&c.ctx);
-                                    let action = crate::page::rce::DISPLAY_TOOLS.scope(tools, handler(c));
+                                    let action = crate::page::rce::DISPLAY_TOOLS.scope(tools, locale::with_locale(anonymous.is_some(), handler(c)));
                                     let body = original.as_ref().unwrap_or(&bytes);
                                     let outcome = if body.is_empty() {
                                         action.await

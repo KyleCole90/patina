@@ -164,7 +164,7 @@ fn flatten_locale(text: &str, locale: &str, out: &mut CatalogueData) {
 }
 
 /// The flattened `<locale>.yml` (keys without the locale prefix) with the
-/// locale's section of `locales.yml` over it, as `config.i18n.load_path`
+/// locale's `locales.yml` and `community.csv` entries over it, as `config.i18n.load_path`
 /// loads them; empty when the file is missing or isn't a locale file.
 fn catalogue(locale: &str) -> Catalogue {
     static CACHE: OnceLock<Mutex<HashMap<String, Catalogue>>> = OnceLock::new();
@@ -178,6 +178,23 @@ fn catalogue(locale: &str) -> Catalogue {
         for file in [format!("config/locales/{locale}.yml"), "config/locales/locales.yml".to_string()] {
             if let Ok(text) = std::fs::read_to_string(root().join(file)) {
                 flatten_locale(&text, locale, &mut data);
+            }
+        }
+        // I18n::Backend::CSV#load_csv. The community file has unquoted
+        // URL columns, headed by locale. Empty fields replace YAML with
+        // nil, so lookup continues along the locale fallback chain.
+        if let Ok(csv) = std::fs::read_to_string(root().join("config/locales/community.csv")) {
+            let mut rows = csv.lines();
+            if let Some(column) = rows.next().and_then(|h| h.split(',').skip(1).position(|l| l == locale)) {
+                for row in rows {
+                    let Some((key, urls)) = row.split_once(',') else { continue };
+                    let path = format!("community.{key}");
+                    if let Some(url) = urls.split(',').nth(column).filter(|url| !url.is_empty()) {
+                        data.scalars.insert(path, url.to_owned());
+                    } else {
+                        data.scalars.remove(&path);
+                    }
+                }
             }
         }
     }

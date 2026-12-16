@@ -61,8 +61,7 @@ pub fn test_host(req: &Request) -> Option<String> {
     req.headers().get("x-canvas-test-host").and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
-/// `set_locale`, which runs before `require_user`: the port answers only
-/// where Rails would pick English. Saves `browser_locale` as Rails does.
+/// The initial `set_locale` pass before `require_user` and context loading.
 pub async fn english(call: &Call, _accept_language: Option<&str>) -> Result<(), Fallback> {
     crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await
 }
@@ -82,6 +81,15 @@ pub async fn load_course_json_flags(
     rows: &mut canvas_serializers::Rows,
     includes: &[String],
 ) -> Result<(), Fallback> {
+    // EnrollmentTerm#name localizes only the built-in default term.
+    let locale = crate::api::locale::current();
+    if locale != "en" && includes.iter().any(|i| i == "term") {
+        for term in rows.terms.values_mut() {
+            if term.name.as_deref() == Some("Default Term") {
+                term.name = Some(crate::i18n::t(locale, "account.default_term_name", "Default Term", &[]));
+            }
+        }
+    }
     let want_a11y = includes.iter().any(|i| i == "accessibility_course_statistic");
     let want_sv = includes.iter().any(|i| i == "syllabus_versions");
     if !want_a11y && !want_sv {

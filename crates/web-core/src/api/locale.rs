@@ -1,5 +1,4 @@
-//! `LocaleSelection#infer_locale` facts for JSON actions whose answer has
-//! no translated text.
+//! Rails locale selection and translation for API actions.
 
 /// `config/locales/*.yml` (`I18n.available_locales`), plus `en`.
 const AVAILABLE: &[&str] = &[
@@ -91,20 +90,46 @@ pub async fn infer(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<String
     Ok(locale)
 }
 
-/// `set_locale` for an action that answers in English only: the crumb's
-/// pass (and its `browser_locale` save), then the pass with `context`,
-/// which the action's own text uses. Any locale but `en` goes to Rails.
-pub async fn english(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<(), super::Fallback> {
+tokio::task_local! {
+    // Like ApplicationController#set_locale, nested actions restore their
+    // caller's locale and concurrent requests never share a selection.
+    static ACTION_LOCALE: std::cell::Cell<&'static str>;
+}
+
+pub fn current() -> &'static str {
+    ACTION_LOCALE.try_with(std::cell::Cell::get).unwrap_or("en")
+}
+
+pub(super) async fn with_locale(
+    anonymous: bool,
+    action: impl std::future::Future<Output = Result<axum::response::Response, super::Fallback>>,
+) -> Result<axum::response::Response, super::Fallback> {
+    ACTION_LOCALE.scope(std::cell::Cell::new("en"), async {
+        let response = action.await?;
+        if anonymous {
+            // anonymous_401 resolves the public action's context separately.
+            return Ok(response);
+        }
+        localized(response, Some(current())).await
+    }).await
+}
+
+/// Run the home crumb's pass (including browser_locale), then let the
+/// action's context choose the language for subsequent translations.
+pub async fn select(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<&'static str, super::Fallback> {
     let crumb = infer(ctx, Context::None).await?;
     let locale = match context {
         Context::None => crumb,
         _ => infer(ctx, context).await?,
     };
-    // Anonymous refusals are translated after the action by anonymous_401.
-    if ctx.login.is_some() && locale != "en" {
-        return Err(super::Fallback("locale other than English"));
-    }
-    Ok(())
+    let selected = AVAILABLE.iter().copied().find(|&l| l == locale).unwrap_or("en");
+    let _ = ACTION_LOCALE.try_with(|slot| slot.set(selected));
+    Ok(selected)
+}
+
+/// Compatibility entry point for actions that previously required English.
+pub async fn english(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<(), super::Fallback> {
+    select(ctx, context).await.map(drop)
 }
 
 /// ApplicationController requires a user before context loading. Public
