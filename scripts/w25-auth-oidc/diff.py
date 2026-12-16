@@ -99,7 +99,9 @@ def one(base, s, c, jar, prev=None):
     if h.get("X-CSRF-Token") == "@jar":
         h["X-CSRF-Token"] = urllib.parse.unquote(jar.get("_csrf_token", ""))
     data = None
-    if c.json_body is not None:
+    if c.raw_body is not None:
+        data = c.raw_body
+    elif c.json_body is not None:
         data = json.dumps(c.json_body).encode()
         h["Content-Type"] = "application/json"
     elif c.form is not None:
@@ -207,6 +209,8 @@ def norm(b):
         assert uuid.UUID(claims.pop("jti")).version == 4
         return json.dumps([body, header, claims], sort_keys=True)
     b = norm_files_contexts(b)
+    # Rails masks each hidden CSRF field independently on every render.
+    b = re.sub(r'(name="authenticity_token" value=")[A-Za-z0-9+/=_-]{80,}(")', r'MASKED', b)
     if caseset == "token_scopes":
         b = re.sub(r'("visible_token":")[A-Za-z0-9._~-]{60,}(")', r'\1TOKEN\2', b)
     b = re.sub(r'sf_verifier=([A-Za-z0-9._~+/-]+)', norm_jwt_match, b)

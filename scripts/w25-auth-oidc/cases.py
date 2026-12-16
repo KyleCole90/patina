@@ -17,6 +17,7 @@ class Case:
     headers: dict = field(default_factory=dict)
     form: dict = None
     json_body: object = None
+    raw_body: bytes = None
     write: bool = False
     rows: object = None
     root: str = "root"
@@ -364,3 +365,40 @@ def oauth_providers(s):
 
 
 SETS["oauth_providers"] = oauth_providers
+
+
+def auth_requests(s):
+    cases = [
+        Case("unknown POST", "/login/unknown", method="POST", write=True),
+        Case("unknown POST XHR", "/login/unknown", method="POST", headers=XHR, write=True),
+        Case("legacy OAuth", "/login/oauth", write=True),
+        Case("OAuth2 alias", "/login/oauth2", write=True),
+        Case("configured OAuth2 alias", "/login/oauth2?auth_type=google", root="sso", write=True),
+        Case("no discovery provider", "/login/saml_idp_discovery", write=True),
+        Case("default discovery provider", "/login/saml_idp_discovery", root="sso", write=True),
+        Case("invalid session token", "/login?session_token=invalid", write=True),
+        Case("session token", "/login?session_token=" + urllib.parse.quote(s["session_token"]), write=True),
+        Case("missing CSRF", "/login/canvas", method="POST", who="user",
+             headers={"X-Canvas-Test-Forgery": "1"}, form={"a": "1"}, write=True),
+        Case("anonymous OTP", "/login/otp", accept="application/json", write=True),
+        Case("OTP without password session", "/login/otp", who="user", write=True),
+        Case("multipart", "/login/oauth2/token", method="POST", write=True,
+             headers={"Content-Type": "multipart/form-data; boundary=canvas"},
+             raw_body=b'--canvas\r\nContent-Disposition: form-data; name="grant_type"\r\n\r\npassword\r\n--canvas--\r\n'),
+    ]
+    for path, method in [("/login/canvas", "POST"), ("/login/oauth2/token", "POST"),
+                         ("/login/openid_connect/logout", "POST"), ("/login/otp", "POST"),
+                         ("/login/otp/cancel", "DELETE")]:
+        for name, media, data in [
+            ("above 1 MiB", "application/x-www-form-urlencoded", b"extra=" + b"x" * (1 << 20)),
+            ("invalid JSON", "application/json", b"{"),
+            ("array", "application/json", b"[]"),
+            ("plain text", "text/plain", b"grant_type=password"),
+            ("conflicting keys", "application/x-www-form-urlencoded", b"a=b&a[c]=1"),
+        ]:
+            cases.append(Case(f"{path} {name}", path, method=method, accept="application/json",
+                              headers={"Content-Type": media}, raw_body=data, write=True))
+    return cases
+
+
+SETS["auth_requests"] = auth_requests
