@@ -47,3 +47,8 @@ unless the key uses a birth-shard ID. Lines on the same row share a body.
 | app/controllers/accounts_controller.rb:1200,1202 | provision_horizon_tenants, delete_horizon_tenants | S method:root_uuid |
 | app/controllers/accounts_controller.rb:1897,1935 | Progress for Account::BulkUpdate#remove_users, update_users | - |
 | app/controllers/users_controller.rb:2466 | AccessToken.invalidate_mobile_tokens! | P - |
+| app/models/institutional_tag.rb:67 | InstitutionalTag#cascade_archive_associations | P S InstitutionalTag#cascade_archive_associations_id, low |
+| app/models/institutional_tag_category.rb:55 | InstitutionalTagCategory#cascade_archive_tags | P S InstitutionalTagCategory#cascade_archive_tags_id, low |
+| config/initializers/periodic_jobs.rb:126 | Account.update_all_update_account_associations | Sunday 10:00, per database |
+| config/initializers/periodic_jobs.rb:309 | ConcludedGradingStandardSetter.preserve_grading_standard_inheritance | every 5 minutes, low, per database |
+| config/initializers/periodic_jobs.rb:289,293,297 | SisBatchError.cleanup_old_errors, AccountReport.delete_old_rows_and_runners, SisBatchRollBackData.cleanup_expired_data | every 15 minutes, low, per database, handled by jobs maintenance |

@@ -10,6 +10,8 @@ use crate::ruby::{RubyValue, yaml};
 use crate::worker::{Env, JobError};
 
 pub(super) const TAGS: &[&str] = &[
+    "InstitutionalTag#cascade_archive_associations",
+    "InstitutionalTagCategory#cascade_archive_tags",
     "Account.update_all_update_account_associations",
     "ConcludedGradingStandardSetter.preserve_grading_standard_inheritance",
     "Account#update_user_dashboards",
@@ -37,6 +39,32 @@ fn record(value: &RubyValue, expected: &str) -> Result<i64, JobError> {
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     match (call.tag.as_str(), call.args.as_slice()) {
+        ("InstitutionalTag#cascade_archive_associations" | "InstitutionalTagCategory#cascade_archive_tags", []) => {
+            let category = call.tag.starts_with("InstitutionalTagCategory#");
+            let (class, lookup) = if category {
+                (
+                    "InstitutionalTagCategory",
+                    "SELECT EXISTS(SELECT FROM institutional_tag_categories WHERE id = $1)",
+                )
+            } else {
+                (
+                    "InstitutionalTag",
+                    "SELECT EXISTS(SELECT FROM institutional_tags WHERE id = $1)",
+                )
+            };
+            let id = record(&call.receiver, class)?;
+            let mut tx = env.pool.begin().await?;
+            if !sqlx::query_scalar::<_, bool>(lookup)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?
+            {
+                return Err(JobError::not_found(class));
+            }
+            canvas_db::graphql_rows::tags::cascade(&mut tx, category, id, env.now()).await?;
+            tx.commit().await?;
+            Ok(())
+        }
         ("Account.update_all_update_account_associations", []) => periodic::rebuild_roots(env).await,
         ("ConcludedGradingStandardSetter.preserve_grading_standard_inheritance", []) => {
             periodic::preserve_grades(env).await

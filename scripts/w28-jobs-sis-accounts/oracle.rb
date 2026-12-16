@@ -56,6 +56,16 @@ Timecop.freeze(Time.utc(2026, 6, 1)) do
     course
   end
   CourseAccountAssociation.where(course_id: by_term, course_section_id: nil).update_all(depth: 4)
+  categories = %w[Archive Keep].map { |name| InstitutionalTagCategory.create!(account:, name:) }
+  tags = categories.flat_map do |category|
+    [1, 2].map do |number|
+      tag = category.institutional_tags.create!(name: "#{category.name} #{number}", description: "Tag")
+      tag.institutional_tag_associations.create!(context: user)
+      tag
+    end
+  end
+  categories.first.update_column(:workflow_state, "deleted")
+  tags[2].update_column(:workflow_state, "deleted")
   initial = Delayed::Job.maximum(:id) || 0
   reports.first.delay.delete_account_report_rows
   MicrosoftSync::UserMapping.delay.delete_user_mappings_for_account(other, 1)
@@ -73,8 +83,10 @@ Timecop.freeze(Time.utc(2026, 6, 1)) do
   account.delay.delete_horizon_tenants(account, user)
   Account.delay.update_all_update_account_associations
   ConcludedGradingStandardSetter.delay.preserve_grading_standard_inheritance
+  categories.first.delay(singleton: "InstitutionalTagCategory#cascade_archive_tags_#{categories.first.global_id}", priority: Delayed::LOW_PRIORITY).send(:cascade_archive_tags)
+  tags[2].delay(singleton: "InstitutionalTag#cascade_archive_associations_#{tags[2].global_id}", priority: Delayed::LOW_PRIORITY).send(:cascade_archive_associations)
   jobs = Delayed::Job.where("id > ?", initial).order(:id).to_a
-  raise jobs.map(&:tag).inspect unless jobs.size == 16
+  raise jobs.map(&:tag).inspect unless jobs.size == 18
   puts "JOBS=#{jobs.map { |j| [j.id, j.tag] }.to_json}"
   Delayed::Job.transaction do
     ApplicationRecord.transaction do
@@ -84,9 +96,10 @@ Timecop.freeze(Time.utc(2026, 6, 1)) do
         job.destroy!
       end
       raise unless [recently, by_term, older].map { |c| c.reload.grading_standard_id } == [standard.id, standard.id, nil]
+      raise unless tags.map { |tag| tag.institutional_tag_associations.active.count } == [0, 0, 0, 1]
       finished = ApplicationRecord.connection.select_value("SELECT clock_timestamp() AT TIME ZONE 'UTC'")
       raise "stale submission" unless submission.reload.updated_at.between?(started, finished)
-      tables = %w[grading_standards enrollment_terms assignments submissions scores accounts courses course_account_associations enrollments favorites users pseudonyms access_tokens developer_keys user_account_associations communication_channels feature_flags account_reports account_report_runners account_report_rows microsoft_sync_user_mappings delayed_jobs failed_jobs messages attachments folders]
+      tables = %w[institutional_tag_categories institutional_tags institutional_tag_associations grading_standards enrollment_terms assignments submissions scores accounts courses course_account_associations enrollments favorites users pseudonyms access_tokens developer_keys user_account_associations communication_channels feature_flags account_reports account_report_runners account_report_rows microsoft_sync_user_mappings delayed_jobs failed_jobs messages attachments folders]
       result = tables.to_h do |table|
         connection = %w[delayed_jobs failed_jobs].include?(table) ? Delayed::Job.connection : ApplicationRecord.connection
         # PostgreSQL sequence allocation survives rollback. Compare favorites by natural key.
