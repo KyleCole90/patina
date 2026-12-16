@@ -209,6 +209,57 @@ pub async fn node_row_id(
     loader_id(req, raw, kind).await?.ok_or_else(missing)
 }
 
+/// GraphQLNodeLoader uses the model's read policy except for Enrollment,
+/// where a user can see their own row or the course roster.
+pub(super) async fn membership_visible(req: &super::GqlRequest, kind: &str, id: i64) -> Result<bool, crate::api::Fallback> {
+    use canvas_policy::enrollment_facts::GroupScope;
+    use canvas_policy::ids::{AccountId, UserId};
+    let viewer = UserId(req.user_id);
+    let mut scope = GroupScope { users: vec![viewer], ..Default::default() };
+    match kind {
+        "Account" => scope.accounts.push(AccountId(id)),
+        "Group" => scope.groups.push(id),
+        "Enrollment" => scope.enrollments.push(id),
+        "Section" => scope.course_sections.push(id),
+        _ => unreachable!(),
+    }
+    let mut perm = crate::routes::accounts::Perm::load(&req.call, &scope).await?;
+    perm.ask(|p| {
+        let groups = &p.facts.group_facts;
+        let user = Some(viewer);
+        match kind {
+            "Account" => p.facts.accounts.get(&AccountId(id)).map(|a| p.grants(a, user, "read")),
+            "Group" => groups.groups.get(&id).map(|g| p.grants(g, user, "read")),
+            "Section" => groups.course_sections.get(&id).map(|s| p.grants(s, user, "read")),
+            "Enrollment" => groups.enrollments.get(&id).map(|e| {
+                e.user == viewer || p.facts.courses.get(&e.course).is_some_and(|c| p.grants(c, user, "read_roster"))
+            }),
+            _ => unreachable!(),
+        }
+    }).await?.map_or_else(|| {
+        if kind == "Enrollment" { Err(crate::api::Fallback::nil_method("course_id")) } else { Ok(false) }
+    }, Ok)
+}
+
+async fn file_visible(req: &super::GqlRequest, kind: &str, id: i64) -> Result<bool, crate::api::Fallback> {
+    use canvas_policy::files_facts::FilesScope;
+    use canvas_policy::ids::UserId;
+    let mut scope = FilesScope::default();
+    if kind == "File" {
+        scope.attachments.push(id);
+    } else {
+        scope.folders.push(id);
+    }
+    let mut perm = crate::routes::files::FilePerm::load(&req.call, scope).await?;
+    let viewer = Some(UserId(req.user_id));
+    if kind == "File" {
+        perm.ask(|p| p.facts.files.attachments.get(&id).map(|a| a.file_state != "deleted" && p.grants(a, viewer, "read")))
+            .await?.ok_or_else(|| crate::api::Fallback::nil_method("deleted?"))
+    } else {
+        perm.ask(|p| p.facts.files.folders.get(&id).is_some_and(|f| p.grants(f, viewer, "read"))).await
+    }
+}
+
 /// A node outside the inline fragment still has to load and authorize.
 /// Only the Apollo document selects __typename outside that fragment.
 pub(super) async fn other_node(
@@ -220,6 +271,23 @@ pub(super) async fn other_node(
     use super::raised::db_err;
     let pool = req.call.ctx.app.db.default_pool();
     let visible = match kind {
+        "Account" | "Group" | "Section" | "Enrollment" => membership_visible(req, kind, id).await?,
+        "File" | "Folder" => file_visible(req, kind, id).await?,
+        "Conversation" => canvas_db::inbox_store::conversation_participant_user_ids(pool, id)
+            .await.map_err(db_err)?.contains(&req.user_id),
+        "LearningOutcomeGroup" => match canvas_db::graphql_inbox_outcomes::find_outcome_group_by_id(pool, id).await.map_err(db_err)? {
+            Some(group) => super::ops_inbox_outcomes::authorize_outcome_group_read(req, &group).await?,
+            None => false,
+        },
+        "Submission" => {
+            let Some(sub) = canvas_db::graphql_reads::student_submission(pool, id).await.map_err(db_err)? else {
+                return Ok(Value::Null);
+            };
+            let Some(a) = canvas_db::graphql_reads::student_assignment(pool, sub.assignment_id).await.map_err(db_err)? else {
+                return Ok(Value::Null);
+            };
+            a.context_type == "Course" && super::ops_reads::submission_rights(req, a.context_id, a.id, &sub).await?.0
+        }
         "Course" => super::ops_reads::course_rights_pair(req, id, "read", "read_as_admin").await?.0,
         "User" => super::ops_reads::legacy_user_visible(req, id).await?,
         "Assignment" => match canvas_db::graphql_reads::student_assignment(pool, id).await.map_err(db_err)? {

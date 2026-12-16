@@ -32,14 +32,10 @@ pub enum Coerced {
     /// Rails answers `{"errors": [...]}` with these.
     Errors(Vec<Value>),
     DateTypeError(&'static str),
-    /// Unknown schema type or operation.
-    Unknown,
 }
 
 /// Rails' variable errors, for a handler that found a variable it can't
-/// use. Every resolver runs after coercion, so a request that gets here
-/// with an invalid variable was answered already, unless Rust can't tell
-/// the answer; then it goes to Rails.
+/// use. Every resolver runs after coercion.
 pub fn required_variable(req: &GqlRequest, _name: &str) -> Outcome {
     invalid(req)
 }
@@ -50,10 +46,6 @@ pub fn invalid(req: &GqlRequest) -> Outcome {
         Coerced::Errors(errors) => Ok(req.call.json(json!({ "errors": errors }))),
         Coerced::Valid => Ok(req.call.json(json!({ "errors": [] }))),
         Coerced::DateTypeError(kind) => Err(date_type_error(kind)),
-        Coerced::Unknown => Err(Fallback::raised(
-            "TypeError",
-            "no implicit conversion into String".into(),
-        )),
     }
 }
 
@@ -67,8 +59,10 @@ pub fn coerce(doc: &str, vars: &Map<String, Value>) -> Coerced {
 }
 
 pub(super) fn coerce_with_op(doc: &str, op_name: Option<&str>, vars: &Map<String, Value>, max_errors: usize) -> Coerced {
-    let Some(defs) = definitions(doc, op_name) else { return Coerced::Unknown };
-    let Some(schema) = schema() else { return Coerced::Unknown };
+    // Only registered documents and operations already parsed and
+    // selected by the projection planner reach variable coercion.
+    let defs = definitions(doc, op_name).expect("validated GraphQL operation");
+    let schema = schema();
     let mut errors = Vec::new();
     for d in defs {
         if errors.len() >= max_errors {
@@ -80,7 +74,6 @@ pub(super) fn coerce_with_op(doc: &str, op_name: Option<&str>, vars: &Map<String
         let problems = match validate(schema, &d.ty, provided, max_errors - errors.len()) {
             Ok(p) => p,
             Err(Invalid::Date(kind)) => return Coerced::DateTypeError(kind),
-            Err(Invalid::Unknown) => return Coerced::Unknown,
         };
         if problems.is_empty() {
             continue;
@@ -144,9 +137,9 @@ enum Kind {
     Input(Vec<(String, Type, bool)>),
 }
 
-fn schema() -> Option<&'static HashMap<String, Kind>> {
-    static SCHEMA: OnceLock<Option<HashMap<String, Kind>>> = OnceLock::new();
-    SCHEMA.get_or_init(|| load(super::introspection::schema())).as_ref()
+fn schema() -> &'static HashMap<String, Kind> {
+    static SCHEMA: OnceLock<HashMap<String, Kind>> = OnceLock::new();
+    SCHEMA.get_or_init(|| load(super::introspection::schema()).expect("Canvas input types"))
 }
 
 fn load(intro: &Value) -> Option<HashMap<String, Kind>> {
@@ -181,10 +174,8 @@ fn load(intro: &Value) -> Option<HashMap<String, Kind>> {
 
 #[derive(Debug)]
 enum Invalid {
-    Unknown,
     Date(&'static str),
 }
-use Invalid::Unknown;
 
 #[derive(Debug, Clone)]
 enum Seg {
@@ -271,17 +262,17 @@ fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>, mu
             }
             Ok(out)
         }
-        BaseType::Named(name) => match schema.get(name.as_str()).ok_or(Unknown)? {
+        BaseType::Named(name) => match &schema[name.as_str()] {
             Kind::Scalar => scalar(name, value).map(|p| p.into_iter().collect()),
             Kind::Enum(values) => {
                 if value.as_str().is_some_and(|s| values.iter().any(|v| v == s)) {
                     return Ok(vec![]);
                 }
-                Ok(vec![Problem::new(format!("Expected {} to be one of: {}", ruby_json(value)?, values.join(", ")))])
+                Ok(vec![Problem::new(format!("Expected {} to be one of: {}", ruby_json(value), values.join(", ")))])
             }
             Kind::Input(fields) => {
                 let Value::Object(input) = value else {
-                    return Ok(vec![Problem::new(format!("Expected {} to be a key-value object.", ruby_json(value)?))]);
+                    return Ok(vec![Problem::new(format!("Expected {} to be a key-value object.", ruby_json(value)))]);
                 };
                 let mut out = Vec::new();
                 for (k, v) in input {
@@ -313,6 +304,16 @@ fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Invalid> {
         "ID" => value.is_string() || value.is_i64() || value.is_u64(),
         // `coerce_input` hands these back as given
         "URL" | "JSON" => true,
+        // Types::StringMapType converts Parameters to a Hash before
+        // validating and inspecting it. JSON keys are always strings.
+        "StringMap" => {
+            if value.as_object().is_some_and(|m| m.values().all(Value::is_string)) {
+                return Ok(None);
+            }
+            let inspected = crate::routes::lti::schema::ruby_inspect(value);
+            let message = format!("{inspected} is not a valid StringMap");
+            return Ok(Some(Problem { path: Vec::new(), explanation: message.clone(), message: Some(message) }));
+        }
         "ISO8601DateTime" => match value.as_str() {
             Some(s) => iso8601_date_time(s).unwrap_or(false),
             None => false,
@@ -338,40 +339,40 @@ fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Invalid> {
             );
             return Ok(Some(Problem { path: Vec::new(), explanation: m.clone(), message: Some(m) }));
         }
-        _ => return Err(Unknown),
+        _ => unreachable!("no Canvas argument accepts {name}"),
     };
     if fits {
         return Ok(None);
     }
-    Ok(Some(Problem::new(format!("Could not coerce value {} to {name}", ruby_json(value)?))))
+    Ok(Some(Problem::new(format!("Could not coerce value {} to {name}", ruby_json(value)))))
 }
 
 /// A JSON float as Ruby writes it, where Ruby and Rust agree: shortest
 /// round-trip digits with a signed exponent outside the decimal range.
-fn ruby_float(f: f64) -> Result<String, Invalid> {
+fn ruby_float(f: f64) -> String {
     if f != 0.0 && !(1e-4..1e15).contains(&f.abs()) {
         let e = format!("{f:e}");
         if let Some((m, exp)) = e.split_once('e') {
             let exp_n: i32 = exp.parse().unwrap_or(0);
-            return Ok(if exp_n >= 0 {
+            return if exp_n >= 0 {
                 format!("{m}e+{exp_n:02}")
             } else {
                 format!("{m}e-{:02}", exp_n.abs())
-            });
+            };
         }
-        return Ok(e);
+        return e;
     }
     let s = format!("{f}");
-    Ok(if s.contains('.') { s } else { format!("{s}.0") })
+    if s.contains('.') { s } else { format!("{s}.0") }
 }
 
 /// `GraphQL::Language.serialize(value)` on a params value, as Canvas'
 /// generator writes it: `/` and non-ASCII escaped, and `<`, `>`, `&`.
-fn ruby_json(value: &Value) -> Result<String, Invalid> {
-    Ok(match value {
+fn ruby_json(value: &Value) -> String {
+    match value {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) if n.is_f64() => ruby_float(n.as_f64().ok_or(Unknown)?)?,
+        Value::Number(n) if n.is_f64() => ruby_float(n.as_f64().expect("JSON float")),
         Value::Number(n) => n.to_string(),
         Value::String(s) => {
             let mut out = String::from("\"");
@@ -403,19 +404,19 @@ fn ruby_json(value: &Value) -> Result<String, Invalid> {
                 "[{}]",
                 items
                     .iter()
-                    .map(|i| ruby_json(i))
-                    .collect::<Result<Vec<_>, _>>()?
+                    .map(ruby_json)
+                    .collect::<Vec<_>>()
                     .join(",")
             )
         }
         Value::Object(map) => {
             let parts: Vec<String> = map
                 .iter()
-                .map(|(k, v)| Ok(format!("{}:{}", ruby_json(&Value::String(k.clone()))?, ruby_json(v)?)))
-                .collect::<Result<_, Invalid>>()?;
+                .map(|(k, v)| format!("{}:{}", ruby_json(&Value::String(k.clone())), ruby_json(v)))
+                .collect();
             format!("{{{}}}", parts.join(","))
         }
-    })
+    }
 }
 
 struct Stamp {
@@ -591,7 +592,7 @@ mod tests {
     fn escaping_matches_rails() {
         let v = Value::Array(vec![Value::String("<a&b>\u{1f}\u{1}\t/\u{2028}é😀\"\\".into())]);
         assert_eq!(
-            ruby_json(&v).unwrap(),
+            ruby_json(&v),
             r#"["\u003ca\u0026b\u003e\u001f\u0001\t\/\u2028\u00e9\ud83d\ude00\"\\"]"#
         );
     }
@@ -618,6 +619,51 @@ mod tests {
         // a non-string date is a TypeError in Rails (500)
         let v = r#"{"i":{"contextId":"1","contextType":"Course","lockAt":5}}"#;
         assert_eq!(coerce(doc, &serde_json::from_str(v).unwrap()), Coerced::DateTypeError("Integer"));
+    }
+
+    #[test]
+    fn string_map_rejects_non_string_values_in_asset_reports() {
+        let doc = "mutation M($input: CreateDiscussionTopicInput!) { createDiscussionTopic(input: $input) { __typename } }";
+        let mut vars = json!({"input": {"contextId": "1", "contextType": "Course", "assignment": {
+            "courseId": "1", "name": "Assignment",
+            "assetProcessors": [{"newContentItem": {"contextExternalToolId": "1",
+                "custom": {}, "report": {"custom": {"course": "math"}}}}]
+        }}});
+        assert_eq!(coerce(doc, vars.as_object().unwrap()), Coerced::Valid);
+        vars["input"]["assignment"]["assetProcessors"][0]["newContentItem"]["report"]["custom"]["course"] = json!(1);
+        let message = r#"{"course" => 1} is not a valid StringMap"#;
+        assert_eq!(errs(doc, &vars.to_string())[0]["extensions"]["problems"], json!([{
+            "path": ["assignment", "assetProcessors", 0, "newContentItem", "report", "custom"],
+            "message": message, "explanation": message
+        }]));
+    }
+
+    #[test]
+    fn every_registered_variable_and_nested_input_has_a_coercer() {
+        use super::super::{doc, warm};
+        warm();
+        let types = schema();
+        let check = |mut ty: &Type| {
+            while let BaseType::List(inner) = &ty.base {
+                ty = inner;
+            }
+            let BaseType::Named(name) = &ty.base else { unreachable!() };
+            if matches!(types[name.as_str()], Kind::Scalar) {
+                scalar(name, &json!("x")).unwrap();
+            }
+        };
+        for (_, text) in doc::known_docs() {
+            for def in definitions(&text, None).expect("registered operation") {
+                check(&def.ty);
+            }
+        }
+        for kind in types.values() {
+            if let Kind::Input(fields) = kind {
+                for (_, ty, _) in fields {
+                    check(ty);
+                }
+            }
+        }
     }
 
     #[test]

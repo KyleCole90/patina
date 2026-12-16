@@ -14,6 +14,9 @@
 //! error, a directive other than `@include`/`@skip`) gets `None` from
 //! [`plan`], before any resolver runs, so it still goes to Rails.
 
+pub(super) mod meta;
+pub(super) mod roots;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -273,6 +276,7 @@ fn collect_vars(v: &GValue, out: &mut HashSet<String>) {
 }
 
 /// A parsed document's single operation, flattened.
+#[derive(Clone)]
 struct Op {
     mutation: bool,
     name: Option<String>,
@@ -434,6 +438,7 @@ pub(super) struct Plan {
     pub known_op: String,
     pub known_text: String,
     pub known_hash: String,
+    pub bindings: Option<Map<String, Value>>,
     pub mutation: bool,
     /// Field names after flattening fragments and evaluating include/skip.
     pub selected: HashSet<String>,
@@ -613,8 +618,12 @@ pub(super) fn plan(
         if p.is_none() && same_name && first_why.is_none() {
             first_why = Some(why());
         }
-        if let Some(p) = p {
+        let resolved = p.map(|plan| (plan, None)).or_else(|| {
+            bind_root(&inc, &kop, vars).map(|(plan, values)| (plan, Some(values)))
+        });
+        if let Some((p, bindings)) = resolved {
             return Some(Plan {
+                bindings,
                 known_op: kop.name.unwrap_or_default(),
                 known_text: text.clone(),
                 known_hash: hash.clone(),
@@ -639,6 +648,76 @@ fn parsed(text: &str) -> Option<std::sync::Arc<ExecutableDocument>> {
 }
 
 type Compiled = (Vec<Group>, HashMap<(usize, usize), (usize, usize)>);
+
+/// A read may supply a root argument inline or name its variable
+/// differently. Bind by argument name, leaving the document used for
+/// variable errors untouched. Nested arguments must still match exactly.
+fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compiled, Map<String, Value>)> {
+    if inc.mutation || inc.directives != 0 || known.directives != 0 {
+        return None;
+    }
+    let [requested] = inc.root.as_slice() else { return None };
+    let [target] = known.root.as_slice() else { return None };
+    if requested.name != target.name || requested.args.len() != target.args.len() {
+        return None;
+    }
+    let mut adjusted = inc.clone();
+    let mut bindings = Map::new();
+    let mut declarations = HashMap::new();
+    let mut consumed = HashSet::new();
+    for ((arg, value), (key, expected)) in requested.args.iter().zip(&target.args) {
+        if arg != key {
+            return None;
+        }
+        let GValue::Variable(to) = expected else {
+            if value != expected {
+                return None;
+            }
+            continue;
+        };
+        let (ty, default, pos) = known.vars.get(to.as_str())?;
+        let (value, location) = match value {
+            GValue::Variable(from) => {
+                let (src_ty, src_default, src_pos) = inc.vars.get(from.as_str())?;
+                if src_ty != ty || src_default != default {
+                    return None;
+                }
+                consumed.insert(from.to_string());
+                (vars.get(from.as_str()).cloned(), *src_pos)
+            }
+            GValue::String(s) if matches!(ty.trim_end_matches('!'), "ID" | "String") => (Some(Value::String(s.clone())), *pos),
+            GValue::Number(n) if ty.trim_end_matches('!') == "ID" && (n.is_i64() || n.is_u64()) => (Some(Value::Number(n.clone())), *pos),
+            GValue::Boolean(b) if ty.trim_end_matches('!') == "Boolean" => (Some(Value::Bool(*b)), *pos),
+            _ => return None,
+        };
+        if declarations.insert(to.to_string(), (ty.clone(), default.clone(), location)).is_some() {
+            return None;
+        }
+        if let Some(value) = value {
+            bindings.insert(to.to_string(), value);
+        }
+    }
+    // Root variables used at a second argument site cannot be renamed
+    // independently there. Only bind operations whose variables are all
+    // at the root.
+    fn nested_vars(fields: &[Sel], out: &mut HashSet<String>) {
+        for s in fields {
+            for (_, v) in &s.args {
+                collect_vars(v, out);
+            }
+            nested_vars(&s.children, out);
+        }
+    }
+    let mut nested = HashSet::new();
+    nested_vars(&requested.children, &mut nested);
+    nested_vars(&target.children, &mut nested);
+    if !nested.is_empty() || consumed.len() != inc.vars.len() {
+        return None;
+    }
+    adjusted.vars = declarations;
+    adjusted.root[0].args = target.args.clone();
+    Some((plan_one(&adjusted, known)?, bindings))
+}
 
 fn plan_one(inc: &Op, known: &Op) -> Option<Compiled> {
     // Depth and complexity can't grow in a projection.
@@ -880,7 +959,14 @@ mod tests {
         let extra = "query GetCourseName($courseId: ID!) { legacyNode(_id: $courseId, type: Course) { ... on Course { name courseCode } } }";
         assert!(plan(extra, "GetCourseName", &vars(), &known(), None).is_none());
         let arg = "query GetCourseName { legacyNode(_id: \"1\", type: Course) { ... on Course { name } } }";
-        assert!(plan(arg, "GetCourseName", &vars(), &known(), None).is_none());
+        let p = plan(arg, "GetCourseName", &vars(), &known(), None).unwrap();
+        assert_eq!(p.bindings.unwrap()["courseId"], "1");
+        let renamed = KNOWN.replace("courseId", "input");
+        let values = json!({"input": "20", "courseId": "99"});
+        let p = plan(&renamed, "GetCourseName", values.as_object().unwrap(), &known(), None).unwrap();
+        assert_eq!(p.bindings.unwrap()["courseId"], "20");
+        let invalid = arg.replace("\"1\"", "true");
+        assert!(plan(&invalid, "GetCourseName", &vars(), &known(), None).is_none());
     }
 
     #[test]

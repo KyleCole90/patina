@@ -2845,7 +2845,7 @@ pub(super) async fn flag_on_course(req: &GqlRequest, course_id: i64, flag: &str)
 }
 
 /// `submission.grants_right?(current_user, :read / :read_grade)`.
-async fn submission_rights(
+pub(super) async fn submission_rights(
     req: &GqlRequest,
     course_id: i64,
     assignment_id: i64,

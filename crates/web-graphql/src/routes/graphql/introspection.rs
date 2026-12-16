@@ -1,8 +1,8 @@
 //! GraphiQL's `IntrospectionQuery`. `CanvasSchema` hides nothing by user,
 //! context or feature flag, so every logged-in caller gets the same answer:
 //! `introspection/response.json`, generated from a Rails test server by
-//! `rust/scripts/graphql-introspection/regen.sh`. Only that exact document is
-//! served; any other introspection query goes to Rails.
+//! `rust/scripts/graphql-introspection/regen.sh`. Other meta-field documents are
+//! resolved by `exec::meta`.
 //!
 //! `introspection/inputs.sha256` records the hash of `app/graphql/**/*.rb`
 //! the answer was generated from; `tests::inputs_hash_matches` fails once the

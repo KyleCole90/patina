@@ -46,7 +46,7 @@ use serde_json::{Map, Value};
 use super::ported;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::activity::{ActivitySlot, PendingActivity};
-use crate::{AppState, Source};
+use crate::AppState;
 
 pub(crate) type Outcome = Result<Response, Fallback>;
 
@@ -310,21 +310,6 @@ async fn execute_action(
     }
 
     let login = call.ctx.login.as_ref().unwrap();
-    // `AuthenticationMethods.graphql_type_authorized?` returns true unconditionally
-    // when `!developer_key.require_scopes`. Scoped tokens on `/api/graphql` are
-    // already intercepted by `auth::validate_scopes`; keep a safety guard for
-    // `/api/graphql.json`.
-    if let Source::Token(tok) = &login.source {
-        let key = canvas_db::developer_keys::find(
-            call.ctx.app.db.default_pool(),
-            tok.developer_key_id,
-        )
-        .await
-        .map_err(raised::db_err)?;
-        if key.is_some_and(|k| k.require_scopes) {
-            return Err(Fallback("graphql: access token scope check"));
-        }
-    }
     let user_id = login.user.id;
     let rc = call.ctx.request_context.clone();
     let out = execute_request(call, Some(user_id), cookie_header, raw.fullpath, None, activity).await?;
@@ -541,7 +526,20 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         .await
         .map_err(raised::db_err)?;
     let limits = (!overridden).then_some(exec::Limits::DEFAULT);
+    if gql.authenticated && let Some(limits) = limits
+        && let Some(answer) = exec::meta::execute(&gql.raw_query, &gql.op_name, &gql.variables, limits)
+    {
+        if let Some(res) = variable_errors(&gql.call, &gql.raw_query, &gql.variables).await? {
+            return Ok(res);
+        }
+        return Ok(gql.call.json(answer));
+    }
     let Some(mut plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &candidates, limits) else {
+        if gql.authenticated && let Some(limits) = limits
+            && let Some(outcome) = exec::roots::execute(&gql, limits).await
+        {
+            return outcome;
+        }
         tracing::info!(op = %gql.op_name, why = %exec::why(), "graphql document outside the ported fields");
         return Err(Fallback("graphql: document outside the ported fields"));
     };
@@ -554,7 +552,7 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         op_name: plan.known_op.clone(),
         raw_query: plan.known_text.clone(),
         doc_hash: plan.known_hash.clone(),
-        variables: gql.variables,
+        variables: plan.bindings.take().unwrap_or(gql.variables),
         user_id: gql.user_id,
         authenticated: gql.authenticated,
         cookie_header: gql.cookie_header,
@@ -605,7 +603,6 @@ async fn variable_errors(call: &Call, doc: &str, vars: &Map<String, Value>) -> R
         variables::Coerced::Valid => return Ok(None),
         variables::Coerced::Errors(errors) => errors,
         variables::Coerced::DateTypeError(kind) => return Err(variables::date_type_error(kind)),
-        variables::Coerced::Unknown => return Err(Fallback("graphql: variables Rust can't coerce")),
     };
     if let Some(response) = prep_page_view_missing_subject(call, vars).await? {
         return Ok(Some(response));
