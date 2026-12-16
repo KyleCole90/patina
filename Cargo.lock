@@ -287,6 +287,7 @@ dependencies = [
  "canvas-db",
  "canvas-flags",
  "canvas-jobs",
+ "canvas-web-core",
  "serde_json",
  "sqlx",
  "tokio",
