@@ -703,8 +703,7 @@ impl FragmentCtxHolder {
         viewable_module_ids: &'a HashSet<i64>,
     ) -> FragmentCtx<'a> {
         FragmentCtx {
-            // Fragment endpoints check_english before building the session.
-            locale: "en",
+            locale: crate::api::locale::current(),
             course,
             abs_ctx_url: &self.abs_ctx_url,
             now: self.now,

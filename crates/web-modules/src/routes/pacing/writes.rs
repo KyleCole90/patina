@@ -1231,7 +1231,9 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
     if is_primary && was_published {
         return Ok(call.error(ApiError::Json(
             StatusCode::UNPROCESSABLE_ENTITY,
-            json!({ "success": false, "errors": "You cannot delete the default course pace." }),
+            json!({ "success": false, "errors": crate::i18n::t_inferred(
+                crate::api::locale::current(), "You cannot delete the default course pace.", &[],
+            ) }),
         )));
     }
 

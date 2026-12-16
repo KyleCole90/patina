@@ -108,3 +108,65 @@ def user_writes(s):
 
 
 SETS = {"rows": rows, "locale": locale, "user_writes": user_writes}
+
+
+def localized(s):
+    course = f"/api/v1/courses/{s['c']}"
+    account = f"/api/v1/accounts/{s['root']}"
+    out = []
+    for path in api_paths(s, s["c"], s["root"]) + [
+        "/api/v1/dashboard/dashboard_cards", "/api/v1/users/self/tabs",
+        "/help_links", f"{account}/help_links",
+        f"{account}/tabs", f"{course}/settings", f"{course}?include[]=tabs&include[]=term",
+        f"/api/v1/courses/{s['c_is']}/tabs", f"/api/v1/courses/{s['c_en']}/tabs",
+    ]:
+        out.append(Case(f"user-es {path}", path, "t_es", write=True))
+    for path in ["/dashboard-sidebar", "/dashboard/stream_items"]:
+        out.append(Case(f"user-es {path}", path, "t_es", accept=HTML, write=True))
+    out.extend([
+        Case("admin-es account tabs", f"{account}/tabs", "a", write=True),
+        Case("root-fr course tabs", f"/api/v1/courses/{s['c2']}/tabs", "t2",
+             headers={"X-Canvas-Test-Domain-Root-Account": str(s["root_en"])}, write=True),
+        Case("user-es module fragment", f"/courses/{s['c']}/modules/{s['m_' + str(s['c'])]}/module_html",
+             "t_es", accept=HTML, write=True),
+        Case("user-es delete default pace", f"{course}/course_pacing/{s['pace']}", "t_es", "DELETE", write=True),
+    ])
+    for who in ["t_es", "s", None]:
+        out.append(Case(f"late policy {who}", f"{course}/late_policy", who, "POST",
+                        headers={"Accept-Language": "es"}, write=True,
+                        json_body={"late_policy": {"late_submission_deduction": 105,
+                                                   "late_submission_interval": "invalid"}}))
+        out.append(Case(f"account tabs {who}", f"{account}/tabs", who,
+                        headers={"Accept-Language": "es"}, write=True))
+    return out
+
+
+SETS["localized"] = localized
+
+
+def normalize_body(name, body):
+    """Compare module partials by tags, attributes and visible text.
+
+    ERB adds layout whitespace and HTML comments between elements.
+    """
+    if name != "user-es module fragment":
+        return body
+    from html.parser import HTMLParser
+
+    events = []
+
+    class Fragment(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            events.append((tag, attrs))
+
+        def handle_endtag(self, tag):
+            events.append(("/", tag))
+
+        def handle_data(self, data):
+            if data.strip():
+                events.append(("text", data.strip()))
+
+    parser = Fragment()
+    parser.feed(body)
+    parser.close()
+    return repr(events)

@@ -8,7 +8,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
 import gate_db
-import cases as C
+if os.environ.get("GATE_CASES"):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gate_cases", os.environ["GATE_CASES"])
+    C = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(C)
+else:
+    import cases as C
 try:
     from served import served_by
 except Exception:
@@ -183,6 +189,8 @@ def compare(name, a, b, a2=None):
         if va != vb:
             probs.append(f"{h}: {va!r} vs {vb!r}")
     x, y = norm(a[2]), norm(b[2])
+    if hasattr(C, "normalize_body"):
+        x, y = C.normalize_body(name, x), C.normalize_body(name, y)
     json_order_note = ""
     if x != y:
         try:
@@ -201,6 +209,8 @@ def compare(name, a, b, a2=None):
     if a2 is not None and (a2[0], norm(a2[2]), norm(a2[1].get("location"))) != (a[0], x, norm(a[1].get("location"))):
         selfdiff = " (rails differs from itself)"
     who_served = f" ({served_by(b[1])})" if served_by else ""
+    if os.environ.get("REQUIRE_RUST") and RAILS != RUST and who_served != " (rust)":
+        probs.append("request was not served by Rust")
     print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}]{who_served}{json_order_note}" + selfdiff, flush=True)
     for p in probs:
         print("   " + p, flush=True)

@@ -60,4 +60,13 @@ admin, admin_p = make_user(root, "Admin")
 root.account_users.create!(user: admin)
 out[:a_id] = admin.id
 out[:a_p] = admin_p.id
+if ARGV.include?("localized")
+  root.manually_created_courses_account
+  root.enable_feature!(:modules_perf)
+  course = courses.fetch("c")
+  course.update!(enable_course_paces: true)
+  out[:pace] = course.course_paces.create!(workflow_state: "active").id
+  admin.update!(locale: "es")
+  root_en.update!(default_locale: "fr")
+end
 puts out.to_json

@@ -18,7 +18,7 @@ if [[ "${RAILS_ONLY:-0}" != "1" ]]; then
   rust/scripts/rust-test-server.sh >/dev/null
 fi
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-seed="docker exec -i -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < '$d/${2:-seed.rb}'"
+seed="docker exec -i -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - ${GATE_SEED_ARG:-} < '$d/${2:-seed.rb}'"
 rails_url="http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000"
 rust_url="$rails_url"
 if [[ "${RAILS_ONLY:-0}" != "1" ]]; then

@@ -317,7 +317,7 @@ async fn update_course_tab_action(
             let key = |s: &str| YamlVal::Str(s.to_string());
             let mut pairs = vec![
                 (key("id"), YamlVal::Int(n)),
-                (key("label"), key(&t.label)),
+                (key("label"), key(&t.localized_label(crate::api::locale::current()))),
                 (key("css_class"), key(&t.css_class)),
                 (key("href"), YamlVal::Symbol(href.into())),
             ];
@@ -445,6 +445,7 @@ async fn account_tabs_action(
         return Ok(call.error(ApiError::NotFound));
     }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
+    crate::api::locale::select(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
     let is_site_admin = account.id == site_admin;
     let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
     let chain = cdb::account_chain(pool, account.id).await?;
@@ -487,7 +488,7 @@ async fn account_tabs_action(
         flag_enabled(&call, ContextRef::Account(root), "lti_registrations_next").await?,
         flag_enabled(&call, ContextRef::Account(account.id), "admin_analytics").await?,
         !is_root,
-        "en",
+        crate::api::locale::current(),
         granted,
     )
     .await?;
@@ -533,7 +534,8 @@ async fn account_tabs_action(
     // `Account#to_param`
     let param = if is_site_admin { "site_admin".to_string() } else { account.id.to_string() };
     if flag_enabled(&call, ContextRef::Account(account.id), "new_quizzes_native_experience").await? {
-        nav::override_item_banks(&mut tabs, "Item Banks", &format!("/accounts/{param}/banks"), false);
+        let banks = crate::i18n::t(crate::api::locale::current(), "tabs.item_banks", "Item Banks", &[]);
+        nav::override_item_banks(&mut tabs, &banks, &format!("/accounts/{param}/banks"), false);
     }
     // `context_tabs` drops quiz LTI tabs unless `new_quizzes_navigation_placements_enabled?`
     if !quiz_tools.is_empty()
@@ -573,6 +575,13 @@ async fn group_tabs_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
+    use crate::api::locale::{self, Context};
+    if group.context_type == "Course" {
+        let lang = canvas_db::api_find::course_locale(pool, group.context_id).await?;
+        locale::select(&call.ctx, Context::Course(lang.as_deref(), group.account_id)).await?;
+    } else {
+        locale::select(&call.ctx, Context::Account(group.account_id)).await?;
+    }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let mut scope = GroupScope {
         users: vec![UserId(me)],
@@ -640,7 +649,7 @@ async fn user_tool_tabs(call: &Call, root: i64, me: i64) -> Result<Vec<ToolTab>,
     let can = |p: &str| {
         canvas_policy::facts::Account::right(p).is_some_and(|r| granted.get(r).copied().unwrap_or(false))
     };
-    let mut tabs = tool_tabs(&all, "user_navigation", gate, "en", false, can, in_root)?;
+    let mut tabs = tool_tabs(&all, "user_navigation", gate, crate::api::locale::current(), false, can, in_root)?;
     if tabs.iter().any(|t| t.visibility.as_deref() == Some("admins"))
         && !ndb::admin_role(pool, me, root, site_admin).await?
     {
