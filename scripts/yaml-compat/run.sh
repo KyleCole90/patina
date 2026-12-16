@@ -6,6 +6,7 @@ set -euo pipefail
 d="$(cd "$(dirname "$0")" && pwd)"
 cd "$(git -C "$d" rev-parse --path-format=absolute --git-common-dir)/.."
 SLOT=${SLOT:-3}
+if [[ "$1" == guards ]]; then YAML_BAD=guards; fi
 slot_env="-e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$SLOT"
 export CANVAS_TEST_SERVER_NAME="canvas-test-server-$SLOT"
 export CANVAS_TEST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v /usr/src/app/log"

@@ -4,7 +4,8 @@
 # whose completion requirements and prerequisites are stored YAML, and a
 # student's progression. YAML_BAD plants YAML in those columns:
 #   disallowed - a class SafeYAML doesn't permit (Psych::DisallowedClass)
-#   unmodeled  - valid YAML the Rust decoder doesn't model (!!int)
+#   unmodeled  - an explicitly tagged integer
+#   guards     - Oak, masquerade, submission, and YAML converter fixtures
 # Prints one JSON line of ids.
 require "json"
 
@@ -48,6 +49,31 @@ m1.update!(prerequisites: [{ id: m0.id, type: "context_module", name: "M0" }],
                                      { id: t_p.id, type: "must_view" }])
 m1.evaluate_for(s1)
 
+if ENV["YAML_BAD"] == "guards"
+  root.enable_feature!(:oak_for_admins)
+  root.enable_feature!(:oak_for_teachers)
+  admin, admin_p = make_user(root, "Oak Admin")
+  AccountUser.create!(account: root, user: admin)
+  a1.update!(submission_types: "online_text_entry")
+  a1.submit_homework(s1, submission_type: "online_text_entry", body: "test")
+  a1.grade_student(s1, grade: "8", grader: teacher)
+  sub = a1.submissions.find_by!(user: s1)
+  sub.update_columns(resource_link_lookup_uuid: SecureRandom.uuid, posted_at: Time.current)
+  conn.execute("UPDATE #{Assignment.quoted_table_name} SET settings = '{}'::jsonb WHERE id = #{a1.id}")
+  raw = <<~YAML
+    ---
+    :microsoft_sync_tenant:
+      ? [a, 1, {a: yes}]
+      : !!binary Zg
+      :num: !!int '012'
+      :obj: !ruby/object:ActiveSupport::TimeWithZone
+        zone: !ruby/object:ActiveSupport::TimeZone
+          name: UTC
+        utc: 2023-01-01 00:00:00 Z
+  YAML
+  conn.execute("UPDATE #{Account.quoted_table_name} SET settings = #{conn.quote(raw)} WHERE id = #{root.id}")
+end
+
 if ENV["YAML_BAD"] == "converters"
   # values the old local yaml_to_json copies fell back on
   Time.zone = "America/Denver"
@@ -70,5 +96,5 @@ if bad
   conn.execute("UPDATE #{ContextModuleProgression.quoted_table_name} SET requirements_met = #{q}, incomplete_requirements = #{q} WHERE context_module_id = #{m1.id}")
 end
 
-puts({ root: root.id, course: course.id, m0: m0.id, m1: m1.id, t_a1: t_a1.id, t_p: t_p.id, a1: a1.id,
+puts({ admin_p: admin_p&.id, sid: sub&.id, root: root.id, course: course.id, m0: m0.id, m1: m1.id, t_a1: t_a1.id, t_p: t_p.id, a1: a1.id,
        page_url: page.url, teacher_p: teacher_p.id, s1_p: s1_p.id, outsider_p: outsider_p.id, s1: s1.id }.to_json)

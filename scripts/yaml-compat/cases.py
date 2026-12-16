@@ -1,7 +1,9 @@
 """Gate 1 cases for yaml-compat: routes that read the module YAML columns,
 as a teacher, a student, an outsider and logged out. Cases are `write` so
 the full DB diff (error_reports included) runs after each."""
+import base64
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -48,4 +50,31 @@ def converters(s):
     return out
 
 
-SETS = {"modules": modules, "converters": converters}
+def guards(s):
+    doc = Path(__file__).resolve().parents[2] / "crates/web-graphql/src/routes/graphql/ops_reads/get_student_assignment.graphql"
+    submission = base64.b64encode(f"Submission-{s['sid']}".encode()).decode()
+    query = {
+        "operationName": "GetStudentAssignment",
+        "query": doc.read_text(),
+        "variables": {"assignmentLid": str(s["a1"]), "submissionID": submission},
+    }
+    post = {"X-Canvas-Test-Forgery": "0"}
+    out = []
+    for who in ["admin", "teacher", "s1", "outsider", None]:
+        out.append(Case(f"oak {who}", "/api/v1/users/self/features/flags/oak_for_users", who))
+        if who != "teacher":
+            out += [
+                Case(f"masquerade {who}", f"/users/{s['s1']}/masquerade", who),
+                Case(f"settings {who}", f"/api/v1/accounts/{s['root']}/settings", who),
+            ]
+        if who in ["s1", "outsider", None]:
+            out += [
+                Case(f"upload {who}", "/files_api", who, "POST", headers=post, form={"file": "x"}),
+                Case(f"submission {who}", "/api/graphql", who, "POST", headers=post, json_body=query),
+                Case(f"feedback {who}", "/dashboard-sidebar", who, accept="text/html",
+                     headers={"X-Requested-With": "XMLHttpRequest"}),
+            ]
+    return out
+
+
+SETS = {"modules": modules, "converters": converters, "guards": guards}

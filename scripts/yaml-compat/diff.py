@@ -198,6 +198,8 @@ def compare(name, a, b, a2=None):
     if a2 is not None and (a2[0], norm(a2[2]), norm(a2[1].get("location"))) != (a[0], x, norm(a[1].get("location"))):
         selfdiff = " (rails differs from itself)"
     who_served = f" ({served_by(b[1])})" if served_by else ""
+    if caseset == "guards" and who_served != " (rust)" and RAILS != RUST:
+        probs.append(f"unexpected server{who_served}")
     print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}]{who_served}{json_order_note}" + selfdiff, flush=True)
     for p in probs:
         print("   " + p, flush=True)
@@ -227,6 +229,11 @@ def masked(cols, lines, table=""):
     out = []
     for l in lines:
         f = l.split("\t")
+        # The new subaccount gets a fresh UUID. Check the GUID still derives from it.
+        if table == "accounts" and "lti_guid" in names and "uuid" in names:
+            guid, uuid = names.index("lti_guid"), names.index("uuid")
+            if f[guid] == f[uuid] + ":canvas-lms":
+                f[guid] = "UUID:canvas-lms"
         for i in idx:
             if i < len(f):
                 f[i] = "M"
