@@ -65,11 +65,9 @@ pub fn recompute_job(user: i64) -> PerformableMethod {
 
 /// UserMerge stores participant ids under "conversation_ids". SplitUsers
 /// looks them up by participant id, even if a conversation id differs.
-pub async fn participant_moves(
-    pool: &canvas_db::PgPool, items: &[(&str, Vec<i64>)], target: i64,
-) -> Result<Option<Vec<db::ParticipantMove>>, Fallback> {
+pub fn participant_moves(items: &[(&str, Vec<i64>)]) -> Vec<db::ParticipantMove> {
     let ids = items.iter().find(|(key, _)| *key == "conversation_ids").map_or(&[][..], |(_, ids)| ids.as_slice());
-    Ok(db::participant_moves(pool, ids, target, crate::routes::inbox::private_hash_for).await?)
+    db::participant_moves(ids, crate::routes::inbox::private_hash_for)
 }
 
 /// The merge itself, shared with CommunicationChannelsController#confirm.
@@ -113,12 +111,7 @@ pub async fn merge_users(
         }
     }
     let id_items = db::merge_id_items(pool, from_id).await?;
-    let blocker = db::merge_blocker(pool, from_id, target_id).await?;
-    let participants = participant_moves(pool, &id_items, target_id).await?;
-    let (None, Some(participants)) = (&blocker, participants) else {
-        tracing::info!(?blocker, "user merge needs additional model callbacks");
-        return Err(Fallback("user merge dependent model callbacks"));
-    };
+    let participants = participant_moves(&id_items);
     let has_avatar = |u: &db::MergeUserRow| {
         matches!(u.avatar_state.as_deref(), Some("submitted" | "approved" | "locked" | "reported" | "re_reported"))
     };
@@ -126,7 +119,23 @@ pub async fn merge_users(
     let move_lti = !target.lti_context_id.as_deref().is_some_and(|c| !c.is_empty())
         && !target.has_enrollment && !target.has_account_user
         && !id_items.iter().any(|(key, _)| *key == "user_past_lti_id_ids");
-    let enrollments = if from.has_enrollment { Some(plan_enrollments(call, &from, target_id).await?) } else { None };
+    let enrollments = plan_enrollments(call, &from, target_id).await?;
+    let mut override_students = Vec::new();
+    let mut empty = Vec::new();
+    for conflict in &enrollments.conflicts {
+        let row = if conflict.keeper.id == conflict.source_id { &conflict.keeper } else { &conflict.other };
+        if row.workflow_state == "deleted" { continue; }
+        use canvas_db::enrollments_store as es;
+        if !es::other_active_enrollment_exists(pool, row.course_id, row.user_id, row.id).await? {
+            for (id, ov, state) in es::course_override_students_for_user(pool, row.course_id, row.user_id).await? {
+                if state == "deleted" { continue; }
+                if let Some(assignment) = es::adhoc_override_left_empty(pool, ov, row.user_id).await? {
+                    empty.push((ov, assignment));
+                }
+                override_students.push(id);
+            }
+        }
+    }
 
     // items, in order
     let source = if confirmation.is_some() { r#""cc_confirmation""# } else { "nil" };
@@ -181,9 +190,12 @@ pub async fn merge_users(
     } else {
         None
     };
-    let gained = db::perform_merge(
+    let cached = load_shared_threads(pool, &participants, target_id).await?;
+    let (gained, changed) = db::perform_merge(
         pool,
         &db::MergeWrite {
+            merger: me,
+            request_id: &call.ctx.request_id(),
             participants,
             confirmation,
             from: &from,
@@ -193,11 +205,21 @@ pub async fn merge_users(
             target_preferences,
             move_avatar,
             move_lti: move_lti.then(|| (canvas_slug(None, 40), canvas_db::submissions_grading::generate_uuid_v4())),
-            enrollments,
+            enrollments: Some(enrollments),
+            override_students,
             now,
         },
     )
     .await?;
+    refresh_conversations(call, me, changed, cached).await.map_err(Fallback::after_write)?;
+    if !empty.is_empty() {
+        use crate::routes::assignments::overrides::{destroy_override_rows, RELOADED_DESTROY_LEAD};
+        let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
+        for (ov, assignment) in empty {
+            destroy_override_rows(pool, ov, assignment, &RELOADED_DESTROY_LEAD, &zone, now).await.map_err(Fallback::after_write)?;
+        }
+    }
+    remove_remaining_memberships(pool, from_id, now).await.map_err(Fallback::after_write)?;
     enqueue(call, recompute_job(target_id), 1).await?;
     enqueue(
         call,
@@ -212,6 +234,42 @@ pub async fn merge_users(
     Ok(())
 }
 
+/// The delete callback uses the already loaded conversation and user
+/// list, but reads the participant count and message links after deletion.
+pub struct SharedThread {
+    conversation: canvas_db::inbox_store::ConversationRow,
+    users: Vec<canvas_db::inbox_store::ParticipantUserRow>,
+}
+
+pub async fn load_shared_threads(pool: &canvas_db::PgPool, moves: &[db::ParticipantMove], target: i64) -> Result<Vec<SharedThread>, Fallback> {
+    use canvas_db::inbox_store as store;
+    let ids = db::duplicate_threads(pool, moves, target).await?;
+    let mut users = std::collections::HashMap::<_, Vec<_>>::new();
+    for user in store::preload_participants(pool, &ids).await? {
+        users.entry(user.conversation_id).or_default().push(user);
+    }
+    Ok(store::find_conversations(pool, &ids).await?.into_iter().map(|conversation| SharedThread {
+        users: users.remove(&conversation.id).unwrap_or_default(), conversation,
+    }).collect())
+}
+
+pub async fn refresh_conversations(call: &Call, me: i64, ids: Vec<i64>, cached: Vec<SharedThread>) -> Result<(), Fallback> {
+    use crate::routes::inbox::stream_items;
+    if ids.is_empty() { return Ok(()); }
+    let pool = call.ctx.app.db.default_pool();
+    let zone = stream_items::request_zone(pool, me, call.ctx.domain_root_account.id).await?;
+    let now = call.ctx.clock.now_naive();
+    for id in ids {
+        if let Some(thread) = cached.iter().find(|t| t.conversation.id == id) {
+            let count = canvas_db::inbox_store::conversation_participant_user_ids(pool, id).await?.len();
+            stream_items::regenerate_loaded(pool, &thread.conversation, &thread.users, count, &zone, now).await?;
+        } else {
+            stream_items::regenerate(pool, id, &zone, now).await?;
+        }
+    }
+    Ok(())
+}
+
 /// `move_enrollments`, planned before any write. A conflict the source's row
 /// wins hands the target's row the keeper's state, and
 /// `EnrollmentState.force_recalculation` recomputes it (inline, as Rails'
@@ -222,8 +280,8 @@ pub async fn plan_enrollments(
     target: i64,
 ) -> Result<canvas_db::users_merge_enrollments::Plan, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let mut plan = canvas_db::users_merge_enrollments::plan(pool, from, target).await?.map_err(Fallback)?;
-    for c in plan.conflicts.iter_mut().filter(|c| c.keeper.user_id == from.id) {
+    let mut plan = canvas_db::users_merge_enrollments::plan(pool, from, target).await?;
+    for c in plan.conflicts.iter_mut().filter(|c| c.keeper.id == c.source_id) {
         c.recalc = Some(enrollment_state(call, c.other.course_id, c.other.id, &c.keeper.workflow_state).await?);
     }
     Ok(plan)
@@ -259,4 +317,16 @@ pub async fn enrollment_state(
         started_at,
         valid_until,
     })
+}
+
+/// A uniqueness violation rolls back the whole group membership update.
+/// User#destroy then removes every membership still owned by the source.
+pub async fn remove_remaining_memberships(pool: &canvas_db::PgPool, user: i64, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+    use canvas_db::{groups_collab_store as groups, users_destroy_rows as ddb};
+    for (id, group_id) in ddb::active_memberships(pool, user).await? {
+        let group = groups::find_group(pool, group_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let membership = groups::find_group_membership(pool, group_id, id).await?.ok_or(Fallback::NOT_FOUND)?;
+        crate::routes::groups_collab::remove_membership(pool, &group, &membership, now).await?;
+    }
+    Ok(())
 }

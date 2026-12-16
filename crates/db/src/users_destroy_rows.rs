@@ -102,3 +102,36 @@ pub async fn soft_delete_account_user_unattributed(
     .await?;
     tx.commit().await
 }
+
+pub async fn active_enrollments(pool: &PgPool, user: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, course_id FROM public.enrollments WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id")
+        .bind(user).fetch_all(pool).await
+}
+
+pub async fn active_memberships(pool: &PgPool, user: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, group_id FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id")
+        .bind(user).fetch_all(pool).await
+}
+
+/// MicrosoftSync::PartialSyncChange.upsert_for_enrollment uses server time
+/// so the replication watermark is comparable to the stored timestamp.
+pub async fn schedule_partial_sync(
+    conn: &mut PgConnection, group: i64, e: &crate::enrollments_store::EnrollmentRow,
+) -> Result<bool, sqlx::Error> {
+    let count = sqlx::query("UPDATE public.microsoft_sync_groups SET workflow_state = 'scheduled'
+        WHERE id = $1 AND workflow_state <> 'deleted'")
+        .bind(group).execute(&mut *conn).await?.rows_affected();
+    if count == 0 {
+        return Ok(false);
+    }
+    let role = match e.kind.as_str() {
+        "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" => "owner",
+        _ => "member",
+    };
+    sqlx::query("INSERT INTO public.microsoft_sync_partial_sync_changes
+        (user_id, course_id, enrollment_type, root_account_id, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, NOW(), NOW())
+        ON CONFLICT (user_id, course_id, enrollment_type) DO UPDATE SET updated_at = NOW()")
+        .bind(e.user_id).bind(e.course_id).bind(role).bind(e.root_account_id).execute(conn).await?;
+    Ok(true)
+}

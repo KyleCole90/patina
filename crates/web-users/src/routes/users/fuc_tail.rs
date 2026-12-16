@@ -61,27 +61,93 @@ async fn clear_cache_action(call: Call, raw: String) -> Outcome {
     Ok(call.json(json!({ "status": "ok" })))
 }
 
+/// User#delete_enrollments suspends per-section due-date updates. Group
+/// audits can remove a membership, so reload the remaining groups afterwards.
+async fn destroy_dependents(call: &Call, user: i64) -> Result<(), Fallback> {
+    use crate::routes::enrollments::callbacks::{self, Event};
+    use canvas_db::enrollments_store as store;
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let mut courses = std::collections::BTreeMap::new();
+    let mut syncs = Vec::new();
+    for (id, course_id) in ddb::active_enrollments(pool, user).await? {
+        let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let e = store::enrollment_in_course(pool, course_id, id).await?.ok_or(Fallback::NOT_FOUND)?;
+        callbacks::transition_with_due_dates(pool, &course, &e, Event::Destroy, &zone, now, false).await?;
+        courses.insert(course_id, course.root_account_id);
+        if e.kind != "StudentViewEnrollment" {
+            syncs.push(e);
+        }
+    }
+    for (course, root) in courses {
+        let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, course).await?;
+        canvas_db::modules_rows::recompute_slm_for_users(pool, course, root, &ids, &[user], now).await?;
+    }
+    super::merge::remove_remaining_memberships(pool, user, now).await?;
+    for e in syncs {
+        sync_microsoft_group(call, &e).await?;
+    }
+    Ok(())
+}
+
+async fn sync_microsoft_group(call: &Call, e: &canvas_db::enrollments_store::EnrollmentRow) -> Result<(), Fallback> {
+    use canvas_db::groups_collab_store as groups;
+    use canvas_jobs::ruby::{self, RubyValue};
+    let pool = call.ctx.app.db.default_pool();
+    let Some(group) = groups::find_microsoft_sync_group(pool, e.course_id, false).await? else {
+        return Ok(());
+    };
+    let settings = groups::account_settings_yaml(pool, e.root_account_id).await?;
+    if !canvas_policy::facts::Settings::parse(settings.as_deref()).truthy("microsoft_sync_enabled")
+        || !crate::routes::lti::launches::account_flag_enabled(&call.ctx, e.root_account_id, "microsoft_group_enrollments_syncing").await?
+    {
+        return Ok(());
+    }
+    let now = call.ctx.clock.now_naive();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global = shard * 10_000_000_000_000 + group.id;
+    let minutes = canvas_db::settings::get(pool, "microsoft_group_enrollments_partial_syncing_debounce_minutes")
+        .await?.as_deref().unwrap_or("10").parse::<f64>().unwrap_or_default();
+    let opts = ruby::RubyOptions {
+        singleton: Some(format!("MicrosoftSync::Group:{global}:enqueue_future_partial_sync")),
+        on_conflict: Some(canvas_jobs::queue::OnConflict::Overwrite),
+        run_at: Some(now + chrono::Duration::milliseconds((minutes * 60000.0) as i64)),
+        shard_id: ruby::shard_id_from_default(shard),
+        ..Default::default()
+    };
+    let job = ruby::PerformableMethod {
+        object: crate::routes::groups_collab::microsoft_sync_job(group.id, None),
+        method: "run_later".into(),
+        args: vec![RubyValue::Symbol("partial".into())],
+        kwargs: vec![],
+        sender: ruby::Sender::Other,
+        fail_cb: None,
+        permanent_fail_cb: None,
+    };
+    let mut tx = pool.begin().await?;
+    if ddb::schedule_partial_sync(&mut tx, group.id, e).await? {
+        ruby::enqueue(&mut tx, &ruby::RubyJob::PerformableMethod(job), &opts, now).await.map_err(Fallback::after_write)?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn destroy_action(call: Call, raw: String) -> Outcome {
     let target = match find_and_authorize(&call, &raw).await? {
         Ok(t) => t,
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    // `remove_from_root_account(:all)`: logins, account admin rows,
-    // channels and filters, student enrollments and group memberships;
-    // observers, eportfolios and enrollment callbacks with further side
-    // effects are left to Rails before the first write
-    // write-safety: reads the scope; writes nothing
     let scope = ddb::destroy_scope(pool, target).await?;
-    if scope.cascades {
-        if let Some(reason) = canvas_db::fuc_tail3_rows::user_destroy_unported(pool, target).await? {
-            return Err(Fallback(reason));
-        }
-    }
     let now = call.ctx.clock.now_naive();
+    if scope.cascades {
+        destroy_dependents(&call, target).await.map_err(Fallback::after_write)?;
+    }
     let mut tx = pool.begin().await?;
     if scope.cascades {
-        canvas_db::fuc_tail3_rows::delete_user_enrollments_and_memberships(&mut tx, target, now).await?;
+        canvas_db::accounts_ext_rows::remove_user_links(&mut tx, target, now).await?;
     }
     for p in &scope.pseudonyms {
         let raw = crate::routes::auth::crypto::random_bytes::<15>();

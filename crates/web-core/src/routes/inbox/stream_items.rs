@@ -115,13 +115,20 @@ pub async fn regenerate(pool: &PgPool, conversation_id: i64, zone: &Zone, now: N
     let conv = store::conversation_by_id(pool, conversation_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
+    let participants = store::preload_participants(pool, &[conv.id]).await?;
+    regenerate_loaded(pool, &conv, &participants, participants.len(), zone, now).await
+}
+
+pub(crate) async fn regenerate_loaded(
+    pool: &PgPool, conv: &store::ConversationRow, participants: &[store::ParticipantUserRow],
+    count: usize, zone: &Zone, now: NaiveDateTime,
+) -> Result<(), Fallback> {
     let context = match (conv.context_type.as_deref(), conv.context_id) {
         (Some(t @ ("Course" | "Group" | "Account" | "User")), Some(id)) => Some((t, id)),
         (None, _) | (_, None) => None,
         (Some(t), Some(_)) => return Err(crate::routes::calendar::context_type_error(t)),
     };
-    let participants = store::preload_participants(pool, &[conv.id]).await?;
-    let data = data_yaml(pool, &conv, context, &participants, zone, now).await?;
+    let data = data_yaml_with_count(pool, conv, context, participants, count, zone, now).await?;
     // `save` writes nothing when the data is unchanged
     if store::conversation_stream_item_data(pool, conv.id).await?.as_deref() == Some(data.as_str()) {
         return Ok(());
@@ -163,15 +170,22 @@ pub async fn data_yaml(
     zone: &Zone,
     now: NaiveDateTime,
 ) -> Result<String, Fallback> {
+    data_yaml_with_count(pool, conv, context, users, users.len(), zone, now).await
+}
+
+async fn data_yaml_with_count(
+    pool: &PgPool, conv: &store::ConversationRow, context: Option<(&str, i64)>,
+    users: &[store::ParticipantUserRow], count: usize, zone: &Zone, now: NaiveDateTime,
+) -> Result<String, Fallback> {
     let mut h: Vec<(R, R)> = vec![
         (s("id"), R::Int(conv.id)),
         (s("has_attachments"), R::Bool(conv.has_attachments)),
         (s("updated_at"), time_with_zone(conv.updated_at.unwrap_or(now), zone, true)),
         (s("title"), opt_str(conv.subject.clone())),
         (s("private"), R::Bool(conv.private_hash.is_some())),
-        (s("participant_count"), R::Int(users.len() as i64)),
+        (s("participant_count"), R::Int(count as i64)),
     ];
-    if users.len() <= 8 {
+    if count <= 8 {
         let list = users
             .iter()
             .map(|u| {

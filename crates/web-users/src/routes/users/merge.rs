@@ -21,7 +21,14 @@ pub(super) async fn merge(call: &Call, parts: &axum::http::request::Parts, me: i
 
 /// `user_json(into_user, @current_user, session, %w[locale], destination_account)`.
 async fn render(call: &Call, me: i64, target_id: i64, dest_account: i64) -> Result<Option<Value>, Fallback> {
-    super::profile_api::user_json_value_by_id(call, me, target_id, dest_account, &["locale".to_string()]).await
+    let mut json = super::profile_api::user_json_value_by_id(call, me, target_id, dest_account, &["locale".to_string()]).await?;
+    if let Some(value) = json.as_mut().filter(|v| v["login_id"].is_string()) {
+        let locale = super::profile_api::effective_locale(call).await?;
+        if let Some(login) = db::merged_login(call.ctx.app.db.default_pool(), target_id, dest_account, crate::api::locale::collation(&locale)).await? {
+            value["login_id"] = Value::String(login);
+        }
+    }
+    Ok(json)
 }
 
 /// `SplitUsers.split_db_users(user)` for one merge of logins and channels,
@@ -32,7 +39,7 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
     let days = canvas_db::settings::get(pool, "user_merge_to_split_time").await?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(180);
     let datas = db::splitable_merge_data(pool, uid, now - chrono::Duration::days(days)).await?;
     // UserMergeData.active.splitable.order(created_at: :desc).uniq(&:from_user_id).
-    // Check every record type before the first commit. A later failure must
+    // Plan every split before the first commit. A later failure must
     // leave earlier splits intact without replaying them through Rails.
     let mut seen = std::collections::HashSet::new();
     let mut plans = Vec::new();
@@ -41,7 +48,6 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
             continue;
         }
         let items = db::merge_items(pool, md.id).await?;
-        let records = db::merge_records(pool, md.id).await?;
         let changes = canvas_db::users_merge_enrollments::changed_states(pool, md.id).await?;
         let mut id_items = Vec::new();
         for (_, ty, data) in &items {
@@ -58,20 +64,13 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
                 }
             }
         }
-        let participants = participant_moves(pool, &id_items, md.from_user_id).await?;
-        if participants.is_none() || records.iter().any(|(t, _, _, _)| !matches!(t.as_str(), "CommunicationChannel" | "Pseudonym" | "AccountUser" | "Enrollment" | "UserObservationLink" | "UserObserver"))
-            || (!changes.is_empty() && (canvas_db::users_merge_enrollments::blocker(pool, uid, md.from_user_id).await?.is_some()
-                || canvas_db::users_merge_enrollments::blocker(pool, md.from_user_id, uid).await?.is_some()))
-            || canvas_db::users_merge_enrollments::split_needs_callbacks(pool, md.id, uid, md.from_user_id).await?
-        {
-            return Err(Fallback("users#split dependent model callbacks"));
-        }
+        let participants = participant_moves(&id_items);
         let mut states = Vec::with_capacity(changes.len());
         for (course, id, workflow) in changes {
             let state = enrollment_state(call, course, id, &workflow).await?;
             states.push((workflow, state));
         }
-        plans.push((md, items, id_items, states, participants.unwrap_or_default()));
+        plans.push((md, items, id_items, states, participants));
     }
     let mut ids = Vec::new();
     for (md, items, id_items, states, participants) in plans {
@@ -184,7 +183,8 @@ async fn split_one(
         (Some(l), Some(u)) => Some((l, u, source.lti_id.clone(), source.uuid.clone(), source.lti_context_id.clone())),
         _ => None,
     };
-    let gained = db::perform_split(
+    let cached = load_shared_threads(pool, &participants, restored).await?;
+    let (gained, changed) = db::perform_split(
         pool,
         &db::SplitWrite {
             participants,
@@ -203,6 +203,7 @@ async fn split_one(
         },
     )
     .await?;
+    refresh_conversations(call, uid, changed, cached).await.map_err(Fallback::after_write)?;
     // Moving pseudonyms restores their account associations before
     // SplitUsers calls recompute_due_dates.
     super::sync_new_roots(call, restored, gained).await?;

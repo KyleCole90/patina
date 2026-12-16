@@ -582,6 +582,14 @@ pub async fn profile_login_id(pool: &PgPool, user: i64, collation: &'static str)
     sqlx::query_scalar(&sql).bind(user).fetch_optional(pool).await
 }
 
+/// SisPseudonym.for after merging two sets of logins.
+pub async fn merged_login(pool: &PgPool, user: i64, root: i64, collation: &'static str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT p.unique_id FROM public.pseudonyms p WHERE p.user_id = $1 AND p.account_id = $2
+         AND p.workflow_state <> 'deleted' ORDER BY {} LIMIT 1", login_priority(collation)
+    )).bind(user).bind(root).fetch_optional(pool).await
+}
+
 impl LoginOrder {
     fn sql(&self) -> String {
         let (column, filter) = match self.sort {
@@ -4513,67 +4521,8 @@ pub async fn deleted_sis_login_exists(pool: &PgPool, account_id: i64, sis: &str)
 }
 
 // ============================================================================
-// UserMerge / SplitUsers for users with only logins and channels
+// UserMerge / SplitUsers
 // ============================================================================
-
-/// The first table holding rows `UserMerge#into` (and the source user's
-/// `destroy`) would move or delete for `from`, if any.
-pub async fn merge_blocker(pool: &PgPool, from: i64, target: i64) -> Result<Option<String>, sqlx::Error> {
-    // A conflicting membership invokes AccountUser#destroy or
-    // GroupMembership#destroy, including callbacks in the other context.
-    let conflict: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.account_users a JOIN public.account_users b USING (account_id, role_id)
-            WHERE a.user_id = $1 AND b.user_id = $2
-            UNION ALL
-            SELECT 1 FROM public.group_memberships a JOIN public.group_memberships b USING (group_id)
-            WHERE a.user_id = $1 AND b.user_id = $2)",
-    ).bind(from).bind(target).fetch_one(pool).await?;
-    if conflict {
-        return Ok(Some("conflicting memberships".to_string()));
-    }
-    // Users with an observation link may need linked Enrollment creates
-    // or destroys in the student's courses as well as the link move.
-    let linked: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.user_observers o JOIN public.enrollments e
-              ON (e.user_id IN (o.user_id, $2) AND e.type = 'StudentEnrollment')
-              OR (e.user_id = o.observer_id AND e.associated_user_id = o.user_id)
-            WHERE $1 IN (o.user_id, o.observer_id) AND o.workflow_state <> 'deleted')",
-    ).bind(from).bind(target).fetch_one(pool).await?;
-    if linked {
-        return Ok(Some("linked observer enrollment callbacks".to_string()));
-    }
-    const CHECKS: &[(&str, &str)] = &[
-        // enrollments: `users_merge_enrollments`
-        ("submissions", "user_id = $1"),
-        ("quiz_submissions", "user_id = $1"),
-        ("attachments", "user_id = $1 OR (context_type = 'User' AND context_id = $1)"),
-        ("rubric_assessments", "user_id = $1"),
-        ("wiki_pages", "user_id = $1"),
-        ("submission_comments", "author_id = $1"),
-        ("institutional_tag_associations", "user_id = $1"),
-        ("eportfolios", "user_id = $1"),
-        ("assignment_override_students", "user_id = $1"),
-        ("user_merge_data", "user_id = $1 OR from_user_id = $1"),
-    ];
-    for (table, cond) in CHECKS {
-        let exists: bool = match sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM public.{table} WHERE {cond})"))
-            .bind(from)
-            .fetch_one(pool)
-            .await
-        {
-            Ok(b) => b,
-            // a table this schema doesn't have holds nothing to move
-            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => false,
-            Err(e) => return Err(e),
-        };
-        if exists {
-            return Ok(Some((*table).to_string()));
-        }
-    }
-    Ok(None)
-}
 
 #[derive(Clone, Debug, FromRow)]
 pub struct MergeUserRow {
@@ -4746,91 +4695,15 @@ pub async fn users_by_sis_id(pool: &PgPool, root_id: i64, sis: &str) -> Result<V
     .await
 }
 
-/// A ConversationParticipant#move_to_user that leaves both the conversation
-/// and the participant in place. Consolidating two participants or two
-/// private threads also needs Inbox's deletion and stream-item callbacks.
-pub struct ParticipantMove {
-    id: i64,
-    conversation: i64,
-    old_user: i64,
-    new_hash: Option<String>,
-}
-
-pub async fn participant_moves(
-    pool: &PgPool,
-    ids: &[i64],
-    target: i64,
-    private_hash: fn(&[i64], Option<&str>) -> String,
-) -> Result<Option<Vec<ParticipantMove>>, sqlx::Error> {
-    if ids.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let rows: Vec<(i64, i64, i64, Option<String>, Vec<i64>)> = sqlx::query_as(
-        "SELECT p.id, p.conversation_id, p.user_id, c.private_hash,
-                ARRAY(SELECT user_id FROM public.conversation_participants
-                      WHERE conversation_id = c.id AND id <> p.id)
-         FROM public.conversation_participants p JOIN public.conversations c ON c.id = p.conversation_id
-         WHERE p.id = ANY($1) ORDER BY p.id",
-    ).bind(ids).fetch_all(pool).await?;
-    let mut moves = Vec::new();
-    let mut hashes = std::collections::HashSet::new();
-    for (id, conversation, old_user, old_hash, mut members) in rows {
-        if members.contains(&target) || old_user == target {
-            return Ok(None);
-        }
-        let new_hash = if old_hash.is_some_and(|h| !h.is_empty()) {
-            members.push(target);
-            let hash = private_hash(&members, None);
-            let collision: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM public.conversation_participants
-                                WHERE private_hash = $1 AND conversation_id <> $2)",
-            ).bind(&hash).bind(conversation).fetch_one(pool).await?;
-            if collision || !hashes.insert(hash.clone()) {
-                return Ok(None);
-            }
-            Some(hash)
-        } else {
-            None
-        };
-        moves.push(ParticipantMove { id, conversation, old_user, new_hash });
-    }
-    Ok(Some(moves))
-}
-
-async fn move_participants(
-    conn: &mut sqlx::PgConnection,
-    moves: &[ParticipantMove],
-    target: i64,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    for m in moves {
-        let unread: bool = sqlx::query_scalar(
-            "UPDATE public.conversation_participants SET user_id = $1, updated_at = $2
-             WHERE id = $3 AND user_id = $4 AND conversation_id = $5 RETURNING workflow_state = 'unread'",
-        ).bind(target).bind(now).bind(m.id).bind(m.old_user).bind(m.conversation).fetch_one(&mut *conn).await?;
-        if unread {
-            crate::inbox_store::bump_unread_count_on(&mut *conn, target, 1, now).await?;
-            crate::inbox_store::bump_unread_count_on(&mut *conn, m.old_user, -1, now).await?;
-        }
-        sqlx::query(
-            "UPDATE public.conversation_messages SET author_id = $1 WHERE conversation_id = $2 AND author_id = $3",
-        ).bind(target).bind(m.conversation).bind(m.old_user).execute(&mut *conn).await?;
-        sqlx::query(
-            "UPDATE public.conversation_message_participants p SET user_id = $1
-             FROM public.conversation_messages m WHERE p.conversation_message_id = m.id
-             AND m.conversation_id = $2 AND p.user_id = $3",
-        ).bind(target).bind(m.conversation).bind(m.old_user).execute(&mut *conn).await?;
-        if let Some(hash) = &m.new_hash {
-            sqlx::query("UPDATE public.conversations SET private_hash = $1, updated_at = $2 WHERE id = $3")
-                .bind(hash).bind(now).bind(m.conversation).execute(&mut *conn).await?;
-            sqlx::query("UPDATE public.conversation_participants SET private_hash = $1 WHERE conversation_id = $2")
-                .bind(hash).bind(m.conversation).execute(&mut *conn).await?;
-        }
-    }
-    Ok(())
-}
+mod conversations;
+pub use conversations::{ParticipantMove, duplicate_threads, participant_moves};
+use conversations::move_participants;
+pub(crate) mod dependents;
 
 pub struct MergeWrite<'a> {
+    pub request_id: &'a str,
+    pub merger: i64,
+    pub override_students: Vec<i64>,
     pub participants: Vec<ParticipantMove>,
     /// A channel confirmed in the same transaction as the merge.
     pub confirmation: Option<&'a crate::registration_rows::MergeConfirmation>,
@@ -4864,7 +4737,7 @@ pub async fn merge_id_items(pool: &PgPool, user: i64) -> Result<Vec<(&'static st
     let mut items = Vec::new();
     for &(ty, table, column) in ID_ITEMS {
         let condition = if table == "conversation_messages" { " AND conversation_id IS NULL" } else { "" };
-        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM public.{table} WHERE {column} = $1{condition}"))
+        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM public.{table} WHERE {column} = $1{condition} ORDER BY id"))
             .bind(user).fetch_all(pool).await?;
         if !ids.is_empty() {
             items.push((ty, ids));
@@ -4948,7 +4821,7 @@ async fn move_observees(
 
 /// The rows of `UserMerge#into` for two users the caller has checked.
 /// Returns how many root account associations the target gained.
-pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<usize, sqlx::Error> {
+pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, Vec<i64>), sqlx::Error> {
     let (from, target, now) = (w.from.id, w.target.id, w.now);
     let mut tx = pool.begin().await?;
     if let Some(confirmation) = w.confirmation {
@@ -5120,19 +4993,22 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<usize, s
         .bind(ps_max as i32)
         .execute(&mut *tx)
         .await?;
-    move_participants(&mut tx, &w.participants, target, now).await?;
+    for &id in &w.override_students {
+        crate::enrollments_store::soft_delete_override_student(&mut tx, id, now).await?;
+    }
+    dependents::merge_submissions(&mut tx, md, from, target).await?;
+    let changed = move_participants(&mut tx, &w.participants, target, now).await?;
     sqlx::query(
         "UPDATE public.discussion_topics SET updated_at = $2 WHERE id IN
          (SELECT discussion_topic_id FROM public.discussion_entries WHERE user_id = $1)",
     ).bind(from).bind(now).execute(&mut *tx).await?;
-    let accounts = add_records(&mut tx, md, "AccountUser", "account_users", from, "").await?;
-    sqlx::query("UPDATE public.account_users SET user_id = $2, updated_at = $3 WHERE id = ANY($1)")
-        .bind(&accounts).bind(target).bind(now).execute(&mut *tx).await?;
+    dependents::merge_owners(&mut tx, md, from, target, w.merger, w.request_id, now).await?;
     for (table, column, touch) in [
         ("discussion_entries", "user_id", false), ("discussion_topics", "user_id", true),
         ("access_tokens", "user_id", true), ("calendar_events", "user_id", false),
         ("asset_user_accesses", "user_id", false), ("group_memberships", "user_id", true),
         ("collaborations", "user_id", false), ("ignores", "user_id", false),
+        ("submission_comments", "author_id", false),
         ("page_comments", "user_id", false), ("polling_polls", "user_id", false),
         ("user_services", "user_id", false), ("web_conference_participants", "user_id", false),
         ("web_conferences", "user_id", false), ("conversation_messages", "author_id", false),
@@ -5173,6 +5049,7 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<usize, s
         .bind(now)
         .execute(&mut *tx)
         .await?;
+    crate::accounts_ext_rows::remove_user_links(&mut tx, from, now).await?;
     crate::users_destroy_rows::delete_gradebook_filters(&mut tx, from).await?;
     crate::courses_rows::sync_user_account_associations(&mut tx, from, false, now).await?;
     sqlx::query("UPDATE public.user_merge_data SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
@@ -5181,7 +5058,7 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<usize, s
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(gained)
+    Ok((gained, changed))
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -5210,15 +5087,6 @@ pub async fn merge_items(pool: &PgPool, md: i64) -> Result<Vec<(i64, String, Opt
         .await
 }
 
-pub async fn merge_records(pool: &PgPool, md: i64) -> Result<Vec<(String, i64, i64, Option<String>)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT context_type, context_id, previous_user_id, previous_workflow_state FROM public.user_merge_data_records
-         WHERE user_merge_data_id = $1 ORDER BY id",
-    )
-    .bind(md)
-    .fetch_all(pool)
-    .await
-}
 
 pub struct SplitWrite<'a> {
     pub participants: Vec<ParticipantMove>,
@@ -5239,7 +5107,7 @@ pub struct SplitWrite<'a> {
 
 /// The rows of `SplitUsers#split_users` for a merge of logins and channels.
 /// Returns how many root account associations the restored user gained.
-pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<usize, sqlx::Error> {
+pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<(usize, Vec<i64>), sqlx::Error> {
     let (source, restored, now) = (w.source, w.restored, w.now);
     let mut tx = pool.begin().await?;
     if w.source_name.is_some() || w.source_preferences.is_some() {
@@ -5281,7 +5149,7 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<usize, s
         "DELETE FROM public.user_past_lti_ids WHERE user_id = $1 AND user_lti_id =
          (SELECT lti_id FROM public.users WHERE id = $2)",
     ).bind(source).bind(restored).execute(&mut *tx).await?;
-    move_participants(&mut tx, &w.participants, restored, now).await?;
+    let changed = move_participants(&mut tx, &w.participants, restored, now).await?;
     for &(ty, table, column) in ID_ITEMS {
         if ty == "conversation_ids" { continue; }
         if let Some((_, ids)) = w.id_items.iter().find(|(item, _)| *item == ty) {
@@ -5369,6 +5237,7 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<usize, s
            AND r.previous_workflow_state = 'non_existent' AND r.previous_user_id = $2
            AND r.context_id = o.id AND $2 IN (o.user_id, o.observer_id)",
     ).bind(w.md).bind(source).execute(&mut *tx).await?;
+    dependents::restore(&mut tx, w.md, source, restored, now).await?;
     crate::users_merge_enrollments::split(&mut tx, w.md, source, restored, &ps, now).await?;
     sqlx::query(
         "UPDATE public.user_observers o SET workflow_state = r.previous_workflow_state, updated_at = $2
@@ -5378,7 +5247,12 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<usize, s
     ).bind(w.md).bind(now).execute(&mut *tx).await?;
     for (workflow, state) in &w.enrollment_states {
         use crate::enrollments_store as es;
+        let old: (i64, i64, String) = sqlx::query_as("SELECT course_id, user_id, workflow_state FROM public.enrollments WHERE id = $1")
+            .bind(state.enrollment_id).fetch_one(&mut *tx).await?;
         es::update_enrollment_workflow_state(&mut tx, state.enrollment_id, workflow, None, now).await?;
+        if old.2 == "deleted" && workflow != "deleted" {
+            es::restore_submissions_and_scores(&mut tx, old.0, old.1, state.enrollment_id).await?;
+        }
         es::upsert_enrollment_state(
             &mut tx, state.enrollment_id, state.root_account_id, &state.state,
             state.started_at, state.valid_until, state.restricted, now,
@@ -5398,7 +5272,7 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<usize, s
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(gained)
+    Ok((gained, changed))
 }
 
 /// `Course#grading_standard_or_default` for the global grades page: the
@@ -6153,10 +6027,4 @@ pub async fn career_resolver_data(
     })
 }
 
-pub async fn message_has_notification(pool: &PgPool, message_id: i64) -> Result<bool, sqlx::Error> {
-    let n: Option<Option<i64>> = sqlx::query_scalar("SELECT notification_id FROM public.messages WHERE id = $1 LIMIT 1")
-        .bind(message_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(n.flatten().is_some())
-}
+pub mod incoming;

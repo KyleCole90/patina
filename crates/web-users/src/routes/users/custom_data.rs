@@ -779,10 +779,16 @@ pub async fn create_message(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| create_message_action(call, user_id, xhr)).await
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    api::serve_json(app, req, move |call| create_message_action(call, user_id, xhr, parts)).await
 }
 
-async fn create_message_action(call: Call, user_id_raw: String, xhr: bool) -> Outcome {
+async fn create_message_action(call: Call, user_id_raw: String, xhr: bool, parts: axum::http::request::Parts) -> Outcome {
+    let json = api::format::request_formats(&parts.headers, api::format::Format::None).first() == Some(&"json");
+    if json && call.ctx.login.is_none() {
+        return Ok(call.error(api::ApiError::Unauthenticated));
+    }
     let me = super::require_session_user(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let scope = GroupScope {
@@ -793,6 +799,9 @@ async fn create_message_action(call: Call, user_id_raw: String, xhr: bool) -> Ou
     let allowed = perm
         .ask(|p| p.grants(p.account(p.site_admin()), Some(UserId(me)), "read_messages"))
         .await?;
+    if !allowed && json {
+        return Ok(super::unauthorized(&call));
+    }
     if !allowed {
         let locale = super::profile_api::effective_locale(&call).await?;
         let msg = crate::i18n::t(
@@ -816,7 +825,7 @@ async fn create_message_action(call: Call, user_id_raw: String, xhr: bool) -> Ou
     let secure_id = call.params.get("secure_id").unwrap_or("");
     let message_id = call.params.get("message_id").map(crate::api::paginate::ruby_to_i).unwrap_or(0);
     let valid_hex = !secure_id.is_empty() && secure_id.bytes().all(|b| b.is_ascii_hexdigit());
-    if valid_hex && message_id > 0 && db::message_has_notification(pool, message_id).await? {
+    if valid_hex && message_id > 0 {
         let mid_str = message_id.to_string();
         let hmac_ok = call.ctx.app.encryption_keys.iter().any(|key| {
             let full = super::profile_api::hmac_sha1_hex(key.as_bytes(), mid_str.as_bytes());
@@ -827,12 +836,12 @@ async fn create_message_action(call: Call, user_id_raw: String, xhr: bool) -> Ou
             }
         });
         if hmac_ok {
-            return Err(Fallback("messages#create valid reply_from"));
+            Box::pin(super::incoming::handle(&call, &parts, message_id)).await?;
         }
     }
     let mut res = StatusCode::OK.into_response();
     res.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(if json { "application/json" } else { "text/html" }));
     let mut res = crate::routes::auth::login_redirect::cache_buster(xhr, res);
     super::profile_api::sync_fresh_session(&call, &mut res).await?;
     Ok(res)
