@@ -1,9 +1,13 @@
 # SIS, account and identity jobs
 
-Source at `436e786701f`. The check-suite traffic TSVs record HTTP requests
-only. Enqueue frequencies are unknown except for production-only delays
-(marked P, zero queued in test with the default environment). A request
-can enqueue many jobs or none. The empty slot 15 queue is not a count.
+Source at `436e786701f`. The HTTP traffic TSVs do not count queue rows.
+A temporary AFTER INSERT trigger on slot 15 counted these jobs across the
+309 Rails check-suite examples in users_api, people/users, terms_of_use and
+authorization/oauth (one Selenium timeout). User#update_root_account_ids
+1092, Account.invalidate_inherited_caches 12, Enrollment.recompute_due_dates_and_scores
+11, Attachment.migrate_attachments 7, other listed tags had no inserts in that subset.
+P denotes production-only delays (zero queued by default in test).
+Whole-suite frequencies remain unknown.
 S means singleton, N means n_strand, T means strand, and a dash means
 no serialization option. IDs in keys denote the corresponding global ID
 unless the key uses a birth-shard ID. Lines on the same row share a body.
@@ -25,6 +29,7 @@ unless the key uses a birth-shard ID. Lines on the same row share a body.
 | app/models/account.rb:1028 | Account.invalidate_inherited_caches | S Account.invalidate_inherited_caches_id |
 | app/models/csp/account_helper.rb:178 | Account.invalidate_inherited_caches | P - |
 | app/models/account.rb:2759,2766 | update_user_dashboards, clear_k5_cache | - |
+| app/controllers/grading_schemes_json_controller.rb:100 | recompute_assignments_using_account_default | P T recompute_account_default/account |
 | app/models/account.rb:2999 | regrade_affected_assignments | P T recalc_account_default/server and S recalc_account_default:course |
 | app/models/account_notification.rb:66,357 | create_alert, broadcast_messages | S create_notification_alert:id, account_notification_broadcast_messages:id |
 | app/models/account_report.rb:131 | run_report | N account_reports/root |
