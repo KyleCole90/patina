@@ -243,7 +243,7 @@ async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
             .await?
         ),
         ["report", "run", account, user, kind] => {
-            json!(ops::reports::run(pool, account.parse()?, user.parse()?, kind, &registry()?).await?)
+            json!(ops::reports::run(pool, account.parse()?, user.parse()?, kind, &registry()?).await.map_err(|e| e.to_string())?)
         }
         ["report", "enqueue", account, user, kind] => {
             json!(ops::run_report(pool, account.parse()?, user.parse()?, kind).await?)

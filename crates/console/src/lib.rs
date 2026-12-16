@@ -2,7 +2,7 @@
 use canvas_web_core::{api, routes, ruby_uri};
 pub mod cache;
 pub mod plugins;
-pub mod reports;
+pub use canvas_web::job_handlers::reports;
 mod shard;
 use canvas_db::{self as db, auditors, feature_flag_writes as writes, feature_flags::ContextRef};
 use canvas_flags::{Env, Target};

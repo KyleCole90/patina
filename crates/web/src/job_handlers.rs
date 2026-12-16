@@ -6,6 +6,7 @@ mod courses;
 mod grading;
 mod messaging;
 mod microsoft_sync;
+pub mod reports;
 mod rotation;
 mod services;
 mod sis_accounts;
@@ -34,6 +35,7 @@ pub fn register(state: crate::AppState) {
             area!(grading),
             area!(messaging),
             area!(microsoft_sync),
+            area!(reports),
             area!(sis_accounts),
             canvas_migrate::HANDLERS,
         ];

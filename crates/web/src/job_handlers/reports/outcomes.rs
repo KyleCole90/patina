@@ -29,7 +29,7 @@ const MAP:&str="SELECT ARRAY[u.sortable_name,u.id::text,p.sis_user_id,a.title,a.
  WHERE p.account_id=$1 AND ct.tag_type='learning_outcome' AND ct.workflow_state<>'deleted'
    AND (r.id IS NULL OR (r.workflow_state<>'deleted' AND r.artifact_type<>'Submission'))
    AND p.workflow_state<>'deleted' AND c.workflow_state IN ('available','completed')
-   AND ($1=$2 OR EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2
+   AND ($3::bigint IS NULL OR c.enrollment_term_id=$3) AND ($1=$2 OR EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2
      AND ca.course_id=c.id AND ca.course_section_id IS NULL)) ORDER BY p.id";
 
 const RESULTS:&str="SELECT DISTINCT ON (u.id,lo.id,c.id,p.id,s.id,r.id,qr.id,q.id,a.id,sub.id,qs.id,aq.id)
@@ -58,7 +58,7 @@ const RESULTS:&str="SELECT DISTINCT ON (u.id,lo.id,c.id,p.id,s.id,r.id,qr.id,q.i
  WHERE link.context_id=$2 AND link.context_type='Account' AND link.tag_type='learning_outcome_association'
    AND link.workflow_state<>'deleted' AND ct.workflow_state<>'deleted' AND r.workflow_state<>'deleted'
    AND r.artifact_type<>'Submission' AND p.workflow_state<>'deleted' AND c.workflow_state IN ('available','completed')
-   AND ($1=$2 OR EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2 AND ca.course_id=c.id
+   AND ($3::bigint IS NULL OR c.enrollment_term_id=$3) AND ($1=$2 OR EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2 AND ca.course_id=c.id
      AND ca.course_section_id IS NULL)) ORDER BY u.id,lo.id,c.id,p.id,s.id,r.id,qr.id,q.id,a.id,sub.id,qs.id,aq.id";
 
 async fn proficiency(pool: &PgPool, course: i64, account: i64) -> Result<Option<ResolvedProficiency>> {
@@ -84,6 +84,7 @@ pub(super) async fn report(
     root: i64,
     results: bool,
     scales: bool,
+    term: Option<i64>,
     format: impl Fn(Option<NaiveDateTime>) -> String,
 ) -> Result<(String, i64)> {
     let mut csv = String::from("student name,student id,student sis id,");
@@ -100,6 +101,7 @@ pub(super) async fn report(
     let records = sqlx::query(if results { RESULTS } else { MAP })
         .bind(root)
         .bind(account)
+        .bind(term)
         .fetch_all(pool)
         .await?;
     if records.is_empty() {

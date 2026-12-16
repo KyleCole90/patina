@@ -1,4 +1,4 @@
-//! Run the account grade batches inline, retaining completed runner records.
+//! Shared batch planning, grade calculation and file assembly for both execution modes.
 //! The multiple-period report stores one CSV per term in a ZIP file.
 use super::{Result, row};
 use canvas_db::{self as db, submissions_grading::GradingStandardData};
@@ -18,16 +18,17 @@ const STUDENTS:&str="SELECT e.id,c.id course,c.grading_standard_id,
         ARRAY[u.name,u.id::text,p.sis_user_id,p.integration_id,c.name,c.id::text,c.sis_source_id,
           s.name,s.id::text,s.sis_source_id,t.name,t.id::text,t.sis_source_id] fields,
         ARRAY[sc.current_score,sc.final_score,sc.unposted_current_score,sc.unposted_final_score,sc.override_score]::float8[] scores,
-        CASE WHEN es.state='completed' OR e.workflow_state='completed' THEN 'concluded' ELSE 'active' END state
+        CASE WHEN es.state='completed' OR e.workflow_state='completed' THEN 'concluded' ELSE e.workflow_state END state
     FROM enrollments e JOIN enrollment_states es ON es.enrollment_id=e.id
     JOIN users u ON u.id=e.user_id JOIN courses c ON c.id=e.course_id
     JOIN enrollment_terms t ON t.id=c.enrollment_term_id JOIN course_sections s ON s.id=e.course_section_id
     JOIN LATERAL (SELECT sis_user_id,integration_id FROM pseudonyms WHERE account_id=$1 AND user_id=e.user_id
-        AND workflow_state<>'deleted' ORDER BY id=e.sis_pseudonym_id DESC,sis_user_id IS NULL,unique_id,position LIMIT 1) p ON true
+        AND ($3 OR workflow_state<>'deleted') ORDER BY id=e.sis_pseudonym_id DESC,sis_user_id IS NULL,unique_id,position LIMIT 1) p ON true
     LEFT JOIN scores sc ON sc.enrollment_id=e.id AND sc.course_score
     WHERE e.root_account_id=$1 AND c.id=ANY($2) AND e.type='StudentEnrollment'
-      AND c.workflow_state='available' AND e.workflow_state IN ('active','completed')
-      AND sc.workflow_state IS DISTINCT FROM 'deleted' ORDER BY e.id";
+      AND CASE WHEN $3::boolean THEN e.workflow_state IN ('active','completed','inactive','deleted')
+       AND ($4::timestamp IS NULL OR e.workflow_state='active' OR c.conclude_at>=$4 OR (e.workflow_state IN ('inactive','deleted') AND e.updated_at>=$4))
+       ELSE c.workflow_state='available' AND e.workflow_state IN ('active','completed') AND sc.workflow_state IS DISTINCT FROM 'deleted' END ORDER BY e.id";
 
 fn score_fields(
     fields: &mut Vec<String>,
@@ -68,13 +69,34 @@ fn score_headers(fields: &mut Vec<String>, period: Option<&str>, overrides: bool
     }
 }
 
-pub(super) async fn export(
+pub(super) struct Plan {
+    pub batches: Vec<Vec<String>>,
+    pub headers: Vec<(String, Vec<String>)>,
+    pub integration: bool,
+    pub rows: Vec<(String, Vec<String>)>,
+}
+
+pub(super) enum Mode<'a> {
+    Inline,
+    Schedule,
+    Batch(&'a [i64]),
+}
+
+pub(super) async fn plan(
     pool: &PgPool,
     account: i64,
     root: i64,
     multi: bool,
     registry: &canvas_flags::Registry,
-) -> Result<Export> {
+    mode: Mode<'_>,
+    params: &super::parameters::Parameters,
+) -> Result<Plan> {
+    let term = params.term;
+    let include_deleted = params.enabled("include_deleted");
+    let cutoff = params
+        .days()
+        .and_then(chrono::Duration::try_days)
+        .and_then(|delta| chrono::Utc::now().naive_utc().checked_sub_signed(delta));
     let env = Env {
         pool,
         registry,
@@ -105,49 +127,43 @@ pub(super) async fn export(
     };
     let courses: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT c.id,c.enrollment_term_id FROM courses c
-        WHERE c.root_account_id=$1 AND c.workflow_state<>'deleted' AND ($1=$2 OR EXISTS(
+        WHERE c.root_account_id=$1 AND ($3::bigint IS NULL OR c.enrollment_term_id=$3) AND ($4 OR c.workflow_state<>'deleted') AND ($1=$2 OR EXISTS(
         SELECT FROM course_account_associations ca WHERE ca.course_id=c.id AND ca.account_id=$2
         AND ca.course_section_id IS NULL)) ORDER BY c.id",
     )
     .bind(root)
     .bind(account)
+    .bind(term)
+    .bind(include_deleted)
     .fetch_all(pool)
     .await?;
     let terms: Vec<(i64, String, Option<i64>, Option<String>)> = if multi {
         sqlx::query_as(
             "SELECT t.id,t.name,g.id,g.title FROM enrollment_terms t LEFT JOIN grading_period_groups g
-          ON g.id=t.grading_period_group_id WHERE t.root_account_id=$1 AND t.workflow_state='active' ORDER BY t.id",
+          ON g.id=t.grading_period_group_id WHERE t.root_account_id=$1 AND t.workflow_state='active' AND ($2::bigint IS NULL OR t.id=$2) ORDER BY t.id",
         )
         .bind(root)
+        .bind(term)
         .fetch_all(pool)
         .await?
     } else {
         vec![(0, String::new(), None, None)]
     };
-    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
-    let mut export = Export {
-        bytes: vec![],
+    let mut plan = Plan {
         batches: vec![],
-        total: 1,
-        current: 1,
+        headers: vec![],
+        integration,
+        rows: vec![],
     };
     let batch_size = ((courses.len() as f64 / 99.).round() as usize).clamp(25, 1000);
     for (term, title, group, group_title) in terms {
-        let mut csv = String::new();
-        if multi {
-            let file = title.replace(['/', '\\', '\0'], "_");
-            archive.start_file(
-                format!("{file}.csv"),
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
-            )?;
-            if group.is_none() {
-                if !export.batches.iter().any(Vec::is_empty) {
-                    export.batches.push(vec![]);
-                }
-                archive.write_all(b"no grading periods configured for this term\n")?;
-                export.current = 1;
-                continue;
+        if multi && group.is_none() {
+            if !plan.batches.iter().any(Vec::is_empty) {
+                plan.batches.push(vec![]);
             }
+            plan.headers
+                .push((title, vec!["no grading periods configured for this term".into()]));
+            continue;
         }
         let periods: Vec<(i64, String)> = if let Some(id) = group {
             sqlx::query_as("SELECT id,title FROM grading_periods WHERE grading_period_group_id=$1 AND workflow_state='active' ORDER BY start_date")
@@ -166,15 +182,25 @@ pub(super) async fn export(
             score_headers(&mut headers, Some(period), overrides)
         }
         score_headers(&mut headers, None, overrides);
-        row(&mut csv, &headers.iter().map(String::as_str).collect::<Vec<_>>());
+        plan.headers.push((title.clone(), headers));
         let ids: Vec<i64> = courses
             .iter()
             .filter_map(|&(id, t)| (!multi || term == t).then_some(id))
+            .filter(|id| !matches!(mode, Mode::Batch(ids) if !ids.contains(id)))
             .collect();
-        export.current = 1;
+
         for batch in ids.chunks(batch_size) {
-            export.batches.push(batch.iter().map(i64::to_string).collect());
-            let students = sqlx::query(STUDENTS).bind(root).bind(batch).fetch_all(pool).await?;
+            plan.batches.push(batch.iter().map(i64::to_string).collect());
+            if matches!(mode, Mode::Schedule) {
+                continue;
+            }
+            let students = sqlx::query(STUDENTS)
+                .bind(root)
+                .bind(batch)
+                .bind(include_deleted)
+                .bind(cutoff)
+                .fetch_all(pool)
+                .await?;
             for s in students {
                 let mut fields: Vec<String> = s
                     .try_get::<Vec<Option<String>>, _>("fields")?
@@ -224,12 +250,35 @@ pub(super) async fn export(
                     Some(s.try_get("state")?),
                     overrides,
                 );
-                row(&mut csv, &fields.iter().map(String::as_str).collect::<Vec<_>>());
-                export.total += 1;
-                export.current += 1;
+                plan.rows.push((title.clone(), fields));
             }
         }
+    }
+    Ok(plan)
+}
+
+pub(super) fn compile(plan: Plan, multi: bool) -> Result<Export> {
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut export = Export {
+        bytes: vec![],
+        batches: plan.batches,
+        total: plan.rows.len() as i64 + 1,
+        current: 1,
+    };
+    for (title, headers) in plan.headers {
+        let mut csv = String::new();
+        row(&mut csv, &headers.iter().map(String::as_str).collect::<Vec<_>>());
+        export.current = 1;
+        for (_, fields) in plan.rows.iter().filter(|(file, _)| file == &title) {
+            row(&mut csv, &fields.iter().map(String::as_str).collect::<Vec<_>>());
+            export.current += 1;
+        }
         if multi {
+            let file = title.replace(['/', '\\', '\0'], "_");
+            archive.start_file(
+                format!("{file}.csv"),
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )?;
             archive.write_all(csv.as_bytes())?;
         } else {
             export.bytes = csv.into_bytes();

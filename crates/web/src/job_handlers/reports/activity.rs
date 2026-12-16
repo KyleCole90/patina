@@ -1,4 +1,4 @@
-//! The default AccountReports activity exports, with no term or course filter.
+//! The default AccountReports activity exports, with term filtering.
 use super::{Result, row};
 use canvas_jobs::chrono::NaiveDateTime;
 use sqlx::PgPool;
@@ -6,13 +6,17 @@ use sqlx::PgPool;
 const ACCESS: &str =
     "SELECT ARRAY[u.id::text,p.sis_user_id,u.sortable_name,NULL,p.current_login_ip::text],ARRAY[p.last_request_at]
     FROM pseudonyms p JOIN users u ON u.id=p.user_id
-    WHERE p.account_id=$1 AND p.workflow_state<>'deleted' AND ($1=$2 OR EXISTS(
+    WHERE p.account_id=$1 AND ($5 OR p.workflow_state<>'deleted')
+     AND (($3::bigint IS NULL AND $4::bigint IS NULL) OR EXISTS(SELECT FROM enrollments e JOIN courses c ON c.id=e.course_id
+       WHERE e.user_id=u.id AND e.root_account_id=$1 AND ($5 OR e.workflow_state<>'deleted')
+       AND CASE WHEN $4 IS NOT NULL THEN c.id=$4 ELSE c.enrollment_term_id=$3 END)) AND ($1=$2 OR EXISTS(
       SELECT FROM user_account_associations ua WHERE ua.account_id=$2 AND ua.user_id=u.id))
     ORDER BY p.id";
 
-const ENROLLMENT: &str = "SELECT ARRAY[u.id::text,u.sortable_name,NULL],ARRAY[max(e.last_activity_at)]
+const ENROLLMENT: &str =
+    "SELECT ARRAY[u.id::text,u.sortable_name,NULL],ARRAY[max(e.last_activity_at)]
     FROM users u JOIN enrollments e ON e.user_id=u.id JOIN courses c ON c.id=e.course_id
-    WHERE c.root_account_id=$1 AND e.last_activity_at IS NOT NULL AND ($1=$2 OR (
+    WHERE c.root_account_id=$1 AND ($3::bigint IS NULL OR c.enrollment_term_id=$3) AND ($4::bigint IS NULL OR c.id=$4) AND e.last_activity_at IS NOT NULL AND ($1=$2 OR (
         EXISTS(SELECT FROM user_account_associations ua WHERE ua.account_id=$2 AND ua.user_id=u.id)
         AND EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2
           AND ca.course_id=c.id AND ca.course_section_id IS NULL)))
@@ -25,9 +29,10 @@ const ZERO: &str = "SELECT ARRAY[u.id::text,p.sis_user_id,u.sortable_name,s.id::
     JOIN users u ON u.id=e.user_id
     JOIN LATERAL (SELECT account_id,sis_user_id FROM pseudonyms WHERE user_id=u.id AND workflow_state='active'
         ORDER BY sis_user_id IS NULL,unique_id,position LIMIT 1) p ON p.account_id=e.root_account_id
-    WHERE e.root_account_id=$1 AND e.type='StudentEnrollment' AND e.workflow_state='active'
+    WHERE e.root_account_id=$1 AND e.type='StudentEnrollment' AND e.workflow_state='active' AND ($3::bigint IS NULL OR c.enrollment_term_id=$3)
+      AND ($4::bigint IS NULL OR c.id=$4) AND (e.last_activity_at IS NULL OR e.last_activity_at<$5)
       AND NOT EXISTS(SELECT FROM enrollments other WHERE other.user_id=e.user_id AND other.course_id=e.course_id
-        AND other.last_activity_at IS NOT NULL)
+        AND other.id<>e.id AND other.last_activity_at IS NOT NULL AND ($5::timestamp IS NULL OR other.last_activity_at>$5))
       AND ($1=$2 OR EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2
         AND ca.course_id=c.id AND ca.course_section_id IS NULL)) ORDER BY e.id";
 
@@ -64,6 +69,7 @@ pub(super) async fn export(
     account: i64,
     root: i64,
     kind: &str,
+    params: &super::parameters::Parameters,
     format: impl Fn(Option<NaiveDateTime>) -> String,
 ) -> Result<(String, i64)> {
     let (header, query, date_start) = match kind {
@@ -93,7 +99,17 @@ pub(super) async fn export(
     };
     let mut csv = format!("{header}\n");
     type Record = (Vec<Option<String>>, Vec<Option<NaiveDateTime>>);
-    let records: Vec<Record> = sqlx::query_as(query).bind(root).bind(account).fetch_all(pool).await?;
+    let mut query = sqlx::query_as(query).bind(root).bind(account);
+    query = match kind {
+        "zero_activity_csv" => query.bind(params.term).bind(params.course).bind(params.start),
+        "last_enrollment_activity_csv" => query.bind(params.term).bind(params.course),
+        "last_user_access_csv" => query
+            .bind(params.term)
+            .bind(params.course)
+            .bind(params.enabled("include_deleted")),
+        _ => query,
+    };
+    let records: Vec<Record> = query.fetch_all(pool).await?;
     let count = records.len() as i64;
     for (mut fields, dates) in records {
         for (index, date) in dates.into_iter().enumerate() {
@@ -130,17 +146,22 @@ pub(super) async fn missing_submissions(
     account: i64,
     root: i64,
     end: NaiveDateTime,
+    params: &super::parameters::Parameters,
 ) -> Result<(String, i64, String, String)> {
-    let start = end - canvas_jobs::chrono::Duration::weeks(2);
+    let span = chrono::Duration::weeks(2);
+    let end = params.end.or_else(|| params.start.map(|s| s + span)).unwrap_or(end);
+    let start = params.start.unwrap_or(end - span).max(end - span);
+    let states = params.states();
+    let include = params.enabled("include_enrollment_state");
     let records: Vec<Vec<Option<String>>> = sqlx::query_scalar(
         "SELECT ARRAY[u.id::text,p.sis_user_id,u.sortable_name,
-        s.id::text,s.sis_source_id,s.name,c.id::text,c.sis_source_id,c.name]
+        s.id::text,s.sis_source_id,s.name,c.id::text,c.sis_source_id,c.name,e.workflow_state]
       FROM courses c JOIN enrollments e ON e.course_id=c.id AND e.root_account_id=c.root_account_id
         AND e.type='StudentEnrollment' JOIN course_sections s ON e.course_section_id=s.id
       JOIN users u ON u.id=e.user_id
       JOIN LATERAL (SELECT account_id,sis_user_id FROM pseudonyms WHERE user_id=u.id AND workflow_state<>'deleted'
         ORDER BY sis_user_id IS NULL,unique_id,position LIMIT 1) p ON p.account_id=c.root_account_id
-      WHERE c.root_account_id=$1 AND c.workflow_state<>'deleted'
+      WHERE c.root_account_id=$1 AND c.workflow_state<>'deleted' AND ($5::bigint IS NULL OR c.enrollment_term_id=$5) AND ($6::bigint IS NULL OR c.id=$6) AND ($7::text[] IS NULL OR e.workflow_state=ANY($7))
         AND ($1=$2 OR EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2
          AND ca.course_id=c.id AND ca.course_section_id IS NULL))
         AND NOT EXISTS(SELECT FROM submissions sub JOIN assignments a ON sub.assignment_id=a.id
@@ -152,12 +173,18 @@ pub(super) async fn missing_submissions(
     .bind(account)
     .bind(start)
     .bind(end)
+    .bind(params.term).bind(params.course).bind(&states)
     .fetch_all(pool)
     .await?;
     let mut csv = String::from(
         "user id,user sis id,user name,section id,section sis id,section name,course id,course sis id,course name\n",
     );
+    if include {
+        csv.pop();
+        csv.push_str(",enrollment state\n");
+    }
     for fields in &records {
+        let fields = &fields[..if include { 10 } else { 9 }];
         row(
             &mut csv,
             &fields
@@ -166,9 +193,19 @@ pub(super) async fn missing_submissions(
                 .collect::<Vec<_>>(),
         );
     }
-    let iso = |date: NaiveDateTime| date.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let iso = |date: NaiveDateTime| params.format_time(date);
     let date = |date: NaiveDateTime| date.format("%Y-%m-%d %H:%M:%S.%9f Z").to_string();
     let range = format!("Term: All Terms; Start At: {}; End At: {};", iso(start), iso(end));
+    let range = format!(
+        "{range}{}{}",
+        params.course_label(),
+        if include {
+            " Include Enrollment State: true;"
+        } else {
+            ""
+        }
+    );
+    let states = states.map(|s| s.join(" ")).unwrap_or_else(|| "all".into());
     let params = format!(
         "---\nlocale: en\nstart_at: !ruby/object:ActiveSupport::TimeWithZone
   utc: {start}
@@ -180,14 +217,14 @@ end_at: !ruby/object:ActiveSupport::TimeWithZone
   zone: *1
   time: {end}
 extra_text: '{range}
-  Enrollment States: all;'\n",
+  Enrollment States: {states};'\n",
         start = date(start),
         end = date(end)
     );
     Ok((
         csv,
         records.len() as i64,
-        format!("{range} Enrollment States: all;"),
+        format!("{range} Enrollment States: {states};"),
         params,
     ))
 }

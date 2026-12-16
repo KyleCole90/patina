@@ -1,20 +1,17 @@
-//! Synchronous AccountReports exports. Keep the async enqueue operation
-//! separate so an operator can explicitly request a worker-owned report.
-#[path = "activity.rs"]
+//! Account report exporters shared by the operator console and the worker.
 mod activity;
-#[path = "grades.rs"]
 mod grades;
-#[path = "outcome_export.rs"]
 mod outcome_export;
-#[path = "outcomes.rs"]
 mod outcomes;
-use super::{Result, global_id};
+mod parameters;
+mod runners;
+mod sis;
+mod worker;
+pub(super) use worker::{TAGS, on_permanent_failure, perform};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 use canvas_db::{self as db, files_store as files};
-use canvas_jobs::chrono::{FixedOffset, NaiveDateTime, Utc};
-use canvas_web_core::{
-    file_store,
-    routes::{calendar::tz::CalTz, courses::w16_b2_more::csv_field},
-};
+use canvas_jobs::chrono::{NaiveDateTime, Utc};
+use canvas_web_core::{file_store, routes::courses::w16_b2_more::csv_field};
 use sqlx::{PgPool, Row};
 
 fn row(csv: &mut String, fields: &[&str]) {
@@ -27,7 +24,7 @@ fn row(csv: &mut String, fields: &[&str]) {
     csv.push('\n');
 }
 
-async fn developer_keys(pool: &PgPool, account: i64) -> Result<(String, i64)> {
+async fn developer_keys(pool: &PgPool, account: i64, shard: i64) -> Result<(String, i64)> {
     use db::dev_keys_store::{self as keys, Owner};
     let mut csv = String::from(
         "Global ID,Key Name,Inherited from Parent Account,Contact Info,Key Type,Placements,Status,Permitted API Endpoints\n",
@@ -72,7 +69,12 @@ async fn developer_keys(pool: &PgPool, account: i64) -> Result<(String, i64)> {
             row(
                 &mut csv,
                 &[
-                    &global_id(pool, k.id).await?.to_string(),
+                    &(if k.id >= canvas_core::id::IDS_PER_SHARD {
+                        k.id
+                    } else {
+                        shard * canvas_core::id::IDS_PER_SHARD + k.id
+                    })
+                    .to_string(),
                     k.name.as_deref().unwrap_or(""),
                     if k.account_id == Some(account) { "false" } else { "true" },
                     k.email.as_deref().unwrap_or(""),
@@ -98,7 +100,9 @@ async fn courses(
     root: i64,
     kind: &str,
     registry: &canvas_flags::Registry,
+    parameters: &parameters::Parameters,
 ) -> Result<(String, i64)> {
+    let term = parameters.term;
     let storage = kind == "course_storage_csv";
     let sis = kind == "sis_export_csv";
     let provisioning = kind == "provisioning_csv";
@@ -114,19 +118,7 @@ async fn courses(
         "id,sis id,short name,name,start date,end date\n"
     }
     .to_owned();
-    let root_row = db::accounts_rows::find_account(pool, root)
-        .await?
-        .ok_or("root not found")?;
-    let tz = CalTz::known_or_utc(root_row.default_time_zone.as_deref());
-    let format_date = |date: Option<NaiveDateTime>| {
-        date.map(|d| {
-            let offset = FixedOffset::east_opt(tz.offset_at_utc(d)).unwrap();
-            d.and_utc()
-                .with_timezone(&offset)
-                .to_rfc3339_opts(canvas_jobs::chrono::SecondsFormat::Secs, true)
-        })
-        .unwrap_or_default()
-    };
+    let format_date = |date: Option<NaiveDateTime>| date.map(|d| parameters.format_time(d)).unwrap_or_default();
     if matches!(kind, "student_assignment_outcome_map_csv" | "outcome_results_csv") {
         return outcomes::report(
             pool,
@@ -134,6 +126,7 @@ async fn courses(
             root,
             kind == "outcome_results_csv",
             outcome_export::scales(pool, root, registry).await?,
+            term,
             format_date,
         )
         .await;
@@ -147,7 +140,7 @@ async fn courses(
             | "user_access_tokens_csv"
             | "lti_report_csv"
     ) {
-        return activity::export(pool, account, root, kind, format_date).await;
+        return activity::export(pool, account, root, kind, parameters, format_date).await;
     }
     let records=sqlx::query("SELECT c.created_at,c.id,c.sis_source_id,c.course_code,c.name,c.start_at,c.conclude_at,
             c.restrict_enrollments_to_course_dates,c.account_id,a.sis_source_id AS account_sis,a.name AS account_name,
@@ -162,7 +155,7 @@ async fn courses(
             WHERE s.child_course_id=c.id AND s.workflow_state='active'
               AND m.workflow_state='active' AND m.full_course ORDER BY s.id DESC LIMIT 1
         ) blueprint ON $3 IN ('sis_export_csv','provisioning_csv')
-        WHERE c.root_account_id=$1 AND ($1=$2 OR EXISTS(SELECT 1 FROM course_account_associations ca
+        WHERE c.root_account_id=$1 AND ($4::bigint IS NULL OR c.enrollment_term_id=$4) AND ($1=$2 OR EXISTS(SELECT 1 FROM course_account_associations ca
             WHERE ca.account_id=$2 AND ca.course_id=c.id AND ca.course_section_id IS NULL))
         AND CASE $3::text WHEN 'recently_deleted_courses_csv' THEN c.workflow_state='deleted' AND c.updated_at>now()-interval '30 days'
             WHEN 'unused_courses_csv' THEN c.workflow_state<>'deleted'
@@ -177,7 +170,7 @@ async fn courses(
             WHEN 'sis_export_csv' THEN c.sis_source_id IS NOT NULL AND c.workflow_state NOT IN ('completed','deleted')
             WHEN 'provisioning_csv' THEN c.workflow_state NOT IN ('completed','deleted')
             WHEN 'course_storage_csv' THEN c.workflow_state<>'deleted' ELSE false END ORDER BY c.id")
-        .bind(root).bind(account).bind(kind).fetch_all(pool).await?;
+        .bind(root).bind(account).bind(kind).bind(term).fetch_all(pool).await?;
     for r in &records {
         let id: i64 = r.try_get("id")?;
         let text = |col: &str| r.try_get::<Option<String>, _>(col).map(Option::unwrap_or_default);
@@ -278,7 +271,29 @@ async fn courses(
 }
 
 pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &canvas_flags::Registry) -> Result<i64> {
-    let title = match kind {
+    let selected: Option<String> = sqlx::query_scalar("SELECT current_setting('canvas.console_shard',true)")
+        .fetch_one(pool)
+        .await?;
+    let shard = match selected {
+        Some(id) => id.parse()?,
+        None => db::default_shard_id(pool).await?,
+    };
+    generate(
+        pool,
+        account,
+        user,
+        kind,
+        registry,
+        shard,
+        Utc::now().naive_utc(),
+        None,
+        None,
+    )
+    .await
+}
+
+fn title(kind: &str) -> Option<&'static str> {
+    Some(match kind {
         "students_with_no_submissions_csv" => "Students with no submissions",
         "student_assignment_outcome_map_csv" => "Student Competency",
         "outcome_results_csv" => "Outcome Results",
@@ -299,8 +314,22 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
         "public_courses_csv" => "Public Courses",
         "recently_deleted_courses_csv" => "Recently Deleted Courses",
         "course_storage_csv" => "Course Storage",
-        _ => return Err("no synchronous exporter for this report, use report enqueue".into()),
-    };
+        _ => return None,
+    })
+}
+
+async fn generate(
+    pool: &PgPool,
+    account: i64,
+    user: i64,
+    kind: &str,
+    registry: &canvas_flags::Registry,
+    shard: i64,
+    now: NaiveDateTime,
+    queued: Option<i64>,
+    compiled: Option<grades::Export>,
+) -> Result<i64> {
+    let title = title(kind).ok_or("unknown account report")?;
     let owner = db::accounts_rows::find_account(pool, account)
         .await?
         .ok_or("account not found")?;
@@ -308,28 +337,83 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
     let root = owner.resolved_root_account_id();
     let store = file_store::LocalStore::from_env(std::env::var("RAILS_ENV").as_deref() == Ok("test"))
         .map_err(|e| format!("file store: {e:?}"))?;
+    let parameters = parameters::Parameters::load(pool, root, queued).await?;
+
+    let mut parameters = parameters;
+    if kind == "zero_activity_csv"
+        && let Some(start) = parameters.start
+    {
+        parameters
+            .label
+            .push_str(&format!(" Start At: {};", parameters.format_time(start)));
+    }
+    if matches!(
+        kind,
+        "zero_activity_csv" | "last_user_access_csv" | "last_enrollment_activity_csv"
+    ) {
+        parameters.label.push_str(&parameters.course_label());
+    }
     let dev = kind == "developer_key_report_csv";
-    let now = Utc::now().naive_utc();
+
     let mut date_range = None;
     let multi = kind == "mgp_grade_export_csv";
+    let compiling = compiled.is_some();
     let mut grade_export = None;
+    let mut sis_files = None;
     let (csv, count) = if multi || kind == "grade_export_csv" {
-        let grade = grades::export(pool, account, root, multi, registry).await?;
+        let grade = if let Some(grade) = compiled {
+            grade
+        } else {
+            let mode = if queued.is_some() {
+                grades::Mode::Schedule
+            } else {
+                grades::Mode::Inline
+            };
+            let plan = grades::plan(pool, account, root, multi, registry, mode, &parameters).await?;
+            if let Some(id) = queued
+                && !plan.batches.is_empty()
+            {
+                runners::schedule(
+                    pool,
+                    id,
+                    account,
+                    root,
+                    shard,
+                    now,
+                    plan,
+                    multi,
+                    parameters.enabled("include_deleted"),
+                    &parameters.finish("---\nlocale: en\nextra_text: 'Term: All Terms;'\n")?,
+                )
+                .await?;
+                return Ok(id);
+            }
+            grades::compile(plan, multi)?
+        };
         let count = grade.current - 1;
         grade_export = Some(grade);
         (String::new(), count)
     } else if kind == "students_with_no_submissions_csv" {
-        let (csv, count, options, params) = activity::missing_submissions(pool, account, root, now).await?;
+        let (csv, count, options, params) =
+            activity::missing_submissions(pool, account, root, now, &parameters).await?;
         date_range = Some((options, params));
         (csv, count)
+    } else if matches!(kind, "sis_export_csv" | "provisioning_csv") {
+        let files = sis::export(pool, account, root, kind, registry, &parameters, queued.is_none()).await?;
+        let count = files.count;
+        sis_files = Some(files);
+        (String::new(), count)
     } else if dev {
-        developer_keys(pool, account).await?
+        developer_keys(pool, account, shard).await?
     } else if kind == "outcome_export_csv" {
         outcome_export::export(pool, account, root, registry).await?
     } else {
-        courses(pool, account, root, kind, registry).await?
+        courses(pool, account, root, kind, registry, &parameters).await?
     };
-    let export = matches!(kind, "sis_export_csv" | "provisioning_csv");
+    let multi = multi || sis_files.as_ref().is_some_and(|f| f.zipped);
+    let names = sis_files
+        .as_ref()
+        .map(|files| format!("Term: All Terms; Reports: {} ", files.names));
     let basic = dev
         || kind == "outcome_export_csv"
         || matches!(
@@ -340,35 +424,50 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
         options.as_str()
     } else if basic {
         ""
-    } else if export {
-        "Term: All Terms; Reports: courses "
+    } else if let Some(names) = &names {
+        names.as_str()
     } else {
         "Term: All Terms;"
     };
+    let options = options.replacen("Term: All Terms;", &parameters.label, 1);
     let message = format!(
         "{title} report successfully generated with the following settings. Account: {}; {options}",
         owner.name.unwrap_or_default()
     );
+    let sis_params = names.as_ref().map(|s| {
+        format!(
+            "---\n{}locale: en\nextra_text: '{s}'\n",
+            if queued.is_none() { "courses: true\n" } else { "" }
+        )
+    });
     let params = if let Some((_, params)) = &date_range {
         params.as_str()
-    } else if export {
-        "---\ncourses: true\nlocale: en\nextra_text: 'Term: All Terms; Reports: courses '\n"
+    } else if let Some(params) = &sis_params {
+        params.as_str()
     } else if basic {
         "---\nlocale: en\n"
     } else {
         "---\nlocale: en\nextra_text: 'Term: All Terms;'\n"
     };
-    let shard = super::active_shard(pool).await?;
+    let params = parameters.finish(params)?;
     let folder = files::get_or_create_unfiled_folder(pool, "Account", account, root, now).await?;
-    let report = db::accounts_ext_rows::insert_account_report(pool, account, user, kind, Some(params), now).await?;
-    let bytes = grade_export.as_ref().map_or(csv.as_bytes(), |g| g.bytes.as_slice());
+    let report_id = match queued {
+        Some(id) => id,
+        None => {
+            db::accounts_ext_rows::insert_account_report(pool, account, user, kind, Some(&params), now)
+                .await?
+                .id
+        }
+    };
+    let bytes = sis_files.as_ref().map_or(csv.as_bytes(), |f| f.bytes.as_slice());
+    let bytes = grade_export.as_ref().map_or(bytes, |g| g.bytes.as_slice());
     let name = if multi {
-        format!("{kind}_{}_{}.zip", now.format("%d_%b_%Y"), report.id)
+        format!("{kind}_{}_{}.zip", now.format("%d_%b_%Y"), report_id)
     } else {
         format!(
             "{kind}_{}_{}{}-{}-{}.csv",
             now.format("%d_%b_%Y"),
-            report.id,
+            report_id,
             now.format("%Y%m%d"),
             std::process::id(),
             canvas_web_core::ctx::random_alnum(6)
@@ -400,14 +499,16 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
         .await?;
         store.write(att.id, &name, bytes)?;
         let mut tx = pool.begin().await?;
-        if let Some(grade) = &grade_export {
+        if let Some(grade) = &grade_export
+            && queued.is_none()
+        {
             for batch in &grade.batches {
                 sqlx::query(
                     "INSERT INTO account_report_runners
                     (account_report_id,workflow_state,batch_items,created_at,updated_at,started_at,ended_at,job_ids)
                     VALUES($1,'completed',$2,$3,$4,CASE WHEN cardinality($2::varchar[])>0 THEN $3 END,$4,'{}')",
                 )
-                .bind(report.id)
+                .bind(report_id)
                 .bind(batch)
                 .bind(now)
                 .bind(Utc::now().naive_utc())
@@ -422,12 +523,12 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
         }
         let n = sqlx::query(
             "UPDATE account_reports SET attachment_id=$2,workflow_state='complete',progress=100,
-            message=$3,current_line=$4,total_lines=$5,start_at=$6,end_at=$7,updated_at=$7
-            WHERE id=$1 AND workflow_state='created'",
+            message=$3,current_line=$4,total_lines=$5,start_at=$6,end_at=$7,updated_at=$7,parameters=$8
+            WHERE id=$1 AND workflow_state=$9",
         )
-        .bind(report.id)
+        .bind(report_id)
         .bind(att.id)
-        .bind(message)
+        .bind(&message)
         .bind(
             if matches!(kind, "outcome_results_csv" | "student_assignment_outcome_map_csv") {
                 count.max(1) + 1
@@ -447,16 +548,32 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
                     | "last_user_access_csv"
             )
             .then_some(count)
-            .or_else(|| grade_export.as_ref().filter(|g| !g.batches.is_empty()).map(|g| g.total)),
+            .or_else(|| {
+                grade_export
+                    .as_ref()
+                    .filter(|g| compiling || !g.batches.is_empty())
+                    .map(|g| g.total)
+            }),
         )
         .bind(now)
         .bind(Utc::now().naive_utc())
+        .bind(params)
+        .bind(if compiling {
+            "compiling"
+        } else if queued.is_some() {
+            "running"
+        } else {
+            "created"
+        })
         .execute(&mut *tx)
         .await?;
         if n.rows_affected() != 1 {
             return Err("report stopped".into());
         }
         tx.commit().await?;
+        if queued.is_some() && !parameters.enabled("skip_message") {
+            worker::notify(pool, report_id, account, root, user, Some(att.id), &message, now).await?;
+        }
         Ok(())
     }
     .await;
@@ -465,10 +582,10 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
             "UPDATE account_reports SET workflow_state='error',updated_at=now()
                      WHERE id=$1 AND workflow_state='created'",
         )
-        .bind(report.id)
+        .bind(report_id)
         .execute(pool)
         .await?;
-        return Err(format!("report {} failed: {error}", report.id).into());
+        return Err(format!("report {} failed: {error}", report_id).into());
     }
-    Ok(report.id)
+    Ok(report_id)
 }
