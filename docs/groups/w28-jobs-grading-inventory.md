@@ -114,3 +114,145 @@ Includes grading calls from course, enrollment, account and user producers for c
 | `lib/turnitin/outcome_response_processor.rb:82` | `new_submission` | — | ? |
 | `lib/turnitin/outcome_response_processor.rb:112` | `update_originality_data` | — | ? |
 | `lib/user_merge.rb:218` | `recompute_due_dates_and_scores` | — | ? |
+
+## Cross-domain enqueue sites
+
+A second pass over Ruby producers in `app`, `lib` and `gems` found these
+additional sites outside the original domain inventories. Some run jobs
+already handled by other domains. A row records the caller even when the
+handler is shared. Bare keyword names refer to local Ruby variables.
+The last column uses the same convention as the first table.
+
+| Site | Method | Scheduling keys | Test enqueues |
+|---|---|---|---|
+| `app/controllers/brand_configs_controller.rb:255` | `save_and_sync_to_s3!` | — | ? |
+| `app/controllers/calendar_events_api_controller.rb:1504` | `create_or_update_events` | — | ? |
+| `app/controllers/calendar_events_api_controller.rb:1578` | `create_or_update_events` | — | ? |
+| `app/controllers/conferences_controller.rb:366` | `invite_users_from_context` | — | ? |
+| `app/controllers/conferences_controller.rb:391` | `invite_users_from_context` | — | ? |
+| `app/controllers/context_modules_api_controller.rb:308` | `batch_update_context_modules` | — | ? |
+| `app/controllers/discussion_topics_api_controller.rb:373` | `generate` | `singleton: "discussion_topic:insight_generation_for_topic:#{@topic.id}", n_strand: ["discussion_topic:insight_generation:#{Shard.current.database_server.region}", 1]` | ? |
+| `app/controllers/enrollments_api_controller.rb:927` | `bulk_enrollment` | — | ? |
+| `app/controllers/errors_controller.rb:175` | `send_to_external` | — | ? |
+| `app/controllers/files_controller.rb:1182` | `safe_delete_unused_instfs_uuid` | — | 0 |
+| `app/controllers/jobs_v2_controller.rb:344` | `run_unstucker!` | — | ? |
+| `app/controllers/lti/asset_processor_controller.rb:66` | `notify_asset_processors_of_discussion` | — | 0 |
+| `app/controllers/lti/asset_processor_tii_migrations_api_controller.rb:107` | `perform` | `strand: "tii_migration_account_#{account.global_id}"` | ? |
+| `app/models/access_token.rb:273` | `used!` | `singleton: "update_access_token_last_user/#{global_id}"` | ? |
+| `app/models/alerts/delayed_alert_sender.rb:27` | `evaluate_courses` | `n_strand: ["delayed_alert_sender_evaluate_courses", account.global_id]` | 0 |
+| `app/models/announcement.rb:213` | `create_observer_alerts` | — | ? |
+| `app/models/announcement.rb:223` | `create_participants_for_course` | — | 0 |
+| `app/models/announcement.rb:235` | `sync_participants_with_visibility` | — | 0 |
+| `app/models/announcement.rb:274` | `create_participants_for_course` | — | 0 |
+| `app/models/asset_user_access_log.rb:237` | `compact` | `strand: strand_name` | ? |
+| `app/models/attachment.rb:288` | `infer_encoding` | — | ? |
+| `app/models/attachment.rb:291` | `create_thumbnail_size` | `singleton: "attachment_thumbnail_#{global_id}_#{suffix}"` | 0 |
+| `app/models/attachment.rb:469` | `add_media_files` | — | ? |
+| `app/models/attachment.rb:1597` | `touch` | `singleton: "clear_attachment_permissions_#{global_id}"` | ? |
+| `app/models/attachment.rb:1796` | `users_bulk_updated` | — | 0 |
+| `app/models/attachment.rb:1816` | `attachments_bulk_deleted` | — | 0 |
+| `app/models/attachment.rb:2179` | `submit_to_canvadocs` | `n_strand: "canvadocs_retries"` | ? |
+| `app/models/attachment.rb:2704` | `ingest_to_pine` | `n_strand: ["horizon_file_ingestion", context.global_root_account_id], singleton: "horizon_file_ingestion:#{context.global_id}:#{id}"` | ? |
+| `app/models/attachment.rb:2727` | `delete_from_pine_job` | `n_strand: ["horizon_file_deletion", context.global_root_account_id], singleton: "horizon_file_deletion:#{context.global_id}:#{id}"` | ? |
+| `app/models/authentication_provider.rb:207` | `soft_delete_pseudonyms` | — | 0 |
+| `app/models/authentication_provider.rb:218` | `restore_soft_deleted_pseudonyms` | — | 0 |
+| `app/models/brand_config.rb:93` | `clear_dependent_caches` | `singleton: "brand_config_clear_caches_#{shard.id}_#{md5}"` | 0 |
+| `app/models/context_external_tool.rb:1296` | `migrate_content_to_1_3` | — | 0 |
+| `app/models/context_external_tool.rb:1317` | `prepare_direct_batch_for_migration` | `n_strand: ["ContextExternalTool#migrate_content_to_1_3", tool_id]` | 0 |
+| `app/models/context_external_tool.rb:1327` | `prepare_indirect_batch_for_migration` | `n_strand: ["ContextExternalTool#migrate_content_to_1_3", tool_id]` | 0 |
+| `app/models/context_external_tool.rb:1338` | `mark_migration_completed` | `n_strand: ["ContextExternalTool#migrate_content_to_1_3", tool_id]` | 0 |
+| `app/models/context_external_tool.rb:1540` | `update_unified_tool_id` | — | ? |
+| `app/models/context_module.rb:100` | `evaluate_all_progressions` | `n_strand: ["evaluate_module_progressions", global_context_id], singleton: "evaluate_module_progressions:#{global_id}"` | 0 |
+| `app/models/context_module.rb:115` | `evaluate_all_progressions` | `n_strand: ["evaluate_module_progressions", global_context_id], singleton: "evaluate_module_progressions:#{global_id}"` | 0 |
+| `app/models/context_module.rb:120` | `recalculate_context_module_actions!` | `n_strand: ["evaluate_discussion_topic_progressions", global_context_id], singleton: "evaluate_discussion_topic_progressions:#{dt.global_id}"` | 0 |
+| `app/models/context_module.rb:325` | `update_downstreams` | `n_strand: "context_module_update_downstreams"` | 0 |
+| `app/models/context_module_progression.rb:353` | `evaluate!` | — | 0 |
+| `app/models/context_module_progression.rb:517` | `evaluate!` | `n_strand: ["dependent_progression_reevaluation", context_module.global_context_id]` | 0 |
+| `app/models/course_pace.rb:145` | `publish` | `singleton: "course_pace_publish:#{global_id}"` | ? |
+| `app/models/developer_key.rb:550` | `manage_external_tools_multi_shard` | — | ? |
+| `app/models/developer_key.rb:553` | `manage_external_tools_on_shard` | — | ? |
+| `app/models/developer_key.rb:559` | `manage_external_tools_on_shard` | — | ? |
+| `app/models/developer_key.rb:726` | `invalidate_access_tokens!` | — | 0 |
+| `app/models/discussion_entry.rb:508` | `context_module_action` | — | 0 |
+| `app/models/discussion_entry.rb:843` | `notify_asset_processors_of_discussion` | — | 0 |
+| `app/models/discussion_entry.rb:853` | `notify_asset_processors_of_discussion` | — | 0 |
+| `app/models/discussion_topic.rb:362` | `update_based_on_date` | — | ? |
+| `app/models/discussion_topic.rb:379` | `refresh_subtopics` | `singleton: "refresh_subtopics_#{global_id}"` | 0 |
+| `app/models/discussion_topic.rb:1319` | `invalidate_all_recent_stream_items` | — | 0 |
+| `app/models/discussion_topic/materialized_view.rb:147` | `update_materialized_view` | `singleton: "materialized_discussion:#{Shard.birth.activate { discussion_topic_id }}"` | ? |
+| `app/models/discussion_topic/materialized_view.rb:164` | `update_materialized_view` | `singleton: proc` | ? |
+| `app/models/enrollment.rb:289` | `re_send_confirmation_if_invited!` | `singleton: "send_enrollment_invitations_#{global_id}"` | ? |
+| `app/models/enrollment.rb:778` | `add_to_favorites` | — | 0 |
+| `app/models/enrollment/batch_state_updater.rb:259` | `force_recalculation` | `n_strand: [n_strand_root, root_account.global_id]` | 0 |
+| `app/models/enrollment_term.rb:85` | `touch_all_courses` | `singleton: "EnrollmentTerm#touch_all_courses_#{global_id}"` | 0 |
+| `app/models/enrollment_term.rb:88` | `invalidate_states_for_term` | `singleton: "EnrollmentState.invalidate_states_for_term_#{global_id}_#{enrollment_type}"` | 0 |
+| `app/models/epub_export.rb:125` | `export` | — | ? |
+| `app/models/epub_export.rb:136` | `mark_exported` | — | ? |
+| `app/models/epub_export.rb:143` | `generate` | — | ? |
+| `app/models/epub_export.rb:183` | `convert_to_epub` | — | ? |
+| `app/models/folder.rb:665` | `clear_downstream_permissions` | `singleton: "clear_downstream_permissions_#{global_id}"` | 0 |
+| `app/models/folder.rb:668` | `clear_permissions_cache` | `singleton: "clear_permissions_cache_#{global_id}"` | ? |
+| `app/models/folder.rb:669` | `clear_active_users_cache` | `singleton: "clear_active_users_cache_#{global_id}"` | ? |
+| `app/models/group_and_membership_importer.rb:39` | `import_groups_from_attachment` | `strand: ["import_groups_from_attachment", import_obj.is_a?(Course) ? import_obj.global_id : import_obj.context.global_id]` | ? |
+| `app/models/group_category.rb:541` | `assign_unassigned_members` | — | ? |
+| `app/models/institutional_tag.rb:67` | `cascade_archive_associations` | `singleton: "InstitutionalTag#cascade_archive_associations_#{global_id}"` | 0 |
+| `app/models/institutional_tag_category.rb:55` | `cascade_archive_tags` | `singleton: "InstitutionalTagCategory#cascade_archive_tags_#{global_id}"` | 0 |
+| `app/models/lti/tool_configuration.rb:177` | `update_unified_tool_id` | — | ? |
+| `app/models/master_courses/master_migration.rb:72` | `start_new_migration!` | `singleton: "retry_start_master_migration_#{master_template.global_id}"` | ? |
+| `app/models/master_courses/master_migration.rb:132` | `perform_exports` | — | ? |
+| `app/models/master_courses/master_template.rb:105` | `destroy_subscriptions` | `n_strand: ["master_courses_destroy_subscriptions", course.global_root_account_id]` | 0 |
+| `app/models/scheduled_post.rb:59` | `process_scheduled_posts` | — | ? |
+| `app/models/scheduled_post.rb:133` | `post_scheduled_submissions` | `n_strand:` | ? |
+| `app/models/scheduled_post.rb:152` | `post_scheduled_comments` | `n_strand:` | ? |
+| `app/models/scheduled_publication.rb:47` | `publish_if_scheduled` | — | ? |
+| `app/models/web_zip_export.rb:42` | `generate` | — | ? |
+| `app/models/web_zip_export.rb:62` | `convert_to_offline_web_zip` | — | ? |
+| `app/models/wiki_page.rb:762` | `ingest_to_pine` | `n_strand: ["horizon_wiki_ingestion", context.global_root_account_id], singleton: "horizon_wiki_ingestion:#{context.global_id}:#{id}"` | ? |
+| `app/models/wiki_page.rb:812` | `delete_from_pine_job` | `n_strand: ["horizon_wiki_deletion", context.global_root_account_id], singleton: "horizon_wiki_deletion:#{context.global_id}:#{id}"` | ? |
+| `app/services/accessibility/course_scan_service.rb:43` | `scan` | `n_strand:, singleton:` | ? |
+| `app/services/accessibility/course_statistic_calculator_service.rb:35` | `perform_calculation` | `n_strand: [SCAN_TAG, course.account.global_id], singleton: "#{SCAN_TAG}_#{course.global_id}"` | ? |
+| `app/services/accessibility/resource_scanner_service.rb:44` | `scan_resource` | `n_strand: [SCAN_TAG, account_id], singleton: singleton_key` | ? |
+| `app/services/accessibility/user_course_scan_service.rb:46` | `perform_scan` | `n_strand:, singleton:` | ? |
+| `app/services/differentiation_tag/jobs/workers/tag_override_converter_worker.rb:23` | `perform` | — | ? |
+| `app/services/lti/platform_notification_service.rb:128` | `post` | `strand: "lti_platform_notification_service_development"` | ? |
+| `app/services/video_caption_service.rb:37` | `poll_if_we_can_request_captions_yet` | — | ? |
+| `app/services/video_caption_service.rb:67` | `request_to_start_caption_generation` | — | ? |
+| `app/services/video_caption_service.rb:69` | `poll_if_we_can_request_captions_yet` | — | ? |
+| `app/services/video_caption_service.rb:79` | `check_if_captions_are_ready` | — | ? |
+| `app/services/video_caption_service.rb:81` | `request_to_start_caption_generation` | — | ? |
+| `app/services/video_caption_service.rb:93` | `check_if_captions_are_ready` | — | ? |
+| `app/services/youtube_migration_service.rb:78` | `scan` | `n_strand:` | ? |
+| `app/services/youtube_migration_service.rb:233` | `perform_conversion` | `n_strand:` | ? |
+| `app/services/youtube_migration_service.rb:260` | `perform_selected_conversions` | `n_strand:` | ? |
+| `lib/canvas/live_events_callbacks.rb:184` | `dispatch_live_event` | `singleton: singleton_key` | 0 |
+| `lib/canvas_operations/base_operation.rb:94` | `run` | — | 0 |
+| `lib/canvas_operations/base_operation.rb:98` | `run` | — | ? |
+| `lib/canvas_operations/data_fixup.rb:232` | `process_range` | `n_strand:` | 0 |
+| `lib/canvas_operations/data_fixup_concerns/auditing.rb:97` | `delete_audit_attachment` | `n_strand: "data_fixup_audit_cleanup", singleton: "data_fixup_audit_cleanup/#{attachment.global_id}"` | ? |
+| `lib/data_fixup/add_attachment_associations_to_all_assets.rb:111` | `process_calendar_event_children_batch` | `n_strand: ["DataFixup::AddAttachmentAssociationsToAssets", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/add_attachment_associations_to_all_assets.rb:151` | `process_discussion_topic_children_batch` | `n_strand: ["DataFixup::AddAttachmentAssociationsToAssets", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/add_attachment_associations_to_all_assets.rb:192` | `filter_data_and_process` | `n_strand: ["DataFixup::AddAttachmentAssociationsToAssets", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/add_attachment_associations_to_assets.rb:58` | `process_model_and_create_attachment_association` | `n_strand: ["DataFixup::AddAttachmentAssociationsToAssets", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/add_media_data_attribute_to_iframes.rb:105` | `update_active_records` | `n_strand: ["DataFixup::AddMediaDataAttributeToIframes", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/add_media_id_and_style_display_attributes_to_iframes.rb:109` | `update_active_records` | `n_strand: ["DataFixup::AddMediaIdAndStyleDisplayAttributesToIframes", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/clear_feature_flags.rb:23` | `run` | `n_strand: "DataFixup::ClearFeatureFlags:#{feature_flag}:#{Shard.current.database_server.id}"` | 0 |
+| `lib/data_fixup/create_media_objects_for_media_attachments_lacking.rb:176` | `extract_attachment_ids_and_fix` | `n_strand: ["DataFixup::CreateMediaObjectsForMediaAttachmentsLacking", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/create_media_objects_for_media_attachments_lacking.rb:186` | `main_fix_method` | `n_strand: ["DataFixup::CreateMediaObjectsForMediaAttachmentsLacking", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/get_media_from_notorious_into_instfs.rb:76` | `fix_these` | `n_strand: ["DataFixup::GetMediaFromNotoriousIntoInstfs", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/import_instfs_attachments.rb:121` | `run` | — | ? |
+| `lib/data_fixup/move_feature_flags_to_settings.rb:35` | `invalidate_inherited_caches` | — | 0 |
+| `lib/data_fixup/populate_root_account_id_on_models.rb:225` | `__send__` | `n_strand: ["root_account_id_backfill", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/populate_root_account_id_on_models.rb:585` | `run` | `singleton: "root_account_id_backfill_strand_#{Shard.current.id}"` | 0 |
+| `lib/data_fixup/populate_root_account_ids_on_communication_channels.rb:33` | `update_root_account_ids` | — | 0 |
+| `lib/data_fixup/recalculate_section_override_dates.rb:31` | `run_for_shard` | `n_strand: ["RecalculateSectionOverrideDates.run_for_shard", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/replace_media_object_links_for_media_attachment_links.rb:190` | `update_active_records` | `n_strand: ["DataFixup::ReplaceMediaObjectLinksForMediaAttachmentLinks", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/replace_media_object_links_for_media_attachment_links.rb:207` | `update_dataset` | `n_strand: ["DataFixup::ReplaceMediaObjectLinksForMediaAttachmentLinks", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/set_sizing_for_media_attachment_iframes.rb:80` | `update_active_records` | `n_strand: ["DataFixup::SetSizingForMediaAttachmentIframes", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/set_sizing_for_media_attachment_iframes.rb:90` | `update_dataset` | `n_strand: ["DataFixup::SetSizingForMediaAttachmentIframes", Shard.current.database_server.id]` | 0 |
+| `lib/data_fixup/update_developer_key_scopes.rb:56` | `run_on_range` | `n_strand: ["DataFixup::UpdateDeveloperKeyScopes", Shard.current.database_server.id]` | 0 |
+| `lib/feature_flags/hooks.rb:103` | `invalidate_cache_key` | — | 0 |
+| `lib/feature_flags/hooks.rb:104` | `invalidate_cache_key` | — | 0 |
+| `lib/feature_flags/hooks.rb:154` | `provision_account_for_ai_experiences` | `singleton: "ai_experience_provision:#{context.uuid}"` | ? |
+| `lib/feature_flags/hooks.rb:183` | `all_courses` | `n_strand: ["rollback_assignment_states", context.global_id]` | 0 |
+| `lib/lti/content_item_util.rb:40` | `__send__` | — | ? |
+| `lib/support_helpers/controller_helpers.rb:31` | `monitor_and_fix` | — | 0 |
