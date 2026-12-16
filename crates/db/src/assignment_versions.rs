@@ -382,7 +382,7 @@ pub async fn load_table_attrs(pool: &PgPool, table: &'static str, id: i64) -> Re
 }
 
 /// Read the values being versioned on the connection that saved them.
-pub(crate) async fn load_row_attrs(
+pub async fn load_row_attrs(
     conn: &mut sqlx::PgConnection,
     table: &'static str,
     id: i64,

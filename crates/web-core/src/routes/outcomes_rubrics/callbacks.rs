@@ -131,6 +131,18 @@ pub async fn propagate_changes_to_rubrics(
             .map_err(Fallback::after_write)?;
         return Ok(());
     }
+    update_outcome_rubrics(call, perm, outcome, now).await
+}
+
+/// Delayed LearningOutcome#update_associated_rubrics uses the same
+/// criterion transformation as the inline outcome save.
+pub async fn update_outcome_rubrics(
+    call: &Call,
+    perm: &Perm<'_>,
+    outcome: &LearningOutcomeRow,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let rubrics = wdb::updateable_rubrics(pool, Some(outcome.id), None)
         .await
         .map_err(db_err)?;
@@ -406,7 +418,7 @@ pub async fn save_proficiency(
     Ok(ResolvedProficiency { row: prof, ratings: final_ratings })
 }
 
-async fn update_mastery_scales(
+pub async fn update_mastery_scales(
     call: &Call,
     perm: &Perm<'_>,
     scope: (&str, i64),
