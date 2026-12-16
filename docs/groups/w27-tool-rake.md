@@ -2,7 +2,7 @@
 
 The [inventory](w27-tool-rake-inventory.md) found 86 Canvas tasks at
 f8f61656ae6. Excluding 13 JS-only or migration and test database tasks
-leaves 73. The new CLI handles 70 names, up from zero. This counts
+leaves 73. The CLI now handles 73 names, up from 70 in 3838ffe0457. This counts
 aliases, adapters and commands with limited modes. It measures dispatch
 coverage. The fixture results below define the tested behavior.
 The CLI has zero `Fallback(` sites before and after.
@@ -24,6 +24,7 @@ comes from the project rake file.
 | ac0ea94f8d3 | Asset builds, brands, docs, specs, imports, CDN and LTI audit |
 | dbdeb0b1b19 | Ruby extraction, setup, notifications, ignored columns, partition and quiz operations |
 | 6d90cc8d26c | English export and statistics reporting |
+| 19a6d7ceb5e, a638a216fb1 | Shared admin provisioning and two failure paths |
 
 ## Comparisons
 
@@ -70,15 +71,43 @@ required a Selenium run.
   attachment and the failure status on disposable clones only. SQLite
   reset, cross-shard callbacks and external events remain unverified.
 
-## Three outstanding tasks
+## Final three tasks
 
-* `db:configure_admin` needs standalone password updates, registration,
-  communication channels and role callbacks for new and existing users.
-  The installation worker owns fresh provisioning and does not expose
-  standalone reprovisioning. The CLI's `db:load_initial_data` covers test
-  setup without admin credentials. Use the installer for new deployments
-  and retain Rails for existing administrators.
-* `db:create_user` stops at the disabled `Shard.activate!` before input.
-* `canvas:quizzes:generate_events_from_snapshots` references undefined
-  `events` and rolls back on the fixture. Resolve the intended behavior
-  of both broken tasks before enabling new writes.
+The follow-up ran on slot 11 clones in a private PostgreSQL container.
+The Rails reference shared its network namespace. Before every Rails
+run the driver verified Docker network mode `none`, only the loopback
+interface and an empty IPv4 route table. No statistics or reporting
+comparisons ran in this follow-up.
+
+All 11 cases matched on exit, stdout, public table rows and schema.
+Compared the exception class and message or warning separately from
+Ruby backtraces. For credentials, verified scrypt against the supplied
+password and salt on both sides. Compared generated token lengths and
+preserved fields, including the existing single-access token. Normalized
+generated timestamps and random identifiers. Kept numeric IDs in the
+diff, which caught a duplicate association insert consuming a sequence
+value. The corrected run passed. A mutated CLI changed nine results.
+Cargo check passed for canvas-cli and canvas-migrate. No web code changed.
+
+* `db:configure_admin` uses the installer for new users, active email
+  channels, priority notification policies and both AccountAdmin roles.
+  It looks up normalized site admin logins before default account logins,
+  applies Canvas password policy and rotates the password, salt,
+  persistence and perishable tokens. Checked new and repeat runs,
+  registration of a pre-registered default account user, a missing
+  default role with no email channel, a rejected short password on an
+  existing login and omitted credentials. Compared association and
+  delayed job rows. The test environment warns and exits 0 on a rejected
+  password. New credentials are validated before writing so the CLI
+  never leaves a temporary password behind. Partial writes on invalid
+  new credentials, production callbacks, external caches and interactive
+  admin prompts were outside these comparisons.
+* `db:create_user` displays the shard menu. A selection reaches
+  `Canvas::DisableActivateBang` and raises NotImplementedError. Checked
+  valid selection, invalid then valid selection, and EOF (EOFError).
+  All exit 1 before collecting user details or writing rows.
+* `canvas:quizzes:generate_events_from_snapshots` prints the count
+  and exits 1 with NameError for undefined `events`. Rails rolls back
+  its transaction. The CLI only counts matching snapshots. Checked an
+  omitted quiz ID and a quiz with one snapshot, with no persisted writes.
+  The CLI does not reproduce transient inserts or sequence advances.
