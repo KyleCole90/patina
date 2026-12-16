@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn config(name: &str) -> Result<Value> {
+pub(crate) fn config(name: &str) -> Result<Value> {
     let path = format!("config/{name}.yml");
     let yaml = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -23,7 +23,7 @@ fn config(name: &str) -> Result<Value> {
 
 // Feed credentials and settings through stdin, keeping them out of argv.
 // curl's quoted config syntax recognizes backslash, quote, CR, LF and tab.
-fn quoted(value: &str) -> String {
+pub(crate) fn quoted(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")

@@ -36,3 +36,33 @@ canvas graphql:schema
 * `spec:server:start`, `stop`, `restart` and `status` use
   `tmp/pids/spec_server.pid`. The legacy `script/spec_server` is absent
   from this checkout, so a fresh start fails.
+
+## Build and operator commands
+
+* `canvas:compile_assets` and `canvas:compile_assets_dev` honor the Rake
+  build switches and concurrency limit. They invoke Yarn for revisioning
+  and webpack. `css:compile` writes default variables before building CSS.
+* `brand_configs:write` and `brand_configs:generate_and_upload_all` read
+  Switchman schemas in the configured database. Both clean up unused
+  themes older than a week unless `BRAND_CONFIG_MD5` selects a theme.
+  The latter also writes the default and high contrast themes.
+* `canvas:cdn:upload_to_s3` uploads new paths from `public/dist` with
+  curl's AWS signing support. Supply rendered Canvas CDN configuration
+  and credentials. It does not use an EC2 instance metadata provider.
+* `lti:local_vs_binding_diffs[output.csv]` compares local registrations
+  with their template bindings. Omit the brackets to print CSV.
+* `doc:api` and `doc:openapi[path]` run the project's YARD adapters.
+  They parse the route DSL with Action Dispatch in a standalone Ruby
+  process. They use the English permission labels and default API limits.
+* `i18n:import[source,translation]` is interactive on
+  conflicts. `i18n:autoimport[translation,source]` discards mismatches.
+  Use `i18n:lock -- -lfr key.path` to copy a value into locales.yml.
+* `default`, `spec` and the spec selectors use the bundled RSpec
+  adapter. `coverage:report[glob]` uses SimpleCov. The installed adapter
+  lacks the legacy spec_opts setter, so the selectors that use it still
+  fail. The legacy statistics hook also needs a top-level CodeStatistics.
+  Selected tests can load their own Rails environment.
+
+Database tasks use canvas-db's connection settings and the database for
+`RAILS_ENV` (e.g. `CANVAS_DATABASE_TEST` in test). Run in the intended
+environment and supply database credentials as for the Rust server.

@@ -1,7 +1,12 @@
 //! Opt-in Canvas tasks. Run from the application root.
+mod assets;
+mod audit;
+mod brands;
+mod cdn;
 mod maintenance;
 mod schema;
 mod seed;
+mod spec;
 mod translations;
 
 use std::{
@@ -22,7 +27,66 @@ fn yarn(script: &str) -> Result<()> {
     Ok(())
 }
 
+fn database(task: &str, arg: Option<&str>) -> Result<()> {
+    let environment = env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
+    let cfg = canvas_db::DbConfig::from_lookup(|key| {
+        if key == "CANVAS_DATABASE_TEST" {
+            env::var(format!("CANVAS_DATABASE_{}", environment.to_uppercase()))
+                .ok()
+                .or_else(|| Some(format!("canvas_{environment}")))
+        } else {
+            env::var(key).ok()
+        }
+    })?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = sqlx::PgPool::connect(&cfg.url).await?;
+            match task {
+                "lti:local_vs_binding_diffs" => audit::report(&pool, arg).await,
+                "brand_configs:write" | "brand_configs:generate_and_upload_all" => {
+                    brands::generate(&pool, task == "brand_configs:generate_and_upload_all").await
+                }
+                _ => unreachable!(),
+            }
+        })
+}
+
+fn ruby_tool(script: &str, mode: &str, args: &[String]) -> Result<()> {
+    let status = Command::new("bundle")
+        .args(["exec", "ruby", "-e", script, "--", mode])
+        .args(args)
+        .status()?;
+    if !status.success() {
+        return Err(format!("{mode} failed").into());
+    }
+    Ok(())
+}
+
+const DOCS: &str = include_str!("docs.rb");
+const LOCALES: &str = include_str!("locales.rb");
+
 fn run(task: &str) -> Result<()> {
+    if let Some(args) = task.strip_suffix(']').and_then(|s| s.split_once('[')) {
+        let (name, values) = args;
+        if name == "doc:openapi" {
+            return ruby_tool(DOCS, "openapi", &[values.to_owned()]);
+        }
+        if matches!(name, "i18n:import" | "i18n:autoimport") {
+            let params = values.split(',').map(str::to_owned).collect::<Vec<_>>();
+            return ruby_tool(LOCALES, &name[5..], &params);
+        }
+    }
+    if let Some(path) = task
+        .strip_prefix("lti:local_vs_binding_diffs[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        return database(
+            "lti:local_vs_binding_diffs",
+            Some(path).filter(|p| !p.is_empty()),
+        );
+    }
     if let Some(action) = task.strip_prefix("spec:server:") {
         return maintenance::spec_server(action);
     }
@@ -32,9 +96,46 @@ fn run(task: &str) -> Result<()> {
     {
         return maintenance::sentry(args);
     }
+    if let Some(dir) = task
+        .strip_prefix("coverage:report[")
+        .and_then(|a| a.strip_suffix(']'))
+    {
+        return spec::coverage(dir);
+    }
+    if task == "coverage:report" {
+        return spec::coverage("tmp/coverage/canvas__*/**");
+    }
+    if matches!(task, "spec" | "default") {
+        return spec::run(task, None);
+    }
+    if task == "spec:statsetup" {
+        return spec::stats();
+    }
+    if let Some(selector) = task.strip_prefix("spec:") {
+        if let Some(files) = selector
+            .strip_prefix("selenium_non_parallel[")
+            .and_then(|a| a.strip_suffix(']'))
+        {
+            return spec::run("selenium_non_parallel", Some(files));
+        }
+        return spec::run(selector, None);
+    }
     match task {
+        "canvas:compile_assets" | "canvas:compile_assets_dev" => {
+            assets::compile(task.ends_with("_dev"))
+        }
+        "doc:api" | "doc:openapi" => ruby_tool(DOCS, &task[4..], &[]),
+        "i18n:import" | "i18n:autoimport" | "i18n:lock" => ruby_tool(LOCALES, &task[5..], &[]),
         "canvas:seed_consul" => seed::consul(),
         "canvas:seed_vault" => seed::vault(),
+        "brand_configs:write"
+        | "brand_configs:generate_and_upload_all"
+        | "lti:local_vs_binding_diffs" => database(task, None),
+        "canvas:cdn:upload_to_s3" => cdn::push(),
+        "css:compile" => {
+            brands::save_defaults()?;
+            yarn("build:css")
+        }
         "graphql:schema" => schema::generate(),
         "canvas:upload_sentry_sourcemaps" => maintenance::sentry(""),
         "css:styleguide" => maintenance::styleguide(),
@@ -57,11 +158,21 @@ fn run(task: &str) -> Result<()> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [task, separator, keys @ ..] = args.as_slice()
+        && task == "i18n:lock"
+        && separator == "--"
+    {
+        return finish(ruby_tool(LOCALES, "lock", keys));
+    }
     let [task] = args.as_slice() else {
         eprintln!("Usage: canvas TASK");
         return ExitCode::FAILURE;
     };
-    match run(task) {
+    finish(run(task))
+}
+
+fn finish(result: Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
