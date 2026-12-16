@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 use canvas_db::grading_config_rows::{self as rows, Group, Period, PeriodsOf};
 use canvas_jobs::ruby;
 use chrono::{NaiveDateTime, Timelike};
+use crate::time_parse::WideTime;
 use serde_json::json;
 
 use super::context::{Context, Kind, On, Outcome, Perms, render_json_unauthorized, unauthorized};
@@ -290,11 +291,11 @@ fn opt_weight(v: Option<&Param>) -> Option<WeightVal> {
 /// A date param as `permit` + the time-zone-aware attribute casts it in `Time.zone`.
 /// Returns `None` if omitted or ignored (`List`/`Hash`/`Num`/`Bool`), `Some(None)` if
 /// cast to `nil` (`null`, blank, or unparseable string), `Some(Some(dt))` if valid.
-fn parse_utc(zone: &CalTz, now: NaiveDateTime, v: Option<&Param>) -> Option<Option<NaiveDateTime>> {
+fn parse_utc(zone: &CalTz, now: NaiveDateTime, v: Option<&Param>) -> Option<Option<WideTime>> {
     match v {
         None | Some(Param::List(_)) | Some(Param::Hash(_)) | Some(Param::Num(_)) | Some(Param::Bool(_)) => None,
         Some(Param::Null) => Some(None),
-        Some(Param::Str(s)) => Some(crate::time_parse::ar_cast(zone, s, now)),
+        Some(Param::Str(s)) => Some(crate::time_parse::wide_ar_cast(zone, s, now)),
     }
 }
 
@@ -372,8 +373,9 @@ async fn resolve_term_ids(pool: &canvas_db::PgPool, account_id: i64, call: &Call
     }
 }
 
-fn trunc_min(t: NaiveDateTime) -> NaiveDateTime {
-    t.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(t)
+fn trunc_min(time: WideTime) -> WideTime {
+    let t = time.representative;
+    time.with_clock(t.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(t))
 }
 
 fn no_content() -> axum::response::Response {
@@ -609,9 +611,9 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
 /// `GradingPeriod`'s validations, in the model's order.
 fn period_errors(
     title: Option<&str>,
-    start_date: Option<NaiveDateTime>,
-    end_date: Option<NaiveDateTime>,
-    close_date: Option<NaiveDateTime>,
+    start_date: Option<WideTime>,
+    end_date: Option<WideTime>,
+    close_date: Option<WideTime>,
     weight: WeightVal,
     overlaps: bool,
 ) -> Vec<crate::api::error::RecordError<'static>> {
@@ -994,9 +996,9 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
     struct Entry {
         id: Option<i64>,
         title: Option<String>,
-        start_date: Option<NaiveDateTime>,
-        end_date: Option<NaiveDateTime>,
-        close_date: Option<NaiveDateTime>,
+        start_date: Option<WideTime>,
+        end_date: Option<WideTime>,
+        close_date: Option<WideTime>,
         weight: WeightVal,
         dates_or_state_changed: bool,
         weight_changed: bool,

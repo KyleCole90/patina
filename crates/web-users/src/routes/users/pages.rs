@@ -305,8 +305,8 @@ fn trunc_minute(dt: NaiveDateTime) -> NaiveDateTime {
 }
 
 fn period_is_current(p: &gdb::Period, now: NaiveDateTime) -> bool {
-    let cmp = trunc_minute(now);
-    trunc_minute(p.start_date) < cmp && cmp <= trunc_minute(p.end_date)
+    let cmp = crate::time_parse::WideTime::from(trunc_minute(now));
+    p.start_date.with_clock(trunc_minute(p.start_date.representative)) < cmp && cmp <= p.end_date.with_clock(trunc_minute(p.end_date.representative))
 }
 
 struct CourseGradingPeriods {

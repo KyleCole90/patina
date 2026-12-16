@@ -44,7 +44,7 @@ pub(super) async fn group_rights(perms: &mut Perms<'_>, g: &Group) -> Result<Gro
 /// (read, create, update, delete: its group's).
 pub(super) fn period_json(p: &Period, g: &GroupRights, now: chrono::NaiveDateTime) -> Result<Value, Fallback> {
     let close = p.close_date.unwrap_or(p.end_date);
-    let t = |d: chrono::NaiveDateTime| api::json::time(d.and_utc());
+    let t = |d: crate::time_parse::WideTime| d.utc_iso();
     Ok(json!({
         "id": p.id.to_string(),
         "grading_period_group_id": p.grading_period_group_id.to_string(),
@@ -54,7 +54,7 @@ pub(super) fn period_json(p: &Period, g: &GroupRights, now: chrono::NaiveDateTim
         "weight": p.weight,
         "title": p.title,
         "permissions": {"read": g.read, "create": g.create, "update": g.update, "delete": g.delete},
-        "is_closed": now > close,
+        "is_closed": close < now.into(),
     }))
 }
 

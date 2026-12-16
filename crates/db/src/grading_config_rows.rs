@@ -339,12 +339,12 @@ pub async fn update_standard(pool: &PgPool, id: i64, w: &StandardWrite, now: Nai
 pub struct Period {
     pub id: i64,
     pub weight: Option<f64>,
-    pub start_date: NaiveDateTime,
-    pub end_date: NaiveDateTime,
+    pub start_date: crate::civil_date::WideTime,
+    pub end_date: crate::civil_date::WideTime,
     pub title: Option<String>,
     pub workflow_state: String,
     pub grading_period_group_id: i64,
-    pub close_date: Option<NaiveDateTime>,
+    pub close_date: Option<crate::civil_date::WideTime>,
 }
 
 const PERIOD_COLS: &str = "grading_periods.id, grading_periods.weight, grading_periods.start_date, \
@@ -715,9 +715,9 @@ pub async fn insert_period(
     group_id: i64,
     root_account_id: Option<i64>,
     title: &str,
-    start_date: NaiveDateTime,
-    end_date: NaiveDateTime,
-    close_date: NaiveDateTime,
+    start_date: crate::civil_date::WideTime,
+    end_date: crate::civil_date::WideTime,
+    close_date: crate::civil_date::WideTime,
     weight: Option<f64>,
     now: NaiveDateTime,
 ) -> Result<Period, sqlx::Error> {
@@ -744,9 +744,9 @@ pub async fn update_period(
     conn: &mut sqlx::PgConnection,
     id: i64,
     title: Option<&str>,
-    start_date: NaiveDateTime,
-    end_date: NaiveDateTime,
-    close_date: NaiveDateTime,
+    start_date: crate::civil_date::WideTime,
+    end_date: crate::civil_date::WideTime,
+    close_date: crate::civil_date::WideTime,
     weight: Option<f64>,
     now: NaiveDateTime,
 ) -> Result<Period, sqlx::Error> {
