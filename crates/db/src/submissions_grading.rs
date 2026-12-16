@@ -2072,11 +2072,21 @@ enum Versioning {
     Explicit,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GradingMode {
+    #[default]
+    Individual,
+    ApplyScore,
+    Bulk,
+    BulkRubric,
+}
+
 #[derive(Default)]
 struct SaveOpts<'a> {
     /// Completing a pending classic quiz invokes grade_submission! within this save.
     completes_quiz: bool,
     regraded: bool,
+    mode: GradingMode,
     audit_grade_changes: bool,
     versioning: Versioning,
     graded_anonymously_set: bool,
@@ -2199,7 +2209,7 @@ async fn save_submission_with_callbacks(
                 || sub.late_policy_status != before.late_policy_status
                 || sub.custom_grade_status_id != before.custom_grade_status_id));
 
-    if late_policy_relevant && sub.points_deducted == before.points_deducted {
+    if opts.mode != GradingMode::ApplyScore && late_policy_relevant && sub.points_deducted == before.points_deducted {
         let gp_closed = grading_period_is_closed(pool, sub.grading_period_id, now).await?;
         if !gp_closed {
             let cleared_late = before.late_policy_status.as_deref() == Some("late")
@@ -2549,7 +2559,7 @@ async fn save_submission_with_callbacks(
     // after_save `update_body_word_count_later`, `touch_user`, `touch_graders`,
     // `update_assignment`, `queue_websnap`
     crate::submission_callbacks::touch_user(pool, sub.user_id, now).await?;
-    crate::submission_callbacks::enqueue_after_save_jobs(
+    crate::submission_callbacks::enqueue_after_save_jobs_with_graders(
         pool,
         sub,
         course.id,
@@ -2560,6 +2570,7 @@ async fn save_submission_with_callbacks(
             suspend_assignment_callbacks: opts.suspend_assignment_callbacks,
             skip_update_assignment: opts.assignment_changed.is_some(),
         },
+        !matches!(opts.mode, GradingMode::Bulk | GradingMode::BulkRubric),
         now,
     )
     .await?;
@@ -2623,7 +2634,7 @@ async fn save_submission_with_callbacks(
     }
 
     // 9. after_save :update_final_score (`skip_grade_calc`: the caller recomputes)
-    if opts.assignment_changed.is_none()
+    if matches!(opts.mode, GradingMode::Individual | GradingMode::BulkRubric) && opts.assignment_changed.is_none()
         && (score_changed
             || excused_changed
             || (before.workflow_state == "pending_review" && sub.workflow_state == "graded"))
@@ -2948,6 +2959,7 @@ pub async fn save_provisional_grade_submission_as(
             completes_quiz: false,
             suspend_assignment_callbacks: false,
 
+            mode: GradingMode::Individual,
             assignment_changed: None,
         },
         now,
@@ -2983,6 +2995,19 @@ pub async fn resave_submission(
     save_loaded_submission(pool, submission_id, LoadedChange::Resave, false, post_manually, discussion_checkpoints_enabled, request_id, now).await
 }
 
+/// A fresh worker loads the rows independently of the assignment save.
+/// No score or assignment is preassigned on this instance.
+pub async fn resave_submission_in_job(
+    pool: &PgPool,
+    submission_id: i64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    save_loaded_submission(pool, submission_id, LoadedChange::JobResave, false, post_manually, discussion_checkpoints_enabled, request_id, now).await
+}
+
 /// `resave_submission` for a submission `regrade_for_assignment_change` just
 /// saved: its version YAML leads with `assignment_id`.
 pub async fn resave_regraded_submission(
@@ -3015,6 +3040,7 @@ pub async fn save_student_entered_score(
 
 enum LoadedChange {
     Resave,
+    JobResave,
     Score(f64),
     StudentScore(f64),
 }
@@ -3037,18 +3063,21 @@ async fn save_loaded_submission(
     let late_policy = load_late_policy(pool, course.id).await?;
     let mut sub = before.clone();
     // `update_submissions` saves with nothing assigned
-    let resave = matches!(change, LoadedChange::Resave);
-    let first = match change {
+    let resave = matches!(change, LoadedChange::Resave | LoadedChange::JobResave);
+    let leading = match change {
         LoadedChange::Score(score) => {
             sub.score = Some(score);
-            "score"
+            &["score", "workflow_state", "grade"][..]
         }
         LoadedChange::StudentScore(score) => {
             sub.student_entered_score = Some(score);
-            "student_entered_score"
+            &["student_entered_score", "workflow_state", "grade"][..]
         }
-        LoadedChange::Resave if regraded || asg.submission_types.as_deref() == Some("online_quiz") => "assignment_id",
-        LoadedChange::Resave => "score",
+        LoadedChange::Resave if regraded || asg.submission_types.as_deref() == Some("online_quiz") => {
+            &["assignment_id", "workflow_state", "grade"][..]
+        }
+        LoadedChange::Resave => &["score", "workflow_state", "grade"][..],
+        LoadedChange::JobResave => &["workflow_state", "grade"][..],
     };
     save_submission_with_callbacks(
         pool,
@@ -3062,7 +3091,7 @@ async fn save_loaded_submission(
             post_manually,
             discussion_checkpoints_enabled,
             request_id,
-            loaded_version_leading: Some(&[first, "workflow_state", "grade"]),
+            loaded_version_leading: Some(leading),
             suspend_assignment_callbacks: resave,
             ..SaveOpts::default()
         },
@@ -3085,6 +3114,37 @@ pub async fn regrade_for_assignment_change(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
+    regrade_loaded_submission(pool, submission_id, updating_user, points_possible_before,
+        post_manually, discussion_checkpoints_enabled, request_id, now, false).await
+}
+
+/// A separately enqueued update assigns the association after grade and graded_at.
+pub async fn regrade_for_assignment_job(
+    pool: &PgPool,
+    submission_id: i64,
+    updating_user: Option<i64>,
+    points_possible_before: Option<f64>,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    regrade_loaded_submission(pool, submission_id, updating_user, points_possible_before,
+        post_manually, discussion_checkpoints_enabled, request_id, now, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn regrade_loaded_submission(
+    pool: &PgPool,
+    submission_id: i64,
+    updating_user: Option<i64>,
+    points_possible_before: Option<f64>,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+    in_job: bool,
+) -> Result<(), GradeError> {
     let before = load_submission_by_id(pool, submission_id).await?.ok_or(GradeError::NotFound)?;
     let asg = load_grading_assignment(pool, before.assignment_id).await?.ok_or(GradeError::NotFound)?;
     let course = load_grading_course(pool, asg.context_id).await?.ok_or(GradeError::NotFound)?;
@@ -3092,7 +3152,7 @@ pub async fn regrade_for_assignment_change(
     let late_policy = load_late_policy(pool, course.id).await?;
     let mut sub = before.clone();
     let grading_type = asg.grading_type.as_deref().unwrap_or("points");
-    let mut leading: Vec<&str> = vec!["assignment_id"];
+    let mut leading: Vec<&str> = if in_job { vec![] } else { vec!["assignment_id"] };
     if grading_type == "pass_fail" && matches!(sub.grade.as_deref(), Some("complete" | "pass")) {
         sub.score = asg.points_possible;
         leading.push("score");
@@ -3100,6 +3160,9 @@ pub async fn regrade_for_assignment_change(
     sub.grade = Some(score_to_grade(sub.score.unwrap_or(0.0), sub.grade.as_deref(), asg.points_possible, grading_type, &gs));
     sub.graded_at = Some(now.into());
     leading.extend(["grade", "graded_at"]);
+    if in_job {
+        leading.push("assignment_id");
+    }
     if let Some(u) = updating_user {
         sub.grader_id = Some(u);
         leading.push("grader_id");
@@ -3150,7 +3213,7 @@ pub async fn grade_student_as(
     grader: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
-    grade_student_full(pool, assignment_id, original_student_id, opts, grader, false, now).await
+    grade_student_full(pool, assignment_id, original_student_id, opts, grader, false, GradingMode::Individual, now).await
 }
 
 /// [`grade_student`] with explicit `ignore_unposted_anonymous` flag for `GradeCalculator`.
@@ -3169,9 +3232,35 @@ pub async fn grade_student_with_flags(
         opts,
         Some(opts.grader_id),
         ignore_unposted_anonymous,
+        GradingMode::Individual,
         now,
     )
     .await
+}
+
+/// ApplyScoreToUngradedSubmissions handles late policy and final scores after the save.
+pub async fn apply_score_to_ungraded(
+    pool: &PgPool,
+    assignment_id: i64,
+    student_id: i64,
+    opts: &GradeStudentOpts<'_>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, GradeError> {
+    grade_student_full(pool, assignment_id, student_id, opts, Some(opts.grader_id), false, GradingMode::ApplyScore, now).await
+}
+
+/// Submission.process_bulk_update skips unchanged scores and defers calculation.
+/// Its rubric assessments still calculate an individual final score on save.
+pub async fn bulk_grade_student(
+    pool: &PgPool,
+    assignment_id: i64,
+    student_id: i64,
+    opts: &GradeStudentOpts<'_>,
+    via_rubric: bool,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, GradeError> {
+    let mode = if via_rubric { GradingMode::BulkRubric } else { GradingMode::Bulk };
+    grade_student_full(pool, assignment_id, student_id, opts, Some(opts.grader_id), false, mode, now).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3182,6 +3271,7 @@ async fn grade_student_full(
     opts: &GradeStudentOpts<'_>,
     grader: Option<i64>,
     ignore_unposted_anonymous: bool,
+    mode: GradingMode,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
     let asg = load_grading_assignment(pool, assignment_id)
@@ -3378,6 +3468,9 @@ async fn grade_student_full(
         sub.grade = computed_grade.clone();
         sub.score = computed_score;
 
+        if mode == GradingMode::Bulk && before.score == sub.score && before.excused_bool() == sub.excused_bool() {
+            continue;
+        }
         let did_grade = sub.score.is_some() || sub.excused_bool();
         if did_grade {
             sub.grade_matches_current_submission = Some(true);
@@ -3422,6 +3515,7 @@ async fn grade_student_full(
                 completes_quiz: completed.contains(&before.id),
                 suspend_assignment_callbacks: false,
 
+                mode,
                 assignment_changed: None,
             },
             now,
@@ -3934,6 +4028,7 @@ pub async fn save_quiz_submission_grade(
             completes_quiz: false,
             suspend_assignment_callbacks: false,
 
+            mode: GradingMode::Individual,
             assignment_changed: None,
         },
         now,
@@ -4205,6 +4300,7 @@ pub async fn apply_status_and_sticker(
                 completes_quiz,
                 suspend_assignment_callbacks: false,
 
+                mode: GradingMode::Individual,
                 assignment_changed: None,
             },
             now,
@@ -5486,6 +5582,7 @@ pub async fn submit_homework(
             completes_quiz: false,
             suspend_assignment_callbacks: false,
 
+            mode: GradingMode::Individual,
             assignment_changed: None,
         };
         save_submission_with_callbacks(
@@ -6308,6 +6405,7 @@ pub async fn ags_reset_or_save_submission(
             completes_quiz: false,
             suspend_assignment_callbacks: false,
 
+            mode: GradingMode::Individual,
             assignment_changed: None,
         };
         save_submission_with_callbacks(
@@ -6368,6 +6466,7 @@ pub async fn ags_resave_submission(
         completes_quiz: false,
         suspend_assignment_callbacks: false,
 
+        mode: GradingMode::Individual,
         assignment_changed: None,
     };
     save_submission_with_callbacks(
@@ -6638,6 +6737,7 @@ async fn late_policy_applicator(
                 already_sent_to_stream: create_request.is_none() && !quiz,
                 suspend_assignment_callbacks: create_request.is_none() && !quiz,
 
+                mode: GradingMode::Individual,
                 assignment_changed: None,
             };
             save_submission_with_callbacks(
@@ -6670,8 +6770,10 @@ async fn late_policy_applicator(
     Ok(())
 }
 
-/// A plagiarism status save replaces the current attempt's version.
-pub async fn refresh_plagiarism_version(pool: &PgPool, id: i64, lead: &[&str]) -> Result<(), sqlx::Error> {
+pub use refresh_current_submission_version as refresh_plagiarism_version;
+
+/// Metadata saves replace the current attempt's version.
+pub async fn refresh_current_submission_version(pool: &PgPool, id: i64, lead: &[&str]) -> Result<(), sqlx::Error> {
     let Some(sub) = load_submission_by_id(pool, id).await? else { return Ok(()) };
     let number = max_submission_version_number(pool, id).await?;
     if number > 0 {

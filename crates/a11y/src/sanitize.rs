@@ -1553,6 +1553,31 @@ pub fn html_text(html: &str) -> String {
     out
 }
 
+/// Rails FullSanitizer used by Submission#calc_body_word_count. Inline
+/// elements join their text, but script and style contents disappear.
+pub fn strip_tags(html: &str) -> String {
+    let rc = html5ever::parse_document(RcDom::default(), Default::default()).one(html);
+    let mut out = String::with_capacity(html.len());
+    let mut stack = vec![rc.document.clone()];
+    while let Some(node) = stack.pop() {
+        match &node.data {
+            NodeData::Text { contents } => {
+                for ch in contents.borrow().chars() {
+                    match ch {
+                        '&' => out.push_str("&amp;"),
+                        '<' => out.push_str("&lt;"),
+                        '>' => out.push_str("&gt;"),
+                        _ => out.push(ch),
+                    }
+                }
+            }
+            NodeData::Element { name, .. } if matches!(name.local.as_ref(), "script" | "style") => {}
+            _ => stack.extend(node.children.borrow().iter().rev().cloned()),
+        }
+    }
+    out
+}
+
 fn collect_text(handle: &Handle, out: &mut String) {
     match &handle.data {
         NodeData::Text { contents } => out.push_str(&contents.borrow()),

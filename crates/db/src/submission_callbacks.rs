@@ -363,6 +363,18 @@ pub async fn enqueue_after_save_jobs(
     changes: &SavedChanges,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    enqueue_after_save_jobs_with_graders(pool, sub, course_id, root_account_id, changes, true, now).await
+}
+
+pub async fn enqueue_after_save_jobs_with_graders(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    course_id: i64,
+    root_account_id: i64,
+    changes: &SavedChanges,
+    touch: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let get_word_count_from_body =
         sub.body.is_some() && !matches!(sub.submission_type.as_deref(), Some("online_quiz" | "online_upload"));
     if changes.body_changed && get_word_count_from_body && site_admin_flag_on(pool, "use_body_word_count").await? {
@@ -387,23 +399,9 @@ pub async fn enqueue_after_save_jobs(
     if changes.suspend_assignment_callbacks {
         return queue_websnap(pool, sub, changes, now).await;
     }
-    // `touch_graders`: `course.clear_todo_list_cache_later(:admins)`
-    enqueue(
-        pool,
-        Job {
-            class: "Course",
-            id: course_id,
-            method: "clear_todo_list_cache",
-            args: Some(":admins"),
-            permanent_fail_cb: None,
-            priority: 10,
-            run_at: now + Duration::seconds(15),
-            strand: None,
-            singleton: format!("course_clear_cache_{course_id}_admins"),
-        },
-        now,
-    )
-    .await?;
+    if touch {
+        touch_graders(pool, course_id, now).await?;
+    }
     if changes.skip_update_assignment {
         return queue_websnap(pool, sub, changes, now).await;
     }
@@ -425,6 +423,27 @@ pub async fn enqueue_after_save_jobs(
     )
     .await?;
     queue_websnap(pool, sub, changes, now).await
+}
+
+/// Bulk grading suspends this callback until all submissions have been saved.
+pub async fn touch_graders(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    // `touch_graders`: `course.clear_todo_list_cache_later(:admins)`
+    enqueue(
+        pool,
+        Job {
+            class: "Course",
+            id: course_id,
+            method: "clear_todo_list_cache",
+            args: Some(":admins"),
+            permanent_fail_cb: None,
+            priority: 10,
+            run_at: now + Duration::seconds(15),
+            strand: None,
+            singleton: format!("course_clear_cache_{course_id}_admins"),
+        },
+        now,
+    )
+    .await
 }
 
 /// `queue_websnap`

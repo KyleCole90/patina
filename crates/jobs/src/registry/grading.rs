@@ -3,6 +3,7 @@ mod audit;
 mod lifecycle;
 mod originality;
 mod periods;
+mod regrade;
 mod submission;
 use super::Call;
 use crate::ruby::RubyValue as R;
@@ -13,9 +14,14 @@ use canvas_db::{PgPool, quizzes_store, score_statistics};
 pub(super) const TAGS: &[&str] = &[
     "Assignment#clear_tool_settings_tools",
     "Assignment#touch_assignment_and_submittable",
+    "Assignment#update_student_submissions",
+    "Assignment#update_submissions",
+    "SubAssignment#update_submissions",
     "Auditors::GradeChange.bulk_record_submission_events",
     "Auditors::GradeChange.create_content_participations",
     "Course#refresh_content_participation_counts",
+    "Course#resubmission_for",
+    "Submission#update_body_word_count",
     "StudentEnrollment#restore_submissions_and_scores_now",
     "CustomGradebookColumnDatum.process_bulk_update_custom_columns",
     "Enrollment.recompute_final_score",
@@ -57,8 +63,20 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             .await?;
         return Ok(());
     }
+    if matches!(
+        call.method.as_str(),
+        "update_student_submissions" | "update_submissions"
+    ) {
+        return regrade::perform(env, call).await;
+    }
     if matches!(&call.receiver, R::Class(class) if class == "Auditors::GradeChange") {
         return audit::perform(env, call).await;
+    }
+    if matches!(
+        call.tag.as_str(),
+        "Submission#update_body_word_count" | "Course#resubmission_for"
+    ) {
+        return submission::perform(env, call).await;
     }
     if call.tag == "OriginalityReport.copy_to_group_submissions!" {
         return originality::copy(env, call).await;
@@ -365,7 +383,17 @@ fn question_weight(data: Option<&Value>) -> Result<i32, JobError> {
     ))
 }
 
-pub(super) async fn on_permanent_failure(_: &Env<'_>, _: &Call, _: &JobError) -> Result<(), sqlx::Error> {
+pub(super) async fn on_permanent_failure(
+    env: &Env<'_>,
+    call: &Call,
+    _: &JobError,
+) -> Result<(), sqlx::Error> {
+    if call.tag == "Submission#update_body_word_count"
+        && matches!(call.field("permanent_fail_cb"), Some(R::Symbol(name)) if name == "set_body_word_count_to_zero")
+        && let R::ActiveRecord { id, .. } = &call.receiver
+    {
+        submission::save_count(env, *id, true).await?;
+    }
     Ok(())
 }
 
@@ -433,5 +461,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(changed, [1]);
+    }
+}
+
+impl Env<'_> {
+    /// Course#recompute_student_scores at the end of a bulk grade operation.
+    pub async fn recompute_student_scores(&self, course: i64, users: &[i64]) -> Result<(), JobError> {
+        periods::recompute(self, course, users, None, true).await
     }
 }
