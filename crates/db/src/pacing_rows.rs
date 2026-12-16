@@ -1717,3 +1717,19 @@ pub async fn active_sections_unordered(pool: &PgPool, course_id: i64) -> Result<
     .fetch_all(pool)
     .await
 }
+
+/// CoursePacePresenter asks each module item's underlying content whether
+/// it is published. A tag's own workflow state cannot answer that.
+pub async fn published_pace_tags(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT t.id FROM public.content_tags t WHERE t.id = ANY($1) AND CASE t.content_type
+           WHEN 'Assignment' THEN EXISTS (SELECT FROM public.assignments a WHERE a.id=t.content_id AND a.workflow_state='published')
+           WHEN 'Quizzes::Quiz' THEN EXISTS (SELECT FROM public.quizzes q WHERE q.id=t.content_id AND q.workflow_state='available')
+           WHEN 'WikiPage' THEN EXISTS (SELECT FROM public.wiki_pages w WHERE w.id=t.content_id AND w.workflow_state='active')
+           WHEN 'DiscussionTopic' THEN EXISTS (SELECT FROM public.discussion_topics d WHERE d.id=t.content_id AND d.workflow_state='active')
+           ELSE false END",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}

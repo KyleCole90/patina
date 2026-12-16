@@ -99,40 +99,7 @@ async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: b
                 "horizon_course_setting",
             )
             .await?;
-            let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-            cdb::set_course_horizon(&mut *tx, cid, true, now)
-                .await
-                .map_err(Fallback::after_write)?;
-            if ingest {
-                let global_root = if default_shard == 0 {
-                    course.root_account_id
-                } else {
-                    default_shard * 10_000_000_000_000 + course.root_account_id
-                };
-                let global_course = if default_shard == 0 {
-                    cid
-                } else {
-                    default_shard * 10_000_000_000_000 + cid
-                };
-                let job = RubyJob::PerformableMethod(
-                    PerformableMethod::on_record("Course", cid, "ingest_horizon_content")
-                        .sender(Sender::Bypass),
-                );
-                let opts = RubyOptions {
-                    priority: priority::NORMAL,
-                    strand: Strand::N(
-                        "horizon_content_discovery".into(),
-                        Some(global_root.to_string()),
-                    ),
-                    singleton: Some(format!("horizon_content_discovery:{global_course}")),
-                    shard_id,
-                    ..Default::default()
-                };
-                ruby::enqueue(&mut *tx, &job, &opts, now)
-                    .await
-                    .map_err(Fallback::after_write)?;
-            }
-            tx.commit().await.map_err(Fallback::after_write)?;
+            activate(pool, &course, default_shard, ingest, now).await?;
         }
         let mut res = call.json(json!({ "success": true }));
         super::w16_b2::apply_cache_buster(&mut res, xhr);
@@ -204,4 +171,52 @@ async fn revert_action(call: Call, raw_course: String, xhr: bool, wants_json: bo
     let mut res = call.json(json!({ "success": true }));
     super::w16_b2::apply_cache_buster(&mut res, xhr);
     Ok(res)
+}
+
+/// The immediate conversion and the background job share the after-save
+/// discovery job, including its global account strand and course singleton.
+pub async fn activate(
+    pool: &canvas_db::PgPool,
+    course: &cdb::CourseFull,
+    default_shard: i64,
+    ingest: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let cid = course.id;
+    let shard_id = ruby::shard_id_from_default(default_shard);
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    cdb::set_course_horizon(&mut *tx, cid, true, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    if ingest {
+        let global_root = if default_shard == 0 {
+            course.root_account_id
+        } else {
+            default_shard * 10_000_000_000_000 + course.root_account_id
+        };
+        let global_course = if default_shard == 0 {
+            cid
+        } else {
+            default_shard * 10_000_000_000_000 + cid
+        };
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_record("Course", cid, "ingest_horizon_content")
+                .sender(Sender::SelfObject),
+        );
+        let opts = RubyOptions {
+            priority: priority::NORMAL,
+            strand: Strand::N(
+                "horizon_content_discovery".into(),
+                Some(global_root.to_string()),
+            ),
+            singleton: Some(format!("horizon_content_discovery:{global_course}")),
+            shard_id,
+            ..Default::default()
+        };
+        ruby::enqueue(&mut *tx, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
+    Ok(())
 }

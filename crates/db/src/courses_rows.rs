@@ -4042,6 +4042,7 @@ pub async fn delete_course_in_tx(
     conn: &mut PgConnection,
     course_id: i64,
     destroy: bool,
+    clear_sis: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     if destroy {
@@ -4061,12 +4062,14 @@ pub async fn delete_course_in_tx(
     .await?;
     sqlx::query(
         "UPDATE public.courses
-         SET workflow_state = 'deleted', deleted_at = CASE WHEN $3 THEN $2 ELSE deleted_at END, updated_at = $2
+         SET workflow_state = 'deleted', sis_source_id = CASE WHEN $4 THEN NULL ELSE sis_source_id END,
+             deleted_at = CASE WHEN $3 THEN $2 ELSE deleted_at END, updated_at = $2
          WHERE id = $1",
     )
     .bind(course_id)
     .bind(now)
     .bind(destroy)
+    .bind(clear_sis)
     .execute(&mut *conn)
     .await
     .map(drop)

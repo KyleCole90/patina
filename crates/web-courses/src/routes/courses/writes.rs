@@ -4767,7 +4767,50 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
 
 /// `Course#destroy` (`destroy`) or courses#update's `process_event(:delete)`:
 /// `update_enrolled_users`, the deleted state and its `deleted` audit row.
+/// Course.update_one, after checking the batch actor's :update right.
+/// A worker runs outside a request, so the course audit carries MISSING.
+pub async fn batch_update_one(
+    ctx: crate::ctx::Ctx, course: &cdb::CourseFull, user: i64, source: &str, event: &str,
+) -> Result<(), Fallback> {
+    let call = Call { ctx, params: Default::default(), enc: Default::default(), origin: String::new() };
+    let state = course.workflow_state.as_str();
+    let (next, audit) = match event {
+        "delete" => return delete_course_event(&call, course, user, source, false, true).await,
+        "conclude" if state != "completed" => return conclude_course_event(&call, course, user, source, false, true).await,
+        "offer" if state == "completed" => ("available", "unconcluded"),
+        "offer" if state != "available" => {
+            invite_uninvited_students(&call.ctx, course.id).await?;
+            ("available", "published")
+        }
+        "undelete" => ("claimed", "restored"),
+        _ => return Ok(()),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    if state != next {
+        cdb::set_course_workflow_state(&mut tx, course.id, next, now).await?;
+    }
+    cdb::insert_course_audit_record(&mut tx, &CourseAuditRecord {
+        uuid: &random_uuid(), account_id: course.account_id, course_id: course.id,
+        data_json: "{}", event_source: source, event_type: audit, request_id: "MISSING",
+        user_id: Some(user), created_at: now,
+    }).await?;
+    tx.commit().await.map_err(Fallback::after_write)?;
+    if state == "completed" {
+        recalculate_course_enrollment_states(pool, course.id, now).await.map_err(Fallback::after_write)?;
+    }
+    if state != next {
+        cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
+    }
+    Ok(())
+}
+
 async fn delete_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &str, destroy: bool) -> Result<(), Fallback> {
+    delete_course_event(call, course, me, source, destroy, false).await
+}
+
+async fn delete_course_event(call: &Call, course: &cdb::CourseFull, me: i64, source: &str, destroy: bool, batch: bool) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
@@ -4785,11 +4828,11 @@ async fn delete_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &
             gained_roots.push((uid, gained));
         }
     }
-    cdb::delete_course_in_tx(&mut tx, course.id, destroy, now)
+    cdb::delete_course_in_tx(&mut tx, course.id, destroy, batch, now)
         .await
         .map_err(Fallback::after_write)?;
     let audit_uuid = random_uuid();
-    let req_id = random_uuid();
+    let req_id = if batch { "MISSING".to_string() } else { random_uuid() };
     let inserted = cdb::insert_course_audit_record(
         &mut tx,
         &CourseAuditRecord {
@@ -4831,6 +4874,10 @@ async fn delete_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &
 /// it: the default grading standard, the `concluded` audit row and, for
 /// destroy (`touch_me`), `@current_user.touch`.
 async fn conclude_course(call: &Call, course: &cdb::CourseFull, me: i64, source: &str, touch_me: bool) -> Result<(), Fallback> {
+    conclude_course_event(call, course, me, source, touch_me, false).await
+}
+
+async fn conclude_course_event(call: &Call, course: &cdb::CourseFull, me: i64, source: &str, touch_me: bool, batch: bool) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     // a temporary enrollment past its end isn't expired here: the states are
@@ -4866,7 +4913,7 @@ async fn conclude_course(call: &Call, course: &cdb::CourseFull, me: i64, source:
     }
 
     let audit_uuid = random_uuid();
-    let req_id = random_uuid();
+    let req_id = if batch { "MISSING".to_string() } else { random_uuid() };
     let inserted = cdb::insert_course_audit_record(
         &mut tx,
         &CourseAuditRecord {

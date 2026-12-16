@@ -1,5 +1,10 @@
 //! Course jobs using the same enrollment and grade publication services as requests.
+mod archive;
+pub(super) use archive::{QTI, converter_absent};
+mod batch;
 mod homeroom;
+mod horizon;
+mod report;
 pub(super) use homeroom::sync as sync_homeroom_enrollments;
 pub(super) mod sections;
 use super::Call;
@@ -17,6 +22,7 @@ pub(super) const TAGS: &[&str] = &[
     "EnrollmentState.process_term_states_in_ranges",
     "EnrollmentState.invalidate_states_for_course_or_section",
     "EnrollmentState.invalidate_access_for_course",
+    "Course.do_batch_update",
     "Course#update_account_associations",
     "Course.update_account_associations",
     "Course#send_final_grades_to_endpoint",
@@ -28,6 +34,9 @@ pub(super) const TAGS: &[&str] = &[
     "Course#clear_todo_list_cache",
     "Course#touch_admins",
     "ContentMigration#queue_migration",
+    archive::TAG,
+    horizon::TAG,
+    report::TAG,
     "CoursePacing::RemoveOverridesService.call",
     "ConditionalRelease::Service.release_mastery_paths_content_in_course",
 ];
@@ -235,6 +244,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     use canvas_web_core::routes::calendar::tz::CalTz;
     use canvas_web_courses::routes::courses;
     match (call.tag.as_str(), call.args.as_slice()) {
+        ("Course.do_batch_update", _) => return batch::perform(env, call).await,
         ("Course#bulk_assign_enrollment_paces", [_, selected, params]) => {
             let values = match selected {
                 R::Array(values) => values.as_slice(),
@@ -321,6 +331,18 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         && let R::ActiveRecord { id, .. } = &call.receiver
     {
         return sections::repair(env, *id).await;
+    }
+    if call.tag == QTI {
+        return archive::disabled_qti(env, call).await;
+    }
+    if call.tag == report::TAG {
+        return report::perform(env, call).await;
+    }
+    if call.tag == horizon::TAG {
+        return horizon::perform(env, call).await;
+    }
+    if call.tag == archive::TAG {
+        return archive::perform(env, call).await;
     }
     if call.tag == "ContentMigration#queue_migration" {
         return retry_migration(env, call).await;

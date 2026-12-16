@@ -39,6 +39,9 @@ pub fn register(state: crate::AppState) {
             area!(sis_accounts),
             canvas_migrate::HANDLERS,
         ];
+        if courses::converter_absent() {
+            handlers.push(WebHandlers { tags: &[courses::QTI], ..area!(courses) });
+        }
         if !crate::dynamic_settings::use_consul(app().test_mode) {
             handlers.push(area!(rotation));
         }
