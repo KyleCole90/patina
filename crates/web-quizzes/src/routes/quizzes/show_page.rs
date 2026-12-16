@@ -292,11 +292,11 @@ fn render_show_correct_answers(quiz: &QuizRow, now: NaiveDateTime) -> String {
     match (quiz.show_correct_answers_at, quiz.hide_correct_answers_at) {
         (Some(show_at), Some(hide_at)) => format!(
             "From {} to {}",
-            datetime_string_local(show_at, now),
-            datetime_string_local(hide_at, now)
+            format_quiz_date(show_at, now, datetime_string_local),
+            format_quiz_date(hide_at, now, datetime_string_local)
         ),
-        (Some(show_at), None) => format!("After {}", datetime_string_local(show_at, now)),
-        (None, Some(hide_at)) => format!("Until {}", datetime_string_local(hide_at, now)),
+        (Some(show_at), None) => format!("After {}", format_quiz_date(show_at, now, datetime_string_local)),
+        (None, Some(hide_at)) => format!("Until {}", format_quiz_date(hide_at, now, datetime_string_local)),
         (None, None) => {
             if quiz.show_correct_answers_last_attempt {
                 "After Last Attempt".to_string()
@@ -380,11 +380,11 @@ pub(super) fn submission_needs_grading(
         if let Some(end_at) = sub.end_at {
             if strict {
                 let threshold = now - chrono::TimeDelta::minutes(1);
-                if end_at < threshold && !timer_autosubmit_disabled {
+                if end_at < threshold.into() && !timer_autosubmit_disabled {
                     return true;
                 }
             }
-            if end_at < now && !timer_autosubmit_disabled {
+            if end_at < now.into() && !timer_autosubmit_disabled {
                 return true;
             }
         }
@@ -2541,7 +2541,7 @@ struct AttemptVersion {
     attempt: i32,
     started_at: Option<NaiveDateTime>,
     finished_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    end_at: Option<WideTime>,
     score: Option<f64>,
     score_before_regrade: Option<f64>,
     pending_review: bool,
@@ -2685,7 +2685,7 @@ async fn submission_versions_inner(
                 attempt: att,
                 started_at: parse_yaml_opt_time(doc.get("started_at")),
                 finished_at: parse_yaml_opt_time(doc.get("finished_at")),
-                end_at: parse_yaml_opt_time(doc.get("end_at")),
+                end_at: super::common::yaml_wide_dt(doc.get("end_at")),
                 score: parse_yaml_opt_f64(doc.get("score")),
                 score_before_regrade: parse_yaml_opt_f64(doc.get("score_before_regrade")),
                 pending_review: ws == "pending_review",
@@ -2731,8 +2731,8 @@ async fn submission_versions_inner(
         } else {
             ""
         };
-        let dur_secs = match (v.finished_at.or(v.end_at).or(v.started_at), v.started_at) {
-            (Some(end), Some(start)) => (end - start).num_seconds(),
+        let dur_secs = match (v.finished_at.map(Into::into).or(v.end_at), v.started_at) {
+            (Some(end), Some(start)) => end.seconds_since(start.into()),
             _ => 0,
         };
         let dur_str = duration_in_minutes(dur_secs);

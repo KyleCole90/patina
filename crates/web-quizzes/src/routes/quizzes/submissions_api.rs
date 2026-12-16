@@ -1007,7 +1007,8 @@ async fn submissions_time_action(
     let time_left = qs
         .end_at
         .map(|e| {
-            let secs = ((e - now).num_milliseconds() as f64 / 1000.0).round() as i64;
+            let nanos = e.unix_nanos() - crate::time_parse::WideTime::from(now).unix_nanos();
+            let secs = ((nanos / 1_000_000) as f64 / 1000.0).round() as i64;
             Value::Number(secs.into())
         })
         .unwrap_or(Value::Null);
@@ -1285,7 +1286,7 @@ async fn extensions_create_action(
                 s.is_untaken()
                     && q.time_limit.is_some()
                     && s.end_at
-                        .is_some_and(|e| e + chrono::TimeDelta::hours(1) > now)
+                        .is_some_and(|e| e > (now - chrono::TimeDelta::hours(1)).into())
             });
             if is_extendable {
                 let from_now = obj
@@ -1299,10 +1300,10 @@ async fn extensions_create_action(
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(0);
                 if from_now > 0 {
-                    end_at = Some(now + chrono::TimeDelta::minutes(from_now.min(1440)));
+                    end_at = Some((now + chrono::TimeDelta::minutes(from_now.min(1440))).into());
                 } else if from_end > 0 {
                     if let Some(cur_end) = end_at {
-                        end_at = Some(cur_end + chrono::TimeDelta::minutes(from_end.min(1440)));
+                        end_at = Some(cur_end.with_clock(cur_end.representative + chrono::TimeDelta::minutes(from_end.min(1440))));
                     }
                 }
             }
@@ -1835,7 +1836,7 @@ async fn flag_action(
     }
     if qs
         .end_at
-        .is_some_and(|e| e < now - chrono::TimeDelta::minutes(5))
+        .is_some_and(|e| e < (now - chrono::TimeDelta::minutes(5)).into())
     {
         return Ok(reject_json(
             &call,
@@ -2210,7 +2211,7 @@ async fn submission_questions_answer_action(
     }
     if qs
         .end_at
-        .is_some_and(|e| e < now - chrono::TimeDelta::minutes(5))
+        .is_some_and(|e| e < (now - chrono::TimeDelta::minutes(5)).into())
     {
         return Ok(reject_json(
             &call,

@@ -580,9 +580,10 @@ pub fn grading_period_is_closed(gp: &GradingPeriodRow, now: NaiveDateTime) -> bo
     now > close
 }
 
-pub fn grading_period_in_date_range(gp: &GradingPeriodRow, date: NaiveDateTime) -> bool {
-    let d = trunc_seconds(date);
-    trunc_seconds(gp.start_date) < d && d <= trunc_seconds(gp.end_date)
+pub fn grading_period_in_date_range(gp: &GradingPeriodRow, date: impl Into<WideTime>) -> bool {
+    let date = date.into();
+    let d = date.with_clock(trunc_seconds(date.representative));
+    WideTime::from(trunc_seconds(gp.start_date)) < d && d <= trunc_seconds(gp.end_date).into()
 }
 
 /// Exact port of `GradingPeriodHelper.date_in_closed_grading_period?(date, periods)`.
@@ -599,9 +600,10 @@ pub fn date_in_closed_grading_period(
             .iter()
             .max_by_key(|p| p.end_date)
             .is_some_and(|p| grading_period_is_closed(p, now)),
-        Some(d) => d.into().naive().is_some_and(|d| periods
-            .iter()
-            .any(|p| grading_period_in_date_range(p, d) && grading_period_is_closed(p, now))),
+        Some(d) => {
+            let d = d.into();
+            periods.iter().any(|p| grading_period_in_date_range(p, d) && grading_period_is_closed(p, now))
+        }
     }
 }
 
@@ -722,7 +724,7 @@ pub async fn quiz_submission_grants_right(
                 let overdue_strict = if qs.is_untaken() {
                     if let Some(end_at) = qs.end_at {
                         let threshold = now - chrono::TimeDelta::minutes(1);
-                        if end_at < threshold {
+                        if end_at < threshold.into() {
                             !timer_autosubmit_disabled
                         } else {
                             false
@@ -1726,21 +1728,28 @@ pub fn yaml_opt_str(v: Option<&YamlValue>) -> Option<String> {
 }
 
 pub fn yaml_opt_dt(v: Option<&YamlValue>) -> Option<NaiveDateTime> {
+    yaml_wide_dt(v)?.naive()
+}
+
+pub fn yaml_wide_dt(v: Option<&YamlValue>) -> Option<WideTime> {
     match v? {
         // (to UTC, keeping the fraction: `created_at > started_at` compares microseconds)
         YamlValue::Time(t) | YamlValue::DateTime(t) => chrono::NaiveDate::from_ymd_opt(
-            t.year,
+            WideTime::clock_year(t.year.into()),
             t.month as u32,
             t.day as u32,
         )
         .and_then(|d| d.and_hms_nano_opt(t.hour as u32, t.min as u32, t.sec as u32, t.nsec))
-        .map(|dt| if t.utc { dt } else { dt - chrono::TimeDelta::seconds(i64::from(t.utc_offset)) }),
+        .map(|dt| {
+            let instant = WideTime { year: t.year.into(), representative: dt };
+            if t.utc { instant } else { instant.with_clock(dt - chrono::TimeDelta::seconds(i64::from(t.utc_offset))) }
+        }),
         // a `TimeWithZone` dumps its UTC time as `utc`
         YamlValue::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => ivars
             .iter()
             .find(|(k, _)| matches!(k, YamlValue::Str(s) if s == "utc"))
-            .and_then(|(_, t)| yaml_opt_dt(Some(t))),
-        YamlValue::Str(s) => parse_iso8601_utc(s),
+            .and_then(|(_, t)| yaml_wide_dt(Some(t))),
+        YamlValue::Str(s) => crate::time_parse::db_cast(s).ok().flatten(),
         _ => None,
     }
 }
@@ -1796,7 +1805,7 @@ pub fn parse_version_quiz_submission(
     qs.quiz_points_possible = yaml_opt_f64(y.get("quiz_points_possible")).or(qs.quiz_points_possible);
     qs.score_before_regrade = yaml_opt_f64(y.get("score_before_regrade"));
     qs.started_at = yaml_opt_dt(y.get("started_at"));
-    qs.end_at = yaml_opt_dt(y.get("end_at"));
+    qs.end_at = yaml_wide_dt(y.get("end_at"));
     qs.finished_at = yaml_opt_dt(y.get("finished_at"));
     if let Some(ws) = yaml_opt_str(y.get("workflow_state")) {
         qs.workflow_state = ws;

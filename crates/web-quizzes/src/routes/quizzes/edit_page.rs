@@ -1320,11 +1320,11 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     };
     let show_ca_at = q
         .show_correct_answers_at
-        .map(|t| format!(" value=\"{}\"", t.format("%Y-%m-%dT%H:%M:%SZ")))
+        .map(|t| format!(" value=\"{}\"", t.utc_iso()))
         .unwrap_or_default();
     let hide_ca_at = q
         .hide_correct_answers_at
-        .map(|t| format!(" value=\"{}\"", t.format("%Y-%m-%dT%H:%M:%SZ")))
+        .map(|t| format!(" value=\"{}\"", t.utc_iso()))
         .unwrap_or_default();
     let _ = write!(
         out,

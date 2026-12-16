@@ -727,13 +727,23 @@ pub fn compute_submission_end_at(
     eff_lock_at: Option<WideTime>,
     in_paced: bool,
     now: NaiveDateTime,
-) -> Option<NaiveDateTime> {
-    let mut end_at = quiz
-        .time_limit
+) -> Option<WideTime> {
+    submission_deadline(quiz.time_limit, extra_time, manually_unlocked, eff_lock_at, in_paced, now)
+}
+
+fn submission_deadline(
+    limit: Option<i32>,
+    extra_time: i32,
+    manually_unlocked: bool,
+    eff_lock_at: Option<WideTime>,
+    in_paced: bool,
+    now: NaiveDateTime,
+) -> Option<WideTime> {
+    let mut end_at = limit
         .filter(|&tl| tl > 0)
-        .map(|tl| now + TimeDelta::minutes(i64::from(tl) + i64::from(extra_time)));
+        .map(|tl| WideTime::from(now + TimeDelta::minutes(i64::from(tl) + i64::from(extra_time))));
     if !manually_unlocked && !in_paced {
-        if let Some(lock) = eff_lock_at.and_then(WideTime::naive) {
+        if let Some(lock) = eff_lock_at {
             end_at = Some(match end_at {
                 Some(e) => e.min(lock),
                 None => lock,
@@ -1378,7 +1388,7 @@ async fn quizzes_take_get_inner(
     // `flash.now[:notice]` when `less_than_allotted_time?`
     let short_time_notice = matches!(
         (quiz.time_limit, sub.started_at, sub.end_at),
-        (Some(tl), Some(started), Some(end)) if end - started < TimeDelta::minutes(i64::from(tl))
+        (Some(tl), Some(started), Some(end)) if end < (started + TimeDelta::minutes(i64::from(tl))).into()
     );
 
     ctx.configure_dates(&shell)?;
@@ -1889,7 +1899,7 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
     let time_left = a
         .sub
         .end_at
-        .map(|e| (e - a.now).num_seconds().to_string())
+        .map(|e| e.seconds_since(a.now.into()).to_string())
         .unwrap_or_default();
     let tl_str = a
         .quiz
@@ -2640,4 +2650,18 @@ pub(super) async fn start_preview_attempt(
     )
     .await?;
     Ok(qs_id)
+}
+
+#[test]
+fn submission_deadline_preserves_the_earliest_lock() {
+    let now = NaiveDateTime::default();
+    for raw in ["294275-12-31 23:59:59.123456", "0002-01-01 00:00:00 BC", "1582-10-04 00:00:00"] {
+        let lock = WideTime::from_pg_text(raw).unwrap();
+        let deadline = |limit, manual, paced| submission_deadline(limit, 5, manual, Some(lock), paced, now);
+        assert_eq!(deadline(None, false, false), Some(lock));
+        let timer = WideTime::from(now + TimeDelta::minutes(15));
+        assert_eq!(deadline(Some(10), false, false), Some(timer.min(lock)));
+        assert_eq!(deadline(Some(10), true, false), Some(timer));
+        assert_eq!(deadline(None, false, true), None);
+    }
 }

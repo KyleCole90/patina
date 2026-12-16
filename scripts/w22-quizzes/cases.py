@@ -549,3 +549,47 @@ def reports(s):
 
 
 SETS["reports"] = reports
+
+
+def deadlines(s):
+    q = s["wide"]
+    path = f"/courses/{s['tk']}/quizzes/{q}"
+    rows = f"SELECT end_at FROM quiz_submissions WHERE quiz_id = {q} ORDER BY id"
+    cases = []
+    for who in ("s", "o", None):
+        cases.append(Case(f"wide deadline {who}", "/api/v1" + path + "/submissions",
+                          who=who, method="POST", json_body={}, write=True, rows=rows))
+        cases.append(Case(f"wide take {who}", path + "/take", who=who, method="POST",
+                          accept=HTML, form={}, write=True, rows=rows))
+    cases.append(Case("moderate explicit JSON", path + "/moderate.json?last_updated_at=294275-01-01",
+                      who="t", accept=HTML))
+    for date in ("294275-01-01", "-0001-01-01", "1582-10-04"):
+        cases.append(Case(f"moderate cutoff {date}", path + "/moderate?last_updated_at=" + date, who="t"))
+    return cases
+
+
+SETS["deadlines"] = deadlines
+
+
+def wide_notes(s):
+    rows = "SELECT id, todo_date FROM planner_notes ORDER BY id"
+    return [Case(f"planner date {raw} {who}", "/api/v1/planner_notes", who=who,
+                 method="POST", json_body={"title": "Dates", "todo_date": raw}, write=True, rows=rows)
+            for raw, who in [("294275-12-31T23:59:59.123456Z", "s"), ("-0001-01-01", "s"),
+                             ("1582-10-04", "s"), ("invalid", "s"), ("294275-01-01", None)]]
+
+
+SETS["wide_notes"] = wide_notes
+
+
+def answer_dates(s):
+    path = f"/api/v1/courses/{s['tk']}/quizzes/{s['wide']}"
+    rows = f"SELECT show_correct_answers_at, hide_correct_answers_at FROM quizzes WHERE id = {s['wide']}"
+    return [Case(f"answer dates {who}", path, who=who, method="PUT", write=True, rows=rows,
+                 json_body={"quiz": {"show_correct_answers": True, "show_correct_answers_at": "-0001-01-01",
+                                     "hide_correct_answers_at": "294275-12-31T23:59:59Z"}})
+            for who in ("t", "o", None)]
+
+
+SETS["answer_dates"] = answer_dates
+SETS["wide_dates"] = lambda s: deadlines(s) + wide_notes(s) + answer_dates(s)

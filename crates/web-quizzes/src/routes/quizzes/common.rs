@@ -430,9 +430,9 @@ pub(super) async fn submission_needs_grading_full(
         now
     };
     let check_time = if strict {
-        end_at < threshold || end_at < now
+        end_at < threshold.into() || end_at < now.into()
     } else {
-        end_at < now
+        end_at < now.into()
     };
     if !check_time {
         return Ok(false);
@@ -552,7 +552,7 @@ pub fn serialize_quiz_submission_json(
     };
 
     let overdue_and_needs = if qs.is_untaken() {
-        qs.end_at.is_some_and(|e| e < now) && !timer_autosubmit_disabled
+        qs.end_at.is_some_and(|e| e < now.into()) && !timer_autosubmit_disabled
     } else {
         false
     };

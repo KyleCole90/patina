@@ -31,6 +31,7 @@ use super::{
     resolve_course_image, ruby_array, unauthorized, value_to_bool,
 };
 use crate::AppState;
+use crate::time_parse::WideTime;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::calendar::assignments_cal::{CwCalPerm, encryption_key, jwt_encryption_key};
@@ -86,7 +87,7 @@ fn linked_object_api_type(class_name: &str) -> Option<(&'static str, &'static st
 fn planner_note_json(note: &PlannerNoteRow, origin: &str, req_id: Option<&str>) -> Result<Value, Fallback> {
     let mut m = Map::new();
     m.insert("id".into(), json!(note.id));
-    m.insert("todo_date".into(), opt_time(note.todo_date));
+    m.insert("todo_date".into(), json!(note.todo_date.map(WideTime::utc_iso)));
     m.insert("title".into(), json!(note.title));
     m.insert("details".into(), json!(note.details));
     m.insert("user_id".into(), json!(note.user_id));
@@ -263,9 +264,12 @@ pub async fn user_items_index(
     .await
 }
 
-pub(super) fn encode_planner_bookmark(label: &str, dt: Option<NaiveDateTime>, id: i64) -> String {
+pub(super) fn encode_planner_bookmark(label: &str, dt: Option<WideTime>, id: i64) -> String {
     let dt_val = match dt {
-        Some(d) => Value::String(fmt_bookmark_dt(d)),
+        Some(d) => Value::String(format!(
+            "{}{:04}-{}", if d.year < 0 { "-" } else { "" }, d.year.unsigned_abs(),
+            d.representative.format("%m-%d %H:%M:%S%.6f")
+        )),
         None => Value::Null,
     };
     let json_str = serde_json::to_string(&json!([label, [dt_val, id]])).unwrap();
@@ -280,30 +284,33 @@ fn planner_page<T>(
     base: &str,
     entries: &mut Vec<T>,
     labels: &[&str],
-    meta: impl Fn(&T) -> (&'static str, usize, Option<NaiveDateTime>, i64),
+    meta: impl Fn(&T) -> (&'static str, usize, Option<WideTime>, i64),
     current: Option<&PlannerBookmark>,
     descending: bool,
     per_page: usize,
 ) -> String {
+    let compare = |a: Option<WideTime>, aid: i64, b: Option<WideTime>, bid: i64| {
+        let order = a.cmp(&b).then_with(|| aid.cmp(&bid));
+        if descending { order.reverse() } else { order }
+    };
     if let Some(cursor) = current
         && let Some((dt, id)) = &cursor.leaf
-        && dt.as_deref().is_none_or(|value| {
+        && let Some(date) = dt.as_deref().map_or(Some(None), |value| {
             crate::time_parse::zone_parse(&CalTz::utc(), value, call.ctx.clock.now_naive())
-                .is_ok_and(|t| t.is_some())
+                .ok().flatten().map(Some)
         })
     {
         let start = labels.iter().position(|&l| l == cursor.label);
         entries.retain(|e| {
             let (_, index, time, key) = meta(e);
-            let ord = cmp_leaf(time.map(fmt_bookmark_dt).as_deref(), key, dt.as_deref(), *id, descending);
+            let ord = compare(time, key, date, *id);
             ord.is_gt() || (ord.is_eq() && start.is_some_and(|i| index > i))
         });
     }
     entries.sort_by(|a, b| {
         let (_, ai, adt, aid) = meta(a);
         let (_, bi, bdt, bid) = meta(b);
-        cmp_leaf(adt.map(fmt_bookmark_dt).as_deref(), aid, bdt.map(fmt_bookmark_dt).as_deref(), bid, descending)
-            .then_with(|| ai.cmp(&bi))
+        compare(adt, aid, bdt, bid).then_with(|| ai.cmp(&bi))
     });
     let has_more = entries.len() > per_page;
     entries.truncate(per_page);
@@ -1078,8 +1085,8 @@ async fn planner_items_action(
         PeerReview(db::PlannerPeerReviewRow),
     }
 
-    let entry_meta = |e: &Entry| -> (&'static str, usize, Option<NaiveDateTime>, i64) {
-        if is_new_activity {
+    let entry_meta = |e: &Entry| -> (&'static str, usize, Option<WideTime>, i64) {
+        let (label, index, date, id) = if is_new_activity {
             match e {
                 Entry::Disc(d) => (
                     "unread_discussion_topics",
@@ -1129,7 +1136,7 @@ async fn planner_items_action(
                     q.user_due_date.or(q.due_at).or(q.created_at),
                     q.id,
                 ),
-                Entry::Note(n) => ("planner_notes", 2, n.todo_date.or(Some(n.created_at)), n.id),
+                Entry::Note(n) => return ("planner_notes", 2, n.todo_date.or(Some(n.created_at.into())), n.id),
                 Entry::Page(p) => ("pages", 3, p.todo_date.or(Some(p.created_at)), p.id),
                 Entry::Disc(d) => (
                     "ungraded_discussions",
@@ -1162,7 +1169,8 @@ async fn planner_items_action(
                     sa.id,
                 ),
             }
-        }
+        };
+        (label, index, date.map(WideTime::from), id)
     };
 
     let labels: &[&str] = if is_new_activity {
@@ -1687,13 +1695,13 @@ async fn planner_items_action(
                 item.insert("plannable_type".into(), json!("planner_note"));
                 item.insert("new_activity".into(), json!(false));
                 item.insert("submissions".into(), json!(false));
-                item.insert("plannable_date".into(), opt_time(n.todo_date.or(Some(n.created_at))));
+                item.insert("plannable_date".into(), json!(n.todo_date.unwrap_or_else(|| n.created_at.into()).utc_iso()));
 
                 let mut plannable = Map::new();
                 plannable.insert("id".into(), json!(n.id));
                 plannable.insert("title".into(), json!(n.title));
                 plannable.insert("course_id".into(), json!(n.course_id));
-                plannable.insert("todo_date".into(), opt_time(n.todo_date));
+                plannable.insert("todo_date".into(), json!(n.todo_date.map(WideTime::utc_iso)));
                 plannable.insert("details".into(), json!(n.details));
                 plannable.insert("created_at".into(), json!(fmt_time(n.created_at)));
                 plannable.insert("updated_at".into(), json!(fmt_time(n.updated_at)));
@@ -2371,7 +2379,7 @@ async fn planner_all_ungraded_action(
         };
         let unpub = if kind == "Course" { unpub_courses.contains(&cid) } else { unpub_groups.contains(&cid) };
         let index = usize::from(disc) * (1 + usize::from(split)) + usize::from(unpub && split);
-        (labels[index], index, dt, id)
+        (labels[index], index, dt.map(WideTime::from), id)
     };
     let link = planner_page(call, base, &mut entries, labels, meta, current, descending, per_page);
     if entries.is_empty() {
@@ -2946,7 +2954,7 @@ fn planner_note_blank_errors(
     call: &Call,
     linked_type: Option<&str>,
     title: &str,
-    todo_date: Option<NaiveDateTime>,
+    todo_date: Option<WideTime>,
 ) -> Option<Response> {
     let mut errors = Map::new();
     // `belongs_to :linked_object, polymorphic: [...]`'s inclusion check
@@ -3109,10 +3117,10 @@ async fn notes_create_action(call: Call) -> Outcome {
     let todo_raw = param_opt_str(&call, "todo_date");
     // ActiveRecord casts via ISO/planner formats first, then `Time.zone.parse`; unparseable casts to nil.
     let todo_date = match parse_planner_date_in_tz("todo_date", todo_raw.as_deref(), None, false, &tz) {
-        Ok(d) => d,
+        Ok(d) => d.map(WideTime::from),
         Err(_) => todo_raw
             .as_deref()
-            .and_then(|s| crate::time_parse::chrono_zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
+            .and_then(|s| crate::time_parse::wide_ar_cast(&tz, s, call.ctx.clock.now_naive())),
     };
     if let Some(res) = planner_note_blank_errors(&call, None, &title, todo_date) {
         return Ok(res);
@@ -3222,10 +3230,10 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
     let todo_date = if has_param(&call, "todo_date") {
         let raw = param_opt_str(&call, "todo_date");
         match parse_planner_date_in_tz("todo_date", raw.as_deref(), None, false, &tz) {
-            Ok(d) => d,
+            Ok(d) => d.map(WideTime::from),
             Err(_) => raw
                 .as_deref()
-                .and_then(|s| crate::time_parse::chrono_zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
+                .and_then(|s| crate::time_parse::wide_ar_cast(&tz, s, call.ctx.clock.now_naive())),
         }
     } else {
         note.todo_date

@@ -45,7 +45,7 @@ pub(super) fn wants_json(accept: Option<&str>, is_xhr: bool) -> bool {
     is_xhr
 }
 
-fn add_web_no_store(mut resp: Response, is_xhr: bool) -> Response {
+pub(super) fn add_web_no_store(mut resp: Response, is_xhr: bool) -> Response {
     if !is_xhr && resp.status().is_success() {
         resp.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
@@ -502,7 +502,7 @@ pub(super) fn serialize_qs_extension_json(
         && quiz.time_limit.is_some()
         && sub
             .end_at
-            .is_some_and(|e| e + TimeDelta::hours(1) > now);
+            .is_some_and(|e| e > (now - TimeDelta::hours(1)).into());
     let allowed = quiz.allowed_attempts.unwrap_or(1);
     let attempts_left = if allowed < 0 {
         -1
@@ -657,7 +657,7 @@ async fn classic_quizzes_create_action(
     };
     let unlock_at = qhash
         .get("unlock_at")
-        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive));
     let show_correct_answers_at = qhash
         .get("show_correct_answers_at")
         .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
@@ -1660,7 +1660,7 @@ async fn classic_quizzes_update_action(
     let suppress = crate::page::env_helpers::account_inherited_bool(&chain, "suppress_assignments", false)
         .then(|| call.params.get("suppress_assignment") == Some("1"));
     let new_unlock_at = match qhash.get("unlock_at") {
-        Some(p) => parse_quiz_datetime_in(p, &zone, now),
+        Some(p) => parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive),
         None => quiz.unlock_at,
     };
     let new_lock_at = if param_str_opt(qhash, "do_lock_at").as_deref() == Some("false") {
@@ -2338,7 +2338,7 @@ async fn classic_extensions_create_action(
         && quiz.time_limit.is_some()
         && sub
             .end_at
-            .is_some_and(|e| e + TimeDelta::hours(1) > now);
+            .is_some_and(|e| e > (now - TimeDelta::hours(1)).into());
     let mut end_at = sub.end_at;
     if extendable {
         let ext_now = call
@@ -2352,10 +2352,10 @@ async fn classic_extensions_create_action(
             .and_then(|s| s.trim().parse::<i64>().ok())
             .unwrap_or(0);
         if ext_now > 0 {
-            end_at = Some(now + TimeDelta::minutes(ext_now));
+            end_at = Some((now + TimeDelta::minutes(ext_now)).into());
         } else if ext_end > 0 {
             if let Some(e) = end_at {
-                end_at = Some(e + TimeDelta::minutes(ext_end));
+                end_at = Some(e.with_clock(e.representative + TimeDelta::minutes(ext_end)));
             }
         }
     }

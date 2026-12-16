@@ -461,7 +461,7 @@ async fn complete(
     let overdue = matches!(mode, Completion::Web { .. })
         && qs.end_at.is_some_and(|e| {
             let cutoff = now - chrono::TimeDelta::minutes(5);
-            e < cutoff && !quiz.disable_timer_autosubmission
+            e < cutoff.into() && !quiz.disable_timer_autosubmission
         });
     let (snap, params_hash, event) = match mode {
         Completion::Outstanding | Completion::OutstandingCompleted => (None, stored, None),
@@ -500,14 +500,14 @@ async fn complete(
     // `finished_at_fallback`: `[end_at, now].min`)
     let finished_at = match mode {
         Completion::Outstanding | Completion::OutstandingCompleted => {
-            qs.finished_at.unwrap_or_else(|| qs.end_at.map_or(now, |e| e.min(now)))
+            qs.finished_at.unwrap_or_else(|| qs.end_at.and_then(|e| e.min(now.into()).naive()).unwrap_or(now))
         }
         _ => qs.finished_at.unwrap_or(now),
     };
     // `[end_at, now].min` keeps `end_at` on a tie
     let finished_is_end_at = matches!(mode, Completion::Outstanding | Completion::OutstandingCompleted)
         && qs.finished_at.is_none()
-        && qs.end_at.is_some_and(|e| e <= now);
+        && qs.end_at.is_some_and(|e| e <= now.into());
 
     if for_assignment {
         // under a collector: the save below runs the module actions it owes
@@ -921,7 +921,11 @@ fn version_yaml(
         (s("kept_score"), f(row.kept_score)),
         (s("quiz_data"), quiz_data),
         (s("started_at"), t(row.started_at)),
-        (s("end_at"), t(row.end_at)),
+        (s("end_at"), opt(row.end_at, |end| {
+            let mut time = canvas_jobs::ruby::naive_utc_to_yaml_time(end.representative);
+            time.year = end.year as i32;
+            Yaml::Time(time)
+        })),
         (s("finished_at"), t(row.finished_at)),
         (s("attempt"), i32_(row.attempt)),
         (s("workflow_state"), Yaml::Str(row.workflow_state.clone())),

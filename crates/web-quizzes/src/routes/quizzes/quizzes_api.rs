@@ -161,7 +161,7 @@ pub(super) fn parse_quiz_datetime_in(
     p: &Param,
     zone: &crate::routes::calendar::tz::CalTz,
     now: chrono::NaiveDateTime,
-) -> Option<chrono::NaiveDateTime> {
+) -> Option<WideTime> {
     match p {
         Param::Null => None,
         _ => {
@@ -169,7 +169,7 @@ pub(super) fn parse_quiz_datetime_in(
             if s.is_empty() {
                 None
             } else {
-                crate::time_parse::ar_cast(zone, s, now)
+                crate::time_parse::wide_ar_cast(zone, s, now)
             }
         }
     }
@@ -535,7 +535,7 @@ async fn create_action(
     }
     let unlock_at = obj
         .get("unlock_at")
-        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive));
 
     // Determine quiz_type (blank/null -> "assignment")
     let raw_quiz_type_opt = obj.get("quiz_type").and_then(|p| match p {
@@ -1382,7 +1382,7 @@ async fn update_action(
         quiz.lock_at = fancy_midnight_in(&zone, quiz.lock_at);
     }
     if let Some(p) = obj.get("unlock_at") {
-        quiz.unlock_at = parse_quiz_datetime_in(p, &zone, now);
+        quiz.unlock_at = parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive);
     }
     // `Quiz#locked=`
     if let Some(p) = obj.get("locked") {
@@ -1793,8 +1793,27 @@ async fn update_action(
         assignment_change.refresh_students(&call, &course, now).await.map_err(Fallback::after_write)?;
         let changed_title = (orig_quiz.title != quiz.title).then_some(quiz.title.as_deref()).flatten();
         assignment_change.update_assignment(&call, &course, quiz.id, changed_title, now).await.map_err(Fallback::after_write)?;
+        // ActiveRecord materializes the assigned attributes first, then
+        // the fields read by Quiz validations. SimplyVersioned preserves
+        // that order, including which timestamp declares the zone anchor.
+        let mut leading: Vec<&str> = assignment_change.version_order().to_vec();
+        if leading.is_empty() && quiz.assignment_id.is_none()
+            && (obj.contains_key("show_correct_answers_at") || obj.contains_key("hide_correct_answers_at"))
+        {
+            leading.push("context_id");
+            let mut assigned: Vec<_> = obj.keys().map(String::as_str).collect();
+            assigned.sort_unstable();
+            leading.extend(assigned);
+            leading.extend([
+                "workflow_state", "points_possible", "quiz_type", "ip_filter", "time_limit",
+                "hide_results", "show_correct_answers_at", "hide_correct_answers_at", "context_type",
+                "title", "description", "cant_go_back", "show_correct_answers_last_attempt",
+                "assignment_id", "require_lockdown_browser_for_results", "question_count",
+                "due_at", "lock_at", "unlock_at",
+            ]);
+        }
         canvas_db::quiz_versions::after_save_in_zone(
-            pool, Some(&before), quiz.id, now, assignment_change.version_order(),
+            pool, Some(&before), quiz.id, now, &leading,
             |attrs| version_dates(attrs, &zone, quiz.due_at, quiz.lock_at),
         ).await?;
         canvas_db::assignments_store::touch_course(pool, course.id, now).await?;

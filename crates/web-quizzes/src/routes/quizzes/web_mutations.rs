@@ -330,7 +330,7 @@ async fn backup_or_record_action(
     .await?;
     let overdue = qs
         .end_at
-        .is_some_and(|e| e < now - chrono::TimeDelta::minutes(5));
+        .is_some_and(|e| e < (now - chrono::TimeDelta::minutes(5)).into());
     let allowed = previewing
         || (qs.temporary_user_code.is_some() && qs.temporary_user_code == temp_code)
         || can_update;

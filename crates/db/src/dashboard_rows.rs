@@ -757,7 +757,7 @@ pub async fn group_category_roles(pool: &PgPool, cat_ids: &[i64]) -> Result<Vec<
 #[derive(Clone, Debug, FromRow)]
 pub struct PlannerNoteRow {
     pub id: i64,
-    pub todo_date: Option<NaiveDateTime>,
+    pub todo_date: Option<crate::civil_date::WideTime>,
     pub title: Option<String>,
     pub details: Option<String>,
     pub user_id: i64,
@@ -867,7 +867,7 @@ pub async fn create_planner_note(
     title: &str,
     details: Option<&str>,
     course_id: Option<i64>,
-    todo_date: NaiveDateTime,
+    todo_date: crate::civil_date::WideTime,
     linked_object_type: Option<&str>,
     linked_object_id: Option<i64>,
     now: NaiveDateTime,
@@ -898,7 +898,7 @@ pub async fn update_planner_note(
     title: &str,
     details: Option<&str>,
     course_id: Option<i64>,
-    todo_date: NaiveDateTime,
+    todo_date: crate::civil_date::WideTime,
     now: NaiveDateTime,
 ) -> Result<PlannerNoteRow, sqlx::Error> {
     sqlx::query_as(

@@ -263,26 +263,18 @@ pub async fn quizzes_moderate(
     Path((course_id, quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let accept = req
-        .headers()
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_json = accept.contains("application/json")
-        || accept.contains("+json")
-        || (!accept.contains("text/html")
-            && req
-                .headers()
-                .get("x-requested-with")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest")));
+    use crate::api::format::{Format, negotiate};
+    let format = if req.uri().path().ends_with(".json") { Format::Other("json") } else { Format::None };
+    let is_json = negotiate(req.headers(), format, &["html", "json"]) == Some("json");
     if is_json {
         let lang = accept_language(&req);
-        api::serve(app, req, move |call| {
+        let is_xhr = req.headers().get("x-requested-with")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+        let resp = api::serve(app, req, move |call| {
             quizzes_moderate_json_action(call, course_id, quiz_id, lang)
-        })
-        .await
+        }).await;
+        super::classic_writes::add_web_no_store(resp, is_xhr)
     } else {
         let headers = req.headers().clone();
         crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
@@ -353,23 +345,19 @@ async fn quizzes_moderate_json_action(
     {
         Some(raw) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
-            crate::time_parse::ar_cast(&zone, raw, now)
+            crate::time_parse::wide_ar_cast(&zone, raw, now)
         }
         None => None,
     };
-    let page_num = call
-        .params
-        .get("page")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let offset = (page_num - 1) * 50;
-    let total_students = students.len();
-    let total_pages = total_students.max(1).div_ceil(50);
-    let uids: Vec<i64> = students.into_iter().skip(offset).take(50).collect();
-    let mut subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
+    let Some(mut page) = api::Page::from_params(&call.params, students.len()) else {
+        return Ok(call.error(api::paginate::invalid_page()));
+    };
+    if call.params.get("per_page").is_none() {
+        page.per_page = 50;
+    }
+    let mut subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, page.slice(&students)).await?;
     if let Some(cutoff) = last_updated_at {
-        subs.retain(|s| s.updated_at > cutoff);
+        subs.retain(|s| crate::time_parse::WideTime::from(s.updated_at) > cutoff);
     }
     let mut out = Vec::with_capacity(subs.len());
     for sub in &subs {
@@ -381,17 +369,9 @@ async fn quizzes_moderate_json_action(
         out.push(obj);
     }
     let base_url = format!("{}/courses/{}/quizzes/{}/moderate", call.origin, course.id, quiz.id);
-    let mut links = vec![format!("<{base_url}?page={page_num}&per_page=50>; rel=\"current\"")];
-    if page_num < total_pages {
-        links.push(format!("<{base_url}?page={}&per_page=50>; rel=\"next\"", page_num + 1));
-    }
-    if page_num > 1 {
-        links.push(format!("<{base_url}?page={}&per_page=50>; rel=\"prev\"", page_num - 1));
-    }
-    links.push(format!("<{base_url}?page=1&per_page=50>; rel=\"first\""));
-    links.push(format!("<{base_url}?page={total_pages}&per_page=50>; rel=\"last\""));
+    let links = page.link_header(&base_url, &call.params);
     let mut resp = call.json(Value::Array(out));
-    if let Ok(hv) = axum::http::HeaderValue::from_str(&links.join(",")) {
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&links) {
         resp.headers_mut().insert(axum::http::header::LINK, hv);
     }
     Ok(resp)
@@ -487,8 +467,8 @@ async fn quizzes_moderate_html_inner(
         .filter(|s| !s.is_empty())
     {
         let zone = crate::time_parse::request_zone(&req.ctx).await?;
-        if let Some(cutoff) = crate::time_parse::ar_cast(&zone, raw, now) {
-            subs.retain(|s| s.updated_at > cutoff);
+        if let Some(cutoff) = crate::time_parse::wide_ar_cast(&zone, raw, now) {
+            subs.retain(|s| crate::time_parse::WideTime::from(s.updated_at) > cutoff);
         }
     }
     let subs_by_uid: HashMap<i64, &qdb::QuizSubmissionRow> =
@@ -559,7 +539,7 @@ async fn quizzes_moderate_html_inner(
             s.workflow_state == "untaken"
                 && quiz.time_limit.is_some()
                 && s.end_at
-                    .is_some_and(|e| e + chrono::TimeDelta::hours(1) > now)
+                    .is_some_and(|e| e > (now - chrono::TimeDelta::hours(1)).into())
         });
         let in_prog = sub.is_some_and(|s| s.workflow_state == "untaken");
         let man_unl = sub.is_some_and(|s| s.manually_unlocked.unwrap_or(false));
@@ -569,7 +549,7 @@ async fn quizzes_moderate_html_inner(
             .unwrap_or_default();
         let end_attr = sub
             .and_then(|s| s.end_at)
-            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .map(|t| t.utc_iso())
             .unwrap_or_default();
         let extra_time = sub.and_then(|s| s.extra_time).unwrap_or(0);
         let extra_time_hide = if extra_time == 0 { "display: none;" } else { "" };
@@ -606,7 +586,7 @@ async fn quizzes_moderate_html_inner(
                         _ => format!("about {} hours", (mins + 30) / 60),
                     };
                     format!("finished in {w}")
-                } else if s.end_at.is_some_and(|e| e <= now) {
+                } else if s.end_at.is_some_and(|e| e <= now.into()) {
                     "--".to_string()
                 } else {
                     "in progress".to_string()

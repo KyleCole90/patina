@@ -98,6 +98,8 @@ tq.quiz_questions.create!(position: 4, saving_user: t, question_data: {
 tq.quiz_questions.create!(position: 5, saving_user: t, question_data: mc)
 tq.generate_quiz_data
 tq.publish!
+wide = mkq.(tk, "Wide deadline", quiz_type: "practice_quiz")
+wide.update_column(:lock_at, Time.utc(294275, 12, 31, 23, 59, 59, 123456))
 
 # polls and AI experiences ids
 poll = Polling::Poll.create!(user: t, question: "w22q?")
@@ -109,4 +111,4 @@ puts({ root: root.id, t_p: tp.id, s_p: sp.id, o_p: op.id,
        ams: ams.id, amsq: amsq.id,
        er: er.id, erq: erq.id, erq2: erq2.id, erp: erp.id,
        d: d.id, dprac: dprac.id, dgr: dgr.id, dsub: dsub.id, dcr: dcr.id, dlti: dlti.id,
-       poll: poll.id, ai: ai.id, ai_sis: ai.sis_source_id, g: g.id, gq: gq.id, gs: gs.id, gs_tok: gs.validation_token, gs_att: gs.attempt, tk: tk.id, tq: tq.id }.to_json)
+       poll: poll.id, ai: ai.id, ai_sis: ai.sis_source_id, g: g.id, gq: gq.id, gs: gs.id, gs_tok: gs.validation_token, gs_att: gs.attempt, tk: tk.id, tq: tq.id, wide: wide.id }.to_json)

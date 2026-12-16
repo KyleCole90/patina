@@ -274,10 +274,14 @@ pub async fn param_try_parse(ctx: &crate::ctx::Ctx, raw: Option<&str>) -> Result
 
 /// A time-zone-aware datetime attribute assigned a string: `Time.zone.parse`,
 /// nil on ArgumentError, truncated to the column's microseconds.
+pub fn wide_ar_cast(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Option<WideTime> {
+    let t = zone_parse(zone, s, now_utc).ok()??;
+    let nanos = t.representative.nanosecond() / 1000 * 1000;
+    Some(t.with_clock(t.representative.with_nanosecond(nanos)?))
+}
+
 pub fn ar_cast(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Option<NaiveDateTime> {
-    let t = chrono_zone_parse(zone, s, now_utc).ok()??;
-    let micros = t.nanosecond() / 1000 * 1000;
-    t.with_nanosecond(micros)
+    wide_ar_cast(zone, s, now_utc)?.naive()
 }
 
 /// `ActiveRecord::Type::DateTime` casting a string outside an attribute (a
@@ -1379,6 +1383,17 @@ pub fn zone_iso8601(zone: &CalTz, s: &str) -> Option<NaiveDateTime> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attribute_cast_keeps_extended_years_and_truncates_at_microseconds() {
+        let now = NaiveDateTime::default();
+        for year in ["294275", "-0001", "1582"] {
+            let raw = format!("{year}-01-01T00:00:00.123456789Z");
+            let cast = wide_ar_cast(&CalTz::utc(), &raw, now).unwrap();
+            assert_eq!(cast.utc_iso(), format!("{year}-01-01T00:00:00Z"));
+            assert_eq!(cast.representative.nanosecond(), 123456000);
+        }
+        assert!(wide_ar_cast(&CalTz::utc(), "invalid", now).is_none());
+    }
     #[test]
     fn extended_year_offsets_roll_across_new_year() {
         let now = NaiveDateTime::default();

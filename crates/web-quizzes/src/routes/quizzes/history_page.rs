@@ -20,7 +20,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
 use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized};
-use super::show_page::redirect_with_flash;
+use super::show_page::{format_quiz_date, redirect_with_flash};
 use super::common::{
     decode_yaml_json, eval_quiz_rights, load_submitted_attempts, parse_id,
     quiz_submission_grants_right, quiz_visible_to_user, submission_needs_grading_full,
@@ -134,12 +134,12 @@ pub(super) fn show_correct_answers_for_user(
         return true;
     }
     if let Some(hide_at) = quiz.hide_correct_answers_at {
-        if now > hide_at {
+        if hide_at < now.into() {
             return false;
         }
     }
     if let Some(show_at) = quiz.show_correct_answers_at {
-        return now > show_at;
+        return show_at < now.into();
     }
     true
 }
@@ -166,32 +166,32 @@ fn render_correct_answer_protection(
         return "Correct answers are hidden.".to_string();
     }
     if let Some(hide_at) = quiz.hide_correct_answers_at {
-        if hide_at < now {
+        if hide_at < now.into() {
             return "Correct answers are no longer available.".to_string();
         }
     }
     match (quiz.show_correct_answers_at, quiz.hide_correct_answers_at) {
         (Some(show_at), Some(hide_at)) => {
-            if now > show_at {
+            if show_at < now.into() {
                 format!(
                     "Correct answers are available until {}.",
-                    datetime_string_local(hide_at, now)
+                    format_quiz_date(hide_at, now, datetime_string_local)
                 )
             } else {
                 format!(
                     "Correct answers will be available {} - {}.",
-                    datetime_string_local(show_at, now),
-                    datetime_string_local(hide_at, now)
+                    format_quiz_date(show_at, now, datetime_string_local),
+                    format_quiz_date(hide_at, now, datetime_string_local)
                 )
             }
         }
         (Some(show_at), None) => format!(
             "Correct answers will be available on {}.",
-            datetime_string_local(show_at, now)
+            format_quiz_date(show_at, now, datetime_string_local)
         ),
         (None, Some(hide_at)) => format!(
             "Correct answers are available until {}.",
-            datetime_string_local(hide_at, now)
+            format_quiz_date(hide_at, now, datetime_string_local)
         ),
         (None, None) => String::new(),
     }
@@ -208,8 +208,8 @@ fn right_side_duration_seconds(sub: &QuizSubmissionRow) -> i64 {
     let Some(s) = sub.started_at else {
         return 0;
     };
-    let end = sub.finished_at.or(sub.end_at).unwrap_or(s);
-    (end - s).num_seconds().max(0)
+    let end = sub.finished_at.map(Into::into).or(sub.end_at).unwrap_or_else(|| s.into());
+    end.seconds_since(s.into()).max(0)
 }
 
 fn render_number_f64(v: f64) -> String {

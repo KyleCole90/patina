@@ -428,6 +428,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(extra_pages::quizzes_moderate)),
         )
         .route(
+            "/courses/{course_id}/quizzes/{id}/moderate.json",
+            ported(get(extra_pages::quizzes_moderate)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/{id}/take",
             ported(get(take_page::quizzes_take_get).post(take_page::quizzes_take_post)),
         )

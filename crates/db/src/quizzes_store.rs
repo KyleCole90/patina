@@ -52,8 +52,8 @@ pub struct QuizRow {
     pub require_lockdown_browser_for_results: bool,
     pub one_question_at_a_time: bool,
     pub cant_go_back: bool,
-    pub show_correct_answers_at: Option<NaiveDateTime>,
-    pub hide_correct_answers_at: Option<NaiveDateTime>,
+    pub show_correct_answers_at: Option<WideTime>,
+    pub hide_correct_answers_at: Option<WideTime>,
     pub require_lockdown_browser_monitor: bool,
     pub lockdown_browser_monitor_data: Option<String>,
     pub only_visible_to_overrides: bool,
@@ -637,7 +637,7 @@ pub struct QuizSubmissionRow {
     pub kept_score: Option<f64>,
     pub quiz_data: Option<String>,
     pub started_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub end_at: Option<WideTime>,
     pub finished_at: Option<NaiveDateTime>,
     pub attempt: Option<i32>,
     pub workflow_state: String,
@@ -866,7 +866,7 @@ pub async fn upsert_quiz_extension_submission(
     extra_attempts: Option<i32>,
     extra_time: Option<i32>,
     manually_unlocked: Option<bool>,
-    end_at: Option<NaiveDateTime>,
+    end_at: Option<WideTime>,
     now: NaiveDateTime,
 ) -> Result<QuizSubmissionRow, sqlx::Error> {
     if let Some(existing) = find_quiz_submission_for_user(pool, quiz_id, user_id, false).await? {
@@ -1885,8 +1885,8 @@ pub async fn update_quiz_simple_fields(
     hide_results: Option<&str>,
     show_correct_answers: bool,
     show_correct_answers_last_attempt: bool,
-    show_correct_answers_at: Option<NaiveDateTime>,
-    hide_correct_answers_at: Option<NaiveDateTime>,
+    show_correct_answers_at: Option<WideTime>,
+    hide_correct_answers_at: Option<WideTime>,
     allowed_attempts: Option<i32>,
     scoring_policy: Option<&str>,
     one_question_at_a_time: bool,
@@ -2397,8 +2397,8 @@ pub async fn insert_api_quiz(
     hide_results: Option<&str>,
     show_correct_answers: bool,
     show_correct_answers_last_attempt: bool,
-    show_correct_answers_at: Option<NaiveDateTime>,
-    hide_correct_answers_at: Option<NaiveDateTime>,
+    show_correct_answers_at: Option<WideTime>,
+    hide_correct_answers_at: Option<WideTime>,
     allowed_attempts: i32,
     scoring_policy: &str,
     one_question_at_a_time: bool,
@@ -2487,7 +2487,7 @@ pub async fn create_or_start_first_quiz_submission(
     quiz_version: i32,
     quiz_data_yaml: &str,
     validation_token: &str,
-    end_at: Option<NaiveDateTime>,
+    end_at: Option<WideTime>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     // `submission.submission_data = {}`: a plain Hash on every attempt
@@ -2914,8 +2914,8 @@ pub async fn update_quiz_full_fields(
     hide_results: Option<&str>,
     show_correct_answers: bool,
     show_correct_answers_last_attempt: bool,
-    show_correct_answers_at: Option<NaiveDateTime>,
-    hide_correct_answers_at: Option<NaiveDateTime>,
+    show_correct_answers_at: Option<WideTime>,
+    hide_correct_answers_at: Option<WideTime>,
     allowed_attempts: Option<i32>,
     scoring_policy: Option<&str>,
     one_question_at_a_time: bool,
@@ -4485,7 +4485,7 @@ pub async fn update_quiz_submission_extension(
     extra_time: Option<i32>,
     manually_unlocked: Option<bool>,
     has_seen_results: Option<bool>,
-    end_at: Option<NaiveDateTime>,
+    end_at: Option<WideTime>,
     now: NaiveDateTime,
 ) -> Result<QuizSubmissionRow, sqlx::Error> {
     let sql = format!(
@@ -5001,7 +5001,7 @@ pub async fn start_preview_quiz_submission(
     quiz_version: i32,
     quiz_data_yaml: &str,
     validation_token: &str,
-    end_at: Option<NaiveDateTime>,
+    end_at: Option<WideTime>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let empty = "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess {}\n";
