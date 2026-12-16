@@ -385,6 +385,15 @@ fn prepared_id_list_for(
                 let id = crate::api::find::where_id(&t);
                 out.push((t, id));
             }
+            // Both submission mutations subtract found ids from the
+            // prepared list before iterating. Wrong-type Relay ids leave
+            // an ExecutionError in place of that list.
+            Prepared::WrongType if ty == "Submission" => {
+                return Err(Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError",
+                    message: "undefined method '-' for an instance of GraphQL::ExecutionError".into(),
+                })));
+            }
             Prepared::WrongType => return Err(Err(prepared_list_error())),
             Prepared::InvalidInput => {
                 let body = field_invalid_input(&req.raw_query, field, &s);
@@ -1014,15 +1023,35 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
 /// missing/unauthorized errors, and both student and instructor read/unread.
 async fn submissions_read_state(req: &GqlRequest) -> Outcome {
     let v = &req.variables;
-    let pool = req.call.ctx.app.db.default_pool();
-    let now = req.call.ctx.clock.now_naive();
     let Some(read) = super::helpers::var_bool(v, "read") else {
         return super::variables::required_variable(req, "read");
     };
-    let pairs = match prepared_id_list_for(req, "updateSubmissionsReadState", v.get("submissionIds"), "Submission") {
-        Err(res) => return res,
-        Ok(p) => p,
+    let payload = match submission_state_payload(req, "updateSubmissionsReadState", v.get("submissionIds"), ReadItem::Grade(read)).await {
+        Ok(value) => value,
+        Err(response) => return response,
     };
+    Ok(req.call.json(json!({"data":{"updateSubmissionsReadState":payload}})))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReadItem {
+    Grade(bool),
+    Rubric,
+}
+
+pub(super) async fn submission_state_payload(
+    req: &GqlRequest, field: &str, ids: Option<&Value>, item: ReadItem,
+) -> Result<Value, Outcome> {
+    let pairs = prepared_id_list_for(req, field, ids, "Submission")?;
+    mark_submission_items(req, pairs, item).await.map_err(Err)
+}
+
+async fn mark_submission_items(
+    req: &GqlRequest, pairs: Vec<(String, Option<i64>)>, item: ReadItem,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    let read = !matches!(item, ReadItem::Grade(false));
     let req_ids: Vec<i64> = pairs.iter().filter_map(|(_, id)| *id).collect();
     let subs = wdb::submissions_for_read_state(pool, &req_ids).await.map_err(db_err)?;
     let found_ids: std::collections::HashSet<String> = subs.iter().map(|s| s.id.to_string()).collect();
@@ -1088,9 +1117,16 @@ async fn submissions_read_state(req: &GqlRequest) -> Outcome {
                 }
                 continue;
             }
-            canvas_db::submissions_rows::update_stream_item_instances_read_state(pool, s.id, req.user_id, state)
-                .await
-                .map_err(db_err)?;
+            // Submission#mark_item_read writes for the submission owner,
+            // even if another user with read rights ran the mutation.
+            let (user_id, content_item) = match item {
+                ReadItem::Grade(_) => {
+                    canvas_db::submissions_rows::update_stream_item_instances_read_state(pool, s.id, req.user_id, state)
+                        .await.map_err(db_err)?;
+                    (req.user_id, "grade")
+                }
+                ReadItem::Rubric => (s.user_id, "rubric"),
+            };
             // `Mutations::UpdateSubmissionsReadState` passes `:read` / `:unread` (Ruby Symbol) to
             // `ContentParticipation.participate`, so `workflow_state == "unread"` is false -> offset 0
             // for new `:unread` rows, while marking read still decrements posted submissions.
@@ -1101,16 +1137,18 @@ async fn submissions_read_state(req: &GqlRequest) -> Outcome {
             };
             let root = s.assignment_root_account_id.unwrap_or(req.call.ctx.domain_root_account.id);
             canvas_db::submissions_rows::participate_submission(
-                pool, s.id, s.course_id, req.user_id, root, "grade", state, content_posted, now,
+                pool, s.id, s.course_id, user_id, root, content_item, state, content_posted, now,
             )
             .await
             .map_err(db_err)?;
             authed_subs.push(s);
         }
+        let unread = if matches!(item, ReadItem::Rubric) {
+            canvas_db::graphql_reads::unread_rubric_submission_ids(pool, &req_ids).await.map_err(db_err)?
+        } else { Vec::new() };
         for s in authed_subs {
-            let states = wdb::submission_participation_states(pool, s.id, req.user_id)
-                .await
-                .map_err(db_err)?;
+            let owner = if matches!(item, ReadItem::Rubric) { s.user_id } else { req.user_id };
+            let states = wdb::submission_participation_states(pool, s.id, owner).await.map_err(db_err)?;
             let read_state = if states.is_empty() {
                 state
             } else if states.iter().any(|st| st == "unread") {
@@ -1118,7 +1156,16 @@ async fn submissions_read_state(req: &GqlRequest) -> Outcome {
             } else {
                 "read"
             };
-            ok_subs.push(json!({"_id": s.id.to_string(), "readState": read_state, "__typename": "Submission"}));
+            if matches!(item, ReadItem::Rubric) {
+                // Recompute the overall stream state after changing only
+                // the rubric. Other unread items keep the submission unread.
+                canvas_db::submissions_rows::update_stream_item_instances_read_state(pool, s.id, owner, read_state)
+                    .await.map_err(db_err)?;
+                ok_subs.push(json!({"__typename":"Submission","id":encode_relay_id("Submission",s.id),
+                    "_id":s.id.to_string(),"hasUnreadRubricAssessment":unread.contains(&s.id)}));
+            } else {
+                ok_subs.push(json!({"_id": s.id.to_string(), "readState": read_state, "__typename": "Submission"}));
+            }
         }
     }
 
@@ -1131,10 +1178,12 @@ async fn submissions_read_state(req: &GqlRequest) -> Outcome {
         "errors".into(),
         if errors.is_empty() { Value::Null } else { Value::Array(errors) },
     );
-    body.insert("__typename".into(), Value::String("UpdateSubmissionsReadStatePayload".into()));
-    let mut data = Map::new();
-    data.insert("updateSubmissionsReadState".into(), Value::Object(body));
-    Ok(req.call.json(data_response(data)))
+    let typename = match item {
+        ReadItem::Grade(_) => "UpdateSubmissionsReadStatePayload",
+        ReadItem::Rubric => "UpdateRubricAssessmentReadStatePayload",
+    };
+    body.insert("__typename".into(), Value::String(typename.into()));
+    Ok(Value::Object(body))
 }
 
 // ---- UpdateDiscussionTopic with an assignment ----

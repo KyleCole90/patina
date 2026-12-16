@@ -34,6 +34,9 @@ pub(super) fn select(field: &Sel, object: &Value) -> Value {
     if object.is_null() || !field.sub {
         return object.clone();
     }
+    if let Some(items) = object.as_array() {
+        return Value::Array(items.iter().map(|item| select(field, item)).collect());
+    }
     Value::Object(
         field
             .children

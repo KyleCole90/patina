@@ -1,4 +1,4 @@
-//! Mutations for preferences stored on the current user and in the inbox.
+//! Preferences and read-state mutations for inbox and grade summary clients.
 use super::super::super::{GqlRequest, Outcome, helpers, variable_errors, variables};
 use super::{GValue, Map, Op, Sel, Value, settings};
 use crate::api::{Fallback, raised::db_err};
@@ -30,6 +30,15 @@ fn shape(field: &Sel) -> bool {
             }
             match c.name.as_str() {
                 "myInboxSettings" | "errors" | "speedGraderSettings" => shape(c),
+                "submissions" => {
+                    shape(c)
+                        && c.children.iter().all(|s| {
+                            matches!(
+                                s.name.as_str(),
+                                "__typename" | "id" | "_id" | "hasUnreadRubricAssessment"
+                            )
+                        })
+                }
                 "user" => {
                     shape(c)
                         && c.children.iter().all(|s| {
@@ -54,6 +63,10 @@ fn shape(field: &Sel) -> bool {
 
 fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "updateRubricAssessmentReadState" => (
+            "UpdateRubricAssessmentReadStateInput!",
+            &[("submissionIds", "[ID!]!")],
+        ),
         "updateMyInboxSettings" => (
             "UpdateMyInboxSettingsInput!",
             &[
@@ -144,7 +157,22 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
     let mut payload =
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     match field.name.as_str() {
+        "updateRubricAssessmentReadState" => {
+            use super::super::super::ops_w12_writes::{ReadItem, submission_state_payload};
+            payload = match submission_state_payload(
+                req,
+                &field.key,
+                input.get("submissionIds"),
+                ReadItem::Rubric,
+            )
+            .await
+            {
+                Ok(body) => body,
+                Err(response) => return response,
+            };
+        }
         "updateMyInboxSettings" => {
+            // write-safety-reset: no other match arm ran before the inbox update.
             if !crate::routes::quizzes::common::site_admin_feature_enabled(
                 &req.call,
                 "inbox_settings",
