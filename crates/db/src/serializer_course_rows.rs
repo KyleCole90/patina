@@ -34,6 +34,39 @@ pub struct Course {
     pub self_enrollment: Option<bool>,
 }
 
+/// Extra attributes in CourseJson's `only:` list. Keep the requested
+/// names as data and limit the projection to the serializer's allowlist.
+pub async fn included_attributes(
+    pool: &PgPool,
+    ids: &[i64],
+    keys: &[&str],
+) -> Result<Vec<(i64, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id, a.key, a.value::text
+         FROM public.courses c
+         CROSS JOIN LATERAL jsonb_each(to_jsonb(c)) a
+         WHERE c.id = ANY($1) AND a.key = ANY($2)",
+    )
+    .bind(ids)
+    .bind(keys)
+    .fetch_all(pool)
+    .await
+}
+
+/// Enrollment#inactive? uses the effective enrollment date state.
+pub async fn all_inactive(pool: &PgPool, enrollments: &[i64]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+           SELECT 1 FROM public.enrollments e LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
+           WHERE e.id = ANY($1) AND NOT COALESCE(s.restricted_access, false)
+             AND COALESCE(s.state, e.workflow_state) <> 'inactive'
+         )",
+    )
+    .bind(enrollments)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<Course>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, course_code, created_at, start_at, conclude_at, default_view, enrollment_term_id,

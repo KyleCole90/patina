@@ -64,6 +64,7 @@ pub struct Assignment {
     pub turnitin_settings: Option<String>,
     pub vericite_enabled: bool,
     pub freeze_on_copy: bool,
+    pub copied: bool,
     pub duplicate_of_id: Option<i64>,
     pub migrate_from_id: Option<i64>,
     pub important_dates: bool,
@@ -96,7 +97,7 @@ pub async fn assignments(pool: &PgPool, ids: &[i64]) -> Result<Vec<Assignment>, 
                 anonymous_instructor_annotations, anonymous_grading, allowed_attempts,
                 annotatable_attachment_id, lti_context_id, only_visible_to_overrides, muted,
                 sis_source_id, integration_id, integration_data, allowed_extensions,
-                turnitin_enabled, turnitin_settings, vericite_enabled, freeze_on_copy,
+                turnitin_enabled, turnitin_settings, vericite_enabled, freeze_on_copy, copied,
                 duplicate_of_id, migrate_from_id, important_dates, settings::text AS settings,
                 ab_guid, parent_assignment_id, type, sub_assignment_tag, has_sub_assignments,
                 root_account_id, migration_id
@@ -468,6 +469,40 @@ pub async fn rubrics(pool: &PgPool, ids: &[i64]) -> Result<Vec<Rubric>, sqlx::Er
     sqlx::query_as(
         "SELECT id, title, points_possible, free_form_criterion_comments, data
          FROM public.rubrics WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Rubric#learning_outcome_alignments includes alignments even when
+/// criteria have been changed independently of their content tags.
+pub async fn rubric_guids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.content_id, o.vendor_guid
+         FROM public.content_tags t JOIN public.learning_outcomes o ON o.id = t.learning_outcome_id
+         WHERE t.content_type = 'Rubric' AND t.content_id = ANY($1)
+           AND t.tag_type = 'learning_outcome' AND t.workflow_state <> 'deleted'
+           AND o.vendor_guid IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentDuration {
+    pub assignment_id: i64,
+    pub id: i64,
+    pub duration: Option<i64>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn assignment_durations(pool: &PgPool, ids: &[i64]) -> Result<Vec<AssignmentDuration>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT assignment_id, id, TRUNC(EXTRACT(EPOCH FROM duration))::bigint AS duration, created_at, updated_at
+         FROM public.estimated_durations WHERE assignment_id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -868,6 +903,7 @@ pub async fn assignment_counts(
 
 #[derive(Clone, Debug, FromRow)]
 pub struct CourseExtras {
+    pub horizon_course: bool,
     pub id: i64,
     pub turnitin_id: Option<i64>,
     pub time_zone: Option<String>,
@@ -883,7 +919,7 @@ pub async fn course_extras(pool: &PgPool, ids: &[i64], now: NaiveDateTime) -> Re
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT c.id, c.turnitin_id, c.time_zone, c.enrollment_term_id,
+        "SELECT c.id, COALESCE(c.horizon_course, false) AS horizon_course, c.turnitin_id, c.time_zone, c.enrollment_term_id,
                 (EXISTS(SELECT 1 FROM public.grading_period_groups gpg
                         WHERE gpg.course_id = c.id AND gpg.workflow_state = 'active')
                  OR EXISTS(SELECT 1 FROM public.enrollment_terms et
@@ -1919,4 +1955,21 @@ pub async fn master_course_template_restrictions(
     .bind(course_id)
     .fetch_all(pool)
     .await
+}
+
+/// Parse `PluginSetting` YAML for `assignment_freezer` and evaluate
+/// `Canvas::Plugin.value_to_boolean(settings[attr])`.
+pub fn freezer_attr_enabled(raw_yaml: &str, attr: &str) -> bool {
+    let Ok(val) = canvas_core::yaml::decode(raw_yaml) else {
+        return false;
+    };
+    match val.get(attr) {
+        Some(canvas_core::yaml::Value::Bool(b)) => *b,
+        Some(canvas_core::yaml::Value::Int(i)) => *i == 1,
+        Some(canvas_core::yaml::Value::Str(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "yes" | "y" | "true" | "t" | "on" | "1"
+        ),
+        _ => false,
+    }
 }
