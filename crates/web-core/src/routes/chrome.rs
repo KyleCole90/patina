@@ -432,6 +432,11 @@ pub fn routing_error_json() -> Response {
 pub async fn not_found_page(app: AppState, req: Request, sentry_boot: bool, legacy_math: bool) -> Response {
     page::serve(app, req, move |mut r| async move {
         // logged out: the same page in the logged-out layout
+        // ExceptionsApp negotiates an unknown extension from Accept. The
+        // original path's suffix must not suppress the HTML rescue's ENV.
+        if sentry_boot {
+            r.html_format = true;
+        }
         r.ctx.localized = true;
         let mut shell = if r.ctx.login.is_some() { page::Shell::load(&r).await? } else { page::Shell::load_anonymous(&r).await? };
         // `ExceptionsApp` renders with `PATH_INFO` set to `/404`
