@@ -2,6 +2,7 @@
 //! loading anything, then reuse the same node permissions as projections.
 
 mod objects;
+mod outcomes;
 mod preferences;
 mod settings;
 
@@ -17,7 +18,7 @@ struct Root<'a> {
 }
 
 fn supported(kind: &str, field: &Sel) -> bool {
-    if objects::supported(kind, field) {
+    if outcomes::supported(kind, field) || objects::supported(kind, field) {
         return true;
     }
     if field.sub || !field.args.is_empty() {
@@ -230,6 +231,7 @@ fn applies(field: &Sel, kind: &str) -> bool {
 
 async fn resolve(
     req: &GqlRequest,
+    op: &Op,
     root: Root<'_>,
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
@@ -332,6 +334,9 @@ async fn resolve(
             if node.is_null() {
                 return Ok(Value::Null);
             }
+            if matches!(kind, "OutcomeProficiency" | "OutcomeCalculationMethod") {
+                return outcomes::resolve(req, op, kind, id, field).await;
+            }
             if field
                 .children
                 .iter()
@@ -355,6 +360,9 @@ async fn resolve(
             "id" => json!(helpers::encode_relay_id(kind, id)),
             "_id" if kind == "MediaObject" => json!(raw),
             "_id" => json!(id.to_string()),
+            name if outcomes::kind(kind, name).is_some() => {
+                outcomes::resolve(req, op, kind, id, child).await?
+            }
             name if child.sub && !attrs[name].is_null() => Value::Object(
                 child
                     .children
@@ -473,7 +481,7 @@ pub(in super::super) async fn execute(
                     Read::Direct(root) => {
                         data.insert(
                             root.field.key.clone(),
-                            resolve(req, root, &mut errors).await?,
+                            resolve(req, &op, root, &mut errors).await?,
                         );
                     }
                     Read::Meta(key) => {

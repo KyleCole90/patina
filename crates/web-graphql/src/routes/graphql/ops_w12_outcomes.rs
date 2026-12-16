@@ -366,7 +366,7 @@ async fn load_ctx(
 }
 
 /// `Account` or `Course` `.find_by(id:)`.
-async fn find_ctx(req: &GqlRequest, context_type: &str, id: i64) -> Result<Option<ContextObj>, Fallback> {
+pub(super) async fn find_ctx(req: &GqlRequest, context_type: &str, id: i64) -> Result<Option<ContextObj>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     Ok(match context_type {
         "Account" => ordb::find_account(pool, id).await.map_err(db_err)?.map(ContextObj::Account),
