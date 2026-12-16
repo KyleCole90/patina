@@ -108,6 +108,7 @@ pub mod page_env_store;
 pub mod page_views;
 pub mod query_time;
 pub mod page_locale;
+pub mod civil_date;
 pub mod pacing_rows;
 pub mod blackout_dates_rows;
 pub mod polls_ai;
