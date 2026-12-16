@@ -2,6 +2,7 @@
 mod accounts;
 pub use accounts::update_course_associations;
 mod attachments;
+mod periodic;
 mod recompute;
 
 use super::Call;
@@ -9,6 +10,8 @@ use crate::ruby::{RubyValue, yaml};
 use crate::worker::{Env, JobError};
 
 pub(super) const TAGS: &[&str] = &[
+    "Account.update_all_update_account_associations",
+    "ConcludedGradingStandardSetter.preserve_grading_standard_inheritance",
     "Account#update_user_dashboards",
     "Account#provision_horizon_tenants",
     "Account#delete_horizon_tenants",
@@ -34,6 +37,10 @@ fn record(value: &RubyValue, expected: &str) -> Result<i64, JobError> {
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     match (call.tag.as_str(), call.args.as_slice()) {
+        ("Account.update_all_update_account_associations", []) => periodic::rebuild_roots(env).await,
+        ("ConcludedGradingStandardSetter.preserve_grading_standard_inheritance", []) => {
+            periodic::preserve_grades(env).await
+        }
         ("Account#provision_horizon_tenants" | "Account#delete_horizon_tenants", [root, user]) => {
             // lib/pine_client.rb and lib/redwood_client.rb both define
             // enabled? as false. inst-jobs still resolves all three records.

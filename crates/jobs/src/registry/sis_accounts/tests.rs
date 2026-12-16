@@ -74,9 +74,8 @@ async fn rails_job_rows_match_after_replay() {
             .await
             .unwrap();
         assert_eq!(row.tag.as_ref(), Some(&tag));
-        let call = Call::parse(id, row.shard_id, &tag, row.handler.as_deref().unwrap()).unwrap();
-        call.perform(&env).await.unwrap();
-        crate::queue::destroy(&pool, id).await.unwrap();
+        let result = crate::worker::perform(&env, row).await.unwrap();
+        assert_eq!(result, crate::worker::Outcome::Completed, "{tag}");
     }
     for (table, expected) in tables {
         assert!(table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));

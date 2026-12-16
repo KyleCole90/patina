@@ -46,6 +46,16 @@ Timecop.freeze(Time.utc(2026, 6, 1)) do
                          md5: checksum, file_state: "available", content_type: "text/plain", size: 3)
     end
   end
+  standard = GradingStandard.create!(context: other, title: "Inherited", data: [["Pass", 0.6], ["Fail", 0.0]])
+  other.update_column(:grading_standard_id, standard.id)
+  child = other.sub_accounts.create!(name: "Inherited grading")
+  term = other.enrollment_terms.create!(name: "Concluded term", end_at: 3.hours.ago)
+  recently, by_term, older = [1.day.ago, nil, 2.days.ago].map do |end_time|
+    course = Course.create!(account: child, enrollment_term: term, name: "Conclusion")
+    course.update_columns(conclude_at: end_time, grading_standard_id: nil)
+    course
+  end
+  CourseAccountAssociation.where(course_id: by_term, course_section_id: nil).update_all(depth: 4)
   initial = Delayed::Job.maximum(:id) || 0
   reports.first.delay.delete_account_report_rows
   MicrosoftSync::UserMapping.delay.delete_user_mappings_for_account(other, 1)
@@ -61,8 +71,10 @@ Timecop.freeze(Time.utc(2026, 6, 1)) do
   Attachment.delay.migrate_attachments(peer, user)
   account.delay.provision_horizon_tenants(account, user)
   account.delay.delete_horizon_tenants(account, user)
+  Account.delay.update_all_update_account_associations
+  ConcludedGradingStandardSetter.delay.preserve_grading_standard_inheritance
   jobs = Delayed::Job.where("id > ?", initial).order(:id).to_a
-  raise jobs.map(&:tag).inspect unless jobs.size == 14
+  raise jobs.map(&:tag).inspect unless jobs.size == 16
   puts "JOBS=#{jobs.map { |j| [j.id, j.tag] }.to_json}"
   Delayed::Job.transaction do
     ApplicationRecord.transaction do
@@ -71,9 +83,10 @@ Timecop.freeze(Time.utc(2026, 6, 1)) do
         job.invoke_job
         job.destroy!
       end
+      raise unless [recently, by_term, older].map { |c| c.reload.grading_standard_id } == [standard.id, standard.id, nil]
       finished = ApplicationRecord.connection.select_value("SELECT clock_timestamp() AT TIME ZONE 'UTC'")
       raise "stale submission" unless submission.reload.updated_at.between?(started, finished)
-      tables = %w[assignments submissions scores accounts courses course_account_associations enrollments favorites users pseudonyms access_tokens developer_keys user_account_associations communication_channels feature_flags account_reports account_report_runners account_report_rows microsoft_sync_user_mappings delayed_jobs failed_jobs messages attachments folders]
+      tables = %w[grading_standards enrollment_terms assignments submissions scores accounts courses course_account_associations enrollments favorites users pseudonyms access_tokens developer_keys user_account_associations communication_channels feature_flags account_reports account_report_runners account_report_rows microsoft_sync_user_mappings delayed_jobs failed_jobs messages attachments folders]
       result = tables.to_h do |table|
         connection = %w[delayed_jobs failed_jobs].include?(table) ? Delayed::Job.connection : ApplicationRecord.connection
         # PostgreSQL sequence allocation survives rollback. Compare favorites by natural key.
