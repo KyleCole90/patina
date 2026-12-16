@@ -46,8 +46,8 @@ pub(super) async fn broadcast(env: &Env<'_>, call: &Call) -> Result<(), JobError
     let now = env.now();
     if !item.send_message
         || item.messages_sent_at.is_some()
-        || item.start_at >= now
-        || item.end_at <= now
+        || item.start_at >= now.into()
+        || item.end_at <= now.into()
     {
         return Ok(());
     }

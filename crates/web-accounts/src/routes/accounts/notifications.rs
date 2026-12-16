@@ -17,6 +17,7 @@ use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use chrono::NaiveDateTime;
+use crate::time_parse::WideTime;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -869,12 +870,12 @@ async fn plan_notification_associations(
 async fn enqueue_notification_jobs(
     pool: &canvas_db::PgPool,
     notif_id: i64,
-    start_at: NaiveDateTime,
+    start_at: WideTime,
     send_message: bool,
     messages_sent_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let need_alert_job = start_at > now;
+    let need_alert_job = start_at > now.into();
     let need_broadcast_job = send_message && messages_sent_at.is_none();
     if !need_alert_job && !need_broadcast_job {
         return Ok(());
@@ -890,13 +891,12 @@ async fn enqueue_notification_jobs(
         let pm = PerformableMethod::on_record("AccountNotification", notif_id, "create_alert")
             .sender(rjob::Sender::SelfObject);
         let opts = RubyOptions {
-            run_at: Some(start_at),
             singleton: Some(format!("create_notification_alert:{global_id}")),
             on_conflict: Some(OnConflict::Overwrite),
             shard_id: rjob::shard_id_from_default(default_shard),
             ..Default::default()
         };
-        rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
+        rjob::enqueue_at(&mut conn, &RubyJob::PerformableMethod(pm), &opts, start_at, now)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -905,13 +905,12 @@ async fn enqueue_notification_jobs(
             PerformableMethod::on_record("AccountNotification", notif_id, "broadcast_messages")
                 .sender(rjob::Sender::SelfObject);
         let opts = RubyOptions {
-            run_at: Some(start_at),
             singleton: Some(format!("account_notification_broadcast_messages:{global_id}")),
             on_conflict: Some(OnConflict::Overwrite),
             shard_id: rjob::shard_id_from_default(default_shard),
             ..Default::default()
         };
-        rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
+        rjob::enqueue_at(&mut conn, &RubyJob::PerformableMethod(pm), &opts, start_at, now)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -927,31 +926,31 @@ fn ar_notification_json(n: &AccountNotificationRow) -> Value {
             "message": n.message,
             "account_id": n.account_id,
             "user_id": n.user_id,
-            "start_at": format_iso8601(n.start_at),
-            "end_at": format_iso8601(n.end_at),
-            "created_at": n.created_at.map(format_iso8601),
-            "updated_at": n.updated_at.map(format_iso8601),
+            "start_at": n.start_at.utc_iso(),
+            "end_at": n.end_at.utc_iso(),
+            "created_at": n.created_at.map(|t| crate::time_parse::WideTime::from(t).utc_iso()),
+            "updated_at": n.updated_at.map(|t| crate::time_parse::WideTime::from(t).utc_iso()),
             "required_account_service": n.required_account_service,
             "months_in_display_cycle": n.months_in_display_cycle,
             "domain_specific": n.domain_specific,
             "send_message": n.send_message,
-            "messages_sent_at": n.messages_sent_at.map(format_iso8601),
+            "messages_sent_at": n.messages_sent_at.map(|t| crate::time_parse::WideTime::from(t).utc_iso()),
             "workflow_state": n.workflow_state,
         }
     })
 }
 
 /// `start_at=`/`end_at=` with a string: the time-zone-aware attribute cast.
-fn parse_datetime_opt(zone: &CalTz, raw: Option<&str>, now: NaiveDateTime) -> Option<NaiveDateTime> {
-    raw.and_then(|s| crate::time_parse::ar_cast(zone, s, now))
+fn parse_datetime_opt(zone: &CalTz, raw: Option<&str>, now: NaiveDateTime) -> Option<WideTime> {
+    raw.and_then(|s| crate::time_parse::wide_ar_cast(zone, s, now))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn validate_notification(
     subject: &str,
     message: Option<&str>,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
     required_service: Option<&str>,
     months: Option<i128>,
     send_message: bool,
@@ -1128,8 +1127,8 @@ fn notification_json(
         "subject".into(),
         n.subject.as_deref().map(Value::from).unwrap_or(Value::Null),
     );
-    obj.insert("start_at".into(), format_iso8601(n.start_at).into());
-    obj.insert("end_at".into(), format_iso8601(n.end_at).into());
+    obj.insert("start_at".into(), n.start_at.utc_iso().into());
+    obj.insert("end_at".into(), n.end_at.utc_iso().into());
     obj.insert(
         "icon".into(),
         n.icon.as_deref().map(Value::from).unwrap_or(Value::Null),
@@ -1165,10 +1164,6 @@ fn notification_json(
         obj.insert("author".into(), Value::Null);
     }
     obj
-}
-
-fn format_iso8601(dt: NaiveDateTime) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// `AccountNotification#root_account_id` (delegated to the account's column).

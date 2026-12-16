@@ -23,13 +23,14 @@ pub fn date_time_input(value: Option<&Value>) -> Option<NaiveDateTime> {
 /// A UTC `NaiveDateTime` as `Types::DateTimeType.coerce_result`
 /// (`time.iso8601`) prints it: in `Time.zone`, `Z` only for UTC (and
 /// outside a request).
-pub fn iso8601(dt: NaiveDateTime) -> String {
+pub fn iso8601(dt: impl Into<crate::time_parse::WideTime>) -> String {
+    let dt = dt.into();
     TIME_ZONE
-        .try_with(|zone| crate::time_parse::oj_time(zone, dt))
-        .unwrap_or_else(|_| dt.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .try_with(|zone| crate::time_parse::wide_oj_time(zone, dt))
+        .unwrap_or_else(|_| dt.utc_iso())
 }
 
-pub fn opt_iso8601(dt: Option<NaiveDateTime>) -> Value {
+pub fn opt_iso8601(dt: Option<impl Into<crate::time_parse::WideTime>>) -> Value {
     match dt {
         Some(t) => Value::String(iso8601(t)),
         None => Value::Null,

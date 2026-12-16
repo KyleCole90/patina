@@ -69,11 +69,11 @@ pub async fn notifications_for_account(
     });
 
     if !include_near_past && !include_all {
-        rows.retain(|n| now >= n.start_at && now <= n.end_at);
+        rows.retain(|n| n.start_at <= now.into() && n.end_at >= now.into());
     } else if include_near_past && !include_all {
         let four_months_ago = subtract_months(now, 4);
         rows.retain(|n| {
-            n.start_at <= now && n.end_at >= four_months_ago.date().and_hms_opt(0, 0, 0).unwrap()
+            n.start_at <= now.into() && n.end_at >= four_months_ago.date().and_hms_opt(0, 0, 0).unwrap().into()
         });
     }
 

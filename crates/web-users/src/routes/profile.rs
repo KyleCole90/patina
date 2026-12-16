@@ -122,7 +122,7 @@ async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallba
     let list =
         crate::routes::accounts::notifications_for_user_and_account(&req.ctx, shell.user.id, &root_row, true).await?;
     let now = req.ctx.clock.now_naive();
-    let (current, past): (Vec<_>, Vec<_>) = list.into_iter().partition(|n| n.end_at >= now);
+    let (current, past): (Vec<_>, Vec<_>) = list.into_iter().partition(|n| n.end_at >= now.into());
     let mut pages = serde_json::Map::new();
     for (key, rows) in [("current", current), ("past", past)] {
         let mut out = Vec::new();
