@@ -2131,3 +2131,52 @@ pub async fn delete_submission_drafts(pool: &PgPool, id: i64) -> Result<Vec<i64>
     tx.commit().await?;
     Ok(ids)
 }
+
+/// Unlike inherited lookups, the GraphQL upsert can reactivate a deleted row.
+pub async fn calculation_method_record(
+    pool: &PgPool, id: Option<i64>, context: Option<(&str, i64)>,
+) -> Result<Option<crate::outcomes_rubrics_rows::OutcomeCalculationMethodRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, calculation_method, calculation_int, workflow_state
+         FROM public.outcome_calculation_methods
+         WHERE id = $1 OR (context_type = $2 AND context_id = $3)",
+    )
+    .bind(id)
+    .bind(context.map(|(ty, _)| ty))
+    .bind(context.map(|(_, key)| key))
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn save_calculation_method(
+    pool: &PgPool, context: (&str, i64), root: i64,
+    method: &str, number: Option<i16>, now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.outcome_calculation_methods AS m
+         (context_type, context_id, root_account_id, calculation_method, calculation_int, workflow_state, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,'active',$6,$6)
+         ON CONFLICT (context_type, context_id) DO UPDATE
+         SET calculation_method=$4, calculation_int=$5, workflow_state='active',
+             updated_at=CASE WHEN (m.calculation_method,m.calculation_int,m.workflow_state)
+                 IS DISTINCT FROM ($4,$5,'active') THEN $6 ELSE m.updated_at END
+         RETURNING id",
+    )
+    .bind(context.0)
+    .bind(context.1)
+    .bind(root)
+    .bind(method)
+    .bind(number)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn delete_calculation_method(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.outcome_calculation_methods SET workflow_state='deleted', updated_at=$2 WHERE id=$1")
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

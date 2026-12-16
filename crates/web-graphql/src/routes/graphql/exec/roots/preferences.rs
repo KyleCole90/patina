@@ -32,6 +32,7 @@ fn shape(field: &Sel) -> bool {
             }
             match c.name.as_str() {
                 "myInboxSettings" | "errors" | "speedGraderSettings" => shape(c),
+                "outcomeCalculationMethod" => super::outcomes::supported("Course", c),
                 "submission" => c.sub,
                 "submissions" => {
                     shape(c)
@@ -66,6 +67,26 @@ fn shape(field: &Sel) -> bool {
 
 fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "createOutcomeCalculationMethod" => (
+            "CreateOutcomeCalculationMethodInput!",
+            &[
+                ("contextType", "String!"),
+                ("contextId", "ID!"),
+                ("calculationMethod", "String!"),
+                ("calculationInt", "Int"),
+            ],
+        ),
+        "updateOutcomeCalculationMethod" => (
+            "UpdateOutcomeCalculationMethodInput!",
+            &[
+                ("id", "ID!"),
+                ("calculationMethod", "String"),
+                ("calculationInt", "Int"),
+            ],
+        ),
+        "deleteOutcomeCalculationMethod" => {
+            ("DeleteOutcomeCalculationMethodInput!", &[("id", "ID!")])
+        }
         "deleteSubmissionDraft" => ("DeleteSubmissionDraftInput!", &[("submissionId", "ID!")]),
         "updateSubmissionStudentEnteredScore" => (
             "UpdateSubmissionStudentEnteredScoreInput!",
@@ -151,7 +172,7 @@ pub(super) async fn execute(req: &GqlRequest, op: &Op) -> Option<Outcome> {
     Some(apply(req, op, field, input).await)
 }
 
-async fn localized(req: &GqlRequest, field: &Sel, message: &str) -> Outcome {
+pub(super) async fn localized(req: &GqlRequest, field: &Sel, message: &str) -> Outcome {
     let locale =
         crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
     settings::failure(req, field, &crate::i18n::t_inferred(&locale, message, &[]))
@@ -168,7 +189,17 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
     let mut payload =
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     match field.name.as_str() {
+        "createOutcomeCalculationMethod"
+        | "updateOutcomeCalculationMethod"
+        | "deleteOutcomeCalculationMethod" => {
+            if let Err(response) =
+                super::outcomes::method::apply(req, field, &input, &mut payload).await
+            {
+                return response;
+            }
+        }
         "deleteSubmissionDraft" => {
+            // write-safety-reset: this branch runs only for draft deletion.
             use super::super::super::ops_reads;
             use canvas_db::graphql_reads as reads;
             let raw = helpers::id_text(&input["submissionId"]);

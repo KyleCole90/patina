@@ -191,7 +191,7 @@ mutation ImportOutcomes($input: ImportOutcomesInput!) {
 }
 "#;
 
-const CALCULATION_METHODS: &[&str] = &[
+pub(super) const CALCULATION_METHODS: &[&str] = &[
     "decaying_average",
     "weighted_average",
     "standard_decaying_average",
@@ -439,7 +439,7 @@ fn valid_int_range(method: &str) -> Option<(i64, i64)> {
     }
 }
 
-fn valid_int(method: &str, int: Option<i64>) -> bool {
+pub(super) fn valid_int(method: &str, int: Option<i64>) -> bool {
     match valid_int_range(method) {
         Some((lo, hi)) => int.is_some_and(|v| (lo..=hi).contains(&v)),
         None => int.is_none(),
@@ -511,7 +511,7 @@ fn validate_outcome_fields(
     errs
 }
 
-fn val_errors_json(errors: &[(Option<&str>, String)]) -> Value {
+pub(super) fn val_errors_json(errors: &[(Option<&str>, String)]) -> Value {
     Value::Array(
         errors
             .iter()
@@ -521,7 +521,7 @@ fn val_errors_json(errors: &[(Option<&str>, String)]) -> Value {
 }
 
 /// `adjust_calculation_method`.
-fn adjust_method(m: Option<String>, new_decaying: bool) -> Option<String> {
+pub(super) fn adjust_method(m: Option<String>, new_decaying: bool) -> Option<String> {
     m.map(|m| match m.as_str() {
         "weighted_average" if new_decaying => "decaying_average".into(),
         "standard_decaying_average" if !new_decaying => "decaying_average".into(),

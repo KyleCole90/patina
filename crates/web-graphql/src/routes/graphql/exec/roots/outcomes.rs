@@ -1,5 +1,7 @@
 //! Outcome settings can be selected by ID or inherited from a context.
 //! Use the same account hierarchy and default creation as the REST API.
+pub(super) mod method;
+
 use super::super::super::ops_w12_outcomes::find_ctx;
 use super::{GValue, GqlRequest, Op, Sel, Value, helpers, settings};
 use crate::api::{Fallback, raised::db_err};
