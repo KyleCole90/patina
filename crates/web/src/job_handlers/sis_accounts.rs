@@ -2,6 +2,7 @@
 mod bulk;
 mod errors;
 mod grades;
+mod import;
 use super::Call;
 use canvas_jobs::queue::{Strand, priority};
 use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue as R};

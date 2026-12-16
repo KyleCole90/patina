@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+csv = "1.4"
 canvas-web-core = { path = "../web-core" }
 canvas-web-accounts = { path = "../web-accounts" }
 canvas-web-assignments = { path = "../web-assignments" }
