@@ -502,7 +502,7 @@ async fn load_with_item(
     if !entry_ids.is_empty() {
         let rows: Vec<(i64, Option<i64>, Option<i64>, Option<String>)> = sqlx::query_as(
             "SELECT id, discussion_topic_id, user_id, workflow_state
-             FROM public.discussion_entries WHERE id = ANY($1)",
+             FROM discussion_entries WHERE id = ANY($1)",
         )
         .bind(&entry_ids)
         .fetch_all(pool)
@@ -531,7 +531,7 @@ async fn load_with_item(
             "SELECT id, assignment_id, course_id, user_id, workflow_state, submission_type, score,
                     submitted_at, graded_at, posted_at, excused, grade_matches_current_submission,
                     grader_id, grading_period_id, turnitin_data
-             FROM public.submissions WHERE id = ANY($1)",
+             FROM submissions WHERE id = ANY($1)",
         )
         .bind(&sub_ids)
         .fetch_all(pool)
@@ -565,7 +565,7 @@ async fn load_with_item(
     if !assignment_ids.is_empty() {
         let a_vec: Vec<i64> = assignment_ids.iter().copied().collect();
         let linked: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT id, assignment_id FROM public.discussion_topics
+            "SELECT id, assignment_id FROM discussion_topics
              WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted'",
         )
         .bind(&a_vec)
@@ -586,17 +586,17 @@ async fn load_with_item(
                     assignment_id, root_topic_id, group_category_id, allow_rating,
                     only_graders_can_rate, is_section_specific, only_visible_to_overrides,
                     (COALESCE(discussion_type, 'not_threaded') = 'threaded' OR EXISTS (
-                       SELECT 1 FROM public.discussion_entries de
+                       SELECT 1 FROM discussion_entries de
                        WHERE de.parent_id IS NOT NULL AND de.workflow_state <> 'deleted'
                          AND (de.discussion_topic_id = t.id OR de.discussion_topic_id IN (
-                           SELECT c.id FROM public.discussion_topics c WHERE c.root_topic_id = t.id))
+                           SELECT c.id FROM discussion_topics c WHERE c.root_topic_id = t.id))
                     )) AS threaded_or_has_replies,
                     (t.assignment_id IS NOT NULL AND EXISTS (
-                       SELECT 1 FROM public.assignments sa
+                       SELECT 1 FROM assignments sa
                        WHERE sa.parent_assignment_id = t.assignment_id AND sa.workflow_state <> 'deleted'
                          AND sa.type = 'SubAssignment'
                     )) AS has_checkpoints
-             FROM public.discussion_topics t WHERE id = ANY($1)",
+             FROM discussion_topics t WHERE id = ANY($1)",
         )
         .bind(&pending_topics)
         .fetch_all(pool)
@@ -655,7 +655,7 @@ async fn load_with_item(
                     could_be_locked, only_visible_to_overrides, group_category_id, moderated_grading,
                     grades_published_at, final_grader_id, peer_reviews,
                     peer_review_submission_required, turnitin_settings
-             FROM public.assignments WHERE id = ANY($1)",
+             FROM assignments WHERE id = ANY($1)",
         )
         .bind(&a_vec)
         .fetch_all(pool)
@@ -700,7 +700,7 @@ async fn load_with_item(
     if !a_vec.is_empty() {
         let sub_rows: Vec<(i64, i64, Option<bool>, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT assignment_id, user_id, excused, submission_type, grading_period_id
-             FROM public.submissions
+             FROM submissions
              WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted'
              ORDER BY id",
         )
@@ -723,7 +723,7 @@ async fn load_with_item(
 
         // Non-vericite tool lookups
         let lookups: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT assignment_id FROM public.assignment_configuration_tool_lookups
+            "SELECT DISTINCT assignment_id FROM assignment_configuration_tool_lookups
              WHERE assignment_id = ANY($1) AND COALESCE(tool_product_code, '') <> 'vericite'",
         )
         .bind(&a_vec)
@@ -735,7 +735,7 @@ async fn load_with_item(
     // 6. AssessmentRequests for loaded submissions
     if !sub_ids.is_empty() {
         let reqs: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT asset_id, assessor_id FROM public.assessment_requests
+            "SELECT asset_id, assessor_id FROM assessment_requests
              WHERE asset_type = 'Submission' AND asset_id = ANY($1)",
         )
         .bind(&sub_ids)
@@ -752,7 +752,7 @@ async fn load_with_item(
     if !dt_vec.is_empty() {
         let vis: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT discussion_topic_id, course_section_id
-             FROM public.discussion_topic_section_visibilities
+             FROM discussion_topic_section_visibilities
              WHERE discussion_topic_id = ANY($1) AND workflow_state = 'active'",
         )
         .bind(&dt_vec)
@@ -766,7 +766,7 @@ async fn load_with_item(
         }
 
         let has_entries: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT discussion_topic_id FROM public.discussion_entries
+            "SELECT DISTINCT discussion_topic_id FROM discussion_entries
              WHERE discussion_topic_id = ANY($1) AND workflow_state <> 'deleted'",
         )
         .bind(&dt_vec)
@@ -780,8 +780,8 @@ async fn load_with_item(
     if !a_vec.is_empty() {
         let tags: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT t.content_id, t.context_module_id
-             FROM public.content_tags t
-             JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+             FROM content_tags t
+             JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
              WHERE t.content_type = 'Assignment' AND t.content_id = ANY($1)
                AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'",
         )
@@ -796,8 +796,8 @@ async fn load_with_item(
     if !dt_vec.is_empty() {
         let tags: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT t.content_id, t.context_module_id
-             FROM public.content_tags t
-             JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+             FROM content_tags t
+             JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
              WHERE t.content_type = 'DiscussionTopic' AND t.content_id = ANY($1)
                AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'",
         )
@@ -826,8 +826,8 @@ async fn load_with_item(
             }
         };
         let ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT t.context_module_id FROM public.content_tags t
-             JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+            "SELECT t.context_module_id FROM content_tags t
+             JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
              WHERE t.content_type = $1 AND t.content_id = $2
                AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'",
         )
@@ -846,7 +846,7 @@ async fn load_with_item(
             "SELECT id, assignment_id, discussion_topic_id, quiz_id, wiki_page_id, context_module_id, set_type, set_id,
                     due_at_overridden, due_at, unlock_at_overridden, unlock_at,
                     lock_at_overridden, lock_at, unassign_item
-             FROM public.assignment_overrides
+             FROM assignment_overrides
              WHERE workflow_state = 'active'
                AND (assignment_id = ANY($1) OR discussion_topic_id = ANY($2) OR context_module_id = ANY($3)
                     OR quiz_id = $4 OR wiki_page_id = $5)
@@ -882,7 +882,7 @@ async fn load_with_item(
         if !ov_ids.is_empty() {
             let aos_rows: Vec<(i64, Option<i64>, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
                 "SELECT assignment_override_id, assignment_id, discussion_topic_id, context_module_id, user_id
-                 FROM public.assignment_override_students
+                 FROM assignment_override_students
                  WHERE assignment_override_id = ANY($1) AND workflow_state <> 'deleted'
                  ORDER BY id",
             )
@@ -933,7 +933,7 @@ async fn load_with_item(
         sqlx::query_as(
             "SELECT id, context_id, context_type, workflow_state, group_category_id, leader_id,
                     non_collaborative, join_level
-             FROM public.groups
+             FROM groups
              WHERE id = ANY($1) OR (context_type = 'Course' AND context_id = ANY($2))",
         )
         .bind(&group_vec)
@@ -970,7 +970,7 @@ async fn load_with_item(
     let gc_vec: Vec<i64> = gc_ids.into_iter().collect();
     if !gc_vec.is_empty() {
         let gc_rows: Vec<(i64, Option<String>, Option<bool>)> = sqlx::query_as(
-            "SELECT id, role, non_collaborative FROM public.group_categories WHERE id = ANY($1)",
+            "SELECT id, role, non_collaborative FROM group_categories WHERE id = ANY($1)",
         )
         .bind(&gc_vec)
         .fetch_all(pool)
@@ -989,7 +989,7 @@ async fn load_with_item(
     let all_group_vec: Vec<i64> = group_ids.into_iter().collect();
     if !all_group_vec.is_empty() {
         let gm_rows: Vec<(i64, i64, Option<bool>)> = sqlx::query_as(
-            "SELECT group_id, user_id, moderator FROM public.group_memberships
+            "SELECT group_id, user_id, moderator FROM group_memberships
              WHERE group_id = ANY($1) AND workflow_state = 'accepted'",
         )
         .bind(&all_group_vec)
@@ -1009,7 +1009,7 @@ async fn load_with_item(
     let course_vec: Vec<i64> = course_ids.into_iter().collect();
     if !course_vec.is_empty() {
         let sec_rows: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT course_id, id FROM public.course_sections
+            "SELECT course_id, id FROM course_sections
              WHERE course_id = ANY($1) AND workflow_state = 'active'",
         )
         .bind(&course_vec)
@@ -1023,7 +1023,7 @@ async fn load_with_item(
         }
 
         let pp_rows: Vec<(Option<i64>, Option<i64>, bool)> = sqlx::query_as(
-            "SELECT course_id, assignment_id, post_manually FROM public.post_policies
+            "SELECT course_id, assignment_id, post_manually FROM post_policies
              WHERE course_id = ANY($1) OR assignment_id = ANY($2)",
         )
         .bind(&course_vec)
@@ -1041,11 +1041,11 @@ async fn load_with_item(
 
         // Courses with grading periods (either direct course grading_period_group or via enrollment_term)
         let gp_courses: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT c.id FROM public.courses c
-             LEFT JOIN public.grading_period_groups cgpg
+            "SELECT DISTINCT c.id FROM courses c
+             LEFT JOIN grading_period_groups cgpg
                ON cgpg.course_id = c.id AND cgpg.workflow_state = 'active'
-             LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
-             LEFT JOIN public.grading_period_groups tgpg
+             LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
+             LEFT JOIN grading_period_groups tgpg
                ON tgpg.id = t.grading_period_group_id AND tgpg.workflow_state = 'active'
              WHERE c.id = ANY($1) AND (cgpg.id IS NOT NULL OR tgpg.id IS NOT NULL)",
         )
@@ -1059,8 +1059,8 @@ async fn load_with_item(
             "SELECT e.user_id, e.course_id, e.course_section_id, e.type, e.workflow_state,
                     s.state, e.associated_user_id, e.limit_privileges_to_course_section,
                     e.temporary_enrollment_source_user_id
-             FROM public.enrollments e
-             LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
+             FROM enrollments e
+             LEFT JOIN enrollment_states s ON s.enrollment_id = e.id
              WHERE e.course_id = ANY($1)
              ORDER BY e.id",
         )
@@ -1109,7 +1109,7 @@ async fn load_with_item(
     if !gp_vec.is_empty() {
         let rows: Vec<(i64, String, Option<NaiveDateTime>, NaiveDateTime)> = sqlx::query_as(
             "SELECT id, workflow_state, close_date, end_date
-             FROM public.grading_periods WHERE id = ANY($1)",
+             FROM grading_periods WHERE id = ANY($1)",
         )
         .bind(&gp_vec)
         .fetch_all(pool)

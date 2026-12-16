@@ -1,12 +1,10 @@
-//! Shard routing. With no `switchman_shards` row marked default, Switchman's
-//! `DefaultShard` owns every id and a global id equals its local id. Only that
-//! shard is wired; another shard slots in as one more entry in `pools`.
-//! Nothing read from `switchman_shards` is cached, so a row specs create or
-//! delete takes effect on the next lookup (test-mode contract, Reset).
+//! Switchman reads return ids relative to the default shard. Keep foreign
+//! ids global through lookup, policy and rendering. Localizing them in a
+//! handler would conflate e.g. two accounts with the same primary key.
 
-use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use canvas_core::id::GlobalId;
+use canvas_core::id::{GlobalId, IDS_PER_SHARD};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
@@ -14,15 +12,15 @@ use crate::DbConfig;
 
 #[derive(Clone)]
 pub struct Shards {
-    /// Key 0 is the default shard.
-    pools: HashMap<i64, PgPool>,
+    pool: PgPool,
+    // Bound the cache even when requests name arbitrary sets of shards.
+    last: Arc<Mutex<Option<Selection>>>,
 }
 
-/// Where a record lives: the pool to query and the id as stored there.
-#[derive(Clone, Copy)]
-pub struct Shard<'a> {
-    pub pool: &'a PgPool,
-    pub local_id: i64,
+struct Selection {
+    default: i64,
+    schemas: Vec<(i64, String, i64)>,
+    pool: PgPool,
 }
 
 impl Shards {
@@ -35,32 +33,61 @@ impl Shards {
     }
 
     pub fn from_default_pool(pool: PgPool) -> Shards {
-        Shards {
-            pools: HashMap::from([(0, pool)]),
-        }
+        Shards { pool, last: Arc::default() }
     }
 
     pub fn default_pool(&self) -> &PgPool {
-        &self.pools[&0]
+        &self.pool
     }
 
-    /// `None` for an id on a shard this process has no pool for.
-    pub async fn locate(&self, id: GlobalId) -> Result<Option<Shard<'_>>, sqlx::Error> {
-        let shard = match id.shard() {
-            0 => 0,
-            s => {
-                let default_id: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM public.switchman_shards WHERE \"default\" LIMIT 1",
-                )
-                .fetch_optional(self.default_pool())
-                .await?;
-                if Some(s) == default_id { 0 } else { s }
-            }
-        };
-        Ok(self.pools.get(&shard).map(|pool| Shard {
-            pool,
-            local_id: id.local(),
-        }))
+    /// Build a read scope including the requested schemas and the default
+    /// shard (login, site admin, domain root). Recheck registration and
+    /// namespace OIDs every request: specs drop and recreate shard schemas.
+    /// Only connections in this pool see the temporary, read-only views.
+    pub async fn including(&self, ids: &[i64]) -> Result<Option<Self>, sqlx::Error> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let schemas: Vec<(i64, String, i64)> = sqlx::query_as(
+            r#"SELECT s.id, s.name, n.oid::bigint
+               FROM public.switchman_shards s JOIN pg_namespace n ON n.nspname = s.name
+               WHERE NOT s."default" AND s.id = ANY($1) AND s.name <> 'public'
+               ORDER BY s.id"#,
+        ).bind(ids).fetch_all(&self.pool).await?;
+        if schemas.is_empty() {
+            return Ok(None);
+        }
+        let default = default_shard_id(&self.pool).await?;
+        let mut last = self.last.lock().unwrap();
+        if let Some(cached) = last.as_ref()
+            && cached.default == default && cached.schemas == schemas
+        {
+            return Ok(Some(Self::from_default_pool(cached.pool.clone())));
+        }
+        let selected: Vec<i64> = schemas.iter().map(|s| s.0).collect();
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(move |conn, _| {
+                let selected = selected.clone();
+                Box::pin(async move {
+                    let views: Vec<String> = sqlx::query_scalar(include_str!("shard_views.sql"))
+                        .bind(&selected)
+                        .bind(IDS_PER_SHARD)
+                        .bind(default)
+                        .fetch_all(&mut *conn).await?;
+                    // Only allow a remote lookup on connections that carry
+                    // the matching projections, never on public shadow rows.
+                    sqlx::query("SELECT set_config('canvas.read_shards', $1::bigint[]::text, false)")
+                        .bind(&selected).execute(&mut *conn).await?;
+                    for view in views {
+                        sqlx::query(&view).persistent(false).execute(&mut *conn).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .connect_lazy_with((*self.pool.connect_options()).clone());
+        *last = Some(Selection { default, schemas, pool: pool.clone() });
+        Ok(Some(Self::from_default_pool(pool)))
     }
 }
 
@@ -102,11 +129,18 @@ pub async fn home(pool: &PgPool, id: i64) -> Result<Home, sqlx::Error> {
     })
 }
 
-/// The ids of every `switchman_shards` row but the default one.
-pub async fn other_shard_ids(pool: &PgPool) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.switchman_shards WHERE NOT \"default\"")
-        .fetch_all(pool)
-        .await
+/// Shard.relative_id_for in the request's default-relative read scope.
+pub async fn relative_id(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
+    match home(pool, id).await? {
+        Home::Default(local) => Ok(Some(local)),
+        Home::Nowhere => Ok(None),
+        Home::Other => {
+            let selected: bool = sqlx::query_scalar(
+                "SELECT COALESCE($1 = ANY(current_setting('canvas.read_shards', true)::bigint[]), false)",
+            ).bind(GlobalId(id).shard()).fetch_one(pool).await?;
+            Ok(selected.then_some(id))
+        }
+    }
 }
 
 /// The `switchman_shards` row marked default, for `Shard#as_json`.

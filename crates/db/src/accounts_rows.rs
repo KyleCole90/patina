@@ -62,7 +62,7 @@ pub async fn find_account(pool: &PgPool, id: i64) -> Result<Option<AccountRow>, 
                 allowed_services, settings, uuid, default_locale, stuck_sis_fields,
                 lti_guid, course_template_id, brand_config_md5, allow_sis_import,
                 created_at, updated_at
-         FROM public.accounts
+         FROM accounts
          WHERE id = $1",
     )
     .bind(id)
@@ -123,7 +123,7 @@ pub async fn account_chain(pool: &PgPool, id: i64) -> Result<Vec<AccountRow>, sq
                     allowed_services, settings, uuid, default_locale, stuck_sis_fields,
                     lti_guid, course_template_id, brand_config_md5, allow_sis_import,
                     created_at, updated_at, 0 AS depth
-             FROM public.accounts WHERE id = $1
+             FROM accounts WHERE id = $1
              UNION ALL
              SELECT a.id, a.name, a.parent_account_id, a.root_account_id, a.workflow_state,
                     a.sis_source_id, a.sis_batch_id, a.integration_id, a.default_time_zone,
@@ -131,7 +131,7 @@ pub async fn account_chain(pool: &PgPool, id: i64) -> Result<Vec<AccountRow>, sq
                     a.allowed_services, a.settings, a.uuid, a.default_locale, a.stuck_sis_fields,
                     a.lti_guid, a.course_template_id, a.brand_config_md5, a.allow_sis_import,
                     a.created_at, a.updated_at, c.depth + 1
-             FROM public.accounts a
+             FROM accounts a
              JOIN c ON a.id = c.parent_account_id
              WHERE c.depth < 64
          )
@@ -200,11 +200,11 @@ pub async fn root_accounts_for_ids(
                 allowed_services, settings, uuid, default_locale, stuck_sis_fields,
                 lti_guid, course_template_id, brand_config_md5, allow_sis_import,
                 created_at, updated_at
-         FROM public.accounts
+         FROM accounts
          WHERE workflow_state <> 'deleted'
            AND id IN (
                SELECT DISTINCT COALESCE(NULLIF(root_account_id, 0), id)
-               FROM public.accounts
+               FROM accounts
                WHERE workflow_state <> 'deleted' AND id = ANY($1)
            )",
     )
@@ -220,7 +220,7 @@ pub async fn user_has_active_account_user(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM public.account_users
+             SELECT 1 FROM account_users
              WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active'
          )",
     )
@@ -238,7 +238,7 @@ pub async fn active_account_ids_ordered_by_name(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.accounts
+        "SELECT id FROM accounts
          WHERE workflow_state <> 'deleted' AND id = ANY($1)
          ORDER BY name ASC, id ASC",
     )
@@ -254,11 +254,11 @@ pub async fn sub_accounts_direct(
     order_by_name: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let sql = if order_by_name {
-        "SELECT id FROM public.accounts
+        "SELECT id FROM accounts
          WHERE parent_account_id = $1 AND workflow_state <> 'deleted'
          ORDER BY name COLLATE \"und-x-icu\" ASC, id ASC"
     } else {
-        "SELECT id FROM public.accounts
+        "SELECT id FROM accounts
          WHERE parent_account_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC"
     };
@@ -274,10 +274,10 @@ pub async fn sub_accounts_recursive_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE t AS (
-             SELECT id, parent_account_id FROM public.accounts
+             SELECT id, parent_account_id FROM accounts
              WHERE workflow_state <> 'deleted' AND parent_account_id = $1
              UNION
-             SELECT a.id, a.parent_account_id FROM public.accounts a
+             SELECT a.id, a.parent_account_id FROM accounts a
              INNER JOIN t ON a.parent_account_id = t.id
              WHERE a.workflow_state <> 'deleted'
          )
@@ -298,10 +298,10 @@ pub async fn all_sub_accounts_recursive_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE t AS (
-             SELECT id, parent_account_id FROM public.accounts
+             SELECT id, parent_account_id FROM accounts
              WHERE workflow_state <> 'deleted' AND parent_account_id = $1
              UNION
-             SELECT a.id, a.parent_account_id FROM public.accounts a
+             SELECT a.id, a.parent_account_id FROM accounts a
              INNER JOIN t ON a.parent_account_id = t.id
              WHERE a.workflow_state <> 'deleted'
          )
@@ -322,10 +322,10 @@ pub async fn multi_parent_sub_accounts_recursive_ids(
     }
     sqlx::query_scalar(
         "WITH RECURSIVE t AS (
-             SELECT id, parent_account_id FROM public.accounts
+             SELECT id, parent_account_id FROM accounts
              WHERE id = ANY($1)
              UNION
-             SELECT a.id, a.parent_account_id FROM public.accounts a
+             SELECT a.id, a.parent_account_id FROM accounts a
              INNER JOIN t ON a.parent_account_id = t.id
          )
          SELECT id FROM t",
@@ -419,7 +419,7 @@ pub async fn find_direct_sub_account_by_id(
                 allowed_services, settings, uuid, default_locale, stuck_sis_fields,
                 lti_guid, course_template_id, brand_config_md5, allow_sis_import,
                 created_at, updated_at
-         FROM public.accounts
+         FROM accounts
          WHERE parent_account_id = $1 AND id = $2 AND workflow_state <> 'deleted'
          LIMIT 1",
     )
@@ -441,7 +441,7 @@ pub async fn find_direct_sub_account_by_name(
                 allowed_services, settings, uuid, default_locale, stuck_sis_fields,
                 lti_guid, course_template_id, brand_config_md5, allow_sis_import,
                 created_at, updated_at
-         FROM public.accounts
+         FROM accounts
          WHERE parent_account_id = $1 AND name = $2 AND workflow_state <> 'deleted'
          ORDER BY id ASC
          LIMIT 1",
@@ -459,7 +459,7 @@ pub async fn find_template_course(
     course_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.courses
+        "SELECT id FROM courses
          WHERE id = $1 AND root_account_id = $2 AND template = true AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
@@ -782,61 +782,61 @@ pub struct CoursesApiFilter {
 }
 
 fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &CoursesApiFilter) {
-    qb.push(" FROM public.courses");
+    qb.push(" FROM courses");
     if let Some((kind, key)) = &f.copied_asset {
         qb.push(" INNER JOIN public.").push(kind.table())
-            .push(" AS copied ON copied.context_id = public.courses.id AND copied.context_type = 'Course' AND copied.migration_id = ")
+            .push(" AS copied ON copied.context_id = courses.id AND copied.context_type = 'Course' AND copied.migration_id = ")
             .push_bind(key.clone());
         if matches!(kind, CopiedAsset::ModuleItem) {
             qb.push(" AND copied.tag_type = 'context_module'");
         }
     }
     if f.completed.is_some() || f.starts_before.is_some() || f.ends_after.is_some() {
-        qb.push(" INNER JOIN public.enrollment_terms ON public.enrollment_terms.id = public.courses.enrollment_term_id");
+        qb.push(" INNER JOIN enrollment_terms ON enrollment_terms.id = courses.enrollment_term_id");
     }
     if let Some(bp) = f.blueprint {
         if bp {
-            qb.push(" INNER JOIN public.master_courses_master_templates ON public.master_courses_master_templates.course_id = public.courses.id");
+            qb.push(" INNER JOIN master_courses_master_templates ON master_courses_master_templates.course_id = courses.id");
         } else {
-            qb.push(" LEFT OUTER JOIN public.master_courses_master_templates ON public.master_courses_master_templates.course_id = public.courses.id");
+            qb.push(" LEFT OUTER JOIN master_courses_master_templates ON master_courses_master_templates.course_id = courses.id");
         }
     }
     if let Some(bpa) = f.blueprint_associated {
         if bpa {
-            qb.push(" INNER JOIN public.master_courses_child_subscriptions ON public.master_courses_child_subscriptions.child_course_id = public.courses.id");
+            qb.push(" INNER JOIN master_courses_child_subscriptions ON master_courses_child_subscriptions.child_course_id = courses.id");
         } else {
-            qb.push(" LEFT OUTER JOIN public.master_courses_child_subscriptions ON public.master_courses_child_subscriptions.child_course_id = public.courses.id");
+            qb.push(" LEFT OUTER JOIN master_courses_child_subscriptions ON master_courses_child_subscriptions.child_course_id = courses.id");
         }
     }
 
     qb.push(" WHERE ");
     if f.is_root {
-        qb.push("public.courses.root_account_id = ");
+        qb.push("courses.root_account_id = ");
         qb.push_bind(f.account_id);
     } else if f.include_crosslisted {
-        qb.push("EXISTS (SELECT 1 FROM public.course_account_associations WHERE course_account_associations.account_id = ");
+        qb.push("EXISTS (SELECT 1 FROM course_account_associations WHERE course_account_associations.account_id = ");
         qb.push_bind(f.account_id);
-        qb.push(" AND course_account_associations.course_id = public.courses.id)");
+        qb.push(" AND course_account_associations.course_id = courses.id)");
     } else {
-        qb.push("EXISTS (SELECT 1 FROM public.course_account_associations WHERE course_account_associations.account_id = ");
+        qb.push("EXISTS (SELECT 1 FROM course_account_associations WHERE course_account_associations.account_id = ");
         qb.push_bind(f.account_id);
-        qb.push(" AND course_account_associations.course_section_id IS NULL AND course_account_associations.course_id = public.courses.id)");
+        qb.push(" AND course_account_associations.course_section_id IS NULL AND course_account_associations.course_id = courses.id)");
     }
 
-    qb.push(" AND public.courses.workflow_state = ANY(");
+    qb.push(" AND courses.workflow_state = ANY(");
     qb.push_bind(f.states.clone());
     qb.push(")");
 
     if let Some(with_e) = f.with_enrollments {
         if with_e {
-            qb.push(" AND EXISTS (SELECT 1 FROM public.enrollments WHERE enrollments.workflow_state = 'active' AND enrollments.course_id = public.courses.id)");
+            qb.push(" AND EXISTS (SELECT 1 FROM enrollments WHERE enrollments.workflow_state = 'active' AND enrollments.course_id = courses.id)");
         } else {
-            qb.push(" AND NOT EXISTS (SELECT 1 FROM public.enrollments WHERE enrollments.workflow_state = 'active' AND enrollments.course_id = public.courses.id)");
+            qb.push(" AND NOT EXISTS (SELECT 1 FROM enrollments WHERE enrollments.workflow_state = 'active' AND enrollments.course_id = courses.id)");
         }
     }
 
     if f.enrollment_workflow_states.is_some() || f.enrollment_types.is_some() {
-        qb.push(" AND EXISTS (SELECT 1 FROM public.enrollments WHERE enrollments.course_id = public.courses.id");
+        qb.push(" AND EXISTS (SELECT 1 FROM enrollments WHERE enrollments.course_id = courses.id");
         if let Some(states) = &f.enrollment_workflow_states {
             if !states.is_empty() {
                 qb.push(" AND enrollments.workflow_state = ANY(");
@@ -856,15 +856,15 @@ fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &Co
 
     if let Some(completed) = f.completed {
         if completed {
-            qb.push(" AND (public.courses.workflow_state = 'completed' OR public.courses.conclude_at < ");
+            qb.push(" AND (courses.workflow_state = 'completed' OR courses.conclude_at < ");
             qb.push_bind(f.now);
-            qb.push(" OR (public.courses.conclude_at IS NULL AND public.enrollment_terms.end_at < ");
+            qb.push(" OR (courses.conclude_at IS NULL AND enrollment_terms.end_at < ");
             qb.push_bind(f.now);
             qb.push("))");
         } else {
-            qb.push(" AND public.courses.workflow_state <> 'completed' AND (public.courses.conclude_at IS NULL OR public.courses.conclude_at >= ");
+            qb.push(" AND courses.workflow_state <> 'completed' AND (courses.conclude_at IS NULL OR courses.conclude_at >= ");
             qb.push_bind(f.now);
-            qb.push(") AND (public.courses.conclude_at IS NOT NULL OR public.enrollment_terms.end_at IS NULL OR public.enrollment_terms.end_at >= ");
+            qb.push(") AND (courses.conclude_at IS NOT NULL OR enrollment_terms.end_at IS NULL OR enrollment_terms.end_at >= ");
             qb.push_bind(f.now);
             qb.push(")");
         }
@@ -872,46 +872,46 @@ fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &Co
 
     if let Some(bp) = f.blueprint {
         if bp {
-            qb.push(" AND public.master_courses_master_templates.workflow_state <> 'deleted'");
+            qb.push(" AND master_courses_master_templates.workflow_state <> 'deleted'");
         } else {
-            qb.push(" AND (public.master_courses_master_templates.id IS NULL OR public.master_courses_master_templates.workflow_state = 'deleted')");
+            qb.push(" AND (master_courses_master_templates.id IS NULL OR master_courses_master_templates.workflow_state = 'deleted')");
         }
     }
 
     if let Some(bpa) = f.blueprint_associated {
         if bpa {
-            qb.push(" AND public.master_courses_child_subscriptions.workflow_state <> 'deleted'");
+            qb.push(" AND master_courses_child_subscriptions.workflow_state <> 'deleted'");
         } else {
-            qb.push(" AND (public.master_courses_child_subscriptions.id IS NULL OR public.master_courses_child_subscriptions.workflow_state = 'deleted')");
+            qb.push(" AND (master_courses_child_subscriptions.id IS NULL OR master_courses_child_subscriptions.workflow_state = 'deleted')");
         }
     }
 
     if let Some(pub_flag) = f.public {
-        qb.push(" AND public.courses.is_public = ");
+        qb.push(" AND courses.is_public = ");
         qb.push_bind(pub_flag);
     }
 
     if f.homeroom {
-        qb.push(" AND public.courses.homeroom_course = true");
+        qb.push(" AND courses.homeroom_course = true");
     }
 
     if let Some(cll) = f.career_learning_library_only {
-        qb.push(" AND public.courses.career_learning_library_only = ");
+        qb.push(" AND courses.career_learning_library_only = ");
         qb.push_bind(cll);
     }
 
     if let Some(sb) = f.starts_before {
-        qb.push(" AND ((public.courses.start_at IS NULL AND public.enrollment_terms.start_at IS NULL) OR public.courses.start_at <= ");
+        qb.push(" AND ((courses.start_at IS NULL AND enrollment_terms.start_at IS NULL) OR courses.start_at <= ");
         qb.push_bind(sb);
-        qb.push(" OR public.enrollment_terms.start_at <= ");
+        qb.push(" OR enrollment_terms.start_at <= ");
         qb.push_bind(sb);
         qb.push(")");
     }
 
     if let Some(ea) = f.ends_after {
-        qb.push(" AND ((public.courses.conclude_at IS NULL AND public.enrollment_terms.end_at IS NULL) OR public.courses.conclude_at >= ");
+        qb.push(" AND ((courses.conclude_at IS NULL AND enrollment_terms.end_at IS NULL) OR courses.conclude_at >= ");
         qb.push_bind(ea);
-        qb.push(" OR public.enrollment_terms.end_at >= ");
+        qb.push(" OR enrollment_terms.end_at >= ");
         qb.push_bind(ea);
         qb.push(")");
     }
@@ -920,7 +920,7 @@ fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &Co
         if teachers.is_empty() {
             qb.push(" AND 1 = 0");
         } else {
-            qb.push(" AND EXISTS (SELECT 1 FROM public.enrollments WHERE enrollments.workflow_state <> 'deleted' AND enrollments.course_id = public.courses.id AND enrollments.type = 'TeacherEnrollment' AND enrollments.user_id = ANY(");
+            qb.push(" AND EXISTS (SELECT 1 FROM enrollments WHERE enrollments.workflow_state <> 'deleted' AND enrollments.course_id = courses.id AND enrollments.type = 'TeacherEnrollment' AND enrollments.user_id = ANY(");
             qb.push_bind(teachers.clone());
             qb.push("))");
         }
@@ -930,14 +930,14 @@ fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &Co
         if subaccounts.is_empty() {
             qb.push(" AND 1 = 0");
         } else {
-            qb.push(" AND EXISTS (SELECT 1 FROM public.course_account_associations WHERE course_account_associations.course_id = public.courses.id AND course_account_associations.account_id = ANY(");
+            qb.push(" AND EXISTS (SELECT 1 FROM course_account_associations WHERE course_account_associations.course_id = courses.id AND course_account_associations.account_id = ANY(");
             qb.push_bind(subaccounts.clone());
             qb.push("))");
         }
     }
 
     if let Some(terms) = &f.enrollment_term_ids {
-        qb.push(" AND public.courses.enrollment_term_id = ANY(");
+        qb.push(" AND courses.enrollment_term_id = ANY(");
         qb.push_bind(terms.clone());
         qb.push(")");
     }
@@ -946,21 +946,21 @@ fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &Co
         let escaped = escape_like(term);
         let pat = format!("%{escaped}%");
         if f.search_by_teacher {
-            qb.push(" AND EXISTS (SELECT 1 FROM public.enrollments INNER JOIN public.users ON public.users.id = public.enrollments.user_id WHERE public.enrollments.type = 'TeacherEnrollment' AND public.enrollments.workflow_state IN ('active', 'invited', 'creation_pending') AND public.enrollments.course_id = public.courses.id AND LOWER(public.users.name) LIKE LOWER(");
+            qb.push(" AND EXISTS (SELECT 1 FROM enrollments INNER JOIN users ON users.id = enrollments.user_id WHERE enrollments.type = 'TeacherEnrollment' AND enrollments.workflow_state IN ('active', 'invited', 'creation_pending') AND enrollments.course_id = courses.id AND LOWER(users.name) LIKE LOWER(");
             qb.push_bind(pat);
             qb.push(") ESCAPE '!')");
         } else {
-            qb.push(" AND (LOWER(public.courses.course_code) LIKE LOWER(");
+            qb.push(" AND (LOWER(courses.course_code) LIKE LOWER(");
             qb.push_bind(pat.clone());
-            qb.push(") ESCAPE '!' OR LOWER(public.courses.name) LIKE LOWER(");
+            qb.push(") ESCAPE '!' OR LOWER(courses.name) LIKE LOWER(");
             qb.push_bind(pat.clone());
             qb.push(") ESCAPE '!'");
             if let Some(cid) = f.search_id {
-                qb.push(" OR public.courses.id = ");
+                qb.push(" OR courses.id = ");
                 qb.push_bind(cid);
             }
             if f.search_can_read_sis {
-                qb.push(" OR LOWER(public.courses.sis_source_id) LIKE LOWER(");
+                qb.push(" OR LOWER(courses.sis_source_id) LIKE LOWER(");
                 qb.push_bind(pat);
                 qb.push(") ESCAPE '!'");
             }
@@ -998,45 +998,45 @@ pub async fn query_account_courses(
     offset: i64,
     limit: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let mut qb = QueryBuilder::new("SELECT public.courses.id");
+    let mut qb = QueryBuilder::new("SELECT courses.id");
     push_courses_from_and_where(&mut qb, f);
 
     let order_expr = match f.sort.as_deref() {
         Some("a11y_active_issue_count") => {
             "(SELECT CASE acs.workflow_state WHEN 'active' THEN 1 WHEN 'in_progress' THEN 2
                WHEN 'queued' THEN 3 WHEN 'failed' THEN 4 ELSE 5 END
-               FROM public.accessibility_course_statistics acs
-               WHERE acs.course_id = public.courses.id AND acs.workflow_state <> 'deleted' LIMIT 1),
-             (SELECT COALESCE(acs.active_issue_count, 0) FROM public.accessibility_course_statistics acs
-               WHERE acs.course_id = public.courses.id AND acs.workflow_state = 'active' LIMIT 1)"
+               FROM accessibility_course_statistics acs
+               WHERE acs.course_id = courses.id AND acs.workflow_state <> 'deleted' LIMIT 1),
+             (SELECT COALESCE(acs.active_issue_count, 0) FROM accessibility_course_statistics acs
+               WHERE acs.course_id = courses.id AND acs.workflow_state = 'active' LIMIT 1)"
         }
         Some("a11y_resolved_issue_count") => {
             "(SELECT CASE WHEN acs.resolved_issue_count IS NULL THEN 1 ELSE 0 END
-               FROM public.accessibility_course_statistics acs
-               WHERE acs.course_id = public.courses.id AND acs.workflow_state <> 'deleted' LIMIT 1),
-             (SELECT COALESCE(acs.resolved_issue_count, 0) FROM public.accessibility_course_statistics acs
-               WHERE acs.course_id = public.courses.id AND acs.workflow_state <> 'deleted' LIMIT 1)"
+               FROM accessibility_course_statistics acs
+               WHERE acs.course_id = courses.id AND acs.workflow_state <> 'deleted' LIMIT 1),
+             (SELECT COALESCE(acs.resolved_issue_count, 0) FROM accessibility_course_statistics acs
+               WHERE acs.course_id = courses.id AND acs.workflow_state <> 'deleted' LIMIT 1)"
         }
         Some("course_status") => {
-            "(CASE WHEN public.courses.workflow_state = 'available' THEN 1 WHEN public.courses.workflow_state = 'completed' THEN 2 ELSE 0 END)"
+            "(CASE WHEN courses.workflow_state = 'available' THEN 1 WHEN courses.workflow_state = 'completed' THEN 2 ELSE 0 END)"
         }
-        Some("course_name") => "public.courses.name COLLATE \"und-x-icu\"",
-        Some("sis_course_id") => "public.courses.sis_source_id",
+        Some("course_name") => "courses.name COLLATE \"und-x-icu\"",
+        Some("sis_course_id") => "courses.sis_source_id",
         Some("teacher") => {
-            "(SELECT public.users.sortable_name COLLATE \"und-x-icu\" FROM public.users \
-              JOIN public.enrollments ON public.users.id = public.enrollments.user_id \
-              WHERE public.enrollments.workflow_state <> 'deleted' \
-                AND public.enrollments.type = 'TeacherEnrollment' \
-                AND public.enrollments.course_id = public.courses.id \
-              ORDER BY public.users.sortable_name COLLATE \"und-x-icu\" LIMIT 1)"
+            "(SELECT users.sortable_name COLLATE \"und-x-icu\" FROM users \
+              JOIN enrollments ON users.id = enrollments.user_id \
+              WHERE enrollments.workflow_state <> 'deleted' \
+                AND enrollments.type = 'TeacherEnrollment' \
+                AND enrollments.course_id = courses.id \
+              ORDER BY users.sortable_name COLLATE \"und-x-icu\" LIMIT 1)"
         }
         Some("subaccount" | "account_name") => {
-            "(SELECT public.accounts.name COLLATE \"und-x-icu\" FROM public.accounts WHERE public.accounts.id = public.courses.account_id)"
+            "(SELECT accounts.name COLLATE \"und-x-icu\" FROM accounts WHERE accounts.id = courses.account_id)"
         }
         Some("term") => {
-            "(SELECT public.enrollment_terms.name COLLATE \"und-x-icu\" FROM public.enrollment_terms WHERE public.enrollment_terms.id = public.courses.enrollment_term_id)"
+            "(SELECT enrollment_terms.name COLLATE \"und-x-icu\" FROM enrollment_terms WHERE enrollment_terms.id = courses.enrollment_term_id)"
         }
-        _ => "public.courses.id",
+        _ => "courses.id",
     };
 
     qb.push(" ORDER BY ");
@@ -1044,9 +1044,9 @@ pub async fn query_account_courses(
     if f.sort.is_some() {
         if let Some(desc) = f.order_desc {
             if desc {
-                qb.push(" DESC, public.courses.id DESC");
+                qb.push(" DESC, courses.id DESC");
             } else {
-                qb.push(", public.courses.id");
+                qb.push(", courses.id");
             }
         }
     }
@@ -1069,7 +1069,7 @@ pub async fn find_enrollment_terms(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.enrollment_terms
+        "SELECT id FROM enrollment_terms
          WHERE root_account_id = $1 AND id = ANY($2) AND workflow_state <> 'deleted'",
     )
     .bind(root_account_id)
@@ -1085,7 +1085,7 @@ pub async fn find_enrollment_term_by_sis(
     sis_source_id: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.enrollment_terms
+        "SELECT id FROM enrollment_terms
          WHERE root_account_id = $1 AND sis_source_id = $2 AND workflow_state <> 'deleted'
          LIMIT 1",
     )
@@ -1196,7 +1196,7 @@ pub async fn accessibility_course_statistics_for_courses(
     sqlx::query_as::<_, AccessibilityCourseStatRow>(
         "SELECT id, course_id, active_issue_count, resolved_issue_count,
                 workflow_state, created_at, updated_at
-         FROM public.accessibility_course_statistics
+         FROM accessibility_course_statistics
          WHERE course_id = ANY($1)",
     )
     .bind(course_ids)
@@ -1268,7 +1268,7 @@ pub async fn find_account_full(
                 turnitin_originality, account_calendar_subscription_type,
                 latest_outcome_import_id, course_template_id, account_calendar_visible,
                 grading_standard_id
-         FROM public.accounts
+         FROM accounts
          WHERE id = $1",
     )
     .bind(id)
@@ -1512,9 +1512,9 @@ pub struct AccountCounts {
 }
 
 const ACCOUNT_COUNTS: &str = "SELECT a.id, a.name,
-        (SELECT COUNT(*) FROM public.courses c WHERE c.account_id = a.id AND c.workflow_state <> 'deleted') AS course_count,
-        (SELECT COUNT(*) FROM public.accounts s WHERE s.parent_account_id = a.id AND s.workflow_state <> 'deleted') AS sub_account_count
-     FROM public.accounts a";
+        (SELECT COUNT(*) FROM courses c WHERE c.account_id = a.id AND c.workflow_state <> 'deleted') AS course_count,
+        (SELECT COUNT(*) FROM accounts s WHERE s.parent_account_id = a.id AND s.workflow_state <> 'deleted') AS sub_account_count
+     FROM accounts a";
 
 pub async fn account_counts(pool: &PgPool, id: i64) -> Result<Option<AccountCounts>, sqlx::Error> {
     sqlx::query_as(&format!("{ACCOUNT_COUNTS} WHERE a.id = $1")).bind(id).fetch_optional(pool).await

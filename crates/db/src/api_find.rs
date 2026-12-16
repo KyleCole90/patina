@@ -8,7 +8,7 @@ use sqlx::PgPool;
 pub async fn course_id_by(pool: &PgPool, column: CourseColumn, value: &str, root_account_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     let col = column.name();
     let ids: Vec<i64> = sqlx::query_scalar(&format!(
-        "SELECT id FROM public.courses WHERE {col} = $1 AND root_account_id = $2 ORDER BY id LIMIT 2"
+        "SELECT id FROM courses WHERE {col} = $1 AND root_account_id = $2 ORDER BY id LIMIT 2"
     ))
     .bind(value)
     .bind(root_account_id)
@@ -47,7 +47,7 @@ pub async fn mapped_course_ids(
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    let mut q = sqlx::QueryBuilder::new("SELECT id FROM public.courses WHERE root_account_id = ");
+    let mut q = sqlx::QueryBuilder::new("SELECT id FROM courses WHERE root_account_id = ");
     q.push_bind(root_account_id).push(" AND (");
     for (index, (column, ids)) in columns.iter().enumerate() {
         if index > 0 {
@@ -61,7 +61,7 @@ pub async fn mapped_course_ids(
 /// The `locale` of an active course (for `infer_locale`'s first source).
 pub async fn course_locale(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
     Ok(sqlx::query_scalar::<_, Option<String>>(
-        "SELECT locale FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted'",
+        "SELECT locale FROM courses WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -90,12 +90,12 @@ pub enum UserColumn {
 pub async fn user_id_by(pool: &PgPool, column: UserColumn, value: &str, root_account_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     let scoped = |cond: &str| {
         format!(
-            "SELECT DISTINCT u.id FROM public.users u
-             JOIN public.pseudonyms p ON p.user_id = u.id AND p.workflow_state <> 'deleted'
+            "SELECT DISTINCT u.id FROM users u
+             JOIN pseudonyms p ON p.user_id = u.id AND p.workflow_state <> 'deleted'
              WHERE p.account_id = $2 AND {cond} ORDER BY u.id LIMIT 2"
         )
     };
-    let unscoped = |col: &str| format!("SELECT id FROM public.users WHERE {col} = $1 AND $2::bigint IS NOT NULL ORDER BY id LIMIT 2");
+    let unscoped = |col: &str| format!("SELECT id FROM users WHERE {col} = $1 AND $2::bigint IS NOT NULL ORDER BY id LIMIT 2");
     let sql = match column {
         UserColumn::SisUserId => scoped("p.sis_user_id = $1"),
         UserColumn::SisLoginId => scoped("LOWER(p.unique_id) = LOWER($1)"),
@@ -103,7 +103,7 @@ pub async fn user_id_by(pool: &PgPool, column: UserColumn, value: &str, root_acc
         UserColumn::LtiContextId => unscoped("lti_context_id"),
         UserColumn::LtiId => unscoped("lti_id"),
         UserColumn::Uuid => unscoped("uuid"),
-        UserColumn::LtiUserId => "SELECT DISTINCT u.id FROM public.users u
+        UserColumn::LtiUserId => "SELECT DISTINCT u.id FROM users u
              LEFT JOIN public.user_past_lti_ids p ON p.user_id = u.id
              WHERE (u.lti_context_id = $1 OR p.user_lti_context_id = $1) AND $2::bigint IS NOT NULL
              ORDER BY u.id LIMIT 2"
@@ -163,7 +163,7 @@ pub async fn assignment_id_by(
     active: bool,
 ) -> Result<Option<i64>, sqlx::Error> {
     let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT id FROM public.assignments WHERE type = 'Assignment'",
+        "SELECT id FROM assignments WHERE type = 'Assignment'",
     );
     match key {
         AssignmentKey::Sis(value) => {

@@ -239,8 +239,8 @@ fn uniq_i64(iter: impl IntoIterator<Item = i64>) -> Vec<i64> {
 /// in (any state).
 pub async fn node_user_shared_course_ids(pool: &PgPool, viewer: i64, target: i64) -> Result<Vec<CourseId>, sqlx::Error> {
     let rows: Vec<(i64,)> = sqlx::query_as(
-        "SELECT DISTINCT e1.course_id FROM public.enrollments e1
-         JOIN public.enrollments e2 ON e2.course_id = e1.course_id
+        "SELECT DISTINCT e1.course_id FROM enrollments e1
+         JOIN enrollments e2 ON e2.course_id = e1.course_id
          WHERE e1.user_id = $1 AND e2.user_id = $2 ORDER BY 1",
     )
     .bind(target)
@@ -258,7 +258,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
     let mut group_ids: BTreeSet<i64> = scope.groups.iter().copied().collect();
     if !scope.group_memberships.is_empty() {
         let gm_groups: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT group_id FROM public.group_memberships WHERE id = ANY($1)",
+            "SELECT DISTINCT group_id FROM group_memberships WHERE id = ANY($1)",
         )
         .bind(uniq_i64(scope.group_memberships.iter().copied()))
         .fetch_all(pool)
@@ -274,7 +274,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
         sqlx::query_as(
             "SELECT id, context_type, context_id, group_category_id, leader_id,
                     non_collaborative, join_level, workflow_state
-             FROM public.groups WHERE id = ANY($1)",
+             FROM groups WHERE id = ANY($1)",
         )
         .bind(&group_id_vec)
         .fetch_all(pool)
@@ -324,7 +324,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
     } else {
         sqlx::query_as(
             "SELECT id, context_type, context_id, role, self_signup, self_signup_end_at, non_collaborative
-             FROM public.group_categories WHERE id = ANY($1)",
+             FROM group_categories WHERE id = ANY($1)",
         )
         .bind(&cat_id_vec)
         .fetch_all(pool)
@@ -361,7 +361,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
         } else {
             sqlx::query_as(
                 "SELECT id, group_id, user_id, workflow_state, moderator
-                 FROM public.group_memberships
+                 FROM group_memberships
                  WHERE group_id = ANY($1) OR id = ANY($2)
                  ORDER BY id",
             )
@@ -391,7 +391,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
     // 5. Discover courses from scoped enrollments and course_sections.
     if !scope.enrollments.is_empty() {
         let enr_courses: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT course_id, user_id FROM public.enrollments WHERE id = ANY($1)",
+            "SELECT course_id, user_id FROM enrollments WHERE id = ANY($1)",
         )
         .bind(uniq_i64(scope.enrollments.iter().copied()))
         .fetch_all(pool)
@@ -403,7 +403,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
     }
     if !scope.course_sections.is_empty() {
         let sec_courses: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT course_id FROM public.course_sections WHERE id = ANY($1)",
+            "SELECT DISTINCT course_id FROM course_sections WHERE id = ANY($1)",
         )
         .bind(uniq_i64(scope.course_sections.iter().copied()))
         .fetch_all(pool)
@@ -418,7 +418,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
     } else {
         sqlx::query_as(
             "SELECT id, course_id, workflow_state
-             FROM public.course_sections
+             FROM course_sections
              WHERE course_id = ANY($1) OR id = ANY($2)
              ORDER BY id",
         )
@@ -455,8 +455,8 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
                         e.limit_privileges_to_course_section,
                         e.temporary_enrollment_source_user_id,
                         e.associated_user_id
-                 FROM public.enrollments e
-                 LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
+                 FROM enrollments e
+                 LEFT JOIN enrollment_states s ON s.enrollment_id = e.id
                  WHERE e.course_id = ANY($1) OR e.id = ANY($2)
                  ORDER BY e.id",
             )
@@ -500,7 +500,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
     // 8. Load courses.allow_student_organized_groups and users.show_user_services.
     if !course_id_vec.is_empty() {
         let rows: Vec<(i64, Option<bool>)> = sqlx::query_as(
-            "SELECT id, allow_student_organized_groups FROM public.courses WHERE id = ANY($1)",
+            "SELECT id, allow_student_organized_groups FROM courses WHERE id = ANY($1)",
         )
         .bind(&course_id_vec)
         .fetch_all(pool)
@@ -514,7 +514,7 @@ pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sql
     let user_id_vec: Vec<i64> = user_ids.iter().copied().collect();
     if !user_id_vec.is_empty() {
         let rows: Vec<(i64, Option<bool>)> = sqlx::query_as(
-            "SELECT id, show_user_services FROM public.users WHERE id = ANY($1)",
+            "SELECT id, show_user_services FROM users WHERE id = ANY($1)",
         )
         .bind(&user_id_vec)
         .fetch_all(pool)

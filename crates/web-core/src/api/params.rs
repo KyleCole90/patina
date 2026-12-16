@@ -162,6 +162,10 @@ pub struct Params {
 }
 
 impl Params {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &Param)> {
+        self.tree.iter()
+    }
+
     pub fn from_query(raw: &str) -> Params {
         let query: Vec<(String, String)> = form_urlencoded::parse(raw.as_bytes())
             .map(|(k, v)| (k.into_owned(), v.into_owned()))

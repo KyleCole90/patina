@@ -42,7 +42,7 @@ pub async fn users(pool: &PgPool, ids: &[i64]) -> Result<Vec<User>, sqlx::Error>
         "SELECT id, name, sortable_name, short_name, created_at, workflow_state, merged_into_user_id,
                 pronouns, avatar_image_url, avatar_image_source, avatar_state, locale, preferences, uuid,
                 EXISTS (SELECT 1 FROM public.user_past_lti_ids x WHERE x.user_id = users.id) AS has_past_lti_ids
-         FROM public.users WHERE id = ANY($1)",
+         FROM users WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -68,7 +68,7 @@ pub async fn pseudonyms(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<Pseudonym
     sqlx::query_as(
         "SELECT id, user_id, account_id, unique_id, sis_user_id, integration_id, sis_batch_id,
                 workflow_state, position
-         FROM public.pseudonyms WHERE user_id = ANY($1) ORDER BY position, id",
+         FROM pseudonyms WHERE user_id = ANY($1) ORDER BY position, id",
     )
     .bind(user_ids)
     .fetch_all(pool)
@@ -79,7 +79,7 @@ pub async fn pseudonyms_by_id(pool: &PgPool, ids: &[i64]) -> Result<Vec<Pseudony
     sqlx::query_as(
         "SELECT id, user_id, account_id, unique_id, sis_user_id, integration_id, sis_batch_id,
                 workflow_state, position
-         FROM public.pseudonyms WHERE id = ANY($1)",
+         FROM pseudonyms WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -89,7 +89,7 @@ pub async fn pseudonyms_by_id(pool: &PgPool, ids: &[i64]) -> Result<Vec<Pseudony
 /// `User#email_channel`: the first unretired email channel by position.
 pub async fn emails(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT ON (user_id) user_id, path FROM public.communication_channels
+        "SELECT DISTINCT ON (user_id) user_id, path FROM communication_channels
          WHERE user_id = ANY($1) AND path_type = 'email' AND workflow_state <> 'retired'
          ORDER BY user_id, position, id",
     )
@@ -108,7 +108,7 @@ pub struct Profile {
 
 pub async fn profiles(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<Profile>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT user_id, bio, title, pronunciation FROM public.user_profiles WHERE user_id = ANY($1)",
+        "SELECT user_id, bio, title, pronunciation FROM user_profiles WHERE user_id = ANY($1)",
     )
     .bind(user_ids)
     .fetch_all(pool)
@@ -148,7 +148,7 @@ const ENROLLMENT_COLUMNS: &str = "e.id, e.root_account_id, e.user_id, e.course_i
     e.sis_batch_id, e.sis_pseudonym_id";
 
 pub async fn enrollments(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enrollment>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {ENROLLMENT_COLUMNS} FROM public.enrollments e WHERE e.id = ANY($1)"))
+    sqlx::query_as(&format!("SELECT {ENROLLMENT_COLUMNS} FROM enrollments e WHERE e.id = ANY($1)"))
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -182,8 +182,8 @@ pub async fn course_enrollments_for_users(
         }
     };
     sqlx::query_as(&format!(
-        "SELECT {ENROLLMENT_COLUMNS} FROM public.enrollments e
-         INNER JOIN public.course_sections s ON s.id = e.course_section_id
+        "SELECT {ENROLLMENT_COLUMNS} FROM enrollments e
+         INNER JOIN course_sections s ON s.id = e.course_section_id
          WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND e.user_id = ANY($2)
            AND ($3::text[] IS NULL OR e.workflow_state = ANY($3)) AND {fixed}
            AND ($4::text[] IS NULL OR e.type = ANY($4))
@@ -205,8 +205,8 @@ pub async fn not_ended_student_enrollments(
     user_ids: &[i64],
 ) -> Result<Vec<Enrollment>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {ENROLLMENT_COLUMNS} FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id AND c.workflow_state <> 'deleted'
+        "SELECT {ENROLLMENT_COLUMNS} FROM enrollments e
+         JOIN courses c ON c.id = e.course_id AND c.workflow_state <> 'deleted'
          WHERE e.course_id = $1 AND e.user_id = ANY($2)
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
            AND ((e.type = 'StudentEnrollment' AND e.workflow_state IN ('invited', 'active', 'completed'))
@@ -227,7 +227,7 @@ pub async fn enrollment_sis_pseudonyms(
     user_ids: &[i64],
 ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT ON (user_id) user_id, sis_pseudonym_id FROM public.enrollments
+        "SELECT DISTINCT ON (user_id) user_id, sis_pseudonym_id FROM enrollments
          WHERE course_id = $1 AND workflow_state <> 'deleted' AND user_id = ANY($2)
            AND sis_pseudonym_id IS NOT NULL
          ORDER BY user_id, id",
@@ -259,7 +259,7 @@ const SECTION_COLUMNS: &str = "id, name, course_id, nonxlist_course_id, start_at
     workflow_state";
 
 pub async fn sections(pool: &PgPool, ids: &[i64]) -> Result<Vec<Section>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {SECTION_COLUMNS} FROM public.course_sections WHERE id = ANY($1)"))
+    sqlx::query_as(&format!("SELECT {SECTION_COLUMNS} FROM course_sections WHERE id = ANY($1)"))
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -269,7 +269,7 @@ pub async fn sections(pool: &PgPool, ids: &[i64]) -> Result<Vec<Section>, sqlx::
 /// English picks the root ICU collation (`Canvas::ICU.choose_pg12_collation`).
 pub async fn active_sections(pool: &PgPool, course_id: i64) -> Result<Vec<Section>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {SECTION_COLUMNS} FROM public.course_sections
+        "SELECT {SECTION_COLUMNS} FROM course_sections
          WHERE course_id = $1 AND workflow_state = 'active'
          ORDER BY (name COLLATE public.\"und-u-kn-true\"), id"
     ))
@@ -284,14 +284,14 @@ pub async fn active_sections(pool: &PgPool, course_id: i64) -> Result<Vec<Sectio
 pub async fn section_counts(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.id,
-           (SELECT COUNT(*) FROM public.enrollments e JOIN public.users u ON u.id = e.user_id
+           (SELECT COUNT(*) FROM enrollments e JOIN users u ON u.id = e.user_id
              WHERE e.course_section_id = s.id AND e.type = 'StudentEnrollment'
                AND e.workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')),
-           (SELECT COUNT(*) FROM public.enrollments e JOIN public.enrollment_states st ON st.enrollment_id = e.id
+           (SELECT COUNT(*) FROM enrollments e JOIN enrollment_states st ON st.enrollment_id = e.id
              WHERE e.course_section_id = s.id AND e.workflow_state <> 'deleted'
                AND e.type <> 'StudentViewEnrollment'
                AND st.state IN ('active', 'invited', 'pending_invited', 'pending_active'))
-         FROM public.course_sections s WHERE s.id = ANY($1)",
+         FROM course_sections s WHERE s.id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -315,7 +315,7 @@ pub async fn courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<Course>, sqlx::Er
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, sis_source_id, integration_id, workflow_state,
                 grading_standard_id, settings, locale
-         FROM public.courses WHERE id = ANY($1)",
+         FROM courses WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -338,8 +338,8 @@ pub struct Account {
 pub async fn accounts_with_chain(pool: &PgPool, ids: &[i64]) -> Result<Vec<Account>, sqlx::Error> {
     sqlx::query_as(
         "WITH RECURSIVE chain AS (
-           SELECT * FROM public.accounts WHERE id = ANY($1)
-           UNION SELECT a.* FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id)
+           SELECT * FROM accounts WHERE id = ANY($1)
+           UNION SELECT a.* FROM accounts a JOIN chain c ON a.id = c.parent_account_id)
          SELECT id, parent_account_id, sis_source_id, allowed_services, grading_standard_id, settings, default_locale, uuid
          FROM chain",
     )
@@ -349,7 +349,7 @@ pub async fn accounts_with_chain(pool: &PgPool, ids: &[i64]) -> Result<Vec<Accou
 }
 
 pub async fn role_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name FROM public.roles WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM roles WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -390,8 +390,8 @@ pub async fn course_group_memberships(
     user_ids: &[i64],
 ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT gm.user_id, gm.group_id FROM public.group_memberships gm
-         JOIN public.groups g ON g.id = gm.group_id
+        "SELECT gm.user_id, gm.group_id FROM group_memberships gm
+         JOIN groups g ON g.id = gm.group_id
          WHERE g.context_id = $1 AND g.workflow_state = 'available'
            AND gm.workflow_state <> 'deleted' AND gm.user_id = ANY($2)
          ORDER BY gm.id",
@@ -410,8 +410,8 @@ pub async fn users_with_differentiation_tags(
     user_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT gm.user_id FROM public.group_memberships gm
-         JOIN public.groups g ON g.id = gm.group_id
+        "SELECT DISTINCT gm.user_id FROM group_memberships gm
+         JOIN groups g ON g.id = gm.group_id
          WHERE g.context_type = 'Course' AND g.context_id = $1 AND g.non_collaborative
            AND gm.workflow_state = 'accepted' AND g.workflow_state <> 'deleted' AND gm.user_id = ANY($2)",
     )
@@ -474,9 +474,9 @@ pub async fn roster_page(pool: &PgPool, q: &RosterQuery<'_>) -> Result<Vec<i64>,
         Visibility::Restricted(u) => ("e.user_id = ANY($5)".into(), u.clone()),
     };
     sqlx::query_scalar(&format!(
-        "SELECT u.id FROM public.users u
+        "SELECT u.id FROM users u
          WHERE u.id IN (
-           SELECT e.user_id FROM public.enrollments e
+           SELECT e.user_id FROM enrollments e
            WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND {roster}
              AND ($2::text[] IS NULL OR e.workflow_state = ANY($2))
              AND ($3::text[] IS NULL OR e.type = ANY($3))
@@ -507,7 +507,7 @@ pub async fn visibilities(
     sqlx::query_as(
         "SELECT e.course_section_id, e.limit_privileges_to_course_section, e.type, e.associated_user_id,
                 e.temporary_enrollment_source_user_id IS NOT NULL, st.state
-         FROM public.enrollments e LEFT JOIN public.enrollment_states st ON st.enrollment_id = e.id
+         FROM enrollments e LEFT JOIN enrollment_states st ON st.enrollment_id = e.id
          WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
     )
     .bind(course_id)
@@ -520,7 +520,7 @@ pub async fn visibilities(
 /// rejected]).where(user_id:).distinct.pluck(:user_id)`
 pub async fn confirmed_user_ids(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments
+        "SELECT DISTINCT user_id FROM enrollments
          WHERE course_id = $1 AND workflow_state <> 'deleted' AND user_id = ANY($2)
            AND workflow_state NOT IN ('invited', 'creation_pending', 'rejected')",
     )

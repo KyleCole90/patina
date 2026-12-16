@@ -537,6 +537,9 @@ impl Ctx {
             login.as_ref().map(|l| l.user.id),
             domain_root_account.id,
         );
+        let scoped = crate::shard::for_request(app, &parts.uri, params).await?;
+        let app = &scoped;
+        let pool = app.db.default_pool();
         // `get_context`'s course
         let context_course =
             activity::resolve_course_id(app, &parts.method, parts.uri.path(), is_xhr, domain_root_account.id).await?;

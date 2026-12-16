@@ -235,7 +235,7 @@ impl Environment {
 }
 
 /// `Feature.definitions`, in registration order.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Registry {
     defs: Vec<Definition>,
     index: HashMap<String, usize>,

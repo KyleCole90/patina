@@ -231,7 +231,7 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
         let rows: Vec<AttachmentRow> = sqlx::query_as(
             "SELECT id, context_type, context_id, folder_id, user_id, file_state,
                     locked, lock_at, unlock_at, could_be_locked, visibility_level
-             FROM public.attachments
+             FROM attachments
              WHERE id = ANY($1)",
         )
         .bind(&att_ids)
@@ -290,8 +290,8 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
         // Attachment associations with submissions (`associated_with_submission?` and submission user rule).
         let assoc_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
             "SELECT aa.attachment_id, s.user_id
-             FROM public.attachment_associations aa
-             LEFT JOIN public.submissions s ON s.id = aa.context_id
+             FROM attachment_associations aa
+             LEFT JOIN submissions s ON s.id = aa.context_id
              WHERE aa.attachment_id = ANY($1) AND aa.context_type = 'Submission'",
         )
         .bind(&att_ids)
@@ -312,12 +312,12 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
             "WITH RECURSIVE chain AS (
                 SELECT id, context_type, context_id, parent_folder_id, workflow_state,
                        locked, lock_at, unlock_at, submission_context_code
-                FROM public.folders
+                FROM folders
                 WHERE id = ANY($1)
                 UNION
                 SELECT f.id, f.context_type, f.context_id, f.parent_folder_id, f.workflow_state,
                        f.locked, f.lock_at, f.unlock_at, f.submission_context_code
-                FROM public.folders f
+                FROM folders f
                 JOIN chain c ON c.parent_folder_id = f.id
              )
              SELECT id, context_type, context_id, parent_folder_id, workflow_state,
@@ -366,8 +366,8 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
             "SELECT t.content_id AS attachment_id, t.id AS tag_id, t.position, m.id AS module_id, m.context_id,
                     m.name, m.workflow_state, m.unlock_at, m.prerequisites,
                     m.require_sequential_progress, m.completion_requirements
-             FROM public.content_tags t
-             JOIN public.context_modules m ON m.id = t.context_module_id
+             FROM content_tags t
+             JOIN context_modules m ON m.id = t.context_module_id
              WHERE t.content_type = 'Attachment'
                AND t.content_id = ANY($1)
                AND t.tag_type = 'context_module'
@@ -404,7 +404,7 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
     if !assignment_ids.is_empty() {
         let a_vec: Vec<i64> = assignment_ids.iter().copied().collect();
         let a_courses: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT context_id FROM public.assignments WHERE id = ANY($1)",
+            "SELECT DISTINCT context_id FROM assignments WHERE id = ANY($1)",
         )
         .bind(&a_vec)
         .fetch_all(pool)
@@ -414,7 +414,7 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
     if !submission_ids.is_empty() {
         let s_vec: Vec<i64> = submission_ids.iter().copied().collect();
         let s_rows: Vec<(i64, Option<i64>, i64)> = sqlx::query_as(
-            "SELECT assignment_id, course_id, user_id FROM public.submissions WHERE id = ANY($1)",
+            "SELECT assignment_id, course_id, user_id FROM submissions WHERE id = ANY($1)",
         )
         .bind(&s_vec)
         .fetch_all(pool)
@@ -432,7 +432,7 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
     let course_vec: Vec<i64> = course_ids.iter().copied().collect();
     if !course_vec.is_empty() {
         let tab_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, tab_configuration FROM public.courses WHERE id = ANY($1)",
+            "SELECT id, tab_configuration FROM courses WHERE id = ANY($1)",
         )
         .bind(&course_vec)
         .fetch_all(pool)

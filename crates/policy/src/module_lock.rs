@@ -759,8 +759,8 @@ pub async fn load_module_locks(
             "SELECT ct.id AS tag_id, ct.content_type, ct.content_id,
                     ct.context_module_id, ct.position, ct.workflow_state,
                     cm.context_type AS cm_context_type, cm.context_id AS cm_context_id
-             FROM public.content_tags ct
-             JOIN public.context_modules cm ON cm.id = ct.context_module_id
+             FROM content_tags ct
+             JOIN context_modules cm ON cm.id = ct.context_module_id
              WHERE ct.content_type = $1
                AND ct.content_id = ANY($2)
                AND ct.tag_type = 'context_module'
@@ -803,7 +803,7 @@ pub async fn load_module_locks(
         "SELECT id, context_type, context_id, name, workflow_state, unlock_at,
                 updated_at, prerequisites, require_sequential_progress,
                 completion_requirements, requirement_count
-         FROM public.context_modules
+         FROM context_modules
          WHERE workflow_state <> 'deleted'
            AND ((context_type = 'Course' AND context_id = ANY($1)) OR id = ANY($2))",
     )
@@ -851,7 +851,7 @@ pub async fn load_module_locks(
         let prows: Vec<ProgressionRow> = sqlx::query_as(
             "SELECT context_module_id, user_id, workflow_state, current_position,
                     current, evaluated_at, requirements_met
-             FROM public.context_module_progressions
+             FROM context_module_progressions
              WHERE context_module_id = ANY($1) AND user_id = ANY($2)",
         )
         .bind(&all_mod_ids)
@@ -876,7 +876,7 @@ pub async fn load_module_locks(
     if !seq_mod_ids.is_empty() {
         let trows: Vec<OrderedTagRow> = sqlx::query_as(
             "SELECT id, context_module_id, position, workflow_state
-             FROM public.content_tags
+             FROM content_tags
              WHERE context_module_id = ANY($1)
                AND tag_type = 'context_module'
                AND workflow_state <> 'deleted'
@@ -902,27 +902,27 @@ pub async fn load_module_locks(
     if !all_mod_ids.is_empty() {
         let da_mods: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT ao.context_module_id
-             FROM public.assignment_overrides ao
+             FROM assignment_overrides ao
              WHERE ao.workflow_state = 'active'
                AND ao.context_module_id = ANY($1)
              UNION
              SELECT DISTINCT ct.context_module_id
-             FROM public.content_tags ct
-             JOIN public.wiki_pages wp ON ct.content_type = 'WikiPage' AND wp.id = ct.content_id
+             FROM content_tags ct
+             JOIN wiki_pages wp ON ct.content_type = 'WikiPage' AND wp.id = ct.content_id
              WHERE ct.context_module_id = ANY($1)
                AND ct.workflow_state <> 'deleted'
                AND wp.only_visible_to_overrides = true
              UNION
              SELECT DISTINCT ct.context_module_id
-             FROM public.content_tags ct
-             JOIN public.assignments a ON ct.content_type = 'Assignment' AND a.id = ct.content_id
+             FROM content_tags ct
+             JOIN assignments a ON ct.content_type = 'Assignment' AND a.id = ct.content_id
              WHERE ct.context_module_id = ANY($1)
                AND ct.workflow_state <> 'deleted'
                AND a.only_visible_to_overrides = true
              UNION
              SELECT DISTINCT ct.context_module_id
-             FROM public.content_tags ct
-             JOIN public.discussion_topics dt ON ct.content_type = 'DiscussionTopic' AND dt.id = ct.content_id
+             FROM content_tags ct
+             JOIN discussion_topics dt ON ct.content_type = 'DiscussionTopic' AND dt.id = ct.content_id
              WHERE ct.context_module_id = ANY($1)
                AND ct.workflow_state <> 'deleted'
                AND dt.only_visible_to_overrides = true",

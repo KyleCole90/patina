@@ -34,12 +34,15 @@ pub async fn resolve_active_course_id(
         return Ok(None);
     }
     if let Some(gid) = GlobalId::parse(s) {
+        let Some(id) = crate::shards::relative_id(pool, gid.0).await? else {
+            return Ok(None);
+        };
         return sqlx::query_scalar(
-            "SELECT id FROM public.courses
+            "SELECT id FROM courses
              WHERE id = $1 AND workflow_state <> 'deleted'
              LIMIT 1",
         )
-        .bind(gid.local())
+        .bind(id)
         .fetch_optional(pool)
         .await;
     }
@@ -48,22 +51,22 @@ pub async fn resolve_active_course_id(
     };
     let sql = match col {
         "sis_source_id" => {
-            "SELECT id FROM public.courses
+            "SELECT id FROM courses
              WHERE sis_source_id = $1 AND root_account_id = $2 AND workflow_state <> 'deleted'
              LIMIT 1"
         }
         "integration_id" => {
-            "SELECT id FROM public.courses
+            "SELECT id FROM courses
              WHERE integration_id = $1 AND root_account_id = $2 AND workflow_state <> 'deleted'
              LIMIT 1"
         }
         "lti_context_id" => {
-            "SELECT id FROM public.courses
+            "SELECT id FROM courses
              WHERE lti_context_id = $1 AND root_account_id = $2 AND workflow_state <> 'deleted'
              LIMIT 1"
         }
         "uuid" => {
-            "SELECT id FROM public.courses
+            "SELECT id FROM courses
              WHERE uuid = $1 AND root_account_id = $2 AND workflow_state <> 'deleted'
              LIMIT 1"
         }
@@ -87,14 +90,17 @@ pub async fn resolve_section_active_course_id(
         return Ok(None);
     }
     if let Some(gid) = GlobalId::parse(s) {
+        let Some(id) = crate::shards::relative_id(pool, gid.0).await? else {
+            return Ok(None);
+        };
         return sqlx::query_scalar(
             "SELECT c.id
-             FROM public.course_sections cs
-             INNER JOIN public.courses c ON c.id = cs.course_id
+             FROM course_sections cs
+             INNER JOIN courses c ON c.id = cs.course_id
              WHERE cs.id = $1 AND c.workflow_state <> 'deleted'
              LIMIT 1",
         )
-        .bind(gid.local())
+        .bind(id)
         .fetch_optional(pool)
         .await;
     }
@@ -104,16 +110,16 @@ pub async fn resolve_section_active_course_id(
     let sql = match col {
         "sis_source_id" => {
             "SELECT c.id
-             FROM public.course_sections cs
-             INNER JOIN public.courses c ON c.id = cs.course_id
+             FROM course_sections cs
+             INNER JOIN courses c ON c.id = cs.course_id
              WHERE cs.sis_source_id = $1 AND cs.root_account_id = $2
                AND c.workflow_state <> 'deleted'
              LIMIT 1"
         }
         "integration_id" => {
             "SELECT c.id
-             FROM public.course_sections cs
-             INNER JOIN public.courses c ON c.id = cs.course_id
+             FROM course_sections cs
+             INNER JOIN courses c ON c.id = cs.course_id
              WHERE cs.integration_id = $1 AND cs.root_account_id = $2
                AND c.workflow_state <> 'deleted'
              LIMIT 1"
@@ -138,8 +144,8 @@ pub async fn find_context_enrollment(
 ) -> Result<Option<ContextEnrollment>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id, e.course_id, e.user_id, e.last_activity_at
-         FROM public.enrollments e
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.course_id = $1
            AND e.user_id = $2
            AND e.workflow_state <> 'deleted'

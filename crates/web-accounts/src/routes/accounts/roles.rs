@@ -386,7 +386,7 @@ async fn api_index_action(call: Call, raw_account: String, lang: Option<String>)
     };
     let slice = page.slice(&roles);
     let body = render_roles_json(&call, &account, slice, None).await?;
-    let base = format!("{}/api/v1/accounts/{}/roles", call.origin, account.id);
+    let base = format!("{}/api/v1/accounts/{}/roles", call.origin, crate::shard::to_param(account.id));
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }

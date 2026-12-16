@@ -20,6 +20,7 @@ const B64: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
+#[derive(Clone)]
 pub struct CookieKey {
     /// The HMAC key: the whole secret string, not hex-decoded.
     secret: Vec<u8>,

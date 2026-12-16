@@ -345,7 +345,10 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     if params.has("homeroom_course_id") && is_scalar_param(params.value("homeroom_course_id")) {
         let next = match params.get("homeroom_course_id").map(str::trim) {
             None | Some("") => None,
-            Some(v) => canvas_core::id::GlobalId::parse(v).map(|g| g.local()),
+            Some(v) => match canvas_core::id::GlobalId::parse(v) {
+                Some(gid) => canvas_db::shards::relative_id(pool, gid.0).await?,
+                None => None,
+            },
         };
         if homeroom_course_id != next {
             audit_changes.insert("homeroom_course_id".into(), json!([homeroom_course_id, next]));

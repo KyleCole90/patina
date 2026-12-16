@@ -64,7 +64,7 @@ pub async fn for_contexts(
     let types: Vec<&str> = contexts.iter().map(|c| c.type_name()).collect();
     let ids: Vec<i64> = contexts.iter().map(|c| c.id()).collect();
     sqlx::query_as(&format!(
-        "SELECT {FLAG_COLUMNS} FROM public.feature_flags f
+        "SELECT {FLAG_COLUMNS} FROM feature_flags f
          JOIN unnest($1::text[], $2::bigint[]) AS c(t, i) ON f.context_type = c.t AND f.context_id = c.i
          WHERE f.feature = $3"
     ))
@@ -83,7 +83,7 @@ pub async fn all_for_contexts(
     let types: Vec<&str> = contexts.iter().map(|c| c.type_name()).collect();
     let ids: Vec<i64> = contexts.iter().map(|c| c.id()).collect();
     sqlx::query_as(&format!(
-        "SELECT {FLAG_COLUMNS} FROM public.feature_flags f
+        "SELECT {FLAG_COLUMNS} FROM feature_flags f
          JOIN unnest($1::text[], $2::bigint[]) AS c(t, i) ON f.context_type = c.t AND f.context_id = c.i"
     ))
     .bind(types)
@@ -120,7 +120,7 @@ impl ChainAccount {
 const ACCOUNT_COLUMNS: &str = "id, parent_account_id, root_account_id, workflow_state, settings";
 
 pub async fn account(pool: &PgPool, id: i64) -> Result<Option<ChainAccount>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {ACCOUNT_COLUMNS} FROM public.accounts WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -130,10 +130,10 @@ pub async fn account(pool: &PgPool, id: i64) -> Result<Option<ChainAccount>, sql
 pub async fn account_chain(pool: &PgPool, id: i64) -> Result<Vec<ChainAccount>, sqlx::Error> {
     sqlx::query_as(&format!(
         "WITH RECURSIVE t AS (
-           SELECT {ACCOUNT_COLUMNS}, 0 AS depth FROM public.accounts WHERE id = $1
+           SELECT {ACCOUNT_COLUMNS}, 0 AS depth FROM accounts WHERE id = $1
            UNION
            SELECT a.id, a.parent_account_id, a.root_account_id, a.workflow_state, a.settings, t.depth + 1
-           FROM public.accounts a JOIN t ON a.id = t.parent_account_id
+           FROM accounts a JOIN t ON a.id = t.parent_account_id
          )
          SELECT {ACCOUNT_COLUMNS} FROM t ORDER BY depth"
     ))
@@ -152,7 +152,7 @@ pub struct FlagCourse {
 
 pub async fn course(pool: &PgPool, id: i64) -> Result<Option<FlagCourse>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id, root_account_id, workflow_state FROM public.courses WHERE id = $1",
+        "SELECT id, account_id, root_account_id, workflow_state FROM courses WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)

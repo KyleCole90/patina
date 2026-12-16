@@ -204,7 +204,7 @@ async fn api_show_action(
             uid,
             course.id,
             course.root_account_id,
-            &format!("home:course_{}", course.id),
+            &format!("home:course_{}", GlobalId(course.id).local()),
             "home",
             "other",
             // `@context_membership.class.to_s`: "NilClass" without one

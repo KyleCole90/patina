@@ -82,7 +82,7 @@ pub async fn load_into(
     if !cm_ids.is_empty() {
         let rows: Vec<ContextModuleRow> = sqlx::query_as(
             "SELECT id, context_id, context_type, workflow_state
-             FROM public.context_modules WHERE id = ANY($1)",
+             FROM context_modules WHERE id = ANY($1)",
         )
         .bind(&cm_ids)
         .fetch_all(pool)
@@ -105,7 +105,7 @@ pub async fn load_into(
     if !ct_ids.is_empty() {
         let rows: Vec<ContentTagRow> = sqlx::query_as(
             "SELECT id, context_id, context_type
-             FROM public.content_tags WHERE id = ANY($1)",
+             FROM content_tags WHERE id = ANY($1)",
         )
         .bind(&ct_ids)
         .fetch_all(pool)
@@ -131,7 +131,7 @@ pub async fn load_modules(pool: &PgPool, scope: &ModulesScope) -> Result<Facts, 
     } else {
         sqlx::query_as(
             "SELECT id, context_id, context_type, workflow_state
-             FROM public.context_modules WHERE id = ANY($1)",
+             FROM context_modules WHERE id = ANY($1)",
         )
         .bind(&cm_ids)
         .fetch_all(pool)
@@ -144,7 +144,7 @@ pub async fn load_modules(pool: &PgPool, scope: &ModulesScope) -> Result<Facts, 
     } else {
         sqlx::query_as(
             "SELECT id, context_id, context_type
-             FROM public.content_tags WHERE id = ANY($1)",
+             FROM content_tags WHERE id = ANY($1)",
         )
         .bind(&ct_ids)
         .fetch_all(pool)

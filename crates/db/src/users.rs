@@ -18,7 +18,7 @@ impl User {
 
 pub async fn find(pool: &PgPool, id: i64) -> Result<Option<User>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, workflow_state, last_logged_out FROM public.users WHERE id = $1",
+        "SELECT id, name, workflow_state, last_logged_out FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -70,7 +70,7 @@ pub async fn profile(pool: &PgPool, id: i64) -> Result<Option<Profile>, sqlx::Er
     sqlx::query_as(
         "SELECT id, name, short_name, uuid, preferences, avatar_image_url, pronouns, locale,
                 browser_locale, time_zone, features_used, created_at
-         FROM public.users WHERE id = $1",
+         FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)

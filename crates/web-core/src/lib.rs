@@ -53,6 +53,7 @@ pub use auth::{Login, Real, Source};
 pub use ctx::{Clock, Ctx, CtxError};
 
 /// Boot-time state, fixed for the process's lifetime.
+#[derive(Clone)]
 pub struct App {
     pub db: Shards,
     /// From `CANVAS_SESSION_SECRET` or `settings.session_secret_key`.
@@ -68,6 +69,7 @@ pub struct App {
 /// `security.yml`'s `encryption_key`, then any previous keys. Never empty:
 /// Rails aborts its boot without the key (`validate_encryption_key` in
 /// `config/initializers/canvas_security.rb`), and so does `canvas-server`.
+#[derive(Clone)]
 pub struct EncryptionKeys(Vec<String>);
 
 impl EncryptionKeys {

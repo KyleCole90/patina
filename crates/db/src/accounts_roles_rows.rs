@@ -30,9 +30,9 @@ pub async fn list_account_users(
     let mut qb = sqlx::QueryBuilder::new(
         "SELECT au.id, au.account_id, au.user_id, au.role_id, r.name AS role_name,
                 au.workflow_state, au.root_account_id
-         FROM public.account_users au
-         INNER JOIN public.users u ON u.id = au.user_id
-         INNER JOIN public.roles r ON r.id = au.role_id
+         FROM account_users au
+         INNER JOIN users u ON u.id = au.user_id
+         INNER JOIN roles r ON r.id = au.role_id
          WHERE au.account_id = ",
     );
     qb.push_bind(account_id);
@@ -51,7 +51,7 @@ pub async fn list_account_users(
         let pat = format!("%{escaped}%");
         qb.push(" AND (LOWER(u.name) LIKE LOWER(");
         qb.push_bind(pat.clone());
-        qb.push(") ESCAPE '!' OR EXISTS (SELECT 1 FROM public.pseudonyms p WHERE p.user_id = u.id AND p.workflow_state <> 'deleted' AND (LOWER(p.unique_id) LIKE LOWER(");
+        qb.push(") ESCAPE '!' OR EXISTS (SELECT 1 FROM pseudonyms p WHERE p.user_id = u.id AND p.workflow_state <> 'deleted' AND (LOWER(p.unique_id) LIKE LOWER(");
         qb.push_bind(pat.clone());
         qb.push(") ESCAPE '!' OR LOWER(p.sis_user_id) LIKE LOWER(");
         qb.push_bind(pat.clone());
@@ -79,8 +79,8 @@ pub async fn find_account_user(
     sqlx::query_as(
         "SELECT au.id, au.account_id, au.user_id, au.role_id, r.name AS role_name,
                 au.workflow_state, au.root_account_id
-         FROM public.account_users au
-         INNER JOIN public.roles r ON r.id = au.role_id
+         FROM account_users au
+         INNER JOIN roles r ON r.id = au.role_id
          WHERE au.account_id = $1 AND au.user_id = $2 AND au.role_id = $3
          ORDER BY au.id ASC
          LIMIT 1",
@@ -100,8 +100,8 @@ pub async fn find_account_user_by_id(
     sqlx::query_as(
         "SELECT au.id, au.account_id, au.user_id, au.role_id, r.name AS role_name,
                 au.workflow_state, au.root_account_id
-         FROM public.account_users au
-         INNER JOIN public.roles r ON r.id = au.role_id
+         FROM account_users au
+         INNER JOIN roles r ON r.id = au.role_id
          WHERE au.account_id = $1 AND au.id = $2
          LIMIT 1",
     )
@@ -386,7 +386,7 @@ pub async fn find_role_by_id(pool: &PgPool, id: i64) -> Result<Option<RoleRow>, 
     sqlx::query_as(
         "SELECT id, name, base_role_type, account_id, workflow_state, root_account_id,
                 created_at, updated_at, deleted_at
-         FROM public.roles WHERE id = $1",
+         FROM roles WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -400,7 +400,7 @@ pub async fn built_in_roles(
     sqlx::query_as(
         "SELECT id, name, base_role_type, account_id, workflow_state, root_account_id,
                 created_at, updated_at, deleted_at
-         FROM public.roles
+         FROM roles
          WHERE workflow_state = 'built_in' AND root_account_id = $1
          ORDER BY id ASC",
     )
@@ -421,7 +421,7 @@ pub async fn custom_roles_in_accounts(
     sqlx::query_as(
         "SELECT id, name, base_role_type, account_id, workflow_state, root_account_id,
                 created_at, updated_at, deleted_at
-         FROM public.roles
+         FROM roles
          WHERE account_id = ANY($1) AND workflow_state = ANY($2)
          ORDER BY id ASC",
     )
@@ -442,7 +442,7 @@ pub async fn find_custom_roles_by_name(
     sqlx::query_as(
         "SELECT id, name, base_role_type, account_id, workflow_state, root_account_id,
                 created_at, updated_at, deleted_at
-         FROM public.roles
+         FROM roles
          WHERE account_id = ANY($1) AND name = $2 AND workflow_state IN ('active', 'inactive')
          ORDER BY id ASC",
     )
@@ -564,7 +564,7 @@ pub async fn load_role_overrides(
     sqlx::query_as(
         "SELECT id, permission, enabled, locked, context_id,
                 applies_to_self, applies_to_descendants, role_id
-         FROM public.role_overrides
+         FROM role_overrides
          WHERE context_type = 'Account'
            AND context_id = ANY($1)
            AND role_id = ANY($2)",
@@ -592,7 +592,7 @@ pub async fn manage_role_override(
     let existing: Option<RoleOverrideRow> = sqlx::query_as(
         "SELECT id, permission, enabled, locked, context_id,
                 applies_to_self, applies_to_descendants, role_id
-         FROM public.role_overrides
+         FROM role_overrides
          WHERE context_type = 'Account' AND context_id = $1 AND role_id = $2 AND permission = $3
          LIMIT 1",
     )
@@ -681,7 +681,7 @@ fn escape_like(s: &str) -> String {
 /// `account.active_account_users`: each active admin's user and role.
 pub async fn active_account_user_roles(pool: &PgPool, account_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT user_id, role_id FROM public.account_users
+        "SELECT user_id, role_id FROM account_users
          WHERE account_id = $1 AND workflow_state = 'active' ORDER BY id",
     )
     .bind(account_id)

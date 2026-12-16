@@ -109,6 +109,9 @@ pub async fn course_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> 
 
 /// [`course_id`] for a page handler, which has a `Ctx` but no `Call`.
 pub async fn course_id_in(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, Fallback> {
+    if let Some(global) = global_id(raw) {
+        return canvas_db::shards::relative_id(ctx.app.db.default_pool(), global).await.map_err(db_err);
+    }
     let (name, value) = match sis_parse_id(raw) {
         Parsed::Id(id) => return Ok(id),
         Parsed::Nothing => return Ok(None),
@@ -171,6 +174,9 @@ pub async fn assignment_id(
     course: Option<i64>,
     active: bool,
 ) -> Result<Option<i64>, Fallback> {
+    if let Some(global) = global_id(raw) {
+        return canvas_db::shards::relative_id(call.ctx.app.db.default_pool(), global).await.map_err(db_err);
+    }
     use canvas_db::api_find::{AssignmentKey, assignment_id_by};
     let key = match sis_parse_id(raw) {
         Parsed::Id(id) => return Ok(id),
@@ -202,6 +208,9 @@ pub async fn user_id(
     current_user: Option<i64>,
     raw: &str,
 ) -> Result<Option<i64>, UserFindError> {
+    if let Some(global) = global_id(raw) {
+        return canvas_db::shards::relative_id(pool, global).await.map_err(UserFindError::Db);
+    }
     if raw == "self"
         && let Some(id) = current_user
     {
@@ -276,6 +285,9 @@ async fn sis_table_id(ctx: &crate::ctx::Ctx, table: SisTable, raw: &str) -> Resu
 }
 
 pub async fn mapped_id(pool: &PgPool, root: i64, table: SisTable, raw: &str) -> Result<Option<i64>, Fallback> {
+    if let Some(global) = global_id(raw) {
+        return canvas_db::shards::relative_id(pool, global).await.map_err(db_err);
+    }
     let (name, value) = match sis_key(raw)? {
         Some(SisKey::Id(id)) => return Ok(Some(id)),
         Some(SisKey::Column(n, v)) => (n, v),
@@ -295,6 +307,9 @@ pub async fn enrollment_term_id(
 ) -> Result<Option<i64>, Fallback> {
     use canvas_db::enrollments_store as terms;
     let pool = ctx.app.db.default_pool();
+    if let Some(global) = global_id(raw) {
+        return canvas_db::shards::relative_id(pool, global).await.map_err(db_err);
+    }
     if matches!(raw, "default" | "current") {
         if root != ctx.domain_root_account.id {
             return Ok(None);
@@ -331,7 +346,7 @@ pub async fn enrollment_term_id(
 }
 
 /// An `ID_REGEX` id past the shard width (`sis_parse_id` reads it as an id;
-/// Switchman then finds its shard). Resolve it with `crate::shard::local_id`.
+/// Switchman then finds its shard). Resolve it with `canvas_db::shards::relative_id`.
 pub fn global_id(raw: &str) -> Option<i64> {
     let id = ruby_strip(raw);
     if id.is_empty() || id.len() > 19 || !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -343,6 +358,9 @@ pub fn global_id(raw: &str) -> Option<i64> {
 /// `api_find(CourseSection, raw)`. Decode hex IDs before choosing the
 /// indexed column and retain the domain root scope on both SIS forms.
 pub async fn section_id(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, Fallback> {
+    if let Some(global) = global_id(raw) {
+        return canvas_db::shards::relative_id(ctx.app.db.default_pool(), global).await.map_err(db_err);
+    }
     use canvas_db::enrollments_store as sections;
     let pool = ctx.app.db.default_pool();
     let root = ctx.domain_root_account.id;

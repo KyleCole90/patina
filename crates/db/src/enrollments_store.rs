@@ -302,7 +302,7 @@ const SECTION_COLS: &str = "id, sis_source_id, sis_batch_id, course_id, root_acc
     restrict_enrollments_to_section_dates, nonxlist_course_id, stuck_sis_fields, integration_id";
 
 pub async fn section_by_id(pool: &PgPool, id: i64) -> Result<Option<SectionRow>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {SECTION_COLS} FROM public.course_sections WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {SECTION_COLS} FROM course_sections WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -799,7 +799,7 @@ pub async fn list_terms(
 ) -> Result<Vec<TermRow>, sqlx::Error> {
     let pattern = term_name.map(|s| format!("%{s}%"));
     sqlx::query_as(&format!(
-        "SELECT {TERM_COLS} FROM public.enrollment_terms
+        "SELECT {TERM_COLS} FROM enrollment_terms
          WHERE root_account_id = $1
            AND ($2::text[] IS NULL OR workflow_state = ANY($2))
            AND ($3::text IS NULL OR name ILIKE $3)
@@ -814,7 +814,7 @@ pub async fn list_terms(
 
 pub async fn term_by_id(pool: &PgPool, root_account_id: i64, id: i64) -> Result<Option<TermRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TERM_COLS} FROM public.enrollment_terms
+        "SELECT {TERM_COLS} FROM enrollment_terms
          WHERE root_account_id = $1 AND id = $2"
     ))
     .bind(root_account_id)
@@ -825,7 +825,7 @@ pub async fn term_by_id(pool: &PgPool, root_account_id: i64, id: i64) -> Result<
 
 pub async fn term_by_sis(pool: &PgPool, root_account_id: i64, sis: &str) -> Result<Option<TermRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TERM_COLS} FROM public.enrollment_terms
+        "SELECT {TERM_COLS} FROM enrollment_terms
          WHERE root_account_id = $1 AND sis_source_id = $2
          ORDER BY id LIMIT 1"
     ))

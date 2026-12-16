@@ -97,7 +97,7 @@ const COURSE_FULL_COLS: &str = "
 
 pub async fn course_by_id(pool: &PgPool, id: i64) -> Result<Option<CourseFull>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COURSE_FULL_COLS} FROM public.courses WHERE id = $1"
+        "SELECT {COURSE_FULL_COLS} FROM courses WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -111,7 +111,7 @@ pub async fn course_in_account(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.course_account_associations
+            SELECT 1 FROM course_account_associations
             WHERE account_id = $1 AND course_id = $2
         )",
     )
@@ -148,12 +148,12 @@ pub async fn account_chain(pool: &PgPool, account_id: i64) -> Result<Vec<Account
             SELECT id, parent_account_id, root_account_id, name, workflow_state,
                    settings, grading_standard_id, default_storage_quota,
                    default_time_zone, default_locale, allow_sis_import, course_template_id, 0 AS depth
-            FROM public.accounts WHERE id = $1
+            FROM accounts WHERE id = $1
             UNION ALL
             SELECT a.id, a.parent_account_id, a.root_account_id, a.name, a.workflow_state,
                    a.settings, a.grading_standard_id, a.default_storage_quota,
                    a.default_time_zone, a.default_locale, a.allow_sis_import, a.course_template_id, c.depth + 1
-            FROM public.accounts a
+            FROM accounts a
             JOIN chain c ON a.id = c.parent_account_id
             WHERE c.depth < 32
         )
@@ -169,7 +169,7 @@ pub async fn account_chain(pool: &PgPool, account_id: i64) -> Result<Vec<Account
 }
 
 pub async fn grading_standard_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.grading_standards WHERE id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM grading_standards WHERE id = $1)")
         .bind(id)
         .fetch_one(pool)
         .await
@@ -183,7 +183,7 @@ pub async fn grading_standard_for_course_exists(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.grading_standards
+            SELECT 1 FROM grading_standards
             WHERE id = $1 AND workflow_state = 'active'
               AND (
                 (context_type = 'Course' AND context_id = $2)
@@ -203,7 +203,7 @@ pub async fn default_enrollment_term_id(
     root_account_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.enrollment_terms
+        "SELECT id FROM enrollment_terms
          WHERE root_account_id = $1 AND sis_source_id IS NULL
          ORDER BY id ASC LIMIT 1",
     )
@@ -219,7 +219,7 @@ pub async fn enrollment_term_in_root(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.enrollment_terms
+            SELECT 1 FROM enrollment_terms
             WHERE id = $1 AND root_account_id = $2 AND workflow_state <> 'deleted'
         )",
     )
@@ -262,8 +262,8 @@ pub async fn enrollment_participation(
     enrollment_ids: &[i64],
 ) -> Result<Vec<(String, Option<String>, Option<bool>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.type, es.state, es.restricted_access FROM public.enrollments e
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+        "SELECT e.type, es.state, es.restricted_access FROM enrollments e
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.id = ANY($1) ORDER BY e.id",
     )
     .bind(enrollment_ids)
@@ -278,8 +278,8 @@ pub async fn course_current_enrollments_for_user(
 ) -> Result<Vec<(i64, String, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id, e.type, e.associated_user_id
-         FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
          WHERE e.course_id = $1 AND e.user_id = $2
            AND (
              (e.workflow_state = 'active' AND (c.workflow_state = 'available' OR (c.workflow_state IN ('created', 'claimed') AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment'))))
@@ -300,7 +300,7 @@ pub async fn first_course_enrollment_type(
     user_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT type FROM public.enrollments
+        "SELECT type FROM enrollments
          WHERE course_id = $1 AND user_id = $2
          ORDER BY id ASC LIMIT 1",
     )
@@ -320,7 +320,7 @@ pub async fn observed_enrollments_in_course(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT e.id FROM public.enrollments e
+        "SELECT e.id FROM enrollments e
          WHERE e.course_id = $1
            AND e.user_id = ANY($2)
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -397,7 +397,7 @@ pub async fn master_course_ids(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT course_id FROM public.master_courses_master_templates
+        "SELECT DISTINCT course_id FROM master_courses_master_templates
          WHERE course_id = ANY($1) AND workflow_state <> 'deleted'",
     )
     .bind(course_ids)

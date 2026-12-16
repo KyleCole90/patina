@@ -152,7 +152,7 @@ pub mod migrations_rows;
 pub mod quizzes_store;
 
 pub use config::DbConfig;
-pub use shards::{Shard, Shards, default_shard_id};
+pub use shards::{Shards, default_shard_id};
 pub use sqlx::{Error, PgPool};
 pub use sqlx::PgConnection;
 

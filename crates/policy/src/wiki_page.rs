@@ -757,7 +757,7 @@ pub async fn load_wiki(pool: &PgPool, scope: &WikiScope) -> Result<Facts, sqlx::
         sqlx::query_as(
             "SELECT id, wiki_id, context_type, context_id, workflow_state, editing_roles,
                     unlock_at, lock_at, assignment_id, could_be_locked, only_visible_to_overrides
-             FROM public.wiki_pages WHERE id = ANY($1)",
+             FROM wiki_pages WHERE id = ANY($1)",
         )
         .bind(&page_ids)
         .fetch_all(pool)
@@ -794,7 +794,7 @@ pub async fn load_wiki(pool: &PgPool, scope: &WikiScope) -> Result<Facts, sqlx::
         } else {
             sqlx::query_as(
                 "SELECT id, wiki_id, allow_student_wiki_edits, default_wiki_editing_roles
-                 FROM public.courses
+                 FROM courses
                  WHERE id = ANY($1) OR wiki_id = ANY($2)",
             )
             .bind(&course_ids_in)
@@ -807,7 +807,7 @@ pub async fn load_wiki(pool: &PgPool, scope: &WikiScope) -> Result<Facts, sqlx::
             vec![]
         } else {
             sqlx::query_as(
-                "SELECT id, wiki_id FROM public.groups WHERE id = ANY($1) OR wiki_id = ANY($2)",
+                "SELECT id, wiki_id FROM groups WHERE id = ANY($1) OR wiki_id = ANY($2)",
             )
             .bind(&group_ids_in)
             .bind(&wiki_ids)
@@ -911,7 +911,7 @@ pub async fn load_wiki(pool: &PgPool, scope: &WikiScope) -> Result<Facts, sqlx::
         let arows: Vec<(i64, i64, Option<NaiveDateTime>, Option<NaiveDateTime>, bool)> =
             sqlx::query_as(
                 "SELECT id, context_id, unlock_at, lock_at, only_visible_to_overrides
-                 FROM public.assignments WHERE id = ANY($1)",
+                 FROM assignments WHERE id = ANY($1)",
             )
             .bind(&assign_ids)
             .fetch_all(pool)
@@ -934,7 +934,7 @@ pub async fn load_wiki(pool: &PgPool, scope: &WikiScope) -> Result<Facts, sqlx::
         let ov_rows: Vec<OverrideRow> = sqlx::query_as(
             "SELECT id, wiki_page_id, assignment_id, set_type, set_id,
                     unlock_at, unlock_at_overridden, lock_at, lock_at_overridden, unassign_item
-             FROM public.assignment_overrides
+             FROM assignment_overrides
              WHERE workflow_state = 'active'
                AND (wiki_page_id = ANY($1) OR assignment_id = ANY($2))
              ORDER BY id",
@@ -951,7 +951,7 @@ pub async fn load_wiki(pool: &PgPool, scope: &WikiScope) -> Result<Facts, sqlx::
         if !adhoc_ids.is_empty() {
             let srows: Vec<(i64, i64)> = sqlx::query_as(
                 "SELECT assignment_override_id, user_id
-                 FROM public.assignment_override_students
+                 FROM assignment_override_students
                  WHERE workflow_state = 'active' AND assignment_override_id = ANY($1)",
             )
             .bind(&adhoc_ids)

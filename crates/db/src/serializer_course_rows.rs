@@ -43,7 +43,7 @@ pub async fn included_attributes(
 ) -> Result<Vec<(i64, String, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.id, a.key, a.value::text
-         FROM public.courses c
+         FROM courses c
          CROSS JOIN LATERAL jsonb_each(to_jsonb(c)) a
          WHERE c.id = ANY($1) AND a.key = ANY($2)",
     )
@@ -57,7 +57,7 @@ pub async fn included_attributes(
 pub async fn all_inactive(pool: &PgPool, enrollments: &[i64]) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT NOT EXISTS (
-           SELECT 1 FROM public.enrollments e LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
+           SELECT 1 FROM enrollments e LEFT JOIN enrollment_states s ON s.enrollment_id = e.id
            WHERE e.id = ANY($1) AND NOT COALESCE(s.restricted_access, false)
              AND COALESCE(s.state, e.workflow_state) <> 'inactive'
          )",
@@ -74,7 +74,7 @@ pub async fn courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<Course>, sqlx::Er
                 public_description, group_weighting_scheme, storage_quota, homeroom_course, locale,
                 time_zone, template, restrict_enrollments_to_course_dates,
                 allow_wiki_comments, open_enrollment, self_enrollment
-         FROM public.courses WHERE id = ANY($1)",
+         FROM courses WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -101,9 +101,9 @@ pub async fn terms(pool: &PgPool, ids: &[i64]) -> Result<Vec<Term>, sqlx::Error>
     sqlx::query_as(
         "SELECT t.id, t.root_account_id, t.name, t.start_at, t.end_at, t.workflow_state,
                 t.grading_period_group_id, t.created_at, t.sis_source_id, t.sis_batch_id,
-                EXISTS (SELECT 1 FROM public.enrollment_dates_overrides o WHERE o.enrollment_term_id = t.id)
+                EXISTS (SELECT 1 FROM enrollment_dates_overrides o WHERE o.enrollment_term_id = t.id)
                   AS has_overrides
-         FROM public.enrollment_terms t WHERE t.id = ANY($1)",
+         FROM enrollment_terms t WHERE t.id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -136,11 +136,11 @@ pub async fn accounts(pool: &PgPool, ids: &[i64]) -> Result<Vec<Account>, sqlx::
         "SELECT a.id, a.name, a.root_account_id, a.workflow_state, a.uuid, a.default_time_zone,
                 a.default_storage_quota, a.default_user_storage_quota, a.default_group_storage_quota,
                 a.sis_batch_id, a.integration_id, a.lti_guid, a.course_template_id,
-                (SELECT count(*) FROM public.courses c WHERE c.account_id = a.id AND c.workflow_state <> 'deleted')
+                (SELECT count(*) FROM courses c WHERE c.account_id = a.id AND c.workflow_state <> 'deleted')
                   AS course_count,
-                (SELECT count(*) FROM public.accounts s WHERE s.parent_account_id = a.id AND s.workflow_state <> 'deleted')
+                (SELECT count(*) FROM accounts s WHERE s.parent_account_id = a.id AND s.workflow_state <> 'deleted')
                   AS sub_account_count
-         FROM public.accounts a WHERE a.id = ANY($1)",
+         FROM accounts a WHERE a.id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -153,7 +153,7 @@ pub async fn accounts(pool: &PgPool, ids: &[i64]) -> Result<Vec<Account>, sqlx::
 pub async fn teachers(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<(i64, i64, bool)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.course_id, e.user_id, e.workflow_state NOT IN ('completed', 'inactive')
-         FROM public.enrollments e JOIN public.users u ON u.id = e.user_id
+         FROM enrollments e JOIN users u ON u.id = e.user_id
          WHERE e.course_id = ANY($1) AND e.type = 'TeacherEnrollment'
            AND e.workflow_state NOT IN ('rejected', 'deleted')
          ORDER BY u.sortable_name, u.id, e.id",
@@ -166,7 +166,7 @@ pub async fn teachers(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<(i64, i64
 /// `course.student_enrollments.not_fake.distinct.count(:user_id)` per course.
 pub async fn student_counts(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT course_id, count(DISTINCT user_id) FROM public.enrollments
+        "SELECT course_id, count(DISTINCT user_id) FROM enrollments
          WHERE course_id = ANY($1) AND type = 'StudentEnrollment'
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
          GROUP BY course_id",
@@ -182,7 +182,7 @@ pub async fn templated_accounts(
     course_ids: &[i64],
 ) -> Result<Vec<(i64, i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT course_template_id, id, name FROM public.accounts
+        "SELECT course_template_id, id, name FROM accounts
          WHERE course_template_id = ANY($1) ORDER BY id",
     )
     .bind(course_ids)
@@ -193,7 +193,7 @@ pub async fn templated_accounts(
 /// The courses with an active blueprint template (`is_master_course?`).
 pub async fn blueprints(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT course_id FROM public.master_courses_master_templates
+        "SELECT DISTINCT course_id FROM master_courses_master_templates
          WHERE course_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(course_ids)
@@ -211,7 +211,7 @@ pub async fn full_master_templates(
     sqlx::query_as(
         "SELECT DISTINCT ON (course_id) course_id, use_default_restrictions_by_type,
                 default_restrictions, default_restrictions_by_type
-         FROM public.master_courses_master_templates
+         FROM master_courses_master_templates
          WHERE course_id = ANY($1) AND workflow_state = 'active' AND full_course = TRUE
          ORDER BY course_id, id",
     )
@@ -223,7 +223,7 @@ pub async fn full_master_templates(
 /// `(course_id, section_id)` for every section, deleted ones included
 /// (`course.course_sections`).
 pub async fn course_sections(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT course_id, id FROM public.course_sections WHERE course_id = ANY($1) ORDER BY id")
+    sqlx::query_as("SELECT course_id, id FROM course_sections WHERE course_id = ANY($1) ORDER BY id")
         .bind(course_ids)
         .fetch_all(pool)
         .await
@@ -232,7 +232,7 @@ pub async fn course_sections(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<(i
 /// Courses with a course-level grading period group.
 pub async fn courses_with_grading_period_groups(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT course_id FROM public.grading_period_groups
+        "SELECT DISTINCT course_id FROM grading_period_groups
          WHERE course_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(course_ids)
@@ -244,7 +244,7 @@ pub async fn courses_with_grading_period_groups(pool: &PgPool, course_ids: &[i64
 pub async fn has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM public.user_preference_values WHERE user_id = $1 AND key = 'course_nicknames')
-             OR EXISTS (SELECT 1 FROM public.users WHERE id = $1 AND preferences LIKE '%course_nicknames%')",
+             OR EXISTS (SELECT 1 FROM users WHERE id = $1 AND preferences LIKE '%course_nicknames%')",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -267,9 +267,9 @@ pub async fn course_period_groups(pool: &PgPool, course_ids: &[i64]) -> Result<V
     sqlx::query_as(
         "SELECT c.id AS course_id, g.id, g.course_id IS NOT NULL AS course_group,
                 COALESCE(g.weighted, false) AS weighted, g.display_totals_for_all_grading_periods
-         FROM public.courses c
-         JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
-         JOIN public.grading_period_groups g ON g.workflow_state = 'active'
+         FROM courses c
+         JOIN enrollment_terms t ON t.id = c.enrollment_term_id
+         JOIN grading_period_groups g ON g.workflow_state = 'active'
            AND (g.course_id = c.id OR g.id = t.grading_period_group_id)
          WHERE c.id = ANY($1)",
     )
@@ -290,7 +290,7 @@ pub struct GradingPeriod {
 /// The groups' active grading periods (`group.grading_periods.active`).
 pub async fn active_grading_periods(pool: &PgPool, group_ids: &[i64]) -> Result<Vec<GradingPeriod>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, grading_period_group_id, title, start_date, end_date FROM public.grading_periods
+        "SELECT id, grading_period_group_id, title, start_date, end_date FROM grading_periods
          WHERE grading_period_group_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(group_ids)
@@ -315,7 +315,7 @@ pub async fn all_grading_periods(pool: &PgPool, group_ids: &[i64]) -> Result<Vec
     }
     sqlx::query_as(
         "SELECT id, grading_period_group_id, title, start_date, end_date, workflow_state
-         FROM public.grading_periods
+         FROM grading_periods
          WHERE grading_period_group_id = ANY($1)
          ORDER BY id",
     )
@@ -346,7 +346,7 @@ pub async fn accessibility_course_statistics(
     sqlx::query_as(
         "SELECT id, course_id, active_issue_count, resolved_issue_count, workflow_state,
                 created_at, updated_at
-         FROM public.accessibility_course_statistics
+         FROM accessibility_course_statistics
          WHERE course_id = ANY($1)",
     )
     .bind(course_ids)
@@ -488,7 +488,7 @@ pub async fn user_names(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, Opt
     if user_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, name FROM public.users WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1)")
         .bind(user_ids)
         .fetch_all(pool)
         .await
@@ -498,7 +498,7 @@ pub async fn user_names(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, Opt
 /// `user_preference_values` (`sub_key` is JSON, so a course id is its digits).
 /// `None` when the user's preferences hold an inline (legacy) nickname hash.
 pub async fn course_nicknames(pool: &PgPool, user_id: i64, course_ids: &[i64]) -> Result<Option<Vec<(i64, String)>>, sqlx::Error> {
-    let prefs: Option<String> = sqlx::query_scalar("SELECT preferences FROM public.users WHERE id = $1").bind(user_id).fetch_optional(pool).await?.flatten();
+    let prefs: Option<String> = sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1").bind(user_id).fetch_optional(pool).await?.flatten();
     if prefs.as_deref().is_some_and(|p| p.contains("course_nicknames") && !p.contains(":course_nicknames: :external")) {
         return Ok(None);
     }
@@ -531,7 +531,7 @@ pub async fn term_date_overrides(
     term_ids: &[i64],
 ) -> Result<Vec<(i64, String, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT enrollment_term_id, enrollment_type, start_at, end_at FROM public.enrollment_dates_overrides
+        "SELECT enrollment_term_id, enrollment_type, start_at, end_at FROM enrollment_dates_overrides
          WHERE enrollment_term_id = ANY($1) ORDER BY id",
     )
     .bind(term_ids)

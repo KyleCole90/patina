@@ -75,14 +75,14 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     // `merged_into_user` chain (20 at most) with account associations
     let merged: Vec<(i64, i64)> = sqlx::query_as(
         "WITH RECURSIVE chain(root, id, depth) AS (
-             SELECT u.id, u.merged_into_user_id, 1 FROM public.users u
+             SELECT u.id, u.merged_into_user_id, 1 FROM users u
              WHERE u.id = ANY($1) AND u.merged_into_user_id IS NOT NULL
              UNION ALL
-             SELECT c.root, u.merged_into_user_id, c.depth + 1 FROM chain c JOIN public.users u ON u.id = c.id
+             SELECT c.root, u.merged_into_user_id, c.depth + 1 FROM chain c JOIN users u ON u.id = c.id
              WHERE u.merged_into_user_id IS NOT NULL AND c.depth < 20
          )
          SELECT DISTINCT ON (root) root, id FROM chain
-         WHERE EXISTS (SELECT 1 FROM public.user_account_associations a WHERE a.user_id = chain.id)
+         WHERE EXISTS (SELECT 1 FROM user_account_associations a WHERE a.user_id = chain.id)
          ORDER BY root, depth",
     )
     .bind(&users)
@@ -114,7 +114,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     .await?;
 
     let user_rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, workflow_state, preferences FROM public.users WHERE id = ANY($1)",
+        "SELECT id, workflow_state, preferences FROM users WHERE id = ANY($1)",
     )
     .bind(&users)
     .fetch_all(pool)
@@ -135,7 +135,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     let enrollments: Vec<EnrollmentRow> = sqlx::query_as(
         "SELECT e.user_id, e.course_id, e.type, e.role_id, e.workflow_state, s.state, s.restricted_access,
                 e.associated_user_id, e.root_account_id
-         FROM public.enrollments e LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
+         FROM enrollments e LEFT JOIN enrollment_states s ON s.enrollment_id = e.id
          WHERE e.user_id = ANY($1) ORDER BY e.id",
     )
     .bind(&users)
@@ -163,7 +163,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     }
 
     let account_users: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-        "SELECT account_id, user_id, role_id, workflow_state FROM public.account_users WHERE user_id = ANY($1) ORDER BY id",
+        "SELECT account_id, user_id, role_id, workflow_state FROM account_users WHERE user_id = ANY($1) ORDER BY id",
     )
     .bind(&users)
     .fetch_all(pool)
@@ -179,7 +179,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
         .collect();
 
     let logins: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-        "SELECT id, user_id, account_id, workflow_state FROM public.pseudonyms WHERE user_id = ANY($1) ORDER BY position, id",
+        "SELECT id, user_id, account_id, workflow_state FROM pseudonyms WHERE user_id = ANY($1) ORDER BY position, id",
     )
     .bind(&users)
     .fetch_all(pool)
@@ -195,7 +195,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
         .collect();
 
     let assoc: Vec<(i64, i64, i32)> = sqlx::query_as(
-        "SELECT user_id, account_id, depth FROM public.user_account_associations WHERE user_id = ANY($1) ORDER BY user_id, depth, id",
+        "SELECT user_id, account_id, depth FROM user_account_associations WHERE user_id = ANY($1) ORDER BY user_id, depth, id",
     )
     .bind(&users)
     .fetch_all(pool)
@@ -206,7 +206,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
         .collect();
 
     let links: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT observer_id, user_id FROM public.user_observers WHERE observer_id = ANY($1) AND workflow_state <> 'deleted'",
+        "SELECT observer_id, user_id FROM user_observers WHERE observer_id = ANY($1) AND workflow_state <> 'deleted'",
     )
     .bind(&users)
     .fetch_all(pool)
@@ -227,7 +227,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     let courses: Vec<CourseRow> = sqlx::query_as(
         "SELECT id, account_id, root_account_id, workflow_state, enrollment_term_id, conclude_at,
                 restrict_enrollments_to_course_dates, is_public, template, sis_source_id, settings
-         FROM public.courses WHERE id = ANY($1)",
+         FROM courses WHERE id = ANY($1)",
     )
     .bind(&course_ids)
     .fetch_all(pool)
@@ -259,7 +259,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     }
 
     let course_accounts: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT DISTINCT course_id, account_id FROM public.course_account_associations
+        "SELECT DISTINCT course_id, account_id FROM course_account_associations
          WHERE course_id = ANY($1) AND course_section_id IS NULL",
     )
     .bind(&course_ids)
@@ -272,7 +272,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
 
     let term_ids = ids(f.courses.values().filter_map(|c| c.term), |t| t);
     let terms: Vec<(i64, Option<NaiveDateTime>)> =
-        sqlx::query_as("SELECT id, end_at FROM public.enrollment_terms WHERE id = ANY($1)")
+        sqlx::query_as("SELECT id, end_at FROM enrollment_terms WHERE id = ANY($1)")
             .bind(&term_ids)
             .fetch_all(pool)
             .await?;
@@ -308,7 +308,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
         |r| r.0,
     );
     let roles: Vec<(i64, String, String, Option<i64>, String)> = sqlx::query_as(
-        "SELECT id, name, base_role_type, account_id, workflow_state FROM public.roles WHERE id = ANY($1)",
+        "SELECT id, name, base_role_type, account_id, workflow_state FROM roles WHERE id = ANY($1)",
     )
     .bind(&role_ids)
     .fetch_all(pool)
@@ -336,7 +336,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     let account_ids = ids(f.accounts.keys().copied(), |a| a.0);
     let overrides: Vec<(i64, i64, String, bool, bool, bool, bool)> = sqlx::query_as(
         "SELECT context_id, role_id, permission, enabled, locked, applies_to_self, applies_to_descendants
-         FROM public.role_overrides
+         FROM role_overrides
          WHERE context_type = 'Account' AND context_id = ANY($1) AND role_id = ANY($2) AND enabled IS NOT NULL",
     )
     .bind(&account_ids)
@@ -370,7 +370,7 @@ pub async fn load_roles(pool: &PgPool, f: &mut Facts, role_ids: &[RoleId]) -> Re
         return Ok(());
     }
     let roles: Vec<(i64, String, String, Option<i64>, String)> = sqlx::query_as(
-        "SELECT id, name, base_role_type, account_id, workflow_state FROM public.roles WHERE id = ANY($1)",
+        "SELECT id, name, base_role_type, account_id, workflow_state FROM roles WHERE id = ANY($1)",
     )
     .bind(&missing)
     .fetch_all(pool)
@@ -388,7 +388,7 @@ pub async fn load_roles(pool: &PgPool, f: &mut Facts, role_ids: &[RoleId]) -> Re
     let account_ids = ids(f.accounts.keys().copied(), |a| a.0);
     let overrides: Vec<(i64, i64, String, bool, bool, bool, bool)> = sqlx::query_as(
         "SELECT context_id, role_id, permission, enabled, locked, applies_to_self, applies_to_descendants
-         FROM public.role_overrides
+         FROM role_overrides
          WHERE context_type = 'Account' AND context_id = ANY($1) AND role_id = ANY($2) AND enabled IS NOT NULL",
     )
     .bind(&account_ids)
@@ -416,8 +416,8 @@ async fn load_accounts(
     );
     let rows: Vec<AccountRow> = sqlx::query_as(
         "WITH RECURSIVE chain AS (
-           SELECT * FROM public.accounts WHERE id = ANY($1)
-           UNION SELECT a.* FROM public.accounts a JOIN chain ON a.id = chain.parent_account_id
+           SELECT * FROM accounts WHERE id = ANY($1)
+           UNION SELECT a.* FROM accounts a JOIN chain ON a.id = chain.parent_account_id
          )
          SELECT id, parent_account_id, root_account_id, workflow_state, account_calendar_visible, settings FROM chain",
     )

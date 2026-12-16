@@ -544,12 +544,15 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
 
     // PermissionsHelper#precalculate_permissions_for_courses uses the
     // course's account ancestry for SIS fields, without the site-admin
-    // account. Keep the ordinary policy for the remaining course fields.
+    // account. User#roles uses Account#all_account_users_for, which
+    // considers only User#associated_shards (the default shard in OSS).
+    // Direct course authorization still uses Account#account_users_for.
     let site = perm.facts.site_admin;
-    let sis = if perm.facts.account_users.iter().any(|au| au.user == UserId(me) && au.account == site) {
+    let excluded = |id: AccountId| id == site || id.0 >= canvas_core::id::IDS_PER_SHARD;
+    let sis = if perm.facts.account_users.iter().any(|au| au.user == UserId(me) && excluded(au.account)) {
         let scope = rows.policy_scope(Some(me), call.ctx.domain_root_account.id);
         let mut scoped = Perm::load(&call, &scope).await?;
-        scoped.facts.account_users.retain(|au| au.account != site);
+        scoped.facts.account_users.retain(|au| !excluded(au.account));
         scoped.ask(|p| {
             let v = view(&call, p, &rows);
             page_course_ids.iter().map(|&id| {

@@ -116,10 +116,7 @@ pub async fn resolve_account(
         return Ok(account.ok_or_else(|| call.error(ApiError::NotFound)));
     }
 
-    let id = match crate::api::find::global_id(raw) {
-        Some(global) => crate::shard::local_id(pool, global).await?,
-        None => crate::api::find::account_id(&call.ctx, raw).await?,
-    };
+    let id = crate::api::find::account_id(&call.ctx, raw).await?;
     let Some(id) = id else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
@@ -257,7 +254,8 @@ pub fn build_account_json(
     }
     let mut obj = v.account_json(id, &filtered, read_only)?;
     if want_global_id {
-        obj.insert("global_id".into(), (global_base + id).into());
+        let global = if id >= canvas_core::id::IDS_PER_SHARD { id } else { global_base + id };
+        obj.insert("global_id".into(), global.into());
         if want_horizon {
             let on = v.p.inherited_setting(AccountId(id), "horizon_account", false).0;
             obj.insert("horizon_account".into(), on.into());

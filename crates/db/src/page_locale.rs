@@ -5,7 +5,7 @@ use sqlx::PgPool;
 /// A course's `locale` and `account_id` (any workflow state: the page
 /// decides what a deleted course shows).
 pub async fn course(pool: &PgPool, id: i64) -> Result<Option<(Option<String>, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT locale, account_id FROM public.courses WHERE id = $1")
+    sqlx::query_as("SELECT locale, account_id FROM courses WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -13,7 +13,7 @@ pub async fn course(pool: &PgPool, id: i64) -> Result<Option<(Option<String>, i6
 
 /// A group's `context_type` and `context_id`.
 pub async fn group_context(pool: &PgPool, id: i64) -> Result<Option<(String, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT context_type, context_id FROM public.groups WHERE id = $1")
+    sqlx::query_as("SELECT context_type, context_id FROM groups WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -24,9 +24,9 @@ pub async fn group_context(pool: &PgPool, id: i64) -> Result<Option<(String, i64
 pub async fn account_chain(pool: &PgPool, id: i64) -> Result<Vec<(i64, Option<i64>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "WITH RECURSIVE chain(id, parent_account_id, default_locale, depth) AS (
-           SELECT id, parent_account_id, default_locale, 0 FROM public.accounts WHERE id = $1
+           SELECT id, parent_account_id, default_locale, 0 FROM accounts WHERE id = $1
            UNION ALL SELECT a.id, a.parent_account_id, a.default_locale, c.depth + 1
-           FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50)
+           FROM accounts a JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50)
          SELECT id, parent_account_id, default_locale FROM chain ORDER BY depth",
     )
     .bind(id)

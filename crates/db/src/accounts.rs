@@ -9,14 +9,14 @@ pub struct Account {
 }
 
 pub async fn find(pool: &PgPool, id: i64) -> Result<Option<Account>, sqlx::Error> {
-    sqlx::query_as("SELECT id, root_account_id, workflow_state FROM public.accounts WHERE id = $1")
+    sqlx::query_as("SELECT id, root_account_id, workflow_state FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
 }
 
 pub async fn uuid(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT uuid FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT uuid FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
