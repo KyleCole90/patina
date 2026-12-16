@@ -1,9 +1,9 @@
 # Wave 27 Rake inventory
 
 At f8f61656ae6, the test web container's `bundle exec rake -W` and the
-RSpec declarations in `lib/tasks/rspec.rake` give 85 distinct Canvas tasks,
-including generated spec selectors. Of these, 14 are JS-only or migration
-and test database work. The other 71 start without a Rust CLI.
+RSpec declarations in `lib/tasks/rspec.rake` give 86 distinct Canvas tasks,
+including generated spec selectors. Of these, 13 are JS-only or migration
+and test database work. The other 73 start without a Rust CLI.
 
 The 21 files under `lib/tasks` include the i18nliner processor and the
 Stormbreaker loader. The latter loads an installed gem in CI
@@ -34,7 +34,7 @@ the job server as its caller. No shared harness changes are required.
 | `canvas:seed_vault` | lib/tasks/canvas.rake:132 | doc/docker/vault.md:18 |
 | `canvas:upload_sentry_sourcemaps` | lib/tasks/canvas.rake:100 | — |
 | `ci:disable_structure_dump` (excluded) | lib/tasks/ci.rake:11 | — |
-| `ci:discard_past_quiz_event_partitions` (excluded) | lib/tasks/ci.rake:22 | — |
+| `ci:discard_past_quiz_event_partitions` | lib/tasks/ci.rake:22 | — |
 | `ci:prepare_test_shards` (excluded) | lib/tasks/ci.rake:5 | — |
 | `ci:reset_database` (excluded) | lib/tasks/ci.rake:15 | build/new-jenkins/docker-compose-setup-databases.sh:10 |
 | `coverage:report` | lib/tasks/coverage_report.rake:24 | Jenkinsfile.coverage:105 |
@@ -99,6 +99,7 @@ the job server as its caller. No shared harness changes are required.
 | `spec:plugin_non_parallel` | lib/tasks/rspec.rake | — |
 | `spec:plugins:rspec_on_rails` | lib/tasks/rspec.rake | — |
 | `spec:selenium` | lib/tasks/rspec.rake | — |
+| `spec:selenium_non_parallel` | lib/tasks/rspec.rake:96 | — |
 | `spec:server:restart` | lib/tasks/rspec.rake:184 | — |
 | `spec:server:start` | lib/tasks/rspec.rake:162 | — |
 | `spec:server:status` | lib/tasks/rspec.rake:187 | — |
