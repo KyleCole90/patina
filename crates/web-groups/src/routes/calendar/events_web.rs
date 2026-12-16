@@ -127,11 +127,8 @@ async fn serve_destroy(
     let (parts, body) = req.into_parts();
     // Keep the submitted form for rescue_action_in_public if the
     // appointment notification raises after the deletion commits.
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
-    };
-    let req = Request::from_parts(parts.clone(), axum::body::Body::from(bytes.clone()));
-    api::serve_json(app, req, move |call| {
+    let req = Request::from_parts(parts.clone(), body);
+    api::serve_body(app, req, usize::MAX, None, move |call, bytes, _| {
         destroy_action(call, kind, raw_ctx, raw_id, json_fmt, xhr, lang, parts, bytes)
     })
     .await

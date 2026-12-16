@@ -91,7 +91,7 @@ where
                     crate::after_write::note_who(None, root);
                 }
             }
-            let res = proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
+            let res = crate::page::finish(app, parts, Body::from(bytes), Err(err)).await;
             if why != Fallback::RAISED.0 {
                 return res;
             }

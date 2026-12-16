@@ -528,12 +528,9 @@ pub async fn create_in_category(
 ) -> Response {
     let lang = accept_language(&req);
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
-    };
-    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
-    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    api::serve_json(app, req, move |call| {
+    let req = Request::from_parts(parts.clone(), body);
+    api::serve_body(app, req, usize::MAX, None, move |call, bytes, _| {
+        let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
         create_action(call, CreateSource::Category(cat_id, facts), lang, None)
     })
     .await
@@ -647,9 +644,8 @@ async fn create_action(
                 let id = local_id(raw_cat)?;
                 gdb::find_active_group_category(pool, id).await?
             };
-            let Some(cat) = cat else {
-                return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
-            };
+            // api_find raises RecordNotFound before the nil guard.
+            let cat = cat.ok_or(Fallback::NOT_FOUND)?;
             let ctx = super::category_context(&call, &cat).await?;
             // check_group_authorization
             let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
