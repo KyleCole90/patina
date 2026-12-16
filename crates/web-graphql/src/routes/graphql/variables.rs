@@ -303,6 +303,43 @@ fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>, mu
     }
 }
 
+/// Inline input literals must match the declaration before a projection
+/// may substitute them for a variable. Unlike variable JSON, the AST
+/// distinguishes an enum from a quoted string.
+pub(super) fn literal(ty: &str, value: &async_graphql_value::Value) -> Option<Value> {
+    use async_graphql_value::Value as V;
+    fn convert(ty: &Type, input: &V) -> Option<Value> {
+        if input == &V::Null {
+            return ty.nullable.then_some(Value::Null);
+        }
+        match &ty.base {
+            BaseType::List(item) => {
+                let items = match input {
+                    V::List(values) => values.as_slice(),
+                    single => std::slice::from_ref(single),
+                };
+                items.iter().map(|v| convert(item, v)).collect::<Option<Vec<_>>>().map(Value::Array)
+            }
+            BaseType::Named(name) => match (schema().get(name.as_str())?, input) {
+                (Kind::Enum(values), V::Enum(key)) if values.iter().any(|s| s == key.as_str()) => Some(json!(key.as_str())),
+                (Kind::Input(fields), V::Object(map)) => {
+                    let mut out = Map::new();
+                    for (k, v) in map {
+                        let (_, child, _) = fields.iter().find(|(field, _, _)| field == k.as_str())?;
+                        out.insert(k.to_string(), convert(child, v)?);
+                    }
+                    Some(Value::Object(out))
+                }
+                (Kind::Scalar, V::String(_) | V::Number(_) | V::Boolean(_)) => input.clone().into_json().ok(),
+                _ => None,
+            },
+        }
+    }
+    let ty = Type::new(ty)?;
+    let value = convert(&ty, value)?;
+    validate(schema(), &ty, Some(&value), 1).ok()?.is_empty().then_some(value)
+}
+
 /// A scalar's `validate_non_null_input`.
 fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Invalid> {
     let fits = match name {

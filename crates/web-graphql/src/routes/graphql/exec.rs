@@ -655,11 +655,11 @@ fn parsed(text: &str) -> Option<std::sync::Arc<ExecutableDocument>> {
 
 type Compiled = (Vec<Group>, HashMap<(usize, usize), (usize, usize)>);
 
-/// A read may supply a root argument inline or name its variable
+/// A client may supply a root argument inline or name its variable
 /// differently. Bind by argument name, leaving the document used for
 /// variable errors untouched. Nested arguments must still match exactly.
 fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compiled, Map<String, Value>)> {
-    if inc.mutation || inc.directives != 0 || known.directives != 0 {
+    if inc.mutation != known.mutation || inc.directives != 0 || known.directives != 0 {
         return None;
     }
     let [requested] = inc.root.as_slice() else { return None };
@@ -671,10 +671,82 @@ fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compile
     let mut bindings = Map::new();
     let mut declarations = HashMap::new();
     let mut consumed = HashSet::new();
+    // Relay clients may pass a single typed input variable to an operation
+    // whose UI document spells out input: { field: $variable, ... }.
+    if inc.mutation
+        && let [(_, GValue::Variable(input))] = requested.args.as_slice()
+        && let [(arg, GValue::Object(template))] = target.args.as_slice()
+        && arg == "input" && requested.args[0].0 == *arg
+    {
+        let (declared, default, loc) = inc.vars.get(input.as_str())?;
+        let schema = super::introspection::schema();
+        let mutation = schema["data"]["__schema"]["types"].as_array()?.iter().find(|t| t["name"] == "Mutation")?;
+        let field = mutation["fields"].as_array()?.iter().find(|f| f["name"] == requested.name)?;
+        let arg = field["args"].as_array()?.iter().find(|a| a["name"] == "input")?;
+        let ty = &arg["type"];
+        if ty["kind"] != "NON_NULL" || ty["ofType"]["kind"] != "INPUT_OBJECT"
+            || declared != &format!("{}!", ty["ofType"]["name"].as_str()?) || default.is_some()
+        {
+            return None;
+        }
+        // The caller validates the original variable, including nested
+        // fields and required inputs, before dispatch. Only project keys
+        // the target mutation actually passes to its resolver.
+        let input = vars.get(input.as_str())?.as_object()?;
+        if !input.keys().all(|k| template.contains_key(k.as_str())) {
+            return None;
+        }
+        for (k, target) in template {
+            let GValue::Variable(var) = target else { return None };
+            let (ty, default, _) = known.vars.get(var.as_str())?;
+            if default.is_some() || declarations.insert(var.to_string(), (ty.clone(), None, *loc)).is_some() {
+                return None;
+            }
+            if let Some(value) = input.get(k.as_str()) {
+                bindings.insert(var.to_string(), value.clone());
+            } else if ty.ends_with('!') {
+                return None;
+            }
+        }
+        if inc.vars.len() != 1 || known.vars.len() != declarations.len() {
+            return None;
+        }
+        adjusted.vars = declarations;
+        adjusted.root[0].args = target.args.clone();
+        return Some((plan_one(&adjusted, known)?, bindings));
+    }
+    // Match input objects by key. A missing key can only omit an
+    // optional variable in the registered document. Never discard an
+    // extra client field, in particular one changing a mutation.
+    fn pairs<'a>(value: &'a GValue, expected: &'a GValue, out: &mut Vec<(&'a GValue, &'a GValue)>) -> Option<()> {
+        match (value, expected) {
+            (GValue::Object(given), GValue::Object(template)) => {
+                for (k, v) in given {
+                    pairs(v, template.get(k)?, out)?;
+                }
+                for (k, v) in template {
+                    if !given.contains_key(k) && !matches!(v, GValue::Variable(_)) {
+                        return None;
+                    }
+                }
+            }
+            (GValue::List(given), GValue::List(template)) if given.len() == template.len() => {
+                for (v, t) in given.iter().zip(template) {
+                    pairs(v, t, out)?;
+                }
+            }
+            _ => out.push((value, expected)),
+        }
+        Some(())
+    }
+    let mut leaves = Vec::new();
     for ((arg, value), (key, expected)) in requested.args.iter().zip(&target.args) {
         if arg != key {
             return None;
         }
+        pairs(value, expected, &mut leaves)?;
+    }
+    for (value, expected) in leaves {
         let GValue::Variable(to) = expected else {
             if value != expected {
                 return None;
@@ -691,10 +763,7 @@ fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compile
                 consumed.insert(from.to_string());
                 (vars.get(from.as_str()).cloned(), *src_pos)
             }
-            GValue::String(s) if matches!(ty.trim_end_matches('!'), "ID" | "String") => (Some(Value::String(s.clone())), *pos),
-            GValue::Number(n) if ty.trim_end_matches('!') == "ID" && (n.is_i64() || n.is_u64()) => (Some(Value::Number(n.clone())), *pos),
-            GValue::Boolean(b) if ty.trim_end_matches('!') == "Boolean" => (Some(Value::Bool(*b)), *pos),
-            _ => return None,
+            literal => (Some(super::variables::literal(ty, literal)?), *pos),
         };
         if declarations.insert(to.to_string(), (ty.clone(), default.clone(), location)).is_some() {
             return None;
@@ -716,8 +785,11 @@ fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compile
     }
     let mut nested = HashSet::new();
     nested_vars(&requested.children, &mut nested);
-    nested_vars(&target.children, &mut nested);
     if !nested.is_empty() || consumed.len() != inc.vars.len() {
+        return None;
+    }
+    nested_vars(&target.children, &mut nested);
+    if nested.iter().any(|name| declarations.contains_key(name)) {
         return None;
     }
     adjusted.vars = declarations;
@@ -1060,5 +1132,35 @@ mod tests {
             }
         }
         println!("planned {ok}, not {bad}");
+    }
+}
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn labels(doc: &str, vars: Value) -> Option<Value> {
+        let target = "mutation CreateUserInboxLabel($names:[String!]!) { createUserInboxLabel(input:{names:$names}) { inboxLabels } }";
+        let candidates = [("labels".to_owned(), target.to_owned())];
+        let p = plan(doc, "", vars.as_object()?, &candidates, Some(Limits::DEFAULT))?;
+        Some(Value::Object(p.bindings?))
+    }
+
+    #[test]
+    fn binds_nested_literals_and_typed_inputs() {
+        let doc = r#"mutation { createUserInboxLabel(input:{names:["Lab"]}) { inboxLabels } }"#;
+        assert_eq!(labels(doc, json!({})), Some(json!({"names":["Lab"]})));
+        let typed = "mutation Change($arg: CreateUserInboxLabelInput!) { createUserInboxLabel(input:$arg) { inboxLabels } }";
+        assert_eq!(labels(typed, json!({"arg":{"names":["Lab"]}})), Some(json!({"names":["Lab"]})));
+        assert_eq!(labels(typed, json!({"arg":{"names":["Lab"],"extra":true}})), None);
+        assert_eq!(labels(&typed.replace("CreateUserInboxLabelInput", "DeleteUserInboxLabelInput"), json!({"arg":{"names":["Lab"]}})), None);
+    }
+
+    #[test]
+    fn rejects_bad_literals_before_dispatch() {
+        for input in ["{}", "{names:[false]}", "{names:[null]}", "{names:[Blue]}", r#"{names:["Lab"], extra:true}"#] {
+            let doc = format!("mutation {{ createUserInboxLabel(input:{input}) {{ inboxLabels }} }}");
+            assert_eq!(labels(&doc, json!({})), None, "{doc}");
+        }
     }
 }
