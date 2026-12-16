@@ -9,6 +9,8 @@ use crate::worker::{Env, JobError};
 
 pub(super) const TAGS: &[&str] = &[
     "Account#update_user_dashboards",
+    "Account#provision_horizon_tenants",
+    "Account#delete_horizon_tenants",
     "Attachment.migrate_attachments",
     "Account#update_account_associations",
     "Enrollment.batch_add_to_favorites",
@@ -31,6 +33,30 @@ fn record(value: &RubyValue, expected: &str) -> Result<i64, JobError> {
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     match (call.tag.as_str(), call.args.as_slice()) {
+        ("Account#provision_horizon_tenants" | "Account#delete_horizon_tenants", [root, user]) => {
+            // lib/pine_client.rb and lib/redwood_client.rb both define
+            // enabled? as false. inst-jobs still resolves all three records.
+            let account = record(&call.receiver, "Account")?;
+            let root = record(root, "Account")?;
+            let user = record(user, "User")?;
+            let (accounts, found_user): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT FROM accounts WHERE id = $1)
+                    AND EXISTS (SELECT FROM accounts WHERE id = $2),
+                    EXISTS (SELECT FROM users WHERE id = $3)",
+            )
+            .bind(account)
+            .bind(root)
+            .bind(user)
+            .fetch_one(env.pool)
+            .await?;
+            if !accounts {
+                return Err(JobError::not_found("Account"));
+            }
+            if !found_user {
+                return Err(JobError::not_found("User"));
+            }
+            Ok(())
+        }
         ("Attachment.migrate_attachments", [from, to]) => {
             attachments::migrate(env, record(from, "User")?, record(to, "User")?).await
         }

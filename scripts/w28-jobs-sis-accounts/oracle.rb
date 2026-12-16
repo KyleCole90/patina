@@ -59,8 +59,10 @@ Timecop.freeze(Time.utc(2026, 6, 1)) do
   Enrollment.delay.batch_add_to_favorites([enrollments.last.id, -1])
   Enrollment.delay.recompute_due_dates_and_scores(user.id)
   Attachment.delay.migrate_attachments(peer, user)
+  account.delay.provision_horizon_tenants(account, user)
+  account.delay.delete_horizon_tenants(account, user)
   jobs = Delayed::Job.where("id > ?", initial).order(:id).to_a
-  raise jobs.map(&:tag).inspect unless jobs.size == 12
+  raise jobs.map(&:tag).inspect unless jobs.size == 14
   puts "JOBS=#{jobs.map { |j| [j.id, j.tag] }.to_json}"
   Delayed::Job.transaction do
     ApplicationRecord.transaction do
