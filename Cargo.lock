@@ -276,6 +276,9 @@ version = "0.1.0"
 dependencies = [
  "canvas-core",
  "canvas-db",
+ "canvas-flags",
+ "canvas-migrate",
+ "canvas-web-core",
  "md-5",
  "serde_json",
  "sqlx",
@@ -365,6 +368,7 @@ version = "0.1.0"
 dependencies = [
  "canvas-a11y",
  "canvas-core",
+ "canvas-db",
  "canvas-jobs",
  "canvas-web-core",
  "chrono",
