@@ -13,7 +13,6 @@ pub mod inflect;
 pub mod memberships;
 pub use memberships::{due_date_assignments, remove_membership};
 pub mod pages;
-use axum::extract::Request;
 use axum::response::Response;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store as gdb;
@@ -27,9 +26,7 @@ use canvas_serializers::{Rows, Unported};
 use serde_json::{Map, Value};
 
 use super::courses::{Perm, english, require_user, view};
-use crate::AppState;
 use crate::api::{ApiError, Call, Fallback};
-use crate::proxy;
 
 pub const GRANULAR_MANAGE_TAGS: &[&str] = &[
     "manage_tags_add",
@@ -296,12 +293,6 @@ pub async fn render_groups_json(
         })
         .await??;
     Ok(out)
-}
-
-/// Helper for routes that always hand off to Rails with a named reason.
-pub async fn proxy_with_reason(app: AppState, req: Request, reason: &'static str) -> Response {
-    let (parts, body) = req.into_parts();
-    proxy::forward_parts(&app, parts, body, reason).await
 }
 
 /// MicrosoftSync::Group#syncer_job, shared by manual and enrollment syncs.
