@@ -357,7 +357,7 @@ fn flatten_op(doc: &ExecutableDocument, op_name: Option<&str>, vars: &Map<String
     let mut defaults = HashMap::new();
     for d in &op.variable_definitions {
         let n = d.node.name.node.to_string();
-        if !d.node.directives.is_empty() {
+        if !d.node.directives.is_empty() || !super::variables::input_type(&d.node.var_type.node) {
             return None;
         }
         let default = match &d.node.default_value {
@@ -582,8 +582,14 @@ pub(super) fn plan(
     let op_filter = (!op_name.is_empty()).then_some(op_name);
     no::<()>(|| "operation".into());
     let mut inc = flatten_op(&doc, op_filter, vars)?;
-    let mut first_why = None;
     inc.tokens = token_count(incoming);
+    plan_fields(&inc, op_name, vars, known, limits)
+}
+
+fn plan_fields(
+    inc: &Op, op_name: &str, vars: &Map<String, Value>, known: &[(String, String)], limits: Option<Limits>,
+) -> Option<Plan> {
+    let mut first_why = None;
     let mut cands: Vec<(String, &String, &String)> = known
         .iter()
         .map(|(h, t)| (super::doc::declared_operation_name(t).unwrap_or_default(), h, t))
@@ -614,12 +620,12 @@ pub(super) fn plan(
             continue;
         }
         let same_name = kop.name.as_deref() == Some(op_name);
-        let p = plan_one(&inc, &kop);
+        let p = plan_one(inc, &kop);
         if p.is_none() && same_name && first_why.is_none() {
             first_why = Some(why());
         }
         let resolved = p.map(|plan| (plan, None)).or_else(|| {
-            bind_root(&inc, &kop, vars).map(|(plan, values)| (plan, Some(values)))
+            bind_root(inc, &kop, vars).map(|(plan, values)| (plan, Some(values)))
         });
         if let Some((p, bindings)) = resolved {
             return Some(Plan {

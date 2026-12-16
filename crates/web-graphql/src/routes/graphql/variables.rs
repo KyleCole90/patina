@@ -142,6 +142,15 @@ fn schema() -> &'static HashMap<String, Kind> {
     SCHEMA.get_or_init(|| load(super::introspection::schema()).expect("Canvas input types"))
 }
 
+/// Planning must check declarations even when a directive omits the
+/// field that references the variable from the final selection.
+pub(super) fn input_type(ty: &Type) -> bool {
+    match &ty.base {
+        BaseType::List(inner) => input_type(inner),
+        BaseType::Named(name) => schema().contains_key(name.as_str()),
+    }
+}
+
 fn load(intro: &Value) -> Option<HashMap<String, Kind>> {
     fn ty(t: &Value) -> Option<Type> {
         match t["kind"].as_str()? {

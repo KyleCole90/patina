@@ -269,7 +269,53 @@ async fn resolve(
     Ok(Value::Object(result))
 }
 
-pub(in super::super) async fn execute(req: &GqlRequest, limits: Limits) -> Option<Outcome> {
+enum Read<'a> {
+    Direct(Root<'a>),
+    Meta(&'a str),
+    Project(Plan),
+}
+
+fn project_root(
+    op: &Op,
+    field: &Sel,
+    vars: &Map<String, Value>,
+    candidates: &[(String, String)],
+    limits: Limits,
+) -> Option<Plan> {
+    fn collect(field: &Sel, used: &mut HashSet<String>) {
+        for (_, value) in &field.args {
+            collect_vars(value, used);
+        }
+        for child in &field.children {
+            collect(child, used);
+        }
+    }
+    let mut used = HashSet::new();
+    collect(field, &mut used);
+    let mut part = op.clone();
+    part.root = vec![field.clone()];
+    part.vars.retain(|key, _| used.contains(key));
+    let inputs = vars
+        .iter()
+        .filter(|(key, _)| used.contains(*key))
+        .map(|(key, v)| (key.clone(), v.clone()))
+        .collect();
+    let mut plan = plan_fields(
+        &part,
+        op.name.as_deref().unwrap_or(""),
+        &inputs,
+        candidates,
+        Some(limits),
+    )?;
+    plan.bindings.get_or_insert(inputs);
+    Some(plan)
+}
+
+pub(in super::super) async fn execute(
+    req: &mut GqlRequest,
+    limits: Limits,
+    candidates: &[(String, String)],
+) -> Option<Outcome> {
     if token_count(&req.raw_query) > limits.tokens {
         return None;
     }
@@ -283,23 +329,35 @@ pub(in super::super) async fn execute(req: &GqlRequest, limits: Limits) -> Optio
         || op.aliases > limits.aliases
         || op.directives > limits.directives
         || op.root.is_empty()
-        || op.vars.values().any(|(ty, _, _)| {
-            !matches!(
-                ty.as_str(),
-                "ID!" | "ID" | "Boolean!" | "Boolean" | "NodeType!" | "String!" | "String"
-            )
-        })
     {
         return None;
     }
+    // Finish planning every root before a resolver can perform a lazy write.
     let mut keys = HashSet::new();
     let mut roots = Vec::new();
+    let mut meta_fields = Vec::new();
     for field in &op.root {
         if !keys.insert(&field.key) {
             return None;
         }
-        roots.push(prepare(&op, &req.variables, field)?);
+        roots.push(if field.name.starts_with("__") {
+            meta_fields.push(field.clone());
+            Read::Meta(&field.key)
+        } else if let Some(root) = prepare(&op, &req.variables, field) {
+            Read::Direct(root)
+        } else if op.root.len() > 1 {
+            Read::Project(project_root(
+                &op,
+                field,
+                &req.variables,
+                candidates,
+                limits,
+            )?)
+        } else {
+            return None;
+        });
     }
+    let metadata = meta::fields(&op, &req.variables, &meta_fields)?;
     Some(
         async {
             if let Some(error) = variable_errors(&req.call, &req.raw_query, &req.variables).await? {
@@ -308,10 +366,31 @@ pub(in super::super) async fn execute(req: &GqlRequest, limits: Limits) -> Optio
             let mut errors = Vec::new();
             let mut data = Map::new();
             for root in roots {
-                data.insert(
-                    root.field.key.clone(),
-                    resolve(req, root, &mut errors).await?,
-                );
+                match root {
+                    Read::Direct(root) => {
+                        data.insert(
+                            root.field.key.clone(),
+                            resolve(req, root, &mut errors).await?,
+                        );
+                    }
+                    Read::Meta(key) => {
+                        data.insert(key.to_owned(), metadata[key].clone());
+                    }
+                    Read::Project(plan) => {
+                        let answer = match super::super::projected_answer(req, plan).await? {
+                            Ok((_, answer)) => answer,
+                            Err(response) => return Ok(response),
+                        };
+                        if let Some(list) = answer["errors"].as_array() {
+                            errors.extend(list.iter().cloned());
+                        }
+                        if let Some(fields) = answer["data"].as_object() {
+                            data.extend(fields.clone());
+                        } else {
+                            return Ok(req.call.json(answer));
+                        }
+                    }
+                }
             }
             let body = if errors.is_empty() {
                 json!({"data": data})
@@ -322,4 +401,48 @@ pub(in super::super) async fn execute(req: &GqlRequest, limits: Limits) -> Optio
         }
         .await,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_fields_still_require_input_types() {
+        let doc = async_graphql_parser::parse_query(
+            "query Bad($id: Course) { user(id: $id) @skip(if: true) { name } __typename }",
+        )
+        .unwrap();
+        assert!(flatten_op(&doc, Some("Bad"), &Map::new()).is_none());
+    }
+
+    #[test]
+    fn repeated_roots_bind_only_their_own_variables() {
+        let doc = async_graphql_parser::parse_query(
+            "query Together($a: ID!, $b: ID!) {
+                one: course(id: $a) { name }
+                two: course(id: $b) { courseCode }
+                __typename
+            }",
+        )
+        .unwrap();
+        let vars = json!({"a":"1", "b":"2", "courseId":"stale"});
+        let vars = vars.as_object().unwrap();
+        let op = flatten_op(&doc, Some("Together"), vars).unwrap();
+        let known = vec![(
+            "test".into(),
+            "query One($courseId: ID!) { course(id: $courseId) { name courseCode } }".into(),
+        )];
+        for (field, expected) in op.root.iter().take(2).zip(["1", "2"]) {
+            let plan = project_root(&op, field, vars, &known, Limits::DEFAULT).unwrap();
+            assert_eq!(
+                Value::Object(plan.bindings.unwrap()),
+                json!({"courseId":expected})
+            );
+        }
+        assert_eq!(
+            meta::fields(&op, vars, &op.root[2..]),
+            Some(json!({"__typename":"Query"}))
+        );
+    }
 }

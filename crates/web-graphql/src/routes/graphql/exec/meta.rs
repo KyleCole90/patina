@@ -168,8 +168,13 @@ pub(in super::super) fn execute(
     {
         return None;
     }
+    let result = fields(&op, vars, &op.root)?;
+    Some(json!({"data": result}))
+}
+
+pub(super) fn fields(op: &Op, vars: &Map<String, Value>, selections: &[Sel]) -> Option<Value> {
     let mut meta = Meta {
-        op: &op,
+        op,
         vars,
         remaining: 375_000,
     };
@@ -177,10 +182,10 @@ pub(in super::super) fn execute(
     let result = meta.object(
         root,
         &super::super::introspection::schema()["data"],
-        &op.root,
+        selections,
         1,
     )?;
-    Some(json!({"data": result}))
+    Some(result)
 }
 
 #[cfg(test)]

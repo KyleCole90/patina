@@ -476,6 +476,19 @@ async fn execute_request(
         .or_else(|| doc::declared_operation_name(&query))
         .unwrap_or_default();
 
+    // GraphqlController passes operationName to the persisted query
+    // lookup and request hooks, but not to schema.execute.
+    let op_name = if let Ok(doc) = async_graphql_parser::parse_query(&query) {
+        use async_graphql_parser::types::DocumentOperations;
+        match doc.operations {
+            DocumentOperations::Multiple(ops) if ops.len() > 1 => {
+                return Ok(call.json(serde_json::json!({"errors":[{"message":"An operation name is required"}]})));
+            }
+            DocumentOperations::Multiple(ops) => ops.keys().next().map(ToString::to_string).unwrap_or_default(),
+            DocumentOperations::Single(_) if persisted_override.is_none() => String::new(),
+            _ => op_name,
+        }
+    } else { op_name };
     let hash = doc::request_hash(&query);
     warm();
     if doc::is_known(&hash)
@@ -514,7 +527,7 @@ async fn execute_request(
 
 /// Only a dispatcher miss can select another resolver. In particular a
 /// resolver error, even one raised after writes, cannot trigger a retry.
-async fn run_projection(gql: GqlRequest) -> Outcome {
+async fn run_projection(mut gql: GqlRequest) -> Outcome {
     let candidates = if gql.authenticated {
         doc::known_docs()
     } else {
@@ -535,38 +548,53 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         }
         return Ok(gql.call.json(answer));
     }
-    let Some(mut plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &candidates, limits) else {
+    let Some(plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &candidates, limits) else {
         if gql.authenticated && let Some(limits) = limits
-            && let Some(outcome) = exec::roots::execute(&gql, limits).await
+            && let Some(outcome) = exec::roots::execute(&mut gql, limits, &candidates).await
         {
             return outcome;
         }
         tracing::info!(op = %gql.op_name, why = %exec::why(), "graphql document outside the ported fields");
+        // write-safety: roots::execute returns None only during planning, before any resolver runs.
         return Err(Fallback("graphql: document outside the ported fields"));
     };
     // a projection of a known document is as valid as that document
     if let Some(res) = variable_errors(&gql.call, &gql.raw_query, &gql.variables).await? {
         return Ok(res);
     }
-    let known = GqlRequest {
-        call: gql.call,
-        op_name: plan.known_op.clone(),
-        raw_query: plan.known_text.clone(),
-        doc_hash: plan.known_hash.clone(),
-        variables: plan.bindings.take().unwrap_or(gql.variables),
-        user_id: gql.user_id,
-        authenticated: gql.authenticated,
-        cookie_header: gql.cookie_header,
-        fullpath: gql.fullpath,
-        incoming_query: Some(gql.raw_query),
-        projected_fields: Some(std::mem::take(&mut plan.selected)),
-    };
-    // write-safety: None means no resolver ran.
-    let res = dispatch(&known).await.ok_or(Fallback("graphql: projection resolver not registered"))??;
-    if res.status() != axum::http::StatusCode::OK {
-        return Ok(res);
+    match projected_answer(&mut gql, plan).await? {
+        Ok((mut parts, body)) => {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Ok(Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&body).unwrap_or_default())))
+        }
+        Err(response) => Ok(response),
     }
-    let (mut parts, body) = res.into_parts();
+}
+
+/// A mixed query can use a different registered document for each root.
+/// Keep the request context and the original error locations across calls.
+async fn projected_answer(
+    gql: &mut GqlRequest,
+    mut plan: exec::Plan,
+) -> Result<Result<(axum::http::response::Parts, Value), Response>, Fallback> {
+    let variables = plan.bindings.take().unwrap_or_else(|| gql.variables.clone());
+    let original = std::mem::replace(&mut gql.variables, variables);
+    std::mem::swap(&mut gql.op_name, &mut plan.known_op);
+    std::mem::swap(&mut gql.doc_hash, &mut plan.known_hash);
+    gql.incoming_query = Some(std::mem::replace(&mut gql.raw_query, std::mem::take(&mut plan.known_text)));
+    gql.projected_fields = Some(std::mem::take(&mut plan.selected));
+    let answer = dispatch(gql).await;
+    gql.raw_query = gql.incoming_query.take().expect("saved query");
+    gql.projected_fields = None;
+    gql.variables = original;
+    std::mem::swap(&mut gql.op_name, &mut plan.known_op);
+    std::mem::swap(&mut gql.doc_hash, &mut plan.known_hash);
+    // write-safety: None means no resolver ran.
+    let res = answer.ok_or(Fallback("graphql: projection resolver not registered"))??;
+    if res.status() != axum::http::StatusCode::OK {
+        return Ok(Err(res));
+    }
+    let (parts, body) = res.into_parts();
     let miss = |what: &'static str| {
         if plan.mutation {
             // write-safety: a mutation's resolver may have written; Rails' answer can't be had now.
@@ -579,8 +607,7 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
     let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|_| miss("graphql: projection body"))?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| miss("graphql: projection json"))?;
     let out = plan.reshape(&value).map_err(|m| miss(m.0))?;
-    parts.headers.remove(header::CONTENT_LENGTH);
-    Ok(Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&out).unwrap_or_default())))
+    Ok(Ok((parts, out)))
 }
 
 /// graphql-ruby coerces variables before any resolver runs: answer its
