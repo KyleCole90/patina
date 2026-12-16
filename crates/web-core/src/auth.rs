@@ -327,9 +327,11 @@ async fn token_login(
 /// A refusal raises `AccessTokenScopeError`, which Rails answers with a 401
 /// and an `ErrorReport` row ([`CtxError::ScopeRefused`]).
 fn validate_scopes(token: &AccessToken, req: &Request<'_>, user_id: i64) -> Result<(), CtxError> {
-    // `graphql_type_authorized?` forbids every type but `Query`
-    if req.path == "/api/graphql" {
-        return Err(CtxError::Unsupported("scoped access tokens on graphql"));
+    // TokenScopes.api_routes only issues URL scopes under api/v1,
+    // api/sis, api/quiz/v1 and file downloads. Neither GraphQL route
+    // can pass validate_scopes, even with an optional format suffix.
+    if matches!(req.path, "/api/graphql" | "/api/graphql.json") {
+        return Err(CtxError::ScopeRefused { user_id });
     }
     if ["include", "includes", "include[]", "includes[]"].iter().any(|k| req.param(k).is_some())
         || req.query.contains("include")

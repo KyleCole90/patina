@@ -335,13 +335,23 @@ impl Ctx {
         parts: &'a Parts,
         params: Option<&'a crate::api::Params>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Ctx, CtxError>> + Send + 'a>> {
-        Box::pin(Self::build_with_params_inner(app, parts, params))
+        Box::pin(Self::build_with_params_inner(app, parts, params, None))
+    }
+
+    pub(crate) fn build_for_api<'a>(
+        app: &'a AppState,
+        parts: &'a Parts,
+        params: &'a crate::api::Params,
+        body: &'a [u8],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Ctx, CtxError>> + Send + 'a>> {
+        Box::pin(Self::build_with_params_inner(app, parts, Some(params), Some(body)))
     }
 
     async fn build_with_params_inner(
         app: &AppState,
         parts: &Parts,
         params: Option<&crate::api::Params>,
+        body: Option<&[u8]>,
     ) -> Result<Ctx, CtxError> {
         let test = if app.test_mode {
             TestHeaders::read(&parts.headers)
@@ -442,13 +452,15 @@ impl Ctx {
                     user_id: Some(user_id),
                     account_id: domain_root_account.id,
                 };
+                let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+                let request_parameters = body.and_then(|b| crate::api::error_report::inspect_body(content_type, b));
                 let raised = crate::api::error_report::Raised {
                     class: "AuthenticationMethods::AccessTokenScopeError",
                     message: "AuthenticationMethods::AccessTokenScopeError",
                     response_code: 401,
                     meta_headers: "",
                     path_parameters: &[],
-                    request_parameters: "{}",
+                    request_parameters: request_parameters.as_deref().unwrap_or("{}"),
                     json: true,
                 };
                 let path_params = crate::api::error_report::route_path_parameters(parts);

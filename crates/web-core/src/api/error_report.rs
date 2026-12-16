@@ -764,11 +764,11 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     ];
     let method = parts.method.as_str();
     let raw = parts.uri.path();
-    let api = raw.starts_with("/api/");
     let (path, suffix) = match raw.rsplit_once('.') {
         Some((p, ext)) if !ext.contains('/') && !p.is_empty() => (p, Some(ext)),
         _ => (raw, None),
     };
+    let api = path.starts_with("/api/") && path != "/api/graphql";
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut best: Option<(usize, Vec<(String, String)>, &str, bool)> = None;
     for line in TABLES.iter().flat_map(|t| t.lines().skip(1)) {
@@ -837,7 +837,7 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     let mut out = Vec::new();
     // `ApiRouteSet`'s `format: :json` default; `/api/graphql` is routed
     // outside it
-    if (api && raw != "/api/graphql") || controller == "rubric_assessment_imports" {
+    if api || controller == "rubric_assessment_imports" {
         let format = match (controller, action) {
             ("group_categories", "export" | "export_tags") => CSV_DEFAULT,
             _ => "json",

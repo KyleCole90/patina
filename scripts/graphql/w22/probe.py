@@ -32,7 +32,8 @@ def send(base, pid, d, v, op=None):
     h = {"Host": "www.example.com", "Content-Type": "application/json", "Accept": "application/json", "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Forgery": "0",
          "X-Canvas-Test-Now": "2026-05-04T12:00:00.000000Z", "X-Canvas-Test-Time-Frozen": "1"}
     if pid: h["X-Canvas-Test-Pseudonym"] = str(pid)
-    req = urllib.request.Request(f"http://{base}:3000/api/graphql", data=json.dumps(body).encode(), method="POST", headers=h)
+    if TOKEN: h["Authorization"] = f"Bearer {TOKEN}"
+    req = urllib.request.Request(f"http://{base}:3000{PATH}", data=json.dumps(body).encode(), method="POST", headers=h)
     try:
         with urllib.request.urlopen(req, timeout=120) as r: return r.status, r.read().decode(), r.headers
     except urllib.error.HTTPError as e: return e.code, e.read().decode(), e.headers
@@ -68,6 +69,16 @@ TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
 seed_rows = gate_db.tables(snap or "")
 seed_submission_ids = {r.split("\t", 1)[0] for r in seed_rows.get("submissions", ("", []))[1]}
 def mask(table, cols, row):
+    if table == "error_reports" and TOKEN:
+        # Container identity, the VM's randomized MIME hash and the Ruby
+        # backtrace differ. Compare the filtered request and route params.
+        fields = row.split("\t")
+        names = cols.split(", ")
+        fields[names.index("backtrace")] = "<backtrace>"
+        i = names.index("data")
+        fields[i] = re.sub(r"(\\n  hash: )-?\d+", r"\1<hash>", fields[i])
+        fields[i] = re.sub(r"(\\nhostname: )[a-f0-9]+", r"\1<host>", fields[i])
+        row = "\t".join(fields)
     # The materialized view job records the primary's current WAL position.
     if table == "delayed_jobs":
         row = re.sub(r"(:xlog_location: )[0-9A-F]+/[0-9A-F]+(?=\\n)", r"\1<lsn>", row)
@@ -119,6 +130,8 @@ for c in ns["CASES"]:
     d = doc(f, name) if f else name
     write = len(c) > 5 and c[5] == "w"
     PRE = c[6] if len(c) > 6 else ""
+    PATH = c[8] if len(c) > 8 else "/api/graphql"
+    TOKEN = c[9] if len(c) > 9 else None
     OP_NAME = c[7] if len(c) > 7 else None
     if write and not rust:
         gate_db.restore(DB, snap, REDIS); psql(PRE)

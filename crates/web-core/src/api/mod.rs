@@ -569,7 +569,7 @@ where
     let outcome = match params {
         Ok(params) => {
             {
-                match Ctx::build_with_params(&app, &parts, Some(&params)).await {
+                match Ctx::build_for_api(&app, &parts, &params, &bytes).await {
                     Ok(ctx) => {
                         // `add_interaction_seconds` reads these after the action
                         if let Some(slot) = parts.extensions.get::<crate::page_view::Slot>() {
