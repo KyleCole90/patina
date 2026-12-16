@@ -723,7 +723,7 @@ struct RawGradingStandardRow {
     scaling_factor: f64,
 }
 
-async fn load_grading_standard_by_id(
+pub async fn load_grading_standard_by_id(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<GradingStandardData>, sqlx::Error> {

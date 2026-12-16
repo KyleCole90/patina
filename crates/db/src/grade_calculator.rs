@@ -965,6 +965,8 @@ struct BatchData<'a> {
     edd: HashMap<(i64, i64), Option<i64>>,
 }
 
+// GradingPeriod.for(course) filters periods directly. The course and
+// inherited term associations do not filter the enclosing group's state.
 async fn load_grading_periods(
     pool: &PgPool,
     course: &CourseCalcRow,
@@ -973,7 +975,7 @@ async fn load_grading_periods(
         "SELECT gp.id, gp.weight, COALESCE(gpg.weighted, false) AS weighted_group
          FROM public.grading_periods gp
          INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
-         WHERE gpg.course_id = $1 AND gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
+         WHERE gpg.course_id = $1 AND gp.workflow_state = 'active'
          ORDER BY gp.start_date ASC, gp.id ASC",
     )
     .bind(course.id)
@@ -988,7 +990,7 @@ async fn load_grading_periods(
          FROM public.grading_periods gp
          INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
          INNER JOIN public.enrollment_terms et ON et.grading_period_group_id = gpg.id
-         WHERE et.id = $1 AND gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
+         WHERE et.id = $1 AND gp.workflow_state = 'active'
          ORDER BY gp.start_date ASC, gp.id ASC",
     )
     .bind(course.enrollment_term_id)
