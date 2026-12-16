@@ -33,6 +33,8 @@ use super::helpers::{DEFAULT_MAX_PAGE_SIZE, data_response, iso8601, opt_iso8601,
 use super::{GqlRequest, Outcome, flag_env};
 use super::variables::required_variable;
 
+pub(super) mod what_if;
+
 const DOC_GET_ASSIGNMENTS: &str = include_str!("ops_reads/get_assignments.graphql");
 const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_overview.graphql");
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
@@ -729,7 +731,9 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         for s in asg_subs {
             sub_nodes.push(submission_json(
                 s,
-                a,
+                a.submission_types.as_deref(),
+                a.anonymous_peer_reviews,
+                a.moderated_grading,
                 pm,
                 is_self,
                 me_read_as_admin || me_manage_grades || me_view_all_grades,
@@ -826,7 +830,9 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
 #[allow(clippy::too_many_arguments)]
 fn submission_json(
     s: &rdb::GradeSummarySub,
-    a: &rdb::GradeSummaryAsg,
+    submission_types: Option<&str>,
+    anonymous_peer_reviews: Option<bool>,
+    moderated_grading: Option<bool>,
     post_manually: bool,
     is_self: bool,
     is_grader: bool,
@@ -877,7 +883,7 @@ fn submission_json(
         let ext_pending = s.workflow_state == "pending_review"
             && is_self
             && s.submitted_at.is_some()
-            && a.submission_types.as_deref() == Some("external_tool");
+            && submission_types == Some("external_tool");
         if ext_pending && !is_grader && c.author_id != Some(me) {
             continue;
         }
@@ -892,7 +898,7 @@ fn submission_json(
         let hide_author = !is_grader
             && c.author_id != Some(me)
             && (c.anonymous == Some(true)
-                || (a.anonymous_peer_reviews == Some(true) && c.assessment_request_id.is_some()));
+                || (anonymous_peer_reviews == Some(true) && c.assessment_request_id.is_some()));
         let author = if hide_author {
             Value::Null
         } else {
@@ -949,7 +955,7 @@ fn submission_json(
         }
         let can_read_assessor = is_grader
             || ra.assessor_id == Some(me)
-            || (a.anonymous_peer_reviews != Some(true) && a.moderated_grading != Some(true));
+            || (anonymous_peer_reviews != Some(true) && moderated_grading != Some(true));
         let assessor_val = match ra.assessor_id {
             Some(aid) if can_read_assessor => {
                 let enrs: Vec<Value> = assessor_enrs

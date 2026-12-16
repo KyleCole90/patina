@@ -1,4 +1,6 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
+mod score;
+
 use super::super::super::{GqlRequest, Outcome, helpers, variable_errors, variables};
 use super::{GValue, Map, Op, Sel, Value, settings};
 use crate::api::{Fallback, raised::db_err};
@@ -30,6 +32,7 @@ fn shape(field: &Sel) -> bool {
             }
             match c.name.as_str() {
                 "myInboxSettings" | "errors" | "speedGraderSettings" => shape(c),
+                "submission" => c.sub,
                 "submissions" => {
                     shape(c)
                         && c.children.iter().all(|s| {
@@ -63,6 +66,10 @@ fn shape(field: &Sel) -> bool {
 
 fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "updateSubmissionStudentEnteredScore" => (
+            "UpdateSubmissionStudentEnteredScoreInput!",
+            &[("submissionId", "ID!"), ("enteredScore", "Float!")],
+        ),
         "updateRubricAssessmentReadState" => (
             "UpdateRubricAssessmentReadStateInput!",
             &[("submissionIds", "[ID!]!")],
@@ -137,6 +144,9 @@ pub(super) async fn execute(req: &GqlRequest, op: &Op) -> Option<Outcome> {
     }
     let field = field?;
     let input = prepare(op, &req.variables, field)?;
+    if field.name == "updateSubmissionStudentEnteredScore" {
+        return score::execute(req, op, field, input).await;
+    }
     Some(apply(req, op, field, input).await)
 }
 
