@@ -698,17 +698,13 @@ fn late_policy_errors(pcts: [(&'static str, Pct); 3], interval: Option<&Param>) 
     Ok((!errors.is_empty()).then(|| api::error::record_errors(&errors)))
 }
 
-/// The 422 for [`late_policy_errors`]'s messages, which `set_locale` translates.
-async fn late_policy_invalid(call: &Call, errors: Value) -> Outcome {
-    api::locale::english(&call.ctx, api::locale::Context::None).await?;
-    Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, errors))
-}
-
 async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome {
     let course = match load_course(&call, &raw_course_id).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
+    let language = canvas_db::api_find::course_locale(call.ctx.app.db.default_pool(), course.id).await?;
+    api::locale::select(&call.ctx, api::locale::Context::Course(language.as_deref(), course.account_id)).await?;
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perms = Perms::load(&call, &course).await?;
     if !perms.grants_course(course.id, me, "manage_grades").await? {
@@ -754,7 +750,7 @@ async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome
     let min = late_policy_pct(lp.get("late_submission_minimum_percent"), 0.0)?;
     let pcts = [("late_submission_minimum_percent", min), ("missing_submission_deduction", missing), ("late_submission_deduction", late)];
     if let Some(errors) = late_policy_errors(pcts, lp.get("late_submission_interval"))? {
-        return late_policy_invalid(&call, errors).await;
+        return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, errors));
     }
     let [(_, Pct::Ok(min_percent)), (_, Pct::Ok(missing_deduction)), (_, Pct::Ok(late_deduction))] = pcts else {
         unreachable!("late_policy_errors passed every percentage")
@@ -806,6 +802,8 @@ async fn handle_late_policy_update(call: Call, raw_course_id: String) -> Outcome
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
+    let language = canvas_db::api_find::course_locale(call.ctx.app.db.default_pool(), course.id).await?;
+    api::locale::select(&call.ctx, api::locale::Context::Course(language.as_deref(), course.account_id)).await?;
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perms = Perms::load(&call, &course).await?;
     if !perms.grants_course(course.id, me, "manage_grades").await? {
@@ -838,7 +836,7 @@ async fn handle_late_policy_update(call: Call, raw_course_id: String) -> Outcome
     let min = late_policy_pct(lp.get("late_submission_minimum_percent"), existing.late_submission_minimum_percent)?;
     let pcts = [("late_submission_minimum_percent", min), ("missing_submission_deduction", missing), ("late_submission_deduction", late)];
     if let Some(errors) = late_policy_errors(pcts, lp.get("late_submission_interval"))? {
-        return late_policy_invalid(&call, errors).await;
+        return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, errors));
     }
     let [(_, Pct::Ok(min_percent)), (_, Pct::Ok(missing_deduction)), (_, Pct::Ok(late_deduction))] = pcts else {
         unreachable!("late_policy_errors passed every percentage")

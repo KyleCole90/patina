@@ -30,29 +30,6 @@ use crate::page::nav::{
 
 const DASHBOARD_CARD_TABS: &[i64] = &[TAB_DISCUSSIONS, TAB_ASSIGNMENTS, TAB_ANNOUNCEMENTS, TAB_FILES];
 
-/// Build `map_courses_for_menu(courses, opts)` JSON array.
-pub(crate) async fn map_courses_for_menu(
-    call: &Call,
-    user_id: i64,
-    courses: &[MenuCourseRow],
-    fav_set: &HashSet<i64>,
-    include_tabs: bool,
-    pages_origin: &str,
-) -> Result<Vec<Value>, Fallback> {
-    map_courses_for_menu_parts(
-        &call.ctx.app,
-        "en",
-        call.ctx.domain_root_account.id,
-        call.ctx.clock.now_naive(),
-        pages_origin,
-        user_id,
-        courses,
-        fav_set,
-        include_tabs,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn map_courses_for_menu_parts(
     app: &AppState,
@@ -193,7 +170,7 @@ pub(crate) async fn map_courses_for_menu_parts(
         obj.insert("published".into(), json!(c.workflow_state == "available"));
 
         if include_tabs {
-            let links = build_card_tab_links(pool, &facts, &mut flags, &env, now, user_id, c).await?;
+            let links = build_card_tab_links(l, pool, &facts, &mut flags, &env, now, user_id, c).await?;
             obj.insert("links".into(), Value::Array(links));
         }
 
@@ -223,6 +200,7 @@ pub(crate) async fn map_courses_for_menu_parts(
 }
 
 async fn build_card_tab_links(
+    locale: &str,
     pool: &canvas_db::PgPool,
     facts: &canvas_policy::facts::Facts,
     flags: &mut crate::policy_flags::PolicyFlags<'_>,
@@ -291,7 +269,7 @@ async fn build_card_tab_links(
         m.insert("icon".into(), json!(icon));
         m.insert("hidden".into(), Value::Null);
         m.insert("path".into(), json!(tab.href));
-        m.insert("label".into(), json!(tab.label));
+        m.insert("label".into(), json!(tab.localized_label(locale)));
         links.push(Value::Object(m));
     }
     Ok(links)
@@ -346,8 +324,7 @@ pub async fn dashboard_cards(State(app): State<AppState>, req: Request) -> Respo
 }
 
 async fn dashboard_cards_action(call: Call, test_host: Option<String>) -> Outcome {
-    // the cards' role labels and tabs are English only
-    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
+    let locale = crate::api::locale::select(&call.ctx, crate::api::locale::Context::None).await?;
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -367,7 +344,10 @@ async fn dashboard_cards_action(call: Call, test_host: Option<String>) -> Outcom
     let (courses, fav_set) = load_menu_courses(&call, me, observee, Some(50)).await?;
     let host = test_host.as_deref().unwrap_or("localhost");
     let pages_origin = format!("http://{host}");
-    let json = map_courses_for_menu(&call, me, &courses, &fav_set, true, &pages_origin).await?;
+    let json = map_courses_for_menu_parts(
+        &call.ctx.app, locale, call.ctx.domain_root_account.id, call.ctx.clock.now_naive(),
+        &pages_origin, me, &courses, &fav_set, true,
+    ).await?;
     Ok(call.json(Value::Array(json)))
 }
 

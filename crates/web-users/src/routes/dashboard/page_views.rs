@@ -245,12 +245,13 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
         .root_settings
         .get("manually_created_courses_account_id")
         .and_then(|v| v.as_i64());
-    let mcc_id = find_or_create_mcc_account(
+    let mcc_id = find_or_create_mcc_account_in(
         pool,
         root_id,
         shell.root.settings.as_deref(),
         mcc_from_settings,
         req.ctx.clock.now_naive(),
+        &shell.locale,
     )
     .await?;
 
@@ -1507,13 +1508,6 @@ pub(crate) async fn render_account_notifications_in(
     Ok(out)
 }
 
-/// `shared/_new_course_form` as `/dashboard-sidebar` (`layout: false`) renders it:
-/// `form_for`'s own attribute order, the `utf8` enforcer instead of the token, and
-/// the explanation's parentheses.
-pub(crate) fn render_sidebar_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
-    render_sidebar_new_course_form_in("en", csrf_raw, can_manage_vis)
-}
-
 /// Renders `app/views/shared/_new_course_form.html.erb` with its strings in `l`.
 pub(crate) fn render_new_course_form_in(l: &str, csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
     new_course_form(l, csrf_raw, can_manage_vis, false)
@@ -1553,8 +1547,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         }
         return Ok(super::login_page(app, parts).await);
     }
-    // the sidebar's partials render in English only
-    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
+    let l = crate::api::locale::select(&call.ctx, crate::api::locale::Context::None).await?;
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -1639,6 +1632,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
     } else {
         !facts.has_non_student_enrollment
     };
+    let translate = |key, default| erb_escape(&crate::i18n::t(l, key, default, &[]));
     let render_teacher_todo = if render_both {
         facts.has_non_student_enrollment
     } else {
@@ -1658,14 +1652,17 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         let has_any = db::has_any_upcoming_or_todo_for_sidebar(pool, me, &cids, now, end_at).await?;
         let empty_upcoming = || {
             let cal_url = format!("{}/calendar", call.origin);
+            let heading = translate("users.dashboard_sidebar.coming_up", "Coming Up");
+            let view = translate("shared.event_list.links.view_calendar", "View Calendar");
+            let empty = translate("shared.event_list.nothing_one_week", "Nothing for the next week");
             format!(
-                "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
+                "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{heading}</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        {view}\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          {empty}\n      </small>\n    </li>\n  </ul>\n</div>\n"
             )
         };
         if !has_any {
             Some(empty_upcoming())
         } else {
-            let parts = teacher_todo_and_coming_up(&call, me, root_id, &cids, now, end_at, TodoScope::Dashboard { render_both, has_student_enrollment: facts.has_student_enrollment }).await?;
+            let parts = teacher_todo_and_coming_up_in(l, None, &call, me, root_id, &cids, now, end_at, TodoScope::Dashboard { render_both, has_student_enrollment: facts.has_student_enrollment }).await?;
             let upcoming = if prepare_upcoming { parts.coming_up } else { empty_upcoming() };
             Some(format!("{}{}", parts.todo, upcoming))
         }
@@ -1681,8 +1678,10 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         };
         let since = call.ctx.clock.now_naive() - Duration::days(28);
         let rows = db::recent_feedback_rows(pool, target_user, &scids, since, 20).await?;
+        let heading = translate("users.dashboard_sidebar.recent_feedback", "Recent Feedback");
         if rows.is_empty() {
-            Some("\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n".to_string())
+            let empty = translate("shared.event_list.nothing_for_now", "Nothing for now");
+            Some(format!("\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{heading}</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          {empty}\n      </small>\n    </li>\n  </ul>\n</div>\n"))
         } else {
             let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
             let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
@@ -1717,8 +1716,8 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                     )
                 }
             };
-            let mut out = String::from(
-                "\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n",
+            let mut out = format!(
+                "\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{heading}</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n",
             );
             let now = call.ctx.clock.now_naive();
             // per course: (`a2_enabled?`'s course flag, `restrict_quantitative_data?(@current_user)`)
@@ -1762,11 +1761,12 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
             }
             if rows.len() > display_count {
                 let more = rows.len() - display_count;
-                let more_txt = if rows.len() >= 20 {
-                    format!("at least {more} more in the past two weeks")
+                let (key, default) = if rows.len() >= 20 {
+                    ("shared.event_list.at_least_more_events_two_weeks", "at least %{count_of_events} more in the past two weeks")
                 } else {
-                    format!("{more} more in the past two weeks")
+                    ("shared.event_list.more_events_two_weeks", "%{count_of_events} more in the past two weeks")
                 };
+                let more_txt = erb_escape(&crate::i18n::t(l, key, default, &[("count_of_events", &more.to_string())]));
                 out.push_str(&format!(
                     "    <li>\n      <a href=\"#\" class=\"more_link\">\n        {more_txt}\n        &hellip;</a>\n    </li>\n"
                 ));
@@ -1789,12 +1789,13 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         let mcc_from_settings = root_settings
             .get("manually_created_courses_account_id")
             .and_then(|v| v.as_i64());
-        let mcc_id = find_or_create_mcc_account(
+        let mcc_id = find_or_create_mcc_account_in(
             pool,
             root_id,
             root_layout.settings.as_deref(),
             mcc_from_settings,
             call.ctx.clock.now_naive(),
+            l,
         )
         .await?;
         let scope = GroupScope {
@@ -1837,14 +1838,16 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
     if !instui_header {
         html.push_str("\n\n<div>\n\n");
         if show_create_btn {
-            html.push_str("    <button type=\"button\"\n            id=\"start_new_course\"\n            class=\"element_toggler element_toggler_inst_focus_ring btn button-sidebar-wide\"\n            aria-controls=\"new_course_form\">Start a New Course</button>\n");
+            let start = translate("users.dashboard_sidebar.start_new_course", "Start a New Course");
+            html.push_str(&format!("    <button type=\"button\"\n            id=\"start_new_course\"\n            class=\"element_toggler element_toggler_inst_focus_ring btn button-sidebar-wide\"\n            aria-controls=\"new_course_form\">{start}</button>\n"));
             if subacct_picker {
                 html.push_str("      <div id=\"create_course_modal_container\"></div>\n");
             } else {
-                html.push_str(&render_sidebar_new_course_form(&call.ctx.csrf.token, can_manage_vis));
+                html.push_str(&render_sidebar_new_course_form_in(l, &call.ctx.csrf.token, can_manage_vis));
             }
         }
-        html.push_str("  <a href=\"/grades\" class=\"Button button-sidebar-wide element_toggler_inst_focus_ring\">\n  View Grades\n  </a>\n</div>\n");
+        let grades = erb_escape(&crate::i18n::t_inferred(l, "View Grades", &[]));
+        html.push_str(&format!("  <a href=\"/grades\" class=\"Button button-sidebar-wide element_toggler_inst_focus_ring\">\n  {grades}\n  </a>\n</div>\n"));
     }
     if let Some(logo) = sidebar_logo {
         // `image_tag`: a bare name is an image asset
@@ -1872,30 +1875,6 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
     Ok(cache_buster(&parts.headers, res))
 }
 
-/// Returns the HTML and the item count. Also used by `courses#show` (feed).
-pub(crate) async fn recent_activity_html(
-    call: &Call,
-    me: i64,
-    target_user: i64,
-    obs_course_ids: Option<&[i64]>,
-    context: Option<(&str, i64)>,
-    heading: &str,
-) -> Result<(String, usize), Fallback> {
-    recent_activity_list(call, me, target_user, obs_course_ids, context, Some(heading)).await
-}
-
-/// Groups supply their own header, which also contains action buttons.
-pub(crate) async fn recent_activity_list(
-    call: &Call,
-    me: i64,
-    target_user: i64,
-    obs_course_ids: Option<&[i64]>,
-    context: Option<(&str, i64)>,
-    heading: Option<&str>,
-) -> Result<(String, usize), Fallback> {
-    recent_activity_list_in("en", call, me, target_user, obs_course_ids, context, heading).await
-}
-
 pub async fn dashboard_stream_items(State(app): State<AppState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let (again, app2) = (parts.clone(), app.clone());
@@ -1913,8 +1892,7 @@ async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::h
         }
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    // `_recent_activity` renders in English only
-    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
+    let l = crate::api::locale::select(&call.ctx, crate::api::locale::Context::None).await?;
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -1940,12 +1918,18 @@ async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::h
         };
     // `stale?(etag: @stream_items)` comes before the partial that can raise
     crate::after_write::note_after_stale();
+    let translate = |key, default| erb_escape(&crate::i18n::t(l, key, default, &[]));
+    let heading = translate("shared.recent_activity.recent_activity", "Recent Activity");
     let (mut html, total_items) =
-        recent_activity_html(&call, me, target_user, obs_course_ids.as_deref(), None, "Recent Activity").await?;
+        recent_activity_list_in(l, &call, me, target_user, obs_course_ids.as_deref(), None, Some(&heading)).await?;
     if total_items == 0 {
         let facts = db::dashboard_html_facts(pool, target_user, None).await?;
         if facts.has_active_enrollment {
-            html.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n\n      </span>\n    </div>\n  </div>\n</div>\n");
+            let icon = translate("global_message_icons.information", "information");
+            let title = translate("shared.no_recent_activity.no_recent_messages", "No Recent Messages");
+            let message = translate("shared.no_recent_activity.empty_stream_message",
+                "You don't have any messages to show in your stream yet.  Once you\nbegin participating in your courses you'll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n");
+            html.push_str(&format!("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {icon}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        {title}\n      </div>\n      <span class=\"notification_message\">\n      {message}\n      </span>\n    </div>\n  </div>\n</div>\n"));
         }
     }
     let mut res = (StatusCode::OK, html).into_response();
@@ -2142,19 +2126,4 @@ pub(crate) async fn observed_dashboard(
     let show_k5 = assoc_ids.iter().any(|id| k5_ids.contains(id));
     let use_classic = show_k5 && assoc_ids.iter().any(|id| classic_ids.contains(id));
     finish(show_k5, use_classic)
-}
-
-/// `courses/_to_do_list` (`ToDoListPresenter`) and the Coming Up
-/// `shared/_event_list` over `User#upcoming_events` for a teacher. `cids`:
-/// the courses the to-do list is drawn from.
-pub(crate) async fn teacher_todo_and_coming_up(
-    call: &Call,
-    me: i64,
-    root_id: i64,
-    cids: &[i64],
-    now: chrono::NaiveDateTime,
-    end_at: chrono::NaiveDateTime,
-    scope: TodoScope,
-) -> Result<TodoComingUp, Fallback> {
-    teacher_todo_and_coming_up_in("en", None, call, me, root_id, cids, now, end_at, scope).await
 }
