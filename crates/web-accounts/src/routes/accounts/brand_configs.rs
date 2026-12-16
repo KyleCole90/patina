@@ -369,8 +369,8 @@ async fn call_gate(
         return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
     }
     if branding && !branding_allowed(pool, &account).await? {
-        crate::routes::courses::english(call, None).await?;
-        return branding_refused(&call.ctx, &call.origin, account.id, "en").map(Err);
+        let locale = crate::api::locale::select(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
+        return branding_refused(&call.ctx, &call.origin, account.id, locale).map(Err);
     }
     Ok(Ok((account, me)))
 }

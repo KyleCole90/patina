@@ -277,8 +277,7 @@ async fn help_links_for(req: page::Req, parts: &Parts) -> Outcome {
         return Ok((StatusCode::UNAUTHORIZED, "Unauthenticated").into_response());
     }
     let has_custom = settings.get("custom_help_links").is_some() || settings.truthy("new_custom_help_links");
-    // set_locale: English only
-    crate::api::locale::english(&ctx, crate::api::locale::Context::None).await?;
+    let locale = crate::api::locale::select(&ctx, crate::api::locale::Context::None).await?;
     let me = ctx.login.as_ref().map(|l| l.user.id);
     let pool = ctx.app.db.default_pool();
     let site_admin = accounts::special(pool, "site_admin").await?.map(|a| a.id);
@@ -297,47 +296,14 @@ async fn help_links_for(req: page::Req, parts: &Parts) -> Outcome {
             Some(id) => user_roles(pool, id, root.id, site_admin).await?,
             None => vec![],
         };
-        build_custom_help_links(root.settings.as_deref(), ada, feedback, &roles)?
+        build_custom_help_links(locale, root.settings.as_deref(), ada, feedback, &roles)?
     } else {
         // `instructor_question` is the one link not available_to "user"
         let student = match me {
             Some(id) if feedback => chrome_counts::student_in_root(pool, id, root.id).await?,
             _ => false,
         };
-        let everyone = json!(["user", "student", "teacher", "admin", "observer", "unenrolled"]);
-        let link = |available_to: Value, text: &str, subtext: &str, url: &str, id: &str, featured: bool, headline: &str| {
-            json!({
-                "available_to": available_to, "text": text, "subtext": subtext, "url": url,
-                "type": "default", "id": id, "is_featured": featured, "is_new": false,
-                "feature_headline": headline,
-            })
-        };
-        // `instantiate_links` puts the featured link (the guides) first
-        let mut links = vec![link(
-            everyone.clone(), "Search the Canvas Guides", "Find answers to common questions.",
-            "https://community.instructure.com/en/all-guides", "search_the_canvas_guides", true,
-            "Little lost? Try here first!",
-        )];
-        if feedback && student {
-            links.push(link(
-                json!(["student"]), "Ask Your Instructor a Question",
-                "Questions are submitted to your instructor.", "#teacher_feedback", "instructor_question",
-                false, "",
-            ));
-        }
-        if feedback {
-            links.push(link(
-                everyone.clone(), "Report a Problem", "If Canvas misbehaves, tell us about it.",
-                "#create_ticket", "report_a_problem", false, "",
-            ));
-        }
-        if ada {
-            links.push(link(
-                everyone, "Ask Panda Bot", "Get instant help from our Virtual Assistant.", "#ada_chatbot",
-                "ada_chatbot", false, "",
-            ));
-        }
-        links
+        build_custom_help_links(locale, None, ada, feedback, if student { &["student"] } else { &[] })?
     };
     let mut res = Encoding::default().render(StatusCode::OK, Value::Array(links));
     let h = res.headers_mut();
@@ -380,12 +346,13 @@ fn parent_domain_from_claims(claims: &Map<String, Value>) -> Option<String> {
 /// `Account#help_links` + `InfoController#help_links` role filtering when
 /// `custom_help_links` or `new_custom_help_links` is set in `accounts.settings`.
 fn build_custom_help_links(
+    locale: &str,
     raw_settings: Option<&str>,
     ada: bool,
     feedback: bool,
     roles: &[&str],
 ) -> Result<Vec<Value>, Fallback> {
-    let featured = account_help_links(raw_settings, ada, feedback)?;
+    let featured = account_help_links_in(locale, raw_settings, ada, feedback)?;
     // InfoController#help_links role filter
     let out: Vec<Value> = featured
         .into_iter()

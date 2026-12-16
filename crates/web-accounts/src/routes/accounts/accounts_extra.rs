@@ -340,7 +340,7 @@ async fn help_links_action(call: Call, raw_account: String, lang: Option<String>
             _ => None,
         }
     };
-    let help_link_name = str_setting("help_link_name").unwrap_or_else(|| "Help".into());
+    let help_link_name = str_setting("help_link_name").unwrap_or_else(|| crate::i18n::t_inferred(crate::api::locale::current(), "Help", &[]));
     let help_link_icon = str_setting("help_link_icon").unwrap_or_else(|| "help".into());
     let custom_links =
         crate::routes::chrome::account_help_links(account.settings.as_deref(), ada, show_feedback)?;

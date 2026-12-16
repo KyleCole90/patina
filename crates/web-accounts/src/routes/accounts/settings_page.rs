@@ -855,62 +855,15 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             .await?
             .as_deref()
             == Some("true");
-        let mut default_links = Vec::new();
-        default_links.push(json!({
-            "available_to": ["user", "student", "teacher", "admin", "observer", "unenrolled"],
-            "text": "Search the Canvas Guides",
-            "subtext": "Find answers to common questions.",
-            "url": "https://community.instructure.com/en/all-guides",
-            "type": "default",
-            "id": "search_the_canvas_guides",
-            "is_featured": true,
-            "is_new": false,
-            "feature_headline": "Little lost? Try here first!"
-        }));
-        if show_feedback {
-            default_links.push(json!({
-                "available_to": ["student"],
-                "text": "Ask Your Instructor a Question",
-                "subtext": "Questions are submitted to your instructor.",
-                "url": "#teacher_feedback",
-                "type": "default",
-                "id": "instructor_question",
-                "is_featured": false,
-                "is_new": false,
-                "feature_headline": ""
-            }));
-            default_links.push(json!({
-                "available_to": ["user", "student", "teacher", "admin", "observer", "unenrolled"],
-                "text": "Report a Problem",
-                "subtext": "If Canvas misbehaves, tell us about it.",
-                "url": "#create_ticket",
-                "type": "default",
-                "id": "report_a_problem",
-                "is_featured": false,
-                "is_new": false,
-                "feature_headline": ""
-            }));
-        }
-        if ada_chatbot_ff {
-            default_links.push(json!({
-                "available_to": ["user", "student", "teacher", "admin", "observer", "unenrolled"],
-                "text": "Ask Panda Bot",
-                "subtext": "Get instant help from our Virtual Assistant.",
-                "url": "#ada_chatbot",
-                "type": "default",
-                "id": "ada_chatbot",
-                "is_featured": false,
-                "is_new": false,
-                "feature_headline": ""
-            }));
-        }
-        let help_name = ystr(yget(acct_settings, "help_link_name")).unwrap_or("Help");
+        let default_links = crate::routes::chrome::default_help_links_in(&shell.locale, ada_chatbot_ff, show_feedback);
+        let help_name = ystr(yget(acct_settings, "help_link_name")).map(str::to_owned)
+            .unwrap_or_else(|| crate::i18n::t_inferred(&shell.locale, "Help", &[]));
         let help_icon = ystr(yget(acct_settings, "help_link_icon")).unwrap_or("help");
         env.insert("help_link_name".into(), json!(help_name));
         env.insert("help_link_icon".into(), json!(help_icon));
-        let custom = crate::routes::chrome::account_help_links(account.settings.as_deref(), ada_chatbot_ff, show_feedback)?;
+        let custom = crate::routes::chrome::account_help_links_in(&shell.locale, account.settings.as_deref(), ada_chatbot_ff, show_feedback)?;
         env.insert("CUSTOM_HELP_LINKS".into(), Value::Array(custom.into_iter().map(Value::Object).collect()));
-        env.insert("DEFAULT_HELP_LINKS".into(), Value::Array(default_links));
+        env.insert("DEFAULT_HELP_LINKS".into(), Value::Array(default_links.into_iter().map(Value::Object).collect()));
     }
 
     if is_root {
