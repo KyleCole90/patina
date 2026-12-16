@@ -6,6 +6,7 @@ use crate::worker::{Env, JobError};
 mod courses;
 mod grading;
 mod messaging;
+mod parse;
 mod sis_accounts;
 
 #[derive(Debug)]
@@ -19,9 +20,37 @@ pub struct Call {
     pub job_id: i64,
 }
 
+type HandlerFuture<'a, E> = std::pin::Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
+
+pub struct WebHandlers {
+    pub tags: &'static [&'static str],
+    pub perform: for<'a> fn(&'a Env<'_>, &'a Call) -> HandlerFuture<'a, JobError>,
+    pub on_permanent_failure: for<'a> fn(&'a Env<'_>, &'a Call, &'a JobError) -> HandlerFuture<'a, sqlx::Error>,
+}
+
+static WEB: std::sync::OnceLock<&'static [WebHandlers]> = std::sync::OnceLock::new();
+
+pub fn register_web(handlers: &'static [WebHandlers]) {
+    WEB.get_or_init(|| {
+        let mut seen: std::collections::HashSet<_> = native_tags().collect();
+        for tag in handlers.iter().flat_map(|area| area.tags) {
+            assert!(seen.insert(tag), "multiple handlers for {tag}");
+        }
+        handlers
+    });
+}
+
+fn web() -> &'static [WebHandlers] {
+    WEB.get().copied().unwrap_or_default()
+}
+
+pub fn tags() -> impl Iterator<Item = &'static str> {
+    native_tags().chain(web().iter().flat_map(|area| area.tags.iter().copied()))
+}
+
 macro_rules! registry {
     ($($area:ident),+) => {
-        pub fn tags() -> impl Iterator<Item = &'static str> {
+        fn native_tags() -> impl Iterator<Item = &'static str> {
             [$($area::TAGS),+].into_iter().flatten().copied()
         }
 
@@ -30,6 +59,9 @@ macro_rules! registry {
                 $(if $area::TAGS.contains(&self.tag.as_str()) {
                     return $area::perform(env, self).await;
                 })+
+                if let Some(area) = web().iter().find(|a| a.tags.contains(&self.tag.as_str())) {
+                    return (area.perform)(env, self).await;
+                }
                 Err(JobError::new(format!("Unregistered job: {}", self.tag)))
             }
 
@@ -37,6 +69,9 @@ macro_rules! registry {
                 $(if $area::TAGS.contains(&self.tag.as_str()) {
                     return $area::on_permanent_failure(env, self, error).await;
                 })+
+                if let Some(area) = web().iter().find(|a| a.tags.contains(&self.tag.as_str())) {
+                    return (area.on_permanent_failure)(env, self, error).await;
+                }
                 Ok(())
             }
         }
@@ -50,5 +85,51 @@ fn every_tag_has_one_owner() {
     let mut owners = std::collections::HashSet::new();
     for tag in tags() {
         assert!(owners.insert(tag), "multiple handlers for {tag}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ruby::{PerformableMethod, RubyJob};
+
+    #[test]
+    fn invalid_receivers_and_bad_arguments_do_not_dispatch() {
+        for yaml in [
+            "--- !ruby/struct:Delayed::PerformableMethod {method: :go, args: []}",
+            "--- !ruby/struct:Delayed::PerformableMethod {object: !ruby/class Course, method: :go, args: 4}",
+            "--- !ruby/struct:Delayed::PerformableMethod {object: !ruby/class User, method: :go, args: []}",
+            "--- *missing",
+            "--- []",
+        ] {
+            assert!(Call::parse(1, None, "Course.go", yaml).is_err(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn psych_round_trip_retains_records_symbols_and_keywords() {
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_record("Course", 23, "go")
+                .arg(RubyValue::Symbol("all".into()))
+                .kwarg("force", RubyValue::Bool(true)),
+        );
+        let call = Call::parse(7, Some(9), &job.tag(), &job.handler()).unwrap();
+        assert_eq!(call.payload, job.to_ruby_value());
+        assert_eq!(call.method, "go");
+        assert_eq!(call.args, [RubyValue::Symbol("all".into())]);
+    }
+
+    #[test]
+    fn active_job_wrapper_uses_nested_arguments() {
+        let yaml = "--- !ruby/object:ActiveJob::QueueAdapters::DelayedJobAdapter::JobWrapper\njob_data:\n  job_class: ExportJob\n  arguments: [1, &title hi, *title]\n";
+        let call = Call::parse(1, None, "ExportJob", yaml).unwrap();
+        assert_eq!(
+            call.args,
+            [
+                RubyValue::Int(1),
+                RubyValue::Str("hi".into()),
+                RubyValue::Str("hi".into())
+            ]
+        );
     }
 }

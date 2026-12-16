@@ -63,6 +63,7 @@ tracing = "0.1"
 unicode-normalization = "0.1"
 yaml-rust2 = "0.10"
 
-[dev-dependencies]
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono"] }
+
+[dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }

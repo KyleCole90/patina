@@ -8,6 +8,9 @@
 //! `!ruby/hash:ActiveSupport::HashWithIndifferentAccess`, and `!ruby/object:*`
 //! ivar mappings. libyaml events preserve explicit tags and scalar styles.
 
+mod job;
+pub use job::decode_job;
+
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::fmt::Write as _;

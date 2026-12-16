@@ -9,11 +9,6 @@
 //! database vars `canvas_db::DbConfig` reads.
 
 use std::env;
-use std::sync::Arc;
-
-use canvas_core::cookie::CookieKey;
-use canvas_db::{DbConfig, Shards, settings};
-use canvas_web::{App, proxy::Upstream};
 
 /// Runtime threads' stack. Handler futures reach hundreds of KB at the
 /// gate profile's opt-level, and polling a deep one (graphql
@@ -69,46 +64,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DbTime {
 }
 
 async fn run() -> Result<(), String> {
-    let upstream =
-        Upstream::new(&env::var("CANVAS_UPSTREAM").map_err(|_| "CANVAS_UPSTREAM is not set")?)?;
-    let db = Shards::connect(&DbConfig::from_env()?)
-        .await
-        .map_err(|e| format!("database: {e}"))?;
-
-    let test_mode = env::var("CANVAS_TEST_SERVER_MODE").as_deref() == Ok("1");
-    // Rails reads the secret once at boot, from the env or else this row,
-    // which it writes when missing (`config/initializers/session_store.rb`).
-    // The spec harness deletes settings rows, so test mode takes only the env.
-    let secret = match env::var("CANVAS_SESSION_SECRET") {
-        Ok(s) if !s.is_empty() => s,
-        _ if test_mode => {
-            return Err("test mode needs CANVAS_SESSION_SECRET (rust/config/test-mode.env)".into());
-        }
-        _ => settings::get_or_set_nx(db.default_pool(), "session_secret_key", &canvas_web::session::random_secret())
-            .await
-            .map_err(|e| format!("session secret: {e}"))?
-            .ok_or("session secret: settings.session_secret_key is NULL")?,
-    };
-    let cookie_key = CookieKey::new(&secret).map_err(|e| format!("session secret: {e:?}"))?;
-    canvas_web::session::configure(canvas_web::session::load_store_options(db.default_pool(), test_mode).await?);
-    let encryption_keys = match env::var("ENCRYPTION_KEY") {
-        Ok(k) if k.len() >= 20 => canvas_web::EncryptionKeys::new(k, vec![]),
-        _ => {
-            return Err(
-                "ENCRYPTION_KEY must be at least 20 characters (config/security.yml)".into(),
-            );
-        }
-    };
-
-    let flags = load_flags(test_mode)?;
-    let app = Arc::new(App {
-        db,
-        cookie_key,
-        encryption_keys,
-        test_mode,
-        upstream,
-        flags,
-    });
+    let app = canvas_server::boot().await?;
     if !app.test_mode {
         // a job worker beside the server; test mode drains on `run_jobs`
         let app = app.clone();
@@ -135,28 +91,4 @@ async fn run() -> Result<(), String> {
         })
         .await
         .map_err(|e| e.to_string())
-}
-
-/// `config/feature_flags/*.yml` and each plugin's, under `CANVAS_ROOT`
-/// (default: the working directory, the Rails root in the web image).
-fn load_flags(test_mode: bool) -> Result<canvas_flags::Registry, String> {
-    let root = std::path::PathBuf::from(env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
-    let mut dirs = vec![root.join("config/feature_flags")];
-    if let Ok(plugins) = std::fs::read_dir(root.join("gems/plugins")) {
-        for p in plugins.flatten() {
-            let d = p.path().join("config/feature_flags");
-            if d.is_dir() {
-                dirs.push(d);
-            }
-        }
-    }
-    let dirs: Vec<&std::path::Path> = dirs.iter().map(|d| d.as_path()).collect();
-    let env = if test_mode {
-        canvas_flags::Environment::Ci
-    } else {
-        canvas_flags::Environment::Production
-    };
-    let reg = canvas_flags::Registry::load(&dirs, env).map_err(|e| format!("feature flags: {e}"))?;
-    tracing::info!("{} feature definitions", reg.all().len());
-    Ok(reg)
 }

@@ -4,6 +4,7 @@
 pub use canvas_web_core::*;
 
 mod routes;
+pub mod job_handlers;
 
 use axum::Router;
 
