@@ -1,9 +1,8 @@
 //! `POST /courses/{course_id}/gradebook/submissions_upload/{assignment_id}`
 //! (`GradebooksController#submissions_zip_upload`).
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_core::yaml::RubyValue;
 use canvas_db::files_store::{self as fdb, NewAttachment};
 use canvas_db::gradebook_rows as db;
@@ -11,10 +10,9 @@ use canvas_jobs::ruby;
 use canvas_policy::facts::Settings;
 
 use super::{Perms, parse_id};
-use crate::api::{Call, Encoding, Fallback, Params};
-use crate::ctx::{Ctx, CtxError};
+use crate::api::{Call, Fallback};
 use crate::file_store::{self, LocalStore};
-use crate::{AppState, proxy};
+use crate::AppState;
 
 const MAX_BODY: usize = 512 * 1024 * 1024;
 
@@ -23,50 +21,12 @@ pub async fn submissions_zip_upload(
     Path((course_id, assignment_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "submissions_zip_upload body too large").await;
-    };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => return proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-        Err(e) => return e.into_response(),
-    };
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let ct = h("content-type").unwrap_or("").to_string();
-    // The reupload dialog first sends the zip through the files API, then
-    // posts this form urlencoded with only an `attachment_id`.
-    let form = if ct.starts_with("application/x-www-form-urlencoded") {
-        let params = Params::from_query("").with_form(&bytes);
-        let fields = ["authenticity_token", "attachment_id"]
-            .into_iter()
-            .filter_map(|k| Some((k.to_string(), params.get(k)?.to_string())))
-            .collect();
-        file_store::MultipartForm { fields, file: None }
-    } else if let Some(form) = file_store::parse_multipart(&ct, &bytes) {
-        form
-    } else {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "submissions_zip_upload not multipart").await;
-    };
-    let submitted = [form.field("authenticity_token"), h("x-csrf-token")];
-    if ctx.login.is_none() || !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "submissions_zip_upload auth or CSRF").await;
-    }
-    let scheme = h("x-forwarded-proto").unwrap_or("http");
-    let host = h("host").unwrap_or("localhost");
-    let call = Call {
-        ctx,
-        params: Params::from_query(parts.uri.query().unwrap_or("")),
-        enc: Encoding::from_headers(&parts.headers),
-        origin: format!("{scheme}://{host}"),
-    };
-    match upload(&call, &form, &course_id, &assignment_id).await {
-        Ok(res) => res,
-        Err(e) => proxy::forward_parts(&app, parts, Body::from(bytes), e.0).await,
-    }
+    super::uploads::serve_upload(app, req, MAX_BODY, move |call, _, file| async move {
+        upload(&call, file.as_ref(), &course_id, &assignment_id).await
+    }).await
 }
 
-async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str, raw_asg: &str) -> Result<Response, Fallback> {
+async fn upload(call: &Call, file: Option<&file_store::UploadedFile>, raw_course: &str, raw_asg: &str) -> Result<Response, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let Some(course_id) = parse_id(raw_course) else {
         return Err(Fallback::NOT_FOUND);
@@ -78,7 +38,7 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
         return Err(Fallback::NOT_FOUND);
     }
     let at = crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"));
-    let me = call.ctx.login.as_ref().expect("checked").user.id;
+    let me = call.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?.user.id;
     let mut perms = Perms::load(call, &course).await?;
     if !perms.grants_course(course.id, Some(me), "manage_grades").await? {
         return Err(Fallback::unauthorized_at(at));
@@ -114,8 +74,8 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
     let root = call.ctx.domain_root_account.id;
     let shard = canvas_db::default_shard_id(pool).await?;
     // `attachment_id.present?` wins over the file; `user.attachments.find_by(id:)`.
-    let has_attachment_id = form.field("attachment_id").is_some_and(|s| !s.trim().is_empty());
-    if let Some(raw_id) = form.field("attachment_id").filter(|s| !s.trim().is_empty()) {
+    let has_attachment_id = call.params.get("attachment_id").is_some_and(|s| !s.trim().is_empty());
+    if let Some(raw_id) = call.params.get("attachment_id").filter(|s| !s.trim().is_empty()) {
         let own = match raw_id.trim().parse::<i64>() {
             Ok(id) => fdb::attachment_by_id(pool, id).await?.filter(|a| a.context_type.as_deref() == Some("User") && a.context_id == Some(me)),
             Err(_) => None,
@@ -129,7 +89,7 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
         }
     }
     // write-safety-reset: the attachment_id branch above returns when found
-    let Some(file) = form.file.as_ref().filter(|f| f.field_name == "submissions_zip") else {
+    let Some(file) = file.filter(|f| f.field_name == "submissions_zip") else {
         if has_attachment_id {
             // `valid_zip_upload_params?` passed, but `user.attachments.find_by` missed and
             // `user.attachments.create!(uploaded_data: nil)` raises `RecordInvalid`.

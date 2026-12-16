@@ -1,9 +1,8 @@
 //! `GradebookUploadsController#create` and `#show` (`POST /courses/{course_id}/gradebook_uploads`,
 //! `GET /courses/{course_id}/gradebook_upload`).
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_core::yaml::RubyValue;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::files_store::{self as fdb, NewAttachment};
@@ -15,8 +14,7 @@ use serde_json::{Map, Value, json};
 use super::pages::{custom_grade_status_as_json, flag_on, masked_csrf};
 use super::{parse_id, progress_json};
 use crate::AppState;
-use crate::api::{Fallback, Params};
-use crate::ctx::{Ctx, CtxError};
+use crate::api::Fallback;
 use crate::file_store::{self, LocalStore};
 use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
 use crate::redirect::found;
@@ -94,90 +92,59 @@ async fn handle_show(
     render_show(&req, &shell, ctx, &progress, referer.as_deref()).await
 }
 
+/// Rack ignores raw file bodies on these form endpoints. Drain them without
+/// buffering a whole ZIP or treating a raw CSV as an uploaded file.
+pub(super) async fn serve_upload<F, Fut>(app: AppState, req: Request, limit: usize, handler: F) -> Response
+where
+    F: FnOnce(crate::api::Call, axum::http::request::Parts, Option<file_store::UploadedFile>) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    use axum::body::{Body, HttpBody};
+    use axum::response::IntoResponse;
+
+    let (parts, mut body) = req.into_parts();
+    let content_type = parts.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(media.as_str(), "text/plain" | "text/csv" | "application/zip" | "application/octet-stream") {
+        while let Some(frame) = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
+            if frame.is_err() {
+                return axum::http::StatusCode::BAD_REQUEST.into_response();
+            }
+        }
+        body = Body::empty();
+    }
+    let request = Request::from_parts(parts.clone(), body);
+    crate::api::serve_body(app, request, limit, None, move |call, bytes, _| {
+        let file = (media == "multipart/form-data")
+            .then(|| parts.headers.get("content-type")?.to_str().ok())
+            .flatten()
+            .and_then(|ct| file_store::parse_multipart(ct, &bytes))
+            .and_then(|form| form.file);
+        handler(call, parts, file)
+    }).await
+}
+
 /// `POST /courses/{course_id}/gradebook_uploads` (`gradebook_uploads#create`).
 pub async fn create(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    if course_id.contains('.') {
-        return crate::proxy::forward_parts(&app, parts, body, "gradebook_uploads#create format suffix").await;
+    if crate::api::format::segment(&course_id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
     }
-    let Ok(bytes) = to_bytes(body, MAX_UPLOAD_BODY).await else {
-        return crate::proxy::forward_parts(&app, parts, Body::empty(), "gradebook_uploads body too large").await;
-    };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => {
-            return crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return crate::proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
-    }
-
-    let h = |name: &str| {
-        parts
-            .headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
-    let ct = h("content-type").unwrap_or_default();
-    let ct_lower = ct.to_ascii_lowercase();
-    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    let mut multipart_form = None;
-    if ct_lower.starts_with("multipart/form-data") {
-        let Some(form) = file_store::parse_multipart(&ct, &bytes) else {
-            return crate::proxy::forward_parts(&app, parts, Body::from(bytes), "gradebook_uploads multipart parse")
-                .await;
-        };
-        multipart_form = Some(form);
-    } else if ct_lower.starts_with("application/x-www-form-urlencoded") {
-        params = params.with_form(&bytes);
-    }
-
-    let form_csrf = multipart_form
-        .as_ref()
-        .and_then(|f| f.field("authenticity_token"));
-    let hdr_csrf = parts.headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
-    let submitted = [params.get("authenticity_token"), form_csrf, hdr_csrf];
-    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return crate::proxy::forward_parts(&app, parts, Body::from(bytes), "CSRF token").await;
-    }
-
-    let referer = h("referer");
-    let test = ctx.app.test_mode;
-    let page_req = Req {
-        params,
-        host: h("host").unwrap_or_else(|| "localhost".into()),
-        scheme: h("x-forwarded-proto").unwrap_or_else(|| "http".into()),
-        path: parts.uri.path().to_string(),
-        fullpath: parts
-            .uri
-            .path_and_query()
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_default(),
-        accept_language: h("accept-language"),
-        user_agent: h("user-agent"),
-        test_host: h("x-canvas-test-host").filter(|_| test),
-        html_format: true,
-        cdn_host: h("x-canvas-test-cdn-host").filter(|_| test),
-        ctx,
-    };
-
-    match handle_create(page_req, course_id, multipart_form, referer).await {
-        Ok(resp) => resp,
-        Err(e) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), e.0).await,
-    }
+    serve_upload(app, req, MAX_UPLOAD_BODY, move |call, parts, file| async move {
+        let referer = parts.headers.get("referer").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let mut page_req = Req::from_parts(call.ctx, &parts);
+        page_req.params = call.params;
+        handle_create(page_req, course_id, file, referer).await
+    }).await
 }
 
 async fn handle_create(
     req: Req,
     raw_course_id: String,
-    multipart: Option<file_store::MultipartForm>,
+    file: Option<file_store::UploadedFile>,
     referer: Option<String>,
 ) -> Result<Response, Fallback> {
     let Some(course_id) = parse_id(&raw_course_id) else {
@@ -187,23 +154,13 @@ async fn handle_create(
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
         return Err(Fallback::unauthorized_at(
-            crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades")),
+            crate::page::error_pages::ErrorAt::new("Course", course_id, None),
         ));
     }
 
     // Check if `gradebook_upload[uploaded_data]` file was submitted.
-    let uploaded_file = multipart
-        .as_ref()
-        .and_then(|f| f.file.as_ref())
-        .filter(|f| f.field_name == "gradebook_upload[uploaded_data]");
-
-    let has_gb_upload_param = uploaded_file.is_some()
-        || multipart.as_ref().is_some_and(|f| {
-            f.fields
-                .iter()
-                .any(|(k, _)| k == "gradebook_upload" || k.starts_with("gradebook_upload["))
-        })
-        || req.params.has("gradebook_upload");
+    let uploaded_file = file.as_ref().filter(|f| f.field_name == "gradebook_upload[uploaded_data]");
+    let has_gb_upload_param = uploaded_file.is_some() || req.params.has("gradebook_upload");
 
     if !has_gb_upload_param {
         return render_new_with_error(

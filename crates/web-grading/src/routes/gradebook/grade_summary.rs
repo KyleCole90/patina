@@ -71,10 +71,7 @@ pub async fn grade_summary_show(
         .and_then(|_| crate::api::format::split(&user_id).map(|(id, _)| id))
     {
         Ok(id) => id.to_string(),
-        Err(f) => {
-            let (parts, body) = req.into_parts();
-            return crate::proxy::forward_parts(&app, parts, body, f.0).await;
-        }
+        Err(_) => return crate::api::format::no_route(&app, req).await,
     };
     let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {

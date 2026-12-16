@@ -387,20 +387,16 @@ pub async fn course_outcome_destroy(
     Path((cid, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if destroy_wants_html(&req) {
-        return crate::routes::groups_collab::proxy_with_reason(app, req, "outcomes#destroy HTML redirect").await;
-    }
-    api::serve_json(app, req, move |call| outcome_destroy(call, ScopeKind::Course, cid, id)).await
+    let html = destroy_wants_html(&req);
+    api::serve_json(app, req, move |call| outcome_destroy(call, ScopeKind::Course, cid, id, html)).await
 }
 pub async fn account_outcome_destroy(
     State(app): State<AppState>,
     Path((aid, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if destroy_wants_html(&req) {
-        return crate::routes::groups_collab::proxy_with_reason(app, req, "outcomes#destroy HTML redirect").await;
-    }
-    api::serve_json(app, req, move |call| outcome_destroy(call, ScopeKind::Account, aid, id)).await
+    let html = destroy_wants_html(&req);
+    api::serve_json(app, req, move |call| outcome_destroy(call, ScopeKind::Account, aid, id, html)).await
 }
 pub async fn course_outcome_details(
     State(app): State<AppState>,
@@ -708,7 +704,7 @@ fn destroy_wants_html(req: &Request) -> bool {
     !crate::routes::inbox::wants_json(req) && accept.contains("text/html")
 }
 
-async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: String) -> Outcome {
+async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: String, html: bool) -> Outcome {
     require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
@@ -722,21 +718,35 @@ async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: 
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    let redirect = |notice| {
+        let location = format!("{}/{}/outcomes", call.origin, ctx.api_segment());
+        crate::routes::auth::session_cookie::flash_redirect(&call.ctx, &location, "notice", notice, true)
+            .map_err(Fallback::after_write)
+    };
     let parsed_id = parse_id(&raw_id).ok();
     if let Some(oid) = parsed_id {
         if let Some(existing) = edb::find_created_lo_in_context(pool, ct, cid, oid).await? {
             let deleted = edb::soft_delete_lo_and_links(pool, existing.id, now)
                 .await?
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+            if html {
+                return redirect("Outcome successfully deleted");
+            }
             return Ok(call.json(json!({ "learning_outcome": lo_full_json(&deleted, None, None, None).map_err(crate::api::Fallback::after_write)? })));
         }
         if let Some((link_id, content_id)) = edb::find_outcome_link_in_context(pool, ct, cid, oid).await? {
             writes::soft_delete_outcome_link(pool, link_id, None, now).await?;
+            if html {
+                return redirect("Outcome successfully removed");
+            }
             let lo = edb::find_lo_full(pool, content_id)
                 .await?
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             return Ok(call.json(json!({ "learning_outcome": lo_full_json(&lo, None, None, None).map_err(crate::api::Fallback::after_write)? })));
         }
+    }
+    if html {
+        return redirect("Couldn't find that learning outcome");
     }
     Ok(call.error(ApiError::Json(
         StatusCode::BAD_REQUEST,
