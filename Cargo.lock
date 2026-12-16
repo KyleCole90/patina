@@ -275,7 +275,11 @@ name = "canvas-cli"
 version = "0.1.0"
 dependencies = [
  "canvas-core",
+ "canvas-db",
+ "md-5",
  "serde_json",
+ "sqlx",
+ "tokio",
  "yaml-rust2",
 ]
 
