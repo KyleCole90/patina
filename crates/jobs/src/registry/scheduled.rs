@@ -6,10 +6,13 @@ use crate::worker::{Env, JobError};
 use canvas_core::yaml::{self, Value};
 use chrono::TimeDelta;
 
+mod access_logs;
 mod counts;
 mod missing;
+pub use missing::MISSING as MISSING_SUBMISSION;
 
 pub(super) const TAGS: &[&str] = &[
+    "AssetUserAccessLog.compact",
     "ObserverAlert.create_assignment_missing_alerts",
     "ScheduledSmartAlert.queue_current_jobs",
     "Assignment.disable_post_to_sis_if_grading_period_closed",
@@ -28,6 +31,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         )));
     }
     match call.tag.as_str() {
+        "AssetUserAccessLog.compact" => access_logs::run(env, call.shard_id).await,
         "ObserverAlert.create_assignment_missing_alerts" => missing::alerts(env).await,
         "ScheduledSmartAlert.queue_current_jobs" => alerts(env, call.shard_id).await,
         "Assignment.disable_post_to_sis_if_grading_period_closed" => closed_periods(env, call.shard_id).await,

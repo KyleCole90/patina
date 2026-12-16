@@ -13,6 +13,7 @@ mod messaging;
 mod parse;
 mod partitions;
 mod scheduled;
+pub use scheduled::MISSING_SUBMISSION;
 mod sis_accounts;
 pub use sis_accounts::update_course_associations;
 

@@ -4,7 +4,7 @@ use chrono::TimeDelta;
 
 // Submission.missing uses the database clock for its grace period, even
 // when Time.zone.now is frozen. The recent-submission filter uses Ruby time.
-const MISSING: &str = "s.excused IS NOT TRUE AND s.custom_grade_status_id IS NULL
+pub const MISSING: &str = "s.excused IS NOT TRUE AND s.custom_grade_status_id IS NULL
     AND s.late_policy_status IS DISTINCT FROM 'extended'
     AND (s.late_policy_status='missing' OR (
         s.cached_due_date IS NOT NULL AND CURRENT_TIMESTAMP >= s.cached_due_date +
