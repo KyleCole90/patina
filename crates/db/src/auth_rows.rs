@@ -1247,15 +1247,34 @@ pub async fn insert_pseudonym_audit(
     request_id: Option<&str>,
     created_at: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let table = crate::auditors::partition("auditor_pseudonym_records", created_at);
     let mut conn = pool.acquire().await?;
-    let target = if crate::auditors::partition_exists(&mut conn, &table).await? {
+    insert_pseudonym_audit_on(
+        &mut conn, pseudonym_id, root_account_id, performing_user_id, action,
+        hostname, pid, uuid, request_id, created_at,
+    ).await
+}
+
+/// Keep a console state transition and its audit in the same transaction.
+pub async fn insert_pseudonym_audit_on(
+    conn: &mut sqlx::PgConnection,
+    pseudonym_id: i64,
+    root_account_id: i64,
+    performing_user_id: i64,
+    action: &str,
+    hostname: &str,
+    pid: &str,
+    uuid: &str,
+    request_id: Option<&str>,
+    created_at: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let table = crate::auditors::partition("auditor_pseudonym_records", created_at);
+    let target = if sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL").bind(&table).fetch_one(&mut *conn).await? {
         table
     } else {
         "auditor_pseudonym_records".to_string()
     };
     sqlx::query(&format!(
-        "INSERT INTO public.{target}
+        "INSERT INTO {target}
            (pseudonym_id, root_account_id, performing_user_id, action, hostname, pid, uuid,
             event_type, request_id, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'pseudonym', $8, $9)"

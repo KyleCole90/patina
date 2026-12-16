@@ -200,7 +200,7 @@ pub async fn insert(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.developer_keys (name, email, icon_url, notes, redirect_uri, redirect_uris,
+        "INSERT INTO developer_keys (name, email, icon_url, notes, redirect_uri, redirect_uris,
            unified_tool_id, vendor_code, client_credentials_audience, scopes, auto_expire_tokens, visible,
            test_cluster_only, require_scopes, allow_includes, workflow_state, account_id, root_account_id,
            api_key, created_at, updated_at)
@@ -338,7 +338,7 @@ pub async fn insert_binding(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.developer_key_account_bindings
+        "INSERT INTO developer_key_account_bindings
            (account_id, developer_key_id, workflow_state, root_account_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5) RETURNING id",
     )

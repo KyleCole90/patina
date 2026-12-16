@@ -12,19 +12,21 @@ const HELP: &str = "canvas-console [-c 'COMMAND']
   user login ROOT_ID LOGIN
   login PSEUDONYM_ID
   setting get NAME | setting set NAME JSON_STRING_OR_NULL
-  plugin get|enable|disable NAME | cache clear settings
+  plugin get|enable|disable NAME | plugin set NAME JSON_OBJECT
+  cache clear settings|rails|multi|local|redis|all
   password reset PSEUDONYM_ID (-c only, pipe one line on stdin)
   unlock PSEUDONYM_ID | grant site-admin USER_ID
   flag get Account|Course|User ID FEATURE
   flag set Account|Course|User ID FEATURE STATE
   key create ACCOUNT_ID NAME
   keys ACCOUNT_ID | tokens USER_ID | enrollments USER_ID
-  token create KEY_ID USER_ID | token masquerade KEY_ID USER_ID ACTOR_ID
+  token create KEY_ID|default USER_ID [JSON_SCOPES]
+  token masquerade KEY_ID|default USER_ID ACTOR_ID [JSON_SCOPES]
   enrollment COURSE_ID ENROLLMENT_ID deactivate|reactivate|conclude|unconclude
-  reports ACCOUNT_ID TYPE | report run ACCOUNT_ID USER_ID TYPE
-  shards | on SHARD_ID user|course|account LOCAL_ID
-  jobs list | jobs failed | jobs hold|unhold|requeue ID
-  jobs run rust_queue
+  reports ACCOUNT_ID TYPE | report run|enqueue ACCOUNT_ID USER_ID TYPE
+  shards | on SHARD_ID COMMAND
+  jobs list [QUEUE|all] | jobs failed [QUEUE|all] | jobs hold|unhold|requeue ID
+  jobs run [QUEUE|all]
   help | exit";
 
 fn registry() -> Result<canvas_flags::Registry> {
@@ -89,39 +91,98 @@ async fn lookup(pool: &PgPool, kind: &str, args: &[&str]) -> Result<Value> {
     })
 }
 
-async fn command(pool: &PgPool, line: &str) -> Result<Value> {
+fn tail(mut line: &str, count: usize) -> Result<&str> {
+    for _ in 0..count {
+        line = line
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .ok_or("missing argument")?
+            .1;
+    }
+    Ok(line.trim_start())
+}
+
+async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
+    // Web job handlers retain the first AppState for the life of a process.
+    // Give each run its own registration even when the REPL switches shards.
+    let mut parts = line.split_whitespace().peekable();
+    if parts.peek() == Some(&"on") {
+        parts.next();
+        parts.next();
+    }
+    if !one && parts.next() == Some("jobs") && parts.next() == Some("run") {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["-c", line])
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        return Ok(serde_json::from_slice(&output.stdout)?);
+    }
+    let (selected, line) = ops::select_shard(default, line).await?;
+    let pool = &selected;
+
     let words: Vec<_> = line.split_whitespace().collect();
     let now = || Utc::now().naive_utc();
     let output = match words.as_slice() {
-        ["token", "create", key, user] => {
-            json!(ops::issue_token(pool, key.parse()?, user.parse()?, None, registry()?).await?)
+        ["token", action @ ("create" | "masquerade"), key, user, args @ ..] => {
+            let actor = if *action == "masquerade" {
+                Some(args.first().ok_or("missing actor")?.parse()?)
+            } else {
+                None
+            };
+            let count = 4 + usize::from(actor.is_some());
+            let scopes = if words.len() > count {
+                serde_json::from_str(tail(line, count)?)?
+            } else {
+                vec![]
+            };
+            let key = if *key == "default" { None } else { Some(key.parse()?) };
+            json!(ops::issue_token(pool, key, user.parse()?, actor, scopes, registry()?).await?)
         }
-        ["token", "masquerade", key, user, actor] => {
-            json!(ops::issue_token(pool, key.parse()?, user.parse()?, Some(actor.parse()?), registry()?).await?)
+        ["plugin", "set", name, _, ..] => {
+            ops::plugins::set(pool, name, serde_json::from_str(tail(line, 3)?)?, registry()?).await?;
+            Value::Null
+        }
+        [
+            "cache",
+            "clear",
+            store @ ("rails" | "multi" | "local" | "redis" | "all"),
+        ] => {
+            ops::cache::clear(pool, store).await?;
+            Value::Null
         }
         ["enrollment", course, id, action] => json!(ops::transition(pool, course.parse()?, id.parse()?, action).await?),
         ["grant", "site-admin", id] => json!(ops::grant_site_admin(pool, id.parse()?).await?),
+        ["password", "reset", id] if one => {
+            if io::stdin().is_terminal() {
+                return Err("pipe the password on standard input".into());
+            }
+            let password = io::stdin()
+                .lock()
+                .lines()
+                .next()
+                .transpose()?
+                .ok_or("missing password")?;
+            ops::reset_password(pool, id.parse()?, &password, registry()?).await?;
+            Value::Null
+        }
         ["unlock", id] => json!(ops::unlock(pool, id.parse()?).await?),
         ["cache", "clear", "settings"] => json!(ops::clear_settings_cache()?),
         ["setting", "set", name, _, ..] => {
-            let mut value = line.trim_start();
-            for _ in 0..3 {
-                value = value
-                    .trim_start()
-                    .split_once(char::is_whitespace)
-                    .ok_or("missing setting value")?
-                    .1;
-            }
-            let value: Option<String> = serde_json::from_str(value)?;
+            let value: Option<String> = serde_json::from_str(tail(line, 3)?)?;
             ops::set_setting(pool, name, value.as_deref()).await?;
             Value::Null
         }
         [kind @ ("user" | "course" | "account"), args @ ..] => return lookup(pool, kind, args).await,
-        ["login", id] => json!(db::auth_login_rows::pseudonym_hint(pool, id.parse()?).await?.map(|p| (
-            p.account_id,
-            p.unique_id,
-            p.provider_id
-        ))),
+        ["login", id] => json!(
+            sqlx::query_as::<_, (i64, String, Option<i64>)>(
+                "SELECT account_id,unique_id,authentication_provider_id FROM pseudonyms WHERE id=$1"
+            )
+            .bind(id.parse::<i64>()?)
+            .fetch_optional(pool)
+            .await?
+        ),
         ["setting", "get", key] => json!(db::settings::get(pool, key).await?),
         ["key", "create", account, name @ ..] if !name.is_empty() => {
             json!(ops::create_key(pool, account.parse()?, &name.join(" ")).await?)
@@ -173,27 +234,19 @@ async fn command(pool: &PgPool, line: &str) -> Result<Value> {
             }
         }
         ["keys", account] => json!(
-            db::dev_keys_store::list(pool, db::dev_keys_store::Owner::Account(account.parse()?), None)
-                .await?
-                .into_iter()
-                .map(|k| (k.id, k.name, k.workflow_state))
-                .collect::<Vec<_>>()
+            sqlx::query_as::<_, (i64, Option<String>, String)>(
+                "SELECT id,name,workflow_state FROM developer_keys
+                 WHERE account_id=$1 AND workflow_state<>'deleted' ORDER BY id DESC"
+            )
+            .bind(account.parse::<i64>()?)
+            .fetch_all(pool)
+            .await?
         ),
         ["report", "run", account, user, kind] => {
-            json!(ops::run_report(pool, account.parse()?, user.parse()?, kind).await?)
+            json!(ops::reports::run(pool, account.parse()?, user.parse()?, kind, &registry()?).await?)
         }
-        ["on", shard, kind @ ("user" | "course" | "account"), local] => {
-            let shard: i64 = shard.parse()?;
-            let gid =
-                canvas_core::id::GlobalId::parse(&format!("{shard}~{local}")).ok_or("invalid shard or local ID")?;
-            if shard == db::default_shard_id(pool).await? {
-                return lookup(pool, kind, &[local]).await;
-            }
-            let shards = db::Shards::from_default_pool(pool.clone())
-                .including(&[shard])
-                .await?
-                .ok_or("unknown shard")?;
-            return lookup(shards.default_pool(), kind, &[&gid.0.to_string()]).await;
+        ["report", "enqueue", account, user, kind] => {
+            json!(ops::run_report(pool, account.parse()?, user.parse()?, kind).await?)
         }
         ["reports", account, kind] => json!(
             db::accounts_ext_rows::list_account_reports(pool, account.parse()?, kind, 100, 0)
@@ -226,20 +279,25 @@ async fn command(pool: &PgPool, line: &str) -> Result<Value> {
             .fetch_all(pool)
             .await?
         ),
-        ["jobs", "list"] => json!(
-            jobs::v1_list_jobs(pool, jobs::V1Flavor::Current, None, now(), 100, 0)
+        ["jobs", "list", ..] if words.len() <= 3 => {
+            let queue = words.get(2).copied().filter(|q| *q != "all");
+            json!(
+                sqlx::query_as::<_, (i64, Option<String>, i32, Option<String>)>(
+                    "SELECT id,tag,attempts,locked_by FROM delayed_jobs
+                 WHERE run_at<=$1 AND ($2::text IS NULL OR queue=$2) ORDER BY id DESC LIMIT 100"
+                )
+                .bind(now())
+                .bind(queue)
+                .fetch_all(pool)
                 .await?
-                .into_iter()
-                .map(|j| (j.id, j.tag, j.attempts, j.locked_by))
-                .collect::<Vec<_>>()
-        ),
-        ["jobs", "failed"] => json!(
-            jobs::v1_list_failed_jobs(pool, 100, 0)
-                .await?
-                .into_iter()
-                .map(|j| (j.id, j.tag, j.attempts))
-                .collect::<Vec<_>>()
-        ),
+            )
+        }
+        ["jobs", "failed", ..] if words.len() <= 3 => {
+            let queue = words.get(2).copied().filter(|q| *q != "all");
+            json!(sqlx::query_as::<_,(i64,Option<String>,Option<i32>)>(
+                "SELECT id,tag,attempts FROM failed_jobs WHERE $1::text IS NULL OR queue=$1 ORDER BY id DESC LIMIT 100"
+            ).bind(queue).fetch_all(pool).await?)
+        }
         ["jobs", op @ ("hold" | "unhold"), id] => {
             let action = if *op == "hold" {
                 jobs::BulkAction::Hold
@@ -260,7 +318,7 @@ async fn command(pool: &PgPool, line: &str) -> Result<Value> {
             )
         }
         ["jobs", "requeue", id] => json!(ops::requeue(pool, id.parse()?).await?),
-        ["jobs", "run", canvas_jobs::queue::RUST_QUEUE] => {
+        ["jobs", "run", ..] if words.len() <= 3 => {
             let flags = registry()?;
             let env = worker::Env {
                 pool,
@@ -268,7 +326,8 @@ async fn command(pool: &PgPool, line: &str) -> Result<Value> {
                 local: matches!(std::env::var("RAILS_ENV").as_deref(), Ok("test" | "development")),
                 now: &now,
             };
-            json!(worker::drain(&env, &format!("console:{}", std::process::id())).await?)
+            let queue = words.get(2).copied().unwrap_or("all");
+            json!(ops::run_jobs(&env, queue).await?)
         }
         _ => return Err("invalid command, see --help".into()),
     };
@@ -290,21 +349,7 @@ async fn main() -> Result<()> {
     let shards = db::Shards::connect(&db::DbConfig::from_env()?).await?;
     let pool = shards.default_pool();
     if let Some(line) = one {
-        if let ["password", "reset", id] = line.split_whitespace().collect::<Vec<_>>().as_slice() {
-            if io::stdin().is_terminal() {
-                return Err("pipe the password on standard input".into());
-            }
-            let password = io::stdin()
-                .lock()
-                .lines()
-                .next()
-                .transpose()?
-                .ok_or("missing password")?;
-            ops::reset_password(pool, id.parse()?, &password, registry()?).await?;
-            println!("null");
-        } else {
-            println!("{}", command(pool, line).await?);
-        }
+        println!("{}", command(pool, line, true).await?);
         return Ok(());
     }
     let interactive = io::stdin().is_terminal();
@@ -321,7 +366,7 @@ async fn main() -> Result<()> {
             "exit" | "quit" => break,
             "" => continue,
             "help" => println!("{HELP}"),
-            cmd => match command(pool, cmd).await {
+            cmd => match command(pool, cmd, false).await {
                 Ok(value) => println!("{value}"),
                 Err(e) if interactive => eprintln!("{e}"),
                 Err(e) => return Err(e),

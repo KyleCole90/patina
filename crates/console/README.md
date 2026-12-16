@@ -33,32 +33,66 @@ jobs unhold 45
 
 Lookups return [id, name, state] or null. A SIS or login lookup requires
 the root account ID. Ambiguous identifiers fail. The login command takes
-a pseudonym ID and returns [account, login, provider]. The on command
-selects a shard for one lookup and returns default-relative IDs. It does
-not change where later writes go.
+a pseudonym ID and returns [account, login, provider].
 
-- Settings take a JSON string or null. Send SIGHUP to Canvas processes
-  after changing them. Cache clearing targets the all_settings Redis key.
-  Plugin reads show stored YAML as JSON and the disabled bit. Enabling
-  and disabling preserve existing encrypted settings. Avoid logging
-  output from reads of confidential settings.
+## Shards
+
+Prefix an ID command with `on SHARD_ID`. Supply local IDs for that
+command only. Output uses IDs as stored on the selected shard. Other
+servers use the Switchman registry and `CANVAS_DATABASE_URL_<server>`.
+When a shard shares a database through a separate schema, the console
+rejects operations whose callbacks still use public tables. These include
+site admin grants, flag writes, enrollment changes, token issuance, job
+execution and synchronous reports. This prevents writes to a matching
+ID in the default schema.
+
+## Settings and caches
+
+- Settings accept a JSON string or null. Send SIGHUP to Canvas processes
+  after changing them. Plugin reads show stored YAML as JSON and the
+  disabled bit. Use `plugin set sessions {"session_timeout":"45"}` to
+  update settings through the web registry and validators. Pass secret
+  fields by their plain names through piped input. The console encrypts
+  them with ENCRYPTION_KEY. Enabling or disabling preserves settings.
+- `cache clear settings` removes only the all_settings key. The other
+  targets are rails, multi, local, redis and all. **Redis and all flush
+  the entire Canvas Redis database**, including non-cache data. Verify
+  the selected database before use. Configured cache stores use the
+  environment's YAML and dynamic settings. A namespaced store deletes
+  matching keys only. Null and process-local stores have no persistent
+  entries. Consul event delivery and TLS Redis URLs are unsupported.
 - Flags use Rails model semantics. Set on or off for any applicable
   context, allowed or allowed_on for accounts. A set returns its state.
-- Jobs list shows up to 100 due canvas_queue rows, newest ID first,
-  with ID, tag, attempts and lock owner. Failed jobs show ID, tag and
-  attempts. Hold and unhold return the affected count. Requeue accepts
-  a failed-job ID. Run drains the Rust queue and returns a count.
+
+## Jobs and reports
+
+- Jobs list shows up to 100 due rows, newest ID first, with ID, tag,
+  attempts and lock owner. Failed jobs show ID, tag and attempts. Hold
+  and unhold return the affected count. Requeue accepts a failed-job ID.
+  List, failed and run take an optional queue name and default to all.
+  Run requires ENCRYPTION_KEY. It returns the count dispatched, including
+  attempts that fail. Unregistered Rails handlers stay queued.
 - Reports list up to 100 nondeleted reports of a type, newest first.
-  Running one schedules AccountReport work and returns the report ID.
-  The report worker must support that report. Enrollment changes take
-  both course and enrollment IDs.
-- Unlock clears failed login attempts in Redis. A suspended login stays
-  suspended. For a password reset, pipe one line from a secret source to
-  `canvas-console -c 'password reset 17'`. An interactive terminal is
-  refused to keep passwords out of command arguments and terminal echo.
+  `report run 1 17 public_courses_csv` writes the local file and returns
+  the completed report ID. Use the report names from AccountReports.
+  Exports run in memory using English defaults. SIS and provisioning
+  select courses. Missing submissions uses the last 14 days. Multiple
+  grading periods produces a ZIP with one CSV per term. Outcome results
+  cover Canvas assignments and classic quizzes. Use `report enqueue`
+  for asynchronous work on a worker with AccountReport support.
+
+## Access
+
+- Enrollment changes take both course and enrollment IDs. Unlock
+  unsuspends a suspended login, rotates its perishable token, writes
+  the configured audit record and clears both Redis login counters.
+  Deleted logins stay deleted. For password resets, pipe one line from
+  a secret source to `canvas-console -c 'password reset 17'`.
 - Developer key creation returns the ID with the account binding off.
-  Token creation requires the server's ENCRYPTION_KEY and an enabled,
-  auto-expiring account API key without required scopes. The command
-  prints the new one-hour token once. Protect stdout. Masquerade takes
-  the target user first and the acting user last, checks their permission
-  relationship, and records the real user. Key and token lists omit secrets.
+  Token creation takes a key ID or default, user ID, and optional JSON
+  array of scopes. It checks key usability and required scopes, then
+  applies key, public client and site admin expiration rules. Global
+  keys use the user's first active login. Masquerade takes the target
+  user before the acting user and checks permission. Token issuance
+  needs the server's ENCRYPTION_KEY. Protect stdout, which contains the
+  new token. Key and token lists omit secrets.

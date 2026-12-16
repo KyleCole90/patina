@@ -1,8 +1,14 @@
 //! Operations shared by the console and command-line maintenance tasks.
+use canvas_web_core::{api, routes, ruby_uri};
+pub mod cache;
+pub mod plugins;
+pub mod reports;
+mod shard;
 use canvas_db::{self as db, auditors, feature_flag_writes as writes, feature_flags::ContextRef};
 use canvas_flags::{Env, Target};
 use canvas_jobs::chrono::{Timelike, Utc};
 use canvas_web_core::{page::services_jwt::random_uuid_v4, routes::auth::redis_client::RedisClient};
+pub use shard::select_shard;
 use sqlx::PgPool;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -54,22 +60,90 @@ pub async fn set_setting(pool: &PgPool, name: &str, value: Option<&str>) -> Resu
     Ok(())
 }
 
-/// Clear the failed-attempt throttle without reactivating a suspended login.
+async fn inferred_user(pool: &PgPool, site: Option<i64>) -> Result<Option<i64>> {
+    Ok(
+        if let (Some(site), Ok(login)) = (site, std::env::var("SUDO_USER").or_else(|_| std::env::var("USER"))) {
+            sqlx::query_scalar::<_,i64>("SELECT user_id FROM public.pseudonyms WHERE account_id=$1 AND workflow_state='active' AND lower(unique_id)=lower($2) ORDER BY id LIMIT 1")
+            .bind(site).bind(login).fetch_optional(pool).await?
+        } else {
+            None
+        },
+    )
+}
+
+/// Undo LoginRegistry throttling and Pseudonym#suspend_with_notification!.
 pub async fn unlock(pool: &PgPool, id: i64) -> Result<i64> {
-    let login = db::auth_login_rows::pseudonym_hint(pool, id)
-        .await?
-        .ok_or("login not found")?;
-    let shard = db::default_shard_id(pool).await?;
-    let gid = shard
-        .checked_mul(canvas_core::id::IDS_PER_SHARD)
-        .and_then(|n| n.checked_add(id))
-        .ok_or("invalid global ID")?;
+    let mut tx = pool.begin().await?;
+    let (account, login, state): (i64, String, String) =
+        sqlx::query_as("SELECT account_id, unique_id, workflow_state FROM pseudonyms WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or("login not found")?;
+    if !matches!(state.as_str(), "active" | "suspended") {
+        return Err("login is not active or suspended".into());
+    }
+    let gid = global_id(pool, id).await?;
     let key = format!("login_attempts:{gid}");
     let mut cache = redis()?;
-    if cache.hget(&key, "unique_id")?.is_some_and(|v| v != login.unique_id) {
+    if cache.hget(&key, "unique_id")?.is_some_and(|v| v != login) {
         return Err("login ID differs from cached login".into());
     }
-    Ok(cache.del(&key).map_err(|e| format!("unlock failed: {e:?}"))?)
+    if state == "suspended" {
+        let now = Utc::now().naive_utc();
+        if db::settings::get(pool, "pseudonym_auditor_killswitch")
+            .await?
+            .as_deref()
+            != Some("true")
+        {
+            let site = db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+            let actor = inferred_user(pool, site).await?.unwrap_or(0);
+            db::auth_rows::insert_pseudonym_audit_on(
+                &mut tx,
+                id,
+                account,
+                actor,
+                "unsuspended",
+                &std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".into()),
+                &std::process::id().to_string(),
+                &random_uuid_v4(),
+                Some("MISSING"),
+                now.with_nanosecond(0).unwrap(),
+            )
+            .await?;
+        }
+        sqlx::query("UPDATE pseudonyms SET workflow_state='active',updated_at=$2,perishable_token=$3 WHERE id=$1")
+            .bind(id)
+            .bind(now)
+            .bind(canvas_web_core::routes::auth::crypto::friendly_token(20))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    cache
+        .checked(&["DEL", &key, &format!("successful_logins:{gid}")])
+        .map_err(|e| format!("login saved, throttle reset failed: {e:?}"))?
+        .into_i64()
+        .ok_or_else(|| "invalid Redis response".into())
+}
+
+async fn active_shard(pool: &PgPool) -> Result<i64> {
+    let selected: Option<String> = sqlx::query_scalar("SELECT current_setting('canvas.console_shard',true)")
+        .fetch_one(pool)
+        .await?;
+    Ok(match selected {
+        Some(id) => id.parse()?,
+        None => db::default_shard_id(pool).await?,
+    })
+}
+
+async fn global_id(pool: &PgPool, id: i64) -> Result<i64> {
+    use canvas_core::id::{GlobalId, IDS_PER_SHARD};
+    if id >= IDS_PER_SHARD {
+        return Ok(id);
+    }
+    let shard = active_shard(pool).await?;
+    Ok(GlobalId::parse(&format!("{shard}~{id}")).ok_or("invalid global ID")?.0)
 }
 
 /// The console uses FeatureFlags#set_feature_flag!, without controller hooks.
@@ -89,15 +163,7 @@ pub async fn set_flag(env: &Env<'_>, target: &Target, name: &str, state: &str) -
         ContextRef::User(id) => writes::user_root_account_ids(pool, id).await?,
         _ => vec![target.root_account.as_ref().ok_or("missing root account")?.id],
     };
-    let actor = if let (Some(site), Ok(login)) = (
-        env.site_admin_id,
-        std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")),
-    ) {
-        sqlx::query_scalar::<_,i64>("SELECT user_id FROM public.pseudonyms WHERE account_id=$1 AND workflow_state='active' AND lower(unique_id)=lower($2) ORDER BY id LIMIT 1")
-            .bind(site).bind(login).fetch_optional(pool).await?
-    } else {
-        None
-    };
+    let actor = inferred_user(pool, env.site_admin_id).await?;
     let now = Utc::now().naive_utc();
     let mut tx = pool.begin().await?;
     let mut cache = redis()?;
@@ -148,7 +214,7 @@ pub async fn set_flag(env: &Env<'_>, target: &Target, name: &str, state: &str) -
     }
     tx.commit().await?;
     if changed {
-        let global_id = db::default_shard_id(pool).await? * canvas_core::id::IDS_PER_SHARD + context.id();
+        let global_id = global_id(pool, context.id()).await?;
         cache
             .del(&format!("feature_flag3/{}/{global_id}/{name}", context.type_name()))
             .map_err(|e| format!("flag saved, cache invalidation failed: {e:?}"))?;
@@ -292,7 +358,7 @@ pub async fn run_report(pool: &PgPool, account: i64, user: i64, kind: &str) -> R
         .await?
         .ok_or("account not found")?;
     db::users::find(pool, user).await?.ok_or("user not found")?;
-    let shard = db::default_shard_id(pool).await?;
+    let shard = active_shard(pool).await?;
     let now = Utc::now().naive_utc();
     let row = db::accounts_ext_rows::insert_account_report(pool, account, user, kind, None, now).await?;
     let mut method = PerformableMethod::on_record("AccountReport", row.id, "run_report")
@@ -324,23 +390,20 @@ pub async fn run_report(pool: &PgPool, account: i64, user: i64, kind: &str) -> R
 
 pub async fn reset_password(pool: &PgPool, id: i64, password: &str, flags: canvas_flags::Registry) -> Result<()> {
     use canvas_web_core::routes::auth::{crypto, pseudonyms};
-    let login = db::auth_rows::find_pseudonym_by_id(pool, id)
-        .await?
-        .ok_or("login not found")?;
-    if login.workflow_state != "active"
-        || login
-            .authentication_provider_type
-            .as_deref()
-            .is_some_and(|s| s != "canvas")
-    {
-        return Err("expected an active Canvas login".into());
-    }
-    let account = db::auth_rows::find_account(pool, login.account_id)
-        .await?
-        .ok_or("missing account")?;
-    let root = db::accounts::find(pool, login.account_id)
-        .await?
-        .ok_or("missing account")?;
+    let (account_id, updated_at): (i64, canvas_jobs::chrono::NaiveDateTime) = sqlx::query_as(
+        "SELECT p.account_id, p.updated_at FROM pseudonyms p
+         LEFT JOIN authentication_providers ap ON ap.id=p.authentication_provider_id
+         WHERE p.id=$1 AND p.workflow_state='active' AND (ap.auth_type IS NULL OR ap.auth_type='canvas')",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or("expected an active Canvas login")?;
+    let account = sqlx::query_as::<_, db::auth_rows::AuthAccountRow>("SELECT * FROM accounts WHERE id=$1")
+        .bind(account_id)
+        .fetch_one(pool)
+        .await?;
+    let root = db::accounts::find(pool, account_id).await?.ok_or("missing account")?;
     let ctx = service_context(pool, root, flags)?;
     if let Some(errors) = pseudonyms::validate_password_policy(&ctx, &account, password)
         .await
@@ -352,7 +415,7 @@ pub async fn reset_password(pool: &PgPool, id: i64, password: &str, flags: canva
     // A console reset rotates the perishable token in the same save as
     // the password. Refuse a concurrent provider or credential change.
     let changed = sqlx::query(
-        "UPDATE public.pseudonyms SET crypted_password=$2,password_salt=$3,persistence_token=$4,
+        "UPDATE pseudonyms SET crypted_password=$2,password_salt=$3,persistence_token=$4,
          perishable_token=$5,password_auto_generated=false,updated_at=$6
          WHERE id=$1 AND workflow_state='active' AND updated_at=$7",
     )
@@ -362,7 +425,7 @@ pub async fn reset_password(pool: &PgPool, id: i64, password: &str, flags: canva
     .bind(crypto::authlogic_hex_token())
     .bind(crypto::friendly_token(20))
     .bind(Utc::now().naive_utc())
-    .bind(login.updated_at)
+    .bind(updated_at)
     .execute(pool)
     .await?;
     if changed.rows_affected() != 1 {
@@ -390,50 +453,63 @@ fn service_context(
     Ok(Ctx::for_service(&app, Clock::Real, root))
 }
 
-/// Create an application token for a provisioned key. Personal tokens
-/// follow a separate notification and approval workflow.
+/// AccessToken.create! with the selected developer key and user.
 pub async fn issue_token(
     pool: &PgPool,
-    key_id: i64,
+    key_id: Option<i64>,
     user: i64,
     actor: Option<i64>,
+    scopes: Vec<String>,
     flags: canvas_flags::Registry,
 ) -> Result<String> {
-    use canvas_core::token::hashed;
-    use canvas_web_core::routes::auth::crypto::canvas_slug;
-    use db::{auth_rows as auth, dev_keys_store as keys};
+    use canvas_core::{
+        token::hashed,
+        yaml::{self, Value as Yaml},
+    };
+    use canvas_jobs::chrono::Duration;
+    use canvas_policy::ids::{AccountId, UserId};
+    use canvas_web_core::routes::auth::{crypto::canvas_slug, eval_policy};
+    use db::{auth_rows as auth, dev_keys_store as keys, developer_keys};
     let secret = std::env::var("ENCRYPTION_KEY")
         .ok()
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.len() >= 20)
         .ok_or("ENCRYPTION_KEY required")?;
-    let key = keys::find(pool, key_id).await?.ok_or("unknown key")?;
-    let owner = key.account_id.ok_or("expected an account developer key")?;
-    let binding = keys::find_binding(pool, owner, key_id)
-        .await?
-        .ok_or("missing key binding")?;
-    if key.workflow_state != "active"
-        || binding.workflow_state != "on"
-        || key.require_scopes
-        || key.is_lti_key
-        || key.test_cluster_only
-        || !key.auto_expire_tokens
-        || key.name.as_deref() == Some("User-Generated")
-    {
-        return Err("expected an enabled, auto-expiring API key without required scopes".into());
-    }
     auth::find_active_user(pool, user).await?.ok_or("unknown user")?;
-    let root = db::accounts::find(pool, key.root_account_id)
-        .await?
-        .ok_or("missing root")?;
+    let site = db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let owner = match key_id {
+        Some(id) => developer_keys::find(pool, id).await?.ok_or("unknown key")?.account_id,
+        None => None,
+    };
+    let root = match owner {
+        Some(id) => {
+            let account = db::accounts_rows::find_account(pool, id)
+                .await?
+                .ok_or("missing account")?;
+            db::accounts::find(pool, account.resolved_root_account_id()).await?
+        }
+        None => {
+            let account: Option<i64> = sqlx::query_scalar(
+                "SELECT account_id FROM pseudonyms WHERE user_id=$1 AND workflow_state='active' ORDER BY id LIMIT 1",
+            )
+            .bind(user)
+            .fetch_optional(pool)
+            .await?;
+            db::accounts::find(pool, account.ok_or("no active login")?).await?
+        }
+    }
+    .ok_or("missing root")?;
     if db::pseudonyms::sis_for(pool, user, root.id)
         .await?
         .is_none_or(|p| p.account_id != root.id || p.workflow_state != "active")
     {
         return Err("no login in this root account".into());
     }
+    let mut chain = keys::account_chain(pool, owner.unwrap_or(root.id)).await?;
+    chain.reverse();
+    let root_id = root.id;
+    let ctx = service_context(pool, root, flags)?;
     if let Some(real) = actor {
         auth::find_active_user(pool, real).await?.ok_or("unknown actor")?;
-        let ctx = service_context(pool, root, flags)?;
         if !canvas_web_core::auth::can_masquerade(&ctx, user, real)
             .await
             .map_err(|e| format!("policy failed: {e:?}"))?
@@ -441,18 +517,103 @@ pub async fn issue_token(
             return Err("masquerade denied".into());
         }
     }
-    // AccessToken#manually_created? resolves DeveloperKey.default
-    // during broadcast evaluation, even on an application token.
-    db::developer_keys::ensure_default(
-        pool,
-        &canvas_slug(None, 64),
-        &canvas_slug(None, 40),
-        &canvas_slug(None, 40),
-        Utc::now().naive_utc(),
-    )
-    .await?;
-    let token = canvas_slug(None, 64);
     let now = Utc::now().naive_utc();
+    let ensure_default = || async {
+        developer_keys::ensure_default(
+            pool,
+            &canvas_slug(None, 64),
+            &canvas_slug(None, 40),
+            &canvas_slug(None, 40),
+            now,
+        )
+        .await
+    };
+    let key_id = match key_id {
+        Some(id) => id,
+        None => ensure_default().await?,
+    };
+    let key = keys::find(pool, key_id).await?.ok_or("unknown key")?;
+    let enabled = if key.is_lti_key
+        && eval_policy(&ctx, &[user], &[root_id], |p| {
+            p.feature_enabled(AccountId(root_id), "lti_deactivate_registrations")
+        })
+        .await
+        .map_err(|e| format!("LTI registration policy: {e:?}"))?
+    {
+        match key.lti_registration_id {
+            Some(id) => db::lti13_launch::registration_state(pool, id).await?.as_deref() == Some("active"),
+            None => false,
+        }
+    } else {
+        developer_keys::binding_state(
+            pool,
+            &developer_keys::find(pool, key_id).await?.ok_or("unknown key")?,
+            site,
+            &chain,
+        )
+        .await?
+        .as_deref()
+            == Some("on")
+    };
+    if key.workflow_state != "active"
+        || !enabled
+        || (key.test_cluster_only
+            && db::settings::get(pool, "dev_key_test_cluster_checks_enabled")
+                .await?
+                .is_some_and(|v| !v.trim().is_empty())
+            && !ctx.app.test_mode)
+    {
+        return Err("developer key is not enabled for this account".into());
+    }
+    if key.require_scopes {
+        let allowed = key
+            .scopes
+            .as_deref()
+            .map(yaml::decode)
+            .transpose()
+            .map_err(|e| format!("key scopes: {e:?}"))?;
+        if scopes
+            .iter()
+            .any(|s| !matches!(&allowed,Some(Yaml::Array(a)) if a.contains(&Yaml::Str(s.clone()))))
+        {
+            return Err("requested scopes must match scopes on developer key".into());
+        }
+    }
+    let scopes = (!scopes.is_empty()).then(|| yaml::encode(&Yaml::Array(scopes.into_iter().map(Yaml::Str).collect())));
+    let mut ttl = if key.client_type == "public" {
+        let minutes = db::settings::get(pool, "public_client_token_ttl")
+            .await?
+            .unwrap_or_else(|| "120".into());
+        Some((canvas_web_core::api::format::ruby_to_f(&minutes) * 60.) as i64)
+    } else {
+        None
+    };
+    if let Some(site) = site
+        && eval_policy(&ctx, &[user], &[site], |p| {
+            p.feature_enabled(AccountId(site), "site_admin_access_token_expiration")
+                && p.grants(p.account(AccountId(site)), Some(UserId(user)), "read")
+        })
+        .await
+        .map_err(|e| format!("site admin policy: {e:?}"))?
+    {
+        let limit = canvas_web_core::dynamic_settings::find(None)
+            .tree("private")
+            .get_failsafe(Some(pool), ctx.app.test_mode, "site_admin_access_token_expires_in")
+            .await
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(604800);
+        ttl = Some(ttl.map_or(limit, |n| n.min(limit)));
+    }
+    let permanent_expires_at = ttl
+        .map(|n| {
+            Duration::try_seconds(n)
+                .and_then(|d| now.checked_add_signed(d))
+                .ok_or("invalid token lifetime")
+        })
+        .transpose()?;
+    // Broadcast evaluation resolves DeveloperKey.default for application tokens too.
+    ensure_default().await?;
+    let token = canvas_slug(None, 64);
     auth::insert_access_token(
         pool,
         &auth::NewAccessToken {
@@ -465,13 +626,57 @@ pub async fn issue_token(
             crypted_token: &hashed(&token, &secret),
             token_hint: &token[..5],
             crypted_refresh_token: &hashed(&canvas_slug(None, 64), &secret),
-            scopes: None,
+            scopes: scopes.as_deref(),
             remember_access: None,
-            expires_at: Some(now + canvas_jobs::chrono::Duration::hours(1)),
-            permanent_expires_at: None,
+            expires_at: key.auto_expire_tokens.then(|| now + Duration::hours(1)),
+            permanent_expires_at,
             now,
         },
     )
     .await?;
     Ok(token)
+}
+
+pub async fn run_jobs(env: &canvas_jobs::worker::Env<'_>, queue: &str) -> Result<usize> {
+    use canvas_web_core::{App, EncryptionKeys, proxy::Upstream, routes::auth::crypto};
+    let app = std::sync::Arc::new(App {
+        db: db::Shards::from_default_pool(env.pool.clone()),
+        flags: env.flags.clone(),
+        test_mode: std::env::var("RAILS_ENV").as_deref() == Ok("test"),
+        upstream: Upstream::new(&std::env::var("CANVAS_UPSTREAM").unwrap_or_else(|_| "http://localhost".into()))?,
+        cookie_key: canvas_core::cookie::CookieKey::new(
+            &std::env::var("CANVAS_SESSION_SECRET").unwrap_or_else(|_| crypto::random_hex(32)),
+        )
+        .map_err(|_| "invalid session key")?,
+        encryption_keys: EncryptionKeys::new(
+            std::env::var("ENCRYPTION_KEY")
+                .ok()
+                .filter(|s| s.len() >= 20)
+                .ok_or("ENCRYPTION_KEY required for jobs")?,
+            vec![],
+        ),
+    });
+    canvas_web::job_handlers::register(app);
+    let name = format!("console:{}", std::process::id());
+    if queue != "all" {
+        return Ok(canvas_jobs::worker::drain_registered_queue(env, &name, queue).await?);
+    }
+    let mut ran = 0;
+    loop {
+        let queues: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT queue FROM delayed_jobs WHERE run_at <= $1 AND locked_at IS NULL
+             AND next_in_strand AND queue IS NOT NULL ORDER BY queue",
+        )
+        .bind(env.now())
+        .fetch_all(env.pool)
+        .await?;
+        let mut pass = 0;
+        for queue in queues {
+            pass += canvas_jobs::worker::drain_registered_queue(env, &name, &queue).await?;
+        }
+        if pass == 0 {
+            return Ok(ran);
+        }
+        ran += pass;
+    }
 }

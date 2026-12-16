@@ -141,7 +141,7 @@ pub async fn sis_id_by(
     };
     let scope = if scoped { "root_account_id = $2" } else { "$2::bigint IS NOT NULL" };
     let ids: Vec<i64> =
-        sqlx::query_scalar(&format!("SELECT id FROM public.{tbl} WHERE {col} = $1 AND {scope} ORDER BY id LIMIT 2"))
+        sqlx::query_scalar(&format!("SELECT id FROM {tbl} WHERE {col} = $1 AND {scope} ORDER BY id LIMIT 2"))
             .bind(value)
             .bind(root_account_id)
             .fetch_all(pool)
