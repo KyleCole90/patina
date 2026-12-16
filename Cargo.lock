@@ -276,6 +276,7 @@ version = "0.1.0"
 dependencies = [
  "canvas-core",
  "serde_json",
+ "yaml-rust2",
 ]
 
 [[package]]
