@@ -3,7 +3,7 @@ mod audit;
 mod lifecycle;
 mod originality;
 mod outcome_fix;
-mod periods;
+pub(super) mod periods;
 mod regrade;
 mod submission;
 use super::Call;

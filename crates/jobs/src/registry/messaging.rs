@@ -10,7 +10,6 @@ use crate::worker::{Env, JobError};
 
 mod files;
 mod notifier;
-mod partitions;
 
 pub(super) const TAGS: &[&str] = &[
     "Notifier#send_notification",
@@ -19,8 +18,6 @@ pub(super) const TAGS: &[&str] = &[
     "DelayedMessageScrubber.scrub",
     "ConversationBatchScrubber.scrub",
     "SummaryMessageConsolidator.process",
-    "Messages::Partitioner.process",
-    "Messages::Partitioner.prune",
 ];
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
@@ -47,8 +44,6 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             "DELETE FROM conversation_batches WHERE id IN (SELECT id FROM conversation_batches \
              WHERE workflow_state = 'sent' AND updated_at < $1 LIMIT 1000)").await,
         "SummaryMessageConsolidator.process" => consolidate(env, call.shard_id).await,
-        "Messages::Partitioner.process" => partitions::process(env, false).await,
-        "Messages::Partitioner.prune" => partitions::process(env, true).await,
         _ => Err(JobError::new(format!("Unregistered job: {}", call.tag))),
     }
 }

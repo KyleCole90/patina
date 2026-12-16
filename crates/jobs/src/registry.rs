@@ -11,6 +11,8 @@ mod grading;
 mod maintenance;
 mod messaging;
 mod parse;
+mod partitions;
+mod scheduled;
 mod sis_accounts;
 pub use sis_accounts::update_course_associations;
 
@@ -83,7 +85,7 @@ macro_rules! registry {
     };
 }
 
-registry!(cleanup, courses, grading, maintenance, messaging, sis_accounts);
+registry!(cleanup, courses, grading, maintenance, messaging, partitions, scheduled, sis_accounts);
 
 #[test]
 fn every_tag_has_one_owner() {

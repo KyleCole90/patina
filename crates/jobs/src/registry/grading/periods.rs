@@ -132,7 +132,7 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-pub(super) async fn flag(env: &Env<'_>, account: i64, name: &str) -> Result<bool, JobError> {
+pub(in crate::registry) async fn flag(env: &Env<'_>, account: i64, name: &str) -> Result<bool, JobError> {
     let site_admin_id = canvas_db::accounts::special(env.pool, "site_admin")
         .await?
         .map(|a| a.id);
