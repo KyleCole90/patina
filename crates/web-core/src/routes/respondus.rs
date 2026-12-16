@@ -26,7 +26,7 @@ use crate::api::raised::db_err;
 use crate::routes::auth::crypto::verify_pseudonym_password;
 use crate::routes::auth::{LoginError, audit_login_registry};
 
-/// Rack hands the whole upload to soap4r; past this, Rails takes it.
+/// Upper bound on a buffered SOAP envelope.
 pub const MAX_BODY: usize = 64 << 20;
 pub const OAUTH_TOKEN_USERNAME: &str = "oauth_access_token";
 pub const IDENTIFICATION: &str = "\nRespondus Generic Server API\nContract version: 1\nImplemented for: Canvas LMS";
@@ -50,17 +50,15 @@ pub async fn soap_endpoint(State(app): State<AppState>, req: Request) -> Respons
         Ok(false) => return super::chrome::routing_not_found_route(State(app), req).await,
         Err(f) => {
             let (parts, body) = req.into_parts();
-            return crate::proxy::forward_parts(&app, parts, body, f.0).await;
+            return crate::page::finish(app, parts, body, Err(f)).await;
         }
     }
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return crate::proxy::forward_parts(&app, parts, Body::empty(), "respondus body too large").await;
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    match serve(&app, &parts, &bytes).await {
-        Ok(res) => res,
-        Err(f) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), f.0).await,
-    }
+    let result = serve(&app, &parts, &bytes).await;
+    crate::page::finish(app, parts, Body::from(bytes), result).await
 }
 
 /// `Middleware.plugin_enabled?`: `Canvas::Plugin.find(:respondus_soap_endpoint)

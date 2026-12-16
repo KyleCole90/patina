@@ -949,9 +949,20 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Option<MultipartForm>
 /// row, and redirects `302 Found` to `/api/v1/files/:id/create_success`.
 pub async fn receive_upload(app: AppState, req: axum::extract::Request) -> Response {
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_UPLOAD_BODY).await else {
-        return crate::proxy::forward_parts(&app, parts, Body::empty(), "upload body too large")
-            .await;
+    // Only multipart requests can supply a signed policy and a file.
+    // Drain other media types without closing the socket mid-upload.
+    let multipart = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+    let bytes = if multipart {
+        match axum::body::to_bytes(body, MAX_UPLOAD_BODY).await {
+            Ok(bytes) => bytes,
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response_empty(),
+        }
+    } else {
+        use axum::body::HttpBody;
+        let mut body = std::pin::pin!(body);
+        while let Some(Ok(_)) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {}
+        axum::body::Bytes::new()
     };
     let res = receive_upload_inner(&app, &parts, &bytes).await;
     match res {

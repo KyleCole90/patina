@@ -328,20 +328,35 @@ struct Rerouted;
 /// [`Fallback::METHOD_OVERRIDE`]: the request as `Rack::MethodOverride`
 /// hands it to the router, under its new verb. A verb no Rails route
 /// takes at this path is the router's 404.
-pub async fn method_override(app: &AppState, mut parts: Parts, body: Body) -> Response {
+pub fn method_override(
+    app: &AppState, parts: Parts, body: Body,
+) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send + '_>> {
+    // The router's fallback may itself handle an override.
+    Box::pin(method_override_inner(app, parts, body))
+}
+
+async fn method_override_inner(app: &AppState, mut parts: Parts, body: Body) -> Response {
     static TABLE: std::sync::OnceLock<axum::Router> = std::sync::OnceLock::new();
     let Ok(bytes) = to_bytes(body, usize::MAX).await else {
         return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let verb = rack_method_override(&parts, &bytes).filter(|_| parts.extensions.get::<Rerouted>().is_none());
     // Rack's verbs Rails' `HTTP_METHODS` lacks: `UnknownHttpMethod`, a 405 page
-    if verb.as_ref().is_some_and(|v| matches!(v.as_str(), "LINK" | "UNLINK")) {
-        return proxy::forward_parts(app, parts, Body::from(bytes), "_method Rails' router refuses").await;
+    if let Some(method) = verb.as_ref().filter(|v| matches!(v.as_str(), "LINK" | "UNLINK")) {
+        let message = format!(
+            "{method}, accepted HTTP methods are OPTIONS, GET, HEAD, POST, PUT, DELETE, TRACE, CONNECT, \
+             PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, VERSION-CONTROL, REPORT, CHECKOUT, \
+             CHECKIN, UNCHECKOUT, MKWORKSPACE, UPDATE, LABEL, MERGE, BASELINE-CONTROL, MKACTIVITY, \
+             ORDERPATCH, ACL, SEARCH, MKCALENDAR, and PATCH"
+        );
+        return Box::pin(crate::page::error_pages::dispatch_exception(
+            app.clone(), parts, bytes, "ActionController::UnknownHttpMethod", &message, false,
+        )).await;
     }
     let verb = verb
         .filter(|v| crate::route_actions::find(v.as_str(), parts.uri.path()).is_some());
     let Some(verb) = verb else {
-        return proxy::forward_parts(app, parts, Body::from(bytes), Fallback::NO_ROUTE.0).await;
+        return Box::pin(crate::page::error_pages::routing_error(app, parts, Body::from(bytes))).await;
     };
     parts.method = verb;
     // a fresh match: axum appends a second route's path params to the first's
@@ -376,7 +391,7 @@ where
     }
 }
 
-/// Bodies the API reads are small; larger ones go to Rails untouched.
+/// Maximum body buffered by the standard API parameter parser.
 const MAX_BODY: usize = 1 << 20;
 
 /// Builds the [`Call`] and runs `handler`. A [`Fallback`] from the handler
@@ -448,7 +463,7 @@ where
 {
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     match split_upload(ct, &bytes, &field) {
@@ -533,7 +548,7 @@ where
     // An upload's original body has already passed its route's size limit.
     let limit = original.as_ref().map_or(MAX_BODY, |b| MAX_BODY.max(b.len()));
     let Ok(bytes) = to_bytes(body, limit).await else {
-        return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let mut params = match request_params(&app, &parts, &bytes).await {
         Ok(params) => params,
@@ -587,7 +602,7 @@ where
                                     let outcome = if body.is_empty() {
                                         action.await
                                     } else {
-                                        crate::rescue::with_request_body(Body::from(body.clone()), action).await.0
+                                        crate::rescue::with_buffered_body(body.clone(), action).await
                                     };
                                     match (outcome, anonymous) {
                                         (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, &parts, res).await,
@@ -613,7 +628,12 @@ where
     match outcome {
         Ok(res) => finish_committed(&app, parts, original.unwrap_or(bytes), res).await,
         Err(Fallback::INVALID_AUTHENTICITY) => crate::page::error_pages::invalid_authenticity(app, parts, bytes).await,
-        Err(exit) => proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), exit.0).await,
+        Err(exit) => {
+            let body = original.unwrap_or(bytes);
+            let mut parts = parts;
+            parts.extensions.insert(crate::rescue::BufferedLength(body.len()));
+            Box::pin(crate::page::finish(app, parts, Body::from(body), Err(exit))).await
+        }
     }
 }
 
@@ -765,7 +785,7 @@ async fn parse_error(app: &AppState, parts: Parts, message: String) -> Response 
     )
     .await
     {
-        return proxy::forward_parts(app, parts, Body::empty(), error.0).await;
+        return Box::pin(crate::page::finish(app.clone(), parts, Body::empty(), Err(error))).await;
     }
     // `load_user` ran first and set the `_csrf_token` cookie
     crate::ctx::request_csrf_token(&parts);

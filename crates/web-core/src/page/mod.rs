@@ -267,8 +267,7 @@ pub struct Page {
     pub bare_body: Option<String>,
 }
 
-/// Runs a page handler. A [`Fallback`] from it, or a context the port can't
-/// build, sends the original request to Rails.
+/// Run a page handler and render any controller exception.
 pub async fn serve<F, Fut>(app: AppState, req: Request, handler: F) -> Response
 where
     F: FnOnce(Req) -> Fut,
@@ -292,12 +291,11 @@ where
     let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
         return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let content_type = parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !bytes.is_empty() && !content_type.starts_with("application/x-www-form-urlencoded") {
-        return proxy::forward_parts(&app, parts, axum::body::Body::from(bytes), "non-form request body").await;
-    }
-    let form = bytes.clone();
-    serve_parts(app, parts, axum::body::Body::from(bytes), Some(form), false, handler).await
+    let params = match crate::api::request_params(&app, &parts, &bytes).await {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
+    serve_parts(app, parts, axum::body::Body::from(bytes), Some(params), false, handler).await
 }
 
 /// [`serve_csrf_exempt`] for an error page `rescue_action_in_public`
@@ -308,8 +306,11 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let content_type = parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let form = (!body.is_empty() && content_type.starts_with("application/x-www-form-urlencoded")).then(|| body.clone());
-    serve_parts(app, parts, axum::body::Body::from(body), form.or(Some(axum::body::Bytes::new())), true, handler).await
+    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
+    if !body.is_empty() && content_type.starts_with("application/x-www-form-urlencoded") {
+        params = params.with_form(&body);
+    }
+    serve_parts(app, parts, axum::body::Body::from(body), Some(params), true, handler).await
 }
 
 /// [`serve_error_page`] for an exception raised inside an action that
@@ -324,14 +325,15 @@ where
     let handler = move |req| async move {
         handler(req).await.map_err(|f| if f.0 == Fallback::TEMPLATE_ERROR.0 { Fallback::AFTER_WRITE } else { f })
     };
-    serve_parts(app, parts, axum::body::Body::from(body), Some(axum::body::Bytes::new()), true, handler).await
+    let params = Params::from_query(parts.uri.query().unwrap_or(""));
+    serve_parts(app, parts, axum::body::Body::from(body), Some(params), true, handler).await
 }
 
 async fn serve_parts<F, Fut>(
     app: AppState,
     parts: Parts,
     body: axum::body::Body,
-    form: Option<axum::body::Bytes>,
+    form: Option<Params>,
     any_format: bool,
     handler: F,
 ) -> Response
@@ -339,15 +341,15 @@ where
     F: FnOnce(Req) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    let outcome = match Ctx::build(&app, &parts).await {
+    let outcome = match Ctx::build_with_params(&app, &parts, form.as_ref()).await {
         Ok(ctx) if pending_otp_halts(&ctx, &parts, any_format, form.is_some()) => {
             let result = crate::routes::auth::otp::pending_otp(&ctx, &parts).await;
             return finish(app, parts, body, result).await;
         }
         Ok(ctx) => before_actions(&parts, form.is_some(), any_format).map(|()| {
             let mut r = Req::new(ctx, &parts);
-            if let Some(form) = &form {
-                r.params = std::mem::replace(&mut r.params, Params::from_query("")).with_form(form);
+            if let Some(params) = form {
+                r.params = params;
             }
             if let Some(slot) = &r.ctx.page_view {
                 slot.note_interaction(r.params.get("page_view_token"), r.params.get("interaction_seconds"));
@@ -421,11 +423,15 @@ pub async fn finish(
     match outcome {
         Ok(res) => res,
         // `InvalidAuthenticityToken` from the handler's own check: the `AUT` answer
-        Err(Fallback::INVALID_AUTHENTICITY) => match axum::body::to_bytes(body, 1 << 20).await {
+        Err(Fallback::INVALID_AUTHENTICITY) => match axum::body::to_bytes(body, crate::rescue::body_limit(&parts)).await {
             Ok(bytes) => Box::pin(crate::page::error_pages::invalid_authenticity(app, parts, bytes)).await,
             Err(_) => axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         },
-        Err(exit) => proxy::forward_parts(&app, parts, body, exit.0).await,
+        Err(exit) => match Box::pin(proxy::rescue_controller(&app, parts, body, exit.0)).await {
+            Ok(response) => response,
+            // Auth still reports unsupported contexts, including cross-shard JWTs.
+            Err((parts, body)) => proxy::forward_parts(&app, parts, body, exit.0).await,
+        },
     }
 }
 

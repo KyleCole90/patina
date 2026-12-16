@@ -203,7 +203,8 @@ pub async fn dispatch_exception(
     let route = route_path_parameters(&parts);
     let rc = parts.extensions.get::<crate::request_context::RequestContext>().cloned();
     let writes = parts.extensions.get::<crate::session_sync::UserIdSlot>().cloned();
-    if let Some(rc) = &rc {
+    let unknown_method = class == "ActionController::UnknownHttpMethod";
+    if !unknown_method && let Some(rc) = &rc {
         rc.store_request_meta(parts.method.as_str(), parts.uri.path());
     }
     // Session commit failed after Rails had already dispatched the action.
@@ -214,10 +215,13 @@ pub async fn dispatch_exception(
         rc.add_meta("n", action);
     }
     let meta_headers = rc.as_ref().map(|rc| rc.meta()).unwrap_or_default();
-    parts.extensions.insert(OriginalRoute(route));
+    // UnknownHttpMethod is raised before Journey can set any route defaults.
+    if !unknown_method {
+        parts.extensions.insert(OriginalRoute(route));
+    }
     parts.extensions.insert(OriginalRequestPath(parts.uri.path().into()));
     parts.method = axum::http::Method::GET;
-    parts.uri = axum::http::Uri::from_static("/500");
+    parts.uri = axum::http::Uri::from_static(if unknown_method { "/405" } else { "/500" });
     let raise = crate::after_write::PageRaise {
         class: class.into(),
         message: message.into(),
@@ -245,7 +249,7 @@ pub async fn raised(app: &AppState, parts: Parts, body: Body, context_to_rails: 
     let Some(raise) = raise.filter(|_| !parts.uri.path().starts_with("/api/")) else {
         return crate::after_write::respond(app, &parts, body).await;
     };
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, crate::rescue::body_limit(&parts)).await else {
         use axum::response::IntoResponse;
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -336,7 +340,11 @@ async fn render_raised_page(
 ) -> Result<Response, Fallback> {
     let crate::after_write::PageRaise { class, message, meta_headers, team, in_context } = raise;
     let bad_request = class == "ActionController::BadRequest";
-    let status = if bad_request { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
+    let status = match class.as_str() {
+        "ActionController::BadRequest" => StatusCode::BAD_REQUEST,
+        "ActionController::UnknownHttpMethod" => StatusCode::METHOD_NOT_ALLOWED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
     let title_key = if bad_request { "shared.errors.400_message.title" } else { "shared.errors.500_message.title" };
     if let Some(user) = error_at.and_then(|a| a.feed_user) {
         super::feed_problem::set_user(&mut req, user).await?;
@@ -1458,41 +1466,43 @@ pub fn rescued(why: &str) -> Option<&'static str> {
         .find(|s| *s == why)
 }
 
-/// [`Fallback::NOT_FOUND`] and [`Fallback::UNAUTHORIZED`] from any handler:
-/// Rails' answer, rendered from the request's head and body, at the
-/// [`ErrorAt`] the handler noted. Anything the page can't cover goes to Rails
-/// with the body intact.
+/// Routing errors occur outside the session middleware, even on a POST.
+pub(crate) async fn routing_error(app: &AppState, parts: Parts, body: Body) -> Response {
+    // the router raises before any controller filter: no session or
+    // CSRF cookies, and no session id to log
+    let rc = parts.extensions.get::<crate::request_context::RequestContext>().cloned();
+    let mut req = axum::extract::Request::from_parts(parts, body);
+    if let Some(slot) = req.extensions_mut().remove::<crate::session_sync::UserIdSlot>() {
+        slot.forget();
+    }
+    let mut res = crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        res.headers_mut().remove(header::SET_COOKIE);
+        if let Some(rc) = rc {
+            rc.forget_session_id();
+        }
+    }
+    res
+}
+
+/// Render the controller error at the [`ErrorAt`] the handler noted.
 pub async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str) -> Response {
     use axum::response::IntoResponse;
     let at = crate::after_write::take_error_at().unwrap_or_default();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+    if why == Fallback::NO_ROUTE.0 {
+        if parts.method == axum::http::Method::POST && parts.headers.contains_key("x-http-method-override") {
+            // `Rack::MethodOverride` reads the header too
+            return crate::api::method_override(app, parts, body).await;
+        }
+        return routing_error(app, parts, body).await;
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, crate::rescue::body_limit(&parts)).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let enc = crate::api::Encoding::from_headers(&parts.headers);
     let api = parts.uri.path().starts_with("/api/");
     if why == Fallback::LOGIN_REQUIRED.0 {
         return login_required(app, parts, bytes, enc, api).await;
-    }
-    if why == Fallback::NO_ROUTE.0 {
-        if parts.headers.contains_key("x-http-method-override") {
-            // `Rack::MethodOverride` reads the header too
-            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "POST with a method override header").await;
-        }
-        // the router raises before any controller filter: no session or
-        // CSRF cookies, and no session id to log
-        let rc = parts.extensions.get::<crate::request_context::RequestContext>().cloned();
-        let mut req = axum::extract::Request::from_parts(parts, Body::from(bytes));
-        if let Some(slot) = req.extensions_mut().remove::<crate::session_sync::UserIdSlot>() {
-            slot.forget();
-        }
-        let mut res = crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
-        if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-            res.headers_mut().remove(header::SET_COOKIE);
-            if let Some(rc) = rc {
-                rc.forget_session_id();
-            }
-        }
-        return res;
     }
     if why == Fallback::UNKNOWN_FORMAT.0 || why == Fallback::PARAMETER_MISSING.0 || why == Fallback::RECORD_INVALID.0 {
         let status = match why {
@@ -1501,7 +1511,7 @@ pub async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str)
             _ => StatusCode::NOT_ACCEPTABLE,
         };
         if api {
-            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API UnknownFormat or ParameterMissing").await;
+            return crate::api::ApiError::Status(status).render(enc);
         }
         let headers = parts.headers.clone();
         return crate::page::serve_error_page(app.clone(), parts, bytes, move |mut req| async move {
@@ -1524,11 +1534,18 @@ pub async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str)
         .await;
     }
     if why == Fallback::REGISTRATION_INCOMPLETE.0 {
-        if api {
-            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API registration_incomplete page").await;
-        }
         let headers = parts.headers.clone();
         return crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
+            if api {
+                let locale = crate::api::locale::infer(&req.ctx, crate::api::locale::Context::None).await?;
+                let message = crate::i18n::t(
+                    &locale, "errors.registration_incomplete",
+                    "You need to confirm your email address before you can view this page", &[],
+                );
+                return Ok(enc.render(StatusCode::UNAUTHORIZED, serde_json::json!({
+                    "status": "unauthorized", "message": message,
+                })));
+            }
             render_registration_incomplete(&req, &headers).await
         })
         .await;
@@ -1547,9 +1564,9 @@ pub async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str)
         return match why {
             w if w == Fallback::INVALID_PAGE.0 => crate::api::ApiError::Status(StatusCode::NOT_FOUND).render(enc),
             w if w == Fallback::NOT_FOUND.0 => crate::api::ApiError::NotFound.render(enc),
-            _ => match crate::after_write::who_user() {
-                Some(user) => json_unauthorized(enc, user.is_some(), true),
-                None => crate::proxy::forward_parts(app, parts, Body::from(bytes), "API unauthorized before a Ctx").await,
+            _ => match logged_in(app, &parts).await {
+                Ok(user) => json_unauthorized(enc, user, true),
+                Err(response) => response,
             },
         };
     }
@@ -1603,6 +1620,15 @@ pub async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str)
     .await
 }
 
+/// An action can reject the request before the normal context was built.
+/// Reuse a completed login to avoid consuming remember-me credentials twice.
+async fn logged_in(app: &AppState, parts: &Parts) -> Result<bool, Response> {
+    if let Some(user) = crate::after_write::who_user() {
+        return Ok(user.is_some());
+    }
+    crate::ctx::Ctx::build(app, parts).await.map(|ctx| ctx.login.is_some()).map_err(IntoResponse::into_response)
+}
+
 /// `redirect_to_login`: `format.json` (the API, or a request whose format is JSON)
 /// renders `render_json_unauthorized` without `set_no_cache_headers`; HTML
 /// with nobody logged in stores the location and redirects with a warning.
@@ -1611,27 +1637,28 @@ async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::
     let format = authorization_format(&parts);
     let json_format = format == Some("json");
     if api || json_format {
-        if let Some(user) = crate::after_write::who_user().map(|u| u.is_some()) {
-            let mut res = if user {
-                crate::api::ApiError::Unauthorized.render(enc)
-            } else {
-                crate::api::ApiError::Unauthenticated.render(enc)
-            };
-            let h = res.headers_mut();
-            if user {
-                h.remove(header::PRAGMA);
-                h.remove(header::CACHE_CONTROL);
-            } else if !api {
-                h.remove(header::WWW_AUTHENTICATE);
-                if !crate::routes::has_session_cookie(&headers)
-                    && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
-                {
-                    rc.forget_session_id();
-                }
+        let user = match logged_in(app, &parts).await {
+            Ok(user) => user,
+            Err(response) => return response,
+        };
+        let mut res = if user {
+            crate::api::ApiError::Unauthorized.render(enc)
+        } else {
+            crate::api::ApiError::Unauthenticated.render(enc)
+        };
+        let h = res.headers_mut();
+        if user {
+            h.remove(header::PRAGMA);
+            h.remove(header::CACHE_CONTROL);
+        } else if !api {
+            h.remove(header::WWW_AUTHENTICATE);
+            if !crate::routes::has_session_cookie(&headers)
+                && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+            {
+                rc.forget_session_id();
             }
-            return res;
         }
-        return crate::proxy::forward_parts(app, parts, Body::from(bytes), "redirect_to_login before a Ctx").await;
+        return res;
     }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {

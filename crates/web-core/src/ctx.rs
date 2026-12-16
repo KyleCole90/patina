@@ -560,6 +560,13 @@ impl Ctx {
             });
         }
 
+        if let Some(slot) = parts.extensions.get::<crate::session_sync::UserIdSlot>() {
+            if let Some(params) = params {
+                slot.set_preferences(params);
+            } else if let Some(query) = parts.uri.query() {
+                slot.set_preferences(&crate::api::Params::from_query(query));
+            }
+        }
         // `load_user`: `session[:user_id] = @current_user.global_id` runs before
         // masquerading, so the cookie keeps the real user's id while headers
         // report both `@current_user` and `@real_current_user`.

@@ -474,6 +474,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         user_top_navigation_tools(req, shell).await?.insert(&mut page.env);
     }
     let mut js_env = env::base(&Inputs {
+        session_timezone: req.params.get("session_timezone"),
         shell: page.initial_env_shell.as_deref().unwrap_or(shell),
         assets: a,
         encryption_key: key,
@@ -755,7 +756,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         Some(("block_editors", "show") | ("media_objects", "iframe_media_player"))
     );
     let fonts = fonts(a);
-    let user_zone = a.path_to_asset(&format!("timezone/{}.js", shell.time_zone));
+    let user_zone = js_env.get("TIMEZONE").and_then(Value::as_str).unwrap_or(&shell.time_zone);
+    let user_zone = a.path_to_asset(&format!("timezone/{user_zone}.js"));
     let mut head_scripts = vec![shell.brand_url_in(page.context.as_ref(), a, "js", false)];
     if !js_env_off {
         head_scripts.push(user_zone);
@@ -1293,6 +1295,7 @@ pub async fn json_env(req: &Req, shell: &Shell, context: Option<&env::ContextEnv
     let rce_age = rce_auto_save_max_age_ms(pool).await?;
     let key = req.ctx.app.encryption_keys.current();
     let mut js_env = env::base(&Inputs {
+        session_timezone: req.params.get("session_timezone"),
         shell,
         assets: a,
         encryption_key: key,

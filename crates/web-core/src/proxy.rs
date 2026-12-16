@@ -49,11 +49,8 @@ pub async fn forward(State(app): State<AppState>, req: Request) -> Response {
     send(&app.upstream, req).await
 }
 
-/// The router's fallback: a `GET` no Rails route matches is
-/// `ActionController::RoutingError`, which `ExceptionsApp` renders as the
-/// 404 page. Anything else goes to Rails: `ActionDispatch::Static` serves
-/// `public/`, and the Respondus middleware answers its own prefix. A
-/// `text/plain` Accept gets `render_xhr_exception`'s JSON there.
+/// ExceptionsApp handles unknown paths for every verb. Static files and
+/// middleware routes are outside the Rails controller route table.
 pub async fn unmatched(State(app): State<AppState>, req: Request) -> Response {
     let path = req.uri().path();
     // RespondusSoapEndpoint::Middleware matches a prefix even if the
@@ -61,16 +58,8 @@ pub async fn unmatched(State(app): State<AppState>, req: Request) -> Response {
     if path.starts_with("/api/respondus/soap") {
         return crate::routes::respondus::soap_endpoint(State(app), req).await;
     }
-    let text = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.starts_with("text/plain"));
-    if req.method() == axum::http::Method::GET
-        && !text
-        && !crate::route_actions::rails_routes_any(path)
-        && !public_file(path)
-    {
-        let mut res = crate::routes::chrome::routing_not_found_route(State(app), req).await;
-        res.headers_mut().remove(axum::http::header::SET_COOKIE);
-        res.extensions_mut().insert(RoutingError);
-        return res;
+    if !crate::route_actions::rails_routes_any(path) && !public_file(path) {
+        return crate::api::format::no_route(&app, req).await;
     }
     send(&app.upstream, req).await
 }
@@ -118,36 +107,48 @@ pub async fn raised_after_write(
     Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await
 }
 
-async fn forward_parts_inner(app: &AppState, mut parts: Parts, body: Body, why: &str) -> Response {
+/// Known exceptions resume in the corresponding controller rescue. An
+/// unsupported context returns the untouched request for the legacy caller.
+pub(crate) async fn rescue_controller(
+    app: &AppState, mut parts: Parts, body: Body, why: &str,
+) -> Result<Response, (Parts, Body)> {
     if parts.extensions.get::<Committed>().is_some() {
         tracing::error!(fallback = why, "the rescue page fell back after a write");
-        return crate::after_write::respond(app, &parts, body).await;
+        return Ok(crate::after_write::respond(app, &parts, body).await);
     }
     if why == crate::api::Fallback::AFTER_WRITE.0 {
         if let Some(error) = crate::after_write::take_rescue() {
             parts.extensions.insert(Committed);
             if error.0 == crate::api::Fallback::RAISED.0 {
-                return Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await;
+                return Ok(Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await);
             }
             if error.0 == crate::api::Fallback::RECORD_INVALID.0 {
-                return Box::pin(crate::page::error_pages::rescue(app, parts, body, error.0)).await;
+                return Ok(Box::pin(crate::page::error_pages::rescue(app, parts, body, error.0)).await);
             }
         }
-        return crate::after_write::respond(app, &parts, body).await;
+        return Ok(crate::after_write::respond(app, &parts, body).await);
     }
     // write-safety: a raise is noted before any write (check.py flags `Fallback::raised` after one)
     if why == crate::api::Fallback::RAISED.0 {
-        return Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await;
+        return Ok(Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await);
     }
     if why == crate::api::Fallback::TEMPLATE_ERROR.0 {
-        return Box::pin(crate::page::error_pages::raised(app, parts, body, false)).await;
+        return Ok(Box::pin(crate::page::error_pages::raised(app, parts, body, false)).await);
     }
     if why == crate::api::Fallback::METHOD_OVERRIDE.0 {
-        return Box::pin(crate::api::method_override(app, parts, body)).await;
+        return Ok(crate::api::method_override(app, parts, body).await);
     }
     if let Some(why) = crate::page::error_pages::rescued(why) {
-        return Box::pin(crate::page::error_pages::rescue(app, parts, body, why)).await;
+        return Ok(Box::pin(crate::page::error_pages::rescue(app, parts, body, why)).await);
     }
+    Err((parts, body))
+}
+
+async fn forward_parts_inner(app: &AppState, parts: Parts, body: Body, why: &str) -> Response {
+    let (parts, body) = match rescue_controller(app, parts, body, why).await {
+        Ok(response) => return response,
+        Err(request) => request,
+    };
     tracing::info!(fallback = why, method = %parts.method, path = parts.uri.path());
     // If `Ctx::build` already consumed and rotated a remember-me cookie before
     // this fallback, hand Rails the established session cookie (and strip the

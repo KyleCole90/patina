@@ -7,9 +7,7 @@
 //! Also `after_action :discard_flash_if_xhr`: an XHR (or `text/plain`)
 //! request drops the session's flash. And `around_action :set_locale` /
 //! `:set_timezone`, which store `params[:session_locale]` /
-//! `params[:session_timezone]` in the session: such a request goes to Rails
-//! before anything runs, since the locale or zone also applies to the
-//! response it renders.
+//! `params[:session_timezone]` in the session and apply them to this response.
 //!
 //! Also `browser_supported?`'s `browser_key` and `browser_supported`, which a
 //! layout page stores when the user agent changed (a new session for a
@@ -51,6 +49,8 @@ pub struct RememberSession {
 
 #[derive(Default)]
 struct Seen {
+    locale: Option<String>,
+    timezone: Option<String>,
     store: Option<i64>,
     /// `browser_supported?`'s new `browser_key` and `browser_supported`.
     browser: Option<(i64, bool)>,
@@ -63,7 +63,26 @@ struct Seen {
     remember: Option<RememberSession>,
 }
 
+/// `supported_timezones` lists the TZInfo identifiers in Rails' mapping.
+pub fn supported_timezone(zone: &str) -> bool {
+    use crate::routes::calendar::tz::{RAILS_ZONE_NAMES, rails_to_iana};
+    RAILS_ZONE_NAMES.iter().any(|name| rails_to_iana(name) == Some(zone))
+}
+
 impl UserIdSlot {
+    pub(crate) fn set_preferences(&self, params: &crate::api::Params) {
+        let locale = params.get("session_locale").filter(|l| crate::api::locale::available(l));
+        let timezone = params.get("session_timezone").filter(|z| supported_timezone(z));
+        if (locale.is_some() || timezone.is_some()) && let Ok(mut g) = self.0.lock() {
+            g.locale = locale.map(str::to_owned);
+            g.timezone = timezone.map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn locale(&self) -> Option<String> {
+        self.0.lock().ok()?.locale.clone()
+    }
+
     pub fn set(&self, store: Option<i64>, user: i64, real: Option<i64>) {
         if let Ok(mut g) = self.0.lock() {
             g.store = store;
@@ -113,10 +132,10 @@ impl UserIdSlot {
     /// Writes the session keys this request changed into `entries` (and
     /// forgets them, so the session is written once). True when any changed.
     pub fn apply(&self, entries: &mut Vec<(Value, Value)>) -> bool {
-        let (store, browser, remember) = self
+        let (store, browser, remember, locale, timezone) = self
             .0
             .lock()
-            .map(|mut g| (g.store.take(), g.browser.take(), g.remember.take()))
+            .map(|mut g| (g.store.take(), g.browser.take(), g.remember.take(), g.locale.take(), g.timezone.take()))
             .unwrap_or_default();
         let mut changed = false;
         let mut set = |k: &str, v: Value| {
@@ -134,6 +153,12 @@ impl UserIdSlot {
         }
         if let Some(gid) = store {
             set("user_id", Value::int(gid));
+        }
+        if let Some(locale) = locale {
+            set("locale", text(&locale));
+        }
+        if let Some(timezone) = timezone {
+            set("timezone", text(&timezone));
         }
         if let Some((key, supported)) = browser {
             set("browser_key", Value::int(key));
@@ -219,12 +244,6 @@ pub async fn global_base(pool: &canvas_db::PgPool) -> Result<i64, canvas_db::Err
 }
 
 pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
-    let sets_session = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
-        .any(|(k, _)| k == "session_locale" || k == "session_timezone");
-    if sets_session {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "session_locale or session_timezone").await;
-    }
     let slot = UserIdSlot::default();
     req.extensions_mut().insert(slot.clone());
     let raw = req
@@ -293,7 +312,10 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     }
     let has_remember = seen.remember.is_some();
     let key = &app.cookie_key;
+    let has_preferences = seen.locale.is_some() || seen.timezone.is_some();
     let pending = UserIdSlot(Arc::new(Mutex::new(Seen {
+        locale: seen.locale,
+        timezone: seen.timezone,
         store: seen.store,
         browser: seen.browser,
         remember: seen.remember,
@@ -330,13 +352,13 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         }
         return res;
     }
-    if seen.store.is_none() && seen.browser.is_none() && !has_remember && !discard_flash && !sweep_flash {
+    if seen.store.is_none() && seen.browser.is_none() && !has_remember && !has_preferences && !discard_flash && !sweep_flash {
         return res;
     }
     let cookie = match raw {
         Some(raw) => session::rewritten(key, &raw, now, |e| edit(e, sweep_flash)),
         // a new session: the store's id, then what the request wrote
-        None if seen.store.is_some() || seen.browser.is_some() || has_remember => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
+        None if seen.store.is_some() || seen.browser.is_some() || has_remember || has_preferences => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
             let mut entries = vec![(text("session_id"), text(&sid))];
             pending.apply(&mut entries);
             session::fresh(key, now, entries)

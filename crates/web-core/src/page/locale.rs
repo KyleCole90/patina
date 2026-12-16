@@ -114,6 +114,9 @@ pub async fn sources(
     if let Some(l) = ok(user.and_then(|(_, l, _)| l)) {
         return settled(&l);
     }
+    if let Some(locale) = ctx.session_writes.as_ref().and_then(|slot| slot.locale()) {
+        return settled(&locale);
+    }
     if let Some(l) = ok(ctx.session.as_ref().and_then(|s| s.locale.as_deref())) {
         return settled(&l);
     }

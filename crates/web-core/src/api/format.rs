@@ -37,7 +37,7 @@ pub fn segment(raw: &str) -> Result<&str, Fallback> {
 /// that found a bad segment before serving the request.
 pub async fn no_route(app: &crate::AppState, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    crate::proxy::forward_parts(app, parts, body, Fallback::NO_ROUTE.0).await
+    Box::pin(crate::page::error_pages::rescue(app, parts, body, Fallback::NO_ROUTE.0)).await
 }
 
 /// The last segment of a `:id(.:format)` route, split as the router does.

@@ -39,6 +39,7 @@ pub struct Action<'a> {
 
 tokio::task_local! {
     static REQUEST_BODY: RefCell<Body>;
+    static BUFFERED_BODY: Bytes;
 }
 
 /// A handler may have collected RequestFacts before API or page dispatch.
@@ -51,7 +52,23 @@ pub async fn with_request_body<F: Future>(body: Body, action: F) -> (F::Output, 
     (outcome, body)
 }
 
+/// The route already enforced its own upload limit. Preserve these bytes
+/// without collecting a second stream or imposing the page reader's limit.
+pub(crate) async fn with_buffered_body<F: Future>(body: Bytes, action: F) -> F::Output {
+    BUFFERED_BODY.scope(body, action).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BufferedLength(pub usize);
+
+pub(crate) fn body_limit(parts: &Parts) -> usize {
+    parts.extensions.get::<BufferedLength>().map_or(1 << 20, |len| len.0)
+}
+
 async fn request_body() -> Bytes {
+    if let Ok(bytes) = BUFFERED_BODY.try_with(Bytes::clone) {
+        return bytes;
+    }
     let Ok(body) = REQUEST_BODY.try_with(RefCell::take) else { return Bytes::new() };
     let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
     REQUEST_BODY.with(|slot| *slot.borrow_mut() = Body::from(bytes.clone()));

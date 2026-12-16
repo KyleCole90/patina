@@ -102,6 +102,7 @@ pub struct AccountEnv {
 }
 
 pub struct Inputs<'a> {
+    pub session_timezone: Option<&'a str>,
     pub shell: &'a Shell,
     pub assets: &'a Assets,
     /// `CanvasSecurity.encryption_key`.
@@ -267,11 +268,13 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     if let Some(c) = course {
         put("ping_url", json!(c.ping_url));
     }
-    put("TIMEZONE", json!(s.time_zone));
-    put(
-        "CONTEXT_TIMEZONE",
-        cx.map_or(Value::Null, |c| json!(c.time_zone)),
-    );
+    if let Some(zone) = i.session_timezone.filter(|z| crate::session_sync::supported_timezone(z)) {
+        put("TIMEZONE", json!(zone));
+        put("CONTEXT_TIMEZONE", json!(zone));
+    } else {
+        put("TIMEZONE", json!(s.time_zone));
+        put("CONTEXT_TIMEZONE", cx.map_or(Value::Null, |c| json!(c.time_zone)));
+    }
     let locales = crate::i18n::js_locales(&s.locale);
     put("LOCALES", json!(locales));
     put("BIGEASY_LOCALE", json!(crate::i18n::bigeasy_locale(&s.locale)));
