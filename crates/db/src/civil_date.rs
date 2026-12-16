@@ -104,10 +104,27 @@ impl CivilDate {
 
     pub fn pg_literal(self) -> String {
         if self.0 <= 0 {
-            format!("{:04}-{:02}-{:02} BC", 1 - i64::from(self.0), self.1, self.2)
+            format!(
+                "{:04}-{:02}-{:02} BC",
+                1 - i64::from(self.0),
+                self.1,
+                self.2
+            )
         } else {
             self.to_string()
         }
+    }
+
+    pub fn from_pg_text(raw: &str) -> Option<Self> {
+        let (date, bc) = raw.strip_suffix(" BC").map_or((raw, false), |s| (s, true));
+        let (year, rest) = date.split_once('-')?;
+        let (month, day) = rest.split_once('-')?;
+        let year = year.parse::<i32>().ok()?;
+        Some(Self(
+            if bc { 1 - year } else { year },
+            month.parse().ok()?,
+            day.parse().ok()?,
+        ))
     }
 
     pub fn pg_error(self) -> Option<&'static str> {
@@ -130,7 +147,13 @@ impl From<NaiveDate> for CivilDate {
 impl std::fmt::Display for CivilDate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let sign = if self.0 < 0 { "-" } else { "" };
-        write!(f, "{sign}{:04}-{:02}-{:02}", self.0.unsigned_abs(), self.1, self.2)
+        write!(
+            f,
+            "{sign}{:04}-{:02}-{:02}",
+            self.0.unsigned_abs(),
+            self.1,
+            self.2
+        )
     }
 }
 
@@ -166,13 +189,7 @@ impl Decode<'_, Postgres> for CivilDate {
                 Self::from_day_number(jd, false).ok_or_else(|| "invalid date".into())
             }
             PgValueFormat::Text => {
-                let raw = value.as_str()?;
-                let (s, bc) = raw.strip_suffix(" BC").map_or((raw, false), |s| (s, true));
-                let mut parts = s.split('-');
-                let y: i32 = parts.next().ok_or("missing year")?.parse()?;
-                let m = parts.next().ok_or("missing month")?.parse()?;
-                let d = parts.next().ok_or("missing day")?.parse()?;
-                Ok(Self(if bc { 1 - y } else { y }, m, d))
+                Self::from_pg_text(value.as_str()?).ok_or_else(|| "invalid date".into())
             }
         }
     }
@@ -181,7 +198,7 @@ impl Decode<'_, Postgres> for CivilDate {
 /// A UTC instant whose Gregorian year can exceed chrono's range. The
 /// representative carries the clock and the position in the 400-year
 /// Gregorian cycle. Only the year differs, even across offset rollovers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WideTime {
     pub year: i64,
     pub representative: NaiveDateTime,
@@ -197,6 +214,55 @@ impl From<NaiveDateTime> for WideTime {
 }
 
 impl WideTime {
+    /// Leave a year of room for clock normalization and offset changes.
+    /// A complete Gregorian cycle also repeats the POSIX weekday rules.
+    pub fn clock_year(year: i64) -> i32 {
+        if year <= i64::from(NaiveDate::MIN.year()) || year >= i64::from(NaiveDate::MAX.year()) {
+            (if year < 0 { -2400 } else { 2400 }) + year.rem_euclid(400) as i32
+        } else {
+            year as i32
+        }
+    }
+
+    /// Carry a clock adjustment (such as a UTC offset) across a year boundary.
+    pub fn with_clock(self, dt: NaiveDateTime) -> Self {
+        let delta = i64::from(dt.year()) - i64::from(self.representative.year());
+        let year = self.year.saturating_add(delta);
+        let representative = dt
+            .with_year(Self::clock_year(year))
+            .expect("equivalent Gregorian year");
+        Self {
+            year,
+            representative,
+        }
+    }
+
+    pub fn naive(self) -> Option<NaiveDateTime> {
+        self.representative.with_year(self.year.try_into().ok()?)
+    }
+
+    pub fn unix_seconds(self) -> i128 {
+        let cycles = (i128::from(self.year) - i128::from(self.representative.year())) / 400;
+        cycles * 146097 * 86400 + i128::from(self.representative.and_utc().timestamp())
+    }
+
+    pub fn unix_nanos(self) -> i128 {
+        self.unix_seconds() * 1_000_000_000
+            + i128::from(self.representative.and_utc().timestamp_subsec_nanos())
+    }
+
+    pub fn civil_date(self) -> CivilDate {
+        CivilDate(
+            self.year as i32,
+            self.representative.month(),
+            self.representative.day(),
+        )
+    }
+
+    pub fn seconds_since(self, earlier: Self) -> i64 {
+        ((self.unix_nanos() - earlier.unix_nanos()) / 1_000_000_000) as i64
+    }
+
     pub fn utc_iso(self) -> String {
         let sign = if self.year < 0 { "-" } else { "" };
         format!(
@@ -222,21 +288,39 @@ impl WideTime {
         format!("{year:04}-{}{era}", self.representative.format(fmt))
     }
 
-    fn from_pg_micros(micros: i64) -> Result<Self, BoxDynError> {
-        const DAY: i64 = 86_400_000_000;
-        let date = CivilDate::from_day_number(PG_EPOCH + micros.div_euclid(DAY), false).ok_or("invalid timestamp")?;
-        let us = micros.rem_euclid(DAY);
-        let time = NaiveTime::from_num_seconds_from_midnight_opt((us / 1_000_000) as u32, (us % 1_000_000) as u32 * 1000)
-            .ok_or("invalid timestamp")?;
+    pub fn from_pg_text(raw: &str) -> Option<Self> {
+        let (stamp, bc) = raw.strip_suffix(" BC").map_or((raw, false), |s| (s, true));
+        let (day, clock) = stamp.split_once(' ')?;
+        let mut date = CivilDate::from_pg_text(day)?;
+        if bc {
+            date.0 = 1 - date.0;
+        }
+        let time = NaiveTime::parse_from_str(clock, "%H:%M:%S%.f").ok()?;
+        Self::from_fields(date, time)
+    }
+
+    fn from_fields(date: CivilDate, time: NaiveTime) -> Option<Self> {
         let year = date.year();
-        let representative = NaiveDate::from_ymd_opt(year, date.month(), date.day())
-            .or_else(|| NaiveDate::from_ymd_opt(2400 + year.rem_euclid(400), date.month(), date.day()))
-            .ok_or("invalid timestamp")?
-            .and_time(time);
-        Ok(Self {
+        let representative =
+            NaiveDate::from_ymd_opt(Self::clock_year(year.into()), date.month(), date.day())?
+                .and_time(time);
+        Some(Self {
             year: year.into(),
             representative,
         })
+    }
+
+    fn from_pg_micros(micros: i64) -> Result<Self, BoxDynError> {
+        const DAY: i64 = 86_400_000_000;
+        let date = CivilDate::from_day_number(PG_EPOCH + micros.div_euclid(DAY), false)
+            .ok_or("invalid timestamp")?;
+        let us = micros.rem_euclid(DAY);
+        let time = NaiveTime::from_num_seconds_from_midnight_opt(
+            (us / 1_000_000) as u32,
+            (us % 1_000_000) as u32 * 1000,
+        )
+        .ok_or("invalid timestamp")?;
+        Self::from_fields(date, time).ok_or_else(|| "invalid timestamp".into())
     }
 }
 
@@ -246,11 +330,20 @@ impl Type<Postgres> for WideTime {
     }
 }
 
+impl Encode<'_, Postgres> for WideTime {
+    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        let micros = self.unix_nanos().div_euclid(1_000) - 946_684_800_000_000;
+        Encode::<Postgres>::encode(i64::try_from(micros)?, buf)
+    }
+}
+
 impl Decode<'_, Postgres> for WideTime {
     fn decode(value: PgValueRef<'_>) -> Result<Self, BoxDynError> {
         match value.format() {
             PgValueFormat::Binary => Self::from_pg_micros(Decode::<Postgres>::decode(value)?),
-            PgValueFormat::Text => Ok(<NaiveDateTime as Decode<Postgres>>::decode(value)?.into()),
+            PgValueFormat::Text => {
+                Self::from_pg_text(value.as_str()?).ok_or_else(|| "invalid timestamp".into())
+            }
         }
     }
 }
@@ -269,7 +362,11 @@ mod tests {
         let bce = WideTime::from_pg_micros(micros(CivilDate(-1, 1, 1))).unwrap();
         assert_eq!(bce.pg_literal(), "0002-01-01 00:00:00 BC");
         assert_eq!(bce.utc_iso(), "-0001-01-01T00:00:00Z");
-        let last = WideTime::from_pg_micros(micros(CivilDate(294276, 12, 31)) + 86_399_999_999).unwrap();
+        let last =
+            WideTime::from_pg_micros(micros(CivilDate(294276, 12, 31)) + 86_399_999_999).unwrap();
+        for time in [bce, last] {
+            assert_eq!(WideTime::from_pg_text(&time.pg_literal()), Some(time));
+        }
         assert_eq!(last.pg_literal(), "294276-12-31 23:59:59.999999");
     }
 
@@ -280,8 +377,14 @@ mod tests {
         assert_eq!(next, CivilDate(1582, 10, 15));
         assert_eq!(last.weekday(), Weekday::Thu);
         assert_eq!(next.day_number(false) - last.day_number(false), 11);
-        assert_eq!(CivilDate(1500, 3, 1).shift(-1), Some(CivilDate(1500, 2, 29)));
-        assert_eq!(CivilDate(0, 1, 1).shift(-1).unwrap().to_string(), "-0001-12-31");
+        assert_eq!(
+            CivilDate(1500, 3, 1).shift(-1),
+            Some(CivilDate(1500, 2, 29))
+        );
+        assert_eq!(
+            CivilDate(0, 1, 1).shift(-1).unwrap().to_string(),
+            "-0001-12-31"
+        );
         for date in [
             CivilDate(-4713, 11, 24),
             CivilDate(0, 2, 29),
@@ -289,7 +392,10 @@ mod tests {
             next,
             CivilDate(5874897, 12, 31),
         ] {
-            assert_eq!(CivilDate::from_day_number(date.day_number(false), false), Some(date));
+            assert_eq!(
+                CivilDate::from_day_number(date.day_number(false), false),
+                Some(date)
+            );
             assert_eq!(date.shift(0), Some(date));
         }
     }

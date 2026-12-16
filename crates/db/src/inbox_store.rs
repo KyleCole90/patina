@@ -1185,7 +1185,7 @@ pub async fn query_deleted_messages(
     pool: &PgPool,
     user_ids: &[i64],
     conversation_id: Option<i64>,
-    deleted_before: Option<Option<NaiveDateTime>>,
+    deleted_before: Option<Option<crate::civil_date::WideTime>>,
     deleted_after: Option<&str>,
 ) -> Result<Vec<DeletedMessageRow>, Error> {
     sqlx::query_as(
@@ -1199,14 +1199,14 @@ pub async fn query_deleted_messages(
          WHERE cmp.workflow_state = 'deleted' \
            AND cmp.user_id = ANY($1) \
            AND ($2::int8 IS NULL OR cm.conversation_id = $2) \
-           AND (NOT $3 OR cmp.deleted_at < $4) \
+           AND (NOT $3 OR cmp.deleted_at < $4::text::timestamp) \
            AND ($5::text IS NULL OR cmp.deleted_at > $5::text::timestamp) \
          ORDER BY cmp.deleted_at DESC, cmp.id DESC",
     )
     .bind(user_ids)
     .bind(conversation_id)
     .bind(deleted_before.is_some())
-    .bind(deleted_before.flatten())
+    .bind(deleted_before.flatten().map(|t| t.pg_literal()))
     .bind(deleted_after)
     .fetch_all(pool)
     .await

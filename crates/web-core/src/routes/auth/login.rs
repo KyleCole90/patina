@@ -78,7 +78,6 @@ pub async fn check_require_acceptance_of_terms(
         let parsed = crate::time_parse::string_to_time(&raw, chrono::Utc::now().naive_utc())
             .map_err(|e| match e {
                 crate::time_parse::Invalid::Raised(m) => Fallback::raised("ArgumentError", m),
-                crate::time_parse::Invalid::Unmodeled => Fallback::raised("ArgumentError", "argument out of range".into()),
             })?;
         parsed.ok_or_else(|| {
             Fallback::raised("ArgumentError", "comparison of ActiveSupport::TimeWithZone with nil failed".into())
@@ -87,9 +86,9 @@ pub async fn check_require_acceptance_of_terms(
         chrono::NaiveDate::from_ymd_opt(2015, 5, 16)
             .expect("valid date")
             .and_hms_opt(0, 0, 0)
-            .expect("valid time")
+            .expect("valid time").into()
     };
-    if user.created_at < soc2_start {
+    if crate::time_parse::WideTime::from(user.created_at) < soc2_start {
         return Ok(false);
     }
 

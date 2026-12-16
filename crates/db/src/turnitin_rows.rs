@@ -276,9 +276,9 @@ pub async fn webhook_info(
 
 /// SupportHelpers::Tii uses the assignment timestamp for the two
 /// settings errors, the submission timestamp for everything else.
-pub async fn broken_assignments(pool: &PgPool, pattern: &str, after: NaiveDateTime) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.assignments WHERE updated_at > $1 AND turnitin_settings LIKE $2")
-        .bind(after)
+pub async fn broken_assignments(pool: &PgPool, pattern: &str, after: crate::civil_date::WideTime) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.assignments WHERE updated_at > $1::text::timestamp AND turnitin_settings LIKE $2")
+        .bind(after.pg_literal())
         .bind(pattern)
         .fetch_all(pool)
         .await
@@ -297,7 +297,7 @@ pub struct Repair {
 pub async fn broken_submissions(
     pool: &PgPool,
     assignment: Option<i64>,
-    after: NaiveDateTime,
+    after: crate::civil_date::WideTime,
     before: NaiveDateTime,
     patterns: &[&str],
 ) -> Result<Vec<Repair>, sqlx::Error> {
@@ -306,10 +306,10 @@ pub async fn broken_submissions(
                 COALESCE(a.turnitin_enabled, false) AS turnitin_enabled, s.turnitin_data
            FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
            JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
-          WHERE s.updated_at > $1 AND s.updated_at < $2 AND s.turnitin_data LIKE ANY($3)
+          WHERE s.updated_at > $1::text::timestamp AND s.updated_at < $2 AND s.turnitin_data LIKE ANY($3)
             AND ($4::bigint IS NULL OR s.assignment_id = $4) ORDER BY s.id",
     )
-    .bind(after)
+    .bind(after.pg_literal())
     .bind(before)
     .bind(patterns)
     .bind(assignment)

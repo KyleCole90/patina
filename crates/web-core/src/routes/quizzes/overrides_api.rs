@@ -35,9 +35,9 @@ pub async fn serialize_new_quiz_json(
     now: chrono::NaiveDateTime,
 ) -> Result<Value, Fallback> {
     let base = BaseDates {
-        due_at: nq.due_at,
+        due_at: nq.due_at.map(Into::into),
         unlock_at: nq.unlock_at,
-        lock_at: nq.lock_at,
+        lock_at: nq.lock_at.map(Into::into),
         only_visible_to_overrides: nq.only_visible_to_overrides,
     };
     let due_dates = resolve_dates_visible_to(
@@ -53,7 +53,7 @@ pub async fn serialize_new_quiz_json(
     let (eff_due, eff_lock, eff_unlock) = if cp.user_has_been_student && !due_dates.is_empty() {
         (due_dates[0].due_at, due_dates[0].lock_at, due_dates[0].unlock_at)
     } else {
-        (nq.due_at, nq.lock_at, nq.unlock_at)
+        (base.due_at, base.lock_at, base.unlock_at)
     };
 
     let (can_set_gs, can_view_unpub, can_read_content, can_select_final) = (
@@ -79,7 +79,7 @@ pub async fn serialize_new_quiz_json(
         cp.manage_assignments_delete && (cp.account_membership_allows || !in_closed_gp);
 
     let date_locked = !in_paced
-        && (eff_unlock.is_some_and(|u| u > now) || eff_lock.is_some_and(|l| l <= now));
+        && (eff_unlock.is_some_and(|u| u > now) || eff_lock.is_some_and(|l| l <= now.into()));
     let excused = if published && cp.participate_as_student {
         if let Some(uid) = me {
             qdb::submission_excused_for_student(pool, nq.id, uid).await?

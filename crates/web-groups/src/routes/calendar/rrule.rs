@@ -262,9 +262,12 @@ enum Bound {
 fn time_utc(f: [i64; 6], nanos: i64) -> Result<Bound, Exc> {
     let [year, mon, day, hour, min, sec] = f;
     match crate::time_parse::time_new(year, mon, day, hour, min, sec, nanos) {
-        Ok(t) => Ok(Bound::At(t)),
+        Ok(t) => Ok(match t.naive() {
+            Some(time) => Bound::At(time),
+            None if t.year > 0 => Bound::After,
+            None => Bound::Before,
+        }),
         Err(Invalid::Raised(m)) => Err(Exc("ArgumentError", m)),
-        Err(Invalid::Unmodeled) => Ok(if year > 0 { Bound::After } else { Bound::Before }),
     }
 }
 
@@ -273,7 +276,6 @@ fn time_utc(f: [i64; 6], nanos: i64) -> Result<Bound, Exc> {
 fn time_parse(raw: &str, now_utc: NaiveDateTime) -> Result<Bound, Exc> {
     let mut p = crate::time_parse::date_parse(raw).map_err(|e| match e {
         Invalid::Raised(m) => Exc("ArgumentError", m),
-        Invalid::Unmodeled => Exc("ArgumentError", String::new()),
     })?;
     // `_comp`: a two-digit year in the 20th or 21st century
     if let Some(y) = p.year.filter(|y| (0..=99).contains(y)) && two_digit_year(raw) {

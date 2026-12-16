@@ -226,7 +226,7 @@ async fn index_action(e: &Env<'_>, course: &CourseRow, base: &str) -> Outcome {
             [Value::String(t), id] => {
                 let time = bookmark::time(t).or_else(|| {
                     let utc = crate::routes::calendar::tz::CalTz::utc();
-                    crate::time_parse::zone_parse(&utc, t, e.call.ctx.clock.now_naive()).ok().flatten()
+                    crate::time_parse::chrono_zone_parse(&utc, t, e.call.ctx.clock.now_naive()).ok().flatten()
                 });
                 let after = time.zip(bookmark::int(id));
                 (after, after.map(|_| Value::Array(b)))

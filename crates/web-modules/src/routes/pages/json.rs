@@ -68,7 +68,7 @@ pub(crate) struct VersionModel {
     pub body: Option<String>,
     pub url: Option<String>,
     pub user_id: Option<i64>,
-    pub revised_at: Option<NaiveDateTime>,
+    pub revised_at: Option<crate::time_parse::WideTime>,
 }
 
 /// SimplyVersioned::Version#model assigns YAML attributes through the
@@ -105,10 +105,10 @@ pub(super) fn decode_version_yaml(
         _ => None,
     };
     let revised_at = match field("revised_at") {
-        Some(YVal::Str(s)) => crate::time_parse::try_parse(zone, s, now)?,
+        Some(YVal::Str(s)) => crate::time_parse::zone_parse(zone, s, now).ok().flatten(),
         Some(YVal::Date(d)) => chrono::NaiveDate::from_ymd_opt(d.year, d.month.into(), d.day.into())
-            .map(|d| zone.beginning_of_day_utc(d)),
-        Some(v) => yaml_to_naive_utc(v),
+            .map(|d| zone.beginning_of_day_utc(d).into()),
+        Some(v) => yaml_to_naive_utc(v).map(Into::into),
         None => None,
     };
     let has_context = field("context_id").is_some_and(|v| !matches!(v, YVal::Nil))
@@ -248,7 +248,7 @@ pub(crate) fn build_revision_json(
     let number = ver.number.unwrap_or(0);
     let mut h = Map::new();
     h.insert("revision_id".into(), json!(number));
-    h.insert("updated_at".into(), opt_time(model.revised_at));
+    h.insert("updated_at".into(), json!(model.revised_at.map(|t| t.utc_iso())));
     if let Some(latest) = latest_number {
         h.insert("latest".into(), json!(number == latest));
     }

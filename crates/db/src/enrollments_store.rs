@@ -1875,11 +1875,11 @@ pub async fn upsert_enrollment_state(
 
 // write-safety: `user.touch`; Rails' rerun touches it again
 /// `Enrollment.where(course_id:, user_id:).update_all(last_attended_at:)`.
-pub async fn set_last_attended(pool: &PgPool, course_id: i64, user_id: i64, at: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.enrollments SET last_attended_at = $3 WHERE course_id = $1 AND user_id = $2")
+pub async fn set_last_attended(pool: &PgPool, course_id: i64, user_id: i64, at: crate::civil_date::WideTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.enrollments SET last_attended_at = $3::text::timestamp WHERE course_id = $1 AND user_id = $2")
         .bind(course_id)
         .bind(user_id)
-        .bind(at)
+        .bind(at.pg_literal())
         .execute(pool)
         .await
         .map(drop)

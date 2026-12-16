@@ -16,34 +16,34 @@ pub enum BookmarkCursor {
     /// New `[timestamp, id]` format. `include` is true only for `MergeProxy`
     /// subcollections after the bookmark's source index.
     TimeAndId {
-        created_at: NaiveDateTime,
+        created_at: crate::civil_date::WideTime,
         id: i64,
         include: bool,
     },
     /// Legacy timestamp-only string format.
-    TimeOnly { created_at: NaiveDateTime },
+    TimeOnly { created_at: crate::civil_date::WideTime },
 }
 
 fn push_time_and_cursor(
     qb: &mut QueryBuilder<'_, Postgres>,
-    oldest: Option<NaiveDateTime>,
-    newest: Option<NaiveDateTime>,
+    oldest: Option<crate::civil_date::WideTime>,
+    newest: Option<crate::civil_date::WideTime>,
     cursor: Option<BookmarkCursor>,
 ) {
     if let Some(t) = oldest {
-        qb.push(" AND created_at >= ").push_bind(t);
+        qb.push(" AND created_at >= ").push_bind(t.pg_literal()).push("::text::timestamp");
     }
     if let Some(t) = newest {
-        qb.push(" AND created_at <= ").push_bind(t);
+        qb.push(" AND created_at <= ").push_bind(t.pg_literal()).push("::text::timestamp");
     }
     if let Some(c) = cursor {
         match c {
             BookmarkCursor::TimeAndId { created_at, id, include } => {
                 let op = if include { "<=" } else { "<" };
                 qb.push(" AND (created_at < ")
-                    .push_bind(created_at)
+                    .push_bind(created_at.pg_literal()).push("::text::timestamp")
                     .push(" OR (created_at = ")
-                    .push_bind(created_at)
+                    .push_bind(created_at.pg_literal()).push("::text::timestamp")
                     .push(" AND id ")
                     .push(op)
                     .push(" ")
@@ -51,7 +51,7 @@ fn push_time_and_cursor(
                     .push("))");
             }
             BookmarkCursor::TimeOnly { created_at } => {
-                qb.push(" AND created_at < ").push_bind(created_at);
+                qb.push(" AND created_at < ").push_bind(created_at.pg_literal()).push("::text::timestamp");
             }
         }
     }
@@ -91,8 +91,8 @@ pub enum AuthFilter {
 pub async fn auth_events(
     pool: &PgPool,
     filter: AuthFilter,
-    oldest: Option<NaiveDateTime>,
-    newest: Option<NaiveDateTime>,
+    oldest: Option<crate::civil_date::WideTime>,
+    newest: Option<crate::civil_date::WideTime>,
     cursor: Option<BookmarkCursor>,
     limit: i64,
 ) -> Result<Vec<AuthEventRow>, sqlx::Error> {
@@ -140,8 +140,8 @@ pub enum CourseAuditFilter {
 pub async fn course_events(
     pool: &PgPool,
     filter: CourseAuditFilter,
-    oldest: Option<NaiveDateTime>,
-    newest: Option<NaiveDateTime>,
+    oldest: Option<crate::civil_date::WideTime>,
+    newest: Option<crate::civil_date::WideTime>,
     cursor: Option<BookmarkCursor>,
     limit: i64,
 ) -> Result<Vec<CourseEventRow>, sqlx::Error> {
@@ -211,8 +211,8 @@ pub struct GradeChangeFilter {
 pub async fn grade_change_events(
     pool: &PgPool,
     filter: &GradeChangeFilter,
-    oldest: Option<NaiveDateTime>,
-    newest: Option<NaiveDateTime>,
+    oldest: Option<crate::civil_date::WideTime>,
+    newest: Option<crate::civil_date::WideTime>,
     cursor: Option<BookmarkCursor>,
     limit: i64,
 ) -> Result<Vec<GradeChangeEventRow>, sqlx::Error> {

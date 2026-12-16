@@ -82,7 +82,7 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
         }
     } else {
         // `14.days.ago.beginning_of_day`
-        zone.beginning_of_day_utc(zone.today(now) - Duration::days(14))
+        zone.beginning_of_day_utc(zone.today(now) - Duration::days(14)).into()
     };
 
     let end_date = if let Some(s) = call.params.get("end_date").filter(|s| !s.trim().is_empty()) {
@@ -96,7 +96,7 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
         }
     } else {
         // `@start_date + 28.days`, the same wall time 28 days on
-        zone.local_to_utc(zone.utc_to_local(start_date) + Duration::days(28))
+        start_date.with_clock(zone.local_to_utc(zone.utc_to_local(start_date.representative) + Duration::days(28)))
     };
 
     let available_after_raw = call.params.get("available_after");

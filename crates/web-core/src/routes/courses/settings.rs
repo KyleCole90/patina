@@ -243,8 +243,8 @@ pub async fn normalize_due_time(call: &Call, raw: &str) -> Result<Option<String>
         return Ok(None);
     }
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let t = crate::time_parse::try_parse(&zone, raw, call.ctx.clock.now_naive())?;
-    Ok(t.map(|t| zone.utc_to_local(t).format("%H:%M:%S").to_string()))
+    let t = crate::time_parse::zone_parse(&zone, raw, call.ctx.clock.now_naive()).ok().flatten();
+    Ok(t.map(|t| zone.utc_to_local(t.representative).format("%H:%M:%S").to_string()))
 }
 
 pub fn get_yaml_val<'a>(entries: &'a [(YamlVal, YamlVal)], key: &str) -> Option<&'a YamlVal> {

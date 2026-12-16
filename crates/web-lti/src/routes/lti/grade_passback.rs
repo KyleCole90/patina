@@ -605,10 +605,19 @@ async fn replace_result(
     };
     if present.is_some() && submitted_at.is_none() {
         res.report_failure("timestamp_not_parseable", "Invalid timestamp - timestamp not parseable");
-    } else if submitted_at.is_some_and(|t| t > now + chrono::Duration::minutes(1)) {
+    } else if submitted_at.is_some_and(|t| t > (now + chrono::Duration::minutes(1)).into()) {
         res.report_failure("timestamp_in_future", "Invalid timestamp - timestamp in future");
     }
-    let submitted_at = submitted_at.unwrap_or(now);
+    let submitted_at = submitted_at.unwrap_or_else(|| now.into());
+    // The future-time check excludes the upper end of PostgreSQL's range.
+    // A year below chrono's minimum also predates PostgreSQL. Let the
+    // database report that error only when saving a submission.
+    let submission_time = async || -> Result<chrono::NaiveDateTime, Fallback> {
+        if let Some(dt) = submitted_at.naive() {
+            return Ok(dt);
+        }
+        Ok(canvas_db::lti_ags::submission_time(&call.pool, submitted_at).await?)
+    };
 
     let no_points = !res.failure() && !pass_fail && asg.points_possible.is_none();
     let create_missing = if no_points && existing.is_none() {
@@ -679,7 +688,7 @@ async fn replace_result(
                 attachment_ids: None,
                 media_comment_id: None,
                 media_comment_type: None,
-                submitted_at: Some(submitted_at),
+                submitted_at: Some(submission_time().await?),
                 comment: None,
                 group_comment: false,
                 eula_agreement_timestamp: None,

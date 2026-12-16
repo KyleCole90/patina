@@ -255,7 +255,7 @@ async fn page_views_csv_action(call: Call, user_id_raw: String) -> Result<Respon
     let end_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("end_time")).await?;
     let now = call.ctx.clock.now_naive();
     if let Some(st) = start_time
-        && st > now
+        && st > now.into()
     {
         return Ok(plain_400("start_time cannot be in the future"));
     }

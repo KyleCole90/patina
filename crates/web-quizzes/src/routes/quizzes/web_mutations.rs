@@ -5,6 +5,7 @@
 //! Security: validates `rights.submit`, `validation_token`, `qs.grants_right(:update)`,
 //! `cant_go_back` read-question lock, and prevents modifying completed/overdue submissions.
 
+use crate::time_parse::WideTime;
 use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
@@ -135,7 +136,7 @@ fn effective_lock_at_for_user(
     ov_students: &HashMap<i64, Vec<i64>>,
     student_secs: &[i64],
     me: i64,
-) -> Option<NaiveDateTime> {
+) -> Option<WideTime> {
     let matching: Vec<&QuizOverrideRow> = q_ovs
         .iter()
         .copied()
@@ -155,12 +156,12 @@ fn effective_lock_at_for_user(
         .filter(|o| o.lock_at_overridden)
         .filter_map(|o| o.lock_at)
         .max()
-        .or(quiz.lock_at)
+        .map(Into::into).or(quiz.lock_at)
 }
 
-fn time_left_secs(dt: Option<NaiveDateTime>, now: NaiveDateTime) -> Value {
+fn time_left_secs(dt: Option<impl Into<WideTime>>, now: NaiveDateTime) -> Value {
     match dt {
-        Some(t) => Value::Number((t - now).num_seconds().into()),
+        Some(t) => Value::Number(t.into().seconds_since(now.into()).into()),
         None => Value::Null,
     }
 }
@@ -169,7 +170,7 @@ fn backup_json_response(
     call: &Call,
     ok: bool,
     sub: Option<&QuizSubmissionRow>,
-    hard_end_at: Option<NaiveDateTime>,
+    hard_end_at: Option<WideTime>,
     timer_autosubmit_disabled: bool,
     now: NaiveDateTime,
 ) -> Response {

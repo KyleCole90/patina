@@ -766,8 +766,8 @@ pub struct CoursesApiFilter {
     pub public: Option<bool>,
     pub homeroom: bool,
     pub career_learning_library_only: Option<bool>,
-    pub starts_before: Option<NaiveDateTime>,
-    pub ends_after: Option<NaiveDateTime>,
+    pub starts_before: Option<crate::civil_date::WideTime>,
+    pub ends_after: Option<crate::civil_date::WideTime>,
     pub by_teachers: Option<Vec<i64>>,
     pub by_subaccounts: Option<Vec<i64>>,
     pub enrollment_term_ids: Option<Vec<i64>>,
@@ -902,17 +902,17 @@ fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &Co
 
     if let Some(sb) = f.starts_before {
         qb.push(" AND ((courses.start_at IS NULL AND enrollment_terms.start_at IS NULL) OR courses.start_at <= ");
-        qb.push_bind(sb);
+        qb.push_bind(sb.pg_literal()).push("::text::timestamp");
         qb.push(" OR enrollment_terms.start_at <= ");
-        qb.push_bind(sb);
+        qb.push_bind(sb.pg_literal()).push("::text::timestamp");
         qb.push(")");
     }
 
     if let Some(ea) = f.ends_after {
         qb.push(" AND ((courses.conclude_at IS NULL AND enrollment_terms.end_at IS NULL) OR courses.conclude_at >= ");
-        qb.push_bind(ea);
+        qb.push_bind(ea.pg_literal()).push("::text::timestamp");
         qb.push(" OR enrollment_terms.end_at >= ");
-        qb.push_bind(ea);
+        qb.push_bind(ea.pg_literal()).push("::text::timestamp");
         qb.push(")");
     }
 

@@ -1166,7 +1166,7 @@ impl Emitter {
             }
             Value::Date(d) => {
                 let mut s = String::new();
-                let _ = write!(s, "{:04}-{:02}-{:02}", d.year, d.month, d.day);
+                let _ = write!(s, "{}-{:02}-{:02}", format_year(d.year), d.month, d.day);
                 self.push_str(&s);
             }
             Value::Time(t) => {
@@ -1541,7 +1541,7 @@ impl Emitter {
             }
             RubyValue::Date(d) => {
                 let mut s = String::new();
-                let _ = write!(s, "{:04}-{:02}-{:02}", d.year, d.month, d.day);
+                let _ = write!(s, "{}-{:02}-{:02}", format_year(d.year), d.month, d.day);
                 self.push_str(&s);
             }
             RubyValue::Time(t) => {
@@ -2026,11 +2026,16 @@ fn format_ruby_float(x: f64) -> String {
     format!("{x:?}")
 }
 
+// Psych pads the magnitude to four digits before adding the sign.
+fn format_year(year: i32) -> String {
+    format!("{}{:04}", if year < 0 { "-" } else { "" }, year.unsigned_abs())
+}
+
 fn format_ruby_time(t: &Time) -> String {
     if t.utc {
         format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} Z",
-            t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec
+            "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} Z",
+            format_year(t.year), t.month, t.day, t.hour, t.min, t.sec, t.nsec
         )
     } else {
         let sign = if t.utc_offset < 0 { '-' } else { '+' };
@@ -2038,8 +2043,8 @@ fn format_ruby_time(t: &Time) -> String {
         let hh = abs / 3600;
         let mm = (abs % 3600) / 60;
         format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} {}{:02}:{:02}",
-            t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec, sign, hh, mm
+            "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} {}{:02}:{:02}",
+            format_year(t.year), t.month, t.day, t.hour, t.min, t.sec, t.nsec, sign, hh, mm
         )
     }
 }
@@ -2047,6 +2052,13 @@ fn format_ruby_time(t: &Time) -> String {
 #[cfg(test)]
 mod flow_tests {
     use super::*;
+
+    #[test]
+    fn psych_keeps_the_sign_outside_the_year_padding() {
+        assert_eq!(format_year(-1), "-0001");
+        assert_eq!(format_year(0), "0000");
+        assert_eq!(format_year(294276), "294276");
+    }
 
     #[test]
     fn nested_flow_collections_are_block_values() {

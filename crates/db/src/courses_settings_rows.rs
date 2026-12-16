@@ -464,7 +464,7 @@ pub struct ArEnrollmentRow {
     pub total_activity_time: Option<i32>,
     pub role_id: i64,
     pub sis_pseudonym_id: Option<i64>,
-    pub last_attended_at: Option<NaiveDateTime>,
+    pub last_attended_at: Option<crate::civil_date::WideTime>,
     pub temporary_enrollment_source_user_id: Option<i64>,
     pub temporary_enrollment_pairing_id: Option<i64>,
     pub archived_at: Option<NaiveDateTime>,

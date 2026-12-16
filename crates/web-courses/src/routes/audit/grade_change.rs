@@ -860,8 +860,8 @@ async fn paginate_excluding_overrides(
     pool: &canvas_db::PgPool,
     zone: &bookmark::Zone,
     filter: &GradeChangeFilter,
-    oldest: Option<chrono::NaiveDateTime>,
-    newest: Option<chrono::NaiveDateTime>,
+    oldest: Option<crate::time_parse::WideTime>,
+    newest: Option<crate::time_parse::WideTime>,
     initial_cursor: Option<BookmarkCursor>,
     per_page: i64,
 ) -> Result<(Vec<GradeChangeEventRow>, Option<String>), canvas_db::Error> {
@@ -881,7 +881,7 @@ async fn paginate_excluding_overrides(
         let sub_next = sub_has_more.then(|| {
             let last = sub.last().unwrap();
             BookmarkCursor::TimeAndId {
-                created_at: last.created_at,
+                created_at: last.created_at.into(),
                 id: last.id,
                 include: false,
             }

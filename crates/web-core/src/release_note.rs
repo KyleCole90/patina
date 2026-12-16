@@ -11,6 +11,7 @@
 //! DynamoDB, as Rails does on a cache miss.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use crate::time_parse::WideTime;
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
@@ -114,7 +115,7 @@ fn credentials(vault_path: Option<&str>, test_mode: bool) -> Result<crate::aws_s
 }
 
 /// `Time.parse(value)`.
-pub fn time_parse(v: &Rb, now: NaiveDateTime) -> Result<NaiveDateTime, Fallback> {
+pub fn time_parse(v: &Rb, now: NaiveDateTime) -> Result<WideTime, Fallback> {
     let Rb::Str(s) = v else {
         return Err(Fallback::raised("TypeError", format!("no implicit conversion of {} into String", v.class())));
     };
@@ -123,13 +124,12 @@ pub fn time_parse(v: &Rb, now: NaiveDateTime) -> Result<NaiveDateTime, Fallback>
         Ok(Some(t)) => Ok(t),
         Ok(None) => Err(Fallback::raised("ArgumentError", format!("no time information in {}", crate::api::params::ruby_str_inspect(s)))),
         Err(crate::time_parse::Invalid::Raised(m)) => Err(Fallback::raised("ArgumentError", m)),
-        Err(e) => Err(e.into()),
     }
 }
 
 /// `Time#iso8601` / `as_json` (`time_precision` 0) of a UTC time.
-pub fn iso(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+pub fn iso(t: WideTime) -> String {
+    t.utc_iso()
 }
 
 /// `hash[:key]` on a translation (`nil` and arrays raise).
@@ -156,16 +156,16 @@ impl Rb {
 #[derive(Clone, Debug)]
 pub struct Note {
     pub id: Rb,
-    pub show_ats: Vec<(String, NaiveDateTime)>,
+    pub show_ats: Vec<(String, WideTime)>,
     pub target_roles: Rb,
     pub published: Rb,
-    created_at: Option<NaiveDateTime>,
+    created_at: Option<WideTime>,
     /// `@langs`: a lang (a String, or what a malformed param made it) and
     /// its translations (`{title:, description:, url:}`, or nil).
     langs: Vec<(Rb, Rb)>,
     all_langs_loaded: bool,
     /// The values `*_was` reads: as loaded, before this request's changes.
-    was: (Vec<(String, NaiveDateTime)>, Rb, Rb),
+    was: (Vec<(String, WideTime)>, Rb, Rb),
 }
 
 impl Note {
@@ -209,12 +209,12 @@ impl Note {
         self.id.to_s()
     }
 
-    pub fn show_at(&self, env: &str) -> Option<NaiveDateTime> {
+    pub fn show_at(&self, env: &str) -> Option<WideTime> {
         self.show_ats.iter().find(|(k, _)| k == env).map(|(_, t)| *t)
     }
 
     /// `set_show_at(env, time)`.
-    pub fn set_show_at(&mut self, env: &str, time: NaiveDateTime) {
+    pub fn set_show_at(&mut self, env: &str, time: WideTime) {
         match self.show_ats.iter_mut().find(|(k, _)| k == env) {
             Some(slot) => slot.1 = time,
             None => self.show_ats.push((env.to_string(), time)),
@@ -267,7 +267,7 @@ impl Note {
         Ok(())
     }
 
-    fn common(&self, id: &str, created_at: NaiveDateTime) -> Map<String, Value> {
+    fn common(&self, id: &str, created_at: WideTime) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("Id".into(), json!({ "S": id }));
         m.insert("ShowAts".into(), json!({ "M": self.show_ats.iter().map(|(k, t)| (k.clone(), json!({ "S": iso(*t) }))).collect::<Map<_, _>>() }));
@@ -282,7 +282,7 @@ impl Note {
         if !self.id.truthy() {
             self.id = Rb::Str(crate::page::layout::uuid_v4());
         }
-        let created_at = *self.created_at.get_or_insert(t.now.naive_utc());
+        let created_at = *self.created_at.get_or_insert(t.now.naive_utc().into());
         let id = self.id_s();
         let common = self.common(&id, created_at);
         let put = |keys: Value, extra: &Map<String, Value>| {
@@ -322,7 +322,7 @@ impl Note {
     pub async fn delete(&mut self, t: &Table) -> Result<(), Fallback> {
         self.load_all_langs(t).await?;
         let id = self.id_s();
-        let created_at = self.created_at.unwrap_or(t.now.naive_utc());
+        let created_at = self.created_at.unwrap_or(t.now.naive_utc().into());
         let key = |p: &str, r: &str| json!({ "DeleteRequest": { "Key": { "PartitionKey": { "S": p }, "RangeKey": { "S": r } } } });
         let mut payload = vec![key(&id, "info"), key("all_notes", &format!("{}|{id}", iso(created_at)))];
         payload.extend(self.langs.iter().map(|(lang, _)| key(&id, &format!("lang|{}", lang.to_s()))));
@@ -348,7 +348,7 @@ impl Note {
 }
 
 /// `show_ats.to_a.product(target_roles)`.
-fn product(show_ats: &[(String, NaiveDateTime)], roles: &Rb) -> Result<Vec<((String, NaiveDateTime), Rb)>, Fallback> {
+fn product(show_ats: &[(String, WideTime)], roles: &Rb) -> Result<Vec<((String, WideTime), Rb)>, Fallback> {
     let Rb::List(roles) = roles else {
         return Err(Fallback::raised("TypeError", format!("no implicit conversion of {} into Array", roles.class())));
     };
@@ -406,7 +406,7 @@ pub fn bookmark_for(n: &Note) -> String {
 /// `note[lang] || note["en"]` loaded, newest first (at most 10).
 pub async fn for_user(t: &Table, env: &str, roles: &[&str], lang: Option<&str>) -> Result<Vec<(Note, Rb)>, Fallback> {
     let mut all = Vec::new();
-    let now = iso(t.now.naive_utc());
+    let now = iso(t.now.naive_utc().into());
     for role in roles {
         // `ReleaseNote.latest(env:, role:, limit: 10)`
         let res = t

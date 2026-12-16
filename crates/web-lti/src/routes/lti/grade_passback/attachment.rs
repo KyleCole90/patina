@@ -3,7 +3,6 @@
 use canvas_db::files_store as files;
 use canvas_jobs::queue::{Strand, priority};
 use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue as R};
-use chrono::NaiveDateTime;
 use super::{Fallback, ServiceCall};
 use crate::file_store;
 
@@ -50,7 +49,7 @@ pub(super) async fn enqueue(
     user: i64,
     grade: Option<&str>,
     raw: Option<f64>,
-    submitted_at: NaiveDateTime,
+    submitted_at: crate::time_parse::WideTime,
 ) -> Result<(), Fallback> {
     let attachment = R::ActiveRecord { class: "Attachment".into(), id };
     let mut fields = vec![
@@ -62,7 +61,7 @@ pub(super) async fn enqueue(
         fields.push((R::Symbol("grade".into()), value));
         fields.push((R::Symbol("grader_id".into()), R::Int(-tool)));
     }
-    fields.push((R::Symbol("submitted_at".into()), ruby::naive_utc_to_time_with_zone(submitted_at)));
+    fields.push((R::Symbol("submitted_at".into()), crate::routes::quizzes::common::wide_time_with_zone_in(&crate::routes::calendar::tz::CalTz::utc(), submitted_at)?.into()));
     let job = RubyJob::PerformableMethod(
         PerformableMethod::on_class("BasicLTI::BasicOutcomes::LtiResponse", "fetch_attachment_and_save_submission")
             .sender(if call.app.test_mode { ruby::Sender::Other } else { ruby::Sender::Bypass })

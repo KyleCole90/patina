@@ -2773,5 +2773,5 @@ pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> 
         let pool = call.ctx.app.db.default_pool();
         store::set_last_attended(pool, course_id, user_id, at).await?;
     }
-    Ok(call.json(json!({ "date": crate::time_parse::oj_time(&zone, at) })))
+    Ok(call.json(json!({ "date": crate::time_parse::wide_oj_time(&zone, at) })))
 }

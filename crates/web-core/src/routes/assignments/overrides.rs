@@ -405,7 +405,7 @@ pub async fn interpret_override_input(
             Some(p) => match p.text() {
                 None | Some("") => (true, None),
                 // `Time.zone.parse(data[field].to_s)`; a raise or nil is invalid
-                Some(s) => match crate::time_parse::zone_parse(&tz.zone, s, tz.now).ok().flatten() {
+                Some(s) => match crate::time_parse::chrono_zone_parse(&tz.zone, s, tz.now).ok().flatten() {
                     Some(dt) => (true, Some(dt)),
                     None => {
                         errs.push(format!("invalid {field} \"{s}\""));

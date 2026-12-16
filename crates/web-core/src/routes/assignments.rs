@@ -225,12 +225,12 @@ pub fn iso8601_regex() -> &'static regex::Regex {
 pub fn parse_api_time(zone: &CalTz, raw: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     if raw.contains('\n') {
         let matched = raw.split('\n').find(|line| iso8601_regex().is_match(line))?;
-        return crate::time_parse::zone_parse(zone, matched, now).ok().flatten();
+        return crate::time_parse::chrono_zone_parse(zone, matched, now).ok().flatten();
     }
     if !iso8601_regex().is_match(raw) {
         return None;
     }
-    crate::time_parse::zone_parse(zone, raw, now).ok().flatten()
+    crate::time_parse::chrono_zone_parse(zone, raw, now).ok().flatten()
 }
 
 /// `assignment_dates_valid?` over `keys` (in Rails' order): each present value

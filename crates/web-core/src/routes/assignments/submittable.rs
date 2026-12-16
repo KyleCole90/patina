@@ -180,7 +180,7 @@ pub async fn plan_quiz(
         let pts = if !a.published && !q.is_survey() { draft_points.or(a.points_possible) } else { a.points_possible };
         ((q.workflow_state != ws).then_some(None), pts, question_count)
     };
-    let dates_diff = q.due_at != a.due_at || q.unlock_at != a.unlock_at || q.lock_at != a.lock_at;
+    let dates_diff = q.due_at != a.due_at.map(Into::into) || q.unlock_at != a.unlock_at || q.lock_at != a.lock_at.map(Into::into);
     let dates_changed = a.dates_changed && dates_diff;
     let other_changed = publication.is_some() || q.title.as_deref() != Some(a.title)
         || q.description.as_deref() != a.description

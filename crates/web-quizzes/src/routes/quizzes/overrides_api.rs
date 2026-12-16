@@ -249,9 +249,9 @@ async fn overrides_action(
         let mut out = Vec::new();
         for (a, a_ovs) in page.slice(&visible) {
             let base = BaseDates {
-                due_at: a.due_at,
+                due_at: a.due_at.map(Into::into),
                 unlock_at: a.unlock_at,
-                lock_at: a.lock_at,
+                lock_at: a.lock_at.map(Into::into),
                 only_visible_to_overrides: a.only_visible_to_overrides,
             };
             let due_dates = resolve_dates_visible_to(

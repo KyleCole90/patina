@@ -135,7 +135,7 @@ pub struct Enrollment {
     pub kind: String,
     pub role_id: i64,
     pub last_activity_at: Option<NaiveDateTime>,
-    pub last_attended_at: Option<NaiveDateTime>,
+    pub last_attended_at: Option<crate::civil_date::WideTime>,
     pub total_activity_time: Option<i32>,
     pub sis_batch_id: Option<i64>,
     pub sis_pseudonym_id: Option<i64>,

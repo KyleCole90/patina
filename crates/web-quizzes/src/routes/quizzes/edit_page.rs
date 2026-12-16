@@ -287,7 +287,7 @@ async fn quizzes_edit_inner(
     }
     if let Some(due) = req.params.get("due_at") {
         let zone = crate::time_parse::request_zone(&req.ctx).await?;
-        quiz.due_at = crate::time_parse::ar_cast(&zone, due, req.ctx.clock.now_naive());
+        quiz.due_at = crate::time_parse::zone_parse(&zone, due, req.ctx.clock.now_naive()).ok().flatten();
     }
     if let Some(id) = req.params.get("assignment_group_id") {
         quiz.assignment_group_id = (!id.trim().is_empty()).then(|| crate::api::paginate::ruby_to_i(id));

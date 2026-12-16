@@ -930,7 +930,7 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
 /// A decoded merged `Plannable::Bookmarker` page token: `["courses"|"groups", [created_at, id]]`.
 fn conference_bookmark(v: &Value) -> Option<(NaiveDateTime, i64)> {
     let leaf = v.get(1)?.as_array().filter(|l| l.len() == 2)?;
-    let t = crate::time_parse::db_cast(leaf[0].as_str()?).ok()??;
+    let t = crate::time_parse::chrono_db_cast(leaf[0].as_str()?).ok()??;
     Some((t, leaf[1].as_i64()?))
 }
 

@@ -362,7 +362,7 @@ fn yaml_to_naive_utc(v: &Yaml) -> Option<NaiveDateTime> {
         Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
             yaml_map_get(ivars, "utc").and_then(yaml_to_naive_utc)
         }
-        Yaml::Str(s) => crate::time_parse::db_cast(s).ok().flatten(),
+        Yaml::Str(s) => crate::time_parse::chrono_db_cast(s).ok().flatten(),
         _ => None,
     }
 }

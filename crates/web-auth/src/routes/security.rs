@@ -312,9 +312,8 @@ async fn jwks(
             let stamp = kid.split('_').next().unwrap_or_default();
             let date = crate::time_parse::zone_parse(&zone, stamp, now)
                 .map_err(|_| Fallback::raised("ArgumentError", "invalid date".into()))?
-                .ok_or_else(|| Fallback::nil_method("utc"))?
-                .date();
-            let this_month = (today.year_ce(), today.month()) == (date.year_ce(), date.month());
+                .ok_or_else(|| Fallback::nil_method("utc"))?;
+            let this_month = i64::from(today.year()) == date.year && today.month() == date.representative.month();
             reports.push(json!(format!(
                 "today is day {} and key {i} is {}from this month",
                 today.day(),

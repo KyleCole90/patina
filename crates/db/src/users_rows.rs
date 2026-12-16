@@ -1032,8 +1032,8 @@ pub async fn list_comm_messages(
     pool: &PgPool,
     user_id: i64,
     root_account_id: Option<i64>,
-    start_time: Option<NaiveDateTime>,
-    end_time: Option<NaiveDateTime>,
+    start_time: Option<crate::civil_date::WideTime>,
+    end_time: Option<crate::civil_date::WideTime>,
 ) -> Result<Vec<CommMessageRow>, sqlx::Error> {
     let mut sql = String::from(
         "SELECT id, created_at, sent_at, workflow_state, \"from\", from_name, \"to\",
@@ -1046,11 +1046,11 @@ pub async fn list_comm_messages(
         idx += 1;
     }
     if start_time.is_some() {
-        sql.push_str(&format!(" AND created_at >= ${idx}"));
+        sql.push_str(&format!(" AND created_at >= ${idx}::text::timestamp"));
         idx += 1;
     }
     if end_time.is_some() {
-        sql.push_str(&format!(" AND created_at <= ${idx}"));
+        sql.push_str(&format!(" AND created_at <= ${idx}::text::timestamp"));
     }
     sql.push_str(" ORDER BY created_at DESC, id DESC");
 
@@ -1059,10 +1059,10 @@ pub async fn list_comm_messages(
         q = q.bind(ra);
     }
     if let Some(st) = start_time {
-        q = q.bind(st);
+        q = q.bind(st.pg_literal());
     }
     if let Some(et) = end_time {
-        q = q.bind(et);
+        q = q.bind(et.pg_literal());
     }
     q.fetch_all(pool).await
 }
@@ -1116,8 +1116,8 @@ pub struct PageViewRow {
 pub async fn list_page_views(
     pool: &PgPool,
     user_id: i64,
-    oldest: Option<NaiveDateTime>,
-    newest: Option<NaiveDateTime>,
+    oldest: Option<crate::civil_date::WideTime>,
+    newest: Option<crate::civil_date::WideTime>,
     allowed_accounts: Option<&[i64]>,
     offset: i64,
     limit: i64,
@@ -1131,11 +1131,11 @@ pub async fn list_page_views(
     );
     let mut idx = 2;
     if oldest.is_some() {
-        sql.push_str(&format!(" AND created_at >= ${idx}"));
+        sql.push_str(&format!(" AND created_at >= ${idx}::text::timestamp"));
         idx += 1;
     }
     if newest.is_some() {
-        sql.push_str(&format!(" AND created_at <= ${idx}"));
+        sql.push_str(&format!(" AND created_at <= ${idx}::text::timestamp"));
         idx += 1;
     }
     if allowed_accounts.is_some() {
@@ -1146,10 +1146,10 @@ pub async fn list_page_views(
 
     let mut q = sqlx::query_as::<_, PageViewRow>(&sql).bind(user_id);
     if let Some(o) = oldest {
-        q = q.bind(o);
+        q = q.bind(o.pg_literal());
     }
     if let Some(n) = newest {
-        q = q.bind(n);
+        q = q.bind(n.pg_literal());
     }
     if let Some(accs) = allowed_accounts {
         q = q.bind(accs);

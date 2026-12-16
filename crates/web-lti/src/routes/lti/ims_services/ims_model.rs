@@ -236,11 +236,11 @@ fn parse_time(v: &Y, now: NaiveDateTime) -> Result<Y, Fallback> {
     let p = time_parse::date_parse(s)?;
     let utc_offset = p.offset.map_or(0, |o| (o.num / o.den) as i32);
     let utc = matches!(p.zone.as_deref(), Some("Z" | "UTC" | "UT" | "-00:00" | "-0000"));
-    let parsed = time_parse::zone_parse(&crate::routes::calendar::tz::CalTz::utc(), s, now)?
-        .and_then(|t| t.checked_add_signed(chrono::Duration::seconds(utc_offset.into())))
+    let instant = time_parse::zone_parse(&crate::routes::calendar::tz::CalTz::utc(), s, now)?
         .ok_or_else(|| Fallback::raised("ArgumentError", format!("no time information in {s:?}")))?;
+    let parsed = instant.representative + chrono::Duration::seconds(utc_offset.into());
     Ok(Y::Time(Time {
-        year: parsed.year(),
+        year: time_parse::yaml_year(instant, parsed)?,
         month: parsed.month() as u8,
         day: parsed.day() as u8,
         hour: parsed.hour() as u8,

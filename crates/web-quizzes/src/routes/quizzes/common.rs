@@ -5,6 +5,7 @@
 //! `QuizSubmission`).
 
 pub use canvas_web_core::routes::quizzes::common::*;
+use crate::time_parse::WideTime;
 use std::collections::{HashMap, HashSet};
 
 use axum::http::HeaderMap;
@@ -382,7 +383,7 @@ pub(super) async fn end_at_without_time_limit(
     quiz: &QuizRow,
     sub: &QuizSubmissionRow,
     user_can_grade: bool,
-) -> Result<Option<NaiveDateTime>, Fallback> {
+) -> Result<Option<WideTime>, Fallback> {
     if user_can_grade {
         return Ok(None);
     }
@@ -394,7 +395,7 @@ pub(super) async fn end_at_without_time_limit(
     let Some(uid) = sub.user_id else {
         return Ok(None);
     };
-    Ok(qdb::course_user_active_enrollment_valid_until(pool, course_id, uid).await?)
+    Ok(qdb::course_user_active_enrollment_valid_until(pool, course_id, uid).await?.map(Into::into))
 }
 
 /// Exact `QuizSubmission#needs_grading?(strict:)` including `timer_without_autosubmission`.
@@ -440,7 +441,7 @@ pub(super) async fn submission_needs_grading_full(
         return Ok(true);
     }
     let fallback_end = end_at_without_time_limit(pool, course_id, quiz, sub, user_can_grade).await?;
-    Ok(fallback_end.is_some_and(|e| e < now || (strict && e < threshold)))
+    Ok(fallback_end.is_some_and(|e| e < now.into() || (strict && e < threshold.into())))
 }
 
 /// Port of `Api::V1::QuizQuestion#question_json` including strict student censoring.

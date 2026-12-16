@@ -1,6 +1,7 @@
 //! The part of `routes::quizzes::common` other areas use; the rest is in
 //! rust/crates/web-quizzes/src/routes/quizzes/common.rs.
 
+use crate::time_parse::WideTime;
 use std::collections::{HashMap, HashSet};
 use canvas_core::yaml::{self, Value as YamlValue};
 use canvas_db::quizzes_store as qdb;
@@ -17,9 +18,9 @@ use serde_json::{Map, Number, Value, json};
 use super::super::courses::Perm;
 use crate::api::{Call, Fallback};
 
-pub fn fmt_time(dt: Option<NaiveDateTime>) -> Value {
+pub fn fmt_time(dt: Option<impl Into<WideTime>>) -> Value {
     match dt {
-        Some(t) => Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        Some(t) => Value::String(t.into().utc_iso()),
         None => Value::Null,
     }
 }
@@ -586,7 +587,7 @@ pub fn grading_period_in_date_range(gp: &GradingPeriodRow, date: NaiveDateTime) 
 
 /// Exact port of `GradingPeriodHelper.date_in_closed_grading_period?(date, periods)`.
 pub fn date_in_closed_grading_period(
-    date: Option<NaiveDateTime>,
+    date: Option<impl Into<WideTime>>,
     periods: &[GradingPeriodRow],
     now: NaiveDateTime,
 ) -> bool {
@@ -598,9 +599,9 @@ pub fn date_in_closed_grading_period(
             .iter()
             .max_by_key(|p| p.end_date)
             .is_some_and(|p| grading_period_is_closed(p, now)),
-        Some(d) => periods
+        Some(d) => d.into().naive().is_some_and(|d| periods
             .iter()
-            .any(|p| grading_period_in_date_range(p, d) && grading_period_is_closed(p, now)),
+            .any(|p| grading_period_in_date_range(p, d) && grading_period_is_closed(p, now))),
     }
 }
 
@@ -748,18 +749,18 @@ pub async fn quiz_submission_grants_right(
 // ============================================================================
 
 pub struct BaseDates {
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<WideTime>,
     pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<WideTime>,
     pub only_visible_to_overrides: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct ResolvedDate {
     pub id: Option<i64>,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<WideTime>,
     pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<WideTime>,
     pub title: String,
     pub base: bool,
     pub set_type: Option<String>,
@@ -975,9 +976,9 @@ pub fn resolve_dates_visible_to(
         }
         let rd = ResolvedDate {
             id: Some(o.id),
-            due_at: o.due_at,
+            due_at: o.due_at.map(Into::into),
             unlock_at: o.unlock_at,
-            lock_at: o.lock_at,
+            lock_at: o.lock_at.map(Into::into),
             title,
             base: false,
             set_type: Some(o.set_type.clone()),
@@ -1285,11 +1286,11 @@ pub async fn serialize_quiz_json_parts(
                 manually_locked: None,
                 missing_permission: None,
             })
-        } else if !in_paced_course && eff_lock.is_some_and(|l| l <= now) {
+        } else if !in_paced_course && eff_lock.is_some_and(|l| l <= now.into()) {
             Some(LockInfo {
                 asset_string: format!("quizzes:quiz_{}", quiz.id),
                 unlock_at: None,
-                lock_at: eff_lock,
+                lock_at: eff_lock.and_then(WideTime::naive),
                 can_view: Some(true),
                 context_module: None,
                 manually_locked: None,
@@ -1908,6 +1909,19 @@ pub fn psych_anchor_published_at(yaml: &str) -> String {
 pub fn time_with_zone_in(zone: &crate::routes::calendar::tz::CalTz, dt: NaiveDateTime) -> YamlValue {
     let utc_t = super::take_page::take_yaml_time(dt);
     let local_t = super::take_page::take_yaml_time(zone.utc_to_local(dt));
+    time_with_zone_fields(zone, utc_t, local_t)
+}
+
+pub fn wide_time_with_zone_in(
+    zone: &crate::routes::calendar::tz::CalTz,
+    dt: crate::time_parse::WideTime,
+) -> Result<YamlValue, crate::api::Fallback> {
+    let utc = crate::time_parse::yaml_time(dt, dt.representative)?;
+    let local = crate::time_parse::yaml_time(dt, zone.utc_to_local(dt.representative))?;
+    Ok(time_with_zone_fields(zone, YamlValue::Time(utc), YamlValue::Time(local)))
+}
+
+fn time_with_zone_fields(zone: &crate::routes::calendar::tz::CalTz, utc_t: YamlValue, local_t: YamlValue) -> YamlValue {
     YamlValue::Object {
         class: "ActiveSupport::TimeWithZone".into(),
         ivars: vec![

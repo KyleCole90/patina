@@ -156,8 +156,8 @@ pub(crate) async fn fetch(
     call: &Call,
     user: i64,
     viewer: Option<i64>,
-    oldest: Option<NaiveDateTime>,
-    newest: Option<NaiveDateTime>,
+    oldest: Option<crate::time_parse::WideTime>,
+    newest: Option<crate::time_parse::WideTime>,
     limit: i64,
     page: Option<&str>,
 ) -> Result<Result<Batch, Response>, Fallback> {
@@ -182,17 +182,21 @@ pub(crate) async fn fetch(
     let roots = canvas_db::page_views::user_root_account_uuids(pool, user)
         .await?
         .join(",");
-    let start = iso(oldest.unwrap_or(DateTime::UNIX_EPOCH.naive_utc()));
+    let timestamp = |time: crate::time_parse::WideTime| {
+        let date = time.utc_iso();
+        format!("{}.{:03}Z", date.trim_end_matches('Z'), time.representative.and_utc().timestamp_subsec_millis())
+    };
+    let start = timestamp(oldest.unwrap_or_else(|| DateTime::UNIX_EPOCH.naive_utc().into()));
     let end = mark
         .as_ref()
         .and_then(|v| DateTime::parse_from_rfc3339(v[0].as_str()?).ok())
-        .map(|t| t.naive_utc())
+        .map(|t| t.naive_utc().into())
         .or(newest)
-        .unwrap_or_else(|| call.ctx.clock.now_naive());
+        .unwrap_or_else(|| call.ctx.clock.now_naive().into());
     let mut url = format!(
         "{uri}/api/v5/users/{}/page_views?start_time={start}&end_time={}&root_account_uuids={roots}",
         base + user,
-        iso(end)
+        timestamp(end)
     );
     if let Some(id) = mark.as_ref().and_then(|v| v[1].as_str()) {
         url.push_str("&last_page_view_id=");

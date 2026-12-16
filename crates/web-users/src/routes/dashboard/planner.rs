@@ -3112,7 +3112,7 @@ async fn notes_create_action(call: Call) -> Outcome {
         Ok(d) => d,
         Err(_) => todo_raw
             .as_deref()
-            .and_then(|s| crate::time_parse::zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
+            .and_then(|s| crate::time_parse::chrono_zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
     };
     if let Some(res) = planner_note_blank_errors(&call, None, &title, todo_date) {
         return Ok(res);
@@ -3225,7 +3225,7 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
             Ok(d) => d,
             Err(_) => raw
                 .as_deref()
-                .and_then(|s| crate::time_parse::zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
+                .and_then(|s| crate::time_parse::chrono_zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
         }
     } else {
         note.todo_date

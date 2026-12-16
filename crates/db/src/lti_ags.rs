@@ -1706,3 +1706,9 @@ pub async fn notice_activity(pool: &PgPool, processor: i64) -> Result<(String, S
          JOIN public.assignments a ON a.id=ap.assignment_id WHERE ap.id=$1"
     ).bind(processor).fetch_one(pool).await
 }
+
+/// Basic Outcomes first rejects future times, then applies PostgreSQL's
+/// lower timestamp bound when saving a submission.
+pub async fn submission_time(pool: &PgPool, at: crate::civil_date::WideTime) -> Result<NaiveDateTime, sqlx::Error> {
+    sqlx::query_scalar("SELECT $1::text::timestamp").bind(at.pg_literal()).fetch_one(pool).await
+}

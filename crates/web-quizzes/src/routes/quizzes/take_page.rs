@@ -11,6 +11,7 @@
 //! IP filter, and LDB checks before creating or rendering any quiz submission.
 
 pub use canvas_web_core::routes::quizzes::take_page::*;
+use crate::time_parse::WideTime;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -197,7 +198,7 @@ pub(crate) fn effective_dates_for_user(
     ov_students: &HashMap<i64, Vec<i64>>,
     student_secs: &[i64],
     me: i64,
-) -> (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>) {
+) -> (Option<WideTime>, Option<NaiveDateTime>, Option<WideTime>) {
     let matching: Vec<&QuizOverrideRow> = q_ovs
         .iter()
         .copied()
@@ -217,7 +218,7 @@ pub(crate) fn effective_dates_for_user(
         .filter(|o| o.due_at_overridden)
         .filter_map(|o| o.due_at)
         .max()
-        .or(quiz.due_at);
+        .map(Into::into).or(quiz.due_at);
     let unlock_at = matching
         .iter()
         .filter(|o| o.unlock_at_overridden)
@@ -229,13 +230,13 @@ pub(crate) fn effective_dates_for_user(
         .filter(|o| o.lock_at_overridden)
         .filter_map(|o| o.lock_at)
         .max()
-        .or(quiz.lock_at);
+        .map(Into::into).or(quiz.lock_at);
     (due_at, unlock_at, lock_at)
 }
 
 pub(crate) fn quiz_is_date_locked(
     unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    lock_at: Option<WideTime>,
     sub: Option<&QuizSubmissionRow>,
     in_paced: bool,
     now: NaiveDateTime,
@@ -246,7 +247,7 @@ pub(crate) fn quiz_is_date_locked(
     if unlock_at.is_some_and(|u| u > now) {
         return true;
     }
-    if lock_at.is_some_and(|l| l <= now) {
+    if lock_at.is_some_and(|l| l <= now.into()) {
         return true;
     }
     false
@@ -723,7 +724,7 @@ pub fn compute_submission_end_at(
     quiz: &QuizRow,
     extra_time: i32,
     manually_unlocked: bool,
-    eff_lock_at: Option<NaiveDateTime>,
+    eff_lock_at: Option<WideTime>,
     in_paced: bool,
     now: NaiveDateTime,
 ) -> Option<NaiveDateTime> {
@@ -732,7 +733,7 @@ pub fn compute_submission_end_at(
         .filter(|&tl| tl > 0)
         .map(|tl| now + TimeDelta::minutes(i64::from(tl) + i64::from(extra_time)));
     if !manually_unlocked && !in_paced {
-        if let Some(lock) = eff_lock_at {
+        if let Some(lock) = eff_lock_at.and_then(WideTime::naive) {
             end_at = Some(match end_at {
                 Some(e) => e.min(lock),
                 None => lock,
@@ -1059,7 +1060,7 @@ pub(super) async fn start_attempt(
     was_preview: Option<bool>,
     existing: Option<&QuizSubmissionRow>,
     draw: QuestionDraw,
-    eff_lock_at: Option<NaiveDateTime>,
+    eff_lock_at: Option<WideTime>,
     in_paced: bool,
 ) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -1833,8 +1834,8 @@ struct TakeContentArgs<'a> {
     display_title: &'a str,
     me: Option<i64>,
     now: NaiveDateTime,
-    eff_due_at: Option<NaiveDateTime>,
-    eff_lock_at: Option<NaiveDateTime>,
+    eff_due_at: Option<WideTime>,
+    eff_lock_at: Option<WideTime>,
     timer_autosubmit_disabled: bool,
     all_questions: &'a [Value],
     current_indices: &'a [usize],
@@ -1868,8 +1869,8 @@ fn preview_banner(published: bool) -> String {
     )
 }
 
-fn fmt_iso8601_opt(dt: Option<NaiveDateTime>) -> String {
-    dt.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+fn fmt_iso8601_opt(dt: Option<impl Into<WideTime>>) -> String {
+    dt.map(|t| t.into().utc_iso())
         .unwrap_or_default()
 }
 
@@ -2422,7 +2423,7 @@ fn render_take_right_side(
     current_idx: usize,
     answered_qids: &HashSet<i64>,
     stored: &Map<String, Value>,
-    eff_due_at: Option<NaiveDateTime>,
+    eff_due_at: Option<WideTime>,
     now: NaiveDateTime,
 ) -> String {
     let mut out = String::with_capacity(4096);
@@ -2530,7 +2531,7 @@ fn render_take_right_side(
         let _ = write!(
             out,
             "  <div style=\"font-size: 0.8em;\">Attempt due: {}</div>\n",
-            datetime_string_local(due, now)
+            super::show_page::format_quiz_date(due, now, datetime_string_local)
         );
     }
     out.push_str("  <div class=\"clear\"></div>\n  <div class=\"time_running\"></div>\n</div>\n</div>\n");

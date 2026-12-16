@@ -678,7 +678,7 @@ async fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, 
             Some(raw) => DateTime::parse_from_rfc3339(raw)
                 .map(|d| d.with_timezone(&Utc).naive_utc())
                 .ok()
-                .or_else(|| crate::time_parse::db_cast(raw).ok().flatten()),
+                .or_else(|| crate::time_parse::chrono_db_cast(raw).ok().flatten()),
             None => None,
         }
     } else {

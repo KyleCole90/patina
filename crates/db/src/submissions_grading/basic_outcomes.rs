@@ -8,14 +8,14 @@ pub enum BasicOutcome<'a> {
         body: Option<&'a str>,
         url: Option<&'a str>,
         attachment: Option<i64>,
-        submitted_at: NaiveDateTime,
+        submitted_at: WideTime,
         graded: bool,
     },
     Commit {
         url: &'a str,
         grade: &'a str,
-        submitted_at: NaiveDateTime,
-        graded_at: NaiveDateTime,
+        submitted_at: WideTime,
+        graded_at: WideTime,
         prioritize_non_tool: bool,
         review: bool,
     },
@@ -257,14 +257,14 @@ pub async fn save_basic_outcome(
                 sub.graded_anonymously = anonymous;
                 sub.score = v.score;
                 sub.grader_id = v.grader_id;
-                sub.graded_at = v.graded_at;
-                sub.submitted_at = v.submitted_at;
+                sub.graded_at = v.graded_at.map(Into::into);
+                sub.submitted_at = v.submitted_at.map(Into::into);
                 sub.url.clone_from(&v.url);
                 sub.body.clone_from(&v.body);
                 sub.submission_type.clone_from(&v.submission_type);
                 sub.workflow_state.clone_from(&v.workflow_state);
                 sub.grade_matches_current_submission = v.grade_matches_current_submission;
-                sub.posted_at = v.posted_at;
+                sub.posted_at = v.posted_at.map(Into::into);
                 sub.attempt = v.attempt;
                 sub.excused = Some(v.excused.unwrap_or(false));
                 sub.points_deducted = v.points_deducted;

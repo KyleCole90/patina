@@ -11,7 +11,8 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, put};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::NaiveDateTime;
+use crate::time_parse::WideTime;
 use canvas_core::yaml::Value as YVal;
 use serde_json::{Map, Value, json};
 
@@ -322,13 +323,13 @@ async fn unpublish(State(app): State<AppState>, Path(id): Path<String>, req: Req
 /// `last_seen_release_note`: `preferences[:last_seen_release_note] ||
 /// Time.zone.at(0)`, or the class of a stored value `>` can't compare.
 enum LastSeen {
-    At(NaiveDateTime),
+    At(WideTime),
     Other(&'static str),
 }
 
 impl LastSeen {
     /// `time > last_seen_release_note`.
-    fn before(&self, time: NaiveDateTime) -> Result<bool, Fallback> {
+    fn before(&self, time: WideTime) -> Result<bool, Fallback> {
         match self {
             LastSeen::At(t) => Ok(time > *t),
             LastSeen::Other(class) => Err(Fallback::raised("ArgumentError", format!("comparison of Time with {class} failed"))),
@@ -361,12 +362,12 @@ fn is_last_seen_key(k: &YVal, indifferent: bool) -> bool {
 fn last_seen(prefs: &[(YVal, YVal)], indifferent: bool) -> LastSeen {
     let v = prefs.iter().find(|(k, _)| is_last_seen_key(k, indifferent)).map(|(_, v)| v);
     match v {
-        None | Some(YVal::Nil | YVal::Bool(false)) => LastSeen::At(NaiveDateTime::default()),
+        None | Some(YVal::Nil | YVal::Bool(false)) => LastSeen::At(NaiveDateTime::default().into()),
         Some(YVal::Time(t)) => {
-            let local = chrono::NaiveDate::from_ymd_opt(t.year, t.month.into(), t.day.into())
+            let local = chrono::NaiveDate::from_ymd_opt(WideTime::clock_year(t.year.into()), t.month.into(), t.day.into())
                 .and_then(|d| d.and_hms_nano_opt(t.hour.into(), t.min.into(), t.sec.into(), t.nsec))
                 .unwrap_or_default();
-            LastSeen::At(local - chrono::Duration::seconds(t.utc_offset.into()))
+            LastSeen::At(WideTime { year: t.year.into(), representative: local }.with_clock(local - chrono::Duration::seconds(t.utc_offset.into())))
         }
         Some(YVal::Bool(true)) => LastSeen::Other("TrueClass"),
         Some(YVal::Int(_)) => LastSeen::Other("Integer"),
@@ -427,17 +428,7 @@ pub(crate) async fn latest(call: &Call, user_id: i64) -> Result<Response, Fallba
         && seen.before(date)?
     {
         let key = if indifferent { YVal::Str("last_seen_release_note".into()) } else { YVal::Symbol("last_seen_release_note".into()) };
-        let time = YVal::Time(canvas_core::yaml::Time {
-            year: date.year(),
-            month: date.month() as u8,
-            day: date.day() as u8,
-            hour: date.hour() as u8,
-            min: date.minute() as u8,
-            sec: date.second() as u8,
-            nsec: date.nanosecond(),
-            utc: true,
-            utc_offset: 0,
-        });
+        let time = YVal::Time(crate::time_parse::yaml_time(date, date.representative)?);
         match prefs.iter_mut().find(|(k, _)| is_last_seen_key(k, indifferent)) {
             Some(slot) => slot.1 = time,
             None => prefs.push((key, time)),

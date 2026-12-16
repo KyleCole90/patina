@@ -1025,11 +1025,11 @@ async fn course_copy_post_action(
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
     let parse = |name: &str| match call.params.get(name) {
-        Some(raw) => crate::time_parse::try_parse(&zone, raw, now),
-        None => Ok(None),
+        Some(raw) => crate::time_parse::zone_parse(&zone, raw, now).ok().flatten(),
+        None => None,
     };
-    let start_at = parse("course[start_at]")?;
-    let conclude_at = parse("course[conclude_at]")?;
+    let start_at = parse("course[start_at]");
+    let conclude_at = parse("course[conclude_at]");
     // `set_date_shift_options(params[:date_shift_options])`, after `adjust_dates`
     // sets its operation to "1": `opts.slice(...)` (argument order) when it
     // shifts or removes dates
@@ -2713,7 +2713,7 @@ fn ar_enrollment_json(r: &ArEnrollmentRow, zone: &crate::routes::calendar::tz::C
             "total_activity_time": r.total_activity_time.unwrap_or(0),
             "role_id": r.role_id,
             "sis_pseudonym_id": r.sis_pseudonym_id,
-            "last_attended_at": fmt_iso(r.last_attended_at),
+            "last_attended_at": r.last_attended_at.map(|t| crate::time_parse::wide_oj_time(zone, t)),
             "temporary_enrollment_source_user_id": r.temporary_enrollment_source_user_id,
             "temporary_enrollment_pairing_id": r.temporary_enrollment_pairing_id,
             "archived_at": fmt_iso(r.archived_at),

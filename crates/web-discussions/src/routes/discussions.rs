@@ -1745,7 +1745,7 @@ pub(crate) fn parse_date_or_iso(
     raw: &str,
     end_of_day: bool,
     now: NaiveDateTime,
-) -> Result<Option<NaiveDateTime>, Fallback> {
+) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     static DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static ISO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let date = DATE.get_or_init(|| {
@@ -1760,8 +1760,8 @@ pub(crate) fn parse_date_or_iso(
     // Ruby's ^ and $ anchor lines, but Time.zone.parse still sees the full input.
     if raw.split('\n').any(|s| date.is_match(s)) {
         let Some(t) = crate::time_parse::zone_parse(zone, raw, now)? else { return Ok(None) };
-        let day = zone.utc_to_local(t).date();
-        return Ok(Some(if end_of_day { zone.end_of_day_utc(day) } else { zone.beginning_of_day_utc(day) }));
+        let day = zone.utc_to_local(t.representative).date();
+        return Ok(Some(t.with_clock(if end_of_day { zone.end_of_day_utc(day) } else { zone.beginning_of_day_utc(day) })));
     }
     if raw.split('\n').any(|s| iso.is_match(s)) {
         return Ok(crate::time_parse::zone_parse(zone, raw, now)?);

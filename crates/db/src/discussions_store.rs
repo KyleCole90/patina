@@ -941,8 +941,8 @@ pub struct AnnouncementsQuery<'a> {
     pub include_unpublished: bool,
     pub active_only: bool,
     pub latest_only: bool,
-    pub start_date: NaiveDateTime,
-    pub end_date: NaiveDateTime,
+    pub start_date: crate::civil_date::WideTime,
+    pub end_date: crate::civil_date::WideTime,
     /// `available_after(params[:available_after])`: the raw param, which
     /// Postgres parses as it does Rails' quoted `?`.
     pub available_after: Option<&'a str>,
@@ -1005,7 +1005,7 @@ pub async fn list_announcements(
          AND dt.context_type = 'Course' \
          AND dt.context_id = ANY($1) \
          AND {state_cond} \
-         AND COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) BETWEEN $2 AND $3 \
+         AND COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) BETWEEN $2::text::timestamp AND $3::text::timestamp \
          {avail_cond} \
          {vis_cond}"
     );
@@ -1043,8 +1043,8 @@ pub async fn list_announcements(
 
     let total: i64 = sqlx::query_scalar(&count_sql)
         .bind(q.course_ids)
-        .bind(q.start_date)
-        .bind(q.end_date)
+        .bind(q.start_date.pg_literal())
+        .bind(q.end_date.pg_literal())
         .bind(q.now)
         .bind(q.available_after)
         .bind(q.full_course_observer_course_ids)
@@ -1055,8 +1055,8 @@ pub async fn list_announcements(
 
     let rows: Vec<TopicRow> = sqlx::query_as(&select_sql)
         .bind(q.course_ids)
-        .bind(q.start_date)
-        .bind(q.end_date)
+        .bind(q.start_date.pg_literal())
+        .bind(q.end_date.pg_literal())
         .bind(q.now)
         .bind(q.available_after)
         .bind(q.full_course_observer_course_ids)

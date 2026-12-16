@@ -18,7 +18,7 @@ pub struct GradeAlert {
     /// `submission.grade`, interpolated into the title
     pub grade: Option<String>,
     /// `action_date`; `nil` fails validation and Rails logs and skips it
-    pub graded_at: Option<NaiveDateTime>,
+    pub graded_at: Option<crate::civil_date::WideTime>,
     pub prev_percentage: Option<f64>,
     pub percentage: Option<f64>,
 }
@@ -35,7 +35,7 @@ pub fn on_save(
     prev_score: Option<f64>,
     score: Option<f64>,
     grade: Option<&str>,
-    graded_at: Option<NaiveDateTime>,
+    graded_at: Option<crate::civil_date::WideTime>,
     hide_grade_from_student: bool,
 ) -> Option<GradeAlert> {
     // `saved_change_to_score? && grader_id && !autograded? && points_possible > 0`
@@ -150,13 +150,13 @@ pub async fn create(
         "INSERT INTO public.observer_alerts
            (observer_alert_threshold_id, context_type, context_id, alert_type, workflow_state,
             action_date, title, created_at, updated_at, user_id, observer_id)
-         VALUES ($1, $2, $3, $4, 'unread', $5, $6, $7, $7, $8, $9)",
+         VALUES ($1, $2, $3, $4, 'unread', $5::text::timestamp, $6, $7, $7, $8, $9)",
     )
     .bind(threshold_id)
     .bind(alert.context_type)
     .bind(alert.assignment_id)
     .bind(alert_type)
-    .bind(action_date)
+    .bind(action_date.pg_literal())
     .bind(title)
     .bind(now)
     .bind(alert.student_id)

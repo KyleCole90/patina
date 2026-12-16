@@ -10,6 +10,7 @@
 //! non-section-limited `manage_grades` + visible student check on extensions, and uses
 //! `crate::redirect::found`.
 
+use crate::time_parse::WideTime;
 pub use canvas_web_core::routes::quizzes::classic_writes::*;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -811,8 +812,8 @@ async fn classic_quizzes_create_action(
                 points_possible, Some(ag_id), "unpublished", only_visible_to_overrides, None, now,
             ).await?;
             if let Some(due) = due_at {
-                let local = zone.utc_to_local(due);
-                qdb::set_assignment_all_day(pool, aid, local.hour() == 23 && local.minute() == 59, Some(local.date())).await?;
+                let local = due.with_clock(zone.utc_to_local(due.representative));
+                qdb::set_assignment_all_day(pool, aid, local.representative.hour() == 23 && local.representative.minute() == 59, Some(local.civil_date())).await?;
             }
             // Run the student submission refresh against the final due date.
             save.after_create(&call, course.id, course.root_account_id, aid, me, "rust:quizzes/quizzes#create", now)
@@ -893,6 +894,7 @@ async fn classic_quizzes_create_action(
             first.set("points_possible", canvas_core::yaml::Value::Float(0.0));
         }
     }
+    super::quizzes_api::version_dates(&mut first, &zone, due_at, lock_at);
     canvas_db::quiz_versions::insert_first(pool, &first, now).await?;
     if let Some(batch) = &batch {
         crate::routes::assignments::apply_quiz_override_batch(
@@ -1606,16 +1608,16 @@ async fn classic_quizzes_update_action(
 
     // Quiz#infer_times runs again after assignment, including dates
     // already on the model when the request omitted the attribute.
-    let infer = |date: Option<NaiveDateTime>| date.map(|d| {
-        let local = zone.utc_to_local(d);
+    let infer = |date: Option<WideTime>| date.map(|d| {
+        let local = zone.utc_to_local(d.representative);
         if local.time() == chrono::NaiveTime::MIN {
-            zone.local_to_utc(crate::routes::assignments::fancy_midnight_mem(local))
+            d.with_clock(zone.local_to_utc(crate::routes::assignments::fancy_midnight_mem(local)))
         } else {
             d
         }
     });
     let new_due_at = infer(match qhash.get("due_at") {
-        Some(p) => parse_quiz_datetime_in(p, &zone, now),
+        Some(p) => p.text().and_then(|v| crate::time_parse::zone_parse(&zone, v, now).ok().flatten()),
         None => quiz.due_at,
     });
     let new_only_overrides = param_bool_opt(qhash, "only_visible_to_overrides")
@@ -1624,7 +1626,7 @@ async fn classic_quizzes_update_action(
     if has_gp && !cp.account_membership_allows {
         use super::common::date_in_closed_grading_period as closed;
         let periods = qdb::course_grading_periods(pool, course.id).await?;
-        let timestamp = |date: Option<NaiveDateTime>| date.map(|d| d.and_utc().timestamp());
+        let timestamp = |date: Option<WideTime>| date.map(WideTime::unix_seconds);
         let changed = timestamp(new_due_at) != timestamp(quiz.due_at);
         let mut error = None;
         if old_graded && (changed || new_only_overrides != quiz.only_visible_to_overrides) {
@@ -1665,7 +1667,7 @@ async fn classic_quizzes_update_action(
         None
     } else {
         infer(match qhash.get("lock_at") {
-            Some(p) => parse_quiz_datetime_in(p, &zone, now),
+            Some(p) => p.text().and_then(|v| crate::time_parse::zone_parse(&zone, v, now).ok().flatten()),
             None => quiz.lock_at,
         })
     };
@@ -1673,8 +1675,8 @@ async fn classic_quizzes_update_action(
     // run when the quiz save saves its assignment: a failed `save!` rolls back
     // and the rescue answers `render json: @quiz.errors` (the quiz's own, empty)
     if let Some(aid) = quiz.assignment_id {
-        let minute = |d: Option<NaiveDateTime>| d.map(|d| d.and_utc().timestamp().div_euclid(60));
-        let (due, start, end) = (minute(new_due_at), minute(new_unlock_at), minute(new_lock_at));
+        let minute = |d: Option<WideTime>| d.map(|d| d.unix_seconds().div_euclid(60));
+        let (due, start, end) = (minute(new_due_at), minute(new_unlock_at.map(Into::into)), minute(new_lock_at));
         let out_of_range = (start.is_some() || end.is_some())
             && due.is_some()
             && !(start.is_none_or(|s| due >= Some(s)) && end.is_none_or(|e| due <= Some(e)));
@@ -1944,8 +1946,8 @@ async fn classic_quizzes_update_action(
         let linked_muted = canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid)
             .await?
             .is_some_and(|m| m.muted);
-        let old_due_min = quiz.due_at.map(|d| d.and_utc().timestamp().div_euclid(60));
-        let new_due_min = new_due_at.map(|d| d.and_utc().timestamp().div_euclid(60));
+        let old_due_min = quiz.due_at.map(|d| d.unix_seconds().div_euclid(60));
+        let new_due_min = new_due_at.map(|d| d.unix_seconds().div_euclid(60));
         if !just_published
             && old_due_min != new_due_min
             && qdb::course_active_now(pool, course.id, now).await?
@@ -2087,12 +2089,12 @@ async fn classic_quizzes_update_action(
         if due_changed {
             if let Some(a) = &asg_before {
                 let (all_day, all_day_date) = match new_due_at {
-                    Some(d) if Some(d) == a.due_at => (a.all_day, a.all_day_date),
+                    Some(d) if Some(d) == a.due_at.map(Into::into) => (a.all_day, a.all_day_date.map(Into::into)),
                     Some(d) => {
                         let local = course_tz
                             .as_ref()
-                            .map_or(d, |z| z.utc_to_local(d));
-                        (local.hour() == 23 && local.minute() == 59, Some(local.date()))
+                            .map_or(d, |z| d.with_clock(z.utc_to_local(d.representative)));
+                        (local.representative.hour() == 23 && local.representative.minute() == 59, Some(local.civil_date()))
                     }
                     None => (false, None),
                 };
@@ -2115,14 +2117,7 @@ async fn classic_quizzes_update_action(
     if auto_publish {
         let order = web_update_order(&quiz, qhash, asg_before.is_some(), new_quiz_type.as_deref(), has_gp);
         canvas_db::quiz_versions::after_save_in_zone(pool, Some(&before), quiz.id, now, &order, |attrs| {
-            // PostgreSQL stores microseconds. The in-memory end_of_day
-            // is still nanosecond-precise when SimplyVersioned runs.
-            for (field, date) in [("due_at", new_due_at), ("lock_at", new_lock_at)] {
-                if let Some(d) = date {
-                    attrs.set(field, canvas_db::assignment_versions::yaml_time(d));
-                }
-            }
-            attrs.in_zone(&zone.iana, |d| zone.utc_to_local(d));
+            super::quizzes_api::version_dates(attrs, &zone, new_due_at, new_lock_at);
         }).await?;
     } else {
         canvas_db::quiz_versions::set_last_assignment_id(pool, &before).await?;

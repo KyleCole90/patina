@@ -427,7 +427,7 @@ fn filters(call: &Call, x: &Extra, zone: &crate::routes::calendar::tz::CalTz) ->
     let mut f = Filters::default();
     let now_utc = call.ctx.clock.now_naive();
     if let Some(s) = given("fromDate").and_then(|v| v.last()) {
-        if let Ok(Some(utc)) = crate::time_parse::zone_parse(&zone, s, now_utc) {
+        if let Ok(Some(utc)) = crate::time_parse::chrono_zone_parse(&zone, s, now_utc) {
             let local_date = zone.utc_to_local(utc).date();
             if let Some(bod) = local_date.and_hms_opt(0, 0, 0) {
                 f.from_date = Some(crate::time_parse::local_to_utc(&zone, bod));
@@ -435,7 +435,7 @@ fn filters(call: &Call, x: &Extra, zone: &crate::routes::calendar::tz::CalTz) ->
         }
     }
     if let Some(s) = given("toDate").and_then(|v| v.last()) {
-        if let Ok(Some(utc)) = crate::time_parse::zone_parse(&zone, s, now_utc) {
+        if let Ok(Some(utc)) = crate::time_parse::chrono_zone_parse(&zone, s, now_utc) {
             let local_date = zone.utc_to_local(utc).date();
             if let Some(eod) = local_date.and_hms_micro_opt(23, 59, 59, 999_999) {
                 f.to_date = Some(crate::time_parse::local_to_utc(&zone, eod));

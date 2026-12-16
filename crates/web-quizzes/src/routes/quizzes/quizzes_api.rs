@@ -5,6 +5,7 @@
 //! (`new_quizzes_selection_update`), so `quizzes.rs` registers `.json` for
 //! collection routes and all `/{id}` + sub-resource routes without colliding.
 
+use crate::time_parse::WideTime;
 use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
@@ -96,16 +97,34 @@ fn parse_date_only(s: &str) -> Option<chrono::NaiveDateTime> {
     None
 }
 
-/// `CanvasTime.fancy_midnight`: a midnight time moves to 23:59:59.
+/// SimplyVersioned sees the nanoseconds from Time#end_of_day before
+/// the PostgreSQL adapter truncates them to microseconds.
+pub(super) fn version_dates(
+    attrs: &mut canvas_db::assignment_versions::RowAttrs,
+    zone: &crate::routes::calendar::tz::CalTz,
+    due: Option<WideTime>,
+    lock: Option<WideTime>,
+) {
+    for (field, date) in [("due_at", due), ("lock_at", lock)] {
+        if let Some(d) = date {
+            let mut time = canvas_jobs::ruby::naive_utc_to_yaml_time(d.representative);
+            time.year = d.year as i32;
+            attrs.set(field, canvas_core::yaml::Value::Time(time));
+        }
+    }
+    attrs.in_zone(&zone.iana, |d| zone.utc_to_local(d));
+}
+
+/// `CanvasTime.fancy_midnight`: midnight moves to the end of the local day.
 fn fancy_midnight_in(
     zone: &crate::routes::calendar::tz::CalTz,
-    t: Option<chrono::NaiveDateTime>,
-) -> Option<chrono::NaiveDateTime> {
+    t: Option<WideTime>,
+) -> Option<WideTime> {
     t.map(|utc| {
-        let local = zone.utc_to_local(utc);
+        let local = zone.utc_to_local(utc.representative);
         if local.time() == chrono::NaiveTime::MIN {
-            let fm = local.date().and_hms_opt(23, 59, 59).unwrap_or(local);
-            zone.local_to_utc(fm)
+            let fm = crate::routes::assignments::fancy_midnight_mem(local);
+            utc.with_clock(zone.local_to_utc(fm))
         } else {
             utc
         }
@@ -118,7 +137,7 @@ pub(super) fn parse_quiz_due_or_lock_at(
     p: &Param,
     zone: &crate::routes::calendar::tz::CalTz,
     now: chrono::NaiveDateTime,
-) -> Result<(Option<chrono::NaiveDateTime>, bool), Fallback> {
+) -> Result<(Option<WideTime>, bool), Fallback> {
     match p {
         Param::Null => Ok((None, false)),
         _ => {
@@ -856,7 +875,7 @@ async fn create_action(
     };
     let local_due_at = if let Some(d) = due_at.filter(|_| should_build_assignment) {
         let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
-        Some(crate::time_parse::course_zone(pool, tz.as_deref(), course.root_account_id).await?.utc_to_local(d))
+        Some(d.with_clock(crate::time_parse::course_zone(pool, tz.as_deref(), course.root_account_id).await?.utc_to_local(d.representative)))
     } else {
         None
     };
@@ -942,7 +961,9 @@ async fn create_action(
     } else {
         first.set("assignment_group_id", param_assignment_group_id.map_or(canvas_core::yaml::Value::Nil, canvas_core::yaml::Value::Int));
     }
+    version_dates(&mut first, &zone, due_at, lock_at);
     canvas_db::quiz_versions::insert_first(pool, &first, now).await?;
+    canvas_db::assignments_store::touch_course(pool, course.id, now).await?;
 
     if created_asg_id.is_some()
         || publish_requested == Some(true)
@@ -1267,8 +1288,8 @@ async fn update_action(
     } else {
         old_ov_only
     };
-    let due_changed = old_due_at.map(|d| d.and_utc().timestamp())
-        != proposed_due_at.map(|d| d.and_utc().timestamp());
+    let due_changed = old_due_at.map(|d| d.unix_seconds())
+        != proposed_due_at.map(|d| d.unix_seconds());
     let ov_only_changed = old_ov_only != proposed_ov_only;
     if quiz.is_graded() && (due_changed || ov_only_changed) && has_gp && !cp.account_membership_allows
     {
@@ -1366,7 +1387,7 @@ async fn update_action(
     // `Quiz#locked=`
     if let Some(p) = obj.get("locked") {
         if param_bool_opt(p).unwrap_or(false) {
-            quiz.lock_at = Some(now);
+            quiz.lock_at = Some(now.into());
             if let Some(u) = quiz.unlock_at {
                 quiz.unlock_at = Some(u.min(now));
             }
@@ -1772,9 +1793,11 @@ async fn update_action(
         assignment_change.refresh_students(&call, &course, now).await.map_err(Fallback::after_write)?;
         let changed_title = (orig_quiz.title != quiz.title).then_some(quiz.title.as_deref()).flatten();
         assignment_change.update_assignment(&call, &course, quiz.id, changed_title, now).await.map_err(Fallback::after_write)?;
-        canvas_db::quiz_versions::after_save_leading(
+        canvas_db::quiz_versions::after_save_in_zone(
             pool, Some(&before), quiz.id, now, assignment_change.version_order(),
+            |attrs| version_dates(attrs, &zone, quiz.due_at, quiz.lock_at),
         ).await?;
+        canvas_db::assignments_store::touch_course(pool, course.id, now).await?;
         if new_quiz_data.is_some() {
             super::common::review_after_publish(pool, course.id, quiz.id, now)
                 .await.map_err(Fallback::after_write)?;

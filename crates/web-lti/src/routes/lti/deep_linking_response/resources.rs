@@ -97,7 +97,7 @@ impl Plan {
         let date = |path| {
             item.pointer(path)
                 .and_then(Value::as_str)
-                .and_then(|v| crate::time_parse::zone_parse(&zone, v, now).ok().flatten())
+                .and_then(|v| crate::time_parse::chrono_zone_parse(&zone, v, now).ok().flatten())
         };
         let due = date("/submission/endDateTime");
         let group = store::ensure_default_assignment_group_named(

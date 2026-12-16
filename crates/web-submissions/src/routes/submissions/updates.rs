@@ -733,9 +733,10 @@ async fn api_update_action(
         workflow_state: synth_wf,
         submission_type: existing_any.as_ref().and_then(|s| s.submission_type.clone()),
         score: existing_any.as_ref().and_then(|s| s.score),
-        submitted_at: existing_any.as_ref().and_then(|s| s.submitted_at),
-        graded_at: existing_any.as_ref().and_then(|s| s.graded_at),
-        posted_at: existing_any.as_ref().and_then(|s| s.posted_at),
+        // Submission policy tests timestamp presence only.
+        submitted_at: existing_any.as_ref().and_then(|s| s.submitted_at).map(|t| t.representative),
+        graded_at: existing_any.as_ref().and_then(|s| s.graded_at).map(|t| t.representative),
+        posted_at: existing_any.as_ref().and_then(|s| s.posted_at).map(|t| t.representative),
         excused: existing_any.as_ref().and_then(|s| s.excused).unwrap_or(false),
         grade_matches_current_submission: existing_any
             .as_ref()
@@ -1393,7 +1394,7 @@ async fn api_update_action(
                         {
                             return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
                         }
-                        sub.posted_at = Some(now);
+                        sub.posted_at = Some(now.into());
                     }
                 }
 
@@ -2229,9 +2230,10 @@ async fn create_submission_action(
             .unwrap_or_else(|| "unsubmitted".into()),
         submission_type: existing_any.as_ref().and_then(|s| s.submission_type.clone()),
         score: existing_any.as_ref().and_then(|s| s.score),
-        submitted_at: existing_any.as_ref().and_then(|s| s.submitted_at),
-        graded_at: existing_any.as_ref().and_then(|s| s.graded_at),
-        posted_at: existing_any.as_ref().and_then(|s| s.posted_at),
+        // Submission policy tests timestamp presence only.
+        submitted_at: existing_any.as_ref().and_then(|s| s.submitted_at).map(|t| t.representative),
+        graded_at: existing_any.as_ref().and_then(|s| s.graded_at).map(|t| t.representative),
+        posted_at: existing_any.as_ref().and_then(|s| s.posted_at).map(|t| t.representative),
         excused: existing_any.as_ref().and_then(|s| s.excused).unwrap_or(false),
         grade_matches_current_submission: existing_any
             .as_ref()

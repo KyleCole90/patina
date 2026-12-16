@@ -40,7 +40,7 @@ pub struct GradeNotificationEvent {
     pub points_possible: Option<f64>,
     pub excused: bool,
     pub pending_review: bool,
-    pub graded_at: Option<chrono::NaiveDateTime>,
+    pub graded_at: Option<crate::civil_date::WideTime>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

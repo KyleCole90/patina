@@ -503,7 +503,7 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
     let start_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("start_time")).await?;
     let end_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("end_time")).await?;
     let now = call.ctx.clock.now_naive();
-    let error = if start_time.is_some_and(|st| st > now) {
+    let error = if start_time.is_some_and(|st| st > now.into()) {
         Some(("start_time_cannot_be_in_the_future_e91be4a9", "start_time cannot be in the future"))
     } else if matches!((start_time, end_time), (Some(st), Some(et)) if et < st) {
         Some(("end_time_must_be_after_start_time_84398c82", "end_time must be after start_time"))

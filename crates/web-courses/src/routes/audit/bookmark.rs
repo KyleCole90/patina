@@ -23,7 +23,7 @@ pub fn per_page(params: &Params) -> i64 {
 }
 
 /// `CanvasTime.try_parse(params[name])` in the request's `Time.zone`.
-pub async fn parse_query_time(ctx: &crate::ctx::Ctx, params: &Params, name: &str) -> Result<Option<NaiveDateTime>, Fallback> {
+pub async fn parse_query_time(ctx: &crate::ctx::Ctx, params: &Params, name: &str) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     crate::time_parse::param_try_parse(ctx, params.get(name)).await
 }
 
@@ -45,11 +45,10 @@ impl Zone {
     }
 
     /// `Time.zone.parse(s)`, where `Bookmarker#validate` rescues any error.
-    fn parse(&self, s: &str) -> Result<Option<NaiveDateTime>, Fallback> {
+    fn parse(&self, s: &str) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
         match crate::time_parse::zone_parse(&self.tz, s, self.now) {
             Ok(t) => Ok(t),
             Err(Invalid::Raised(_)) => Ok(None),
-            Err(e) => Err(e.into()),
         }
     }
 }
@@ -258,7 +257,7 @@ mod tests {
         let kol = Zone { tz: CalTz::resolve(Some("Asia/Kolkata")).unwrap(), now: t };
         assert_eq!(kol.to_s(t), "2026-11-23 18:04:56 +0530");
         let back = validate_leaf_bookmark(&json!([kol.to_s(t), 42]), &kol).unwrap();
-        assert!(matches!(back, Some(BookmarkCursor::TimeAndId { created_at, id: 42, .. }) if created_at == t));
+        assert!(matches!(back, Some(BookmarkCursor::TimeAndId { created_at, id: 42, .. }) if created_at == t.into()));
     }
 
     #[test]

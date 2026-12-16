@@ -527,8 +527,7 @@ async fn graded_page(
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
             match crate::time_parse::zone_parse(&zone, t, call.ctx.clock.now_naive()) {
                 Ok(Some(_)) => Some(t.clone()),
-                Ok(None) | Err(crate::time_parse::Invalid::Raised(_)) => return Ok(Ok((Some(current), None))),
-                Err(e) => return Err(e.into()),
+                Ok(None) | Err(_) => return Ok(Ok((Some(current), None))),
             }
         }
         _ => return Ok(Ok((Some(current), None))),

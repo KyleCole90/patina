@@ -65,7 +65,7 @@ pub fn cast_time(zone: &CalTz, p: Option<&Param>, now: NaiveDateTime) -> Result<
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    match crate::time_parse::zone_parse(zone, raw, now) {
+    match crate::time_parse::chrono_zone_parse(zone, raw, now) {
         Ok(Some(t)) => Ok(Some(t)),
         _ => Ok(None),
     }

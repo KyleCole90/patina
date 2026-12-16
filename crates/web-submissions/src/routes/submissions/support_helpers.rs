@@ -81,10 +81,10 @@ async fn guard(call: &Call) -> Result<Option<Response>, Fallback> {
 }
 
 /// SupportHelpers::Fixer defaults the lower bound to two months ago.
-async fn after_time(call: &Call) -> Result<NaiveDateTime, Fallback> {
+async fn after_time(call: &Call) -> Result<crate::time_parse::WideTime, Fallback> {
     let parsed = crate::time_parse::param_try_parse(&call.ctx, call.params.get("after_time")).await?;
     Ok(parsed.unwrap_or_else(|| call.ctx.clock.now_naive()
-        .checked_sub_months(chrono::Months::new(2)).unwrap_or(NaiveDateTime::MIN)))
+        .checked_sub_months(chrono::Months::new(2)).unwrap_or(NaiveDateTime::MIN).into()))
 }
 
 /// `render plain: "Enqueued #{fixer.fixer_name}..."`. `job_id` is

@@ -12,7 +12,7 @@ use crate::submissions_grading::SubmissionFullRow;
 
 /// `on_update_send_to_streams`' condition: graded in the last 5 minutes.
 pub fn sends_to_stream(sub: &SubmissionFullRow, now: NaiveDateTime) -> bool {
-    sub.graded_at.is_some_and(|g| g > now - Duration::minutes(5)) && sub.workflow_state != "deleted"
+    sub.graded_at.is_some_and(|g| g > (now - Duration::minutes(5)).into()) && sub.workflow_state != "deleted"
 }
 
 /// `on_update_send_to_streams { user_id if graded_at > 5.minutes.ago }`:

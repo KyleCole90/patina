@@ -344,6 +344,26 @@ def historical_dates(s):
                  "end_at": d + "T10:00:00Z", "rrule": "FREQ=DAILY;INTERVAL=1;COUNT=3"}
         cases.append(Case(f"series {d} {who}", "/api/v1/calendar_events", who, method="POST",
                           json_body={"calendar_event": event}, write=True))
+    for who in ["teacher", "plain", None]:
+        events = [{"start_at": d + "T09:00:00Z", "end_at": d + "T10:00:00Z"}
+                  for d in ["-0001-01-01", "262143-01-01", "262543-01-01"]]
+        cases.append(Case(f"extended timetable {who}", course + "/calendar_events/timetable_events", who,
+                          method="POST", json_body={"events": events}, write=True))
+    for who in ["sa", "plain", None]:
+        cases.append(Case(f"extended deleted bound {who}",
+                          f"/api/v1/conversations/deleted?user_id[]={s['teacher']}&deleted_before=262143-01-01",
+                          who, write=True))
+        cases.append(Case(f"extended channel report {who}",
+                          f"/api/v1/accounts/{s['root']}/unconfirmed_communication_channels.csv?before=262143-01-01",
+                          who, accept="text/csv", write=True))
+        cases.append(Case(f"extended announcement bound {who}",
+                          f"/api/v1/announcements?context_codes[]=course_{s['course']}&start_date=262143-01-01%0A2020-01-01",
+                          who, write=True))
+    for who in ["teacher", "plain", None]:
+        quiz = {"title": "Far future", "quiz_type": "practice_quiz", "due_at": "262143-01-01",
+                "lock_at": "294276-12-31T23:59:59Z"}
+        cases.append(Case(f"extended quiz {who}", course + "/quizzes", who, method="POST",
+                          json_body={"quiz": quiz}, write=True))
     return cases
 
 

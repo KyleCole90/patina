@@ -521,7 +521,7 @@ pub(super) async fn page(
     env.insert("USER_ID".into(), json!(target));
     env.insert(
         "LAST_ATTENDED_DATE".into(),
-        ts(&zone, membership.last_attended_at),
+        membership.last_attended_at.map_or(Value::Null, |t| json!(crate::time_parse::wide_oj_time(&zone, t))),
     );
     env.insert("course".into(), json!({ "id": cid, "hideSectionsOnCourseUsersPage": hide_sections }));
     env.insert(

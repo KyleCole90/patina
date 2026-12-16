@@ -141,9 +141,11 @@ impl RowAttrs {
             .iter()
             .filter_map(|(_, v)| match v {
                 Yaml::Time(t) => {
-                    let utc = NaiveDate::from_ymd_opt(t.year, u32::from(t.month), u32::from(t.day))?
+                    let clock = crate::civil_date::WideTime::clock_year(t.year.into());
+                    let utc = NaiveDate::from_ymd_opt(clock, t.month.into(), t.day.into())?
                         .and_hms_nano_opt(u32::from(t.hour), u32::from(t.min), u32::from(t.sec), t.nsec)?;
-                    let Yaml::Time(local) = yaml_time(to_local(utc)) else { return None };
+                    let Yaml::Time(mut local) = yaml_time(to_local(utc)) else { return None };
+                    local.year += t.year - utc.year();
                     Some((*t, local))
                 }
                 _ => None,
@@ -441,11 +443,16 @@ pub(crate) async fn load_row_attrs(
             ("data", _, Some(s)) if matches!(table, "rubrics" | "rubric_assessments") => {
                 yaml::decode(s)?
             }
-            (_, "timestamp", Some(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
-                .map(yaml_time)
-                .map_err(|_| bad("assignment version timestamp"))?,
+            (_, "timestamp", Some(s)) => {
+                let dt = crate::civil_date::WideTime::from_pg_text(s).ok_or_else(|| bad("assignment version timestamp"))?;
+                let mut value = yaml_time(dt.representative);
+                if let Yaml::Time(ref mut t) = value {
+                    t.year = dt.year as i32;
+                }
+                value
+            }
             (_, "date", Some(s)) => {
-                let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| bad("assignment version date"))?;
+                let d = crate::civil_date::CivilDate::from_pg_text(s).ok_or_else(|| bad("assignment version date"))?;
                 Yaml::Date(YamlDate { year: d.year(), month: d.month() as u8, day: d.day() as u8 })
             }
             (_, "float8", Some(s)) => Yaml::Float(s.parse().map_err(|_| bad("assignment version float"))?),

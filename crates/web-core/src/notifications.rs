@@ -2151,11 +2151,11 @@ pub fn summary_send_at(
 }
 
 /// The assignment an assignment notification is about, as its templates read it.
-pub struct AssignmentMsg {
+pub struct AssignmentMsg<T = chrono::NaiveDateTime> {
     pub course_id: i64,
     pub assignment_id: i64,
     pub title: String,
-    pub due_at: Option<chrono::NaiveDateTime>,
+    pub due_at: Option<T>,
 }
 
 /// Which assignment notification a [`AssignmentBroadcast`] sends.
@@ -2339,7 +2339,7 @@ impl AssignmentBroadcast {
         self,
         pool: &canvas_db::PgPool,
         base: &str,
-        a: &AssignmentMsg,
+        a: &AssignmentMsg<impl Copy + Into<crate::time_parse::WideTime>>,
         now: chrono::NaiveDateTime,
     ) -> Result<(), crate::api::Fallback> {
         let p = &self.plan;
@@ -2351,7 +2351,7 @@ impl AssignmentBroadcast {
         users.sort_unstable();
         users.dedup();
         let zones = Zones::load(pool, &users, self.root_account_id).await?;
-        type RenderKey = (String, String, String, Option<chrono::NaiveDateTime>, bool);
+        type RenderKey = (String, String, String, Option<crate::time_parse::WideTime>, bool);
         let mut renders: std::collections::HashMap<RenderKey, (Rendered, String, String)> = std::collections::HashMap::new();
         let override_title = self.override_asset.as_ref().map(|o| o.1.as_str());
         // without an asset `context`, `from_name` is the account's default
@@ -2366,7 +2366,7 @@ impl AssignmentBroadcast {
                 p.user_locales.get(&user_id).map(String::as_str),
                 self.acct_locale.as_deref(),
             );
-            let due_at = self.due_by_user.get(&user_id).copied().unwrap_or(a.due_at);
+            let due_at = self.due_by_user.get(&user_id).map_or_else(|| a.due_at.map(Into::into), |d| d.map(Into::into));
             let multiple = self.multiple_dates.contains(&user_id);
             let course_name = p.nicknames.get(&user_id).unwrap_or(&self.course_name);
             renders
@@ -2433,7 +2433,7 @@ fn assignment_message(
     base: &str,
     note: AssignmentNote,
     course: &str,
-    a: &AssignmentMsg,
+    a: &AssignmentMsg<crate::time_parse::WideTime>,
     multiple: bool,
     override_title: Option<&str>,
     zone: &crate::routes::calendar::tz::CalTz,
@@ -2452,7 +2452,7 @@ fn assignment_message(
             crate::i18n::datetime_string_event(locale, zone.utc_to_local(d), zone.utc_to_local(now))
         }
     };
-    let due = a.due_at.map(format_date);
+    let due = a.due_at.map(|date| notification_time(zone, date, now, locale));
     let title = &a.title;
     let (subject, sum_subject, body, inner, footer_text, summary) = match note {
         AssignmentNote::Created | AssignmentNote::CheckpointsCreated { .. } => {
@@ -2957,6 +2957,23 @@ pub async fn send_grade_notification(
     Ok(())
 }
 
+fn notification_time(zone: &CalTz, utc: crate::time_parse::WideTime, now: chrono::NaiveDateTime, locale: &str) -> String {
+    let date = zone.utc_to_local(utc.representative);
+    let year = utc.with_clock(date).year;
+    let clock_year = chrono::Datelike::year(&date);
+    let now = zone.utc_to_local(now);
+    let date = if locale == "en" {
+        canvas_serializers::locked_for::datetime_string_event(date, now)
+    } else {
+        crate::i18n::datetime_string_event(locale, date, now)
+    };
+    if i64::from(clock_year) == year {
+        date
+    } else {
+        date.replace(&clock_year.to_string(), &year.to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_grade_notification_message(
     base: &str,
@@ -2985,13 +3002,7 @@ fn render_grade_notification_message(
         GradeChanged => "submission_grade_changed",
         Posted => "submission_posted",
     };
-    let date = zone.utc_to_local(ev.graded_at.unwrap_or(now));
-    let now = zone.utc_to_local(now);
-    let date = if locale == "en" {
-        canvas_serializers::locked_for::datetime_string_event(date, now)
-    } else {
-        crate::i18n::datetime_string_event(locale, date, now)
-    };
+    let date = notification_time(zone, ev.graded_at.unwrap_or_else(|| now.into()), now, locale);
     let title = ev.assignment_title.as_str();
     let context = ev.course_name.as_str();
     let vars = [
@@ -3684,13 +3695,7 @@ pub async fn send_instructor_notice(
             )
         } else {
             let zone = zones.of(item.user_id);
-            let submitted = zone.utc_to_local(sub.submitted_at.unwrap_or(now));
-            let local_now = zone.utc_to_local(now);
-            let date = if locale == "en" {
-                canvas_serializers::locked_for::datetime_string_event(submitted, local_now)
-            } else {
-                crate::i18n::datetime_string_event(locale, submitted, local_now)
-            };
+            let date = notification_time(zone, sub.submitted_at.unwrap_or_else(|| now.into()), now, locale);
             (
                 crate::i18n::t_inferred(locale, summary_subject, &vars),
                 crate::i18n::t_inferred(locale, "turned in: %{submission_date}", &[("submission_date", &date)]) + "\n",

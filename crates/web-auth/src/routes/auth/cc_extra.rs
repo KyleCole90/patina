@@ -14,7 +14,6 @@ use axum::response::{IntoResponse, Response};
 use canvas_db::auth_rows::{self as db, AuthCommChannelRow};
 use canvas_db::comm_channels_extra::{self as cdb, BulkFilter, BulkKind};
 use canvas_policy::ids::{AccountId, UserId};
-use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::communication_channels::{
@@ -394,7 +393,7 @@ async fn resolve_account_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallb
 
 /// `Time.zone.parse(after) if after` (`CommunicationChannel::BulkActions`),
 /// compared at the microseconds Rails quotes.
-fn parse_bulk_ts(call: &Call, zone: &CalTz, raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+fn parse_bulk_ts(call: &Call, zone: &CalTz, raw: Option<&str>) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     let Some(s) = raw else {
         return Ok(None);
     };
@@ -440,6 +439,10 @@ async fn bulk_report_action(
     kind: BulkKind,
     csv: bool,
 ) -> Outcome {
+    // The CSV renderer has no JSON error envelope.
+    if csv && call.ctx.login.is_none() {
+        return Ok((StatusCode::UNAUTHORIZED, "Unauthenticated").into_response());
+    }
     let actor_id = match reject_fake_student(&call).await {
         Ok(id) => id,
         Err(res) => return res,
@@ -456,6 +459,11 @@ async fn bulk_report_action(
     })
     .await?;
     if !allowed {
+        if csv {
+            return Ok(crate::routes::auth::login_redirect::no_cache(
+                (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
+            ));
+        }
         return Ok(call.error(ApiError::Unauthorized));
     }
 
@@ -546,6 +554,7 @@ async fn bulk_report_action(
         let mut res = (StatusCode::OK, out).into_response();
         res.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/csv"));
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
         res.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("max-age=0, private, must-revalidate"),
@@ -672,7 +681,10 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
                 if call.params.get(key).is_none() {
                     continue;
                 }
-                let mut value = time.map_or(R::Nil, |t| crate::routes::quizzes::common::time_with_zone_in(&zone, t).into());
+                let mut value = match time {
+                    Some(t) => crate::routes::quizzes::common::wide_time_with_zone_in(&zone, t)?.into(),
+                    None => R::Nil,
+                };
                 if after.is_some() && before.is_some()
                     && let R::Object { ivars, .. } = &mut value
                     && let Some((_, tz)) = ivars.iter_mut().find(|(k, _)| *k == string("zone"))

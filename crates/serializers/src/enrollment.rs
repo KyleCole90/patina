@@ -87,7 +87,7 @@ impl View<'_> {
         json.insert("role_id".into(), e.role_id.into());
         if e.user_id == me || self.course_can(e.course_id, "read_reports") {
             json.insert("last_activity_at".into(), time(e.last_activity_at));
-            json.insert("last_attended_at".into(), time(e.last_attended_at));
+            json.insert("last_attended_at".into(), e.last_attended_at.map_or(Value::Null, |t| Value::String(t.utc_iso())));
             // `total_activity_time`: `super.to_i`
             json.insert("total_activity_time".into(), e.total_activity_time.unwrap_or(0).into());
         }

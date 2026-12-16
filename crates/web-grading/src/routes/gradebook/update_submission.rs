@@ -1215,6 +1215,7 @@ async fn sub_assignment_submissions_json(
                 let n = req_replies.max(1);
                 canvas_db::submissions_checkpoints::nth_reply_created_at(pool, topic_id, user_id, n)
                     .await?
+                    .map(Into::into)
                     .or(ss.submitted_at)
             } else {
                 ss.submitted_at
@@ -1262,7 +1263,7 @@ async fn sub_assignment_submissions_json(
         );
         m.insert(
             "submitted_at".into(),
-            json!(completion_time.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())),
+            json!(completion_time.map(|t| t.utc_iso())),
         );
         m.insert("points_deducted".into(), f(ss.points_deducted));
         m.insert("sub_assignment_tag".into(), json!(sa.sub_assignment_tag));

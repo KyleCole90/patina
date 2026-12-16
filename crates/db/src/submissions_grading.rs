@@ -5,6 +5,7 @@
 //! Designed to be reusable across `submissions_api#update`, `submissions#update` (web
 //! comment auto-post), and `gradebook#update_submission`.
 
+use crate::civil_date::WideTime;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 
@@ -846,7 +847,7 @@ pub struct SubmissionFullRow {
     pub attachment_id: Option<i64>,
     pub grade: Option<String>,
     pub score: Option<f64>,
-    pub submitted_at: Option<NaiveDateTime>,
+    pub submitted_at: Option<WideTime>,
     pub assignment_id: i64,
     pub user_id: i64,
     pub submission_type: Option<String>,
@@ -859,7 +860,7 @@ pub struct SubmissionFullRow {
     pub grade_matches_current_submission: Option<bool>,
     pub published_score: Option<f64>,
     pub published_grade: Option<String>,
-    pub graded_at: Option<NaiveDateTime>,
+    pub graded_at: Option<WideTime>,
     pub student_entered_score: Option<f64>,
     pub grader_id: Option<i64>,
     pub media_comment_id: Option<String>,
@@ -880,7 +881,7 @@ pub struct SubmissionFullRow {
     pub anonymous_id: Option<String>,
     pub last_comment_at: Option<NaiveDateTime>,
     pub extra_attempts: Option<i32>,
-    pub posted_at: Option<NaiveDateTime>,
+    pub posted_at: Option<WideTime>,
     pub cached_quiz_lti: bool,
     pub cached_tardiness: Option<String>,
     pub course_id: i64,
@@ -1059,27 +1060,24 @@ impl SubmissionFullRow {
         self.score.map(|s| s + self.points_deducted.unwrap_or(0.0))
     }
 
-    pub fn seconds_late(&self, now: NaiveDateTime, checkpoint_completion_time: Option<NaiveDateTime>) -> i64 {
+    pub fn seconds_late(&self, now: NaiveDateTime, checkpoint_completion_time: Option<WideTime>) -> i64 {
         if self.late_policy_status.as_deref() == Some("late") {
             return self.seconds_late_override.unwrap_or(0);
         }
         let Some(due) = self.cached_due_date else {
             return 0;
         };
-        let mut t = self.submitted_at.unwrap_or(now);
+        let mut t = self.submitted_at.unwrap_or_else(|| now.into()).unix_nanos();
         if self.submission_type.as_deref() == Some("online_quiz") || self.cached_quiz_lti {
-            t -= chrono::Duration::seconds(60);
+            t -= 60_000_000_000;
         }
         if let Some(ct) = checkpoint_completion_time {
-            t = ct;
+            t = ct.unix_nanos();
         }
-        if t <= due {
-            return 0;
-        }
-        (t - due).num_seconds()
+        ((t - WideTime::from(due).unix_nanos()).max(0) / 1_000_000_000) as i64
     }
 
-    pub fn late(&self, now: NaiveDateTime, checkpoint_completion_time: Option<NaiveDateTime>) -> bool {
+    pub fn late(&self, now: NaiveDateTime, checkpoint_completion_time: Option<WideTime>) -> bool {
         if self.excused_bool() || self.custom_grade_status_id.is_some() {
             return false;
         }
@@ -1093,7 +1091,7 @@ impl SubmissionFullRow {
         &self,
         asg: &GradingAssignmentRow,
         now: NaiveDateTime,
-        checkpoint_completion_time: Option<NaiveDateTime>,
+        checkpoint_completion_time: Option<WideTime>,
     ) -> bool {
         if self.excused_bool() || self.custom_grade_status_id.is_some() {
             return false;
@@ -1207,6 +1205,16 @@ impl SubmissionFullRow {
             }),
             None => Yaml::Nil,
         };
+        let wide_time = |v: Option<WideTime>| match v {
+            Some(t) => {
+                let mut value = opt_time(Some(t.representative));
+                if let Yaml::Time(ref mut utc) = value {
+                    utc.year = t.year as i32;
+                }
+                value
+            }
+            None => Yaml::Nil,
+        };
         let turnitin_val = self
             .turnitin_data
             .as_deref()
@@ -1221,7 +1229,7 @@ impl SubmissionFullRow {
             (Yaml::Str("attachment_id".into()), opt_i64(self.attachment_id)),
             (Yaml::Str("grade".into()), opt_str(&self.grade)),
             (Yaml::Str("score".into()), opt_f64(self.score)),
-            (Yaml::Str("submitted_at".into()), opt_time(self.submitted_at)),
+            (Yaml::Str("submitted_at".into()), wide_time(self.submitted_at)),
             (Yaml::Str("assignment_id".into()), Yaml::Int(self.assignment_id)),
             (Yaml::Str("user_id".into()), Yaml::Int(self.user_id)),
             (Yaml::Str("submission_type".into()), opt_str(&self.submission_type)),
@@ -1237,7 +1245,7 @@ impl SubmissionFullRow {
             ),
             (Yaml::Str("published_score".into()), opt_f64(self.published_score)),
             (Yaml::Str("published_grade".into()), opt_str(&self.published_grade)),
-            (Yaml::Str("graded_at".into()), opt_time(self.graded_at)),
+            (Yaml::Str("graded_at".into()), wide_time(self.graded_at)),
             (Yaml::Str("student_entered_score".into()), opt_f64(self.student_entered_score)),
             (Yaml::Str("grader_id".into()), opt_i64(self.grader_id)),
             (Yaml::Str("media_comment_id".into()), opt_str(&self.media_comment_id)),
@@ -1261,7 +1269,7 @@ impl SubmissionFullRow {
             (Yaml::Str("anonymous_id".into()), opt_str(&self.anonymous_id)),
             (Yaml::Str("last_comment_at".into()), opt_time(self.last_comment_at)),
             (Yaml::Str("extra_attempts".into()), opt_i32(self.extra_attempts)),
-            (Yaml::Str("posted_at".into()), opt_time(self.posted_at)),
+            (Yaml::Str("posted_at".into()), wide_time(self.posted_at)),
             (Yaml::Str("cached_quiz_lti".into()), Yaml::Bool(self.cached_quiz_lti)),
             (Yaml::Str("cached_tardiness".into()), opt_str(&self.cached_tardiness)),
             (Yaml::Str("course_id".into()), Yaml::Int(self.course_id)),
@@ -1961,7 +1969,7 @@ pub async fn aggregate_checkpoint_submissions(
         "UPDATE public.submissions SET
             excused = $2,
             grade = $3,
-            graded_at = $4,
+            graded_at = $4::text::timestamp,
             graded_anonymously = $5,
             grader_id = $6,
             grade_matches_current_submission = $7,
@@ -1969,10 +1977,10 @@ pub async fn aggregate_checkpoint_submissions(
             late_policy_status = $9,
             published_grade = $10,
             published_score = $11,
-            posted_at = $12,
+            posted_at = $12::text::timestamp,
             score = $13,
             submission_type = $14,
-            submitted_at = $15,
+            submitted_at = $15::text::timestamp,
             updated_at = $16,
             workflow_state = $17
          WHERE id = $1",
@@ -1980,7 +1988,7 @@ pub async fn aggregate_checkpoint_submissions(
     .bind(parent_sub.id)
     .bind(agg_excused)
     .bind(&agg_grade)
-    .bind(agg_graded_at)
+    .bind(agg_graded_at.map(WideTime::pg_literal))
     .bind(agg_graded_anon)
     .bind(agg_grader_id)
     .bind(agg_gmcs)
@@ -1988,10 +1996,10 @@ pub async fn aggregate_checkpoint_submissions(
     .bind(&agg_lps)
     .bind(&agg_pub_grade)
     .bind(agg_pub_score)
-    .bind(agg_posted_at)
+    .bind(agg_posted_at.map(WideTime::pg_literal))
     .bind(agg_score)
     .bind(&agg_sub_type)
-    .bind(agg_submitted_at)
+    .bind(agg_submitted_at.map(WideTime::pg_literal))
     .bind(agg_updated_at.unwrap_or(now))
     .bind(&agg_wf)
     .execute(pool)
@@ -2181,7 +2189,7 @@ async fn save_submission_with_callbacks(
                                 sub.workflow_state = "graded".to_string();
                             }
                             if !opts.post_manually && sub.posted_at.is_none() {
-                                sub.posted_at = Some(now);
+                                sub.posted_at = Some(now.into());
                             }
                         }
                     }
@@ -2245,7 +2253,7 @@ async fn save_submission_with_callbacks(
     // 4. before_save :infer_values
     sub.course_id = asg.context_id;
     if sub.has_submission() && sub.submitted_at.is_none() {
-        sub.submitted_at = Some(now);
+        sub.submitted_at = Some(now.into());
     }
     // inferred_workflow_state
     if !(sub.workflow_state == "pending_review" && sub.cached_quiz_lti) {
@@ -2277,7 +2285,7 @@ async fn save_submission_with_callbacks(
     if (sub.workflow_state != before.workflow_state && sub.workflow_state == "graded")
         || sub.late_policy_status != before.late_policy_status
     {
-        sub.graded_at = Some(now);
+        sub.graded_at = Some(now.into());
     }
     if sub.submitted_at.is_some() {
         let mut att = sub.attempt.unwrap_or(0);
@@ -2397,7 +2405,7 @@ async fn save_submission_with_callbacks(
                 url = $3,
                 grade = $4,
                 score = $5,
-                submitted_at = $6,
+                submitted_at = $6::text::timestamp,
                 submission_type = $7,
                 workflow_state = $8,
                 updated_at = $9,
@@ -2405,7 +2413,7 @@ async fn save_submission_with_callbacks(
                 grade_matches_current_submission = $11,
                 published_score = $12,
                 published_grade = $13,
-                graded_at = $14,
+                graded_at = $14::text::timestamp,
                 grader_id = $15,
                 attempt = $16,
                 excused = $17,
@@ -2413,7 +2421,7 @@ async fn save_submission_with_callbacks(
                 late_policy_status = $19,
                 points_deducted = $20::float8::numeric(12,2),
                 seconds_late_override = $21,
-                posted_at = $22,
+                posted_at = $22::text::timestamp,
                 course_id = $23,
                 root_account_id = $24,
                 redo_request = $25,
@@ -2440,7 +2448,7 @@ async fn save_submission_with_callbacks(
         .bind(&sub.url)
         .bind(&sub.grade)
         .bind(sub.score)
-        .bind(sub.submitted_at)
+        .bind(sub.submitted_at.map(WideTime::pg_literal))
         .bind(&sub.submission_type)
         .bind(&sub.workflow_state)
         .bind(now)
@@ -2448,7 +2456,7 @@ async fn save_submission_with_callbacks(
         .bind(sub.grade_matches_current_submission)
         .bind(sub.published_score)
         .bind(&sub.published_grade)
-        .bind(sub.graded_at)
+        .bind(sub.graded_at.map(WideTime::pg_literal))
         .bind(sub.grader_id)
         .bind(sub.attempt)
         .bind(sub.excused)
@@ -2456,7 +2464,7 @@ async fn save_submission_with_callbacks(
         .bind(&sub.late_policy_status)
         .bind(sub.points_deducted)
         .bind(sub.seconds_late_override)
-        .bind(sub.posted_at)
+        .bind(sub.posted_at.map(WideTime::pg_literal))
         .bind(sub.course_id)
         .bind(sub.root_account_id)
         .bind(sub.redo_request)
@@ -2518,7 +2526,7 @@ async fn save_submission_with_callbacks(
     // version is inserted, and final-score callbacks see a graded row.
     if opts.completes_quiz {
         sub.workflow_state = "graded".to_string();
-        sub.graded_at = Some(now);
+        sub.graded_at = Some(now.into());
         sqlx::query("UPDATE public.submissions SET workflow_state = 'graded', graded_at = $2 WHERE id = $1")
             .bind(sub.id)
             .bind(now)
@@ -3012,7 +3020,7 @@ pub async fn regrade_for_assignment_change(
         leading.push("score");
     }
     sub.grade = Some(score_to_grade(sub.score.unwrap_or(0.0), sub.grade.as_deref(), asg.points_possible, grading_type, &gs));
-    sub.graded_at = Some(now);
+    sub.graded_at = Some(now.into());
     leading.extend(["grade", "graded_at"]);
     if let Some(u) = updating_user {
         sub.grader_id = Some(u);
@@ -3295,9 +3303,9 @@ async fn grade_student_full(
         let did_grade = sub.score.is_some() || sub.excused_bool();
         if did_grade {
             sub.grade_matches_current_submission = Some(true);
-            sub.graded_at = Some(now);
+            sub.graded_at = Some(now.into());
             if sub.posted_at.is_none() && !opts.post_manually {
-                sub.posted_at = Some(now);
+                sub.posted_at = Some(now.into());
             }
         }
         let excused_changed = sub.excused != before.excused;
@@ -3369,7 +3377,7 @@ async fn grade_student_full(
                         points_possible: asg.points_possible,
                         excused: sub.excused_bool(),
                         pending_review: sub.workflow_state == "pending_review",
-                        graded_at: Some(sub.graded_at.unwrap_or(now)),
+                        graded_at: Some(sub.graded_at.unwrap_or_else(|| now.into())),
                     },
                 )));
             }
@@ -3573,7 +3581,7 @@ async fn plan_grade_notifications(
         let grade_updated = before_state == "graded"
             && new_state == "graded"
             && (before_score != computed_score || before_grade != computed_grade);
-        let graded_recently = before_graded_at.is_some_and(|t| t > one_hour_ago);
+        let graded_recently = before_graded_at.is_some_and(|t| t > one_hour_ago.into());
 
         let want_graded = !autograded && (changed_state_to_graded || (grade_updated && graded_recently));
         let want_changed = !graded_recently && grade_updated;
@@ -3787,11 +3795,11 @@ pub async fn save_quiz_submission_grade(
     if f.kept_score.is_some() {
         sub.score = f.kept_score;
     }
-    sub.submitted_at = f.finished_at;
+    sub.submitted_at = f.finished_at.map(Into::into);
     sub.grade_matches_current_submission = Some(!f.pending_review || f.attempt == 1);
     let regraded = f.pending_review && f.attempt != 1;
     sub.quiz_submission_id = Some(f.quiz_submission_id);
-    sub.graded_at = Some(now);
+    sub.graded_at = Some(now.into());
     sub.grader_id = Some(f.grader_id.unwrap_or(-f.quiz_id));
     let score_str = f.qs_score.map(ruby_float_to_s).unwrap_or_default();
     sub.body = Some(format!(
@@ -5300,7 +5308,7 @@ pub async fn submit_homework(
         sub.processed = Some(false);
         sub.workflow_state = target_wf.to_string();
         sub.group_id = group_id;
-        sub.submitted_at = Some(homework_submitted_at);
+        sub.submitted_at = Some(homework_submitted_at.into());
         sub.lti_user_id = lti_ids.get(&sub.user_id).cloned();
         sub.resource_link_lookup_uuid = opts.resource_link_lookup_uuid.map(str::to_string);
         if group_id.is_some() {
@@ -6429,7 +6437,7 @@ async fn late_policy_applicator(
                         sub.workflow_state = "graded".to_string();
                     }
                     if !post_manually && sub.posted_at.is_none() {
-                        sub.posted_at = Some(now);
+                        sub.posted_at = Some(now.into());
                     }
                 }
             } else {

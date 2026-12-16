@@ -116,8 +116,8 @@ pub enum BulkKind {
 pub struct BulkFilter<'a> {
     pub account_id: i64,
     pub kind: BulkKind,
-    pub after: Option<NaiveDateTime>,
-    pub before: Option<NaiveDateTime>,
+    pub after: Option<crate::civil_date::WideTime>,
+    pub before: Option<crate::civil_date::WideTime>,
     pub pattern: Option<&'a str>,
     pub path_type: Option<&'a str>,
     pub with_invalid_paths: bool,
@@ -141,22 +141,22 @@ fn push_bulk_where<'a>(qb: &mut QueryBuilder<'a, Postgres>, f: &'a BulkFilter<'a
             qb.push(" AND cc.bounce_count > 0");
             if let Some(before) = f.before {
                 qb.push(" AND cc.last_bounce_at < ");
-                qb.push_bind(before);
+                qb.push_bind(before.pg_literal()).push("::text::timestamp");
             }
             if let Some(after) = f.after {
                 qb.push(" AND cc.last_bounce_at > ");
-                qb.push_bind(after);
+                qb.push_bind(after.pg_literal()).push("::text::timestamp");
             }
         }
         BulkKind::Unconfirmed => {
             qb.push(" AND cc.workflow_state = 'unconfirmed'");
             if let Some(before) = f.before {
                 qb.push(" AND cc.created_at < ");
-                qb.push_bind(before);
+                qb.push_bind(before.pg_literal()).push("::text::timestamp");
             }
             if let Some(after) = f.after {
                 qb.push(" AND cc.created_at > ");
-                qb.push_bind(after);
+                qb.push_bind(after.pg_literal()).push("::text::timestamp");
             }
         }
     }

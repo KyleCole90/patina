@@ -5,6 +5,7 @@
 //! `assessment_question_banks`, `assessment_questions`) and reads supporting
 //! core tables without modifying other groups' db files.
 
+use crate::civil_date::WideTime;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{NaiveDateTime, Timelike};
@@ -30,7 +31,7 @@ pub struct QuizRow {
     pub quiz_type: Option<String>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
-    pub lock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<WideTime>,
     pub unlock_at: Option<NaiveDateTime>,
     pub deleted_at: Option<NaiveDateTime>,
     pub could_be_locked: bool,
@@ -38,7 +39,7 @@ pub struct QuizRow {
     pub access_code: Option<String>,
     pub migration_id: Option<String>,
     pub unpublished_question_count: Option<i32>,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<WideTime>,
     pub question_count: Option<i32>,
     pub last_assignment_id: Option<i64>,
     pub published_at: Option<NaiveDateTime>,
@@ -1727,7 +1728,7 @@ pub async fn insert_draft_quiz(
     course_id: i64,
     root_account_id: i64,
     title: &str,
-    due_at: Option<NaiveDateTime>,
+    due_at: Option<WideTime>,
     assignment_group_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
@@ -2404,8 +2405,8 @@ pub async fn insert_api_quiz(
     cant_go_back: bool,
     access_code: Option<&str>,
     ip_filter: Option<&str>,
-    due_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<WideTime>,
+    lock_at: Option<WideTime>,
     unlock_at: Option<NaiveDateTime>,
     one_time_results: bool,
     only_visible_to_overrides: bool,
@@ -2904,8 +2905,8 @@ pub async fn update_quiz_full_fields(
     workflow_state: &str,
     published_at: Option<NaiveDateTime>,
     points_possible: Option<f64>,
-    due_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<WideTime>,
+    lock_at: Option<WideTime>,
     unlock_at: Option<NaiveDateTime>,
     time_limit: Option<i32>,
     disable_timer_autosubmission: bool,
@@ -3000,8 +3001,8 @@ pub async fn sync_quiz_linked_assignment(
     assignment_id: i64,
     title: Option<&str>,
     description: Option<&str>,
-    due_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<WideTime>,
+    lock_at: Option<WideTime>,
     unlock_at: Option<NaiveDateTime>,
     points_possible: Option<f64>,
     assignment_group_id: Option<i64>,
@@ -3047,8 +3048,8 @@ pub async fn insert_quiz_linked_assignment(
     assignment_group_id: i64,
     title: &str,
     description: Option<&str>,
-    due_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<WideTime>,
+    lock_at: Option<WideTime>,
     unlock_at: Option<NaiveDateTime>,
     points_possible: Option<f64>,
     workflow_state: &str,
@@ -3071,15 +3072,15 @@ pub async fn insert_quiz_linked_assignment_in_zone(
     assignment_group_id: i64,
     title: &str,
     description: Option<&str>,
-    due_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<WideTime>,
+    lock_at: Option<WideTime>,
     unlock_at: Option<NaiveDateTime>,
     points_possible: Option<f64>,
     workflow_state: &str,
     only_visible_to_overrides: bool,
     allowed_attempts: Option<i32>,
     now: NaiveDateTime,
-    local_due_at: Option<NaiveDateTime>,
+    local_due_at: Option<WideTime>,
 ) -> Result<i64, sqlx::Error> {
     let pos: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM public.assignments \
@@ -3121,7 +3122,7 @@ pub async fn insert_quiz_linked_assignment_in_zone(
     .fetch_one(pool)
     .await?;
     if let Some(local) = local_due_at {
-        set_assignment_all_day(pool, id, local.hour() == 23 && local.minute() == 59, Some(local.date())).await?;
+        set_assignment_all_day(pool, id, local.representative.hour() == 23 && local.representative.minute() == 59, Some(local.civil_date())).await?;
     }
     // `Quiz#build_assignment`'s save versions it (title, due date, group,
     // workflow), before the quiz's `update_assignment` syncs the rest unversioned
@@ -5299,10 +5300,10 @@ pub async fn course_active_now(pool: &PgPool, course_id: i64, now: NaiveDateTime
 pub async fn sync_due_date_smart_alert(
     pool: &PgPool,
     assignment_id: i64,
-    due_at: Option<NaiveDateTime>,
+    due_at: Option<impl Into<WideTime>>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    match due_at.filter(|d| *d >= now) {
+    match due_at.map(Into::into).filter(|d| *d >= now.into()) {
         None => {
             sqlx::query(
                 "DELETE FROM public.scheduled_smart_alerts WHERE id = (SELECT id FROM public.scheduled_smart_alerts \
@@ -5484,7 +5485,7 @@ pub async fn set_assignment_all_day(
     pool: &PgPool,
     assignment_id: i64,
     all_day: bool,
-    all_day_date: Option<chrono::NaiveDate>,
+    all_day_date: Option<crate::civil_date::CivilDate>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.assignments SET all_day = $2, all_day_date = $3 WHERE id = $1")
         .bind(assignment_id)

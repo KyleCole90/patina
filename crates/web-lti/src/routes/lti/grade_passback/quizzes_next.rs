@@ -44,8 +44,8 @@ pub(super) async fn replace(
     let now = call.now_naive();
     let parse = |s: Option<&str>| -> Result<_, Fallback> {
         Ok(match s.filter(|s| !s.trim().is_empty()) {
-            Some(t) => crate::time_parse::zone_parse(&zone, t, now)?.unwrap_or(now),
-            None => now,
+            Some(t) => crate::time_parse::zone_parse(&zone, t, now)?.unwrap_or_else(|| now.into()),
+            None => now.into(),
         })
     };
     let submitted_at = parse(req.css("submissionDetails > submittedAt").as_deref())?;

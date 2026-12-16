@@ -3,6 +3,7 @@
 //! - `GET/POST /courses/{course_id}/quizzes/new` (`quizzes#new`)
 //! - `DELETE /courses/{course_id}/quizzes/{id}` (`quizzes#destroy`)
 
+use crate::time_parse::WideTime;
 use crate::routes::auth::login_redirect;
 use axum::extract::{Path, Request, State};
 use chrono::NaiveDateTime;
@@ -240,8 +241,8 @@ async fn quizzes_index_inner(
     let mut open_quizzes = Vec::new();
     let mut survey_quizzes = Vec::new();
     // (sort key, json) for merging New Quizzes in
-    let mut assignment_keyed: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
-    let mut survey_keyed: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
+    let mut assignment_keyed: Vec<((bool, Option<WideTime>, String), Value)> = Vec::new();
+    let mut survey_keyed: Vec<((bool, Option<WideTime>, String), Value)> = Vec::new();
 
     let ser_opts = QuizJsonOpts {
         skip_date_overrides: true,
@@ -353,11 +354,11 @@ async fn quizzes_index_inner(
                 select_final_grade: ctx.can("select_final_grade"),
             };
             let key = |due: Option<NaiveDateTime>, lock: Option<NaiveDateTime>, title: Option<&str>| {
-                let d = due.or(lock);
+                let d = due.or(lock).map(WideTime::from);
                 (d.is_none(), d, title.unwrap_or("").to_lowercase())
             };
-            let mut graded: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
-            let mut surveys: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
+            let mut graded: Vec<((bool, Option<WideTime>, String), Value)> = Vec::new();
+            let mut surveys: Vec<((bool, Option<WideTime>, String), Value)> = Vec::new();
             for nq in &nqs {
                 let ovs: Vec<&QuizOverrideRow> = nq_ovs_all.iter().filter(|o| o.assignment_id == Some(nq.id)).collect();
                 if !super::common::new_quiz_visible_to_user(pool, nq, &cp, viewer, &ovs, &nq_ov_students, &student_secs).await? {
@@ -404,7 +405,7 @@ async fn quizzes_index_inner(
                 let k = key(nq.due_at, nq.lock_at, nq.title.as_deref());
                 if survey_type { surveys.push((k, v)) } else { graded.push((k, v)) }
             }
-            type Keyed = Vec<((bool, Option<NaiveDateTime>, String), Value)>;
+            type Keyed = Vec<((bool, Option<WideTime>, String), Value)>;
             let merge = |classic: Keyed, extra: Keyed| -> Vec<Value> {
                 let mut all: Vec<_> = classic.into_iter().chain(extra).collect();
                 all.sort_by(|a, b| a.0.cmp(&b.0));

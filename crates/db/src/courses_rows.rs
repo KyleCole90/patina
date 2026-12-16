@@ -4234,8 +4234,8 @@ pub struct NewCourseRow {
     pub self_enrollment: Option<bool>,
     pub self_enrollment_code: Option<String>,
     pub restrict_enrollments_to_course_dates: Option<bool>,
-    pub start_at: Option<NaiveDateTime>,
-    pub conclude_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub conclude_at: Option<crate::civil_date::WideTime>,
     pub default_view: Option<String>,
     pub syllabus_body: Option<String>,
     pub public_description: Option<String>,
@@ -4282,7 +4282,7 @@ pub async fn insert_course(
             $16, $17, $18,
             $19, $20, $21, $22,
             $23, $24, $25,
-            $26, $27, $28,
+            $26, $27::text::timestamp, $28::text::timestamp,
             $29, $30, $31, $32, $33,
             $34, $35, $36, $37,
             $38, $39, $40,
@@ -4315,8 +4315,8 @@ pub async fn insert_course(
     .bind(c.self_enrollment)
     .bind(&c.self_enrollment_code)
     .bind(c.restrict_enrollments_to_course_dates)
-    .bind(c.start_at)
-    .bind(c.conclude_at)
+    .bind(c.start_at.map(|t| t.pg_literal()))
+    .bind(c.conclude_at.map(|t| t.pg_literal()))
     .bind(&c.default_view)
     .bind(&c.syllabus_body)
     .bind(&c.public_description)
@@ -4892,7 +4892,7 @@ pub struct RosterUserEnrollment {
     pub completed_at: Option<NaiveDateTime>,
     pub associated_user_id: Option<i64>,
     pub limit_privileges_to_course_section: bool,
-    pub last_attended_at: Option<NaiveDateTime>,
+    pub last_attended_at: Option<crate::civil_date::WideTime>,
     pub sis_batch_id: Option<i64>,
     pub temporary_enrollment_source_user_id: Option<i64>,
     pub associated_short_name: Option<String>,

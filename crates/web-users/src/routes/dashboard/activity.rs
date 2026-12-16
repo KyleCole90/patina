@@ -985,7 +985,7 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
     let base = format!("{}/api/v1/users/{target_id}/history", call.origin);
     let (pvs, link) = if canvas_db::audit_rows::page_views_pv4(pool).await? {
         let result = crate::routes::page_views::pv4::fetch(
-            &call, target_id, None, Some(oldest), None, per_page, call.params.get("page"),
+            &call, target_id, None, Some(oldest.into()), None, per_page, call.params.get("page"),
         ).await?;
         let batch = match result {
             Ok(batch) => batch,

@@ -20,17 +20,12 @@ use crate::routes::calendar::tz::CalTz;
 pub enum Invalid {
     /// `ArgumentError` from `Date._parse` or `Time.new`, with its message.
     Raised(String),
-    /// A year chrono can't hold; Rails would build the time.
-    Unmodeled,
 }
 
 impl From<Invalid> for crate::api::Fallback {
     /// Rails raises the ArgumentError: its 500 and `ErrorReport`.
     fn from(e: Invalid) -> Self {
-        match e {
-            Invalid::Raised(_) => crate::api::Fallback::after_write(e),
-            Invalid::Unmodeled => crate::api::Fallback("time outside chrono's range"),
-        }
+        crate::api::Fallback::after_write(e)
     }
 }
 
@@ -218,13 +213,9 @@ pub fn profile_zone_name(user: Option<&str>, root: Option<&str>) -> String {
         .unwrap_or_else(|| "UTC".into())
 }
 
-/// `Time.zone.parse(str)` with `Time.zone.now` at `now_utc`.
-pub fn zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
-    let parts = date_parse(s)?;
-    if parts.is_empty() {
-        return Ok(None);
-    }
-    parts_to_time(zone, &parts, now_utc).map(Some)
+/// Adapter for attributes stored in chrono-backed rows.
+pub fn chrono_zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
+    Ok(zone_parse(zone, s, now_utc)?.and_then(WideTime::naive))
 }
 
 pub use canvas_db::civil_date::WideTime;
@@ -239,26 +230,30 @@ pub fn wide_oj_time(zone: &CalTz, time: WideTime) -> String {
     format!("{}{:04}{suffix}", if year < 0 { "-" } else { "" }, year.unsigned_abs())
 }
 
-pub fn wide_zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<WideTime>, Invalid> {
-    let mut parts = date_parse(s)?;
+pub fn yaml_year(instant: WideTime, clock: NaiveDateTime) -> Result<i32, crate::api::Fallback> {
+    instant.with_clock(clock).year.try_into()
+        .map_err(|_| crate::api::Fallback::raised("RangeError", "year out of range".into()))
+}
+
+pub fn yaml_time(instant: WideTime, clock: NaiveDateTime) -> Result<canvas_core::yaml::Time, crate::api::Fallback> {
+    let mut value = canvas_jobs::ruby::naive_utc_to_yaml_time(clock);
+    value.year = yaml_year(instant, clock)?;
+    Ok(value)
+}
+
+/// `Time.zone.parse(str)` with `Time.zone.now` at `now_utc`.
+pub fn zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<WideTime>, Invalid> {
+    let parts = date_parse(s)?;
     if parts.is_empty() {
         return Ok(None);
     }
-    let Some(year) = parts.year.filter(|&y| y <= i64::from(NaiveDate::MIN.year()) || y >= i64::from(NaiveDate::MAX.year())) else {
-        return parts_to_time(zone, &parts, now_utc).map(|t| Some(t.into()));
-    };
-    // Preserve the first TZif offset in the distant past and the POSIX
-    // rules after the final recorded transition in the distant future.
-    let cycle = (if year < 0 { -2400 } else { 2400 }) + year.rem_euclid(400);
-    parts.year = Some(cycle);
-    let representative = parts_to_time(zone, &parts, now_utc)?;
-    Ok(Some(WideTime { year: year.saturating_add(i64::from(representative.year()) - cycle), representative }))
+    parts_to_time(zone, &parts, now_utc).map(Some)
 }
 
 /// ActiveSupport's `String#to_time` (`:local`, the process zone being
 /// UTC): nil when `Date._parse` finds no date or time field; a missing day
 /// is today's, unlike `Time.zone.parse`.
-pub fn string_to_time(s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
+pub fn string_to_time(s: &str, now_utc: NaiveDateTime) -> Result<Option<WideTime>, Invalid> {
     let mut p = date_parse(s)?;
     let used = [p.year, p.mon, p.mday, p.hour, p.min, p.sec].iter().any(Option::is_some)
         || p.sec_fraction.is_some()
@@ -270,25 +265,17 @@ pub fn string_to_time(s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDat
     parts_to_time(&CalTz::utc(), &p, now_utc).map(Some)
 }
 
-/// `CanvasTime.try_parse(s)`: `Time.zone.parse` with any error as nil.
-pub fn try_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
-    match zone_parse(zone, s, now_utc) {
-        Err(Invalid::Raised(_)) => Ok(None),
-        r => r,
-    }
-}
-
 /// `CanvasTime.try_parse(params[name])` in the request's `Time.zone`; a
 /// missing param is nil.
-pub async fn param_try_parse(ctx: &crate::ctx::Ctx, raw: Option<&str>) -> Result<Option<NaiveDateTime>, crate::api::Fallback> {
+pub async fn param_try_parse(ctx: &crate::ctx::Ctx, raw: Option<&str>) -> Result<Option<WideTime>, crate::api::Fallback> {
     let Some(s) = raw else { return Ok(None) };
-    Ok(try_parse(&request_zone(ctx).await?, s, ctx.clock.now_naive())?)
+    Ok(zone_parse(&request_zone(ctx).await?, s, ctx.clock.now_naive()).ok().flatten())
 }
 
 /// A time-zone-aware datetime attribute assigned a string: `Time.zone.parse`,
 /// nil on ArgumentError, truncated to the column's microseconds.
 pub fn ar_cast(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Option<NaiveDateTime> {
-    let t = zone_parse(zone, s, now_utc).ok()??;
+    let t = chrono_zone_parse(zone, s, now_utc).ok()??;
     let micros = t.nanosecond() / 1000 * 1000;
     t.with_nanosecond(micros)
 }
@@ -296,7 +283,11 @@ pub fn ar_cast(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Option<NaiveDat
 /// `ActiveRecord::Type::DateTime` casting a string outside an attribute (a
 /// `where` value): `Date._parse`'s fields read as UTC, no `Time.zone` and no
 /// defaults from now; nil without a year or when `Time.utc` raises.
-pub fn db_cast(s: &str) -> Result<Option<NaiveDateTime>, Invalid> {
+pub fn chrono_db_cast(s: &str) -> Result<Option<NaiveDateTime>, Invalid> {
+    Ok(db_cast(s)?.and_then(WideTime::naive))
+}
+
+pub fn db_cast(s: &str) -> Result<Option<WideTime>, Invalid> {
     if s.is_empty() {
         return Ok(None);
     }
@@ -318,14 +309,13 @@ pub fn db_cast(s: &str) -> Result<Option<NaiveDateTime>, Invalid> {
     ) {
         Ok(t) => t,
         Err(Invalid::Raised(_)) => return Ok(None),
-        Err(e) => return Err(e),
     };
     Ok(Some(match p.offset {
         None => wall,
         Some(off) => {
             let whole = off.num.div_euclid(off.den);
             let rem_nanos = (off.num.rem_euclid(off.den) as i128 * 1_000_000_000 / off.den as i128) as i64;
-            wall - Duration::seconds(whole) - Duration::nanoseconds(rem_nanos)
+            wall.with_clock(wall.representative - Duration::seconds(whole) - Duration::nanoseconds(rem_nanos))
         }
     }))
 }
@@ -341,7 +331,6 @@ pub fn civil_date(s: &str) -> Result<Option<CivilDate>, Invalid> {
     let p = match date_parse(s) {
         Ok(p) => p,
         Err(Invalid::Raised(_)) => return Ok(None),
-        Err(e) => return Err(e),
     };
     let (Some(y), Some(m), Some(d)) = (p.year, p.mon, p.mday) else { return Ok(None) };
     let (Ok(year), Ok(month), Ok(day)) = (y.try_into(), m.try_into(), d.try_into()) else {
@@ -352,7 +341,7 @@ pub fn civil_date(s: &str) -> Result<Option<CivilDate>, Invalid> {
 
 /// `ActiveSupport::TimeZone#parts_to_time` (without `:seconds`, which only
 /// `strptime` produces).
-pub fn parts_to_time(zone: &CalTz, p: &Parts, now_utc: NaiveDateTime) -> Result<NaiveDateTime, Invalid> {
+pub fn parts_to_time(zone: &CalTz, p: &Parts, now_utc: NaiveDateTime) -> Result<WideTime, Invalid> {
     let now = zone.utc_to_local(now_utc);
     let year = p.year.unwrap_or(now.year() as i64);
     let mon = p.mon.unwrap_or(now.month() as i64);
@@ -367,9 +356,9 @@ pub fn parts_to_time(zone: &CalTz, p: &Parts, now_utc: NaiveDateTime) -> Result<
             }
             let whole = off.num.div_euclid(off.den);
             let rem_nanos = (off.num.rem_euclid(off.den) as i128 * 1_000_000_000 / off.den as i128) as i64;
-            Ok(wall - Duration::seconds(whole) - Duration::nanoseconds(rem_nanos))
+            Ok(wall.with_clock(wall.representative - Duration::seconds(whole) - Duration::nanoseconds(rem_nanos)))
         }
-        None => Ok(local_to_utc(zone, wall)),
+        None => Ok(wall.with_clock(local_to_utc(zone, wall.representative))),
     }
 }
 
@@ -415,7 +404,7 @@ fn fraction_nanos(digits: &str) -> i64 {
 
 /// `Time.new(year, mon, mday, hour, min, sec)`: `obj2ubits`, the month-day
 /// normalization and `validate_vtm`, then a leap second or hour 24 rolls over.
-pub fn time_new(year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64, nanos: i64) -> Result<NaiveDateTime, Invalid> {
+pub fn time_new(year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64, nanos: i64) -> Result<WideTime, Invalid> {
     let ubits = |v: i64, bits: u32| if v < 0 || v > (1 << bits) - 1 { Err(raised("argument out of range")) } else { Ok(v) };
     let (mut mon, mut mday) = (ubits(mon, 4)?, ubits(mday, 5)?);
     let (hour, min, sec) = (ubits(hour, 5)?, ubits(min, 6)?, ubits(sec, 6)?);
@@ -445,10 +434,11 @@ pub fn time_new(year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64, n
     if let Some((_, field)) = checks.iter().find(|(ok, _)| !ok) {
         return Err(raised(&format!("{field} out of range")));
     }
-    let year = i32::try_from(year).map_err(|_| Invalid::Unmodeled)?;
-    let date = NaiveDate::from_ymd_opt(year, mon as u32, mday as u32).ok_or(Invalid::Unmodeled)?;
-    let base = date.and_hms_opt(0, 0, 0).ok_or(Invalid::Unmodeled)?;
-    Ok(base + Duration::seconds(hour * 3600 + min * 60 + sec) + Duration::nanoseconds(nanos))
+    let base = NaiveDate::from_ymd_opt(WideTime::clock_year(year), mon as u32, mday as u32)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .ok_or_else(|| raised("mday out of range"))?;
+    let adjusted = base + Duration::seconds(hour * 3600 + min * 60 + sec) + Duration::nanoseconds(nanos);
+    Ok(WideTime { year, representative: base }.with_clock(adjusted))
 }
 
 macro_rules! re {
@@ -1393,7 +1383,7 @@ mod tests {
     fn extended_year_offsets_roll_across_new_year() {
         let now = NaiveDateTime::default();
         for (s, year) in [("294276-01-01T01:00:00+02:00", 294275), ("-262144-01-01T01:00:00+02:00", -262145)] {
-            let t = wide_zone_parse(&CalTz::utc(), s, now).unwrap().unwrap();
+            let t = zone_parse(&CalTz::utc(), s, now).unwrap().unwrap();
             assert_eq!(t.year, year);
             assert_eq!(t.representative.format("%m-%d %H:%M").to_string(), "12-31 23:00");
         }
@@ -1422,9 +1412,8 @@ mod tests {
             let zone = CalTz::resolve(Some(case["zone"].as_str().unwrap())).unwrap();
             let got = match zone_parse(&zone, input, now) {
                 Err(Invalid::Raised(_)) => "ArgumentError".to_string(),
-                Err(Invalid::Unmodeled) => "unmodeled".to_string(),
                 Ok(None) => "nil".to_string(),
-                Ok(Some(t)) => t.format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string(),
+                Ok(Some(t)) => t.representative.format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string(),
             };
             let want = case["result"].as_str().unwrap();
             if got != want {
