@@ -1575,6 +1575,30 @@ async fn max_submission_version_number(pool: &PgPool, sub_id: i64) -> Result<i32
     .await
 }
 
+/// Auditors::GradeChange.bulk_record_submission_events uses insert_all
+/// on the parent table. Its request ID is the current delayed job ID.
+pub async fn record_bulk_grade_changes(
+    pool: &PgPool, ids: &[i64], request: &str, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut events = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let sub = load_submission_by_id(pool, id).await?.ok_or(sqlx::Error::RowNotFound)?;
+        let asg = load_grading_assignment(pool, sub.assignment_id).await?.ok_or(sqlx::Error::RowNotFound)?;
+        let course = load_grading_course(pool, asg.context_id).await?.ok_or(sqlx::Error::RowNotFound)?;
+        let version = max_submission_version_number(pool, id).await?;
+        let previous = previous_version_grade_snapshot(pool, id, version).await?;
+        events.push((course, asg, sub, version, previous));
+    }
+    let mut tx = pool.begin().await?;
+    for (course, asg, sub, version, (grade, score, excused)) in events {
+        write_grade_change_audit(
+            &mut tx, "auditor_grade_change_records", &course, &asg, &sub, version, grade.as_deref(),
+            score, excused, asg.points_possible, request, now,
+        ).await?;
+    }
+    tx.commit().await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_grade_change_audit(
     pool: &PgPool,
@@ -1591,6 +1615,28 @@ async fn insert_grade_change_audit(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let table = auditors::ensure_grade_change_partition(&mut tx, now).await?;
+    write_grade_change_audit(
+        &mut tx, &table, course, asg, sub, version_number, grade_before, score_before,
+        excused_before, points_possible_before, request_id, now,
+    ).await?;
+    tx.commit().await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_grade_change_audit(
+    conn: &mut sqlx::PgConnection,
+    table: &str,
+    course: &GradingCourseRow,
+    asg: &GradingAssignmentRow,
+    sub: &SubmissionFullRow,
+    version_number: i32,
+    grade_before: Option<&str>,
+    score_before: Option<f64>,
+    excused_before: bool,
+    points_possible_before: Option<f64>,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let uuid = generate_uuid_v4();
     let autograded = sub.grader_id.is_some_and(|g| g < 0);
     let grader_id = if autograded { None } else { sub.grader_id };
@@ -1633,9 +1679,9 @@ async fn insert_grade_change_audit(
     .bind(created_at)
     .bind(sub.grading_period_id)
     .bind(points_possible_before)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await
+    Ok(())
 }
 
 async fn insert_anonymous_or_moderation_event(
@@ -4445,29 +4491,7 @@ async fn post_submissions_with(
         .await?;
     }
 
-    // `course.recompute_student_scores(user_ids)`
-    let visible_uids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments
-         WHERE course_id = $1 AND user_id = ANY($2)
-           AND workflow_state NOT IN ('rejected', 'completed', 'deleted')
-           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')",
-    )
-    .bind(course_id)
-    .bind(&user_ids)
-    .fetch_all(pool)
-    .await?;
-    if !visible_uids.is_empty() {
-        grade_calculator::recompute_final_score(
-            pool,
-            &visible_uids,
-            course_id,
-            now,
-            recompute,
-        )
-        .await?;
-    }
-
-    update_muted_status(pool, assignment_id, course_id, now).await?;
+    recompute_posted_scores(pool, assignment_id, course_id, &user_ids, recompute, now).await?;
     // `delay_if_production.recalculate_module_progressions(submission_ids)`
     // (nil ids find no submissions)
     if let Some(ids) = submission_ids {
@@ -4488,23 +4512,90 @@ async fn post_submissions_with(
         .execute(pool)
         .await?;
 
-        for uid in &user_ids {
-            let unread = sdb::compute_unread_submission_count(pool, course_id, *uid).await?;
-            sqlx::query(
-                "UPDATE public.content_participation_counts
-                 SET unread_count = $3, updated_at = $4
-                 WHERE context_type = 'Course' AND context_id = $1
-                   AND user_id = $2 AND content_type = 'Submission'",
-            )
-            .bind(course_id)
-            .bind(uid)
-            .bind(unread.max(0))
-            .bind(now)
-            .execute(pool)
-            .await?;
-        }
+        refresh_submission_counts(pool, course_id, &user_ids, now).await?;
     }
 
+    Ok(())
+}
+
+/// Hide the visible subset selected by a Progress::Work job.
+#[allow(clippy::too_many_arguments)]
+pub async fn hide_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    ids: &[i64],
+    users: &[i64],
+    skip_timestamp: bool,
+    skip_refresh: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if !skip_timestamp {
+        sqlx::query(
+            "UPDATE public.submissions SET posted_at = NULL, posted_comments_at = NULL, updated_at = $2
+             WHERE id = ANY($1) AND assignment_id = $3 AND workflow_state <> 'deleted'",
+        )
+        .bind(ids)
+        .bind(now)
+        .bind(assignment_id)
+        .execute(pool)
+        .await?;
+    }
+    if !skip_refresh {
+        refresh_submission_counts(pool, course_id, users, now).await?;
+    }
+    crate::assignments_store::hide_submission_stream_items(pool, course_id, ids, users, now).await?;
+    recompute_posted_scores(pool, assignment_id, course_id, users, RecomputeOptions::default(), now).await
+}
+
+pub async fn refresh_submission_counts(
+    pool: &PgPool, course_id: i64, user_ids: &[i64], now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    for uid in user_ids {
+        let unread = sdb::compute_unread_submission_count(pool, course_id, *uid).await?;
+        sqlx::query(
+            "UPDATE public.content_participation_counts
+             SET unread_count = $3, updated_at = $4
+             WHERE context_type = 'Course' AND context_id = $1
+               AND user_id = $2 AND content_type = 'Submission'",
+        )
+        .bind(course_id)
+        .bind(uid)
+        .bind(unread.max(0))
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn recompute_posted_scores(
+    pool: &PgPool, assignment_id: i64, course_id: i64, user_ids: &[i64],
+    recompute: RecomputeOptions, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    // `course.recompute_student_scores(user_ids)`
+    let visible_uids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = ANY($2)
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted')
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    if !visible_uids.is_empty() {
+        grade_calculator::recompute_final_score(
+            pool,
+            &visible_uids,
+            course_id,
+            now,
+            recompute,
+        )
+        .await?;
+    }
+
+    update_muted_status(pool, assignment_id, course_id, now).await?;
     Ok(())
 }
 
@@ -6302,6 +6393,17 @@ pub async fn late_policy_applicator_for_course(
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     late_policy_applicator(pool, course_id, assignment_ids, true, None, now).await
+}
+
+/// A delayed LatePolicyApplicator already carries the assignment list.
+/// The course publication guard belongs to for_course, outside process.
+pub async fn process_late_policy(
+    pool: &PgPool, course_id: i64, ids: &[i64], now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    late_policy_applicator(pool, course_id, ids, false, None, now).await
 }
 
 /// `LatePolicyApplicator.for_assignment(assignment)` (inline execution): a

@@ -5655,7 +5655,7 @@ pub async fn recompute_slm_for_users_with_grades(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn recompute_slm(
+pub(crate) async fn recompute_slm(
     pool: &PgPool,
     course_id: i64,
     root_account_id: i64,

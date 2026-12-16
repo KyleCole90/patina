@@ -39,6 +39,18 @@ impl From<sqlx::Error> for SlmError {
 }
 
 pub async fn recompute(pool: &PgPool, run: &SlmRun<'_>, now: NaiveDateTime) -> Result<(), SlmError> {
+    recompute_for_students(pool, run, &[], now).await
+}
+
+/// A delayed lifecycle job can target specific students. An empty list
+/// means the entire course, including moderation and due-date audits.
+pub async fn recompute_for_students(
+    pool: &PgPool,
+    run: &SlmRun<'_>,
+    users: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), SlmError> {
+    let only_users = (!users.is_empty()).then_some(users);
     let ids = run.assignment_ids;
     if ids.is_empty() {
         return Ok(());
@@ -64,10 +76,12 @@ pub async fn recompute(pool: &PgPool, run: &SlmRun<'_>, now: NaiveDateTime) -> R
         let students: Vec<i64> = sqlx::query_scalar(
             "SELECT user_id FROM public.enrollments \
              WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+             AND ($2::bigint[] IS NULL OR user_id = ANY($2)) \
              GROUP BY user_id \
              HAVING COUNT(NULLIF(workflow_state NOT IN ('rejected', 'deleted'), FALSE)) > 0",
         )
         .bind(run.course_id)
+        .bind(only_users)
         .fetch_all(pool)
         .await?;
         if !students.is_empty() {
@@ -115,7 +129,7 @@ pub async fn recompute(pool: &PgPool, run: &SlmRun<'_>, now: NaiveDateTime) -> R
         .collect()
     };
 
-    // `create_moderation_selections_for_assignment(assignment, student_due_dates.keys, [])`
+    // `create_moderation_selections_for_assignment(assignment, student_due_dates.keys, @user_ids)`
     for (aid, students) in &edd_students {
         if !moderated.contains(aid) {
             continue;
@@ -137,7 +151,10 @@ pub async fn recompute(pool: &PgPool, run: &SlmRun<'_>, now: NaiveDateTime) -> R
             .execute(pool)
             .await?;
         }
-        let extra: Vec<i64> = existing.into_iter().filter(|s| !students.contains(s)).collect();
+        let extra: Vec<i64> = existing
+            .into_iter()
+            .filter(|s| !students.contains(s) && only_users.is_none_or(|ids| ids.contains(s)))
+            .collect();
         if !extra.is_empty() {
             sqlx::query("DELETE FROM public.moderated_grading_selections WHERE assignment_id = $1 AND student_id = ANY($2)")
                 .bind(aid)
@@ -147,11 +164,12 @@ pub async fn recompute(pool: &PgPool, run: &SlmRun<'_>, now: NaiveDateTime) -> R
         }
     }
 
-    crate::modules_rows::recompute_slm_with_checkpoints(
+    crate::modules_rows::recompute_slm(
         pool,
         run.course_id,
         run.root_account_id,
         ids,
+        only_users,
         run.update_grades,
         run.deprioritize_nonactive,
         run.checkpoints,
