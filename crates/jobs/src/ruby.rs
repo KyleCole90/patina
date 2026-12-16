@@ -543,6 +543,17 @@ pub async fn enqueue(
     opts: &RubyOptions,
     now: NaiveDateTime,
 ) -> Result<Enqueued, EnqueueError> {
+    enqueue_at(conn, job, opts, opts.run_at.unwrap_or(now).into(), now).await
+}
+
+/// Schedule an explicit run time over the full PostgreSQL timestamp range.
+pub async fn enqueue_at(
+    conn: &mut PgConnection,
+    job: &RubyJob,
+    opts: &RubyOptions,
+    run_at: canvas_db::civil_date::WideTime,
+    now: NaiveDateTime,
+) -> Result<Enqueued, EnqueueError> {
     if opts.queue.is_empty() {
         return Err(EnqueueError::Invalid("queue name can't be blank"));
     }
@@ -550,7 +561,7 @@ pub async fn enqueue(
         return Err(EnqueueError::Invalid("on_conflict can only be provided with singleton"));
     }
     let stranded = opts.strand != Strand::None;
-    if stranded && opts.run_at.is_some_and(|t| t > now + STRANDED_RUN_AT_GRACE) {
+    if stranded && run_at > (now + STRANDED_RUN_AT_GRACE).into() {
         return Err(EnqueueError::Invalid("Do not use run_at with strand"));
     }
 
@@ -594,7 +605,7 @@ pub async fn enqueue(
     v.push_bind(opts.priority)
         .push_bind(handler)
         .push_bind(&opts.queue)
-        .push_bind(opts.run_at.unwrap_or(now))
+        .push_bind(run_at)
         .push_bind(now)
         .push_bind(now)
         .push_bind(tag)

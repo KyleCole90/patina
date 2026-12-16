@@ -335,9 +335,11 @@ fn attachment_context(table: &str) -> Option<&'static str> {
 }
 
 /// A Ruby `Time` for a UTC timestamp.
-pub fn yaml_time(t: NaiveDateTime) -> Yaml {
+pub fn yaml_time(time: impl Into<crate::civil_date::WideTime>) -> Yaml {
+    let time = time.into();
+    let t = time.representative;
     Yaml::Time(YamlTime {
-        year: t.year(),
+        year: time.year as i32,
         month: t.month() as u8,
         day: t.day() as u8,
         hour: t.hour() as u8,
@@ -450,11 +452,7 @@ pub async fn load_row_attrs(
             }
             (_, "timestamp", Some(s)) => {
                 let dt = crate::civil_date::WideTime::from_pg_text(s).ok_or_else(|| bad("assignment version timestamp"))?;
-                let mut value = yaml_time(dt.representative);
-                if let Yaml::Time(ref mut t) = value {
-                    t.year = dt.year as i32;
-                }
-                value
+                yaml_time(dt)
             }
             (_, "date", Some(s)) => {
                 let d = crate::civil_date::CivilDate::from_pg_text(s).ok_or_else(|| bad("assignment version date"))?;

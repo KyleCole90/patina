@@ -263,13 +263,13 @@ impl WideTime {
         ((self.unix_nanos() - earlier.unix_nanos()) / 1_000_000_000) as i64
     }
 
-    pub fn utc_iso(self) -> String {
+    pub fn iso_year(self) -> String {
         let sign = if self.year < 0 { "-" } else { "" };
-        format!(
-            "{sign}{:04}-{}",
-            self.year.unsigned_abs(),
-            self.representative.format("%m-%dT%H:%M:%SZ")
-        )
+        format!("{sign}{:04}", self.year.unsigned_abs())
+    }
+
+    pub fn utc_iso(self) -> String {
+        format!("{}-{}", self.iso_year(), self.representative.format("%m-%dT%H:%M:%SZ"))
     }
 
     /// The PostgreSQL adapter uses one-based BC numbering. Bind as
