@@ -592,6 +592,49 @@ pub async fn resolved_outcome_proficiency(
     Ok(None)
 }
 
+/// `context.resolved_outcome_calculation_method`.
+pub async fn resolved_outcome_calculation_method(
+    call: &Call,
+    perm: &Perm<'_>,
+    ctx: &ContextObj,
+) -> Result<Option<db::OutcomeCalculationMethodRow>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let chain_accounts = match ctx {
+        ContextObj::Course(c) => {
+            if let Some(m) = db::find_outcome_calculation_method(pool, "Course", c.id).await? {
+                return Ok(Some(m));
+            }
+            db::account_chain_ids(pool, c.account_id).await?
+        }
+        ContextObj::Account(a) => db::account_chain_ids(pool, a.id).await?,
+        ContextObj::Global => return Ok(None),
+    };
+
+    for &aid in &chain_accounts {
+        if let Some(m) = db::find_outcome_calculation_method(pool, "Account", aid).await? {
+            return Ok(Some(m));
+        }
+    }
+
+    if let Some(&root_id) = chain_accounts.last() {
+        if perm
+            .account_feature_enabled(root_id, "account_level_mastery_scales")
+            .await?
+        {
+            let cm = canvas_db::outcomes_rubrics_writes::find_or_create_default_outcome_calculation_method(
+                pool,
+                "Account",
+                root_id,
+                root_id,
+                call.ctx.clock.now_naive(),
+            )
+            .await?;
+            return Ok(Some(cm));
+        }
+    }
+    Ok(None)
+}
+
 /// A serialized attribute was indexed by a symbol, as in data[:rubric_criterion].
 pub fn symbol_key_error(value: &Yaml) -> Result<Fallback, Fallback> {
     Ok(match value {
