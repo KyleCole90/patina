@@ -4,7 +4,8 @@
 //! `course_sections`, `enrollments`, `submissions` (missing/late), and
 //! `progresses`/`delayed_jobs` for pace publishing.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDateTime;
+use crate::civil_date::CivilDate;
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 
 /// `courses` columns the pacing routes read.
@@ -90,7 +91,7 @@ pub struct CoursePaceRow {
     pub course_section_id: Option<i64>,
     pub user_id: Option<i64>,
     pub workflow_state: String,
-    pub end_date: Option<NaiveDate>,
+    pub end_date: Option<CivilDate>,
     pub exclude_weekends: bool,
     pub hard_end_dates: bool,
     pub created_at: NaiveDateTime,
@@ -160,8 +161,8 @@ pub struct BlackoutDateRow {
     pub id: i64,
     pub context_type: String,
     pub context_id: i64,
-    pub start_date: NaiveDate,
-    pub end_date: NaiveDate,
+    pub start_date: CivilDate,
+    pub end_date: CivilDate,
     pub event_title: String,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
@@ -184,7 +185,7 @@ pub struct CalendarEventRow {
     pub updated_at: NaiveDateTime,
     pub user_id: Option<i64>,
     pub all_day: Option<bool>,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<CivilDate>,
     pub deleted_at: Option<NaiveDateTime>,
     pub cloned_item_id: Option<i64>,
     pub context_code: Option<String>,
@@ -225,8 +226,8 @@ pub struct ProgressRow {
 #[derive(Clone, Debug)]
 pub struct BlackoutDateInput {
     pub id: Option<i64>,
-    pub start_date: NaiveDate,
-    pub end_date: NaiveDate,
+    pub start_date: CivilDate,
+    pub end_date: CivilDate,
     pub event_title: String,
 }
 
@@ -237,7 +238,7 @@ pub struct PaceWriteInput {
     pub course_section_id: Option<i64>,
     pub user_id: Option<i64>,
     pub workflow_state: String,
-    pub end_date: Option<NaiveDate>,
+    pub end_date: Option<CivilDate>,
     /// `None` is nil: the NOT NULL column refuses it, as on Rails' save.
     pub exclude_weekends: Option<bool>,
     pub hard_end_dates: Option<bool>,

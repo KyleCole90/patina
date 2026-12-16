@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike, Days, NaiveDate, Weekday};
+use canvas_db::civil_date::CivilDate;
+use chrono::Weekday;
 
 use crate::api::Fallback;
 
@@ -17,7 +18,7 @@ pub struct DateConfig {
     /// Enabled days of week.
     pub work_days: [bool; 7], // indexed by Weekday::num_days_from_sunday() (0=Sun..6=Sat)
     /// Disjoint, sorted, merged inclusive blackout/holiday ranges `[start, end]`.
-    pub holidays: Vec<(NaiveDate, NaiveDate)>,
+    pub holidays: Vec<(CivilDate, CivilDate)>,
 }
 
 impl DateConfig {
@@ -26,7 +27,7 @@ impl DateConfig {
         skip_selected_days_enabled: bool,
         selected_days_to_skip: &[String],
         exclude_weekends: bool,
-        blackout_ranges: &[(NaiveDate, NaiveDate)],
+        blackout_ranges: &[(CivilDate, CivilDate)],
     ) -> Result<DateConfig, Fallback> {
         let mut work_days = [true; 7];
         if skip_selected_days_enabled {
@@ -46,16 +47,16 @@ impl DateConfig {
             work_days[0] = false; // sun
             work_days[6] = false; // sat
         }
-        let mut spans: Vec<(NaiveDate, NaiveDate)> = blackout_ranges
+        let mut spans: Vec<(CivilDate, CivilDate)> = blackout_ranges
             .iter()
             .copied()
             .filter(|&(start, end)| end >= start)
             .collect();
         spans.sort_unstable();
-        let mut holidays: Vec<(NaiveDate, NaiveDate)> = Vec::with_capacity(spans.len());
+        let mut holidays: Vec<(CivilDate, CivilDate)> = Vec::with_capacity(spans.len());
         for (start, end) in spans {
             if let Some(last) = holidays.last_mut() {
-                if last.1.checked_add_days(Days::new(1)).is_none_or(|next| start <= next) {
+                if last.1.shift(1).is_none_or(|next| start <= next) {
                     if end > last.1 {
                         last.1 = end;
                     }
@@ -71,7 +72,7 @@ impl DateConfig {
         self.work_days.iter().filter(|&&d| d).count() as i64
     }
 
-    fn holiday_containing(&self, date: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+    fn holiday_containing(&self, date: CivilDate) -> Option<(CivilDate, CivilDate)> {
         let idx = self.holidays.partition_point(|&(s, _)| s <= date);
         if idx > 0 {
             let span = self.holidays[idx - 1];
@@ -82,55 +83,55 @@ impl DateConfig {
         None
     }
 
-    fn next_holiday_start(&self, date: NaiveDate) -> Option<NaiveDate> {
+    fn next_holiday_start(&self, date: CivilDate) -> Option<CivilDate> {
         let idx = self.holidays.partition_point(|&(s, _)| s <= date);
         self.holidays.get(idx).map(|&(s, _)| s)
     }
 
-    fn prev_holiday_end(&self, date: NaiveDate) -> Option<NaiveDate> {
+    fn prev_holiday_end(&self, date: CivilDate) -> Option<CivilDate> {
         let idx = self.holidays.partition_point(|&(_, e)| e < date);
         if idx > 0 { Some(self.holidays[idx - 1].1) } else { None }
     }
 
-    pub fn is_enabled(&self, date: NaiveDate) -> bool {
+    pub fn is_enabled(&self, date: CivilDate) -> bool {
         let idx = date.weekday().num_days_from_sunday() as usize;
         self.work_days[idx] && self.holiday_containing(date).is_none()
     }
 
-    pub fn first_enabled_day(&self, mut date: NaiveDate) -> Result<NaiveDate, Fallback> {
+    pub fn first_enabled_day(&self, mut date: CivilDate) -> Result<CivilDate, Fallback> {
         if self.work_days_per_week() == 0 {
             return Err(Fallback::raised("RangeError", "no enabled weekday in work_week".to_string()));
         }
         loop {
             if let Some((_, end)) = self.holiday_containing(date) {
-                date = end.checked_add_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
+                date = end.shift(1).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
                 continue;
             }
             if self.is_enabled(date) {
                 return Ok(date);
             }
-            date = date.checked_add_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
+            date = date.shift(1).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
         }
     }
 
-    pub fn previous_enabled_day(&self, mut date: NaiveDate) -> Result<NaiveDate, Fallback> {
+    pub fn previous_enabled_day(&self, mut date: CivilDate) -> Result<CivilDate, Fallback> {
         if self.work_days_per_week() == 0 {
             return Err(Fallback::raised("RangeError", "no enabled weekday in work_week".to_string()));
         }
         loop {
             if let Some((start, _)) = self.holiday_containing(date) {
-                date = start.checked_sub_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
+                date = start.shift(-1).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
                 continue;
             }
             if self.is_enabled(date) {
                 return Ok(date);
             }
-            date = date.checked_sub_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
+            date = date.shift(-1).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
         }
     }
 
     /// `duration.business_days.after(start_date)` on a `Date` or midnight UTC `Time`.
-    pub fn add_days(&self, mut date: NaiveDate, duration: i32) -> Result<NaiveDate, Fallback> {
+    pub fn add_days(&self, mut date: CivilDate, duration: i32) -> Result<CivilDate, Fallback> {
         let per_week = self.work_days_per_week();
         if per_week == 0 {
             return Err(Fallback::raised("RangeError", "no enabled weekday in work_week".to_string()));
@@ -139,26 +140,26 @@ impl DateConfig {
             let mut days = i64::from(duration);
             loop {
                 if let Some((_, end)) = self.holiday_containing(date) {
-                    date = end.checked_add_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
+                    date = end.shift(1).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
                     continue;
                 }
                 if days <= 0 {
                     if self.is_enabled(date) {
                         return Ok(date);
                     }
-                    date = date.checked_add_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
+                    date = date.shift(1).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
                     continue;
                 }
                 // Skip whole holiday-free weeks in O(1) when many days remain
                 if days >= per_week {
                     let gap_days = match self.next_holiday_start(date) {
-                        Some(h_start) => (h_start - date).num_days(),
-                        None => (NaiveDate::MAX - date).num_days(),
+                        Some(h_start) => h_start - date,
+                        None => CivilDate::MAX - date,
                     };
                     let weeks = (days / per_week).min(gap_days / 7);
                     if weeks > 0 {
-                        let jump = u64::try_from(weeks * 7).unwrap_or(u64::MAX);
-                        date = date.checked_add_days(Days::new(jump)).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
+                        let jump = weeks * 7;
+                        date = date.shift(jump).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
                         days -= weeks * per_week;
                         continue;
                     }
@@ -166,31 +167,31 @@ impl DateConfig {
                 if self.is_enabled(date) {
                     days -= 1;
                 }
-                date = date.checked_add_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
+                date = date.shift(1).ok_or_else(|| Fallback::raised("RangeError", "date overflow".to_string()))?;
             }
         } else {
             let mut days = -i64::from(duration);
             loop {
                 if let Some((start, _)) = self.holiday_containing(date) {
-                    date = start.checked_sub_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
+                    date = start.shift(-1).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
                     continue;
                 }
                 if days <= 0 {
                     if self.is_enabled(date) {
                         return Ok(date);
                     }
-                    date = date.checked_sub_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
+                    date = date.shift(-1).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
                     continue;
                 }
                 if days >= per_week {
                     let gap_days = match self.prev_holiday_end(date) {
-                        Some(h_end) => (date - h_end).num_days() - 1,
-                        None => (date - NaiveDate::MIN).num_days(),
+                        Some(h_end) => (date - h_end) - 1,
+                        None => date - CivilDate::MIN,
                     };
                     let weeks = (days / per_week).min(gap_days.max(0) / 7);
                     if weeks > 0 {
-                        let jump = u64::try_from(weeks * 7).unwrap_or(u64::MAX);
-                        date = date.checked_sub_days(Days::new(jump)).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
+                        let jump = weeks * 7;
+                        date = date.shift(-jump).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
                         days -= weeks * per_week;
                         continue;
                     }
@@ -198,17 +199,17 @@ impl DateConfig {
                 if self.is_enabled(date) {
                     days -= 1;
                 }
-                date = date.checked_sub_days(Days::new(1)).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
+                date = date.shift(-1).ok_or_else(|| Fallback::raised("RangeError", "date underflow".to_string()))?;
             }
         }
     }
 
     /// `start_date.business_days_until(end_date, inclusive_end)`.
-    pub fn days_between(&self, start: NaiveDate, end: NaiveDate, inclusive_end: bool) -> i64 {
+    pub fn days_between(&self, start: CivilDate, end: CivilDate, inclusive_end: bool) -> i64 {
         let last = if inclusive_end {
             end
         } else {
-            match end.checked_sub_days(Days::new(1)) {
+            match end.shift(-1) {
                 Some(d) => d,
                 None => return 0,
             }
@@ -221,11 +222,11 @@ impl DateConfig {
             return 0;
         }
         // Count enabled weekdays in `[start, last]`, then subtract enabled weekdays inside holiday intersections.
-        let count_weekdays = |a: NaiveDate, b: NaiveDate| -> i64 {
+        let count_weekdays = |a: CivilDate, b: CivilDate| -> i64 {
             if b < a {
                 return 0;
             }
-            let total = (b - a).num_days() + 1;
+            let total = (b - a) + 1;
             let full_weeks = total / 7;
             let rem = total % 7;
             let mut n = full_weeks * per_week;
@@ -274,8 +275,8 @@ pub fn get_due_dates(
     cfg: &DateConfig,
     items: &[CompressItem],
     persisted: bool,
-    start_date: NaiveDate,
-) -> Result<Vec<(i64, NaiveDate)>, Fallback> {
+    start_date: CivilDate,
+) -> Result<Vec<(i64, CivilDate)>, Fallback> {
     let mut cur = if cfg.is_enabled(start_date) {
         start_date
     } else {
@@ -383,8 +384,8 @@ pub fn compress(
     cfg: &DateConfig,
     mut items: Vec<CompressItem>,
     persisted: bool,
-    start_date: NaiveDate,
-    end_date: Option<NaiveDate>,
+    start_date: CivilDate,
+    end_date: Option<CivilDate>,
 ) -> Result<Vec<CompressItem>, Fallback> {
     if items.is_empty() {
         return Ok(items);
@@ -403,7 +404,7 @@ pub fn compress(
     };
 
     let due_dates = get_due_dates(cfg, &items, persisted, start_date_of_item_group)?;
-    let due_map: HashMap<i64, NaiveDate> = due_dates.into_iter().collect();
+    let due_map: HashMap<i64, CivilDate> = due_dates.into_iter().collect();
     let last_key = items.last().expect("non-empty").key(persisted);
     let final_item_due_date = due_map[&last_key];
 
@@ -429,7 +430,7 @@ pub fn compress(
     }
 
     let new_due_dates = get_due_dates(cfg, &items, persisted, start_date_of_item_group)?;
-    let new_due_map: HashMap<i64, NaiveDate> = new_due_dates.into_iter().collect();
+    let new_due_map: HashMap<i64, CivilDate> = new_due_dates.into_iter().collect();
     let last_key = items.last().expect("non-empty").key(persisted);
     if new_due_map[&last_key] > end_date {
         let days_over = cfg.days_between(end_date, new_due_map[&last_key], false);
@@ -458,8 +459,16 @@ pub fn weekday_name(w: Weekday) -> &'static str {
 mod tests {
     use super::*;
 
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    fn d(y: i32, m: u32, day: u32) -> CivilDate {
+        CivilDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn skips_blackouts_across_the_reform_and_counts_julian_leap_days() {
+        let cfg = DateConfig::build(false, &[], false, &[(d(1582, 10, 15), d(1582, 10, 16))]).unwrap();
+        assert_eq!(cfg.add_days(d(1582, 10, 4), 1).unwrap(), d(1582, 10, 17));
+        assert_eq!(cfg.add_days(d(1500, 2, 28), 1).unwrap(), d(1500, 2, 29));
+        assert_eq!(cfg.add_days(d(262142, 12, 31), 1).unwrap(), d(262143, 1, 1));
     }
 
     #[test]

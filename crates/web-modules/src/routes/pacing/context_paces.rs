@@ -289,7 +289,7 @@ async fn pace_json(call: &Call, course: &CourseRow, pace: &PaceModel, persisted:
     o.insert("context_type".into(), json!(context_type));
     o.insert("start_date".into(), json!(oj_time(&zones.course, start)));
     o.insert("start_date_context".into(), json!(start_ctx));
-    o.insert("end_date".into(), json!(end.map(|d| oj_time(&zones.course, zones.course_midnight(d)))));
+    o.insert("end_date".into(), json!(end.map(|d| zones.midnight_json(d, true))));
     o.insert("end_date_context".into(), json!(end_ctx));
     o.insert(extra_key.into(), extra);
     Ok(Value::Object(o))

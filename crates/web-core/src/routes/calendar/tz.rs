@@ -315,9 +315,11 @@ impl PosixTz {
         let Some(ref dst) = self.dst else {
             return self.std_offset;
         };
-        let year = DateTime::<Utc>::from_timestamp(utc_secs, 0)
-            .map(|dt| dt.year())
-            .unwrap_or(2026);
+        // The Gregorian calendar and POSIX transition rules repeat every
+        // 400 years. Keep distant years inside chrono for the rule lookup.
+        const CYCLE: i64 = 146097 * 86400;
+        let utc_secs = utc_secs.rem_euclid(CYCLE);
+        let year = DateTime::<Utc>::from_timestamp(utc_secs, 0).unwrap().year();
         let start_utc = dst.start.transition_local_secs(year) - self.std_offset as i64;
         let end_utc = dst.end.transition_local_secs(year) - dst.dst_offset as i64;
         let in_dst = if start_utc < end_utc {

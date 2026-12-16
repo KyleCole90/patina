@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use canvas_db::civil_date::CivilDate;
 use canvas_db::calendar_rows::{
     AccountCalRow, AppointmentGroupContextRow, AppointmentGroupRow, AppointmentGroupSubContextRow,
     CalendarEventRow, CourseCalRow, GroupCalRow, SectionCalRow, UserCalRow,
@@ -108,14 +109,14 @@ impl EventRenderData {
 
 pub fn fmt_time(t: Option<NaiveDateTime>) -> Value {
     match t {
-        Some(dt) => Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        Some(dt) => Value::String(format!("{}T{}Z", CivilDate::from(dt.date()), dt.format("%H:%M:%S"))),
         None => Value::Null,
     }
 }
 
 pub fn fmt_date(d: Option<NaiveDate>) -> Value {
     match d {
-        Some(date) => Value::String(date.format("%Y-%m-%d").to_string()),
+        Some(date) => Value::String(CivilDate::from(date).to_string()),
         None => Value::Null,
     }
 }

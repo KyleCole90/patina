@@ -1628,7 +1628,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         // `params_for_create[:time_zone_edited] || @current_user.time_zone || "UTC"`).
         // `RRule::Rule.new(dtstart: nil)` floors `nil.to_i`: the epoch; and
         // `duration` needs both ends (`first_end_at - first_start_at if first_start_at && first_end_at`)
-        let first_start = base_start.unwrap_or_default();
+        let first_start = match call.params.get("calendar_event[start_at]") {
+            Some(s) => crate::time_parse::wide_zone_parse(&req_tz, s, now)?,
+            None => None,
+        }.unwrap_or_else(|| NaiveDateTime::default().into());
         let duration = match (base_start, base_end) {
             (Some(s), Some(e)) => e - s,
             _ => Duration::zero(),
@@ -1644,10 +1647,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     json!({ "message": msg }),
                 )));
             }
-            Err(e) => {
+            Err(RruleError::Raised(class, message)) => {
                 // `get_calendar_context` set `@context`
                 crate::after_write::note_context(ctx.context_type(), ctx.id());
-                return Err(e.into());
+                return Err(Fallback::raised(class, message));
             }
         };
         if dtstarts.is_empty() {
@@ -3200,7 +3203,7 @@ async fn update_series_event(
         events.len()
     };
     let dtstart_list: Vec<NaiveDateTime> = if let Some(ref rr_str) = param_rrule_val {
-        match validate_and_expand_rrule(rr_str, first_start_at, &user_tz.iana, update_limit, now) {
+        match validate_and_expand_rrule(rr_str, first_start_at.into(), &user_tz.iana, update_limit, now) {
             Ok(list) => list,
             Err(RruleError::BadRequest(msg)) => {
                 return Ok(call.error(ApiError::Json(
@@ -3208,7 +3211,7 @@ async fn update_series_event(
                     json!({ "message": msg }),
                 )));
             }
-            Err(e) => return Err(e.into()),
+            Err(RruleError::Raised(class, message)) => return Err(Fallback::raised(class, message)),
         }
     } else {
         vec![]

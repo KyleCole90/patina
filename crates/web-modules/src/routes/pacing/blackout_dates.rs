@@ -9,7 +9,6 @@ use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope, load};
-use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 
 use super::presenter::blackout_date_json;
@@ -128,8 +127,8 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
                 Err(res) => return Ok(res),
             };
             let old = row.unwrap();
-            let start = input.start_date.clone().unwrap_or(Some(DateVal::Date(old.start_date.into())));
-            let end = input.end_date.clone().unwrap_or(Some(DateVal::Date(old.end_date.into())));
+            let start = input.start_date.clone().unwrap_or(Some(DateVal::Date(old.start_date)));
+            let end = input.end_date.clone().unwrap_or(Some(DateVal::Date(old.end_date)));
             let title = input.event_title.clone().unwrap_or(Some(old.event_title.clone()));
             let errors = validate(start.as_ref(), end.as_ref(), title.as_deref())?;
             if !errors.is_empty() {
@@ -170,27 +169,27 @@ pub(super) fn blackout_pair(
     kind: &str,
     id: i64,
     old: Option<&BlackoutDateRow>,
-) -> Result<(NaiveDate, NaiveDate), Fallback> {
-    let cast = |col: &str, val: &DateVal, first: Option<NaiveDate>| {
-        if let DateVal::Date(date) = val && date.gregorian().is_none() {
+) -> Result<(CivilDate, CivilDate), Fallback> {
+    let cast = |col: &str, val: &DateVal, first: Option<CivilDate>| {
+        if let DateVal::Date(date) = val && let Some(reason) = date.pg_error() {
             let mut query = if let Some(row) = old {
                 let mut sql = String::from(r#"UPDATE "public"."blackout_dates" SET "#);
                 if let Some(d) = first.filter(|d| *d != row.start_date) {
-                    sql.push_str(&format!(r#""start_date" = '{}', "#, super::presenter::fmt_date(d)));
+                    sql.push_str(&format!(r#""start_date" = '{}', "#, d.pg_literal()));
                 }
                 format!(r#"{sql}"{col}" = "#)
             } else {
                 // write-safety: this string is only for the error report. No SQL executes.
                 let mut sql = format!(r#"INSERT INTO "public"."blackout_dates" ("context_type", "context_id", "start_date", "end_date", "event_title", "created_at", "updated_at", "root_account_id") VALUES ('{kind}', {id}, "#);
                 if let Some(d) = first {
-                    sql.push_str(&format!("'{}', ", super::presenter::fmt_date(d)));
+                    sql.push_str(&format!("'{}', ", d.pg_literal()));
                 }
                 sql
             };
             let pos = query.len() + 1;
-            let raw = format!("{:04}-02-29", date.year());
+            let raw = date.pg_literal();
             query.push_str(&format!("'{raw}', "));
-            let msg = format!(r#"date/time field value out of range: "{raw}""#);
+            let msg = format!(r#"{reason}: "{raw}""#);
             let pg = crate::routes::users::pg_error::libpq_message("ERROR", &msg, &query, Some(pos));
             return Err(Fallback::raised("ActiveRecord::StatementInvalid", format!("PG::DatetimeFieldOverflow: {pg} caused by {pg}")));
         }
@@ -200,9 +199,15 @@ pub(super) fn blackout_pair(
     Ok((start, cast("end_date", end, Some(start))?))
 }
 
-pub(super) fn require_pg_date(col: &str, v: &DateVal) -> Result<NaiveDate, Fallback> {
+pub(super) fn require_pg_date(col: &str, v: &DateVal) -> Result<CivilDate, Fallback> {
     match v {
-        DateVal::Date(d) => Ok(d.gregorian().ok_or(crate::time_parse::Invalid::Unmodeled)?),
+        DateVal::Date(d) => match d.pg_error() {
+            None => Ok(*d),
+            Some(reason) => Err(Fallback::raised(
+                "ActiveRecord::StatementInvalid",
+                format!("PG::DatetimeFieldOverflow: ERROR:  {reason}: \"{}\"", d.pg_literal()),
+            )),
+        },
         DateVal::Num { is_float, .. } => Err(Fallback::raised(
             "ActiveRecord::StatementInvalid",
             format!(

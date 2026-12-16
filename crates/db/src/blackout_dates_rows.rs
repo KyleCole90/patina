@@ -2,7 +2,8 @@
 //! update, destroy) in a Course or Account context. `bulk_update` lives in
 //! `pacing_rows`.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDateTime;
+use crate::civil_date::CivilDate;
 use sqlx::{Error, PgPool};
 
 pub use crate::pacing_rows::BlackoutDateRow;
@@ -40,8 +41,8 @@ pub async fn insert(
     pool: &PgPool,
     context_type: &str,
     context_id: i64,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
+    start_date: CivilDate,
+    end_date: CivilDate,
     event_title: &str,
     root_account_id: i64,
     now: NaiveDateTime,
@@ -65,8 +66,8 @@ pub async fn insert(
 pub async fn update(
     pool: &PgPool,
     id: i64,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
+    start_date: CivilDate,
+    end_date: CivilDate,
     event_title: &str,
     now: NaiveDateTime,
 ) -> Result<BlackoutDateRow, Error> {

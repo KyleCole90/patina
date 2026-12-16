@@ -14,7 +14,8 @@ use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use canvas_db::civil_date::CivilDate;
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use crate::api::Fallback;
@@ -31,12 +32,11 @@ pub fn fmt_opt_time(t: Option<NaiveDateTime>) -> Value {
     t.map_or(Value::Null, |dt| Value::String(fmt_time(dt)))
 }
 
-pub fn fmt_date(d: NaiveDate) -> String {
-    // Date#iso8601 omits chrono's leading '+' for years past 9999.
-    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
+pub fn fmt_date(d: CivilDate) -> String {
+    d.to_string()
 }
 
-pub fn fmt_date_midnight_utc(d: NaiveDate) -> String {
+pub fn fmt_date_midnight_utc(d: CivilDate) -> String {
     format!("{}T00:00:00Z", fmt_date(d))
 }
 
@@ -107,7 +107,7 @@ pub struct PaceModel {
     pub course_section_id: Option<i64>,
     pub user_id: Option<i64>,
     pub workflow_state: String,
-    pub end_date: Option<NaiveDate>,
+    pub end_date: Option<CivilDate>,
     pub exclude_weekends: bool,
     pub selected_days_to_skip: Vec<String>,
     pub hard_end_dates: bool,
@@ -381,13 +381,38 @@ impl PaceZones {
     }
 
     /// `time.to_date` under `Time.zone`.
-    pub fn request_date(&self, t: NaiveDateTime) -> NaiveDate {
-        self.request.utc_to_local(t).date()
+    pub fn request_date(&self, t: NaiveDateTime) -> CivilDate {
+        self.request.utc_to_local(t).date().into()
     }
 
     /// `date.in_time_zone(course.time_zone)`: the course's midnight, in UTC.
-    pub fn course_midnight(&self, d: NaiveDate) -> NaiveDateTime {
-        self.course.beginning_of_day_utc(d)
+    pub fn midnight_seconds(&self, d: CivilDate) -> i64 {
+        let wall = d.midnight_seconds();
+        self.course.inner.as_ref().map_or(wall, |tz| tz.local_to_utc_secs(wall))
+    }
+
+    pub fn midnight_json(&self, d: CivilDate, local: bool) -> String {
+        let utc = self.midnight_seconds(d);
+        let offset = if local && !self.course.is_utc() {
+            self.course.inner.as_ref().map(|tz| tz.offset_at_utc(utc))
+        } else {
+            None
+        };
+        let seconds = utc + i64::from(offset.unwrap_or_default());
+        let suffix = match offset {
+            None => "Z".to_owned(),
+            Some(s) => format!("{}{:02}:{:02}", if s < 0 { '-' } else { '+' }, s.abs() / 3600, s.abs() / 60 % 60),
+        };
+        let day = CivilDate::from_unix_day(seconds.div_euclid(86400));
+        let time = seconds.rem_euclid(86400);
+        // Oj's TimeWithZone formatter includes the sign in its four
+        // characters. Date#iso8601 and ActiveSupport pad the magnitude.
+        let date = if local {
+            format!("{:04}-{:02}-{:02}", day.year(), day.month(), day.day())
+        } else {
+            day.to_string()
+        };
+        format!("{date}T{:02}:{:02}:{:02}{suffix}", time / 3600, time / 60 % 60, time % 60)
     }
 }
 
@@ -445,7 +470,7 @@ pub async fn pace_start_and_end_dates(
     all_paces: &[CoursePaceRow],
     zones: &PaceZones,
     now: NaiveDateTime,
-) -> Result<(NaiveDateTime, &'static str, Option<NaiveDate>, &'static str), Fallback> {
+) -> Result<(NaiveDateTime, &'static str, Option<CivilDate>, &'static str), Fallback> {
     let range = CourseDateRange::compute(course, term);
     let student_enrollment: Option<EnrollmentRow> = if let Some(uid) = pace.user_id {
         db::latest_student_enrollments(pool, course.id, &[uid])
@@ -467,7 +492,7 @@ pub async fn pace_start_and_end_dates(
         .or_else(|| pace_section.as_ref().and_then(|s| s.start_at))
         .or(range.start_date);
     // `course.time_zone.today`, put in the course's zone
-    let today_midnight = zones.course_midnight(zones.course.today(now));
+    let today_midnight = zones.course.beginning_of_day_utc(zones.course.today(now));
     let (start_dt, start_ctx) = if let Some(dt) = raw_start {
         let ctx = if student_enrollment.is_some() {
             "user"
@@ -513,7 +538,7 @@ pub async fn pace_start_and_end_dates(
     };
 
     let to_date = |d: NaiveDateTime| zones.request_date(d);
-    let end_date_opt: Option<NaiveDate> = if pace.hard_end_dates {
+    let end_date_opt: Option<CivilDate> = if pace.hard_end_dates {
         pace.end_date.or_else(|| range_end.map(to_date))
     } else if is_student_plan {
         individual_end.or(range_end).map(to_date)
@@ -882,7 +907,7 @@ pub async fn course_pace_json(
     obj.insert("context_type".into(), json!(context_type));
     obj.insert("start_date".into(), Value::String(fmt_time(start_dt)));
     obj.insert("start_date_context".into(), json!(start_ctx));
-    obj.insert("end_date".into(), json!(end_date.map(|d| fmt_time(zones.course_midnight(d)))));
+    obj.insert("end_date".into(), json!(end_date.map(|d| zones.midnight_json(d, false))));
     obj.insert("end_date_context".into(), json!(end_ctx));
     Ok(Value::Object(obj))
 }

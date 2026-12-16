@@ -13,9 +13,9 @@ use axum::response::IntoResponse;
 use canvas_db::pacing_rows::{
     self as db, BlackoutDateInput, CoursePaceRow, CourseRow, PaceModuleItemWriteInput, PaceWriteInput,
 };
-use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 
+use canvas_db::civil_date::CivilDate;
 use super::blackout_dates::{DateVal, blackout_pair, require_pg_date};
 use super::compress::{self, CompressItem, DateConfig};
 use super::presenter::{
@@ -27,8 +27,8 @@ use crate::api::error::{RecordError, record_invalid};
 use crate::api::{ApiError, Call, Fallback, Param, raised};
 
 /// ActiveModel's Date cast of a string.
-fn parse_date(raw: &str) -> Result<Option<NaiveDate>, Fallback> {
-    Ok(crate::time_parse::date_cast(raw)?)
+fn parse_date(raw: &str) -> Result<Option<CivilDate>, Fallback> {
+    Ok(crate::time_parse::civil_date(raw)?)
 }
 
 /// ActiveModel integer cast (`permit` drops lists/hashes, `ar_integer` casts scalars).
@@ -117,8 +117,8 @@ pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outco
             None => None,
         };
         let Some(row) = row else { return Ok(call.error(ApiError::NotFound)) };
-        let start = d.start.clone().unwrap_or(Some(DateVal::Date(row.start_date.into())));
-        let end = d.end.clone().unwrap_or(Some(DateVal::Date(row.end_date.into())));
+        let start = d.start.clone().unwrap_or(Some(DateVal::Date(row.start_date)));
+        let end = d.end.clone().unwrap_or(Some(DateVal::Date(row.end_date)));
         let title = d.title.clone().unwrap_or_else(|| Some(row.event_title.clone()));
         let (start, end, title) = match blackout_valid(start, end, title)? {
             Ok(v) => v,
@@ -221,7 +221,7 @@ pub(super) struct ParsedPaceParams {
     pub(super) selected_days_to_skip: Option<Vec<String>>,
     pub(super) assignments_weighting: Option<String>,
     pub(super) items: Option<Vec<ParsedItemParam>>,
-    pub(super) start_date_override: Option<NaiveDate>,
+    pub(super) start_date_override: Option<CivilDate>,
 }
 
 pub(super) struct ParsedItemParam {
@@ -295,7 +295,7 @@ pub(super) fn parse_pace_params(
     let end_date = match permitted_scalar("end_date") {
         None | Some(Param::Null | Param::Bool(_)) => None,
         Some(Param::Str(s)) if s.trim().is_empty() => None,
-        Some(Param::Str(s)) => parse_date(s)?.map(|d| DateVal::Date(d.into())),
+        Some(Param::Str(s)) => parse_date(s)?.map(DateVal::Date),
         Some(Param::Num(n)) => {
             let is_float = n.contains(['.', 'e', 'E']);
             Some(DateVal::Num { val: n.parse::<f64>().unwrap_or(0.0), is_float })
@@ -309,12 +309,7 @@ pub(super) fn parse_pace_params(
             None | Some(Param::Null | Param::Bool(false)) => None,
             Some(v) if v.blank() => None,
             Some(Param::Str(s)) => {
-                let parts = crate::time_parse::date_parse(s)
-                    .map_err(|_| Fallback::raised("Date::Error", "invalid date".to_string()))?;
-                let (Some(y), Some(m), Some(d)) = (parts.year, parts.mon, parts.mday) else {
-                    return Err(Fallback::raised("Date::Error", "invalid date".to_string()));
-                };
-                let date = NaiveDate::from_ymd_opt(y as i32, m as u32, d as u32)
+                let date = parse_date(s)?
                     .ok_or_else(|| Fallback::raised("Date::Error", "invalid date".to_string()))?;
                 Some(date)
             }
@@ -475,7 +470,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     let now = call.ctx.clock.now_naive();
 
     let end_date_naive = match &parsed.end_date {
-        Some(DateVal::Date(d)) => d.gregorian(),
+        Some(DateVal::Date(d)) => Some(*d),
         Some(DateVal::Num { is_float, .. }) => {
             let cls = if *is_float { "Float" } else { "Integer" };
             return Err(Fallback::raised("NoMethodError", format!("undefined method 'in_time_zone' for an instance of {cls}")));
@@ -517,16 +512,16 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     let (pace_start_dt, _, _, _) =
         pace_start_and_end_dates(pool, &pace_model, &course, &term, &all_paces, &zones, now).await?;
     // `Time.use_zone(@course.time_zone)` from here on
-    let local_date = |t: chrono::NaiveDateTime| zones.course.utc_to_local(t).date();
+    let local_date = |t: chrono::NaiveDateTime| CivilDate::from(zones.course.utc_to_local(t).date());
     let start_date = parsed.start_date_override.unwrap_or_else(|| local_date(pace_start_dt));
     if let Some(end_d) = end_date_naive {
         // `@course_pace.end_date` is the course's midnight; a parsed `Date`
         // compares as midnight UTC, `start_date` as its instant
         let start_instant = match parsed.start_date_override {
-            Some(d) => d.and_time(chrono::NaiveTime::MIN),
-            None => pace_start_dt,
+            Some(d) => d.midnight_seconds(),
+            None => pace_start_dt.and_utc().timestamp(),
         };
-        if zones.course_midnight(end_d) < start_instant {
+        if zones.midnight_seconds(end_d) < start_instant {
             return Ok(call.error(ApiError::Json(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({ "success": false, "errors": "End date cannot be before start date" }),
@@ -535,7 +530,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     }
 
     // Collect blackout dates: DB course blackout_dates + optional param blackout_dates + calendar event blackout_dates
-    let mut blackout_ranges: Vec<(NaiveDate, NaiveDate)> = db::course_blackout_dates(pool, course.id)
+    let mut blackout_ranges: Vec<(CivilDate, CivilDate)> = db::course_blackout_dates(pool, course.id)
         .await?
         .into_iter()
         .map(|b| (b.start_date, b.end_date))
@@ -592,7 +587,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     let mut out = Map::new();
     for (k, d) in due_dates {
         // `due_date.in_time_zone(course.time_zone).midnight`
-        out.insert(k.to_string(), json!(crate::time_parse::oj_time(&zones.course, zones.course_midnight(d))));
+        out.insert(k.to_string(), json!(zones.midnight_json(d, true)));
     }
     Ok(call.json(Value::Object(out)))
 }
@@ -1513,13 +1508,10 @@ pub(crate) async fn mastery_path_dates(
         dates
             .into_iter()
             .map(|(id, date)| {
-                (
-                    id,
-                    zones.course.local_to_utc(super::super::assignments::fancy_midnight(
-                        date.and_time(chrono::NaiveTime::MIN),
-                    )),
-                )
+                let wall = chrono::DateTime::from_timestamp(date.midnight_seconds(), 0)
+                    .ok_or_else(|| Fallback::raised("RangeError", "time out of range".into()))?;
+                Ok((id, zones.course.local_to_utc(super::super::assignments::fancy_midnight(wall.naive_utc()))))
             })
-            .collect(),
+            .collect::<Result<_, Fallback>>()?,
     ))
 }

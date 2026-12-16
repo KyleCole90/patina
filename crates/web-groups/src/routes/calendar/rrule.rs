@@ -9,7 +9,7 @@ use chrono::{Datelike, Duration, Months, NaiveDate, NaiveDateTime, Timelike};
 
 use super::tz::CalTz;
 use crate::api::paginate::ruby_to_i128;
-use crate::time_parse::{Invalid, Parts};
+use crate::time_parse::{CivilDate, Invalid, Parts};
 
 /// Generate a random RFC 4122 UUID v4 string (matches `SecureRandom.uuid`).
 pub(crate) fn generate_uuid_v4() -> String {
@@ -546,7 +546,7 @@ fn frequency_for(o: &Options) -> Result<Freq, Exc> {
 struct Year {
     len: i64,
     next_len: i64,
-    first_day: NaiveDate,
+    first_day: CivilDate,
     first_wday: i64,
     /// Per index of `days_in_year` (January 1 through December 31 + 7 days).
     month: Vec<i64>,
@@ -561,24 +561,36 @@ fn year_len(year: i32) -> i64 {
     if NaiveDate::from_ymd_opt(year, 2, 29).is_some() { 366 } else { 365 }
 }
 
+// Date#cwyear and #cweek use the year of the week's Thursday.
+fn civil_week(day: CivilDate) -> Option<(i32, i64)> {
+    let thursday = day.shift(3 - i64::from(day.weekday().num_days_from_monday()))?;
+    let jan = CivilDate::from_ymd_opt(thursday.year(), 1, 1)?;
+    Some((thursday.year(), (thursday - jan) / 7 + 1))
+}
+
 impl Year {
     fn new(year: i32) -> Option<Self> {
-        let first_day = NaiveDate::from_ymd_opt(year, 1, 1)?;
+        // RRule uses Date.leap? (Gregorian) for year_length_in_days,
+        // but constructs the actual day table by iterating Ruby Dates.
+        let first_day = CivilDate::from_ymd_opt(year, 1, 1)?;
+        let next_year = CivilDate::from_ymd_opt(year + 1, 1, 1)?;
         let len = year_len(year);
         let (mut month, mut mday, mut neg_mday, mut week, mut neg_week) = (vec![], vec![], vec![], vec![], vec![]);
-        for i in 0..len + 7 {
-            let d = first_day.checked_add_signed(Duration::days(i))?;
+        for i in 0..(next_year - first_day) + 7 {
+            let d = first_day.shift(i)?;
             month.push(d.month() as i64);
             mday.push(d.day() as i64);
-            neg_mday.push(d.day() as i64 - end_of_month(d).day() as i64 - 1);
-            let iso = d.iso_week();
-            week.push(iso.week() as i64);
-            let last = NaiveDate::from_ymd_opt(iso.year(), 12, 28)?.iso_week().week() as i64;
-            neg_week.push(iso.week() as i64 - last - 1);
+            neg_mday.push(d.day() as i64 - d.month_length() as i64 - 1);
+            let (iso_year, number) = civil_week(d)?;
+            week.push(number);
+            let (_, last) = civil_week(CivilDate::from_ymd_opt(iso_year, 12, 28)?)?;
+            neg_week.push(number - last - 1);
         }
         let mut elapsed = vec![0];
         for m in 1..=12 {
-            elapsed.push(end_of_month(NaiveDate::from_ymd_opt(year, m, 1)?).ordinal() as i64);
+            let first = CivilDate::from_ymd_opt(year, m, 1)?;
+            let last = CivilDate::from_ymd_opt(year, m, first.month_length())?;
+            elapsed.push((last - first_day) + 1);
         }
         Some(Year {
             len,
@@ -654,7 +666,7 @@ impl Context<'_> {
     /// `Context#rebuild`.
     fn rebuild(&mut self, year: i64, month: i64) -> Result<(), RruleError> {
         if self.last.is_none_or(|(y, _)| y != year) {
-            let y = i32::try_from(year).ok().and_then(Year::new).ok_or(RruleError::Unmodeled)?;
+            let y = i32::try_from(year).ok().and_then(Year::new).ok_or_else(|| RruleError::Raised("Date::Error", "invalid date".into()))?;
             self.year = Some(y);
         }
         let o = self.o;
@@ -745,14 +757,14 @@ fn raise(e: Exc) -> RruleError {
 
 /// `Generator#process_timeset`: `Time.zone.local` for each hour, minute
 /// and second.
-fn process_timeset(zone: &CalTz, date: NaiveDate, ts: &[Vec<i64>; 3], out: &mut Vec<NaiveDateTime>) -> Result<(), RruleError> {
+fn process_timeset(zone: &CalTz, date: CivilDate, ts: &[Vec<i64>; 3], out: &mut Vec<NaiveDateTime>) -> Result<(), RruleError> {
     for &h in &ts[0] {
         for &m in &ts[1] {
             for &s in &ts[2] {
                 let f = [date.year() as i64, date.month() as i64, date.day() as i64, h, m, s];
                 match time_utc(f, 0).map_err(raise)? {
                     Bound::At(wall) => out.push(crate::time_parse::local_to_utc(zone, wall)),
-                    _ => return Err(RruleError::Unmodeled),
+                    _ => return Err(RruleError::Raised("RangeError", "time out of range".into())),
                 }
             }
         }
@@ -778,8 +790,8 @@ fn all(o: &Options, freq: Freq, zone: &CalTz, dtstart: NaiveDateTime, limit: usi
     // `DateTime.new(9999)`
     let max_date = NaiveDate::from_ymd_opt(9999, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
     let start_local = zone.utc_to_local(dtstart);
-    if start_local.year() < 1583 {
-        return Err(RruleError::Unmodeled);
+    if start_local.year() > 9999 {
+        return Ok(Vec::new());
     }
     let mut ctx = Context { o, year: None, last: None, mask: None };
     ctx.rebuild(start_local.year() as i64, start_local.month() as i64)?;
@@ -805,9 +817,9 @@ fn all(o: &Options, freq: Freq, zone: &CalTz, dtstart: NaiveDateTime, limit: usi
         if freq == Freq::SimpleWeekly {
             let target = o.byweekday.as_ref().and_then(|w| w.first()).and_then(|w| w.index);
             while Some(cur.weekday().num_days_from_sunday() as i64) != target {
-                cur = advance_wall(zone, cur, 0, 0, 1).ok_or(RruleError::Unmodeled)?;
+                cur = advance_wall(zone, cur, 0, 0, 1).ok_or_else(|| RruleError::Raised("Date::Error", "invalid date".into()))?;
             }
-            process_timeset(zone, cur.date(), &o.timeset, &mut batch)?;
+            process_timeset(zone, cur.date().into(), &o.timeset, &mut batch)?;
             next = o.interval.checked_mul(7).and_then(|d| advance_wall(zone, cur, 0, 0, d));
         } else {
             let t = ctx.tables();
@@ -841,7 +853,7 @@ fn all(o: &Options, freq: Freq, zone: &CalTz, dtstart: NaiveDateTime, limit: usi
             if filtered {
                 days.retain(|&i| !ctx.reject(i));
             }
-            let dates: Vec<NaiveDate> = match &o.bysetpos {
+            let dates: Vec<CivilDate> = match &o.bysetpos {
                 Some(positions) => positions
                     .iter()
                     .filter_map(|&p| {
@@ -850,9 +862,9 @@ fn all(o: &Options, freq: Freq, zone: &CalTz, dtstart: NaiveDateTime, limit: usi
                         let idx = if p < 0 { p + len } else { p };
                         (0..len).contains(&idx).then(|| days[idx as usize])
                     })
-                    .map(|i| t.first_day + Duration::days(i))
+                    .filter_map(|i| t.first_day.shift(i))
                     .collect(),
-                None => days.iter().map(|&i| t.first_day + Duration::days(i)).collect(),
+                None => days.iter().filter_map(|&i| t.first_day.shift(i)).collect(),
             };
             let mut ts = o.timeset.clone();
             match freq {
@@ -866,26 +878,23 @@ fn all(o: &Options, freq: Freq, zone: &CalTz, dtstart: NaiveDateTime, limit: usi
             }
             // `Frequency#advance`
             next = if sub_daily {
-                let step = step.ok_or(RruleError::Unmodeled);
                 // A day with no dates gives none at any time of it: step past it
                 let skip = if dates.is_empty() {
                     let next_day = cur.date().succ_opt().map(|d| crate::time_parse::local_to_utc(zone, d.and_hms_opt(0, 0, 0).unwrap()));
                     match (next_day, &step) {
-                        (Some(nd), Ok(s)) if s.num_seconds() > 0 => ((nd - cur_utc).num_seconds() + s.num_seconds() - 1) / s.num_seconds(),
+                        (Some(nd), Some(s)) if s.num_seconds() > 0 => ((nd - cur_utc).num_seconds() + s.num_seconds() - 1) / s.num_seconds(),
                         _ => 1,
                     }
                     .max(1)
                 } else {
                     1
                 };
-                match step {
-                    Ok(s) => s.checked_mul(i32::try_from(skip).unwrap_or(i32::MAX)).and_then(|s| cur_utc.checked_add_signed(s)),
-                    Err(_) => None,
-                }
-                .map(|u| {
-                    cur_utc = u;
-                    zone.utc_to_local(u)
-                })
+                step.and_then(|s| s.checked_mul(i32::try_from(skip).ok()?))
+                    .and_then(|s| cur_utc.checked_add_signed(s))
+                    .map(|u| {
+                        cur_utc = u;
+                        zone.utc_to_local(u)
+                    })
             } else {
                 match freq {
                     Freq::Daily => advance_wall(zone, cur, 0, 0, o.interval),
@@ -933,7 +942,7 @@ fn all(o: &Options, freq: Freq, zone: &CalTz, dtstart: NaiveDateTime, limit: usi
 /// `rr.all(limit: max_take)`: the UTC start of each event.
 pub(crate) fn validate_and_expand_rrule(
     rrule: &str,
-    dtstart_utc: NaiveDateTime,
+    dtstart_utc: crate::time_parse::WideTime,
     tzid: &str,
     max_take: usize,
     now_utc: NaiveDateTime,
@@ -943,9 +952,14 @@ pub(crate) fn validate_and_expand_rrule(
     let failed = |e: Exc| RruleError::BadRequest(format!("Failed parsing the event's recurrence rule: {}", e.1));
     // `RRule::Rule.new`: the zone, then the options, then the frequency
     let zone = CalTz::known(tzid).ok_or_else(|| failed(Exc("ArgumentError", format!("Invalid Timezone: {tzid}"))))?;
+    let past_max = dtstart_utc.year > 9999;
+    let dtstart_utc = dtstart_utc.representative;
     let dtstart = dtstart_utc.with_nanosecond(0).unwrap_or(dtstart_utc);
     let options = parse_options(rrule, zone.utc_to_local(dtstart), now_utc).map_err(failed)?;
     let freq = frequency_for(&options).map_err(failed)?;
+    if past_max {
+        return Ok(Vec::new());
+    }
     let list = all(&options, freq, &zone, dtstart, RECURRING_EVENT_LIMIT + 1)?;
     if list.len() > RECURRING_EVENT_LIMIT {
         return Err(RruleError::BadRequest(format!("A maximum of {RECURRING_EVENT_LIMIT} events may be created")));
@@ -966,15 +980,29 @@ mod tests {
     }
 
     #[test]
+    fn daily_rules_index_civil_dates_with_gregorian_time_ordinals() {
+        for (start, expected) in [
+            ("1500-02-28", ["1500-02-28", "1500-03-01", "1500-03-01"]),
+            ("1582-10-04", ["1582-10-04", "1582-10-15", "1582-10-16"]),
+            ("1582-10-15", ["1582-10-25", "1582-10-26", "1582-10-27"]),
+            ("-0001-01-01", ["-0001-01-01", "-0001-01-02", "-0001-01-03"]),
+        ] {
+            let stamp = |d: &str| at(&format!("{d}T09:00:00"));
+            let rule = "FREQ=DAILY;INTERVAL=1;COUNT=3";
+            assert_eq!(validate_and_expand_rrule(rule, stamp(start).into(), "UTC", 400, now()).unwrap(), expected.map(stamp));
+        }
+    }
+
+    #[test]
     fn expands_weekly_and_budapest_dst() {
         let start = at("2026-01-07T09:00:00");
-        let list = validate_and_expand_rrule("FREQ=WEEKLY;INTERVAL=1;COUNT=3", start, "UTC", 400, now()).unwrap();
+        let list = validate_and_expand_rrule("FREQ=WEEKLY;INTERVAL=1;COUNT=3", start.into(), "UTC", 400, now()).unwrap();
         assert_eq!(list, vec![start, start + Duration::weeks(1), start + Duration::weeks(2)]);
 
         // Midnight in Budapest on each Wednesday, across the DST change
         let budapest = CalTz::known("Europe/Budapest").unwrap();
         let b_start = at("2024-05-21T22:00:00");
-        let b_list = validate_and_expand_rrule("FREQ=WEEKLY;COUNT=52;INTERVAL=1;BYDAY=WE", b_start, "Europe/Budapest", 400, now()).unwrap();
+        let b_list = validate_and_expand_rrule("FREQ=WEEKLY;COUNT=52;INTERVAL=1;BYDAY=WE", b_start.into(), "Europe/Budapest", 400, now()).unwrap();
         assert_eq!(b_list.len(), 52);
         assert_eq!(b_list[0], b_start);
         for dt in &b_list {
@@ -986,7 +1014,7 @@ mod tests {
     #[test]
     fn validates_errors_and_updates_counts() {
         let start = at("2026-01-07T09:00:00");
-        let msg = |r: &str| match validate_and_expand_rrule(r, start, "UTC", 400, now()) {
+        let msg = |r: &str| match validate_and_expand_rrule(r, start.into(), "UTC", 400, now()) {
             Err(RruleError::BadRequest(m)) => m,
             other => panic!("{other:?}"),
         };

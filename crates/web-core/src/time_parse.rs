@@ -227,6 +227,34 @@ pub fn zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Optio
     parts_to_time(zone, &parts, now_utc).map(Some)
 }
 
+pub use canvas_db::civil_date::WideTime;
+
+/// TimeWithZone#as_json. Keep the actual year across the UTC-to-local
+/// conversion, including in the first and last hours of the year.
+pub fn wide_oj_time(zone: &CalTz, time: WideTime) -> String {
+    let local = zone.utc_to_local(time.representative);
+    let year = time.year.saturating_add(i64::from(local.year()) - i64::from(time.representative.year()));
+    let rendered = oj_time(zone, time.representative);
+    let suffix = rendered.trim_start_matches(['-', '+']).trim_start_matches(|c: char| c.is_ascii_digit());
+    format!("{}{:04}{suffix}", if year < 0 { "-" } else { "" }, year.unsigned_abs())
+}
+
+pub fn wide_zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<WideTime>, Invalid> {
+    let mut parts = date_parse(s)?;
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let Some(year) = parts.year.filter(|&y| y <= i64::from(NaiveDate::MIN.year()) || y >= i64::from(NaiveDate::MAX.year())) else {
+        return parts_to_time(zone, &parts, now_utc).map(|t| Some(t.into()));
+    };
+    // Preserve the first TZif offset in the distant past and the POSIX
+    // rules after the final recorded transition in the distant future.
+    let cycle = (if year < 0 { -2400 } else { 2400 }) + year.rem_euclid(400);
+    parts.year = Some(cycle);
+    let representative = parts_to_time(zone, &parts, now_utc)?;
+    Ok(Some(WideTime { year: year.saturating_add(i64::from(representative.year()) - cycle), representative }))
+}
+
 /// ActiveSupport's `String#to_time` (`:local`, the process zone being
 /// UTC): nil when `Date._parse` finds no date or time field; a missing day
 /// is today's, unlike `Time.zone.parse`.
@@ -302,37 +330,7 @@ pub fn db_cast(s: &str) -> Result<Option<NaiveDateTime>, Invalid> {
     }))
 }
 
-/// Ruby Date uses the Julian calendar through October 4, 1582. PostgreSQL
-/// stores the written year, month and day, and rejects Julian-only leap
-/// days. Keep those dates through validation, before the database cast.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CivilDate(i32, u32, u32);
-
-impl From<NaiveDate> for CivilDate {
-    fn from(d: NaiveDate) -> Self {
-        Self(d.year(), d.month(), d.day())
-    }
-}
-
-impl CivilDate {
-    pub fn gregorian(self) -> Option<NaiveDate> {
-        NaiveDate::from_ymd_opt(self.0, self.1, self.2)
-    }
-
-    pub fn year(self) -> i32 {
-        self.0
-    }
-
-    /// Ruby Date#jd for comparison with a numeric attribute.
-    pub fn julian_day(self) -> i64 {
-        let Self(year, month, day) = self;
-        let a = (14 - i64::from(month)) / 12;
-        let y = i64::from(year) + 4800 - a;
-        let m = i64::from(month) + 12 * a - 3;
-        let base = i64::from(day) + (153 * m + 2) / 5 + 365 * y + y / 4;
-        if self < Self(1582, 10, 15) { base - 32083 } else { base - y / 100 + y / 400 - 32045 }
-    }
-}
+pub use canvas_db::civil_date::CivilDate;
 
 /// `ActiveModel::Type::Date` casting a string: nil for a missing
 /// component or a day outside the civil calendar.
@@ -346,20 +344,10 @@ pub fn civil_date(s: &str) -> Result<Option<CivilDate>, Invalid> {
         Err(e) => return Err(e),
     };
     let (Some(y), Some(m), Some(d)) = (p.year, p.mon, p.mday) else { return Ok(None) };
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || (y == 1582 && m == 10 && (5..=14).contains(&d)) {
+    let (Ok(year), Ok(month), Ok(day)) = (y.try_into(), m.try_into(), d.try_into()) else {
         return Ok(None);
-    }
-    if !(1..=i64::from(NaiveDate::MAX.year())).contains(&y) {
-        return Err(Invalid::Unmodeled);
-    }
-    let date = CivilDate(y as i32, m as u32, d as u32);
-    let julian_leap_day = y < 1582 && y % 4 == 0 && m == 2 && d == 29;
-    Ok((julian_leap_day || date.gregorian().is_some()).then_some(date))
-}
-
-/// Pacing arithmetic uses a proleptic Gregorian calendar.
-pub fn date_cast(s: &str) -> Result<Option<NaiveDate>, Invalid> {
-    civil_date(s)?.map(|date| date.gregorian().ok_or(Invalid::Unmodeled)).transpose()
+    };
+    Ok(CivilDate::from_ymd_opt(year, month, day))
 }
 
 /// `ActiveSupport::TimeZone#parts_to_time` (without `:seconds`, which only
@@ -1401,6 +1389,25 @@ pub fn zone_iso8601(zone: &CalTz, s: &str) -> Option<NaiveDateTime> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extended_year_offsets_roll_across_new_year() {
+        let now = NaiveDateTime::default();
+        for (s, year) in [("294276-01-01T01:00:00+02:00", 294275), ("-262144-01-01T01:00:00+02:00", -262145)] {
+            let t = wide_zone_parse(&CalTz::utc(), s, now).unwrap().unwrap();
+            assert_eq!(t.year, year);
+            assert_eq!(t.representative.format("%m-%d %H:%M").to_string(), "12-31 23:00");
+        }
+    }
+
+    #[test]
+    fn civil_dates_include_bce_and_postgres_extended_years() {
+        for (s, year) in [("-0001-01-01", -1), ("0000-02-29", 0), ("262143-03-01", 262143), ("5874897-12-31", 5874897)] {
+            assert_eq!(civil_date(s).unwrap().unwrap().year(), year);
+        }
+        for s in ["1582-10-10", "1700-02-29", "262143-02-29"] {
+            assert_eq!(civil_date(s), Ok(None));
+        }
+    }
     use super::*;
 
     /// Inputs run through Rails (`rust/scripts/timeparse/corpus.rb`): each

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use chrono::{Datelike, NaiveDate};
 use crate::api::paginate::ruby_to_i128;
-use crate::time_parse::Invalid;
+use crate::time_parse::CivilDate;
 
 pub const RECURRING_EVENT_LIMIT: usize = 400;
 
@@ -15,18 +15,6 @@ pub enum RruleError {
     BadRequest(String),
     /// A Ruby exception outside the controller's rescue: its 500.
     Raised(&'static str, String),
-    /// A date before the Gregorian reform, where Ruby's `Date` is Julian.
-    Unmodeled,
-}
-
-impl From<RruleError> for crate::api::Fallback {
-    /// The 500s; a 400 is the caller's to render.
-    fn from(e: RruleError) -> Self {
-        match e {
-            RruleError::Raised(class, message) => crate::api::Fallback::raised(class, message),
-            RruleError::BadRequest(_) | RruleError::Unmodeled => Invalid::Unmodeled.into(),
-        }
-    }
 }
 
 /// A Ruby exception: its class and message.
@@ -111,8 +99,8 @@ pub fn format_date(raw: &str) -> Option<String> {
     }
     let mon = if m < 0 { m + 13 } else { m };
     let first = NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, mon as u32, 1)?;
-    let day = if d < 0 { end_of_month(first).day() as i128 + d + 1 } else { d };
-    Some(first.with_day(day as u32)?.format("%b %-d, %Y").to_string())
+    let day = if d < 0 { i128::from(CivilDate::from(first).month_length()) + d + 1 } else { d };
+    Some(format!("{} {day}, {}", first.format("%b"), first.format("%Y")))
 }
 
 /// The `to_i` of characters 0-3, 4-5 and 6-7 of the part before the first `T`.
