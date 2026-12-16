@@ -9,7 +9,7 @@ use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope, load};
-use chrono::{Datelike, NaiveDate};
+use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 
 use super::presenter::blackout_date_json;
@@ -17,6 +17,7 @@ use super::{GRANULAR_MANAGE_COURSE_CONTENT, Outcome, authorize_course, find_cour
 use crate::api::error::RecordError;
 use crate::api::{ApiError, Call, Fallback, Param};
 use crate::policy_flags::PolicyFlags;
+use crate::time_parse::CivilDate;
 use crate::routes::groups_collab::find_account;
 
 #[derive(Clone, Copy)]
@@ -114,8 +115,7 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
                 unreachable!("validate rejects a missing start, end or title");
             };
-            let s = require_pg_date("start_date", s)?;
-            let e = require_pg_date("end_date", e)?;
+            let (s, e) = blackout_pair(s, e, context.kind, context.id, None)?;
             let created = db::insert(pool, context.kind, context.id, s, e, &t, context.root_account_id, now).await?;
             let mut res = call.json(json!({ "blackout_date": blackout_date_json(&created) }));
             *res.status_mut() = StatusCode::CREATED;
@@ -128,8 +128,8 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
                 Err(res) => return Ok(res),
             };
             let old = row.unwrap();
-            let start = input.start_date.clone().unwrap_or(Some(DateVal::Date(old.start_date)));
-            let end = input.end_date.clone().unwrap_or(Some(DateVal::Date(old.end_date)));
+            let start = input.start_date.clone().unwrap_or(Some(DateVal::Date(old.start_date.into())));
+            let end = input.end_date.clone().unwrap_or(Some(DateVal::Date(old.end_date.into())));
             let title = input.event_title.clone().unwrap_or(Some(old.event_title.clone()));
             let errors = validate(start.as_ref(), end.as_ref(), title.as_deref())?;
             if !errors.is_empty() {
@@ -138,8 +138,7 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
                 unreachable!("validate rejects a missing start, end or title");
             };
-            let s = require_pg_date("start_date", &s)?;
-            let e = require_pg_date("end_date", &e)?;
+            let (s, e) = blackout_pair(&s, &e, context.kind, context.id, Some(&old))?;
             let saved = if (s, e, t.as_str()) == (old.start_date, old.end_date, old.event_title.as_str()) {
                 old
             } else {
@@ -158,13 +157,52 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
 /// it on INSERT/UPDATE with `PG::DatatypeMismatch`.
 #[derive(Clone, Debug)]
 pub(super) enum DateVal {
-    Date(NaiveDate),
+    Date(CivilDate),
     Num { val: f64, is_float: bool },
+}
+
+/// PostgreSQL rejects a Julian-only leap day after model validation.
+/// Reconstruct the part of the Rails statement shown by libpq in the
+/// error report, including a changed start date before an invalid end.
+pub(super) fn blackout_pair(
+    start: &DateVal,
+    end: &DateVal,
+    kind: &str,
+    id: i64,
+    old: Option<&BlackoutDateRow>,
+) -> Result<(NaiveDate, NaiveDate), Fallback> {
+    let cast = |col: &str, val: &DateVal, first: Option<NaiveDate>| {
+        if let DateVal::Date(date) = val && date.gregorian().is_none() {
+            let mut query = if let Some(row) = old {
+                let mut sql = String::from(r#"UPDATE "public"."blackout_dates" SET "#);
+                if let Some(d) = first.filter(|d| *d != row.start_date) {
+                    sql.push_str(&format!(r#""start_date" = '{}', "#, super::presenter::fmt_date(d)));
+                }
+                format!(r#"{sql}"{col}" = "#)
+            } else {
+                // write-safety: this string is only for the error report. No SQL executes.
+                let mut sql = format!(r#"INSERT INTO "public"."blackout_dates" ("context_type", "context_id", "start_date", "end_date", "event_title", "created_at", "updated_at", "root_account_id") VALUES ('{kind}', {id}, "#);
+                if let Some(d) = first {
+                    sql.push_str(&format!("'{}', ", super::presenter::fmt_date(d)));
+                }
+                sql
+            };
+            let pos = query.len() + 1;
+            let raw = format!("{:04}-02-29", date.year());
+            query.push_str(&format!("'{raw}', "));
+            let msg = format!(r#"date/time field value out of range: "{raw}""#);
+            let pg = crate::routes::users::pg_error::libpq_message("ERROR", &msg, &query, Some(pos));
+            return Err(Fallback::raised("ActiveRecord::StatementInvalid", format!("PG::DatetimeFieldOverflow: {pg} caused by {pg}")));
+        }
+        require_pg_date(col, val)
+    };
+    let start = cast("start_date", start, None)?;
+    Ok((start, cast("end_date", end, Some(start))?))
 }
 
 pub(super) fn require_pg_date(col: &str, v: &DateVal) -> Result<NaiveDate, Fallback> {
     match v {
-        DateVal::Date(d) => Ok(*d),
+        DateVal::Date(d) => Ok(d.gregorian().ok_or(crate::time_parse::Invalid::Unmodeled)?),
         DateVal::Num { is_float, .. } => Err(Fallback::raised(
             "ActiveRecord::StatementInvalid",
             format!(
@@ -216,7 +254,7 @@ pub(super) fn cast_attrs(h: &Param) -> Result<Input, Fallback> {
     let date = |k: &str| -> Result<Option<Option<DateVal>>, Fallback> {
         Ok(match given(k) {
             None => None,
-            Some(Param::Str(s)) => Some(cast_date(s)?.map(DateVal::Date)),
+            Some(Param::Str(s)) => Some(crate::time_parse::civil_date(s)?.map(DateVal::Date)),
             Some(Param::Num(n)) => {
                 let is_float = n.contains(['.', 'e', 'E']);
                 let val = n.parse::<f64>().unwrap_or(0.0);
@@ -246,11 +284,6 @@ fn permitted(call: &Call) -> Result<Result<Input, Response>, Fallback> {
         )),
         Err(e) => Ok(Err(call.error(e))),
     }
-}
-
-/// ActiveModel's Date cast of a string.
-fn cast_date(s: &str) -> Result<Option<NaiveDate>, Fallback> {
-    Ok(crate::time_parse::date_cast(s)?)
 }
 
 /// `BlackoutDate`'s validations, in declaration order.
@@ -289,7 +322,7 @@ pub(super) fn validate(
         }
         (Some(DateVal::Num { val: s, .. }), Some(DateVal::Date(e))) => {
             // Ruby `Date#<` against Numeric compares Julian day number
-            let jd = (i64::from(e.num_days_from_ce()) + 1_721_425) as f64;
+            let jd = e.julian_day() as f64;
             if jd < *s {
                 errors.push(("end_date", "can't be before start date", "can't be before start date"));
             }

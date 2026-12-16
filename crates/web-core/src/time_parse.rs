@@ -302,11 +302,41 @@ pub fn db_cast(s: &str) -> Result<Option<NaiveDateTime>, Invalid> {
     }))
 }
 
-/// `ActiveModel::Type::Date` casting a string: `YYYY-MM-DD`, else
-/// `Date._parse`'s year, month and day; nil when one is missing or isn't a
-/// real date. Years before the Gregorian reform go to Rails (Ruby's `Date`
-/// is Julian there).
-pub fn date_cast(s: &str) -> Result<Option<NaiveDate>, Invalid> {
+/// Ruby Date uses the Julian calendar through October 4, 1582. PostgreSQL
+/// stores the written year, month and day, and rejects Julian-only leap
+/// days. Keep those dates through validation, before the database cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CivilDate(i32, u32, u32);
+
+impl From<NaiveDate> for CivilDate {
+    fn from(d: NaiveDate) -> Self {
+        Self(d.year(), d.month(), d.day())
+    }
+}
+
+impl CivilDate {
+    pub fn gregorian(self) -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(self.0, self.1, self.2)
+    }
+
+    pub fn year(self) -> i32 {
+        self.0
+    }
+
+    /// Ruby Date#jd for comparison with a numeric attribute.
+    pub fn julian_day(self) -> i64 {
+        let Self(year, month, day) = self;
+        let a = (14 - i64::from(month)) / 12;
+        let y = i64::from(year) + 4800 - a;
+        let m = i64::from(month) + 12 * a - 3;
+        let base = i64::from(day) + (153 * m + 2) / 5 + 365 * y + y / 4;
+        if self < Self(1582, 10, 15) { base - 32083 } else { base - y / 100 + y / 400 - 32045 }
+    }
+}
+
+/// `ActiveModel::Type::Date` casting a string: nil for a missing
+/// component or a day outside the civil calendar.
+pub fn civil_date(s: &str) -> Result<Option<CivilDate>, Invalid> {
     if s.is_empty() {
         return Ok(None);
     }
@@ -316,13 +346,20 @@ pub fn date_cast(s: &str) -> Result<Option<NaiveDate>, Invalid> {
         Err(e) => return Err(e),
     };
     let (Some(y), Some(m), Some(d)) = (p.year, p.mon, p.mday) else { return Ok(None) };
-    if y == 0 && m == 0 && d == 0 {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || (y == 1582 && m == 10 && (5..=14).contains(&d)) {
         return Ok(None);
     }
-    if y < 1583 || y > 9999 {
+    if !(1..=i64::from(NaiveDate::MAX.year())).contains(&y) {
         return Err(Invalid::Unmodeled);
     }
-    Ok(u32::try_from(m).ok().zip(u32::try_from(d).ok()).and_then(|(m, d)| NaiveDate::from_ymd_opt(y as i32, m, d)))
+    let date = CivilDate(y as i32, m as u32, d as u32);
+    let julian_leap_day = y < 1582 && y % 4 == 0 && m == 2 && d == 29;
+    Ok((julian_leap_day || date.gregorian().is_some()).then_some(date))
+}
+
+/// Pacing arithmetic uses a proleptic Gregorian calendar.
+pub fn date_cast(s: &str) -> Result<Option<NaiveDate>, Invalid> {
+    civil_date(s)?.map(|date| date.gregorian().ok_or(Invalid::Unmodeled)).transpose()
 }
 
 /// `ActiveSupport::TimeZone#parts_to_time` (without `:seconds`, which only

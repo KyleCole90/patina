@@ -14,7 +14,7 @@ use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::{NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use crate::api::Fallback;
@@ -32,7 +32,8 @@ pub fn fmt_opt_time(t: Option<NaiveDateTime>) -> Value {
 }
 
 pub fn fmt_date(d: NaiveDate) -> String {
-    d.format("%Y-%m-%d").to_string()
+    // Date#iso8601 omits chrono's leading '+' for years past 9999.
+    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
 }
 
 pub fn fmt_date_midnight_utc(d: NaiveDate) -> String {

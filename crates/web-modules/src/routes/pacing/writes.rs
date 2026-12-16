@@ -16,7 +16,7 @@ use canvas_db::pacing_rows::{
 use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 
-use super::blackout_dates::{DateVal, require_pg_date};
+use super::blackout_dates::{DateVal, blackout_pair, require_pg_date};
 use super::compress::{self, CompressItem, DateConfig};
 use super::presenter::{
     PaceItemModel, PaceModel, PaceZones, TagBundle, blackout_date_json, course_pace_json,
@@ -117,15 +117,14 @@ pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outco
             None => None,
         };
         let Some(row) = row else { return Ok(call.error(ApiError::NotFound)) };
-        let start = d.start.clone().unwrap_or(Some(DateVal::Date(row.start_date)));
-        let end = d.end.clone().unwrap_or(Some(DateVal::Date(row.end_date)));
+        let start = d.start.clone().unwrap_or(Some(DateVal::Date(row.start_date.into())));
+        let end = d.end.clone().unwrap_or(Some(DateVal::Date(row.end_date.into())));
         let title = d.title.clone().unwrap_or_else(|| Some(row.event_title.clone()));
         let (start, end, title) = match blackout_valid(start, end, title)? {
             Ok(v) => v,
             Err(errors) => return Ok(record_invalid(&call, &errors)),
         };
-        let start = require_pg_date("start_date", &start)?;
-        let end = require_pg_date("end_date", &end)?;
+        let (start, end) = blackout_pair(&start, &end, "Course", course.id, Some(row))?;
         if (start, end, title.as_str()) != (row.start_date, row.end_date, row.event_title.as_str()) {
             updates.push(BlackoutDateInput { id: Some(row.id), start_date: start, end_date: end, event_title: title });
         }
@@ -137,8 +136,7 @@ pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outco
                 Ok(v) => v,
                 Err(errors) => return Ok(record_invalid(&call, &errors)),
             };
-        let start = require_pg_date("start_date", &start)?;
-        let end = require_pg_date("end_date", &end)?;
+        let (start, end) = blackout_pair(&start, &end, "Course", course.id, None)?;
         creates.push(BlackoutDateInput { id: None, start_date: start, end_date: end, event_title: title });
     }
 
@@ -297,7 +295,7 @@ pub(super) fn parse_pace_params(
     let end_date = match permitted_scalar("end_date") {
         None | Some(Param::Null | Param::Bool(_)) => None,
         Some(Param::Str(s)) if s.trim().is_empty() => None,
-        Some(Param::Str(s)) => parse_date(s)?.map(DateVal::Date),
+        Some(Param::Str(s)) => parse_date(s)?.map(|d| DateVal::Date(d.into())),
         Some(Param::Num(n)) => {
             let is_float = n.contains(['.', 'e', 'E']);
             Some(DateVal::Num { val: n.parse::<f64>().unwrap_or(0.0), is_float })
@@ -477,7 +475,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     let now = call.ctx.clock.now_naive();
 
     let end_date_naive = match &parsed.end_date {
-        Some(DateVal::Date(d)) => Some(*d),
+        Some(DateVal::Date(d)) => d.gregorian(),
         Some(DateVal::Num { is_float, .. }) => {
             let cls = if *is_float { "Float" } else { "Integer" };
             return Err(Fallback::raised("NoMethodError", format!("undefined method 'in_time_zone' for an instance of {cls}")));
