@@ -1,0 +1,15 @@
+[package]
+name = "canvas-console"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+canvas-db = { path = "../db" }
+canvas-core = { path = "../core" }
+canvas-flags = { path = "../flags" }
+canvas-jobs = { path = "../jobs" }
+canvas-web-core = { path = "../web-core" }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "json"] }
+tokio = { version = "1", features = ["macros", "rt"] }
