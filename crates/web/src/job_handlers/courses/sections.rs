@@ -115,9 +115,6 @@ async fn associations(env: &Env<'_>, user: i64) -> Result<(), JobError> {
 /// Enrollment#destroy callbacks. In particular, a score and its stored
 /// enrollment state are retired together without recomputing the state.
 pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<(), JobError> {
-    use canvas_db::groups_collab_store as groups;
-    use canvas_jobs::ruby::RubyValue as R;
-    use canvas_web_core::routes::{assignments::overrides, calendar::tz::CalTz};
     let pool = env.pool;
     let sec = store::section_by_id(pool, section)
         .await?
@@ -125,18 +122,44 @@ pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<()
     if sec.workflow_state != "deleted" {
         return Ok(());
     }
+    apply_batch(env, shard, Some(section), &[], false).await
+}
+
+pub(in crate::job_handlers) async fn destroy_batch(
+    env: &Env<'_>,
+    shard: i64,
+    ids: &[i64],
+) -> Result<(), JobError> {
+    apply_batch(env, shard, None, ids, false).await
+}
+
+pub(in crate::job_handlers) async fn restore_callbacks(
+    env: &Env<'_>,
+    shard: i64,
+    ids: &[i64],
+) -> Result<(), JobError> {
+    apply_batch(env, shard, None, ids, true).await
+}
+
+async fn apply_batch(
+    env: &Env<'_>,
+    shard: i64,
+    section: Option<i64>,
+    selection: &[i64],
+    restoring: bool,
+) -> Result<(), JobError> {
+    use canvas_db::groups_collab_store as groups;
+    use canvas_jobs::ruby::RubyValue as R;
+    use canvas_web_core::routes::{assignments::overrides, calendar::tz::CalTz};
+    let pool = env.pool;
     let mut cursor = 0i64;
     loop {
         let mut tx = pool.begin().await?;
-        let rows: Vec<(i64, i64, i64, String, String)> = sqlx::query_as(
-            "SELECT id, course_id, user_id, type, workflow_state FROM public.enrollments
-             WHERE course_section_id = $1 AND workflow_state <> 'deleted' AND id > $2
-             ORDER BY id LIMIT 1000 FOR UPDATE",
-        )
-        .bind(section)
-        .bind(cursor)
-        .fetch_all(&mut *tx)
-        .await?;
+        let rows: Vec<(i64,i64,i64,String,String,i64)> = sqlx::query_as(
+            "SELECT id,course_id,user_id,type,workflow_state,course_section_id FROM public.enrollments
+              WHERE (($1::bigint IS NULL AND id=ANY($3)) OR (course_section_id=$1 AND workflow_state <> 'deleted'))
+              AND id>$2 ORDER BY id LIMIT 1000 FOR UPDATE")
+            .bind(section).bind(cursor).bind(selection).fetch_all(&mut *tx).await?;
         let Some(last) = rows.last() else { break };
         cursor = last.0;
         let ids: Vec<_> = rows.iter().map(|e| e.0).collect();
@@ -145,16 +168,17 @@ pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<()
         users.dedup();
         let courses: std::collections::BTreeSet<_> = rows.iter().map(|e| e.1).collect();
         let now = env.now();
-        sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
+        if !restoring {
+            sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
             .bind(&ids).bind(now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE public.enrollment_states SET state = 'deleted', state_valid_until = NULL, updated_at = $2,
+            sqlx::query("UPDATE public.enrollment_states SET state = 'deleted', state_valid_until = NULL, updated_at = $2,
             lock_version = COALESCE(lock_version,0) + 1 WHERE enrollment_id = ANY($1)")
             .bind(&ids).bind(now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE public.scores SET workflow_state = 'deleted', updated_at = $2 WHERE id IN
+            sqlx::query("UPDATE public.scores SET workflow_state = 'deleted', updated_at = $2 WHERE id IN
             (SELECT id FROM public.scores WHERE enrollment_id = ANY($1) ORDER BY assignment_group_id NULLS FIRST, enrollment_id FOR UPDATE)")
             .bind(&ids).bind(now).execute(&mut *tx).await?;
-        for course in &courses {
-            let affected: Vec<i64> = sqlx::query_scalar(
+            for course in &courses {
+                let affected: Vec<i64> = sqlx::query_scalar(
                 "UPDATE public.group_memberships gm SET workflow_state = 'deleted', updated_at = $3
                  FROM public.groups g WHERE g.id = gm.group_id AND g.context_type = 'Course'
                    AND g.context_id = $1 AND gm.workflow_state <> 'deleted' AND gm.user_id = ANY($2)
@@ -167,30 +191,31 @@ pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<()
             .bind(now)
             .fetch_all(&mut *tx)
             .await?;
-            if !affected.is_empty() {
-                let leaders: Vec<(i64,Option<String>)> = sqlx::query_as(
+                if !affected.is_empty() {
+                    let leaders: Vec<(i64,Option<String>)> = sqlx::query_as(
                     "SELECT g.id, gc.auto_leader FROM public.groups g LEFT JOIN public.group_categories gc
                      ON gc.id = g.group_category_id WHERE g.id = ANY($1) AND g.leader_id = ANY($2)"
                 ).bind(&affected).bind(&users).fetch_all(&mut *tx).await?;
-                for (group, auto) in leaders {
-                    groups::sync_group_leadership(
-                        &mut tx,
-                        group,
-                        auto.as_deref(),
-                        now.and_utc().timestamp_micros() as u64,
-                        now,
-                    )
-                    .await?;
+                    for (group, auto) in leaders {
+                        groups::sync_group_leadership(
+                            &mut tx,
+                            group,
+                            auto.as_deref(),
+                            now.and_utc().timestamp_micros() as u64,
+                            now,
+                        )
+                        .await?;
+                    }
+                    // Group.joins(:group_memberships) excludes the newly deleted
+                    // memberships, so only a leader change touches the group.
                 }
-                // Group.joins(:group_memberships) excludes the newly deleted
-                // memberships, so only a leader change touches the group.
-            }
-            sqlx::query("UPDATE public.calendar_events ce SET workflow_state = 'deleted', updated_at = $3
+                sqlx::query("UPDATE public.calendar_events ce SET workflow_state = 'deleted', updated_at = $3
                 WHERE effective_context_code = $4 AND workflow_state = 'locked' AND parent_calendar_event_id IS NOT NULL
                   AND end_at >= $3 AND context_type = 'User' AND context_id = ANY($2)
                   AND NOT EXISTS (SELECT FROM public.enrollments e WHERE e.course_id = $1
                      AND e.user_id = ce.context_id AND e.workflow_state = 'active')")
                 .bind(course).bind(&users).bind(now).bind(format!("course_{course}")).execute(&mut *tx).await?;
+            }
         }
         tx.commit().await?;
         for course_id in courses {
@@ -198,10 +223,13 @@ pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<()
                 .await?
                 .ok_or_else(|| JobError::not_found("Course"))?;
             let mut students = Vec::new();
-            for (id, _, user, _, was) in rows
+            for (id, _, user, _, was, section_id) in rows
                 .iter()
                 .filter(|e| e.1 == course_id && callbacks::is_student(&e.3))
             {
+                let sec = store::section_by_id(pool, *section_id)
+                    .await?
+                    .ok_or_else(|| JobError::not_found("CourseSection"))?;
                 students.push(*user);
                 let e = store::enrollment_for_restore(pool, course_id, *id)
                     .await?
@@ -210,12 +238,13 @@ pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<()
                     store::term_by_id(pool, course.root_account_id, course.enrollment_term_id)
                         .await?;
                 let dates = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+                let target = if restoring { was.as_str() } else { "deleted" };
                 let linked = callbacks::plan_linked(
                     pool,
                     &course,
                     &e,
-                    Some(was),
-                    "deleted",
+                    (!restoring).then_some(was.as_str()),
+                    target,
                     &sec,
                     term.as_ref(),
                     &dates,
@@ -225,11 +254,12 @@ pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<()
                 .map_err(|err| JobError::new(err.0))?;
                 if !linked.is_empty() {
                     let mut tx = pool.begin().await?;
-                    callbacks::write_linked(&mut tx, &e, "deleted", &linked, now).await?;
+                    callbacks::write_linked(&mut tx, &e, target, &linked, now).await?;
                     tx.commit().await?;
                 }
             }
-            let removed: Vec<(i64,i64)> = sqlx::query_as(
+            if !restoring {
+                let removed: Vec<(i64,i64)> = sqlx::query_as(
                 "UPDATE public.assignment_override_students s SET workflow_state = 'deleted', updated_at = $3
                  FROM public.assignments a WHERE a.id = s.assignment_id AND a.context_type = 'Course'
                  AND a.context_id = $1 AND s.workflow_state <> 'deleted' AND s.user_id = ANY($2)
@@ -237,18 +267,21 @@ pub(super) async fn delete(env: &Env<'_>, section: i64, shard: i64) -> Result<()
                      AND e.course_id = $1 AND e.workflow_state <> 'deleted')
                  RETURNING s.assignment_override_id, s.user_id"
             ).bind(course_id).bind(&users).bind(now).fetch_all(pool).await?;
-            for (ov, user) in removed {
-                if let Some(assignment) = store::adhoc_override_left_empty(pool, ov, user).await? {
-                    overrides::destroy_override_rows(
-                        pool,
-                        ov,
-                        assignment,
-                        &overrides::RELOADED_DESTROY_LEAD,
-                        &CalTz::utc(),
-                        now,
-                    )
-                    .await
-                    .map_err(|err| JobError::new(err.0))?;
+                for (ov, user) in removed {
+                    if let Some(assignment) =
+                        store::adhoc_override_left_empty(pool, ov, user).await?
+                    {
+                        overrides::destroy_override_rows(
+                            pool,
+                            ov,
+                            assignment,
+                            &overrides::RELOADED_DESTROY_LEAD,
+                            &CalTz::utc(),
+                            now,
+                        )
+                        .await
+                        .map_err(|err| JobError::new(err.0))?;
+                    }
                 }
             }
             let assignments =

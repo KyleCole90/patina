@@ -3,6 +3,7 @@ mod bulk;
 mod errors;
 mod grades;
 mod import;
+mod restore;
 use super::Call;
 use canvas_jobs::queue::{Strand, priority};
 use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue as R};
@@ -14,6 +15,9 @@ pub(super) const TAGS: &[&str] = &[
     "Account#recompute_assignments_using_account_default",
     "Account#regrade_affected_assignments",
     "SisBatch#write_errors_to_file",
+    "SisBatch#restore_states_for_batch",
+    "Enrollment::BatchStateUpdater.run_call_backs_for",
+    "EnrollmentState.force_recalculation",
     "Account#clear_k5_cache",
     "Account#clear_downstream_caches",
     "Account.invalidate_inherited_caches",
@@ -38,6 +42,15 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         "Account#recompute_assignments_using_account_default" | "Account#regrade_affected_assignments"
     ) {
         return grades::perform(env, call).await;
+    }
+    if matches!(
+        call.tag.as_str(),
+        "Enrollment::BatchStateUpdater.run_call_backs_for" | "EnrollmentState.force_recalculation"
+    ) {
+        return restore::callbacks(env, call).await;
+    }
+    if call.tag == "SisBatch#restore_states_for_batch" {
+        return restore::run(env, call).await;
     }
     if call.tag == "SisBatch#write_errors_to_file" {
         return errors::write(env, call).await;
@@ -177,7 +190,14 @@ async fn invalidate_access(env: &Env<'_>, ids: Vec<i64>, states: Vec<&str>, shar
     }
 }
 
-pub(super) async fn on_permanent_failure(_: &Env<'_>, _: &Call, _: &JobError) -> Result<(), sqlx::Error> {
+pub(super) async fn on_permanent_failure(
+    env: &Env<'_>,
+    call: &Call,
+    error: &JobError,
+) -> Result<(), sqlx::Error> {
+    if call.tag == "SisBatch#restore_states_for_batch" {
+        restore::failure(env, call, error).await?;
+    }
     Ok(())
 }
 
@@ -380,5 +400,87 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(queue, value("QUEUE="));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SIS_RESTORE_ORACLE from rust/scripts/w28-jobs-sis-import/restore.rb"]
+    async fn restore_filters_preserve_unselected_changes_until_full_restore() {
+        let output = std::fs::read_to_string(std::env::var("SIS_RESTORE_ORACLE").unwrap()).unwrap();
+        let jobs: Vec<(i64, String)> = serde_json::from_str(
+            output
+                .lines()
+                .find_map(|s| s.strip_prefix("JOBS="))
+                .unwrap(),
+        )
+        .unwrap();
+        let tables: std::collections::BTreeMap<String, String> = serde_json::from_str(
+            output
+                .lines()
+                .find_map(|s| s.strip_prefix("RESULT="))
+                .unwrap(),
+        )
+        .unwrap();
+        let (pool, app) = test_app(true).await;
+        let env = Env {
+            pool: &pool,
+            flags: &app.flags,
+            local: true,
+            now: &|| "2026-06-01T00:00:00".parse().unwrap(),
+        };
+        let mut states = output.lines().filter_map(|s| s.strip_prefix("STATE="));
+        let start: chrono::NaiveDateTime =
+            sqlx::query_scalar("SELECT clock_timestamp() AT TIME ZONE 'UTC'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        for (id, tag) in jobs {
+            let row: canvas_jobs::queue::JobRow =
+                sqlx::query_as("SELECT * FROM delayed_jobs WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let call =
+                Call::parse(id, row.shard_id, &tag, row.handler.as_deref().unwrap()).unwrap();
+            let batch = bulk::record(Some(&call.receiver), "SisBatch").unwrap();
+            assert_eq!(
+                canvas_jobs::worker::perform(&env, row).await.unwrap(),
+                canvas_jobs::worker::Outcome::Completed
+            );
+            let actual: serde_json::Value = sqlx::query_scalar(
+                "SELECT jsonb_build_array(workflow_state, job_ids, ARRAY(SELECT id FROM sis_batch_roll_back_data
+                 WHERE sis_batch_id=$1 AND workflow_state='restored' ORDER BY id)) FROM sis_batches WHERE id=$1")
+                .bind(batch).fetch_one(&pool).await.unwrap();
+            assert_eq!(
+                actual,
+                serde_json::from_str::<serde_json::Value>(states.next().unwrap()).unwrap()
+            );
+        }
+        for (table, expected) in tables {
+            assert!(table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+            let key = if table == "enrollment_states" { "enrollment_id" } else { "id" };
+            let query =
+                format!("SELECT COALESCE(jsonb_agg(t ORDER BY {key}),'[]') FROM public.{table} t");
+            let mut actual: serde_json::Value =
+                sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+            let expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
+            if matches!(table.as_str(), "accounts" | "courses" | "enrollment_terms") {
+                // restore_sql uses database NOW(), independent of Timecop.
+                for (row, want) in actual
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .zip(expected.as_array().unwrap())
+                {
+                    if row["updated_at"] != want["updated_at"] {
+                        let stamp: chrono::NaiveDateTime =
+                            row["updated_at"].as_str().unwrap().parse().unwrap();
+                        assert!((start..=chrono::Utc::now().naive_utc()).contains(&stamp));
+                        row["updated_at"] = want["updated_at"].clone();
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "{table}");
+        }
     }
 }

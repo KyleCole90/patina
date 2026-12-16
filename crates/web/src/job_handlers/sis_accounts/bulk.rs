@@ -17,7 +17,7 @@ fn field<'a>(object: &'a R, name: &str) -> Option<&'a R> {
         .find_map(|(key, value)| matches!(key, R::Str(s) | R::Symbol(s) if s == name).then_some(value))
 }
 
-fn record(value: Option<&R>, expected: &str) -> Result<i64, JobError> {
+pub(super) fn record(value: Option<&R>, expected: &str) -> Result<i64, JobError> {
     match value {
         Some(R::ActiveRecord { class, id }) if class == expected => Ok(*id),
         _ => Err(JobError::new(format!("Expected {expected}"))),

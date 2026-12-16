@@ -1,7 +1,7 @@
 //! Course jobs using the same enrollment and grade publication services as requests.
 mod homeroom;
 pub(super) use homeroom::sync as sync_homeroom_enrollments;
-mod sections;
+pub(super) mod sections;
 use super::Call;
 use canvas_core::yaml::RubyValue as R;
 use canvas_db::courses_rows as db;
