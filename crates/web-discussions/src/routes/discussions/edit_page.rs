@@ -871,7 +871,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     env.insert("context_id".into(), json!(course_id));
     env.insert("context_type".into(), json!("Course"));
     if is_new || asg_id.is_none() {
-        let jwt_key = jwt_encryption_key()?;
+        let jwt_key = crate::security_yml::signing_key()?;
         env.insert(
             "ASSIGNMENT_SECURE_PARAMS".into(),
             json!(assignment_secure_params_jwt(jwt_key)),

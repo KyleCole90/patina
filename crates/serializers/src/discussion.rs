@@ -608,7 +608,7 @@ pub struct DiscussionView<'a> {
     pub view: &'a View<'a>,
     pub rows: &'a DiscussionRows,
     pub encryption_key: &'a str,
-    pub jwt_key: &'a str,
+    pub jwt_key: Option<&'a str>,
 }
 
 impl<'a> DiscussionView<'a> {

@@ -8,13 +8,21 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::api::Fallback;
 
-/// `CanvasSecurity.jwt_encryption_keys`. Where the list is empty or a key
-/// isn't 64 characters, Rails raises at the first token it signs or reads.
-/// Handlers here look the key up before they know whether the response
-/// needs one (Rails' discussion and module APIs answer 200 without it), so
-/// the request goes to Rails, which raises or not by itself.
+/// CanvasSecurity.decode_jwt appends these keys before trying any
+/// caller-provided key. A configuration error is a RuntimeError.
 pub fn jwt_encryption_keys() -> Result<&'static [String], Fallback> {
-    configured().as_deref().map_err(|_| Fallback("jwt encryption key missing"))
+    configured().as_deref().map_err(|message| Fallback::raised("RuntimeError", (*message).into()))
+}
+
+/// A module, discussion or submission may not render an assignment.
+/// Keep the serializer preflight signature, but defer the error until
+/// assignment_json actually signs secure_params.
+pub fn assignment_key() -> Result<Option<&'static str>, Fallback> {
+    Ok(jwt_encryption_keys_or_none().first().map(String::as_str))
+}
+
+pub fn assignment_key_error() -> &'static str {
+    configured().as_ref().err().copied().unwrap_or("jwt encryption key required, see config/security.yml")
 }
 
 /// The keys, or none where [`jwt_encryption_keys`] raises. Only for readers

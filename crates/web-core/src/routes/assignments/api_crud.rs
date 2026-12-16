@@ -383,7 +383,7 @@ pub fn decode_secure_params_lti_id(token: &str) -> Result<Option<String>, Fallba
     let Ok(sig_bytes) = URL_SAFE_NO_PAD.decode(s_b64) else {
         return Ok(None);
     };
-    let jwt_key = jwt_encryption_key()?;
+    let jwt_key = crate::security_yml::signing_key()?;
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(jwt_key.as_bytes()) else {
         return Ok(None);
     };

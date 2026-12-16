@@ -237,7 +237,7 @@ async fn modules_serializers_match_rails() {
                     view: v,
                     rows: ar,
                     encryption_key: TEST_ENC_KEY,
-                    jwt_key: TEST_JWT_KEY,
+                    jwt_key: Some(TEST_JWT_KEY),
                 }
             });
             let mv = ModuleView {

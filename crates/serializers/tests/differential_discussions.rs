@@ -209,7 +209,7 @@ async fn eval_case(
             view: &view,
             rows: &rows,
             encryption_key: TEST_ENC_KEY,
-            jwt_key: TEST_JWT_KEY,
+            jwt_key: Some(TEST_JWT_KEY),
         };
         result = match c.kind.as_str() {
             "discussion_topic" => {
@@ -237,6 +237,7 @@ async fn eval_case(
                     include_root_topic_fields: !rtf.is_empty(),
                     batch_mode: false,
                     no_avatar_fallback: false,
+                    no_verifiers: false,
                 };
                 dv.discussion_topic_api_json(a["topic"].as_i64().unwrap(), &targs)
                     .map(Value::Object)

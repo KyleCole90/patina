@@ -36,6 +36,10 @@ pub mod user;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unported(pub &'static str);
 
+impl Unported {
+    pub const JWT_KEY: Self = Self("assignment secure_params signing key");
+}
+
 /// `api_user_content` rendered ahead of serializing, by `location` (an asset
 /// string such as `assignment_12`): the raw HTML it was rendered from, and the
 /// output or the reason Rust can't render it.

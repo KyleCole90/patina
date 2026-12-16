@@ -177,8 +177,11 @@ pub async fn page_course_id(
 }
 
 impl From<Unported> for Fallback {
-    fn from(Unported(why): Unported) -> Fallback {
-        Fallback(why)
+    fn from(error: Unported) -> Fallback {
+        if error == Unported::JWT_KEY {
+            return Fallback::raised("RuntimeError", crate::security_yml::assignment_key_error().into());
+        }
+        Fallback(error.0)
     }
 }
 

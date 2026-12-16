@@ -203,6 +203,9 @@ pub fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
         let (ar, pg_class) = classes(&p.code);
         return (ar.to_string(), format!("{pg_class}: {pg} caused by {pg}"));
     }
+    if e.downcast_ref::<canvas_serializers::Unported>() == Some(&canvas_serializers::Unported::JWT_KEY) {
+        return ("RuntimeError".into(), crate::security_yml::assignment_key_error().into());
+    }
     if let Some(r) = e.downcast_ref::<RubyError>() {
         return (r.class.to_string(), r.message.clone());
     }

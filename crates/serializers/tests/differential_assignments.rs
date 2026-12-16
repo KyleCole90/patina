@@ -320,7 +320,7 @@ async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> 
                 view: &view,
                 rows: &rows,
                 encryption_key: if tamper { "tampered-key-00000000000000000000" } else { TEST_ENC_KEY },
-                jwt_key: TEST_JWT_KEY,
+                jwt_key: Some(TEST_JWT_KEY),
             };
             run(&av, c)
         };

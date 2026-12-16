@@ -124,7 +124,7 @@ pub fn sub_encryption_key(call: &Call) -> Result<&str, Fallback> {
     Ok(call.ctx.app.encryption_keys.current())
 }
 
-pub use crate::security_yml::jwt_encryption_key as sub_jwt_key;
+pub use crate::security_yml::assignment_key as sub_jwt_key;
 
 /// Student enrollment scope filter matching `Course#student_enrollments`,
 /// `Course#all_student_enrollments`, `Course#all_accepted_student_enrollments`, etc.

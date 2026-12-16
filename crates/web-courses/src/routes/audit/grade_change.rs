@@ -1016,4 +1016,4 @@ async fn ask_with_coursework<T>(
         .await?)
 }
 
-use crate::security_yml::jwt_encryption_key;
+use crate::security_yml::assignment_key as jwt_encryption_key;

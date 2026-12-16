@@ -1316,7 +1316,7 @@ fn sign_secure_params_jwt(lti_assignment_id: &str) -> Result<String, Fallback> {
     let payload = json!({ "lti_assignment_id": lti_assignment_id });
     Ok(crate::routes::lti::crypto::sign_jwt_hs256(
         &payload,
-        jwt_encryption_key()?,
+        crate::security_yml::signing_key()?,
     ))
 }
 

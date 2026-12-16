@@ -358,7 +358,7 @@ pub async fn module_items_visible_to(
     Ok(tags)
 }
 
-pub use crate::security_yml::jwt_encryption_key;
+pub use crate::security_yml::assignment_key as jwt_encryption_key;
 
 /// `ConditionalRelease::Service.enabled_in_context?(course)` -> `course.conditional_release?`
 /// (`add_setting :conditional_release, default: false, boolean: true, inherited: true`).

@@ -471,7 +471,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     if is_new || existing_topic.as_ref().is_some_and(|t| t.assignment_id.is_none()) {
         env.insert(
             "ASSIGNMENT_SECURE_PARAMS".into(),
-            json!(assignment_secure_params_jwt(jwt_encryption_key()?)),
+            json!(assignment_secure_params_jwt(crate::security_yml::signing_key()?)),
         );
     }
     if let (Some(ce), Some(cc)) = (&course_env, &course_chain) {

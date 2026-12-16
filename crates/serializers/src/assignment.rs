@@ -944,7 +944,7 @@ pub struct AssignmentView<'a> {
     pub view: &'a View<'a>,
     pub rows: &'a AssignmentRows,
     pub encryption_key: &'a str,
-    pub jwt_key: &'a str,
+    pub jwt_key: Option<&'a str>,
 }
 
 #[derive(Clone, Debug)]
@@ -1268,7 +1268,7 @@ impl AssignmentView<'_> {
         let include_lti_desc = description.as_deref().is_some_and(|d| !d.trim().is_empty());
         hash.insert(
             "secure_params".into(),
-            Value::String(self.secure_params_jwt(&lti_cid_for_jwt, a.description.as_deref(), include_lti_desc)),
+            Value::String(self.secure_params_jwt(&lti_cid_for_jwt, a.description.as_deref(), include_lti_desc)?),
         );
         hash.insert("lti_context_id".into(), opt(a.lti_context_id.clone()));
         hash.insert("course_id".into(), course_id.into());
@@ -1925,7 +1925,8 @@ impl AssignmentView<'_> {
         Ok(out)
     }
 
-    fn secure_params_jwt(&self, lti_context_id: &str, raw_description: Option<&str>, include_description: bool) -> String {
+    fn secure_params_jwt(&self, lti_context_id: &str, raw_description: Option<&str>, include_description: bool) -> Result<String, Unported> {
+        let key = self.jwt_key.ok_or(Unported::JWT_KEY)?;
         let header = b64url_nopad(br#"{"typ":"JWT","alg":"HS256"}"#);
         let mut payload_map = Map::new();
         payload_map.insert("lti_assignment_id".into(), Value::String(lti_context_id.to_string()));
@@ -1948,8 +1949,8 @@ impl AssignmentView<'_> {
         }
         let payload = b64url_nopad(escaped.as_bytes());
         let signing_input = format!("{header}.{payload}");
-        let sig = b64url_nopad(&hmac_sha256_bytes(self.jwt_key.as_bytes(), signing_input.as_bytes()));
-        format!("{signing_input}.{sig}")
+        let sig = b64url_nopad(&hmac_sha256_bytes(key.as_bytes(), signing_input.as_bytes()));
+        Ok(format!("{signing_input}.{sig}"))
     }
 
     fn lti_resource_link_id(&self, assignment_id: i64) -> Option<String> {

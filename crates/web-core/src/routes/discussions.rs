@@ -172,7 +172,7 @@ pub fn view<'v>(call: &'v Call, p: &'v Policy<'v>, rows: &'v Rows) -> View<'v> {
     }
 }
 
-pub use crate::security_yml::jwt_encryption_key;
+pub use crate::security_yml::assignment_key as jwt_encryption_key;
 
 pub fn encryption_key(call: &Call) -> Result<&str, Fallback> {
     Ok(call.ctx.app.encryption_keys.current())

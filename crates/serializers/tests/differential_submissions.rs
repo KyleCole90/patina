@@ -204,7 +204,7 @@ async fn run_case(
             view: &view,
             rows: &rows,
             encryption_key: TEST_ENC_KEY,
-            jwt_key: TEST_JWT_KEY,
+            jwt_key: Some(TEST_JWT_KEY),
         };
         let res = match c.kind.as_str() {
             "submission" => full_submission_json(
