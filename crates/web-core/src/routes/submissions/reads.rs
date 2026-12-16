@@ -193,6 +193,27 @@ pub async fn render_submissions_batch_as(
     anonymize_user_id: bool,
     as_assignment: &[(i64, i64)],
 ) -> Result<HashMap<i64, Value>, Fallback> {
+    render_submissions_for_viewer(
+        call, call.ctx.login.as_ref().map(|l| l.user.id), course_id, sub_ids, asg_ids,
+        extra_users, includes, response_fields, exclude_response_fields, anonymize_user_id, as_assignment,
+    ).await
+}
+
+/// AssignmentsApiController can project a different course user's assignments.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_submissions_for_viewer(
+    call: &Call,
+    viewer: Option<i64>,
+    course_id: i64,
+    sub_ids: &[i64],
+    asg_ids: &[i64],
+    extra_users: &[i64],
+    includes: &[String],
+    response_fields: Option<&[String]>,
+    exclude_response_fields: &[String],
+    anonymize_user_id: bool,
+    as_assignment: &[(i64, i64)],
+) -> Result<HashMap<i64, Value>, Fallback> {
     let repoint = |rows: &mut AssignmentRows| {
         for (sid, aid) in as_assignment {
             if let Some(s) = rows.submissions.get_mut(sid) {
@@ -203,7 +224,6 @@ pub async fn render_submissions_batch_as(
     if sub_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
@@ -301,7 +321,8 @@ pub async fn render_submissions_batch_as(
     let jk = sub_jwt_key()?;
     let (rendered, to_mark_read): (HashMap<i64, Value>, Vec<(i64, bool)>) = perm
         .ask(|p| {
-            let v = view(call, p, &rows.base);
+            let mut v = view(call, p, &rows.base);
+            v.viewer = viewer;
             let av = AssignmentView {
                 view: &v,
                 rows: &rows,
