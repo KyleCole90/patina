@@ -642,7 +642,7 @@ pub async fn write_in_zone(
 /// Registration broadcasts addressed directly to a channel have no policy
 /// and can also be plain-text SMS or Slack deliveries.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_on(
+pub async fn write_on(
     conn: &mut sqlx::PgConnection,
     n: &Notification,
     plan: &Plan,
@@ -742,8 +742,20 @@ async fn write_on_zoned(
             ids.push(id);
         }
     }
+    enqueue_dispatch(conn, &ids, dispatch_at, now, zone_name, local_now).await?;
+    Ok(ids)
+}
+
+pub async fn enqueue_dispatch(
+    conn: &mut sqlx::PgConnection,
+    ids: &[i64],
+    dispatch_at: NaiveDateTime,
+    now: NaiveDateTime,
+    zone_name: &str,
+    local_now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     // `MessageDispatcher.batch_dispatch`: one DeliverWorker, or one deliver_batch job
-    let (tag, handler) = match ids.as_slice() {
+    let (tag, handler) = match ids {
         [] => ("", String::new()),
         [id] => (
             "MessageDispatcher::DeliverWorker#perform",
@@ -779,7 +791,7 @@ async fn write_on_zoned(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(ids)
+    Ok(())
 }
 
 /// `Course#participants(by_date: true)`: `participating_admins_by_date` then

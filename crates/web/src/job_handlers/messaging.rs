@@ -16,6 +16,8 @@ mod bulk;
 mod captions;
 mod channels;
 mod delivery;
+mod digest;
+mod dispatch;
 mod failures;
 mod instructors;
 mod mailqueue;
@@ -24,6 +26,9 @@ mod streams;
 mod topics;
 
 pub(super) const TAGS: &[&str] = &[
+    "DelayedMessage.summarize",
+    "MessageDispatcher.deliver_batch",
+    "MessageDispatcher::DeliverWorker#perform",
     "Services::SubmitHomeworkService::EmailWorker#perform",
     "Message#create_stream_items",
     "SubmissionComment#create_stream_items",
@@ -78,6 +83,9 @@ pub(super) const TAGS: &[&str] = &[
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     match (call.tag.as_str(), call.args.as_slice()) {
+        ("DelayedMessage.summarize", [R::Array(ids)]) => digest::summarize(env, ids).await,
+        ("MessageDispatcher.deliver_batch", [R::Array(items)]) => dispatch::batch(env, items).await,
+        ("MessageDispatcher::DeliverWorker#perform", []) => dispatch::single(env, call).await,
         ("Services::SubmitHomeworkService::EmailWorker#perform", []) => {
             channels::upload_failed(env, call).await
         }
@@ -295,7 +303,10 @@ fn text(value: &R) -> Option<&str> {
 }
 
 fn field<'a>(value: &'a R, name: &str) -> &'a R {
-    if let R::Hash(fields) | R::HashWithIndifferentAccess(fields) = value {
+    if let R::Hash(fields)
+    | R::HashWithIndifferentAccess(fields)
+    | R::Object { ivars: fields, .. } = value
+    {
         if let Some((_, value)) = fields.iter().rev().find(|(k, _)| text(k) == Some(name)) {
             return value;
         }

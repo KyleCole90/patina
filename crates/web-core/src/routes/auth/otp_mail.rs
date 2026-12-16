@@ -16,6 +16,13 @@ pub async fn send_notification(
     app: &crate::AppState, now: chrono::DateTime<chrono::Utc>, request_id: &str,
     global_id: &str, body: &str, kind: &str, to: &str, priority: bool,
 ) -> Result<(), Fallback> {
+    send_to_target(app, now, request_id, global_id, body, kind, &serde_json::json!(to), priority).await
+}
+
+pub async fn send_to_target(
+    app: &crate::AppState, now: chrono::DateTime<chrono::Utc>, request_id: &str,
+    global_id: &str, body: &str, kind: &str, to: &serde_json::Value, priority: bool,
+) -> Result<(), Fallback> {
     use yaml_rust2::Yaml;
     // `Canvas.load_config_file_or_consul("notification_service", failsafe_cache: true)`
     let conf = match config_file("notification_service") {
@@ -152,17 +159,22 @@ pub async fn deliver(ctx: &Ctx, mail: Mail) -> Result<(), Fallback> {
 /// sender still comes from the outgoing mail configuration.
 pub async fn deliver_from(ctx: &Ctx, mail: Mail, from_name: Option<&str>) -> Result<(), Fallback> {
     let cfg = crate::api::outgoing_mail::config();
-    let text = render(ctx, cfg, &mail, from_name);
+    let text = render(ctx, cfg, &mail, from_name, None);
     if feature_enabled(ctx, None, "notification_service").await? {
         let mut tag = [0u8; 10];
         getrandom::fill(&mut tag).expect("OS randomness");
         let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
         return notification_service(ctx, &format!("direct:{hex}"), &text, "email", &mail.to, false).await;
     }
+    deliver_rendered(&mail.to, &text).await
+}
+
+pub async fn deliver_rendered(to: &str, text: &str) -> Result<(), Fallback> {
+    let cfg = crate::api::outgoing_mail::config();
     // `perform_deliveries` is off for the `test` method; `letter_opener` and
     // `sendmail` don't apply to a server
     match cfg.delivery_method.trim_start_matches(':') {
-        "smtp" => smtp_send(cfg, &from_address(cfg), &mail.to, &text).await,
+        "smtp" => smtp_send(cfg, &from_address(cfg), to, text).await,
         "test" => Ok(()),
         other => Err(Fallback::raised("ArgumentError", format!("Invalid delivery method :{other}"))),
     }
@@ -176,21 +188,39 @@ pub fn from_address(cfg: &Config) -> String {
         .unwrap_or_else(|| format!("notifications@{}", cfg.domain))
 }
 
+/// IncomingMail::ReplyToAddress uses the stored message's identity for
+/// routing replies. Unsaved direct mail has no id and a creation epoch of 0.
+pub struct StoredReply<'a> {
+    pub id: i64,
+    pub short_id: &'a str,
+    pub epoch: i64,
+    pub name: Option<&'a str>,
+    pub error_report_from: Option<&'a str>,
+}
+
 /// `Mail::Message#to_s` for what `Mailer#create_message` builds.
-fn render(ctx: &Ctx, cfg: &Config, mail: &Mail, from_name: Option<&str>) -> String {
+pub fn render(ctx: &Ctx, cfg: &Config, mail: &Mail, from_name: Option<&str>, reply: Option<StoredReply<'_>>) -> String {
     let now = ctx.clock.now();
     let from = from_address(cfg);
     let name = from_name.or_else(|| cfg.default_name.as_deref().filter(|n| !n.is_empty())).unwrap_or("Instructure Canvas");
-    // `IncomingMail::ReplyToAddress#address` for an unsaved message: a random
-    // pool address, `secure_id` of an empty short id, and created_at 0
-    let pool = if cfg.reply_to_addresses.is_empty() { vec![from.clone()] } else { cfg.reply_to_addresses.clone() };
-    let mut r = [0u8; 4];
-    getrandom::fill(&mut r).expect("OS randomness");
-    let pick = &pool[u32::from_le_bytes(r) as usize % pool.len()];
+    let pool = if cfg.reply_to_addresses.is_empty() { std::slice::from_ref(&from) } else { &cfg.reply_to_addresses };
+    let (index, short, epoch) = match &reply {
+        Some(r) => (r.id as usize, r.short_id, r.epoch),
+        None => {
+            let mut random = [0u8; 4];
+            getrandom::fill(&mut random).expect("OS randomness");
+            (u32::from_le_bytes(random) as usize, "", 0)
+        }
+    };
+    let pick = &pool[index % pool.len()];
     let (local, domain) = pick.split_once('@').unwrap_or((pick, ""));
-    let key = ctx.app.encryption_keys.first().map(String::as_str).unwrap_or_default();
-    let secure_id = &canvas_core::token::hashed("", key)[..16];
-    let reply_to = format!("{local}+{secure_id}--0@{domain}");
+    let secure_id = &canvas_core::token::hashed(short, ctx.app.encryption_keys.current())[..16];
+    let address = reply.as_ref().and_then(|r| r.error_report_from).map(str::to_owned)
+        .unwrap_or_else(|| format!("{local}+{secure_id}-{short}-{epoch}@{domain}"));
+    let reply_to = match reply.and_then(|r| r.name).filter(|s| !s.trim().is_empty()) {
+        Some(display) => quoted_address(display, &address),
+        None => address,
+    };
     let host = std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "localhost".into());
     let mut headers = vec![
         format!("Date: {}", now.format("%a, %d %b %Y %H:%M:%S +0000")),

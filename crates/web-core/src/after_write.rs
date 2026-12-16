@@ -169,6 +169,12 @@ pub fn note_cause(cause: &str) {
     });
 }
 
+/// Jobs use the same transport as the request path. Read its exception
+/// before the task-local scope exits so retry decisions see the SMTP code.
+pub fn raised_exception() -> Option<(String, String)> {
+    STATE.try_with(|s| s.borrow().raised.clone()).ok().flatten()
+}
+
 /// The exception the 500 page raised after the action's own.
 pub fn take_nested() -> Option<(String, String)> {
     STATE.try_with(|s| s.borrow_mut().nested.take()).ok().flatten()
