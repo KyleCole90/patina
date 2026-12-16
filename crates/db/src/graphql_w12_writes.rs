@@ -387,15 +387,29 @@ pub async fn find_conflicting_allocation_rule(
     .await
 }
 
-pub async fn update_allocation_rule_applies(
-    pool: &PgPool,
-    id: i64,
-    applies_to_assessor: bool,
-    now: NaiveDateTime,
-) -> Result<(), Error> {
-    sqlx::query("UPDATE allocation_rules SET applies_to_assessor = $2, updated_at = $3 WHERE id = $1")
+#[derive(FromRow)]
+pub struct ActiveRule {
+    pub assignment_id: i64,
+    pub assessor_id: i64,
+    pub assessee_id: i64,
+    pub must_review: bool,
+    pub review_permitted: bool,
+    pub applies_to_assessor: bool,
+}
+
+pub async fn active_allocation_rule(pool: &PgPool, id: i64) -> Result<Option<ActiveRule>, Error> {
+    sqlx::query_as(
+        "SELECT assignment_id, assessor_id, assessee_id, must_review, review_permitted, applies_to_assessor
+         FROM allocation_rules WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn delete_allocation_rule(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE allocation_rules SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(id)
-        .bind(applies_to_assessor)
         .bind(now)
         .execute(pool)
         .await?;
@@ -499,35 +513,60 @@ pub async fn allocation_conflict(pool: &PgPool, assignment_id: i64, assessor_id:
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_allocation_rule(
+#[derive(FromRow)]
+pub struct SavedRule {
+    pub id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub struct AllocationChange {
+    pub id: Option<i64>,
+    pub assessor: i64,
+    pub assessee: i64,
+    pub must_review: bool,
+    pub review_permitted: bool,
+    pub applies_to_assessor: bool,
+}
+
+/// Each mutation runs inside a single transaction. Active Record skips timestamp
+/// changes for matching rules whose relationship and wording did not change.
+pub async fn save_allocation_rules(
     pool: &PgPool,
     root_account_id: i64,
     course_id: i64,
     assignment_id: i64,
-    assessor_id: i64,
-    assessee_id: i64,
-    must_review: bool,
-    review_permitted: bool,
-    applies_to_assessor: bool,
+    changes: &[AllocationChange],
     now: NaiveDateTime,
-) -> Result<i64, Error> {
-    sqlx::query_scalar(
-        "INSERT INTO allocation_rules (root_account_id, course_id, assignment_id, assessor_id, assessee_id, \
-         must_review, review_permitted, applies_to_assessor, workflow_state, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9) RETURNING id",
-    )
-    .bind(root_account_id)
-    .bind(course_id)
-    .bind(assignment_id)
-    .bind(assessor_id)
-    .bind(assessee_id)
-    .bind(must_review)
-    .bind(review_permitted)
-    .bind(applies_to_assessor)
-    .bind(now)
-    .fetch_one(pool)
-    .await
+) -> Result<Vec<SavedRule>, Error> {
+    let mut tx = pool.begin().await?;
+    let mut rows = Vec::with_capacity(changes.len());
+    for change in changes {
+        let query = if let Some(id) = change.id {
+            sqlx::query_as::<_, SavedRule>(
+                "UPDATE allocation_rules SET assessor_id = $1, assessee_id = $2,
+                 must_review = $3, review_permitted = $4, applies_to_assessor = $5,
+                 updated_at = CASE WHEN (assessor_id, assessee_id, must_review, review_permitted, applies_to_assessor)
+                   IS DISTINCT FROM ($1,$2,$3,$4,$5) THEN $6 ELSE updated_at END
+                 WHERE id = $7 RETURNING id, created_at, updated_at",
+            )
+            .bind(change.assessor).bind(change.assessee).bind(change.must_review)
+            .bind(change.review_permitted).bind(change.applies_to_assessor).bind(now).bind(id)
+        } else {
+            sqlx::query_as::<_, SavedRule>(
+                "INSERT INTO allocation_rules (root_account_id, course_id, assignment_id, assessor_id, assessee_id,
+                 must_review, review_permitted, applies_to_assessor, workflow_state, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9)
+                 RETURNING id, created_at, updated_at",
+            )
+            .bind(root_account_id).bind(course_id).bind(assignment_id)
+            .bind(change.assessor).bind(change.assessee).bind(change.must_review)
+            .bind(change.review_permitted).bind(change.applies_to_assessor).bind(now)
+        };
+        rows.push(query.fetch_one(&mut *tx).await?);
+    }
+    tx.commit().await?;
+    Ok(rows)
 }
 
 pub async fn user_name(pool: &PgPool, id: i64) -> Result<Option<String>, Error> {

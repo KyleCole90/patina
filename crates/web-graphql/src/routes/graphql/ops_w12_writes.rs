@@ -785,20 +785,27 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
 
 // ---- CreateAllocationRule ----
 
-/// `Mutations::CreateAllocationRule`: full parity (reciprocal, prohibited,
-/// `create_or_find_new_rule`, and ActiveModel validation errors).
 async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
-    let Some(input) = req.variables.get("input").and_then(Value::as_object) else {
-        return required_variable(req, "input");
-    };
+    super::exec::roots::registered_mutation(req, DOC_CREATE_ALLOCATION_RULE).await
+}
+
+/// AllocationRuleBase validates all rules before saving. Only the first
+/// pair replaces the original rule. Subsequent pairs can reuse matching rows.
+pub(super) async fn allocation_rule(
+    req: &GqlRequest, field: &str, action: &str, input: &Value,
+    finish: impl FnOnce(Value) -> Outcome,
+) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let field = "createAllocationRule";
-
-    let aid = match prepared_id_for(req, field, input.get("assignmentId"), "Assignment") {
+    let (key, kind, missing) = if action == "create" {
+        ("assignmentId", "Assignment", "Assignment not found")
+    } else {
+        ("ruleId", "AllocationRule", "Allocation rule not found")
+    };
+    let id = match prepared_id_for(req, field, input.get(key), kind) {
         Err(res) => return res,
         Ok(Some(IdArg::Id(id))) => id,
-        Ok(Some(_)) => return root_field_error_t(req, field, "Assignment not found", &[]).await,
+        Ok(Some(_)) => return root_field_error_t(req, field, missing, &[]).await,
         Ok(None) => return required_variable(req, "input"),
     };
     let assessor_pairs = match prepared_id_list_for(req, field, input.get("assessorIds"), "User") {
@@ -810,15 +817,18 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
         Ok(v) => v,
     };
 
-    let must_review = input.get("mustReview").and_then(Value::as_bool).unwrap_or(true);
-    let review_permitted = input.get("reviewPermitted").and_then(Value::as_bool).unwrap_or(true);
-    let applies_to_assessor = input.get("appliesToAssessor").and_then(Value::as_bool).unwrap_or(true);
-    let reciprocal = input.get("reciprocal").and_then(Value::as_bool).unwrap_or(false);
-
+    let original = if action == "create" {
+        None
+    } else if let Some(row) = wdb::active_allocation_rule(pool, id).await.map_err(db_err)? {
+        Some(row)
+    } else {
+        return root_field_error_t(req, field, missing, &[]).await;
+    };
+    let aid = original.as_ref().map_or(id, |row| row.assignment_id);
     let Some(asg) = wdb::assignment_brief(pool, aid)
         .await
         .map_err(db_err)?
-        .filter(|a| a.assignment_type == "Assignment" && a.workflow_state != "deleted" && a.context_type == "Course")
+        .filter(|a| a.assignment_type == "Assignment" && (action != "create" || a.workflow_state != "deleted") && a.context_type == "Course")
     else {
         return root_field_error_t(req, field, "Assignment not found", &[]).await;
     };
@@ -838,59 +848,79 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
         )
         .await;
     }
-    if !perm.context_grants(&ctx, me, "manage_assignments_add").await? {
+    let scope = CourseworkScope { assignments: vec![aid], ..Default::default() };
+    coursework_facts::load(pool, &mut perm.facts, &scope).await.map_err(db_err)?;
+    let (allowed, grade) = perm.ask(|p| {
+        p.facts.coursework.assignments.get(&aid).map_or((false, false), |assignment| {
+            (p.grants(assignment, me, action), p.grants(assignment, me, "grade"))
+        })
+    }).await?;
+    if !allowed {
         return root_field_error(req, field, "not found");
     }
+    // SoftDeletable#destroy calls save!, so deletion must validate the original pair.
+    let deleting = original.as_ref().filter(|_| action == "delete");
+    let flag = |key: &str| input.get(key).and_then(Value::as_bool).unwrap_or(true);
+    let must_review = deleting.map_or_else(|| flag("mustReview"), |row| row.must_review);
+    let review_permitted = deleting.map_or_else(|| flag("reviewPermitted"), |row| row.review_permitted);
+    let applies_to_assessor = deleting.map_or_else(|| flag("appliesToAssessor"), |row| row.applies_to_assessor);
+    let reciprocal = input.get("reciprocal").and_then(Value::as_bool).unwrap_or(false);
 
-    // `validate_id_arrays!`
-    if reciprocal {
-        if assessor_pairs.len() > 1 {
-            return root_field_error_t(req, field, "Only one assessor is allowed when creating reciprocal rules", &[]).await;
-        }
-        if assessee_pairs.len() > 1 {
-            return root_field_error_t(req, field, "Only one assessee is allowed when creating reciprocal rules", &[]).await;
-        }
-    } else if applies_to_assessor {
-        if assessor_pairs.len() > 1 {
-            return root_field_error_t(req, field, "Only one assessor is allowed when rule applies to assessor", &[]).await;
-        }
-    } else if assessee_pairs.len() > 1 {
-        return root_field_error_t(req, field, "Only one assessee is allowed when rule applies to assessee", &[]).await;
-    }
-    if assessor_pairs.is_empty() {
-        return root_field_error_t(req, field, "At least one assessor is required", &[]).await;
-    }
-    if assessee_pairs.is_empty() {
-        return root_field_error_t(req, field, "At least one assessee is required", &[]).await;
-    }
-    if assessor_pairs.len() > 50 {
-        return root_field_error_t(req, field, "A maximum of 50 assessors can be provided at once", &[]).await;
-    }
-    if assessee_pairs.len() > 50 {
-        return root_field_error_t(req, field, "A maximum of 50 assessees can be provided at once", &[]).await;
-    }
-
-    let assessors: Vec<i64> = assessor_pairs.iter().map(|(_, id)| id.unwrap_or(0)).collect();
-    let assessees: Vec<i64> = assessee_pairs.iter().map(|(_, id)| id.unwrap_or(0)).collect();
-    let pairs: Vec<(i64, i64)> = if reciprocal {
-        vec![(assessors[0], assessees[0]), (assessees[0], assessors[0])]
-    } else if applies_to_assessor {
-        assessees.iter().map(|&s| (assessors[0], s)).collect()
+    let pairs: Vec<(i64, i64)> = if let Some(row) = deleting {
+        vec![(row.assessor_id, row.assessee_id)]
     } else {
-        assessors.iter().map(|&s| (s, assessees[0])).collect()
+        // `validate_id_arrays!`
+        if reciprocal {
+            if assessor_pairs.len() > 1 {
+                return root_field_error_t(req, field, "Only one assessor is allowed when creating reciprocal rules", &[]).await;
+            }
+            if assessee_pairs.len() > 1 {
+                return root_field_error_t(req, field, "Only one assessee is allowed when creating reciprocal rules", &[]).await;
+            }
+        } else if applies_to_assessor {
+            if assessor_pairs.len() > 1 {
+                return root_field_error_t(req, field, "Only one assessor is allowed when rule applies to assessor", &[]).await;
+            }
+        } else if assessee_pairs.len() > 1 {
+            return root_field_error_t(req, field, "Only one assessee is allowed when rule applies to assessee", &[]).await;
+        }
+        if assessor_pairs.is_empty() {
+            return root_field_error_t(req, field, "At least one assessor is required", &[]).await;
+        }
+        if assessee_pairs.is_empty() {
+            return root_field_error_t(req, field, "At least one assessee is required", &[]).await;
+        }
+        if assessor_pairs.len() > 50 {
+            return root_field_error_t(req, field, "A maximum of 50 assessors can be provided at once", &[]).await;
+        }
+        if assessee_pairs.len() > 50 {
+            return root_field_error_t(req, field, "A maximum of 50 assessees can be provided at once", &[]).await;
+        }
+
+        let assessors: Vec<i64> = assessor_pairs.iter().map(|(_, id)| id.unwrap_or(0)).collect();
+        let assessees: Vec<i64> = assessee_pairs.iter().map(|(_, id)| id.unwrap_or(0)).collect();
+        if reciprocal {
+            vec![(assessors[0], assessees[0]), (assessees[0], assessors[0])]
+        } else if applies_to_assessor {
+            assessees.iter().map(|&s| (assessors[0], s)).collect()
+        } else {
+            assessors.iter().map(|&s| (s, assessees[0])).collect()
+        }
     };
 
     let ContextObj::Course(course) = ctx else { unreachable!() };
     let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
     let only_overrides = asg.only_visible_to_overrides == Some(true);
 
-    let mut planned: Vec<(i64, i64, Option<wdb::ExistingAllocationRule>)> = Vec::with_capacity(pairs.len());
+    let mut planned = Vec::with_capacity(pairs.len());
     let mut alloc_errors: Vec<Value> = Vec::new();
-    for &(assessor, assessee) in &pairs {
-        let existing = wdb::find_matching_allocation_rule(pool, asg.id, assessor, assessee, must_review, review_permitted)
-            .await
-            .map_err(db_err)?;
-        let existing_id = existing.as_ref().map(|r| r.id);
+    for (index, &(assessor, assessee)) in pairs.iter().enumerate() {
+        let existing_id = if index == 0 && original.is_some() {
+            Some(id)
+        } else {
+            wdb::find_matching_allocation_rule(pool, asg.id, assessor, assessee, must_review, review_permitted)
+                .await.map_err(db_err)?.map(|rule| rule.id)
+        };
         let ar_s = assessor.to_string();
         let ae_s = assessee.to_string();
 
@@ -972,53 +1002,54 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
             );
             alloc_errors.push(json!({"message": msg, "attribute": "assessee_id", "attributeId": ae_s}));
         }
-        planned.push((assessor, assessee, existing));
+        planned.push(wdb::AllocationChange {
+            id: existing_id, assessor, assessee, must_review, review_permitted, applies_to_assessor,
+        });
+    }
+
+    if deleting.is_some() {
+        if !alloc_errors.is_empty() {
+            let errors: Vec<Value> = alloc_errors.iter().map(|error| json!({
+                "field":error["attribute"], "message":error["message"], "error_code":error["message"],
+            })).collect();
+            return Ok(req.call.enc.render(axum::http::StatusCode::UNPROCESSABLE_ENTITY, json!({"errors":errors})));
+        }
+        wdb::delete_allocation_rule(pool, id, now).await.map_err(db_err)?;
+        return finish(json!({"allocationRuleId": id.to_string()}));
     }
 
     if !alloc_errors.is_empty() {
-        let mut body = Map::new();
-        body.insert("allocationRules".into(), Value::Null);
-        body.insert("allocationErrors".into(), Value::Array(alloc_errors));
-        let mut data = Map::new();
-        data.insert(field.into(), Value::Object(body));
-        return Ok(req.call.json(data_response(data)));
+        for error in &mut alloc_errors {
+            error["assignmentId"] = json!(aid.to_string());
+            error["__typename"] = json!("AllocationError");
+        }
+        return finish(json!({"allocationRules": null, "allocationErrors": alloc_errors}));
     }
 
-    let root = asg.root_account_id.unwrap_or(course.root_account_id);
     let mut rules = Vec::with_capacity(planned.len());
-    for (assessor, assessee, existing) in planned {
-        let id = match existing {
-            Some(ex) => {
-                if ex.applies_to_assessor != applies_to_assessor {
-                    wdb::update_allocation_rule_applies(pool, ex.id, applies_to_assessor, now)
-                        .await
-                        .map_err(db_err)?;
-                }
-                ex.id
+    for change in &planned {
+        let mut rule = json!({
+            "__typename":"AllocationRule", "assignmentId":aid.to_string(), "courseId":course.id.to_string(),
+            "workflowState":"active", "mustReview":must_review, "reviewPermitted":review_permitted,
+            "appliesToAssessor":applies_to_assessor, "assessor":null, "assessee":null,
+        });
+        if grade {
+            for (key, user) in [("assessor", change.assessor), ("assessee", change.assessee)] {
+                let name = wdb::user_name(pool, user).await.map_err(db_err)?;
+                rule[key] = json!({"__typename":"User", "_id":user.to_string(), "id":encode_relay_id("User",user), "name":name});
             }
-            None => wdb::insert_allocation_rule(
-                pool, root, course.id, asg.id, assessor, assessee, must_review, review_permitted, applies_to_assessor, now,
-            )
-            .await
-            .map_err(db_err)?,
-        };
-        let ar_name = wdb::user_name(pool, assessor).await.map_err(db_err)?;
-        let ae_name = wdb::user_name(pool, assessee).await.map_err(db_err)?;
-        rules.push(json!({
-            "_id": id.to_string(),
-            "assessor": {"_id": assessor.to_string(), "name": ar_name},
-            "assessee": {"_id": assessee.to_string(), "name": ae_name},
-            "mustReview": must_review,
-            "reviewPermitted": review_permitted,
-            "appliesToAssessor": applies_to_assessor,
-        }));
+        }
+        rules.push(rule);
     }
-    let mut body = Map::new();
-    body.insert("allocationRules".into(), Value::Array(rules));
-    body.insert("allocationErrors".into(), Value::Null);
-    let mut data = Map::new();
-    data.insert(field.into(), Value::Object(body));
-    Ok(req.call.json(data_response(data)))
+    let root = asg.root_account_id.unwrap_or(course.root_account_id);
+    let saved = wdb::save_allocation_rules(pool, root, course.id, aid, &planned, now).await.map_err(db_err)?;
+    for (rule, row) in rules.iter_mut().zip(saved) {
+        rule["_id"] = json!(row.id.to_string());
+        rule["id"] = json!(encode_relay_id("AllocationRule", row.id));
+        rule["createdAt"] = json!(super::helpers::iso8601(row.created_at));
+        rule["updatedAt"] = json!(super::helpers::iso8601(row.updated_at));
+    }
+    finish(json!({"allocationRules":rules, "allocationErrors":null}))
 }
 
 // ---- InboxUpdateSubmissionsReadState ----

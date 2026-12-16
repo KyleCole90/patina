@@ -67,7 +67,7 @@ pub(super) fn supported(kind: &str, field: &Sel) -> bool {
     }
 }
 
-fn tag(row: graphql_rows::InstitutionalTag, kind: &str) -> Value {
+pub(super) fn tag(row: graphql_rows::InstitutionalTag, kind: &str) -> Value {
     json!({"__typename":kind, "id":helpers::encode_relay_id(kind,row.id), "_id":row.id.to_string(),
         "name":row.name,"description":row.description,"workflowState":row.workflow_state,
         "createdAt":helpers::iso8601(row.created_at),"updatedAt":helpers::iso8601(row.updated_at),

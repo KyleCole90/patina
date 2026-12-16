@@ -5,11 +5,20 @@ mod objects;
 mod outcomes;
 mod preferences;
 mod settings;
+mod tags;
 
 use super::super::{GqlRequest, Outcome, helpers, ops_reads, variable_errors};
 use super::*;
 use crate::api::{Fallback, raised::db_err};
 use serde_json::json;
+
+/// Run a static mutation through the same input and selection logic as
+/// directly supplied documents. The caller has already matched its hash.
+pub(in super::super) async fn registered_mutation(req: &GqlRequest, text: &'static str) -> Outcome {
+    let doc = parsed(text).expect("registered GraphQL mutation");
+    let op = flatten_op(&doc, None, &req.variables).expect("registered mutation fields");
+    preferences::execute(req, &op).await.expect("registered mutation resolver")
+}
 
 struct Root<'a> {
     field: &'a Sel,

@@ -5,6 +5,7 @@
 
 use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgConnection, PgPool};
+pub mod tags;
 
 #[derive(Clone, Debug, FromRow)]
 pub struct CourseRow {

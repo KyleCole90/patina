@@ -1,7 +1,7 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
 mod score;
 
-use super::super::super::{GqlRequest, Outcome, helpers, variable_errors, variables};
+use super::super::super::{GqlRequest, Outcome, helpers, variable_errors};
 use super::{GValue, Map, Op, Sel, Value, settings};
 use crate::api::{Fallback, raised::db_err};
 use canvas_core::yaml::{self, Value as Yaml};
@@ -34,6 +34,16 @@ fn shape(field: &Sel) -> bool {
                 "myInboxSettings" | "errors" | "speedGraderSettings" => shape(c),
                 "outcomeCalculationMethod" | "outcomeProficiency" => {
                     super::outcomes::supported("Course", c)
+                }
+                "institutionalTag" | "institutionalTagCategory" | "institutionalTagAssociation" => {
+                    super::tags::supported(c)
+                }
+                "allocationRules" | "allocationErrors" => shape(c),
+                "assessor" | "assessee" => {
+                    shape(c)
+                        && c.children.iter().all(|s| {
+                            matches!(s.name.as_str(), "__typename" | "_id" | "id" | "name")
+                        })
                 }
                 "submission" => c.sub,
                 "submissions" => {
@@ -69,6 +79,29 @@ fn shape(field: &Sel) -> bool {
 
 fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "createAllocationRule" | "updateAllocationRule" => {
+            let (ty, id) = if field.name == "createAllocationRule" {
+                ("CreateAllocationRuleInput!", "assignmentId")
+            } else {
+                ("UpdateAllocationRuleInput!", "ruleId")
+            };
+            return prepare_input(
+                op,
+                vars,
+                field,
+                ty,
+                &[
+                    (id, "ID!"),
+                    ("appliesToAssessor", "Boolean"),
+                    ("assessorIds", "[ID!]!"),
+                    ("assesseeIds", "[ID!]!"),
+                    ("mustReview", "Boolean"),
+                    ("reciprocal", "Boolean"),
+                    ("reviewPermitted", "Boolean"),
+                ],
+            );
+        }
+        "deleteAllocationRule" => ("DeleteAllocationRuleInput!", &[("ruleId", "ID!")]),
         "createOutcomeProficiency" => (
             "CreateOutcomeProficiencyInput!",
             &[
@@ -138,8 +171,18 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSplitScreenViewDeeplyNestedAlertInput!",
             &[("splitScreenViewDeeplyNestedAlert", "Boolean!")],
         ),
-        _ => return None,
+        _ => super::tags::arguments(&field.name)?,
     };
+    prepare_input(op, vars, field, ty, args)
+}
+
+fn prepare_input(
+    op: &Op,
+    vars: &Map<String, Value>,
+    field: &Sel,
+    ty: &str,
+    args: &[(&str, &str)],
+) -> Option<Value> {
     let [(key, input)] = field.args.as_slice() else {
         return None;
     };
@@ -208,6 +251,31 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     let mut saved_scale = None;
     match field.name.as_str() {
+        "createAllocationRule" | "updateAllocationRule" | "deleteAllocationRule" => {
+            let action = field.name.trim_end_matches("AllocationRule");
+            return super::super::super::ops_w12_writes::allocation_rule(
+                req,
+                &field.key,
+                action,
+                &input,
+                |mut value| {
+                    value["__typename"] = payload["__typename"].clone();
+                    let mut data = Map::new();
+                    for f in &op.root {
+                        data.insert(
+                            f.key.clone(),
+                            if f.name == "__typename" {
+                                json!("Mutation")
+                            } else {
+                                settings::select(f, &value)
+                            },
+                        );
+                    }
+                    Ok(req.call.json(json!({"data":data})))
+                },
+            )
+            .await;
+        }
         "createOutcomeProficiency" | "updateOutcomeProficiency" | "deleteOutcomeProficiency" => {
             saved_scale =
                 match super::outcomes::scale::apply(req, field, &input, &mut payload).await {
@@ -393,7 +461,12 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
             let value = Yaml::Str(input["splitScreenViewDeeplyNestedAlert"].to_string());
             save_user(req, "split_screen_view_deeply_nested_alert", value, true).await?;
         }
-        _ => unreachable!("prepared preference mutation"),
+        _ => {
+            // write-safety-reset: institutional tag operations have their own preflight.
+            if let Err(response) = super::tags::apply(req, field, &input, &mut payload).await {
+                return response;
+            }
+        }
     }
     let data: Map<String, Value> = op
         .root
