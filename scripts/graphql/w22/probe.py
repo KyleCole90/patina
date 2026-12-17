@@ -86,6 +86,14 @@ def mask(table, cols, row):
     # The materialized view job records the primary's current WAL position.
     if table == "delayed_jobs":
         row = re.sub(r"(:xlog_location: )[0-9A-F]+/[0-9A-F]+(?=\\n)", r"\1<lsn>", row)
+    # CanvasSlug creates independent random 40-character identifiers for
+    # group and membership records. Keep malformed or missing UUIDs visible.
+    if ns.get("group_uuids") and table in ("groups", "group_memberships"):
+        fields = row.split("\t")
+        i = cols.split(", ").index("uuid")
+        if re.fullmatch(r"[A-Za-z0-9]{40}", fields[i]):
+            fields[i] = "<group-uuid>"
+        row = "\t".join(fields)
     # Assignment creation chooses a fresh 5-character submission anonymous_id.
     # Preserve existing ids and check the shape of each generated one.
     if table == "submissions":

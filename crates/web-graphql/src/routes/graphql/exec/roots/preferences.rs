@@ -4,6 +4,7 @@ mod completion;
 mod create_draft;
 mod create_module;
 mod feedback;
+mod groups;
 mod messages;
 mod posting;
 mod provisional;
@@ -58,6 +59,7 @@ fn shape(field: &Sel) -> bool {
                             matches!(s.name.as_str(), "__typename" | "_id" | "id" | "name")
                         })
                 }
+                "group" | "groupSet" => groups::supported(c),
                 "provisionalGrade" => {
                     c.sub && c.children.iter().all(|k| {
                         k.args.is_empty() && !k.sub && matches!(
@@ -311,6 +313,30 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
                 ("courseId", "ID!"),
             ],
         ),
+        "createGroupInSet" => (
+            "CreateGroupInSetInput!",
+            &[("groupSetId", "ID!"), ("name", "String!"), ("nonCollaborative", "Boolean")],
+        ),
+        "createGroupSet" => (
+            "CreateGroupSetInput!",
+            &[
+                ("contextId", "ID!"),
+                ("contextType", "GroupSetContextType!"),
+                ("name", "String!"),
+                ("assignAsync", "Boolean"),
+                ("assignUnassignedMembers", "Boolean"),
+                ("autoLeaderType", "AutoLeaderType"),
+                ("createGroupCount", "Int"),
+                ("createGroupMemberCount", "Int"),
+                ("enableAutoLeader", "Boolean"),
+                ("enableSelfSignup", "Boolean"),
+                ("groupBySection", "Boolean"),
+                ("groupLimit", "Int"),
+                ("nonCollaborative", "Boolean"),
+                ("restrictSelfSignup", "Boolean"),
+                ("selfSignup", "Boolean"),
+            ],
+        ),
         "setRubricSelfAssessment" => (
             "SetRubricSelfAssessmentInput!",
             &[("assignmentId", "ID!"), ("rubricSelfAssessmentEnabled", "Boolean!")],
@@ -516,6 +542,16 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
             }
         }
         "submitAutoGradeFeedback" => return feedback::submit(req, field, &input).await,
+        "createGroupInSet" => {
+            if let Err(response) = groups::create_group(req, field, input, &mut payload).await {
+                return response;
+            }
+        }
+        "createGroupSet" => {
+            if let Err(response) = groups::create_set(req, field, input, &mut payload).await {
+                return response;
+            }
+        }
         "setRubricSelfAssessment" => {
             if let Err(response) = self_assessment::apply(req, field, &input).await {
                 return response;
