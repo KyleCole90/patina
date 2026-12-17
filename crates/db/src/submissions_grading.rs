@@ -2139,36 +2139,6 @@ struct AssignmentChanged {
     points_possible_before: Option<f64>,
 }
 
-/// `update_muted_status!`'s save: `muted`, then what Assignment's
-/// before_save callbacks assign, in order.
-fn muted_save_leading(moderated: bool, has_sis_id: bool) -> Vec<&'static str> {
-    let mut leading = vec!["muted", "workflow_state"];
-    // Assignments without moderation clear these attributes before validation.
-    if !moderated {
-        leading.extend([
-            "final_grader_id", "grader_count", "grader_names_visible_to_final_grader",
-            "grader_comments_visible_to_graders", "graders_anonymous_to_graders",
-        ]);
-    }
-    leading.extend([
-        "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading",
-        "moderated_grading", "lti_context_id",
-    ]);
-    if moderated {
-        leading.push("grader_count");
-    }
-    // The scoped uniqueness validator reads these attributes when the SIS
-    // ID is non-nil, before the default_values callback touches title.
-    if has_sis_id {
-        leading.extend(["root_account_id", "sis_source_id", "id"]);
-    }
-    if moderated {
-        leading.push("final_grader_id");
-    }
-    leading.extend(["title", "peer_review_count", "peer_reviews", "context_type", "points_possible"]);
-    leading
-}
-
 /// `find_or_create_submissions` assigns `assignment` and `user`, then
 /// `grade_student` the grade: the in-memory attribute order Rails versions.
 const GRADE_LEADING: &[&str] = &["assignment_id", "user_id", "grade", "grader_id", "excused", "score"];
@@ -4866,24 +4836,7 @@ async fn update_muted_status(
     .rows_affected()
         > 0;
     if muted_changed {
-        // `update!(muted:)`: simply_versioned and `touch_assignment_group`
-        let attrs = crate::assignment_versions::load_row_attrs(&mut scope.tx, "assignments", local_assignment).await.map_err(|e| match e {
-            crate::assignment_versions::VersionError::Db(e) => e,
-            crate::assignment_versions::VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
-        })?;
-        let leading = muted_save_leading(
-            matches!(attrs.get("moderated_grading"), Some(Yaml::Bool(true))),
-            !matches!(attrs.get("sis_source_id"), None | Some(Yaml::Nil)),
-        );
-        crate::assignment_versions::insert_version(&mut scope.tx, local_assignment, &attrs.version_yaml(&leading), now).await?;
-        sqlx::query(
-            "UPDATE assignment_groups SET updated_at = $2
-             WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)",
-        )
-        .bind(local_assignment)
-        .bind(now)
-        .execute(&mut *scope.tx)
-        .await?;
+        crate::assignment_versions::version_setting(&mut scope.tx, local_assignment, "muted", now).await?;
     }
     scope.tx.commit().await?;
     if muted_changed {

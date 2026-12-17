@@ -608,3 +608,99 @@ pub async fn topic_override_stamps(pool: &PgPool, topic_id: i64) -> Result<Vec<(
         .fetch_all(pool)
         .await
 }
+
+/// The changed setting comes first, then what Assignment's
+/// before_save callbacks assign, in order.
+fn setting_leading(setting: &'static str, moderated: bool, has_sis_id: bool) -> Vec<&'static str> {
+    let mut leading = vec![setting, "workflow_state"];
+    // Assignments without moderation clear these attributes before validation.
+    if !moderated {
+        leading.extend([
+            "final_grader_id", "grader_count", "grader_names_visible_to_final_grader",
+            "grader_comments_visible_to_graders", "graders_anonymous_to_graders",
+        ]);
+    }
+    leading.extend([
+        "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading",
+        "moderated_grading", "lti_context_id",
+    ]);
+    if moderated {
+        leading.push("grader_count");
+    }
+    // The scoped uniqueness validator reads these attributes when the SIS
+    // ID is non-nil, before the default_values callback touches title.
+    if has_sis_id {
+        leading.extend(["root_account_id", "sis_source_id", "id"]);
+    }
+    if moderated {
+        leading.push("final_grader_id");
+    }
+    leading.extend(["title", "peer_review_count", "peer_reviews", "context_type", "points_possible"]);
+    leading
+}
+
+/// Run simply_versioned and touch_assignment_group in the assignment save.
+pub(crate) async fn version_setting(
+    tx: &mut Transaction<'_, Postgres>,
+    local_assignment: i64,
+    setting: &'static str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let attrs = load_row_attrs(tx, "assignments", local_assignment).await.map_err(|e| match e {
+        VersionError::Db(e) => e,
+        VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
+    })?;
+    let leading = setting_leading(
+        setting,
+        matches!(attrs.get("moderated_grading"), Some(Yaml::Bool(true))),
+        !matches!(attrs.get("sis_source_id"), None | Some(Yaml::Nil)),
+    );
+    insert_version(tx, local_assignment, &attrs.version_yaml(&leading), now).await?;
+    touch_setting_group(tx, local_assignment, now).await
+}
+
+async fn touch_setting_group(
+    tx: &mut Transaction<'_, Postgres>,
+    local_assignment: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE assignment_groups SET updated_at = $2
+         WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)",
+    )
+    .bind(local_assignment)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn save_rubric_self_assessment(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    enabled: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let local = scope.stored(assignment_id)?;
+    let changed = sqlx::query(
+        "UPDATE assignments SET rubric_self_assessment_enabled = $2, updated_at = $3
+         WHERE id = $1 AND rubric_self_assessment_enabled IS DISTINCT FROM $2",
+    )
+    .bind(local)
+    .bind(enabled)
+    .bind(now)
+    .execute(&mut *scope.tx)
+    .await?
+    .rows_affected() > 0;
+    if changed {
+        version_setting(&mut scope.tx, local, "rubric_self_assessment_enabled", now).await?;
+    } else {
+        // A no-op save runs the association touches without a new version.
+        touch_setting_group(&mut scope.tx, local, now).await?;
+    }
+    scope.tx.commit().await?;
+    crate::assignments_store::touch_course(pool, course_id, now).await?;
+    Ok(())
+}
