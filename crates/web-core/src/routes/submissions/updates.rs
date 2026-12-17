@@ -197,7 +197,7 @@ pub async fn ensure_provisional_grade(
         (inserted, true)
     };
 
-    sgdb::touch_submissions(pool, &[sub_id], now).await?;
+    sgdb::touch_submissions_on_shard(pool, &[sub_id], now).await?;
     sgdb::delete_non_permanent_moderation_ignores(pool, sga.id).await?;
     if sga.moderated_grading || sga.anonymous_grading {
         let ev = if created {

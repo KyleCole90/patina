@@ -429,8 +429,9 @@ async fn redirect(call: Call, scope: ScopeKind, raw_ctx_id: Option<String>) -> O
                 ContextObj::Global => 0,
                 other => other.root_account_id(call.ctx.domain_root_account.id),
             };
-            writes::create_outcome_group(
-                pool,
+            let mut tx = canvas_db::shards::begin_translated(pool, ctx.context_pair().map_or(0, |c| c.1)).await?;
+            let root = writes::create_outcome_group(
+                &mut *tx,
                 ctx.context_pair(),
                 None,
                 ctx.name(),
@@ -439,7 +440,9 @@ async fn redirect(call: Call, scope: ScopeKind, raw_ctx_id: Option<String>) -> O
                 root_acct,
                 call.ctx.clock.now_naive(),
             )
-            .await?
+            .await?;
+            tx.commit().await?;
+            root
         }
     };
 
@@ -693,8 +696,9 @@ async fn create(
         me.map(|u| u.0),
     )
     .await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.context_pair().map_or(0, |c| c.1)).await?;
     let child = writes::create_outcome_group(
-        pool,
+        &mut *tx,
         ctx.context_pair(),
         Some(parent.id),
         title,
@@ -704,6 +708,7 @@ async fn create(
         call.ctx.clock.now_naive(),
     )
     .await?;
+    tx.commit().await?;
     assoc.apply(&crate::user_content::Req::from(&call), child.id).await?;
     Ok(call.json(outcome_group_json(&child, Some(&parent), true, false)))
 }
@@ -1221,8 +1226,10 @@ async fn link(
         call.ctx.login.as_ref().map(|l| l.user.id),
     )
     .await?;
+    let owner = ctx.context_pair().map_or(group.id, |c| c.1);
+    let mut tx = canvas_db::shards::begin_translated(pool, owner).await?;
     let outcome = writes::create_outcome(
-        pool,
+        &mut *tx,
         &NewOutcome {
             context_type: oct,
             context_id: ocid,
@@ -1239,12 +1246,7 @@ async fn link(
         },
     )
     .await?;
-    assoc.apply(&crate::user_content::Req::from(&call), outcome.id).await?;
-
-    writes::touch_outcome_group_chain(pool, group.id, now).await?;
-    if let Some(("Course", cid)) = ctx.context_pair() {
-        canvas_db::assignments_store::touch_course(pool, cid, now).await?;
-    }
+    writes::touch_outcome_group_chain_on(&mut tx, group.id, now).await?;
     let (lct, lcid, lcode, lroot) = match ctx.context_pair() {
         Some((ct, cid)) => (
             ct,
@@ -1260,7 +1262,7 @@ async fn link(
         ),
     };
     let link_row = writes::create_outcome_link(
-        pool,
+        &mut *tx,
         group.id,
         outcome.id,
         &outcome.short_description,
@@ -1271,6 +1273,11 @@ async fn link(
         now,
     )
     .await?;
+    tx.commit().await?;
+    assoc.apply(&crate::user_content::Req::from(&call), outcome.id).await?;
+    if let Some(("Course", cid)) = ctx.context_pair() {
+        canvas_db::assignments_store::touch_course(pool, cid, now).await?;
+    }
 
     let out = build_links_response(&call, &ctx, me, &[link_row], Some(&group), "abbrev", "abbrev")
         .await.map_err(Fallback::after_write)?;
@@ -1517,7 +1524,7 @@ async fn import_group(
         other => other.root_account_id(call.ctx.domain_root_account.id),
     };
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.context_pair().map_or(0, |c| c.1)).await?;
     let copy = copy_outcome_group_recursive(pool, &mut tx, &target_group, &source_group, &ctx, root_acct, now)
         .await?;
     writes::touch_outcome_group_chain_on(&mut tx, target_group.id, now).await?;
@@ -1672,7 +1679,7 @@ pub async fn import_group_job(
         (None, None) => ContextObj::Global,
         _ => return Err(JobError::new("Invalid group context")),
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, target.id).await?;
     let copy = copy_outcome_group_recursive(
         pool,
         &mut tx,

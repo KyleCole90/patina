@@ -1210,7 +1210,7 @@ async fn api_update_action(
             )
             .await?;
         }
-        sgdb::touch_submissions(pool, &[target_sub_id], now).await?;
+        sgdb::touch_submissions_on_shard(pool, &[target_sub_id], now).await?;
         if viewer != target_uid {
             let content_posted = if post_manually {
                 sub_for_ra.posted_at.is_some()
@@ -1435,7 +1435,7 @@ async fn api_update_action(
                 )
                 .await?;
                 if effective_provisional {
-                    canvas_db::speedgrader_rows::touch_submissions(pool, &[sub.id], now).await?;
+                    canvas_db::speedgrader_rows::touch_submissions_on_shard(pool, &[sub.id], now).await?;
                     let payload = json!({
                         "submission_comment_id": cid,
                         "provisional_grade_id": provisional_grade_id,
@@ -3238,7 +3238,7 @@ async fn web_comment(
                 .await?;
             }
             if let Some(ref pg) = provisional_grade {
-                sgdb::touch_submissions(pool, &[t_sub_id], now).await?;
+                sgdb::touch_submissions_on_shard(pool, &[t_sub_id], now).await?;
                 let payload = json!({
                     "submission_comment_id": comment_id,
                     "provisional_grade_id": pg.id,

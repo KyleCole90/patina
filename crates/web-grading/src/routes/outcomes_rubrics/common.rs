@@ -466,8 +466,8 @@ pub fn outcome_json(
 
 pub fn group_path_prefix(group: &LearningOutcomeGroupRow) -> String {
     match (group.context_type.as_deref(), group.context_id) {
-        (Some("Account"), Some(id)) => format!("/api/v1/accounts/{id}"),
-        (Some("Course"), Some(id)) => format!("/api/v1/courses/{id}"),
+        (Some("Account"), Some(id)) => format!("/api/v1/accounts/{}", canvas_core::id::GlobalId(id).to_param()),
+        (Some("Course"), Some(id)) => format!("/api/v1/courses/{}", canvas_core::id::GlobalId(id).to_param()),
         _ => "/api/v1/global".to_string(),
     }
 }
@@ -531,8 +531,8 @@ pub fn outcome_link_json(
     group_abbrev: bool,
 ) -> Result<Value, Fallback> {
     let link_prefix = match (link.context_type.as_str(), link.context_id) {
-        ("Account", id) => format!("/api/v1/accounts/{id}"),
-        ("Course", id) => format!("/api/v1/courses/{id}"),
+        ("Account", id) => format!("/api/v1/accounts/{}", canvas_core::id::GlobalId(id).to_param()),
+        ("Course", id) => format!("/api/v1/courses/{}", canvas_core::id::GlobalId(id).to_param()),
         _ => "/api/v1/global".to_string(),
     };
     let mut h = Map::new();

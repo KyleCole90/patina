@@ -447,8 +447,8 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
     {
         outcome.clone()
     } else {
-        writes::update_outcome(
-        pool,
+        { let mut tx = canvas_db::shards::begin_translated(pool, outcome.id).await?; let r = writes::update_outcome(
+        &mut *tx,
         &UpdateOutcome {
             id: outcome.id,
             short_description: &new_title,
@@ -461,7 +461,7 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
             now: call.ctx.clock.now_naive(),
         },
     )
-    .await?
+    .await?; tx.commit().await?; r }
     };
     if let Some(a) = assoc {
         a.apply(&crate::user_content::Req::from(&call), updated.id)

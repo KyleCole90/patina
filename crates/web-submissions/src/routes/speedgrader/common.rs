@@ -226,7 +226,7 @@ pub(crate) fn rubric_assessment_as_json(
     obj.insert("assessor_id".into(), json!(ra.assessor_id));
     obj.insert("artifact_attempt".into(), json!(ra.artifact_attempt));
     obj.insert("hide_points".into(), json!(ra.hide_points));
-    obj.insert("root_account_id".into(), json!(ra.root_account_id));
+    obj.insert("root_account_id".into(), json!(ra.root_account_id.map(|v| canvas_core::id::GlobalId(v).stored_on(ra.id))));
     obj.insert("rubric_assessment_imports_id".into(), Value::Null);
     obj.insert("assessor_name".into(), json!(assessor_name));
     obj

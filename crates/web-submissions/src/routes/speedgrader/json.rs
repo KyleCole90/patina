@@ -1125,7 +1125,7 @@ pub(crate) fn rubric_association_as_json(ra: &db::SgRubricAssociation) -> Value 
         "context_code": ra.context_code,
         "hide_points": ra.hide_points,
         "hide_outcome_results": ra.hide_outcome_results,
-        "root_account_id": ra.root_account_id,
+        "root_account_id": ra.root_account_id.map(|v| canvas_core::id::GlobalId(v).stored_on(ra.id)),
         "workflow_state": ra.workflow_state,
     })
 }
@@ -1766,7 +1766,7 @@ fn sg_rubric_assessments_json(
             // Insert `root_account_id` and `rubric_assessment_imports_id` before `assessor_name`
             // to match `assessment.as_json(methods: [:assessor_name], include_root: false)`
             let assessor_name = obj.shift_remove("assessor_name").unwrap_or(Value::Null);
-            obj.insert("root_account_id".into(), json!(ra.root_account_id));
+            obj.insert("root_account_id".into(), json!(ra.root_account_id.map(|v| canvas_core::id::GlobalId(v).stored_on(ra.id))));
             obj.insert("rubric_assessment_imports_id".into(), Value::Null);
             obj.insert("assessor_name".into(), assessor_name);
 

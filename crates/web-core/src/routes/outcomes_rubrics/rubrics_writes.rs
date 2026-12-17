@@ -473,11 +473,9 @@ pub fn criteria_to_yaml(criteria: &[CriterionSpec]) -> String {
                     Yaml::Bool(c.ignore_for_scoring.unwrap_or(false)),
                 ));
             }
-            let pos = if c.learning_outcome_id.is_some() {
-                entries.len()
-            } else {
-                1
-            };
+            // `Rubric#update_criteria` assigns it after `criterion_use_range`
+            // for an outcome criterion, else right after `description`.
+            let pos = if c.learning_outcome_id.is_some() { 4 } else { 1 };
             entries.insert(
                 pos,
                 (
@@ -706,7 +704,7 @@ pub fn rubric_full_json(
         r.hide_score_total.map(|b| json!(b)).unwrap_or(Value::Null),
     );
     m.insert("workflow_state".into(), Value::String(r.workflow_state.clone()));
-    m.insert("root_account_id".into(), opt_i64(r.root_account_id));
+    m.insert("root_account_id".into(), opt_i64(r.root_account_id.map(|v| canvas_core::id::GlobalId(v).stored_on(r.id))));
     m.insert("hide_points".into(), json!(r.hide_points));
     m.insert("rating_order".into(), Value::String(r.rating_order.clone()));
     m.insert("button_display".into(), Value::String(r.button_display.clone()));
@@ -798,7 +796,7 @@ pub fn rubric_association_full_json(
         "hide_outcome_results".into(),
         ra.hide_outcome_results.map(|b| json!(b)).unwrap_or(Value::Null),
     );
-    m.insert("root_account_id".into(), opt_i64(ra.root_account_id));
+    m.insert("root_account_id".into(), opt_i64(ra.root_account_id.map(|v| canvas_core::id::GlobalId(v).stored_on(ra.id))));
     m.insert("workflow_state".into(), Value::String(ra.workflow_state.clone()));
     if include_rubric_assessments {
         m.insert("rubric_assessments".into(), Value::Array(vec![]));

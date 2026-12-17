@@ -309,7 +309,7 @@ pub(super) async fn rubric(
         )
         .await?;
     }
-    speed::touch_submissions(pool, &[sub.id], now).await?;
+    speed::touch_submissions_on_shard(pool, &[sub.id], now).await?;
     if teacher != uid && data.is_some() {
         rows::participate_submission(
             pool,

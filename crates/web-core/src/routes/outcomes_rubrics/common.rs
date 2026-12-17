@@ -53,8 +53,8 @@ impl ContextObj {
 
     pub fn api_segment(&self) -> String {
         match self {
-            ContextObj::Account(a) => format!("accounts/{}", a.id),
-            ContextObj::Course(c) => format!("courses/{}", c.id),
+            ContextObj::Account(a) => format!("accounts/{}", canvas_core::id::GlobalId(a.id).to_param()),
+            ContextObj::Course(c) => format!("courses/{}", canvas_core::id::GlobalId(c.id).to_param()),
             ContextObj::Global => "global".to_string(),
         }
     }

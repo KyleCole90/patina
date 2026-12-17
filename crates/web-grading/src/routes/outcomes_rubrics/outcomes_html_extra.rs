@@ -672,8 +672,8 @@ async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: S
         None
     };
     let data_ref = existing.data.as_deref().or(default_data_yaml.as_deref());
-    writes::update_outcome(
-        pool,
+    { let mut tx = canvas_db::shards::begin_translated(pool, existing.id).await?; let r = writes::update_outcome(
+        &mut *tx,
         &writes::UpdateOutcome {
             id: existing.id,
             short_description: short_desc.unwrap_or_else(|| existing.short_description.as_deref().unwrap_or("")),
@@ -686,7 +686,7 @@ async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: S
             now,
         },
     )
-    .await?;
+    .await?; tx.commit().await?; r };
     let full = edb::find_lo_full(pool, existing.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;

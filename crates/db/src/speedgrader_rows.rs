@@ -969,6 +969,13 @@ pub async fn submissions_for_assignment_and_users(
         .await
 }
 
+/// [`touch_submissions`] on the submissions' shard.
+pub async fn touch_submissions_on_shard(pool: &PgPool, submission_ids: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut tx = crate::shards::begin_translated_any(pool, submission_ids).await?;
+    touch_submissions(&mut *tx, submission_ids, now).await?;
+    tx.commit().await
+}
+
 pub async fn touch_submissions<'e, E>(
     exec: E,
     submission_ids: &[i64],
@@ -1652,7 +1659,7 @@ pub async fn insert_rubric_assessment(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<SgRubricAssessment, sqlx::Error> {
-    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __raw = sqlx::query_as::<_, SgRubricAssessment>(
+    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, rubric_association_id).await?; let __raw = sqlx::query_as::<_, SgRubricAssessment>(
         "INSERT INTO rubric_assessments
             (user_id, rubric_id, rubric_association_id, score, data, artifact_id, artifact_type,
              assessment_type, assessor_id, artifact_attempt, hide_points, root_account_id,
@@ -1770,7 +1777,7 @@ async fn version_rubric_assessment(
         Some((b, _, false)) if b.same_except_updated_at(&after) => return Ok(()),
         Some((_, lead, _)) => after.version_yaml(lead),
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
     // `simply_versioned` with no `keep`
     av::insert_typed_version(&mut tx, "RubricAssessment", id, &yaml, i32::MAX, now).await?;
     tx.commit().await

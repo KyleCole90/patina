@@ -44,10 +44,12 @@ pub async fn update_rubric_assessment(
     Path((course_id, association_id, id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| {
+    let api_path = req.uri().path().starts_with("/api/");
+    let res = api::serve_json(app, req, move |call| {
         upsert_course_action(call, course_id, Some(association_id), Some(id))
     })
-    .await
+    .await;
+    super::rubric_assessments::api_skips_cache_buster(api_path, res)
 }
 
 pub async fn destroy_rubric_assessment(
@@ -497,7 +499,7 @@ fn rubric_assessment_full_json(ra: &edb::RubricAssessmentFull) -> Value {
     obj.insert("assessor_id".into(), json!(ra.assessor_id));
     obj.insert("artifact_attempt".into(), json!(ra.artifact_attempt));
     obj.insert("hide_points".into(), json!(ra.hide_points));
-    obj.insert("root_account_id".into(), json!(ra.root_account_id));
+    obj.insert("root_account_id".into(), json!(ra.root_account_id.map(|v| canvas_core::id::GlobalId(v).stored_on(ra.id))));
     obj.insert(
         "rubric_assessment_imports_id".into(),
         json!(ra.rubric_assessment_imports_id),

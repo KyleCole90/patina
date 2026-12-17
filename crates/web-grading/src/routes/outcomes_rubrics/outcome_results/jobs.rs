@@ -236,7 +236,7 @@ pub async fn rollup_job(env: &Env<'_>, call: &Job) -> Result<(), JobError> {
         }
     }
     let mut keep = Vec::new();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, cid).await?;
     for (uid, oid) in order {
         let Some(outcome) = outcomes.iter().find(|o| o.id == oid) else {
             continue;

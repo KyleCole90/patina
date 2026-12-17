@@ -26,10 +26,23 @@ pub async fn create_rubric_assessment(
     Path((course_id, association_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| {
+    let api_path = req.uri().path().starts_with("/api/");
+    let res = api::serve_json(app, req, move |call| {
         upsert_course_action(call, course_id, Some(association_id), None)
     })
-    .await
+    .await;
+    api_skips_cache_buster(api_path, res)
+}
+
+/// `cache_buster` returns early for `api_request?`: drop the success
+/// answer's no-cache headers on the `/api/v1` mount.
+pub(super) fn api_skips_cache_buster(api_path: bool, mut res: Response) -> Response {
+    if api_path && res.status().is_success() {
+        let h = res.headers_mut();
+        h.remove(axum::http::header::CACHE_CONTROL);
+        h.remove(axum::http::header::PRAGMA);
+    }
+    res
 }
 
 pub(super) async fn upsert_course_action(
@@ -452,7 +465,7 @@ pub(super) async fn upsert_course_action(
                 )
                 .await?;
                 db::delete_non_permanent_moderation_ignores(pool, assignment.id).await?;
-                db::touch_submissions(pool, &[submission.id], now).await?;
+                db::touch_submissions_on_shard(pool, &[submission.id], now).await?;
                 created
             }
         };
@@ -622,7 +635,7 @@ pub(super) async fn upsert_course_action(
             .await?;
             db::delete_non_permanent_moderation_ignores(pool, assignment.id).await?;
         }
-        db::touch_submissions(pool, &[submission.id], now).await?;
+        db::touch_submissions_on_shard(pool, &[submission.id], now).await?;
     } else if will_grade_submission {
         let post_manually = db::assignment_post_manually(pool, course.id, assignment.id).await?;
         let discussion_checkpoints_enabled = perm
@@ -660,7 +673,7 @@ pub(super) async fn upsert_course_action(
             db::set_submissions_graded_anonymously(pool, &graded_sub_ids, true).await?;
         }
     } else {
-        db::touch_submissions(pool, &[submission.id], now).await?;
+        db::touch_submissions_on_shard(pool, &[submission.id], now).await?;
     }
 
     // Group assignment (`!grade_group_students_individually`): mirror assessment to sibling group members
@@ -1645,6 +1658,12 @@ fn submission_full_as_json(
                 .and_then(super::json::parse_version_time);
             vsub.body = parsed.get("body").and_then(Value::as_str).map(str::to_string);
             vsub.grader_id = parsed.get("grader_id").and_then(Value::as_i64);
+            // Version#model keeps the keys it stored on the submission's shard.
+            let stored = |v: i64| canvas_core::id::GlobalId(v).stored_on(sub.id);
+            vsub.id = stored(sub.id);
+            vsub.assignment_id = stored(sub.assignment_id);
+            vsub.course_id = sub.course_id.map(stored);
+            vsub.root_account_id = sub.root_account_id.map(stored);
             vsub
         };
         let mut seen_ts = std::collections::HashSet::new();
