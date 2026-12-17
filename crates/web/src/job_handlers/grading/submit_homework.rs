@@ -1406,17 +1406,16 @@ mod tests {
 
     #[test]
     fn parses_copy_worker_and_submit_worker_structs() {
-        let copy_yaml = "--- !ruby/struct:Services::SubmitHomeworkService::CopyWorker\n\
-attachment_id: 101\n\
-progress_id: 202\n\
-clone_url_executor: !ruby/struct:Services::SubmitHomeworkService::CloneUrlExecutor\n\
-  url: http://www.example.com/images/delete.png\n\
-  duplicate_handling: rename\n\
-  check_quota: true\n\
-  opts:\n\
-    :progress: !ruby/ActiveRecord:Progress\n\
-      attributes:\n\
-        id: 202\n";
+        let copy_yaml = r#"--- !ruby/struct:Services::SubmitHomeworkService::CopyWorker
+attachment_id: 101
+progress_id: 202
+clone_url_executor: !ruby/struct:Services::SubmitHomeworkService::CloneUrlExecutor
+  url: http://www.example.com/images/delete.png
+  duplicate_handling: rename
+  check_quota: true
+  opts:
+    :progress: !ruby/ActiveRecord:Progress 202
+"#;
         let call = Call::parse(1, None, COPY_WORKER_TAG, copy_yaml).unwrap();
         let parsed = parse_copy_worker(&call).unwrap();
         assert_eq!(parsed.attachment_id, 101);
@@ -1426,16 +1425,17 @@ clone_url_executor: !ruby/struct:Services::SubmitHomeworkService::CloneUrlExecut
         assert!(parsed.executor.check_quota);
         assert_eq!(parsed.executor.opts_progress_id, Some(202));
 
-        let submit_yaml = "--- !ruby/struct:Services::SubmitHomeworkService::SubmitWorker\n\
-attachment_id: 303\n\
-progress_id: 404\n\
-eula_agreement_timestamp: '1522419910'\n\
-comment: hello world\n\
-clone_url_executor: !ruby/struct:Services::SubmitHomeworkService::CloneUrlExecutor\n\
-  url: http://www.example.com/essay.pdf\n\
-  duplicate_handling: false\n\
-  check_quota: false\n\
-  opts: {}\n";
+        let submit_yaml = r#"--- !ruby/struct:Services::SubmitHomeworkService::SubmitWorker
+attachment_id: 303
+progress_id: 404
+eula_agreement_timestamp: '1522419910'
+comment: hello world
+clone_url_executor: !ruby/struct:Services::SubmitHomeworkService::CloneUrlExecutor
+  url: http://www.example.com/essay.pdf
+  duplicate_handling: false
+  check_quota: false
+  opts: {}
+"#;
         let call2 = Call::parse(2, None, SUBMIT_WORKER_TAG, submit_yaml).unwrap();
         let parsed2 = parse_submit_worker(&call2).unwrap();
         assert_eq!(parsed2.attachment_id, 303);
