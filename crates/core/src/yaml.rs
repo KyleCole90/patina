@@ -1021,10 +1021,17 @@ fn parse_time(s: &str) -> Option<Time> {
             _ => return None,
         };
         let tz = &rem[1..];
+        // `[-+]\d{1,2}:?(?:\d\d)?`: minutes are two digits or absent.
         let (tzh, tzm) = if let Some((h, m)) = tz.split_once(':') {
-            (h, m)
+            match m.len() {
+                0 => (h, "0"),
+                2 => (h, m),
+                _ => return None,
+            }
         } else if tz.len() <= 2 {
             (tz, "0")
+        } else if tz.len() == 3 {
+            (&tz[..1], &tz[1..])
         } else if tz.len() == 4 {
             (&tz[..2], &tz[2..])
         } else {
@@ -2088,6 +2095,15 @@ mod flow_tests {
 #[cfg(test)]
 mod ruby_encode_tests {
     use super::*;
+
+    #[test]
+    fn leaves_near_timestamps_plain() {
+        // Psych only quotes strings its time regex accepts.
+        let v = Value::Str("2014-05-14T05:00:00-04:0".into());
+        assert_eq!(encode(&v), "--- 2014-05-14T05:00:00-04:0\n");
+        let v = Value::Str("2014-05-14T05:00:00-04:00".into());
+        assert_eq!(encode(&v), "--- '2014-05-14T05:00:00-04:00'\n");
+    }
 
     #[test]
     fn encodes_performable_method_byte_for_byte() {
