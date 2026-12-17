@@ -506,7 +506,8 @@ async fn archive_matches_rails() {
     let course: i64 = field("COURSE ").parse().unwrap();
     let migration: i64 = field("MIGRATION ").parse().unwrap();
     let store = canvas_web_core::file_store::LocalStore::from_env(true).unwrap();
-    if tag == archive::TAG {
+    let remote = log.lines().find_map(|line| line.strip_prefix("GET "));
+    if tag == archive::TAG && remote.is_none() {
         let input: i64 = field("ATTACHMENT ").parse().unwrap();
         store
             .write(
@@ -526,10 +527,19 @@ async fn archive_matches_rails() {
         local: true,
         now: &|| "2026-04-02T00:00:00".parse().unwrap(),
     };
-    let result = Call::parse(id, None, &tag, &handler)
-        .unwrap()
-        .perform(&env)
-        .await;
+    let call = Call::parse(id, None, &tag, &handler).unwrap();
+    let result = if let Some(url) = remote {
+        archive::perform_with_download(&env, &call, |requested| async move {
+            assert_eq!(requested, url);
+            Ok(canvas_web_core::canvas_http::HttpResponse {
+                status: 200,
+                body: STANDARD.decode(field("INPUT_BYTES ")).unwrap(),
+            })
+        })
+        .await
+    } else {
+        call.perform(&env).await
+    };
     assert_eq!(
         result.err().map(|e| e.message),
         log.lines()
@@ -565,6 +575,38 @@ async fn archive_matches_rails() {
         for (row, exp) in rows.into_iter().zip(expected) {
             let actual: Value = serde_json::from_str(&row).unwrap();
             let mut expected: Value = serde_json::from_str(&exp).unwrap();
+            if table == "content_migrations" && remote.is_some() {
+                let source = actual["attachment_id"].as_i64().unwrap();
+                let row: String = sqlx::query_scalar(
+                    "SELECT to_jsonb(t)::text FROM public.attachments t WHERE id=$1",
+                )
+                .bind(source)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let attachment: Value = serde_json::from_str(&row).unwrap();
+                let mut oracle: Value = serde_json::from_str(field("SOURCE ")).unwrap();
+                assert_eq!(oracle["id"], expected["attachment_id"]);
+                let source_row = canvas_db::files_store::attachment_by_id(&pool, source)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let key = canvas_web_core::file_store::s3::Bucket::key(&source_row, "attachments");
+                let mapped = field("S3_KEY ")
+                    .replace(&format!("/{}/", oracle["id"]), &format!("/{source}/"));
+                assert_eq!(key, mapped);
+                assert_eq!(attachment["uuid"].as_str().unwrap().len(), 40);
+                oracle["uuid"] = attachment["uuid"].clone();
+                oracle["id"] = actual["attachment_id"].clone();
+                assert_eq!(attachment, oracle);
+                assert_eq!(
+                    store
+                        .read(source, attachment["filename"].as_str().unwrap())
+                        .unwrap(),
+                    STANDARD.decode(field("INPUT_BYTES ")).unwrap()
+                );
+                expected["attachment_id"] = actual["attachment_id"].clone();
+            }
             if table == "folders" {
                 folders.insert(expected["id"].as_i64().unwrap(), actual["id"].clone());
                 if let Some(parent) = expected["parent_folder_id"].as_i64() {
@@ -665,11 +707,13 @@ async fn horizon_matches_rails() {
         ("assignments", assignment),
         ("groups", group),
         ("discussion_topics", topic),
+        ("discussion_topic_section_visibilities", topic),
         ("progresses", pid),
         ("delayed_jobs", id),
         ("versions", assignment),
     ] {
         let predicate = match table {
+            "discussion_topic_section_visibilities" => "discussion_topic_id=$1",
             "versions" => "versionable_type='Assignment' AND versionable_id=$1 ORDER BY number",
             "delayed_jobs" => "id>$1 ORDER BY id",
             _ => "id=$1",
@@ -828,6 +872,49 @@ async fn report_matches_rails() {
                 expected["attachment_id"] = aid.clone();
             }
             assert_eq!(actual, expected, "{table}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a private slot seeded by scripts/jobs-courses/invitations.rb"]
+async fn invitation_and_resend_match_rails() {
+    let log = std::fs::read_to_string(std::env::var("CANVAS_INVITATION_ORACLE").unwrap()).unwrap();
+    let field = |prefix: &str| log.lines().find_map(|l| l.strip_prefix(prefix)).unwrap();
+    let inputs: Vec<(i64, String, String)> = serde_json::from_str(field("INPUT ")).unwrap();
+    let channels: Vec<i64> = serde_json::from_str(field("CHANNELS ")).unwrap();
+    assert_eq!(channels.len(), 3);
+    let pool = sqlx::PgPool::connect(&std::env::var("CANVAS_RUST_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let state = test_app(&pool);
+    let env = Env {
+        pool: &pool,
+        flags: &state.flags,
+        local: true,
+        now: &|| "2026-04-02T00:00:00".parse().unwrap(),
+    };
+    for (id, tag, handler) in inputs {
+        Call::parse(id, None, &tag, &handler)
+            .unwrap()
+            .perform(&env)
+            .await
+            .unwrap();
+        for table in ["messages", "delayed_messages"] {
+            let rows:Vec<String>=sqlx::query_scalar(&format!("SELECT to_jsonb(t)::text FROM public.{table} t WHERE communication_channel_id=ANY($1) ORDER BY communication_channel_id, id"))
+                .bind(&channels).fetch_all(&pool).await.unwrap();
+            let expected: Vec<String> =
+                serde_json::from_str(field(&format!("AFTER {id} {table} "))).unwrap();
+            let normalize = |rows: Vec<String>| {
+                rows.into_iter()
+                    .map(|r| {
+                        let mut v: serde_json::Value = serde_json::from_str(&r).unwrap();
+                        v.as_object_mut().unwrap().remove("id");
+                        v
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(normalize(rows), normalize(expected), "{tag} {table}");
         }
     }
 }

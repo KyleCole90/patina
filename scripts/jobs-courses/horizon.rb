@@ -5,7 +5,9 @@ course = Course.create!(account:, name: "Career", workflow_state: "available")
 teacher = User.create!(name: "Career Teacher")
 assignment = course.assignments.create!(title: "Career Assignment", workflow_state: "published", submission_types: "on_paper", peer_reviews: true, peer_review_count: 2)
 group = course.groups.create!(name: "Career Group")
-topic = course.discussion_topics.create!(title: "Career Topic", message: "hello", user: teacher)
+topic = course.discussion_topics.build(title: "Career Topic", message: "hello", user: teacher, is_section_specific: true)
+visibility = topic.discussion_topic_section_visibilities.build(course_section: course.default_section)
+topic.save!
 errors = Courses::HorizonService.validate_course_contents(course)
 progress = Progress.create!(context: course,user: teacher,tag: :convert_course_to_horizon)
 progress.process_job(Courses::HorizonService, :convert_course_to_horizon, {run_at: Time.zone.now, priority: Delayed::HIGH_PRIORITY}, context: course, errors:)
@@ -14,7 +16,7 @@ puts "INPUT #{[job.id,job.tag,job.handler].to_json}"
 puts "KEYS #{[course.id,assignment.id,group.id,topic.id,progress.id].to_json}"
 # The singleton jobs are deferred until commit. Preserve the fixture rows,
 # commit the job, then restore those rows for Rust on this private slot.
-rows = {courses: course.id, assignments: assignment.id, groups: group.id, discussion_topics: topic.id, progresses: progress.id}
+rows = {courses: course.id, assignments: assignment.id, groups: group.id, discussion_topics: topic.id, discussion_topic_section_visibilities: visibility.id, progresses: progress.id}
 conn = Course.connection
 rows.each do |table, id|
   conn.execute("CREATE TEMP TABLE before_#{table} AS SELECT * FROM public.#{table} WHERE id=#{id}")

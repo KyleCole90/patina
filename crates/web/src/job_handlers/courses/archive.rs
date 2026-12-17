@@ -48,6 +48,20 @@ fn capture(cm: &Migration, job: i64) -> String {
 }
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    perform_with_download(env, call, |url| async move {
+        canvas_http::get(&url, 5, env.local).await
+    })
+    .await
+}
+
+pub(super) async fn perform_with_download<F>(
+    env: &Env<'_>,
+    call: &Call,
+    download: impl FnOnce(String) -> F,
+) -> Result<(), JobError>
+where
+    F: Future<Output = Result<canvas_http::HttpResponse, canvas_http::HttpError>>,
+{
     let Some(R::Int(id)) = call.field("migration_id") else {
         return Err(JobError::new("Expected migration_id"));
     };
@@ -94,7 +108,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         env.now(),
     )
     .await?;
-    let result = import(env, &mut cm, pid).await;
+    let result = import(env, &mut cm, pid, download).await;
     let (state, event) = if let Err(error) = &result {
         migration_error(env, call, *id, error).await?;
         ("failed", Event::Fail)
@@ -122,13 +136,17 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     result
 }
 
-async fn source(
+async fn source<F>(
     env: &Env<'_>,
     cm: &mut Migration,
     store: &fs::LocalStore,
     url: Option<&R>,
     available: u64,
-) -> Result<Vec<u8>, JobError> {
+    download: impl FnOnce(String) -> F,
+) -> Result<Vec<u8>, JobError>
+where
+    F: Future<Output = Result<canvas_http::HttpResponse, canvas_http::HttpError>>,
+{
     if let Some(id) = cm.attachment_id {
         let att = files::attachment_by_id(env.pool, id)
             .await?
@@ -141,7 +159,7 @@ async fn source(
     let Some(R::Str(url)) = url else {
         return Err(JobError::new("File required for content migration."));
     };
-    let response = canvas_http::get(url, 5, env.local)
+    let response = download(url.clone())
         .await
         .map_err(|e| JobError::new(format!("{e:?}")))?;
     if !(200..300).contains(&response.status) {
@@ -197,7 +215,7 @@ async fn save(
         }
         (ct, cm.context_id, "available", "processed")
     } else {
-        ("ContentMigration", cm.id, "deleted", "unattached")
+        ("ContentMigration", cm.id, "available", "unattached")
     };
     let row = files::insert_attachment_at_position(
         env.pool,
@@ -309,7 +327,15 @@ fn extract(
     Ok(Some((name, bytes)))
 }
 
-async fn import(env: &Env<'_>, cm: &mut Migration, pid: i64) -> Result<(), JobError> {
+async fn import<F>(
+    env: &Env<'_>,
+    cm: &mut Migration,
+    pid: i64,
+    download: impl FnOnce(String) -> F,
+) -> Result<(), JobError>
+where
+    F: Future<Output = Result<canvas_http::HttpResponse, canvas_http::HttpError>>,
+{
     let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
     let ms = settings::yaml_hash_entries(cm.migration_settings.as_deref());
     let ct = cm
@@ -328,6 +354,7 @@ async fn import(env: &Env<'_>, cm: &mut Migration, pid: i64) -> Result<(), JobEr
         &store,
         settings::hash_get(&ms, "file_url"),
         remaining,
+        download,
     )
     .await?;
     let fid = match settings::hash_get(&ms, "folder_id") {

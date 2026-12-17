@@ -16,6 +16,10 @@ retired = Course.create!(account:, name: "Retired", workflow_state: "available")
 section = retired.default_section
 student = retired.enroll_student(User.create!(name: "Departed"), enrollment_state: "active")
 retired.enroll_teacher(User.create!(name: "Former teacher"), enrollment_state: "active")
+observer = User.create!(name: "Linked observer")
+retired.enroll_user(observer, "ObserverEnrollment", enrollment_state: "active", associated_user_id: student.user_id)
+UserObservationLink.create_or_restore(student: student.user, observer:, root_account: account)
+raise unless retired.enrollments.where(user: observer, associated_user: student.user).exists?
 Score.create!(enrollment: student, current_score: 80)
 group = retired.groups.create!(name: "Former group")
 group.add_user(student.user)
