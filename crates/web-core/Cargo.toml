@@ -26,7 +26,6 @@ hmac = "0.12"
 ring = "0.17"
 p521 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 indexmap = "2"
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2"
 qrcode = { version = "0.14", default-features = false }
 onig = { version = "6.5.3", default-features = false }
