@@ -3,9 +3,9 @@
 The [inventory](w28-jobs-periodic-inventory.md) records the 27 callbacks
 without a registry match at the jobs-core baseline. This group implemented
 25 of them. Messaging supplied the StreamItem callback (78566e290e9).
-Grading owns ScheduledPost and its two follow-up tags. At e5ac07ddcbc
-the shared registry still lacked that callback. The other 39 of the
-40 jobs-core downstream strings had a registry match.
+Grading supplied ScheduledPost and both follow-up tags (2d1e97718ab).
+All 40 downstream strings from jobs-core now have a registry match
+at 03f6f4b6785.
 
 The integrated replay left **zero jobs for Rails** and zero failed jobs.
 The Rust worker ran 97 jobs, then 10 more after advancing the remaining
@@ -13,15 +13,15 @@ jittered callbacks. All 56 future periodic schedules remained. A seeded
 scheduled comment was posted and its later grade was left alone. The
 private replay database had no Rails worker.
 
-This result includes the grading worker's tested but pending scheduled.rs
+This result includes the grading worker’s scheduled.rs
 (blob 4ddfbbbd4e7342292d20424d555d7d349f493eb8) and its three registry
 entries, applied only to the integration build on c1ef0462ff0 with the
 mailbox changes from e5ac07ddcbc. See suite19.log, integration.patch and
 scheduled-integration.rs. The previous replay without that integration
 ran 95 plus 10 jobs and left one ScheduledPost.process_scheduled_posts
-row (round17-results/combined.log). Production rollout depends on the
-grading worker's landing. The replay forced all 56 audit rows due, then
-advanced pending downstream jobs once, on a March 15 UTC fixture.
+row (round17-results/combined.log). The scheduled.rs blob landed byte
+for byte in 2d1e97718ab. The replay forced all 56 audit rows due,
+then advanced pending downstream jobs once on a March 15 UTC fixture.
 
 ## Landings
 
