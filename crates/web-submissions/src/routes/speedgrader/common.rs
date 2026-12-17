@@ -10,12 +10,10 @@ use std::collections::{HashMap, HashSet};
 
 use axum::response::Response;
 use canvas_core::yaml;
-use canvas_core::yaml::Value as Yaml;
 use canvas_db::speedgrader_rows as db;
 use canvas_db::speedgrader_rows::{ProvisionalGradeRow, SgAssignment, SgCommentRow, SgCourse, SgRubricAssessment, SgSubmission, SgUserRow};
 use canvas_policy::facts::Settings;
 use canvas_policy::Policy;
-use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::api::{ApiError, Call, Fallback, Param, Params};
@@ -168,130 +166,6 @@ pub(crate) fn filter_speed_grader_by_student_group(
     }
     let s = Settings::parse(course.settings.as_deref());
     s.truthy("filter_speed_grader_by_student_group")
-}
-
-// ============================================================================
-// User preferences (`gradebook_settings` with `sub_key`)
-// ============================================================================
-
-pub(crate) fn decode_user_prefs(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
-    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Ok(vec![]);
-    };
-    match crate::api::raised::yaml(s)? {
-        Yaml::Nil => Ok(vec![]),
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
-        _ => Err(Fallback::raised(
-            "ActiveRecord::SerializationTypeMismatch",
-            "Attribute was supposed to be a Hash".into(),
-        )),
-    }
-}
-
-pub(crate) fn pref_get<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
-    entries.iter().find_map(|(k, v)| match k {
-        Yaml::Symbol(s) | Yaml::Str(s) if s == key => Some(v),
-        _ => None,
-    })
-}
-
-pub(crate) fn pref_set(entries: &mut Vec<(Yaml, Yaml)>, key: &str, value: Yaml) {
-    if let Some((_, v)) = entries
-        .iter_mut()
-        .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key))
-    {
-        *v = value;
-    } else {
-        entries.push((Yaml::Symbol(key.to_string()), value));
-    }
-}
-
-/// Read `user.get_preference(:gradebook_settings, course.global_id) || {}`.
-pub(crate) async fn get_gradebook_settings(
-    pool: &canvas_db::PgPool,
-    user_id: i64,
-    user_prefs_raw: Option<&str>,
-    course_global_id: i64,
-) -> Result<Map<String, Value>, Fallback> {
-    let prefs = decode_user_prefs(user_prefs_raw)?;
-    match pref_get(&prefs, "gradebook_settings") {
-        None | Some(Yaml::Nil) => Ok(Map::new()),
-        Some(Yaml::Symbol(s)) if s == "external" => {
-            // `sub_key` is JSON-serialized integer (e.g. "123")
-            let sub_key_json = course_global_id.to_string();
-            let Some(raw) = db::get_user_pref_sub_key(
-                pool,
-                user_id,
-                "gradebook_settings",
-                &sub_key_json,
-            )
-            .await?
-            else {
-                return Ok(Map::new());
-            };
-            if raw.trim().is_empty() {
-                return Ok(Map::new());
-            }
-            let parsed = crate::api::raised::yaml(&raw)?;
-            match yaml_to_json(&parsed) {
-                Value::Object(m) => Ok(m),
-                Value::Null | Value::Bool(false) => Ok(Map::new()),
-                _ => Err(Fallback::raised("NoMethodError", "undefined method `dig'".into())),
-            }
-        }
-        Some(Yaml::Hash(entries)) | Some(Yaml::HashWithIndifferentAccess(entries)) => {
-            for (k, v) in entries {
-                let matches = match k {
-                    Yaml::Int(n) => *n == course_global_id,
-                    Yaml::Str(s) | Yaml::Symbol(s) => s == &course_global_id.to_string(),
-                    _ => false,
-                };
-                if matches {
-                    return match yaml_to_json(v) {
-                        Value::Object(m) => Ok(m),
-                        _ => Ok(Map::new()),
-                    };
-                }
-            }
-            Ok(Map::new())
-        }
-        _ => Ok(Map::new()),
-    }
-}
-
-/// Write `user.set_preference(:gradebook_settings, course.global_id, settings)`.
-pub(crate) async fn set_gradebook_settings(
-    pool: &canvas_db::PgPool,
-    user_id: i64,
-    user_prefs_raw: Option<&str>,
-    course_global_id: i64,
-    settings: &Map<String, Value>,
-    now: NaiveDateTime,
-) -> Result<(), Fallback> {
-    let sub_key_json = course_global_id.to_string();
-    let encoded_val = yaml::encode_ruby(&json_to_ruby_yaml(&Value::Object(settings.clone())));
-    db::upsert_user_pref_sub_key(
-        pool,
-        user_id,
-        "gradebook_settings",
-        &sub_key_json,
-        &encoded_val,
-    )
-    .await?;
-
-    let mut prefs = decode_user_prefs(user_prefs_raw).map_err(crate::api::Fallback::after_write)?;
-    let already_ext =
-        matches!(pref_get(&prefs, "gradebook_settings"), Some(Yaml::Symbol(s)) if s == "external");
-    if !already_ext {
-        pref_set(
-            &mut prefs,
-            "gradebook_settings",
-            Yaml::Symbol("external".into()),
-        );
-        let prefs_yaml = yaml::encode(&Yaml::Hash(prefs));
-        db::update_user_preferences_yaml(pool, user_id, &prefs_yaml, now).await?;
-    }
-    Ok(())
 }
 
 /// `GradebooksController#ensure_section_view_filter_enabled(context_settings)`

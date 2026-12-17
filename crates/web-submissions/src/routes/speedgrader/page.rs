@@ -19,6 +19,7 @@ use super::common::{
     GradingRole, SgPerm, account_service_enabled, anonymize_students,
     can_view_other_grader_identities, course_allows_speed_grader, course_grants,
     filter_speed_grader_by_student_group, get_gradebook_settings,
+    latest_pref_item, plan_speedgrader_student_group, save_speedgrader_student_group,
     global_id, grade_as_group, grades_published, grading_role, is_quiz_lti, json_f64, opt_time,
     yaml_to_json,
 };
@@ -638,7 +639,7 @@ async fn speed_grader_page_action(
                 .filter(|&id| id > 0)
         };
         let (initial_group_id, resolved_group_id, reason_for_change) =
-            plan_speedgrader_student_group(pool, &course, &gb_settings, requested_student_id)
+            plan_speedgrader_student_group(pool, course.id, &gb_settings, requested_student_id)
                 .await?;
         if resolved_group_id != initial_group_id {
             pending_sg_group_save = Some(resolved_group_id);
@@ -1705,165 +1706,6 @@ pub(crate) async fn resolve_outcome_proficiency_json(
         }),
         None => Value::Null,
     })
-}
-
-fn latest_pref_item(gb_settings: &Map<String, Value>, section: &str, key: &str) -> Value {
-    match gb_settings.get(section).and_then(|v| v.get(key)) {
-        Some(Value::Array(arr)) => arr.last().cloned().unwrap_or(Value::Null),
-        Some(Value::String(s)) if !s.is_empty() => Value::String(s.clone()),
-        Some(Value::Number(n)) => Value::Number(n.clone()),
-        _ => Value::Null,
-    }
-}
-
-/// `SpeedGrader::StudentGroupSelection#select_group` (read-only planning step).
-async fn plan_speedgrader_student_group(
-    pool: &canvas_db::PgPool,
-    course: &db::SgCourse,
-    gb_settings: &Map<String, Value>,
-    requested_student_id: Option<i64>,
-) -> Result<(Option<i64>, Option<i64>, Option<&'static str>), Fallback> {
-    let selected_raw = latest_pref_item(gb_settings, "filter_rows_by", "student_group_ids");
-    let selected_id = match &selected_raw {
-        Value::String(s) if !s.trim().is_empty() => {
-            let id = crate::api::paginate::ruby_to_i(s);
-            (id > 0).then_some(id)
-        }
-        Value::Number(n) => n.as_i64().filter(|&id| id > 0),
-        _ => None,
-    };
-    let initial_group_id = match selected_id {
-        Some(gid) => canvas_db::groups_collab_store::find_group(pool, gid)
-            .await?
-            .map(|g| g.id),
-        None => None,
-    };
-
-    let mut reason_for_change: Option<&'static str> = None;
-    let mut resolved_group_id = initial_group_id;
-
-    if let Some(sid) = requested_student_id {
-        let stays_in_initial = match initial_group_id {
-            Some(gid) => db::group_has_active_member(pool, gid, sid).await?,
-            None => false,
-        };
-        resolved_group_id = if stays_in_initial {
-            initial_group_id
-        } else {
-            db::first_course_group_for_student(pool, course.id, sid).await?
-        };
-        if resolved_group_id != initial_group_id {
-            reason_for_change = Some(if resolved_group_id.is_none() {
-                "student_in_no_groups"
-            } else if initial_group_id.is_none() {
-                "no_group_selected"
-            } else {
-                "student_not_in_selected_group"
-            });
-        }
-    } else {
-        let initial_empty = match initial_group_id {
-            None => true,
-            Some(gid) => !db::group_has_active_non_moderator_member(pool, gid).await?,
-        };
-        if initial_empty {
-            resolved_group_id = db::first_course_group_with_students(pool, course.id).await?;
-            if resolved_group_id != initial_group_id {
-                reason_for_change = Some(if initial_group_id.is_none() {
-                    "no_group_selected"
-                } else {
-                    "no_students_in_group"
-                });
-            }
-        }
-    }
-
-    Ok((initial_group_id, resolved_group_id, reason_for_change))
-}
-
-async fn save_speedgrader_student_group(
-    pool: &canvas_db::PgPool,
-    course_gid: i64,
-    me: i64,
-    gb_settings: &Map<String, Value>,
-    resolved_group_id: Option<i64>,
-    now: NaiveDateTime,
-) -> Result<(), Fallback> {
-    let mut updated = gb_settings.clone();
-    let filter_obj = updated
-        .entry("filter_rows_by".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !filter_obj.is_object() {
-        *filter_obj = Value::Object(Map::new());
-    }
-    let ids_val = match resolved_group_id {
-        Some(gid) => Value::Array(vec![Value::String(gid.to_string())]),
-        None => Value::Array(vec![]),
-    };
-    filter_obj
-        .as_object_mut()
-        .unwrap()
-        .insert("student_group_ids".to_string(), ids_val);
-
-    let sub_key = course_gid.to_string();
-    let val_yaml = yaml::encode(&json_to_yaml(&Value::Object(updated)));
-    canvas_db::gradebook_rows::upsert_user_pref_value(
-        pool,
-        me,
-        "gradebook_settings",
-        Some(&sub_key),
-        &val_yaml,
-    )
-    .await?;
-
-    let prefs_raw = canvas_db::gradebook_rows::user_preferences(pool, me).await?;
-    let mut root_entries = match prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => match yaml::decode(raw) {
-            Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
-            _ => vec![],
-        },
-        None => vec![],
-    };
-    let ext = Yaml::Symbol("external".into());
-    let mut changed = false;
-    if let Some((_, existing)) = root_entries
-        .iter_mut()
-        .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "gradebook_settings"))
-    {
-        if *existing != ext {
-            *existing = ext;
-            changed = true;
-        }
-    } else {
-        root_entries.push((Yaml::Symbol("gradebook_settings".into()), ext));
-        changed = true;
-    }
-    if changed {
-        let encoded = yaml::encode(&Yaml::Hash(root_entries));
-        canvas_db::gradebook_rows::update_user_preferences(pool, me, &encoded, now).await?;
-    }
-    Ok(())
-}
-
-fn json_to_yaml(v: &Value) -> Yaml {
-    match v {
-        Value::Null => Yaml::Nil,
-        Value::Bool(b) => Yaml::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Yaml::Int(i)
-            } else {
-                Yaml::Float(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        Value::String(s) => Yaml::Str(s.clone()),
-        Value::Array(arr) => Yaml::Array(arr.iter().map(json_to_yaml).collect()),
-        Value::Object(map) => Yaml::Hash(
-            map.iter()
-                .map(|(k, val)| (Yaml::Str(k.clone()), json_to_yaml(val)))
-                .collect(),
-        ),
-    }
 }
 
 async fn serialize_speedgrader_group(

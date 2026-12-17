@@ -853,3 +853,229 @@ pub fn api_provisional_grades_json(
     }
     out
 }
+
+// ============================================================================
+// User preferences (`gradebook_settings` with `sub_key`)
+// ============================================================================
+
+pub fn decode_user_prefs(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    match crate::api::raised::yaml(s)? {
+        Yaml::Nil => Ok(vec![]),
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
+        _ => Err(Fallback::raised(
+            "ActiveRecord::SerializationTypeMismatch",
+            "Attribute was supposed to be a Hash".into(),
+        )),
+    }
+}
+
+pub fn pref_get<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
+    entries.iter().find_map(|(k, v)| match k {
+        Yaml::Symbol(s) | Yaml::Str(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+pub fn pref_set(entries: &mut Vec<(Yaml, Yaml)>, key: &str, value: Yaml) {
+    if let Some((_, v)) = entries
+        .iter_mut()
+        .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key))
+    {
+        *v = value;
+    } else {
+        entries.push((Yaml::Symbol(key.to_string()), value));
+    }
+}
+
+/// Read `user.get_preference(:gradebook_settings, course.global_id) || {}`.
+pub async fn get_gradebook_settings(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    user_prefs_raw: Option<&str>,
+    course_global_id: i64,
+) -> Result<Map<String, Value>, Fallback> {
+    let prefs = decode_user_prefs(user_prefs_raw)?;
+    match pref_get(&prefs, "gradebook_settings") {
+        None | Some(Yaml::Nil) => Ok(Map::new()),
+        Some(Yaml::Symbol(s)) if s == "external" => {
+            // `sub_key` is JSON-serialized integer (e.g. "123")
+            let sub_key_json = course_global_id.to_string();
+            let Some(raw) = db::get_user_pref_sub_key(
+                pool,
+                user_id,
+                "gradebook_settings",
+                &sub_key_json,
+            )
+            .await?
+            else {
+                return Ok(Map::new());
+            };
+            if raw.trim().is_empty() {
+                return Ok(Map::new());
+            }
+            let parsed = crate::api::raised::yaml(&raw)?;
+            match yaml_to_json(&parsed) {
+                Value::Object(m) => Ok(m),
+                Value::Null | Value::Bool(false) => Ok(Map::new()),
+                _ => Err(Fallback::raised("NoMethodError", "undefined method `dig'".into())),
+            }
+        }
+        Some(Yaml::Hash(entries)) | Some(Yaml::HashWithIndifferentAccess(entries)) => {
+            for (k, v) in entries {
+                let matches = match k {
+                    Yaml::Int(n) => *n == course_global_id,
+                    Yaml::Str(s) | Yaml::Symbol(s) => s == &course_global_id.to_string(),
+                    _ => false,
+                };
+                if matches {
+                    return match yaml_to_json(v) {
+                        Value::Object(m) => Ok(m),
+                        _ => Ok(Map::new()),
+                    };
+                }
+            }
+            Ok(Map::new())
+        }
+        _ => Ok(Map::new()),
+    }
+}
+
+/// Write `user.set_preference(:gradebook_settings, course.global_id, settings)`.
+pub async fn set_gradebook_settings(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    user_prefs_raw: Option<&str>,
+    course_global_id: i64,
+    settings: &Map<String, Value>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let sub_key_json = course_global_id.to_string();
+    let encoded_val = yaml::encode_ruby(&json_to_ruby_yaml(&Value::Object(settings.clone())));
+    db::upsert_user_pref_sub_key(
+        pool,
+        user_id,
+        "gradebook_settings",
+        &sub_key_json,
+        &encoded_val,
+    )
+    .await?;
+
+    let mut prefs = decode_user_prefs(user_prefs_raw).map_err(crate::api::Fallback::after_write)?;
+    let already_ext =
+        matches!(pref_get(&prefs, "gradebook_settings"), Some(Yaml::Symbol(s)) if s == "external");
+    if !already_ext {
+        pref_set(
+            &mut prefs,
+            "gradebook_settings",
+            Yaml::Symbol("external".into()),
+        );
+        let prefs_yaml = yaml::encode(&Yaml::Hash(prefs));
+        db::update_user_preferences_yaml(pool, user_id, &prefs_yaml, now).await?;
+    }
+    Ok(())
+}
+
+pub fn latest_pref_item(gb_settings: &Map<String, Value>, section: &str, key: &str) -> Value {
+    match gb_settings.get(section).and_then(|v| v.get(key)) {
+        Some(Value::Array(arr)) => arr.last().cloned().unwrap_or(Value::Null),
+        Some(Value::String(s)) if !s.is_empty() => Value::String(s.clone()),
+        Some(Value::Number(n)) => Value::Number(n.clone()),
+        _ => Value::Null,
+    }
+}
+
+/// `SpeedGrader::StudentGroupSelection#select_group` (read-only planning step).
+pub async fn plan_speedgrader_student_group(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    gb_settings: &Map<String, Value>,
+    requested_student_id: Option<i64>,
+) -> Result<(Option<i64>, Option<i64>, Option<&'static str>), Fallback> {
+    let selected_raw = latest_pref_item(gb_settings, "filter_rows_by", "student_group_ids");
+    let selected_id = match &selected_raw {
+        Value::String(s) if !s.trim().is_empty() => {
+            let id = crate::api::paginate::ruby_to_i(s);
+            (id > 0).then_some(id)
+        }
+        Value::Number(n) => n.as_i64().filter(|&id| id > 0),
+        _ => None,
+    };
+    let initial_group_id = match selected_id {
+        Some(gid) => canvas_db::groups_collab_store::find_group(pool, gid)
+            .await?
+            .map(|g| g.id),
+        None => None,
+    };
+
+    let mut reason_for_change: Option<&'static str> = None;
+    let mut resolved_group_id = initial_group_id;
+
+    if let Some(sid) = requested_student_id {
+        let stays_in_initial = match initial_group_id {
+            Some(gid) => db::group_has_active_member(pool, gid, sid).await?,
+            None => false,
+        };
+        resolved_group_id = if stays_in_initial {
+            initial_group_id
+        } else {
+            db::first_course_group_for_student(pool, course_id, sid).await?
+        };
+        if resolved_group_id != initial_group_id {
+            reason_for_change = Some(if resolved_group_id.is_none() {
+                "student_in_no_groups"
+            } else if initial_group_id.is_none() {
+                "no_group_selected"
+            } else {
+                "student_not_in_selected_group"
+            });
+        }
+    } else {
+        let initial_empty = match initial_group_id {
+            None => true,
+            Some(gid) => !db::group_has_active_non_moderator_member(pool, gid).await?,
+        };
+        if initial_empty {
+            resolved_group_id = db::first_course_group_with_students(pool, course_id).await?;
+            if resolved_group_id != initial_group_id {
+                reason_for_change = Some(if initial_group_id.is_none() {
+                    "no_group_selected"
+                } else {
+                    "no_students_in_group"
+                });
+            }
+        }
+    }
+
+    Ok((initial_group_id, resolved_group_id, reason_for_change))
+}
+
+pub async fn save_speedgrader_student_group(
+    pool: &canvas_db::PgPool,
+    course_gid: i64,
+    me: i64,
+    gb_settings: &Map<String, Value>,
+    resolved_group_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut updated = gb_settings.clone();
+    let filter_obj = updated
+        .entry("filter_rows_by".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !filter_obj.is_object() {
+        *filter_obj = Value::Object(Map::new());
+    }
+    let ids_val = match resolved_group_id {
+        Some(gid) => Value::Array(vec![Value::String(gid.to_string())]),
+        None => Value::Array(vec![]),
+    };
+    filter_obj
+        .as_object_mut()
+        .unwrap()
+        .insert("student_group_ids".to_string(), ids_val);
+
+    let raw = canvas_db::gradebook_rows::user_preferences(pool, me).await?;
+    set_gradebook_settings(pool, me, raw.as_deref(), course_gid, &updated, now).await
+}
