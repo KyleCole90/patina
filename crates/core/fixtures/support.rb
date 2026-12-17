@@ -5,7 +5,7 @@
 FIXNUM_RANGE = (-(2**62)...(2**62))
 
 # A JSON description of a Marshal-able value, in Marshal traversal order.
-# Strings, arrays, hashes, times, and bignums seen before become ["ref", n],
+# Strings, arrays, hashes, times, floats, and bignums seen before become ["ref", n],
 # n counting such objects in order of first appearance.
 def describe(value, seen = {}.compare_by_identity)
   case value
@@ -17,6 +17,8 @@ def describe(value, seen = {}.compare_by_identity)
     return ["int", value.to_s] if FIXNUM_RANGE.cover?(value)
 
     remember(value, seen) { ["int", value.to_s] }
+  when Float
+    remember(value, seen) { ["float", [value].pack("G").unpack1("H*")] }
   when String
     remember(value, seen) { ["str", value.encoding.name, value.unpack1("H*")] }
   when Array

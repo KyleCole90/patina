@@ -100,7 +100,14 @@ def scalars
           (2**24) - 1, 2**24, (2**30) - 1, 2**30, -(2**30), -(2**30) - 1, 2**31,
           2**32, 2**40, (2**62) - 1, 2**62, -(2**62), -(2**62) - 1, (2**63) - 1,
           -(2**63), gid(1, 1), gid(9999, 123_456_789)]
-  ints.map { |i| ["int_#{i}", i] } + [["nil", nil], ["true", true], ["false", false]]
+  ints.map { |i| ["int_#{i}", i] } + [["nil", nil], ["true", true], ["false", false]] + floats
+end
+
+def floats
+  [1.5, 0.0, -0.0, 0.1, 100.0, 120.0, 10.5, 1e100, 1.5e20, 0.001, 0.0001, 1e-5,
+   1.0 / 3, -2.5e-7, 2.0**70, 5e-324, Float::MAX, Float::INFINITY,
+   -Float::INFINITY, Float::NAN].map { |f| ["float_#{f}", f] } +
+    [["float_shared", [1.5, 1.5]]]
 end
 
 def strings
@@ -150,7 +157,6 @@ end
 
 klass = Object.const_set(:FixtureStruct, Struct.new(:a))
 unsupported = [
-  ["float", 1.5],
   ["object", Object.new],
   ["struct", klass.new(1)],
   ["regexp", /x/],

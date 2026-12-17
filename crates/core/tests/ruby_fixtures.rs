@@ -47,7 +47,7 @@ fn describe(v: &Value, seen: &mut HashMap<*const (), usize>) -> Json {
             remember(Rc::as_ptr(n).cast(), seen).unwrap_or_else(|| json!(["int", n.to_string()]))
         }
         Value::Float(n) => {
-            remember(Rc::as_ptr(n).cast(), seen).unwrap_or_else(|| json!(["float", n.to_string()]))
+            remember(Rc::as_ptr(n).cast(), seen).unwrap_or_else(|| json!(["float", format!("{:016x}", n.to_bits())]))
         }
         Value::Symbol(s) => json!(["sym", s]),
         Value::Str(s) => remember(Rc::as_ptr(s).cast(), seen).unwrap_or_else(|| {
@@ -131,7 +131,7 @@ fn unsupported_errors_name_the_problem() {
             .clone();
         marshal::decode(&unhex(&f["hex"])).unwrap_err()
     };
-    assert_eq!(by_name("float"), Error::Unsupported("type byte 'f'".into()));
+    assert_eq!(by_name("object"), Error::Unsupported("type byte 'o'".into()));
     assert_eq!(by_name("truncated"), Error::Truncated);
     assert_eq!(by_name("trailing_bytes"), Error::TrailingBytes);
     assert_eq!(by_name("bad_version"), Error::Version(4, 7));
