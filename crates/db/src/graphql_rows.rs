@@ -5,6 +5,7 @@
 
 use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgConnection, PgPool};
+pub mod drafts;
 pub mod grading_settings;
 pub mod tags;
 
@@ -2141,10 +2142,7 @@ pub async fn delete_submission_drafts(pool: &PgPool, id: i64) -> Result<Vec<i64>
     .fetch_all(&mut *scope.tx)
     .await?;
     if !ids.is_empty() {
-        sqlx::query("DELETE FROM submission_draft_attachments WHERE submission_draft_id = ANY($1)")
-            .bind(&ids)
-            .execute(&mut *scope.tx)
-            .await?;
+        drafts::remove_files(pool, &mut scope, &ids, &[]).await?;
         sqlx::query("DELETE FROM submission_drafts WHERE id = ANY($1)")
             .bind(&ids)
             .execute(&mut *scope.tx)
