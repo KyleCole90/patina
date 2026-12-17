@@ -150,11 +150,13 @@ pub(super) async fn poll(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
                 bounce(env, &inner["bounce"]).await?;
             }
         }
+        // Aws::SQS::QueuePoller deletes through the batch API even for one message.
+        let entry = json!({"Id":msg["MessageId"],"ReceiptHandle":msg["ReceiptHandle"]});
         queue
             .request(
                 env,
-                "DeleteMessage",
-                json!({"QueueUrl":url,"ReceiptHandle":msg["ReceiptHandle"]}),
+                "DeleteMessageBatch",
+                json!({"QueueUrl":url,"Entries":[entry]}),
             )
             .await?;
         last = Instant::now();
@@ -219,15 +221,23 @@ async fn failure(env: &Env<'_>, summary: &Value) -> Result<(), JobError> {
     let Some(mut id) = parts.next().and_then(|s| s.parse::<i64>().ok()) else {
         return Ok(());
     };
-    if id >= 10_000_000_000_000 {
-        let shard = env.current_shard_id().await?;
-        if id / 10_000_000_000_000 != shard {
-            return Err(JobError::new(
-                "notification failure belongs to another shard",
-            ));
-        }
+    // Message.where(id: global_id) routes to the message's home shard.
+    let remote;
+    let pool = if id >= 10_000_000_000_000 {
+        let shard = id / 10_000_000_000_000;
         id %= 10_000_000_000_000;
-    }
+        if shard == env.current_shard_id().await? {
+            env.pool
+        } else {
+            let Some(p) = canvas_db::shards::shard_pool(env.pool, shard).await? else {
+                return Ok(());
+            };
+            remote = p;
+            &remote
+        }
+    } else {
+        env.pool
+    };
     let timestamp = parts
         .next()
         .map(|s| {
@@ -237,24 +247,24 @@ async fn failure(env: &Env<'_>, summary: &Value) -> Result<(), JobError> {
         })
         .transpose()?;
     let row:Option<(NaiveDateTime,Option<i64>)>=sqlx::query_as("SELECT created_at,user_id FROM messages WHERE id=$1 AND ($2::timestamp IS NULL OR (created_at>=$2 AND created_at<$2 + interval '1 second')) LIMIT 1")
-        .bind(id).bind(timestamp).fetch_optional(env.pool).await?;
+        .bind(id).bind(timestamp).fetch_optional(pool).await?;
     let Some((created, user)) = row else {
         return Ok(());
     };
     let error = summary["error"].as_str();
     sqlx::query("UPDATE messages SET workflow_state=CASE WHEN workflow_state IN ('created','staged','sending','sent','dashboard','closed') THEN 'transmission_error' ELSE workflow_state END,
         transmission_errors=COALESCE($3,transmission_errors),updated_at=$4 WHERE id=$1 AND created_at=$2")
-        .bind(id).bind(created).bind(error).bind(env.now()).execute(env.pool).await?;
+        .bind(id).bind(created).bind(error).bind(env.now()).execute(pool).await?;
     if error.is_some_and(|s| s.contains("EndpointDisabled")) {
         let rows:Vec<endpoints::UserNotificationEndpointRow>=sqlx::query_as("SELECT ep.id,ep.access_token_id,ep.arn,dk.sns_arn FROM notification_endpoints ep
             JOIN access_tokens t ON t.id=ep.access_token_id LEFT JOIN developer_keys dk ON dk.id=t.developer_key_id
             WHERE t.user_id=$1 AND t.workflow_state IN ('active','pending') AND ep.workflow_state='active' AND ep.arn=$2")
-            .bind(user).bind(summary["error_context"].as_str()).fetch_all(env.pool).await?;
+            .bind(user).bind(summary["error_context"].as_str()).fetch_all(pool).await?;
         if !rows.is_empty() {
             let creds = sns::creds(env.local).map_err(job_error)?;
             for row in rows {
-                endpoints::soft_delete_notification_endpoint(env.pool, row.id, env.now()).await?;
-                cc_extra::delete_platform_endpoint(env.pool, &row, creds.as_ref())
+                endpoints::soft_delete_notification_endpoint(pool, row.id, env.now()).await?;
+                cc_extra::delete_platform_endpoint(pool, &row, creds.as_ref())
                     .await
                     .map_err(job_error)?;
             }

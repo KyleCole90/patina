@@ -822,10 +822,11 @@ impl SqsSession {
             &self.creds,
             &self.region,
             &self.endpoint,
-            "DeleteMessage",
+            // Aws::SQS::QueuePoller deletes through the batch API even for one message.
+            "DeleteMessageBatch",
             &serde_json::json!({
                 "QueueUrl": self.queue_url,
-                "ReceiptHandle": handle,
+                "Entries": [{"Id": msg.id, "ReceiptHandle": handle}],
             }),
             chrono::Utc::now(),
         )
