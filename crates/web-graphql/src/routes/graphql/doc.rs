@@ -193,7 +193,7 @@ mod tests {
         "#;
         let b = "query GetCourseTeacherQuery($courseId:ID!$x:Int){legacyNode(_id:$courseId type:Course){...on Course{name}}}";
         assert_eq!(normalize_document(a), normalize_document(b));
-        assert_eq!(doc_hash(a), doc_hash(b));
+        assert_eq!(request_hash(a), request_hash(b));
         assert_eq!(
             declared_operation_name(a).as_deref(),
             Some("GetCourseTeacherQuery")
@@ -204,10 +204,10 @@ mod tests {
     fn preserves_field_order_and_strings() {
         let a = r#"query Q { a b }"#;
         let b = r#"query Q { b a }"#;
-        assert_ne!(doc_hash(a), doc_hash(b));
+        assert_ne!(request_hash(a), request_hash(b));
 
         let s1 = r#"query Q { x(arg: "hello  world") }"#;
         let s2 = r#"query Q { x(arg: "hello world") }"#;
-        assert_ne!(doc_hash(s1), doc_hash(s2));
+        assert_ne!(request_hash(s1), request_hash(s2));
     }
 }

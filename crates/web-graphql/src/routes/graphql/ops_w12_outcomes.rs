@@ -229,17 +229,17 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let dh = req.doc_hash.as_str();
-    match req.op_name.as_str() {
-        "UpdateLearningOutcome" if dh == h.update => Some(update_outcome(req).await),
-        "CreateLearningOutcome" if dh == h.create => Some(create_outcome(req).await),
-        "CreateLearningOutcomeGroup" if dh == h.group => Some(create_group(req).await),
-        "MoveOutcomeLinks" if dh == h.move_links => Some(move_links(req).await),
-        "DeleteOutcomeLinks" if dh == h.delete_links => Some(delete_links(req).await),
-        "SetOutcomeFriendlyDescription" if dh == h.friendly => Some(set_friendly(req).await),
-        "ImportOutcomes" if dh == h.import => Some(import_outcomes(req).await),
+    let dh = req.doc_hash;
+    match req.op_name {
+        "UpdateLearningOutcome" if dh == h.update => Some(resolver!(update_outcome)),
+        "CreateLearningOutcome" if dh == h.create => Some(resolver!(create_outcome)),
+        "CreateLearningOutcomeGroup" if dh == h.group => Some(resolver!(create_group)),
+        "MoveOutcomeLinks" if dh == h.move_links => Some(resolver!(move_links)),
+        "DeleteOutcomeLinks" if dh == h.delete_links => Some(resolver!(delete_links)),
+        "SetOutcomeFriendlyDescription" if dh == h.friendly => Some(resolver!(set_friendly)),
+        "ImportOutcomes" if dh == h.import => Some(resolver!(import_outcomes)),
         _ => None,
     }
 }

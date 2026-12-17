@@ -42,11 +42,11 @@ fn hash() -> &'static str {
     H.get_or_init(|| doc_hash(DOC))
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     if req.op_name != "GetMentionableUsers" || req.doc_hash != hash() {
         return None;
     }
-    Some(mentionable(req).await)
+    Some(resolver!(mentionable))
 }
 
 /// Ruby `Base64.urlsafe_decode64(s).to_i`, clamped to `>= 0`.

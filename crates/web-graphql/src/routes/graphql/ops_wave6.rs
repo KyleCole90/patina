@@ -1267,198 +1267,198 @@ fn hashes() -> &'static Wave6Hashes {
 // Dispatcher
 // ============================================================================
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let dh = req.doc_hash.as_str();
-    match req.op_name.as_str() {
+    let dh = req.doc_hash;
+    match req.op_name {
         "GetRecentGrades" => {
             if dh == h.recent_grades_plain {
-                Some(handle_get_recent_grades(req, false).await)
+                Some(resolver!(handle_get_recent_grades, false))
             } else if dh == h.recent_grades_apollo {
-                Some(handle_get_recent_grades(req, true).await)
+                Some(resolver!(handle_get_recent_grades, true))
             } else {
                 None
             }
         }
         "GetUserGroups" => {
             if dh == h.user_groups_plain {
-                Some(handle_get_user_groups(req, false).await)
+                Some(resolver!(handle_get_user_groups, false))
             } else if dh == h.user_groups_apollo {
-                Some(handle_get_user_groups(req, true).await)
+                Some(resolver!(handle_get_user_groups, true))
             } else {
                 None
             }
         }
         "ExternalTools" => {
             if dh == h.external_tools_plain {
-                Some(handle_external_tools(req, false).await)
+                Some(resolver!(handle_external_tools, false))
             } else if dh == h.external_tools_apollo {
-                Some(handle_external_tools(req, true).await)
+                Some(resolver!(handle_external_tools, true))
             } else {
                 None
             }
         }
         "GetUserEnrollments" => {
             if dh == h.user_enrollments_plain {
-                Some(handle_get_user_enrollments(req, false).await)
+                Some(resolver!(handle_get_user_enrollments, false))
             } else if dh == h.user_enrollments_apollo {
-                Some(handle_get_user_enrollments(req, true).await)
+                Some(resolver!(handle_get_user_enrollments, true))
             } else {
                 None
             }
         }
         "GetUserConversations" => {
             if dh == h.user_conversations_plain {
-                Some(handle_get_user_conversations(req, false).await)
+                Some(resolver!(handle_get_user_conversations, false))
             } else if dh == h.user_conversations_apollo {
-                Some(handle_get_user_conversations(req, true).await)
+                Some(resolver!(handle_get_user_conversations, true))
             } else {
                 None
             }
         }
         "ObserversForStudents" => {
             if dh == h.observers_for_students_plain {
-                Some(handle_observers_for_students(req, false).await)
+                Some(resolver!(handle_observers_for_students, false))
             } else if dh == h.observers_for_students_apollo {
-                Some(handle_observers_for_students(req, true).await)
+                Some(resolver!(handle_observers_for_students, true))
             } else {
                 None
             }
         }
         "UpsertCustomGradingStatusMutation" => {
             if dh == h.upsert_custom_status_plain {
-                Some(handle_upsert_custom_grading_status(req, false).await)
+                Some(resolver!(handle_upsert_custom_grading_status, false))
             } else if dh == h.upsert_custom_status_apollo {
-                Some(handle_upsert_custom_grading_status(req, true).await)
+                Some(resolver!(handle_upsert_custom_grading_status, true))
             } else {
                 None
             }
         }
         "DeleteCustomGradingStatusMutation" => {
             if dh == h.delete_custom_status_plain {
-                Some(handle_delete_custom_grading_status(req, false).await)
+                Some(resolver!(handle_delete_custom_grading_status, false))
             } else if dh == h.delete_custom_status_apollo {
-                Some(handle_delete_custom_grading_status(req, true).await)
+                Some(resolver!(handle_delete_custom_grading_status, true))
             } else {
                 None
             }
         }
         "SpeedGraderLegacy_CreateCommentBankItem" => {
             if dh == h.create_comment_bank_plain {
-                Some(handle_create_comment_bank_item(req, false).await)
+                Some(resolver!(handle_create_comment_bank_item, false))
             } else if dh == h.create_comment_bank_apollo {
-                Some(handle_create_comment_bank_item(req, true).await)
+                Some(resolver!(handle_create_comment_bank_item, true))
             } else {
                 None
             }
         }
         "SpeedGraderLegacy_UpdateCommentBankItem" => {
             if dh == h.update_comment_bank_plain {
-                Some(handle_update_comment_bank_item(req, false).await)
+                Some(resolver!(handle_update_comment_bank_item, false))
             } else if dh == h.update_comment_bank_apollo {
-                Some(handle_update_comment_bank_item(req, true).await)
+                Some(resolver!(handle_update_comment_bank_item, true))
             } else {
                 None
             }
         }
         "SpeedGraderLegacy_DeleteCommentBankItem" => {
             if dh == h.delete_comment_bank_plain {
-                Some(handle_delete_comment_bank_item(req, false).await)
+                Some(resolver!(handle_delete_comment_bank_item, false))
             } else if dh == h.delete_comment_bank_apollo {
-                Some(handle_delete_comment_bank_item(req, true).await)
+                Some(resolver!(handle_delete_comment_bank_item, true))
             } else {
                 None
             }
         }
         "SetAssignmentPostPolicy" => {
             if dh == h.set_assignment_post_policy_plain {
-                Some(handle_set_assignment_post_policy(req, false).await)
+                Some(resolver!(handle_set_assignment_post_policy, false))
             } else if dh == h.set_assignment_post_policy_apollo {
-                Some(handle_set_assignment_post_policy(req, true).await)
+                Some(resolver!(handle_set_assignment_post_policy, true))
             } else {
                 None
             }
         }
         "UpdateRubricArchivedState" => {
             if dh == h.update_rubric_archived_plain {
-                Some(handle_update_rubric_archived_state(req, false).await)
+                Some(resolver!(handle_update_rubric_archived_state, false))
             } else if dh == h.update_rubric_archived_apollo {
-                Some(handle_update_rubric_archived_state(req, true).await)
+                Some(resolver!(handle_update_rubric_archived_state, true))
             } else {
                 None
             }
         }
         "UpdateLearnerDashboardTabSelection" => {
             if dh == h.update_learner_tab_plain {
-                Some(handle_update_learner_dashboard_tab_selection(req, false).await)
+                Some(resolver!(handle_update_learner_dashboard_tab_selection, false))
             } else if dh == h.update_learner_tab_apollo {
-                Some(handle_update_learner_dashboard_tab_selection(req, true).await)
+                Some(resolver!(handle_update_learner_dashboard_tab_selection, true))
             } else {
                 None
             }
         }
         "UpdateWidgetDashboardLayout" => {
             if dh == h.update_widget_layout_plain {
-                Some(handle_update_widget_dashboard_layout(req, false).await)
+                Some(resolver!(handle_update_widget_dashboard_layout, false))
             } else if dh == h.update_widget_layout_apollo {
-                Some(handle_update_widget_dashboard_layout(req, true).await)
+                Some(resolver!(handle_update_widget_dashboard_layout, true))
             } else {
                 None
             }
         }
         "UpdateAnnouncementReadState" => {
             if dh == h.update_announcement_read_plain {
-                Some(handle_update_announcement_read_state(req, false).await)
+                Some(resolver!(handle_update_announcement_read_state, false))
             } else if dh == h.update_announcement_read_apollo {
-                Some(handle_update_announcement_read_state(req, true).await)
+                Some(resolver!(handle_update_announcement_read_state, true))
             } else {
                 None
             }
         }
         "AcceptEnrollmentInvitation" => {
             if dh == h.accept_enrollment_invite_plain {
-                Some(handle_accept_enrollment_invitation(req, false).await)
+                Some(resolver!(handle_accept_enrollment_invitation, false))
             } else if dh == h.accept_enrollment_invite_apollo {
-                Some(handle_accept_enrollment_invitation(req, true).await)
+                Some(resolver!(handle_accept_enrollment_invitation, true))
             } else {
                 None
             }
         }
         "RejectEnrollmentInvitation" => {
             if dh == h.reject_enrollment_invite_plain {
-                Some(handle_reject_enrollment_invitation(req, false).await)
+                Some(resolver!(handle_reject_enrollment_invitation, false))
             } else if dh == h.reject_enrollment_invite_apollo {
-                Some(handle_reject_enrollment_invitation(req, true).await)
+                Some(resolver!(handle_reject_enrollment_invitation, true))
             } else {
                 None
             }
         }
         "SetOverrideStatusMutation" => {
             if dh == h.set_override_status_plain {
-                Some(handle_set_override_status(req, false).await)
+                Some(resolver!(handle_set_override_status, false))
             } else if dh == h.set_override_status_apollo {
-                Some(handle_set_override_status(req, true).await)
+                Some(resolver!(handle_set_override_status, true))
             } else {
                 None
             }
         }
         "CreateStudentSubmissionComment" => {
             if dh == h.create_student_sub_comment_plain {
-                Some(handle_create_student_submission_comment(req, false, false).await)
+                Some(resolver!(handle_create_student_submission_comment, false, false))
             } else if dh == h.create_student_sub_comment_apollo {
-                Some(handle_create_student_submission_comment(req, true, false).await)
+                Some(resolver!(handle_create_student_submission_comment, true, false))
             } else {
                 None
             }
         }
         "CreateInboxSubmissionComment" if dh == h.create_inbox_sub_comment => {
-            Some(handle_create_student_submission_comment(req, true, true).await)
+            Some(resolver!(handle_create_student_submission_comment, true, true))
         }
         "GetSubmissionDetails" => {
             if dh == h.submission_details_plain {
-                Some(handle_get_submission_details(req, false).await)
+                Some(resolver!(handle_get_submission_details, false))
             } else if dh == h.submission_details_apollo {
-                Some(handle_get_submission_details(req, true).await)
+                Some(resolver!(handle_get_submission_details, true))
             } else {
                 None
             }

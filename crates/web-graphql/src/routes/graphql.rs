@@ -15,6 +15,15 @@ mod media;
 pub(crate) use helpers::ruby_inspect;
 pub(crate) mod raised;
 mod variables;
+// Delay construction of the handler future until dispatch. Captured
+// booleans select the plain or Apollo response shape.
+macro_rules! resolver {
+    ($handler:path $(, $arg:expr)*) => {{
+        let resolve: super::Resolver = Box::new(move |req| Box::pin($handler(req $(, $arg)*)));
+        resolve
+    }};
+}
+
 mod introspection;
 mod ops_batch2;
 mod ops_batch3;
@@ -517,8 +526,8 @@ async fn execute_request(
     // document hash), then any other document over the fields those
     // documents resolve.
     helpers::with_time_zone(zone, async {
-        match dispatch(&gql).await {
-            Some(outcome) => outcome,
+        match lookup(&gql.op_name, &gql.doc_hash, gql.authenticated) {
+            Some(resolve) => resolve(&gql).await,
             None => run_projection(gql).await,
         }
     })
@@ -548,7 +557,8 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
         }
         return Ok(gql.call.json(answer));
     }
-    let Some(plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &candidates, limits) else {
+    let Some(plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &candidates, limits)
+        .and_then(|plan| Projection::new(plan, gql.authenticated)) else {
         if gql.authenticated && let Some(limits) = limits
             && let Some(outcome) = exec::roots::execute(&mut gql, limits, &candidates).await
         {
@@ -575,7 +585,7 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
 /// Keep the request context and the original error locations across calls.
 async fn projected_answer(
     gql: &mut GqlRequest,
-    mut plan: exec::Plan,
+    Projection { mut plan, resolve }: Projection,
 ) -> Result<Result<(axum::http::response::Parts, Value), Response>, Fallback> {
     let variables = plan.bindings.take().unwrap_or_else(|| gql.variables.clone());
     let original = std::mem::replace(&mut gql.variables, variables);
@@ -583,14 +593,13 @@ async fn projected_answer(
     std::mem::swap(&mut gql.doc_hash, &mut plan.known_hash);
     gql.incoming_query = Some(std::mem::replace(&mut gql.raw_query, std::mem::take(&mut plan.known_text)));
     gql.projected_fields = Some(std::mem::take(&mut plan.selected));
-    let answer = dispatch(gql).await;
+    let answer = resolve(gql).await;
     gql.raw_query = gql.incoming_query.take().expect("saved query");
     gql.projected_fields = None;
     gql.variables = original;
     std::mem::swap(&mut gql.op_name, &mut plan.known_op);
     std::mem::swap(&mut gql.doc_hash, &mut plan.known_hash);
-    // write-safety: None means no resolver ran.
-    let res = answer.ok_or(Fallback("graphql: projection resolver not registered"))??;
+    let res = answer?;
     if res.status() != axum::http::StatusCode::OK {
         return Ok(Err(res));
     }
@@ -664,72 +673,75 @@ fn warm() {
     });
 }
 
-async fn dispatch(gql: &GqlRequest) -> Option<Outcome> {
-    if !gql.authenticated {
-        if persisted_query(&gql.op_name).is_some() {
-            if let Some(res) = ops_modules::dispatch(gql).await {
-                return Some(res);
-            }
-            if let Some(res) = ops_extra::dispatch(gql).await {
-                return Some(res);
-            }
-            if let Some(res) = ops_batch2::dispatch(gql).await {
-                return Some(res);
-            }
-            if let Some(res) = ops_batch3::dispatch(gql).await {
-                return Some(res);
-            }
-        }
-        return None;
-    }
-    if let Some(res) = introspection::dispatch(gql) { return Some(res); }
-    if let Some(res) = ops_w12_outcomes::dispatch(gql).await { return Some(res); }
-    if let Some(res) = ops_w12_writes::dispatch(gql).await { return Some(res); }
-    if let Some(res) = ops_w12_inbox::dispatch(gql).await { return Some(res); }
-    if let Some(res) = ops_w13::dispatch(gql).await { return Some(res); }
-    if let Some(res) = ops_w16_notif::dispatch(gql).await { return Some(res); }
-    if let Some(res) = ops_w16_mentions::dispatch(gql).await { return Some(res); }
-    if let Some(res) = ops_reads::dispatch(gql).await { return Some(res); }
-    if let Some(res) = ops_modules::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_discussions::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_extra::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_batch2::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_batch3::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_dashboard::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_grading::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_inbox_outcomes::dispatch(gql).await {
-        return Some(res);
-    }
+/// Lookup is synchronous. The returned closure has no request lifetime,
+/// so all operations can be matched before a resolver sees any input.
+#[derive(Clone, Copy)]
+struct Operation<'a> {
+    op_name: &'a str,
+    doc_hash: &'a str,
+}
 
-    if let Some(res) = ops_wave6::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_wave7::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_wave10::dispatch(gql).await {
-        return Some(res);
-    }
-    if let Some(res) = ops_people::dispatch(gql).await {
-        return Some(res);
-    }
+type Answer<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>>;
+type Resolver = Box<dyn for<'a> FnOnce(&'a GqlRequest) -> Answer<'a> + Send + Sync>;
 
-    tracing::info!(op = %gql.op_name, hash = %gql.doc_hash, "graphql unported operation");
-    None
+fn lookup(op_name: &str, doc_hash: &str, authenticated: bool) -> Option<Resolver> {
+    let key = Operation { op_name, doc_hash };
+    if !authenticated {
+        persisted_query(op_name)?;
+        return ops_modules::lookup(key)
+            .or_else(|| ops_extra::lookup(key))
+            .or_else(|| ops_batch2::lookup(key))
+            .or_else(|| ops_batch3::lookup(key));
+    }
+    introspection::lookup(key)
+        .or_else(|| ops_w12_outcomes::lookup(key))
+        .or_else(|| ops_w12_writes::lookup(key))
+        .or_else(|| ops_w12_inbox::lookup(key))
+        .or_else(|| ops_w13::lookup(key))
+        .or_else(|| ops_w16_notif::lookup(key))
+        .or_else(|| ops_w16_mentions::lookup(key))
+        .or_else(|| ops_reads::lookup(key))
+        .or_else(|| ops_modules::lookup(key))
+        .or_else(|| ops_discussions::lookup(key))
+        .or_else(|| ops_extra::lookup(key))
+        .or_else(|| ops_batch2::lookup(key))
+        .or_else(|| ops_batch3::lookup(key))
+        .or_else(|| ops_dashboard::lookup(key))
+        .or_else(|| ops_grading::lookup(key))
+        .or_else(|| ops_inbox_outcomes::lookup(key))
+        .or_else(|| ops_wave6::lookup(key))
+        .or_else(|| ops_wave7::lookup(key))
+        .or_else(|| ops_wave10::lookup(key))
+        .or_else(|| ops_people::lookup(key))
+}
+
+struct Projection {
+    plan: exec::Plan,
+    resolve: Resolver,
+}
+
+impl Projection {
+    fn new(plan: exec::Plan, authenticated: bool) -> Option<Self> {
+        let resolve = lookup(&plan.known_op, &plan.known_hash, authenticated)?;
+        Some(Self { plan, resolve })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_registered_document_has_a_resolver() {
+    warm();
+    let _ = lookup("IntrospectionQuery", "", true);
+    let documents = doc::known_docs();
+    assert!(!documents.is_empty());
+    for (hash, text) in documents {
+        let op = doc::declared_operation_name(&text).unwrap_or_default();
+        assert!(lookup(&op, &hash, true).is_some(), "{op} {hash}");
+    }
+    for op in ["GetCourseStudentQuery", "GetModulesStudentQuery", "GetModulesQuery", "GetModuleItemsQuery", "GetModuleItemsStudentQuery", "GetModuleItemTitlesQuery"] {
+        let hash = doc::request_hash(persisted_query(op).unwrap());
+        assert!(lookup(op, &hash, false).is_some(), "{op}");
+    }
 }
 
 fn extract_variables(call: &Call) -> Map<String, Value> {

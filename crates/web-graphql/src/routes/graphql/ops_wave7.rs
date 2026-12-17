@@ -1025,10 +1025,10 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let dh = req.doc_hash.as_str();
-    match req.op_name.as_str() {
+    let dh = req.doc_hash;
+    match req.op_name {
         "UpdateUserDiscussionsSplitscreenView" => {
             let apollo = if dh == h.splitscreen_plain {
                 false
@@ -1037,7 +1037,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else {
                 return None;
             };
-            Some(update_splitscreen(req, apollo).await)
+            Some(resolver!(update_splitscreen, apollo))
         }
         "UpdateDiscussionTopicParticipant" => {
             let apollo = if dh == h.topic_participant_plain {
@@ -1047,7 +1047,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else {
                 return None;
             };
-            Some(update_topic_participant(req, apollo).await)
+            Some(resolver!(update_topic_participant, apollo))
         }
         "UpdateDiscussionEntriesReadState" => {
             let apollo = if dh == h.read_state_plain {
@@ -1057,7 +1057,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else {
                 return None;
             };
-            Some(update_entries_read_state(req, apollo).await)
+            Some(resolver!(update_entries_read_state, apollo))
         }
         "UpdateDiscussionEntryParticipant" => {
             let apollo = if dh == h.entry_participant_plain {
@@ -1067,7 +1067,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else {
                 return None;
             };
-            Some(update_entry_participant(req, apollo).await)
+            Some(resolver!(update_entry_participant, apollo))
         }
         "CreateDiscussionEntry" => {
             let apollo = if dh == h.create_entry_plain {
@@ -1077,7 +1077,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else {
                 return None;
             };
-            Some(create_discussion_entry(req, apollo).await)
+            Some(resolver!(create_discussion_entry, apollo))
         }
         _ => None,
     }

@@ -237,13 +237,13 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let dh = req.doc_hash.as_str();
-    match req.op_name.as_str() {
-        "CreateConversation" if dh == h.create => Some(create_conversation(req).await),
-        "AddConversationMessage" if dh == h.add => Some(add_message(req).await),
-        "DeleteConversations" if dh == h.delete => Some(delete_conversations(req).await),
+    let dh = req.doc_hash;
+    match req.op_name {
+        "CreateConversation" if dh == h.create => Some(resolver!(create_conversation)),
+        "AddConversationMessage" if dh == h.add => Some(resolver!(add_message)),
+        "DeleteConversations" if dh == h.delete => Some(resolver!(delete_conversations)),
         _ => None,
     }
 }

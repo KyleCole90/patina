@@ -38,10 +38,10 @@ fn hashes() -> &'static Hashes {
     H.get_or_init(|| Hashes { subscribe_apollo: doc_hash(DOC_SUBSCRIBE_APOLLO) })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    match req.op_name.as_str() {
-        "subscribeToDiscussionTopic" if req.doc_hash == h.subscribe_apollo => Some(subscribe(req).await),
+    match req.op_name {
+        "subscribeToDiscussionTopic" if req.doc_hash == h.subscribe_apollo => Some(resolver!(subscribe)),
         _ => None,
     }
 }

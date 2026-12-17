@@ -235,24 +235,24 @@ fn wave6_read_hashes() -> &'static Wave6ReadHashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
-    let op = req.op_name.as_str();
-    let h = req.doc_hash.as_str();
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
+    let op = req.op_name;
+    let h = req.doc_hash;
     let w6 = wave6_read_hashes();
 
     if op.is_empty() || op == "GetDiscussionQuery" {
         match h {
             HASH_GET_DISCUSSION_PLAIN => {
-                return Some(get_discussion_query(req, false, false).await);
+                return Some(resolver!(get_discussion_query, false, false));
             }
             HASH_GET_DISCUSSION_APOLLO => {
-                return Some(get_discussion_query(req, true, false).await);
+                return Some(resolver!(get_discussion_query, true, false));
             }
             HASH_GET_DISCUSSION_PIN_PLAIN => {
-                return Some(get_discussion_query(req, false, true).await);
+                return Some(resolver!(get_discussion_query, false, true));
             }
             HASH_GET_DISCUSSION_PIN_APOLLO => {
-                return Some(get_discussion_query(req, true, true).await);
+                return Some(resolver!(get_discussion_query, true, true));
             }
             _ => {}
         }
@@ -261,10 +261,10 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     if op.is_empty() || op == "GetDiscussionTopicForEdit" {
         match h {
             HASH_GET_FOR_EDIT_PLAIN => {
-                return Some(get_discussion_topic_for_edit(req, false).await);
+                return Some(resolver!(get_discussion_topic_for_edit, false));
             }
             HASH_GET_FOR_EDIT_APOLLO => {
-                return Some(get_discussion_topic_for_edit(req, true).await);
+                return Some(resolver!(get_discussion_topic_for_edit, true));
             }
             _ => {}
         }
@@ -273,10 +273,10 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     if op.is_empty() || op == "GetDiscussionSubentriesQuery" {
         match h {
             HASH_GET_SUBENTRIES_PLAIN => {
-                return Some(get_discussion_subentries_query(req, false).await);
+                return Some(resolver!(get_discussion_subentries_query, false));
             }
             HASH_GET_SUBENTRIES_APOLLO => {
-                return Some(get_discussion_subentries_query(req, true).await);
+                return Some(resolver!(get_discussion_subentries_query, true));
             }
             _ => {}
         }
@@ -285,10 +285,10 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     if op.is_empty() || op == "GetDiscussionEntryAllRootEntriesQuery" {
         match h {
             HASH_GET_ALL_ROOT_PLAIN => {
-                return Some(get_discussion_entry_all_root_entries(req, false).await);
+                return Some(resolver!(get_discussion_entry_all_root_entries, false));
             }
             HASH_GET_ALL_ROOT_APOLLO => {
-                return Some(get_discussion_entry_all_root_entries(req, true).await);
+                return Some(resolver!(get_discussion_entry_all_root_entries, true));
             }
             _ => {}
         }
@@ -296,19 +296,19 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 
     if op.is_empty() || op == "GetStudentEntriesDiscussionQuery" {
         if h == w6.student_entries_plain {
-            return Some(get_student_entries_discussion(req, false).await);
+            return Some(resolver!(get_student_entries_discussion, false));
         }
         if h == w6.student_entries_apollo {
-            return Some(get_student_entries_discussion(req, true).await);
+            return Some(resolver!(get_student_entries_discussion, true));
         }
     }
 
     if op.is_empty() || op == "GetPreferredLanguage" {
         if h == w6.preferred_lang_plain {
-            return Some(get_preferred_language(req, false).await);
+            return Some(resolver!(get_preferred_language, false));
         }
         if h == w6.preferred_lang_apollo {
-            return Some(get_preferred_language(req, true).await);
+            return Some(resolver!(get_preferred_language, true));
         }
     }
 

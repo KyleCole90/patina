@@ -295,43 +295,43 @@ fn hashes() -> &'static Batch3Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let op = req.op_name.as_str();
+    let op = req.op_name;
     if req.doc_hash == h.comment_bank_plain
         && (op.is_empty() || op == "SpeedGraderLegacy_CommentBankItemsCount")
     {
-        return Some(comment_bank_count(req, false).await);
+        return Some(resolver!(comment_bank_count, false));
     }
     if req.doc_hash == h.comment_bank_apollo
         && (op.is_empty() || op == "SpeedGraderLegacy_CommentBankItemsCount")
     {
-        return Some(comment_bank_count(req, true).await);
+        return Some(resolver!(comment_bank_count, true));
     }
     if req.doc_hash == h.lti_processors_plain
         && (op.is_empty() || op == "SpeedGrader_LtiAssetProcessorsQuery")
     {
-        return Some(lti_asset_processors(req, false).await);
+        return Some(resolver!(lti_asset_processors, false));
     }
     if req.doc_hash == h.lti_processors_apollo
         && (op.is_empty() || op == "SpeedGrader_LtiAssetProcessorsQuery")
     {
-        return Some(lti_asset_processors(req, true).await);
+        return Some(resolver!(lti_asset_processors, true));
     }
     if req.doc_hash == h.lti_reports_plain
         && (op.is_empty() || op == "SpeedGrader_LtiAssetReportsQuery")
     {
-        return Some(lti_asset_reports(req, false).await);
+        return Some(resolver!(lti_asset_reports, false));
     }
     if req.doc_hash == h.lti_reports_apollo
         && (op.is_empty() || op == "SpeedGrader_LtiAssetReportsQuery")
     {
-        return Some(lti_asset_reports(req, true).await);
+        return Some(resolver!(lti_asset_reports, true));
     }
     if req.doc_hash == h.get_modules_student
         && (op.is_empty() || op == "GetModulesStudentQuery")
     {
-        return Some(get_modules(req, true).await);
+        return Some(resolver!(get_modules, true));
     }
     None
 }

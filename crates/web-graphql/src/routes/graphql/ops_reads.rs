@@ -87,46 +87,46 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let op = req.op_name.as_str();
+    let op = req.op_name;
     if req.doc_hash == h.get_assignments && (op.is_empty() || op == "GetAssignments") {
-        return Some(get_assignments(req).await);
+        return Some(resolver!(get_assignments));
     }
     if req.doc_hash == h.get_progress_overview && (op.is_empty() || op == "GetProgressOverview") {
-        return Some(get_progress_overview(req).await);
+        return Some(resolver!(get_progress_overview));
     }
     if req.doc_hash == h.get_educator_content_quality && op == "GetEducatorContentQuality" {
-        return Some(undefined_query_field(req, "educatorContentQuality"));
+        return Some(Box::new(|req| Box::pin(std::future::ready(undefined_query_field(req, "educatorContentQuality")))));
     }
     if req.doc_hash == h.student_context_card && (op.is_empty() || op == "StudentContextCard") {
-        return Some(handle_student_context_card(req, true).await);
+        return Some(resolver!(handle_student_context_card, true));
     }
     if req.doc_hash == h.get_student_assignment && (op.is_empty() || op == "GetStudentAssignment") {
-        return Some(get_student_assignment(req, false).await);
+        return Some(resolver!(get_student_assignment, false));
     }
     if req.doc_hash == h.get_student_assignment_reviewer
         && (op.is_empty() || op == "GetStudentAssignmentWithReviewerSubmission")
     {
-        return Some(get_student_assignment(req, true).await);
+        return Some(resolver!(get_student_assignment, true));
     }
     if req.doc_hash == h.get_course_alignment_stats && (op.is_empty() || op == "GetCourseAlignmentStatsQuery") {
-        return Some(get_course_alignment_stats(req).await);
+        return Some(resolver!(get_course_alignment_stats));
     }
     if req.doc_hash == h.search_outcome_alignments && (op.is_empty() || op == "SearchOutcomeAlignmentsQuery") {
-        return Some(search_outcome_alignments(req).await);
+        return Some(resolver!(search_outcome_alignments));
     }
     if req.doc_hash == h.get_recipients_observers && (op.is_empty() || op == "GetRecipientsObservers") {
-        return Some(get_recipients_observers(req).await);
+        return Some(resolver!(get_recipients_observers));
     }
     if req.doc_hash == h.viewable_submissions && (op.is_empty() || op == "ViewableSubmissionsQuery") {
-        return Some(viewable_submissions(req).await);
+        return Some(resolver!(viewable_submissions));
     }
     if req.doc_hash == h.get_external_tools && (op.is_empty() || op == "GetExternalToolsQuery") {
-        return Some(get_external_tools(req).await);
+        return Some(resolver!(get_external_tools));
     }
     if req.doc_hash == h.inbox_submission_comments && (op.is_empty() || op == "GetInboxSubmissionComments") {
-        return Some(inbox_submission_comments(req).await);
+        return Some(resolver!(inbox_submission_comments));
     }
     None
 }

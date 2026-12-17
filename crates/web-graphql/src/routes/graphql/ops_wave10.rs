@@ -691,56 +691,56 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let dh = req.doc_hash.as_str();
-    match req.op_name.as_str() {
-        "UpdateDiscussionTopic" if dh == update_topic_hash() => Some(update_discussion_topic(req).await),
+    let dh = req.doc_hash;
+    match req.op_name {
+        "UpdateDiscussionTopic" if dh == update_topic_hash() => Some(resolver!(update_discussion_topic)),
         "CreateDiscussionTopic" => {
             if dh == h.create_topic_plain {
-                Some(create_discussion_topic(req, false, false).await)
+                Some(resolver!(create_discussion_topic, false, false))
             } else if dh == h.create_topic_apollo {
-                Some(create_discussion_topic(req, true, false).await)
+                Some(resolver!(create_discussion_topic, true, false))
             } else if dh == h.create_topic_widget_plain {
-                Some(create_discussion_topic(req, false, true).await)
+                Some(resolver!(create_discussion_topic, false, true))
             } else if dh == h.create_topic_widget_apollo {
-                Some(create_discussion_topic(req, true, true).await)
+                Some(resolver!(create_discussion_topic, true, true))
             } else {
                 None
             }
         }
         "GetEducatorCourses" => {
             if dh == h.educator_courses_plain {
-                Some(get_educator_courses(req, false).await)
+                Some(resolver!(get_educator_courses, false))
             } else if dh == h.educator_courses_apollo {
-                Some(get_educator_courses(req, true).await)
+                Some(resolver!(get_educator_courses, true))
             } else {
                 None
             }
         }
         "UpdateDiscussionEntry" => {
             if dh == h.update_entry_plain {
-                Some(update_discussion_entry_op(req, false).await)
+                Some(resolver!(update_discussion_entry_op, false))
             } else if dh == h.update_entry_apollo {
-                Some(update_discussion_entry_op(req, true).await)
+                Some(resolver!(update_discussion_entry_op, true))
             } else {
                 None
             }
         }
         "DeleteDiscussionEntry" => {
             if dh == h.delete_entry_plain {
-                Some(delete_discussion_entry_op(req, false).await)
+                Some(resolver!(delete_discussion_entry_op, false))
             } else if dh == h.delete_entry_apollo {
-                Some(delete_discussion_entry_op(req, true).await)
+                Some(resolver!(delete_discussion_entry_op, true))
             } else {
                 None
             }
         }
         "RestoreDeletedDiscussionEntry" => {
             if dh == h.restore_entry_plain {
-                Some(restore_deleted_discussion_entry_op(req, false).await)
+                Some(resolver!(restore_deleted_discussion_entry_op, false))
             } else if dh == h.restore_entry_apollo {
-                Some(restore_deleted_discussion_entry_op(req, true).await)
+                Some(resolver!(restore_deleted_discussion_entry_op, true))
             } else {
                 None
             }

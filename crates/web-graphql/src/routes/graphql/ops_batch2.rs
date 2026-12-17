@@ -435,40 +435,40 @@ fn hashes() -> &'static Batch2Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let op = req.op_name.as_str();
+    let op = req.op_name;
     if req.doc_hash == h.get_course_plain && (op.is_empty() || op == "GetCourseQuery") {
-        return Some(get_course_query(req, false).await);
+        return Some(resolver!(get_course_query, false));
     }
     if req.doc_hash == h.get_course_apollo && (op.is_empty() || op == "GetCourseQuery") {
-        return Some(get_course_query(req, true).await);
+        return Some(resolver!(get_course_query, true));
     }
     if req.doc_hash == h.get_module_items_student
         && (op.is_empty() || op == "GetModuleItemsStudentQuery")
     {
-        return Some(get_module_items_student(req).await);
+        return Some(resolver!(get_module_items_student));
     }
     if req.doc_hash == h.gradebook_enrollments
         && (op.is_empty() || op == "GradebookEnrollmentsQuery")
     {
-        return Some(gradebook_enrollments(req).await);
+        return Some(resolver!(gradebook_enrollments));
     }
     if req.doc_hash == h.get_discussion_entry_count_plain
         && (op.is_empty() || op == "GetDiscussionTopicEntryCount")
     {
-        return Some(get_discussion_entry_count(req, false).await);
+        return Some(resolver!(get_discussion_entry_count, false));
     }
     if req.doc_hash == h.get_discussion_entry_count_apollo
         && (op.is_empty() || op == "GetDiscussionTopicEntryCount")
     {
-        return Some(get_discussion_entry_count(req, true).await);
+        return Some(resolver!(get_discussion_entry_count, true));
     }
     if req.doc_hash == h.get_course_user_plain && (op.is_empty() || op == "GetCourseUserQuery") {
-        return Some(get_course_user(req, false).await);
+        return Some(resolver!(get_course_user, false));
     }
     if req.doc_hash == h.get_course_user_apollo && (op.is_empty() || op == "GetCourseUserQuery") {
-        return Some(get_course_user(req, true).await);
+        return Some(resolver!(get_course_user, true));
     }
     None
 }

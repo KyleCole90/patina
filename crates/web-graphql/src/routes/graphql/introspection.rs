@@ -17,12 +17,16 @@ use super::{GqlRequest, Outcome, doc};
 const QUERY: &str = include_str!("introspection/query.graphql");
 const RESPONSE: &str = include_str!("introspection/response.json");
 
-pub(super) fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     static HASH: OnceLock<String> = OnceLock::new();
     if req.op_name != "IntrospectionQuery" || req.doc_hash != *HASH.get_or_init(|| doc::doc_hash(QUERY)) {
         return None;
     }
-    Some(Ok(req.call.json(schema().clone())))
+    Some(resolver!(introspection))
+}
+
+async fn introspection(req: &GqlRequest) -> Outcome {
+    Ok(req.call.json(schema().clone()))
 }
 
 /// The whole schema, as the introspection answer.

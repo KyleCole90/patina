@@ -47,11 +47,11 @@ fn hashes() -> &'static Hashes {
     H.get_or_init(|| Hashes { get: doc_hash(DOC_GET), update: doc_hash(DOC_UPDATE) })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    match req.op_name.as_str() {
-        "GetAccountNotificationPreferences" if req.doc_hash == h.get => Some(get(req).await),
-        "UpdateAccountNotificationPreferences" if req.doc_hash == h.update => Some(update(req).await),
+    match req.op_name {
+        "GetAccountNotificationPreferences" if req.doc_hash == h.get => Some(resolver!(get)),
+        "UpdateAccountNotificationPreferences" if req.doc_hash == h.update => Some(resolver!(update)),
         _ => None,
     }
 }

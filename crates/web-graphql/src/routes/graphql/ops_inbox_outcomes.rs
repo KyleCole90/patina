@@ -2181,152 +2181,152 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    match req.op_name.as_str() {
+    match req.op_name {
         "GetConversationsQuery" => {
             if req.doc_hash == h.get_conversations_plain {
-                Some(get_conversations(req, false).await)
+                Some(resolver!(get_conversations, false))
             } else if req.doc_hash == h.get_conversations_apollo {
-                Some(get_conversations(req, true).await)
+                Some(resolver!(get_conversations, true))
             } else {
                 None
             }
         }
         "GetConversationMessagesQuery" => {
             if req.doc_hash == h.get_conv_messages_plain {
-                Some(get_conversation_messages(req, false).await)
+                Some(resolver!(get_conversation_messages, false))
             } else if req.doc_hash == h.get_conv_messages_apollo {
-                Some(get_conversation_messages(req, true).await)
+                Some(resolver!(get_conversation_messages, true))
             } else {
                 None
             }
         }
         "ReplyConversationQuery" => {
             if req.doc_hash == h.reply_conv_plain {
-                Some(reply_conversation(req, false).await)
+                Some(resolver!(reply_conversation, false))
             } else if req.doc_hash == h.reply_conv_apollo {
-                Some(reply_conversation(req, true).await)
+                Some(resolver!(reply_conversation, true))
             } else {
                 None
             }
         }
         "UpdateConversationParticipants" => {
             if req.doc_hash == h.update_conv_parts_plain {
-                Some(update_conversation_participants(req, false).await)
+                Some(resolver!(update_conversation_participants, false))
             } else if req.doc_hash == h.update_conv_parts_apollo {
-                Some(update_conversation_participants(req, true).await)
+                Some(resolver!(update_conversation_participants, true))
             } else {
                 None
             }
         }
         "GetUserInboxLabels" => {
             if req.doc_hash == h.user_inbox_labels_plain {
-                Some(get_user_inbox_labels(req, false).await)
+                Some(resolver!(get_user_inbox_labels, false))
             } else if req.doc_hash == h.user_inbox_labels_apollo {
-                Some(get_user_inbox_labels(req, true).await)
+                Some(resolver!(get_user_inbox_labels, true))
             } else {
                 None
             }
         }
         "LearningOutcomesGroupQuery" => {
             if req.doc_hash == h.outcomes_child_groups_plain {
-                Some(learning_outcomes_child_groups(req, false).await)
+                Some(resolver!(learning_outcomes_child_groups, false))
             } else if req.doc_hash == h.outcomes_child_groups_apollo {
-                Some(learning_outcomes_child_groups(req, true).await)
+                Some(resolver!(learning_outcomes_child_groups, true))
             } else if req.doc_hash == h.outcomes_find_groups_plain {
-                Some(learning_outcomes_find_groups(req, false).await)
+                Some(resolver!(learning_outcomes_find_groups, false))
             } else if req.doc_hash == h.outcomes_find_groups_apollo {
-                Some(learning_outcomes_find_groups(req, true).await)
+                Some(resolver!(learning_outcomes_find_groups, true))
             } else {
                 None
             }
         }
         "SearchGroupOutcomesQuery" => {
             if req.doc_hash == h.search_group_outcomes_plain {
-                Some(search_group_outcomes(req, false, false).await)
+                Some(resolver!(search_group_outcomes, false, false))
             } else if req.doc_hash == h.search_group_outcomes_apollo {
-                Some(search_group_outcomes(req, true, false).await)
+                Some(resolver!(search_group_outcomes, true, false))
             } else {
                 None
             }
         }
         "GroupDetailWithSearchQuery" => {
             if req.doc_hash == h.group_detail_search_plain {
-                Some(search_group_outcomes(req, false, true).await)
+                Some(resolver!(search_group_outcomes, false, true))
             } else if req.doc_hash == h.group_detail_search_apollo {
-                Some(search_group_outcomes(req, true, true).await)
+                Some(resolver!(search_group_outcomes, true, true))
             } else {
                 None
             }
         }
         "CourseRubricsQuery" => {
             if req.doc_hash == h.course_rubrics_plain {
-                Some(course_rubrics(req, false).await)
+                Some(resolver!(course_rubrics, false))
             } else if req.doc_hash == h.course_rubrics_apollo {
-                Some(course_rubrics(req, true).await)
+                Some(resolver!(course_rubrics, true))
             } else {
                 None
             }
         }
         "SharedCourseRubricQuery" => {
             if req.doc_hash == h.shared_course_rubric_plain {
-                Some(shared_course_rubric(req, false).await)
+                Some(resolver!(shared_course_rubric, false))
             } else if req.doc_hash == h.shared_course_rubric_apollo {
-                Some(shared_course_rubric(req, true).await)
+                Some(resolver!(shared_course_rubric, true))
             } else {
                 None
             }
         }
         "RubricQuery" => {
             if req.doc_hash == h.rubric_preview_plain {
-                Some(rubric_preview(req, false).await)
+                Some(resolver!(rubric_preview, false))
             } else if req.doc_hash == h.rubric_preview_apollo {
-                Some(rubric_preview(req, true).await)
+                Some(resolver!(rubric_preview, true))
             } else {
                 None
             }
         }
         "GetCourseProficiencyRatings" => {
             if req.doc_hash == h.course_proficiency_plain {
-                Some(get_course_proficiency_ratings(req, false).await)
+                Some(resolver!(get_course_proficiency_ratings, false))
             } else if req.doc_hash == h.course_proficiency_apollo {
-                Some(get_course_proficiency_ratings(req, true).await)
+                Some(resolver!(get_course_proficiency_ratings, true))
             } else {
                 None
             }
         }
         "GetAddressBookRecipientsWithCommonCourses" => {
             if req.doc_hash == h.addr_common_no_sis_plain {
-                Some(get_address_book_recipients(req, true, false, false).await)
+                Some(resolver!(get_address_book_recipients, true, false, false))
             } else if req.doc_hash == h.addr_common_no_sis_apollo {
-                Some(get_address_book_recipients(req, true, false, true).await)
+                Some(resolver!(get_address_book_recipients, true, false, true))
             } else if req.doc_hash == h.addr_common_sis_plain {
-                Some(get_address_book_recipients(req, true, true, false).await)
+                Some(resolver!(get_address_book_recipients, true, true, false))
             } else if req.doc_hash == h.addr_common_sis_apollo {
-                Some(get_address_book_recipients(req, true, true, true).await)
+                Some(resolver!(get_address_book_recipients, true, true, true))
             } else {
                 None
             }
         }
         "GetInboxAddressBookRecipients" => {
             if req.doc_hash == h.addr_plain_no_sis {
-                Some(get_address_book_recipients(req, false, false, false).await)
+                Some(resolver!(get_address_book_recipients, false, false, false))
             } else if req.doc_hash == h.addr_apollo_no_sis {
-                Some(get_address_book_recipients(req, false, false, true).await)
+                Some(resolver!(get_address_book_recipients, false, false, true))
             } else if req.doc_hash == h.addr_plain_sis {
-                Some(get_address_book_recipients(req, false, true, false).await)
+                Some(resolver!(get_address_book_recipients, false, true, false))
             } else if req.doc_hash == h.addr_apollo_sis {
-                Some(get_address_book_recipients(req, false, true, true).await)
+                Some(resolver!(get_address_book_recipients, false, true, true))
             } else {
                 None
             }
         }
         "GetTotalRecipients" => {
             if req.doc_hash == h.total_recipients_plain {
-                Some(get_total_recipients(req, false).await)
+                Some(resolver!(get_total_recipients, false))
             } else if req.doc_hash == h.total_recipients_apollo {
-                Some(get_total_recipients(req, true).await)
+                Some(resolver!(get_total_recipients, true))
             } else {
                 None
             }

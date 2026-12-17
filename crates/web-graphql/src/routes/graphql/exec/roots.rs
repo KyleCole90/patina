@@ -421,7 +421,7 @@ async fn resolve(
 enum Read<'a> {
     Direct(Root<'a>),
     Meta(&'a str),
-    Project(Plan),
+    Project(super::super::Projection),
 }
 
 fn project_root(
@@ -498,13 +498,14 @@ pub(in super::super) async fn execute(
         } else if let Some(root) = prepare(&op, &req.variables, field) {
             Read::Direct(root)
         } else if op.root.len() > 1 {
-            Read::Project(project_root(
+            let plan = project_root(
                 &op,
                 field,
                 &req.variables,
                 candidates,
                 limits,
-            )?)
+            )?;
+            Read::Project(super::super::Projection::new(plan, req.authenticated)?)
         } else {
             return None;
         });

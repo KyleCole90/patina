@@ -755,79 +755,79 @@ fn hashes() -> &'static KnownHashes {
     })
 }
 
-pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    match req.op_name.as_str() {
+    match req.op_name {
         "GetCourseTeacherQuery" => Some(if req.doc_hash == h.get_course_teacher {
-            get_course_teacher(req).await
+            resolver!(get_course_teacher)
         } else {
             return None
         }),
         "GetCourseName" => Some(if req.doc_hash == h.get_course_name {
-            get_course_name(req).await
+            resolver!(get_course_name)
         } else {
             return None
         }),
         "GetCourseFolders" => Some(if req.doc_hash == h.get_course_folders {
-            get_course_folders(req).await
+            resolver!(get_course_folders)
         } else {
             return None
         }),
         "GetAssignmentGroupsQuery" => Some(if req.doc_hash == h.get_assignment_groups {
-            get_assignment_groups(req).await
+            resolver!(get_assignment_groups)
         } else {
             return None
         }),
         "GetPagesQuery" => Some(if req.doc_hash == h.get_pages {
-            get_pages(req).await
+            resolver!(get_pages)
         } else {
             return None
         }),
         "GetDiscussionsQuery" => Some(if req.doc_hash == h.get_discussions {
-            get_discussions(req).await
+            resolver!(get_discussions)
         } else {
             return None
         }),
         "GetFilesQuery" => Some(if req.doc_hash == h.get_files {
-            get_files(req).await
+            resolver!(get_files)
         } else {
             return None
         }),
         "GetQuizzesQuery" => Some(if req.doc_hash == h.get_quizzes {
-            get_quizzes(req).await
+            resolver!(get_quizzes)
         } else {
             return None
         }),
         "GetAssignmentsQuery" => Some(if req.doc_hash == h.get_assignments {
-            get_assignments(req).await
+            resolver!(get_assignments)
         } else {
             return None
         }),
         "GetModulesQuery" => Some(if req.doc_hash == h.get_modules {
-            super::ops_batch3::get_modules(req, false).await
+            resolver!(super::ops_batch3::get_modules, false)
         } else {
             return None
         }),
         "GetModuleItemTitlesQuery" => Some(if req.doc_hash == h.get_module_item_titles {
-            get_module_item_titles(req).await
+            resolver!(get_module_item_titles)
         } else {
             return None
         }),
         "ReorderModuleItems" => Some(if req.doc_hash == h.reorder_module_items {
-            reorder_module_items(req).await
+            resolver!(reorder_module_items)
         } else {
             return None
         }),
         "GetModuleItemsQuery" => Some(if req.doc_hash == h.get_module_items {
-            get_module_items(req).await
+            resolver!(get_module_items)
         } else {
             return None
         }),
         "GetCourseModulesForPeerReviews" => {
             Some(if req.doc_hash == h.get_course_modules_for_peer_reviews_plain {
-                get_course_modules_for_peer_reviews(req, false).await
+                resolver!(get_course_modules_for_peer_reviews, false)
             } else if req.doc_hash == h.get_course_modules_for_peer_reviews_apollo {
-                get_course_modules_for_peer_reviews(req, true).await
+                resolver!(get_course_modules_for_peer_reviews, true)
             } else {
                 return None
             })

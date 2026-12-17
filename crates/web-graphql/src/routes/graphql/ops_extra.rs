@@ -171,35 +171,35 @@ fn hashes() -> &'static ExtraHashes {
     })
 }
 
-pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    match req.op_name.as_str() {
+    match req.op_name {
         "GetCourseStudentQuery" => Some(if req.doc_hash == h.get_course_student {
-            get_course_student(req).await
+            resolver!(get_course_student)
         } else {
             return None
         }),
         "GradebookSectionsQuery" => Some(if req.doc_hash == h.gradebook_sections {
-            gradebook_sections(req).await
+            resolver!(gradebook_sections)
         } else {
             return None
         }),
         "GradebookAssignmentGroupsQuery" => Some(if req.doc_hash == h.gradebook_assignment_groups {
-            gradebook_assignment_groups(req).await
+            resolver!(gradebook_assignment_groups)
         } else {
             return None
         }),
         "Selective_Release_GetStudentsQuery" => {
             Some(if req.doc_hash == h.selective_release_students {
-                selective_release_students(req).await
+                resolver!(selective_release_students)
             } else {
                 return None
             })
         }
         "GetGroupQuery" => Some(if req.doc_hash == h.get_group_plain {
-            get_group_query(req, false).await
+            resolver!(get_group_query, false)
         } else if req.doc_hash == h.get_group_apollo {
-            get_group_query(req, true).await
+            resolver!(get_group_query, true)
         } else {
             return None
         }),

@@ -196,17 +196,17 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    let dh = req.doc_hash.as_str();
-    match req.op_name.as_str() {
-        "InboxUpdateSubmissionsReadState" if dh == h.read_state => Some(submissions_read_state(req).await),
-        "PostAssignmentGrades" if dh == h.post_grades => Some(post_assignment_grades(req).await),
-        "CreateAllocationRule" if dh == h.allocation => Some(create_allocation_rule(req).await),
-        "SetOverrideScore" if dh == h.override_score => Some(set_override_score(req).await),
-        "UpdateSubmissionScore" if dh == h.submission_score => Some(update_submission_score(req).await),
-        "CreateUserInboxLabel" if dh == h.create_label => Some(inbox_label(req, true).await),
-        "DeleteUserInboxLabel" if dh == h.delete_label => Some(inbox_label(req, false).await),
+    let dh = req.doc_hash;
+    match req.op_name {
+        "InboxUpdateSubmissionsReadState" if dh == h.read_state => Some(resolver!(submissions_read_state)),
+        "PostAssignmentGrades" if dh == h.post_grades => Some(resolver!(post_assignment_grades)),
+        "CreateAllocationRule" if dh == h.allocation => Some(resolver!(create_allocation_rule)),
+        "SetOverrideScore" if dh == h.override_score => Some(resolver!(set_override_score)),
+        "UpdateSubmissionScore" if dh == h.submission_score => Some(resolver!(update_submission_score)),
+        "CreateUserInboxLabel" if dh == h.create_label => Some(resolver!(inbox_label, true)),
+        "DeleteUserInboxLabel" if dh == h.delete_label => Some(resolver!(inbox_label, false)),
         _ => None,
     }
 }

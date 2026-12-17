@@ -166,16 +166,16 @@ fn hashes() -> &'static Hashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     if req.op_name != "getCoursePeopleQuery" {
         return None;
     }
     let h = hashes();
-    let dh = req.doc_hash.as_str();
+    let dh = req.doc_hash;
     if dh == h.plain {
-        Some(get_course_people(req, false).await)
+        Some(resolver!(get_course_people, false))
     } else if dh == h.apollo {
-        Some(get_course_people(req, true).await)
+        Some(resolver!(get_course_people, true))
     } else {
         None
     }

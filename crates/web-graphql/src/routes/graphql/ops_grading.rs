@@ -2523,163 +2523,163 @@ fn hashes() -> &'static GradingHashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    match req.op_name.as_str() {
+    match req.op_name {
         "GetCourseAssignmentsAssetReports" => {
             if req.doc_hash == h.course_assignments_asset_reports_plain {
-                Some(course_assignments_asset_reports(req, false).await)
+                Some(resolver!(course_assignments_asset_reports, false))
             } else if req.doc_hash == h.course_assignments_asset_reports_apollo {
-                Some(course_assignments_asset_reports(req, true).await)
+                Some(resolver!(course_assignments_asset_reports, true))
             } else {
                 None
             }
         }
         "LtiAssetReportsForStudent" => {
             if req.doc_hash == h.lti_asset_reports_for_student_plain {
-                Some(lti_asset_reports_for_student(req, false).await)
+                Some(resolver!(lti_asset_reports_for_student, false))
             } else if req.doc_hash == h.lti_asset_reports_for_student_apollo {
-                Some(lti_asset_reports_for_student(req, true).await)
+                Some(resolver!(lti_asset_reports_for_student, true))
             } else {
                 None
             }
         }
         "GradebookOutcomesQuery" => Some(if req.doc_hash == h.gradebook_outcomes {
-            gradebook_outcomes(req).await
+            resolver!(gradebook_outcomes)
         } else {
             return None
         }),
         "GradebookSubmissionsQuery" => Some(if req.doc_hash == h.gradebook_submissions {
-            gradebook_submissions(req).await
+            resolver!(gradebook_submissions)
         } else {
             return None
         }),
         "GradebookAssignmentsQuery" => Some(if req.doc_hash == h.gradebook_assignments {
-            gradebook_assignments(req).await
+            resolver!(gradebook_assignments)
         } else {
             return None
         }),
         "GradebookStudentQuery" => Some(if req.doc_hash == h.gradebook_student {
-            gradebook_student(req).await
+            resolver!(gradebook_student)
         } else {
             return None
         }),
         "GradebookSubmissionCommentsQuery" => {
             Some(if req.doc_hash == h.gradebook_submission_comments {
-                gradebook_submission_comments(req).await
+                resolver!(gradebook_submission_comments)
             } else {
                 return None
             })
         }
         "GetPeerReviewConfiguration" => {
             if req.doc_hash == h.peer_review_config_plain {
-                Some(peer_review_configuration(req, false).await)
+                Some(resolver!(peer_review_configuration, false))
             } else if req.doc_hash == h.peer_review_config_apollo {
-                Some(peer_review_configuration(req, true).await)
+                Some(resolver!(peer_review_configuration, true))
             } else {
                 None
             }
         }
         "GetAllocationRules" => {
             if req.doc_hash == h.allocation_rules_plain {
-                Some(allocation_rules(req, false).await)
+                Some(resolver!(allocation_rules, false))
             } else if req.doc_hash == h.allocation_rules_apollo {
-                Some(allocation_rules(req, true).await)
+                Some(resolver!(allocation_rules, true))
             } else {
                 None
             }
         }
         "GetPeerReviewAssignment" => {
             if req.doc_hash == h.peer_review_assignment_plain {
-                Some(peer_review_assignment(req, false).await)
+                Some(resolver!(peer_review_assignment, false))
             } else if req.doc_hash == h.peer_review_assignment_apollo {
-                Some(peer_review_assignment(req, true).await)
+                Some(resolver!(peer_review_assignment, true))
             } else {
                 None
             }
         }
         "GetReviewerSubmission" => {
             if req.doc_hash == h.reviewer_submission_plain {
-                Some(reviewer_submission(req, false).await)
+                Some(resolver!(reviewer_submission, false))
             } else if req.doc_hash == h.reviewer_submission_apollo {
-                Some(reviewer_submission(req, true).await)
+                Some(resolver!(reviewer_submission, true))
             } else {
                 None
             }
         }
         "GetStudentSubmissionComments" => {
             if req.doc_hash == h.student_submission_comments_plain {
-                Some(student_submission_comments(req, false).await)
+                Some(resolver!(student_submission_comments, false))
             } else if req.doc_hash == h.student_submission_comments_apollo {
-                Some(student_submission_comments(req, true).await)
+                Some(resolver!(student_submission_comments, true))
             } else {
                 None
             }
         }
         "GetGradeSummary" => {
             if req.doc_hash == h.grade_summary_plain {
-                Some(grade_summary(req, false).await)
+                Some(resolver!(grade_summary, false))
             } else if req.doc_hash == h.grade_summary_apollo {
-                Some(grade_summary(req, true).await)
+                Some(resolver!(grade_summary, true))
             } else {
                 None
             }
         }
         "NextSubmission" => {
             if req.doc_hash == h.next_submission_plain {
-                Some(next_submission(req, false).await)
+                Some(resolver!(next_submission, false))
             } else if req.doc_hash == h.next_submission_apollo {
-                Some(next_submission(req, true).await)
+                Some(resolver!(next_submission, true))
             } else {
                 None
             }
         }
         "GetAssignmentScheduledPost" => Some(if req.doc_hash == h.assignment_scheduled_post {
-            assignment_scheduled_post(req).await
+            resolver!(assignment_scheduled_post)
         } else {
             return None
         }),
         "GetRubric" => {
             if req.doc_hash == h.get_rubric_plain {
-                Some(get_rubric(req, false).await)
+                Some(resolver!(get_rubric, false))
             } else if req.doc_hash == h.get_rubric_apollo {
-                Some(get_rubric(req, true).await)
+                Some(resolver!(get_rubric, true))
             } else {
                 None
             }
         }
         "SpeedGraderLegacy_CommentBankItems" => {
             if req.doc_hash == h.comment_bank_items_plain {
-                Some(comment_bank_items(req, false).await)
+                Some(resolver!(comment_bank_items, false))
             } else if req.doc_hash == h.comment_bank_items_apollo {
-                Some(comment_bank_items(req, true).await)
+                Some(resolver!(comment_bank_items, true))
             } else {
                 None
             }
         }
         "AccountGradingStatusQuery" => {
             if req.doc_hash == h.account_grading_status_plain {
-                Some(account_grading_status(req, false).await)
+                Some(resolver!(account_grading_status, false))
             } else if req.doc_hash == h.account_grading_status_apollo {
-                Some(account_grading_status(req, true).await)
+                Some(resolver!(account_grading_status, true))
             } else {
                 None
             }
         }
         "GetAssignedStudents" => {
             if req.doc_hash == h.assigned_students_plain {
-                Some(assigned_students(req, false).await)
+                Some(resolver!(assigned_students, false))
             } else if req.doc_hash == h.assigned_students_apollo {
-                Some(assigned_students(req, true).await)
+                Some(resolver!(assigned_students, true))
             } else {
                 None
             }
         }
         "MarkSubmissionCommentsRead" => {
             if req.doc_hash == h.mark_submission_comments_read_plain {
-                Some(mark_submission_comments_read(req, false).await)
+                Some(resolver!(mark_submission_comments_read, false))
             } else if req.doc_hash == h.mark_submission_comments_read_apollo {
-                Some(mark_submission_comments_read(req, true).await)
+                Some(resolver!(mark_submission_comments_read, true))
             } else {
                 None
             }

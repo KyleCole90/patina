@@ -609,68 +609,68 @@ fn hashes() -> &'static DocHashes {
     })
 }
 
-pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     let h = hashes();
-    match req.op_name.as_str() {
+    match req.op_name {
         "GetDashboardNotifications" => {
             if req.doc_hash == h.dashboard_notifications_plain {
-                Some(handle_get_dashboard_notifications(req, false).await)
+                Some(resolver!(handle_get_dashboard_notifications, false))
             } else if req.doc_hash == h.dashboard_notifications_apollo {
-                Some(handle_get_dashboard_notifications(req, true).await)
+                Some(resolver!(handle_get_dashboard_notifications, true))
             } else {
                 None
             }
         }
         "GetUserCourseWork" => {
             if req.doc_hash == h.user_course_work_plain {
-                Some(handle_get_user_course_work(req, false).await)
+                Some(resolver!(handle_get_user_course_work, false))
             } else if req.doc_hash == h.user_course_work_apollo {
-                Some(handle_get_user_course_work(req, true).await)
+                Some(resolver!(handle_get_user_course_work, true))
             } else {
                 None
             }
         }
         "GetUserCourses" => {
             if req.doc_hash == h.user_courses_plain {
-                Some(handle_get_user_courses(req, false).await)
+                Some(resolver!(handle_get_user_courses, false))
             } else if req.doc_hash == h.user_courses_apollo {
-                Some(handle_get_user_courses(req, true).await)
+                Some(resolver!(handle_get_user_courses, true))
             } else {
                 None
             }
         }
         "GetUserAnnouncements" => {
             if req.doc_hash == h.user_announcements_plain {
-                Some(handle_get_user_announcements(req, false).await)
+                Some(resolver!(handle_get_user_announcements, false))
             } else if req.doc_hash == h.user_announcements_apollo {
-                Some(handle_get_user_announcements(req, true).await)
+                Some(resolver!(handle_get_user_announcements, true))
             } else {
                 None
             }
         }
         "GetCourseInstructorsPaginated" => {
             if req.doc_hash == h.course_instructors_plain {
-                Some(handle_get_course_instructors(req, false).await)
+                Some(resolver!(handle_get_course_instructors, false))
             } else if req.doc_hash == h.course_instructors_apollo {
-                Some(handle_get_course_instructors(req, true).await)
+                Some(resolver!(handle_get_course_instructors, true))
             } else {
                 None
             }
         }
         "GetUserCourseStatistics" => {
             if req.doc_hash == h.user_course_stats_plain {
-                Some(handle_get_user_course_statistics(req, false).await)
+                Some(resolver!(handle_get_user_course_statistics, false))
             } else if req.doc_hash == h.user_course_stats_apollo {
-                Some(handle_get_user_course_statistics(req, true).await)
+                Some(resolver!(handle_get_user_course_statistics, true))
             } else {
                 None
             }
         }
         "UpdateWidgetDashboardConfig" => {
             if req.doc_hash == h.update_widget_config_plain {
-                Some(handle_update_widget_dashboard_config(req, false).await)
+                Some(resolver!(handle_update_widget_dashboard_config, false))
             } else if req.doc_hash == h.update_widget_config_apollo {
-                Some(handle_update_widget_dashboard_config(req, true).await)
+                Some(resolver!(handle_update_widget_dashboard_config, true))
             } else {
                 None
             }
