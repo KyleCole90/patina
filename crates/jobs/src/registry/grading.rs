@@ -13,6 +13,10 @@ use canvas_core::yaml::{self, Value};
 use canvas_db::{PgPool, quizzes_store, score_statistics};
 
 pub(super) const TAGS: &[&str] = &[
+    "Accessibility::CourseScanService.scan",
+    "Accessibility::CourseStatisticCalculatorService.perform_calculation",
+    "Accessibility::ResourceScannerService#scan_resource",
+    "Accessibility::UserCourseScanService.perform_scan",
     "DataFixup::FixDataInconsistencyInLearningOutcomes.update_learning_outcome",
     "Assignment#clear_tool_settings_tools",
     "Assignment#touch_assignment_and_submittable",
@@ -43,6 +47,9 @@ pub(super) const TAGS: &[&str] = &[
 ];
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if call.tag.starts_with("Accessibility::") {
+        return crate::kinds::accessibility_course_scan::perform_rails(env, call).await;
+    }
     if call.method == "update_learning_outcome" {
         return outcome_fix::perform(env, call).await;
     }
