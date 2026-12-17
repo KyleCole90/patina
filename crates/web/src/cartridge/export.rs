@@ -59,7 +59,7 @@ pub async fn load_content_export(pool: &PgPool, id: i64) -> Result<Option<Export
     let row = sqlx::query(
         "SELECT id, user_id, attachment_id, export_type, settings, progress, workflow_state,
                 content_migration_id, context_type, context_id, COALESCE(global_identifiers, false) AS global_identifiers
-         FROM public.content_exports WHERE id = $1",
+         FROM content_exports WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -113,7 +113,7 @@ async fn ensure_export_progress(
     now: NaiveDateTime,
 ) -> Result<Option<i64>, sqlx::Error> {
     let pid: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.progresses WHERE context_type='ContentExport' AND context_id=$1 ORDER BY id DESC LIMIT 1",
+        "SELECT id FROM progresses WHERE context_type='ContentExport' AND context_id=$1 ORDER BY id DESC LIMIT 1",
     )
     .bind(export_id)
     .fetch_optional(pool)
@@ -139,7 +139,7 @@ pub async fn run_content_export(
     }
     if let Some(jid) = job_id {
         let updated = capture_export_job_id(ce.settings.as_deref(), jid);
-        sqlx::query("UPDATE public.content_exports SET settings=$2, updated_at=$3 WHERE id=$1")
+        sqlx::query("UPDATE content_exports SET settings=$2, updated_at=$3 WHERE id=$1")
             .bind(ce.id)
             .bind(&updated)
             .bind(env.now())
@@ -151,7 +151,7 @@ pub async fn run_content_export(
     let pid = ensure_export_progress(env.pool, ce.id, ce.user_id, env.now()).await?;
 
     // mark_exporting
-    sqlx::query("UPDATE public.content_exports SET workflow_state='exporting', updated_at=$2 WHERE id=$1")
+    sqlx::query("UPDATE content_exports SET workflow_state='exporting', updated_at=$2 WHERE id=$1")
         .bind(ce.id)
         .bind(env.now())
         .execute(env.pool)
@@ -173,14 +173,14 @@ pub async fn run_content_export(
         Ok(res) => {
             if let Some(p) = pid {
                 let mut conn = env.pool.acquire().await?;
-                sqlx::query("UPDATE public.progresses SET completion=100, workflow_state='completed', updated_at=$2 WHERE id=$1")
+                sqlx::query("UPDATE progresses SET completion=100, workflow_state='completed', updated_at=$2 WHERE id=$1")
                     .bind(p)
                     .bind(env.now())
                     .execute(&mut *conn)
                     .await?;
             }
             sqlx::query(
-                "UPDATE public.content_exports SET workflow_state=$2, progress=100, attachment_id=COALESCE($3, attachment_id), updated_at=$4 WHERE id=$1",
+                "UPDATE content_exports SET workflow_state=$2, progress=100, attachment_id=COALESCE($3, attachment_id), updated_at=$4 WHERE id=$1",
             )
             .bind(ce.id)
             .bind(&res.workflow_state)
@@ -189,7 +189,7 @@ pub async fn run_content_export(
             .execute(env.pool)
             .await?;
             // epub_export.try(:mark_exported)
-            sqlx::query("UPDATE public.epub_exports SET workflow_state='exported', updated_at=$2 WHERE content_export_id=$1 AND workflow_state<>'exported'")
+            sqlx::query("UPDATE epub_exports SET workflow_state='exported', updated_at=$2 WHERE content_export_id=$1 AND workflow_state<>'exported'")
                 .bind(ce.id)
                 .bind(env.now())
                 .execute(env.pool)
@@ -200,7 +200,7 @@ pub async fn run_content_export(
             let new_settings =
                 add_export_error_to_settings(ce.settings.as_deref(), "Error running course export.", &err.message);
             sqlx::query(
-                "UPDATE public.content_exports SET workflow_state='failed', settings=$2, updated_at=$3 WHERE id=$1",
+                "UPDATE content_exports SET workflow_state='failed', settings=$2, updated_at=$3 WHERE id=$1",
             )
             .bind(ce.id)
             .bind(&new_settings)
@@ -232,7 +232,7 @@ pub async fn fail_content_export(
             &err.message,
         );
         sqlx::query(
-            "UPDATE public.content_exports SET workflow_state='failed', settings=$2, updated_at=$3 WHERE id=$1",
+            "UPDATE content_exports SET workflow_state='failed', settings=$2, updated_at=$3 WHERE id=$1",
         )
         .bind(ce.id)
         .bind(&new_settings)
@@ -287,7 +287,7 @@ async fn save_export_attachment(
     )
     .await?;
     if let Err(e) = store.write_attachment(&row, bytes, env.now()).await {
-        let _ = sqlx::query("DELETE FROM public.attachments WHERE id=$1")
+        let _ = sqlx::query("DELETE FROM attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)
             .await;
@@ -298,18 +298,18 @@ async fn save_export_attachment(
 
 async fn context_root_account_id(pool: &PgPool, ctx_type: &str, ctx_id: i64) -> Result<i64, sqlx::Error> {
     match ctx_type {
-        "Course" => Ok(sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id=$1")
+        "Course" => Ok(sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id=$1")
             .bind(ctx_id)
             .fetch_optional(pool)
             .await?
             .unwrap_or(1)),
-        "Group" => Ok(sqlx::query_scalar("SELECT root_account_id FROM public.groups WHERE id=$1")
+        "Group" => Ok(sqlx::query_scalar("SELECT root_account_id FROM groups WHERE id=$1")
             .bind(ctx_id)
             .fetch_optional(pool)
             .await?
             .unwrap_or(1)),
         "User" => Ok(sqlx::query_scalar(
-            "SELECT COALESCE((SELECT root_account_id FROM public.user_account_associations WHERE user_id=$1 ORDER BY id LIMIT 1), 1)",
+            "SELECT COALESCE((SELECT root_account_id FROM user_account_associations WHERE user_id=$1 ORDER BY id LIMIT 1), 1)",
         )
         .bind(ctx_id)
         .fetch_one(pool)
@@ -325,7 +325,7 @@ async fn export_zip(
 ) -> Result<ExportResult, JobError> {
     let root_account_id = context_root_account_id(env.pool, &ce.context_type, ce.context_id).await?;
     let folders: Vec<(i64, String, String, Option<i64>)> = sqlx::query_as(
-        "SELECT id, name, full_name, parent_folder_id FROM public.folders
+        "SELECT id, name, full_name, parent_folder_id FROM folders
          WHERE context_type=$1 AND context_id=$2 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(&ce.context_type)
@@ -351,7 +351,7 @@ async fn export_zip(
     let archive_name = format!("{sanitized_root}_export.zip");
 
     let atts = sqlx::query_as::<_, files::AttachmentRow>(
-        "SELECT * FROM public.attachments WHERE context_type=$1 AND context_id=$2 AND file_state='available' ORDER BY id",
+        "SELECT * FROM attachments WHERE context_type=$1 AND context_id=$2 AND file_state='available' ORDER BY id",
     )
     .bind(&ce.context_type)
     .bind(ce.context_id)
@@ -428,9 +428,9 @@ async fn export_user_data(
     // Gather submission attachments for user
     let sub_atts: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT s.id, COALESCE(c.name, 'Course'), COALESCE(a.title, 'Assignment')
-         FROM public.submissions s
-         JOIN public.assignments a ON a.id = s.assignment_id
-         JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+         FROM submissions s
+         JOIN assignments a ON a.id = s.assignment_id
+         JOIN courses c ON c.id = a.context_id AND a.context_type = 'Course'
          WHERE s.user_id = $1 AND s.workflow_state <> 'deleted' AND s.attachment_ids IS NOT NULL AND s.attachment_ids <> ''",
     )
     .bind(user_id)
@@ -443,7 +443,7 @@ async fn export_user_data(
         let opts = SimpleFileOptions::default();
         let mut seen = HashSet::new();
         for (sub_id, cname, aname) in sub_atts {
-            let att_ids_raw: Option<String> = sqlx::query_scalar("SELECT attachment_ids FROM public.submissions WHERE id=$1")
+            let att_ids_raw: Option<String> = sqlx::query_scalar("SELECT attachment_ids FROM submissions WHERE id=$1")
                 .bind(sub_id)
                 .fetch_optional(env.pool)
                 .await?
@@ -504,7 +504,7 @@ async fn export_quizzes2(
         let quiz_row: Option<(String, Option<f64>, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<String>)> =
             sqlx::query_as(
                 "SELECT title, points_possible, due_at, unlock_at, lock_at, quiz_type
-                 FROM public.quizzes WHERE id=$1 AND context_type='Course' AND context_id=$2",
+                 FROM quizzes WHERE id=$1 AND context_type='Course' AND context_id=$2",
             )
             .bind(qid)
             .bind(course_id)
@@ -512,7 +512,7 @@ async fn export_quizzes2(
             .await?;
         if let Some((title, pts, due_at, unlock_at, lock_at, _qtype)) = quiz_row {
             let ag_id: i64 = match sqlx::query_scalar::<_, i64>(
-                "SELECT id FROM public.assignment_groups
+                "SELECT id FROM assignment_groups
                  WHERE context_type='Course' AND context_id=$1 AND name='Migrated Quizzes' AND workflow_state='available'
                  LIMIT 1",
             )
@@ -523,7 +523,7 @@ async fn export_quizzes2(
                 Some(id) => id,
                 None => {
                     sqlx::query_scalar(
-                        "INSERT INTO public.assignment_groups
+                        "INSERT INTO assignment_groups
                          (context_type, context_id, context_code, root_account_id, name,
                           default_assignment_name, workflow_state, created_at, updated_at)
                          VALUES ('Course', $1, $2, $3, 'Migrated Quizzes', 'Assignment', 'available', $4, $4)
@@ -540,7 +540,7 @@ async fn export_quizzes2(
             let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
                 .map_err(|e| JobError::new(e.0))?;
             let asgn_id: i64 = sqlx::query_scalar(
-                "INSERT INTO public.assignments
+                "INSERT INTO assignments
                  (context_type, context_id, root_account_id, assignment_group_id, title,
                   points_possible, grading_type, submission_types, workflow_state,
                   due_at, unlock_at, lock_at, lti_context_id, migrate_from_id,
@@ -576,7 +576,7 @@ async fn export_quizzes2(
             )]);
             settings::hash_set_str(&mut s_entries, "quizzes2", q2_payload);
             let encoded = encode_ruby(&R::Hash(s_entries));
-            sqlx::query("UPDATE public.content_exports SET settings=$2, updated_at=$3 WHERE id=$1")
+            sqlx::query("UPDATE content_exports SET settings=$2, updated_at=$3 WHERE id=$1")
                 .bind(ce.id)
                 .bind(&encoded)
                 .bind(now)
@@ -653,7 +653,7 @@ async fn export_course(
                 allow_student_organized_groups, open_enrollment, allow_wiki_comments,
                 self_enrollment, restrict_enrollments_to_course_dates, time_zone,
                 settings, tab_configuration, wiki_id, homeroom_course
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(env.pool)
@@ -678,7 +678,7 @@ async fn export_course(
     // Preload folder paths and attachment keys for link rewriting
     let folders: Vec<(i64, String, String, Option<i64>, String, Option<bool>)> = sqlx::query_as(
         "SELECT id, name, full_name, parent_folder_id, workflow_state, locked
-         FROM public.folders WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM folders WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -686,7 +686,7 @@ async fn export_course(
     let folder_map: HashMap<i64, &str> = folders.iter().map(|f| (f.0, f.2.as_str())).collect();
 
     let atts = sqlx::query_as::<_, files::AttachmentRow>(
-        "SELECT * FROM public.attachments WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted' ORDER BY id",
+        "SELECT * FROM attachments WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -713,7 +713,7 @@ async fn export_course(
 
     // Load active resources
     let groups: Vec<(i64, String, Option<i32>, Option<f64>, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, position, group_weight, rules FROM public.assignment_groups
+        "SELECT id, name, position, group_weight, rules FROM assignment_groups
          WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
     )
     .bind(course_id)
@@ -731,7 +731,7 @@ async fn export_course(
                 freeze_on_copy, grade_group_students_individually, omit_from_final_grade, hide_in_gradebook,
                 intra_group_peer_reviews, only_visible_to_overrides, post_to_sis, moderated_grading,
                 anonymous_grading, time_zone_edited, grading_standard_id
-         FROM public.assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
+         FROM assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
            AND COALESCE(submission_types,'') NOT LIKE '%discussion_topic%' AND COALESCE(submission_types,'') NOT LIKE '%online_quiz%'
          ORDER BY position NULLS LAST, id",
     )
@@ -747,13 +747,13 @@ async fn export_course(
 
     let pages = sqlx::query(
         "SELECT id, title, url, body, workflow_state, editing_roles, todo_date, publish_at, unlock_at, lock_at
-         FROM public.wiki_pages WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM wiki_pages WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
     .await?;
     let front_page_url: Option<String> = sqlx::query_scalar(
-        "SELECT w.front_page_url FROM public.wikis w JOIN public.courses c ON c.wiki_id = w.id WHERE c.id = $1",
+        "SELECT w.front_page_url FROM wikis w JOIN courses c ON c.wiki_id = w.id WHERE c.id = $1",
     )
     .bind(course_id)
     .fetch_optional(env.pool)
@@ -764,7 +764,7 @@ async fn export_course(
         "SELECT id, title, message, type, discussion_type, workflow_state, position, delayed_post_at, lock_at,
                 pinned, require_initial_post, allow_rating, only_graders_can_rate, sort_by_rating, sort_order,
                 sort_order_locked, expanded, expanded_locked, todo_date, locked, assignment_id, external_feed_id, attachment_id
-         FROM public.discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -778,7 +778,7 @@ async fn export_course(
 
     let modules: Vec<(i64, String, String, Option<i32>, Option<NaiveDateTime>, Option<bool>, Option<i32>)> = sqlx::query_as(
         "SELECT id, name, workflow_state, position, unlock_at, require_sequential_progress, requirement_count
-         FROM public.context_modules WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
+         FROM context_modules WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -791,14 +791,14 @@ async fn export_course(
 
     let events: Vec<(i64, Option<String>, Option<String>, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<String>, Option<String>, Option<bool>)> = sqlx::query_as(
         "SELECT id, title, description, start_at, end_at, location_name, location_address, all_day
-         FROM public.calendar_events WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM calendar_events WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
     .await?;
 
     let feeds: Vec<(i64, Option<String>, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, url, verbosity, header_match FROM public.external_feeds
+        "SELECT id, title, url, verbosity, header_match FROM external_feeds
          WHERE context_type='Course' AND context_id=$1 ORDER BY id",
     )
     .bind(course_id)
@@ -806,7 +806,7 @@ async fn export_course(
     .await?;
 
     let gstds: Vec<(i64, String, Option<String>, Option<i32>, Option<bool>)> = sqlx::query_as(
-        "SELECT id, title, data, version, points_based FROM public.grading_standards
+        "SELECT id, title, data, version, points_based FROM grading_standards
          WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -815,7 +815,7 @@ async fn export_course(
 
     let rubrics: Vec<(i64, String, Option<String>, Option<f64>, Option<bool>, Option<bool>, Option<bool>, Option<String>)> = sqlx::query_as(
         "SELECT id, title, data, points_possible, read_only, reusable, public, rating_order
-         FROM public.rubrics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM rubrics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -826,7 +826,7 @@ async fn export_course(
                 COALESCE(late_submission_deduction_enabled,false), late_submission_deduction::float8,
                 late_submission_interval, COALESCE(late_submission_minimum_percent_enabled,false),
                 late_submission_minimum_percent::float8
-         FROM public.late_policies WHERE course_id=$1 LIMIT 1",
+         FROM late_policies WHERE course_id=$1 LIMIT 1",
     )
     .bind(course_id)
     .fetch_optional(env.pool)
@@ -834,7 +834,7 @@ async fn export_course(
 
     let tools: Vec<(i64, String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT id, name, description, url, domain, workflow_state
-         FROM public.context_external_tools WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM context_external_tools WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -872,7 +872,7 @@ async fn export_course(
             xml_tag(&mut cs_xml, 2, "grading_standard_enabled", "true");
         }
         let default_pp: Option<bool> = sqlx::query_scalar(
-            "SELECT post_manually FROM public.post_policies WHERE course_id=$1 AND assignment_id IS NULL LIMIT 1",
+            "SELECT post_manually FROM post_policies WHERE course_id=$1 AND assignment_id IS NULL LIMIT 1",
         )
         .bind(course_id)
         .fetch_optional(env.pool)
@@ -973,7 +973,7 @@ async fn export_course(
                 }
                 let tags: Vec<(i64, Option<i64>, String, Option<String>, Option<String>, String, Option<i32>, Option<bool>, Option<i32>)> = sqlx::query_as(
                     "SELECT id, content_id, content_type, title, url, workflow_state, position, new_tab, indent
-                     FROM public.content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
+                     FROM content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
                 )
                 .bind(mid)
                 .fetch_all(env.pool)
@@ -1194,7 +1194,7 @@ async fn export_course(
         // 10. context.xml (omitted when for_course_copy)
         if !for_course_copy {
             let acc: Option<(String, Option<String>)> = sqlx::query_as(
-                "SELECT name, uuid FROM public.accounts WHERE id=$1",
+                "SELECT name, uuid FROM accounts WHERE id=$1",
             )
             .bind(root_account_id)
             .fetch_optional(env.pool)
@@ -1330,7 +1330,7 @@ async fn export_course(
                 }
             }
             let asgn_pp: Option<bool> = sqlx::query_scalar(
-                "SELECT post_manually FROM public.post_policies WHERE assignment_id=$1 LIMIT 1",
+                "SELECT post_manually FROM post_policies WHERE assignment_id=$1 LIMIT 1",
             )
             .bind(aid)
             .fetch_optional(env.pool)
@@ -1472,7 +1472,7 @@ async fn export_course(
         "SELECT id, title, description, quiz_type, points_possible, time_limit, allowed_attempts,
                 shuffle_answers, show_correct_answers, scoring_policy, hide_results, access_code, ip_filter,
                 workflow_state, due_at, lock_at, unlock_at, assignment_group_id, one_question_at_a_time, cant_go_back
-         FROM public.quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -1643,7 +1643,7 @@ async fn build_quiz_qti_12_xml(
     global: bool,
 ) -> Result<String, sqlx::Error> {
     let qs: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, question_data FROM public.quiz_questions WHERE quiz_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
+        "SELECT id, question_data FROM quiz_questions WHERE quiz_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
     )
     .bind(quiz_id)
     .fetch_all(pool)

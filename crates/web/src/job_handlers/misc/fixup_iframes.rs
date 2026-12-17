@@ -108,7 +108,7 @@ async fn fix_html(pool: &PgPool, html: &str, mode: Mode) -> Result<String, sqlx:
                         {
                             let att_id: i64 = cap[1].parse().unwrap_or(0);
                             let ct: Option<String> = sqlx::query_scalar(
-                                "SELECT content_type FROM public.attachments WHERE id = $1 ORDER BY id DESC LIMIT 1",
+                                "SELECT content_type FROM attachments WHERE id = $1 ORDER BY id DESC LIMIT 1",
                             )
                             .bind(att_id)
                             .fetch_optional(pool)
@@ -121,7 +121,7 @@ async fn fix_html(pool: &PgPool, html: &str, mode: Mode) -> Result<String, sqlx:
                                 .map(str::to_string);
                             if kind.is_none() {
                                 let mo_type: Option<String> = sqlx::query_scalar(
-                                    "SELECT media_type FROM public.media_objects WHERE attachment_id = $1 ORDER BY id DESC LIMIT 1",
+                                    "SELECT media_type FROM media_objects WHERE attachment_id = $1 ORDER BY id DESC LIMIT 1",
                                 )
                                 .bind(att_id)
                                 .fetch_optional(pool)
@@ -147,7 +147,7 @@ async fn fix_html(pool: &PgPool, html: &str, mode: Mode) -> Result<String, sqlx:
                         {
                             let att_id: i64 = cap[1].parse().unwrap_or(0);
                             let media_id: Option<String> = sqlx::query_scalar(
-                                "SELECT media_entry_id FROM public.attachments WHERE id = $1 ORDER BY id DESC LIMIT 1",
+                                "SELECT media_entry_id FROM attachments WHERE id = $1 ORDER BY id DESC LIMIT 1",
                             )
                             .bind(att_id)
                             .fetch_optional(pool)
@@ -246,7 +246,7 @@ async fn update_ids(
 
     if model == "Quizzes::Quiz" {
         let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, description, quiz_data FROM public.quizzes WHERE id = ANY($1) ORDER BY id ASC",
+            "SELECT id, description, quiz_data FROM quizzes WHERE id = ANY($1) ORDER BY id ASC",
         )
         .bind(ids)
         .fetch_all(pool)
@@ -254,7 +254,7 @@ async fn update_ids(
         for (id, desc, qdata) in rows {
             if let Some(d) = desc {
                 let fixed = fix_html(pool, &d, mode).await?;
-                sqlx::query("UPDATE public.quizzes SET description = $2 WHERE id = $1")
+                sqlx::query("UPDATE quizzes SET description = $2 WHERE id = $1")
                     .bind(id)
                     .bind(&fixed)
                     .execute(pool)
@@ -289,7 +289,7 @@ async fn update_ids(
                             }
                         }
                     }
-                    sqlx::query("UPDATE public.quizzes SET quiz_data = $2 WHERE id = $1")
+                    sqlx::query("UPDATE quizzes SET quiz_data = $2 WHERE id = $1")
                         .bind(id)
                         .bind(yaml::encode(&doc))
                         .execute(pool)
@@ -300,12 +300,12 @@ async fn update_ids(
         return Ok(());
     }
 
-    let select_sql = format!("SELECT id, {col} FROM public.{table} WHERE id = ANY($1) ORDER BY id ASC");
+    let select_sql = format!("SELECT id, {col} FROM {table} WHERE id = ANY($1) ORDER BY id ASC");
     let rows: Vec<(i64, Option<String>)> = sqlx::query_as(&select_sql)
         .bind(ids)
         .fetch_all(pool)
         .await?;
-    let update_sql = format!("UPDATE public.{table} SET {col} = $2 WHERE id = $1");
+    let update_sql = format!("UPDATE {table} SET {col} = $2 WHERE id = $1");
     for (id, val) in rows {
         let Some(content) = val else {
             continue;
@@ -374,7 +374,7 @@ async fn set_sizing_update_dataset(env: &Env<'_>, call: &Call) -> Result<(), Job
 
     let ids: Vec<i64> = if model == "Quizzes::Quiz" {
         sqlx::query_scalar(
-            "SELECT id FROM public.quizzes
+            "SELECT id FROM quizzes
              WHERE description LIKE '%width:px; height:px;%'
                 OR quiz_data LIKE '%width:px; height:px;%'
                 OR description LIKE '%width: px; height: px;%'
@@ -385,7 +385,7 @@ async fn set_sizing_update_dataset(env: &Env<'_>, call: &Call) -> Result<(), Job
         .await?
     } else {
         let sql = format!(
-            "SELECT id FROM public.{table}
+            "SELECT id FROM {table}
              WHERE {col} LIKE '%width:px; height:px;%' OR {col} LIKE '%width: px; height: px;%'
              ORDER BY id ASC"
         );

@@ -392,9 +392,9 @@ async fn notify(
     let iso = now.date().iso_week();
     let dispatch = now + chrono::TimeDelta::minutes(5);
     let mut tx = pool.begin().await?;
-    let message_id:i64=sqlx::query_scalar(&format!("INSERT INTO public.messages_{}_{:02}
+    let message_id:i64=sqlx::query_scalar(&format!("INSERT INTO messages_{}_{:02}
  (id, \"to\", \"from\", subject, body, delay_for, dispatch_at, workflow_state, communication_channel_id, user_id, created_at, updated_at, path_type, from_name, to_email)
- VALUES(nextval('public.messages_id_seq'), $1, 'notifications@instructure.com',$2,$3,0,$4,'staged',
+ VALUES(nextval('messages_id_seq'), $1, 'notifications@instructure.com',$2,$3,0,$4,'staged',
  (SELECT id FROM communication_channels WHERE user_id=$5 AND path_type='email' AND path=$1 AND workflow_state<>'deleted' ORDER BY position,id LIMIT 1),$5,$6,$6,'email','Instructure Canvas',true) RETURNING id",iso.year(),iso.week()))
  .bind(&address).bind(subject).bind(&body).bind(dispatch).bind(user).bind(now).fetch_one(&mut *tx).await?;
     let opts = RubyOptions {

@@ -10,7 +10,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     ids.dedup();
     for batch in ids.chunks(1000) {
         let outcomes: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT id,data FROM public.learning_outcomes WHERE id=ANY($1) ORDER BY id",
+            "SELECT id,data FROM learning_outcomes WHERE id=ANY($1) ORDER BY id",
         )
         .bind(batch)
         .fetch_all(env.pool)
@@ -33,7 +33,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                     }
                 }
             }
-            sqlx::query("UPDATE public.learning_outcomes SET data=$1 WHERE id=$2")
+            sqlx::query("UPDATE learning_outcomes SET data=$1 WHERE id=$2")
                 .bind(yaml::encode_ruby(&data))
                 .bind(id)
                 .execute(env.pool)

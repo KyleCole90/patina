@@ -145,7 +145,7 @@ async fn embed_document(env: &Env<'_>, input: &str) -> Result<Option<String>, Jo
 
 async fn generate_for_assignment(env: &Env<'_>, id: i64) -> Result<(), JobError> {
     let row: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT title, description, root_account_id FROM public.assignments WHERE id = $1",
+        "SELECT title, description, root_account_id FROM assignments WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(env.pool)
@@ -155,7 +155,7 @@ async fn generate_for_assignment(env: &Env<'_>, id: i64) -> Result<(), JobError>
     };
     let now = env.now();
     sqlx::query(
-        "DELETE FROM public.assignment_embeddings WHERE assignment_id = $1 AND version = $2",
+        "DELETE FROM assignment_embeddings WHERE assignment_id = $1 AND version = $2",
     )
     .bind(id)
     .bind(EMBEDDING_VERSION)
@@ -166,7 +166,7 @@ async fn generate_for_assignment(env: &Env<'_>, id: i64) -> Result<(), JobError>
             return Ok(());
         };
         sqlx::query(
-            "INSERT INTO public.assignment_embeddings
+            "INSERT INTO assignment_embeddings
              (assignment_id, embedding, version, root_account_id, created_at, updated_at)
              VALUES ($1, $2::text::vector, $3, $4, $5, $5)",
         )
@@ -183,7 +183,7 @@ async fn generate_for_assignment(env: &Env<'_>, id: i64) -> Result<(), JobError>
 
 async fn generate_for_discussion(env: &Env<'_>, id: i64) -> Result<(), JobError> {
     let row: Option<(Option<String>, Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT title, message, type, root_account_id FROM public.discussion_topics WHERE id = $1",
+        "SELECT title, message, type, root_account_id FROM discussion_topics WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(env.pool)
@@ -198,7 +198,7 @@ async fn generate_for_discussion(env: &Env<'_>, id: i64) -> Result<(), JobError>
     };
     let now = env.now();
     sqlx::query(
-        "DELETE FROM public.discussion_topic_embeddings WHERE discussion_topic_id = $1 AND version = $2",
+        "DELETE FROM discussion_topic_embeddings WHERE discussion_topic_id = $1 AND version = $2",
     )
     .bind(id)
     .bind(EMBEDDING_VERSION)
@@ -209,7 +209,7 @@ async fn generate_for_discussion(env: &Env<'_>, id: i64) -> Result<(), JobError>
             return Ok(());
         };
         sqlx::query(
-            "INSERT INTO public.discussion_topic_embeddings
+            "INSERT INTO discussion_topic_embeddings
              (discussion_topic_id, embedding, version, root_account_id, created_at, updated_at)
              VALUES ($1, $2::text::vector, $3, $4, $5, $5)",
         )
@@ -226,7 +226,7 @@ async fn generate_for_discussion(env: &Env<'_>, id: i64) -> Result<(), JobError>
 
 async fn generate_for_wiki_page(env: &Env<'_>, id: i64) -> Result<(), JobError> {
     let row: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT title, body, root_account_id FROM public.wiki_pages WHERE id = $1",
+        "SELECT title, body, root_account_id FROM wiki_pages WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(env.pool)
@@ -236,7 +236,7 @@ async fn generate_for_wiki_page(env: &Env<'_>, id: i64) -> Result<(), JobError> 
     };
     let now = env.now();
     sqlx::query(
-        "DELETE FROM public.wiki_page_embeddings WHERE wiki_page_id = $1 AND version = $2",
+        "DELETE FROM wiki_page_embeddings WHERE wiki_page_id = $1 AND version = $2",
     )
     .bind(id)
     .bind(EMBEDDING_VERSION)
@@ -247,7 +247,7 @@ async fn generate_for_wiki_page(env: &Env<'_>, id: i64) -> Result<(), JobError> 
             return Ok(());
         };
         sqlx::query(
-            "INSERT INTO public.wiki_page_embeddings
+            "INSERT INTO wiki_page_embeddings
              (wiki_page_id, embedding, version, root_account_id, created_at, updated_at)
              VALUES ($1, $2::text::vector, $3, $4, $5, $5)",
         )
@@ -264,10 +264,10 @@ async fn generate_for_wiki_page(env: &Env<'_>, id: i64) -> Result<(), JobError> 
 
 async fn delete_old_embeddings(env: &Env<'_>, course_id: i64) -> Result<(), JobError> {
     sqlx::query(
-        "DELETE FROM public.assignment_embeddings
+        "DELETE FROM assignment_embeddings
          WHERE version < $2
            AND assignment_id IN (
-               SELECT id FROM public.assignments
+               SELECT id FROM assignments
                WHERE context_type = 'Course' AND context_id = $1
                  AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
            )",
@@ -278,10 +278,10 @@ async fn delete_old_embeddings(env: &Env<'_>, course_id: i64) -> Result<(), JobE
     .await?;
 
     sqlx::query(
-        "DELETE FROM public.discussion_topic_embeddings
+        "DELETE FROM discussion_topic_embeddings
          WHERE version < $2
            AND discussion_topic_id IN (
-               SELECT id FROM public.discussion_topics
+               SELECT id FROM discussion_topics
                WHERE context_type = 'Course' AND context_id = $1
                  AND workflow_state <> 'deleted'
            )",
@@ -292,10 +292,10 @@ async fn delete_old_embeddings(env: &Env<'_>, course_id: i64) -> Result<(), JobE
     .await?;
 
     sqlx::query(
-        "DELETE FROM public.wiki_page_embeddings
+        "DELETE FROM wiki_page_embeddings
          WHERE version < $2
            AND wiki_page_id IN (
-               SELECT id FROM public.wiki_pages
+               SELECT id FROM wiki_pages
                WHERE context_type = 'Course' AND context_id = $1
                  AND workflow_state <> 'deleted'
            )",
@@ -310,7 +310,7 @@ async fn delete_old_embeddings(env: &Env<'_>, course_id: i64) -> Result<(), JobE
 
 async fn index_course(env: &Env<'_>, call: &Call, course_id: i64) -> Result<(), JobError> {
     let settings_row: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT settings FROM public.courses WHERE id = $1",
+        "SELECT settings FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(env.pool)
@@ -338,8 +338,8 @@ async fn index_course(env: &Env<'_>, call: &Call, course_id: i64) -> Result<(), 
 
     // Registered order in Rails: Assignment, DiscussionTopic, WikiPage
     let assignment_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT a.id FROM public.assignments a
-         LEFT JOIN public.assignment_embeddings e ON e.assignment_id = a.id
+        "SELECT a.id FROM assignments a
+         LEFT JOIN assignment_embeddings e ON e.assignment_id = a.id
          WHERE a.context_type = 'Course' AND a.context_id = $1
            AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
          GROUP BY a.id
@@ -355,8 +355,8 @@ async fn index_course(env: &Env<'_>, call: &Call, course_id: i64) -> Result<(), 
     }
 
     let topic_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT d.id FROM public.discussion_topics d
-         LEFT JOIN public.discussion_topic_embeddings e ON e.discussion_topic_id = d.id
+        "SELECT d.id FROM discussion_topics d
+         LEFT JOIN discussion_topic_embeddings e ON e.discussion_topic_id = d.id
          WHERE d.context_type = 'Course' AND d.context_id = $1
            AND d.workflow_state <> 'deleted'
          GROUP BY d.id
@@ -372,8 +372,8 @@ async fn index_course(env: &Env<'_>, call: &Call, course_id: i64) -> Result<(), 
     }
 
     let page_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT w.id FROM public.wiki_pages w
-         LEFT JOIN public.wiki_page_embeddings e ON e.wiki_page_id = w.id
+        "SELECT w.id FROM wiki_pages w
+         LEFT JOIN wiki_page_embeddings e ON e.wiki_page_id = w.id
          WHERE w.context_type = 'Course' AND w.context_id = $1
            AND w.workflow_state <> 'deleted'
          GROUP BY w.id
@@ -399,7 +399,7 @@ async fn index_course(env: &Env<'_>, call: &Call, course_id: i64) -> Result<(), 
         ));
     }
     let encoded_settings = yaml::encode(&Y::Hash(settings_pairs));
-    sqlx::query("UPDATE public.courses SET settings = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE courses SET settings = $2, updated_at = $3 WHERE id = $1")
         .bind(course_id)
         .bind(&encoded_settings)
         .bind(env.now())

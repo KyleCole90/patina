@@ -45,7 +45,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     };
     let now = env.now();
     let proxy = dynamic_settings::find(Some(prefix)).tree("store");
-    let mut tx = env.pool.begin().await?;
+    let login = env.login_pool();
+    let mut tx = canvas_db::shards::begin_write(&login).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(half_md5_as_bigint($1))")
         .bind(call.tag.as_str())
         .execute(&mut *tx)
@@ -57,7 +58,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         let persisted: Option<Option<String>> = if consul {
             None
         } else {
-            sqlx::query_scalar("SELECT value FROM public.settings WHERE name=$1 FOR UPDATE")
+            sqlx::query_scalar("SELECT value FROM settings WHERE name=$1 FOR UPDATE")
                 .bind(format!("dynamic_settings:store/canvas/{prefix}/{name}"))
                 .fetch_optional(&mut *tx)
                 .await?
@@ -113,7 +114,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     }
     for (name, value) in KEY_NAMES.into_iter().zip(rotated) {
         sqlx::query(
-            "INSERT INTO public.settings (name, value, created_at, updated_at) VALUES ($1,$2,$3,$3)
+            "INSERT INTO settings (name, value, created_at, updated_at) VALUES ($1,$2,$3,$3)
             ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
         )
         .bind(format!("dynamic_settings:store/canvas/{prefix}/{name}"))

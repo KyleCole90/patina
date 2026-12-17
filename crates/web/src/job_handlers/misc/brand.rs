@@ -104,7 +104,7 @@ async fn load_brand(pool: &sqlx::PgPool, md5: &str) -> Result<Option<BrandRow>, 
         Option<String>,
     )> = sqlx::query_as(
         "SELECT md5, variables, parent_md5, js_overrides, css_overrides, mobile_js_overrides, mobile_css_overrides
-         FROM public.brand_configs WHERE md5 = $1",
+         FROM brand_configs WHERE md5 = $1",
     )
     .bind(md5)
     .fetch_optional(pool)
@@ -125,10 +125,10 @@ async fn destroy_if_unused(pool: &sqlx::PgPool, old_md5: Option<&str>) -> Result
         return Ok(());
     };
     sqlx::query(
-        "DELETE FROM public.brand_configs bc
+        "DELETE FROM brand_configs bc
          WHERE bc.md5 = $1
-           AND NOT EXISTS (SELECT 1 FROM public.accounts a WHERE a.brand_config_md5 = bc.md5)
-           AND NOT EXISTS (SELECT 1 FROM public.shared_brand_configs s WHERE s.brand_config_md5 = bc.md5)",
+           AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.brand_config_md5 = bc.md5)
+           AND NOT EXISTS (SELECT 1 FROM shared_brand_configs s WHERE s.brand_config_md5 = bc.md5)",
     )
     .bind(md5)
     .execute(pool)
@@ -153,7 +153,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
     let pool = env.pool;
     let now = env.now();
     let acc: Option<(Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT brand_config_md5, root_account_id, parent_account_id FROM public.accounts WHERE id = $1",
+        "SELECT brand_config_md5, root_account_id, parent_account_id FROM accounts WHERE id = $1",
     )
     .bind(account_id)
     .fetch_optional(pool)
@@ -163,7 +163,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
     };
 
     sqlx::query(
-        "UPDATE public.accounts SET brand_config_md5 = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE accounts SET brand_config_md5 = $2, updated_at = $3 WHERE id = $1",
     )
     .bind(account_id)
     .bind(new_md5.as_deref())
@@ -176,7 +176,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
         new_configs.insert(old, new_md5.clone());
     }
 
-    sqlx::query("UPDATE public.progresses SET completion = 1, updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET completion = 1, updated_at = $2 WHERE id = $1")
         .bind(progress_id)
         .bind(now)
         .execute(pool)
@@ -185,7 +185,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
     // Check site_admin (id == site_admin) or root account (root_account_id IS NULL or 0)
     let is_root = root_account_id.is_none() || root_account_id == Some(0);
     let site_admin_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.accounts WHERE name = 'Site Admin' AND workflow_state = 'active' ORDER BY id ASC LIMIT 1",
+        "SELECT id FROM accounts WHERE name = 'Site Admin' AND workflow_state = 'active' ORDER BY id ASC LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
@@ -195,7 +195,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
     let mut root_ids: Vec<i64> = Vec::new();
     if is_site_admin {
         let roots: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, brand_config_md5 FROM public.accounts
+            "SELECT id, brand_config_md5 FROM accounts
              WHERE workflow_state = 'active' AND (root_account_id IS NULL OR root_account_id = 0)
                AND id <> 0 AND id <> $1
              ORDER BY id ASC",
@@ -211,7 +211,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
         }
         if !root_ids.is_empty() {
             let shared: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT id, brand_config_md5 FROM public.shared_brand_configs
+                "SELECT id, brand_config_md5 FROM shared_brand_configs
                  WHERE account_id = ANY($1) AND brand_config_md5 IS NOT NULL ORDER BY id ASC",
             )
             .bind(&root_ids)
@@ -227,7 +227,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
         let mut target_roots = root_ids;
         target_roots.push(account_id);
         sqlx::query_as(
-            "SELECT id, brand_config_md5 FROM public.accounts
+            "SELECT id, brand_config_md5 FROM accounts
              WHERE workflow_state = 'active' AND root_account_id = ANY($1)
              ORDER BY id ASC",
         )
@@ -237,11 +237,11 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
     } else {
         sqlx::query_as(
             "WITH RECURSIVE subs AS (
-                SELECT id FROM public.accounts WHERE parent_account_id = $1 AND workflow_state = 'active'
+                SELECT id FROM accounts WHERE parent_account_id = $1 AND workflow_state = 'active'
                 UNION ALL
-                SELECT a.id FROM public.accounts a JOIN subs s ON a.parent_account_id = s.id WHERE a.workflow_state = 'active'
+                SELECT a.id FROM accounts a JOIN subs s ON a.parent_account_id = s.id WHERE a.workflow_state = 'active'
              )
-             SELECT a.id, a.brand_config_md5 FROM public.accounts a JOIN subs s ON s.id = a.id
+             SELECT a.id, a.brand_config_md5 FROM accounts a JOIN subs s ON s.id = a.id
              ORDER BY a.id ASC",
         )
         .bind(account_id)
@@ -256,7 +256,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
     }
     if !sub_ids.is_empty() {
         let shared: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT id, brand_config_md5 FROM public.shared_brand_configs
+            "SELECT id, brand_config_md5 FROM shared_brand_configs
              WHERE account_id = ANY($1) AND brand_config_md5 IS NOT NULL ORDER BY id ASC",
         )
         .bind(&sub_ids)
@@ -298,7 +298,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
             .or_else(|| new_md5.clone());
         let cloned_md5 = compute_md5(&cfg, target_parent.as_deref())?;
         sqlx::query(
-            "INSERT INTO public.brand_configs
+            "INSERT INTO brand_configs
              (md5, variables, share, name, created_at, js_overrides, css_overrides, mobile_js_overrides, mobile_css_overrides, parent_md5)
              VALUES ($1, $2, FALSE, NULL, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (md5) DO NOTHING",
@@ -321,7 +321,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
         match &thing {
             Thing::Account { id, md5: old } => {
                 sqlx::query(
-                    "UPDATE public.accounts SET brand_config_md5 = $2, updated_at = $3 WHERE id = $1",
+                    "UPDATE accounts SET brand_config_md5 = $2, updated_at = $3 WHERE id = $1",
                 )
                 .bind(id)
                 .bind(&cloned_md5)
@@ -332,7 +332,7 @@ pub(super) async fn process_sync(env: &Env<'_>, call: &Call) -> Result<(), JobEr
             }
             Thing::Shared { id, md5: old } => {
                 sqlx::query(
-                    "UPDATE public.shared_brand_configs SET brand_config_md5 = $2, updated_at = $3 WHERE id = $1",
+                    "UPDATE shared_brand_configs SET brand_config_md5 = $2, updated_at = $3 WHERE id = $1",
                 )
                 .bind(id)
                 .bind(&cloned_md5)

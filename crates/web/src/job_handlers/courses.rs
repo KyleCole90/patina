@@ -72,9 +72,9 @@ async fn invalidate_states(
         db::invalidate_course_enrollment_states(&mut tx, id).await?
     } else {
         sqlx::query(
-            "UPDATE public.enrollment_states es SET lock_version = COALESCE(es.lock_version, 0) + 1,
+            "UPDATE enrollment_states es SET lock_version = COALESCE(es.lock_version, 0) + 1,
                 state_is_current = FALSE, access_is_current = CASE WHEN $3 THEN FALSE ELSE es.access_is_current END
-             FROM public.enrollments e WHERE e.id = es.enrollment_id AND e.workflow_state <> 'deleted'
+             FROM enrollments e WHERE e.id = es.enrollment_id AND e.workflow_state <> 'deleted'
                AND CASE WHEN $2 THEN e.course_id ELSE e.course_section_id END = $1
                AND es.state IN ('pending_invited','pending_active','invited','active','completed','inactive')"
         ).bind(id).bind(course).bind(access).execute(&mut *tx).await?.rows_affected()
@@ -84,7 +84,7 @@ async fn invalidate_states(
         return Ok(vec![]);
     }
     Ok(sqlx::query_scalar(
-        "SELECT e.id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id
+        "SELECT e.id FROM enrollments e JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE CASE WHEN $2 THEN e.course_id ELSE e.course_section_id END = $1
            AND e.workflow_state <> 'deleted' AND (NOT es.state_is_current OR NOT es.access_is_current)"
     ).bind(id).bind(course).fetch_all(env.pool).await?)
@@ -118,7 +118,7 @@ async fn invalidate_access(env: &Env<'_>, course: i64, keys: &[R]) -> Result<Vec
 async fn enrollments(env: &Env<'_>, call: &Call) -> Result<Vec<i64>, JobError> {
     match (call.method.as_str(), call.args.as_slice()) {
         ("process_states_for_ids", [R::Array(values)]) => Ok(sqlx::query_scalar(
-            "SELECT id FROM public.enrollments WHERE id = ANY($1)",
+            "SELECT id FROM enrollments WHERE id = ANY($1)",
         )
         .bind(ids(values)?)
         .fetch_all(env.pool)
@@ -138,8 +138,8 @@ async fn enrollments(env: &Env<'_>, call: &Call) -> Result<Vec<i64>, JobError> {
                 _ => return Err(JobError::new("Expected enrollment type")),
             };
             Ok(sqlx::query_scalar(
-                "SELECT e.id FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
-                 JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                "SELECT e.id FROM enrollments e JOIN courses c ON c.id = e.course_id
+                 JOIN enrollment_states es ON es.enrollment_id = e.id
                  WHERE e.id BETWEEN $1 AND $2 AND c.enrollment_term_id = $3
                    AND ($4::text IS NULL OR e.type = $4) AND e.workflow_state <> 'deleted'
                    AND (NOT es.state_is_current OR NOT es.access_is_current)",
@@ -153,8 +153,8 @@ async fn enrollments(env: &Env<'_>, call: &Call) -> Result<Vec<i64>, JobError> {
         }
         ("process_account_states_in_ranges", [R::Int(start), R::Int(end), R::Array(accounts)]) => {
             Ok(sqlx::query_scalar(
-                "SELECT e.id FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
-                 JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                "SELECT e.id FROM enrollments e JOIN courses c ON c.id = e.course_id
+                 JOIN enrollment_states es ON es.enrollment_id = e.id
                  WHERE e.id BETWEEN $1 AND $2 AND c.account_id = ANY($3)
                    AND e.type IN ('StudentEnrollment','ObserverEnrollment')
                    AND (NOT es.state_is_current OR NOT es.access_is_current)",
@@ -265,8 +265,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 })
                 .collect();
             let enrollments: Vec<(i64, i64, i64)> = sqlx::query_as(
-                "SELECT e.course_id, e.user_id, c.root_account_id FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id WHERE e.id = ANY($1) ORDER BY e.id",
+                "SELECT e.course_id, e.user_id, c.root_account_id FROM enrollments e
+         JOIN courses c ON c.id = e.course_id WHERE e.id = ANY($1) ORDER BY e.id",
             )
             .bind(&ids)
             .fetch_all(env.pool)
@@ -539,7 +539,7 @@ async fn retry_migration(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         .await?
         .ok_or_else(|| JobError::not_found("ContentMigration"))?;
     let settings: Option<String> =
-        sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+        sqlx::query_scalar("SELECT settings FROM accounts WHERE id = $1")
             .bind(cm.root_account_id)
             .fetch_optional(env.pool)
             .await?
@@ -598,7 +598,7 @@ async fn clear_todos(env: &Env<'_>, call: &Call, course: i64) -> Result<(), JobE
         _ => return Err(JobError::new("invalid association")),
     };
     let users: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT u.id FROM public.enrollments e JOIN public.users u ON u.id = e.user_id
+        "SELECT DISTINCT u.id FROM enrollments e JOIN users u ON u.id = e.user_id
          WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND e.type = ANY($2)",
     )
     .bind(course)
@@ -682,7 +682,7 @@ async fn publish(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         .await?
         .ok_or_else(|| JobError::not_found("Course"))?;
     let enrollments: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.enrollments WHERE course_id = $1 AND type = 'StudentEnrollment'
+        "SELECT id FROM enrollments WHERE course_id = $1 AND type = 'StudentEnrollment'
            AND workflow_state NOT IN ('rejected','completed','deleted','inactive')
            AND ($2::bigint[] IS NULL OR user_id = ANY($2))",
     )

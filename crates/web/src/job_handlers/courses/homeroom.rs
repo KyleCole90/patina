@@ -38,7 +38,7 @@ pub(crate) async fn sync(env: &Env<'_>, id: i64, progress: Option<i64>) -> Resul
         .await?
         .ok_or_else(|| JobError::not_found("Course"))?;
     let ids: Vec<(i64,bool)> = sqlx::query_as(
-        "SELECT id, workflow_state <> 'deleted' FROM public.enrollments WHERE course_id = $1 ORDER BY id"
+        "SELECT id, workflow_state <> 'deleted' FROM enrollments WHERE course_id = $1 ORDER BY id"
     ).bind(home.id).fetch_all(pool).await?;
     let total = ids.iter().filter(|(_, visible)| *visible).count();
     if let Some(pid) = progress {
@@ -62,7 +62,7 @@ pub(crate) async fn sync(env: &Env<'_>, id: i64, progress: Option<i64>) -> Resul
 
 async fn completion(env: &Env<'_>, id: i64, value: usize, total: usize) -> Result<(), JobError> {
     sqlx::query(
-        "UPDATE public.progresses SET completion = $2, updated_at = $3
+        "UPDATE progresses SET completion = $2, updated_at = $3
                  WHERE id = $1 AND completion IS DISTINCT FROM $2",
     )
     .bind(id)
@@ -85,7 +85,7 @@ async fn copy(
     let pool = env.pool;
     let now = env.now();
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.enrollments WHERE course_id = $1 AND type = $2 AND user_id = $3
+        "SELECT id FROM enrollments WHERE course_id = $1 AND type = $2 AND user_id = $3
          AND role_id = $4 AND associated_user_id IS NOT DISTINCT FROM $5 ORDER BY id LIMIT 1",
     )
     .bind(course.id)
@@ -180,7 +180,7 @@ async fn copy(
         .as_ref()
         .is_none_or(|e| e.start_at != src.start_at || e.end_at != src.end_at);
     if old.is_some() || src.completed_at.is_some() {
-        sqlx::query("UPDATE public.enrollments SET workflow_state=$2, start_at=$3, end_at=$4, completed_at=$5, updated_at=$6
+        sqlx::query("UPDATE enrollments SET workflow_state=$2, start_at=$3, end_at=$4, completed_at=$5, updated_at=$6
                      WHERE id=$1 AND (workflow_state,start_at,end_at,completed_at) IS DISTINCT FROM ($2,$3,$4,$5)")
             .bind(id).bind(state).bind(src.start_at).bind(src.end_at).bind(src.completed_at).bind(now).execute(&mut *tx).await?;
     }

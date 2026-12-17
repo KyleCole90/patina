@@ -31,11 +31,11 @@ impl Destination {
         now: NaiveDateTime,
     ) -> Result<(), JobError> {
         let valid: Option<i64> = sqlx::query_scalar(
-            "SELECT c.id FROM public.courses c JOIN public.wikis w ON w.id=c.wiki_id
+            "SELECT c.id FROM courses c JOIN wikis w ON w.id=c.wiki_id
             WHERE c.id=$1 AND c.root_account_id=$2 AND w.id=$3
-            AND NOT EXISTS (SELECT FROM public.assignment_groups WHERE context_type='Course' AND context_id=c.id)
-            AND NOT EXISTS (SELECT FROM public.wiki_pages WHERE wiki_id=w.id)
-            AND NOT EXISTS (SELECT FROM public.assignments WHERE context_type='Course' AND context_id=c.id)
+            AND NOT EXISTS (SELECT FROM assignment_groups WHERE context_type='Course' AND context_id=c.id)
+            AND NOT EXISTS (SELECT FROM wiki_pages WHERE wiki_id=w.id)
+            AND NOT EXISTS (SELECT FROM assignments WHERE context_type='Course' AND context_id=c.id)
             FOR UPDATE OF c",
         )
             .bind(self.course_id).bind(self.root_account_id).bind(self.wiki_id).fetch_optional(&mut **tx).await?;
@@ -67,7 +67,7 @@ impl Destination {
         }
         // The migration suppresses course touches and sets migration_id on
         // the initial save, unlike the ordinary group creation endpoint.
-        Ok(sqlx::query_scalar("INSERT INTO public.assignment_groups (context_type,context_id,context_code,root_account_id,
+        Ok(sqlx::query_scalar("INSERT INTO assignment_groups (context_type,context_id,context_code,root_account_id,
           name,default_assignment_name,migration_id,position,group_weight,rules,workflow_state,created_at,updated_at)
           VALUES ('Course',$1,$2,$3,$4,'Assignment',$5,$6,$7,NULLIF($8,''),'available',$9,$9) RETURNING id")
            .bind(self.course_id).bind(format!("course_{}",self.course_id)).bind(self.root_account_id)
@@ -117,7 +117,7 @@ impl Destination {
         )
         .await?;
         page.migration_id = Some(required(item, "migration_id")?.into());
-        sqlx::query("UPDATE public.wiki_pages SET migration_id=$2 WHERE id=$1")
+        sqlx::query("UPDATE wiki_pages SET migration_id=$2 WHERE id=$1")
             .bind(page.id)
             .bind(&page.migration_id)
             .execute(&mut **tx)
@@ -228,13 +228,13 @@ impl Destination {
             },
         )
         .await?;
-        sqlx::query("UPDATE public.assignments SET migration_id=$2,freeze_on_copy=$3 WHERE id=$1")
+        sqlx::query("UPDATE assignments SET migration_id=$2,freeze_on_copy=$3 WHERE id=$1")
             .bind(id)
             .bind(required(item, "migration_id")?)
             .bind(flag("freeze_on_copy"))
             .execute(&mut **tx)
             .await?;
-        sqlx::query("INSERT INTO public.post_policies (course_id,assignment_id,post_manually,root_account_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$5)")
+        sqlx::query("INSERT INTO post_policies (course_id,assignment_id,post_manually,root_account_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$5)")
             .bind(self.course_id).bind(id).bind(item["post_policy"]["post_manually"].as_bool().unwrap_or(false)).bind(self.root_account_id).bind(now).execute(&mut **tx).await?;
         let attrs = versions::load_row_attrs(tx, "assignments", id)
             .await
@@ -287,7 +287,7 @@ async fn initial_assets_match_rails() {
             "context_type='Course' AND context_id=$1"
         };
         let actual: Vec<Value> = sqlx::query_scalar(&format!(
-            "SELECT to_jsonb(t) FROM public.{table} t WHERE {filter}"
+            "SELECT to_jsonb(t) FROM {table} t WHERE {filter}"
         ))
         .bind(course_id)
         .fetch_all(&mut *tx)
@@ -348,7 +348,7 @@ async fn initial_assets_match_rails() {
             }
         }
         let yaml: Vec<String> = sqlx::query_scalar(
-            "SELECT yaml FROM public.versions WHERE versionable_type=$1 AND versionable_id=$2",
+            "SELECT yaml FROM versions WHERE versionable_type=$1 AND versionable_id=$2",
         )
         .bind(kind)
         .bind(ids[table].as_i64().unwrap())

@@ -99,7 +99,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                     _ => Value::Null,
                 };
             }
-            let submitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.attachment_associations WHERE attachment_id=$1 AND context_type='Submission')").bind(id).fetch_one(pool).await?;
+            let submitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attachment_associations WHERE attachment_id=$1 AND context_type='Submission')").bind(id).fetch_one(pool).await?;
             if submitted {
                 let key = canvas_web_core::security_yml::jwt_encryption_key().map_err(error)?;
                 let token = crypto::sign_jwt_hs256(
@@ -113,7 +113,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 .await
                 .unwrap_or(Value::Null);
             let failure = if let Some(remote) = response["id"].as_str() {
-                match sqlx::query("UPDATE public.canvadocs SET document_id=$2, process_state=$3, has_annotations=$4, updated_at=$5 WHERE id=$1").bind(doc.id).bind(remote).bind(response["status"].as_str()).bind(data["annotatable"].as_bool()).bind(now).execute(pool).await{
+                match sqlx::query("UPDATE canvadocs SET document_id=$2, process_state=$3, has_annotations=$4, updated_at=$5 WHERE id=$1").bind(doc.id).bind(remote).bind(response["status"].as_str()).bind(data["annotatable"].as_bool()).bind(now).execute(pool).await{
  Ok(_)=>None,
  Err(sqlx::Error::Database(e)) if e.is_unique_violation()=>{
  let msg=format!("ERROR:  {}\nDETAIL:  Key (document_id)=({remote}) already exists.\n",e.message());

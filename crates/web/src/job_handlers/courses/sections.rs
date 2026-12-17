@@ -15,7 +15,7 @@ pub(super) async fn repair(env: &Env<'_>, section: i64) -> Result<(), JobError> 
         .await?
         .ok_or_else(|| JobError::not_found("Course"))?;
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.enrollments WHERE course_section_id = $1
+        "SELECT id FROM enrollments WHERE course_section_id = $1
          AND course_id <> $2 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(section)
@@ -53,7 +53,7 @@ pub(super) async fn repair(env: &Env<'_>, section: i64) -> Result<(), JobError> 
         };
         let mut tx = pool.begin().await?;
         let changed = sqlx::query(
-            "UPDATE public.enrollments SET course_id = $2, updated_at = $3
+            "UPDATE enrollments SET course_id = $2, updated_at = $3
              WHERE id = $1 AND course_section_id = $4 AND course_id <> $2 AND workflow_state <> 'deleted'"
         ).bind(id).bind(course.id).bind(env.now()).bind(section).execute(&mut *tx).await?;
         if changed.rows_affected() == 0 {
@@ -161,7 +161,7 @@ async fn apply_batch(
     loop {
         let mut tx = pool.begin().await?;
         let rows: Vec<(i64,i64,i64,String,String,i64)> = sqlx::query_as(
-            "SELECT id,course_id,user_id,type,workflow_state,course_section_id FROM public.enrollments
+            "SELECT id,course_id,user_id,type,workflow_state,course_section_id FROM enrollments
               WHERE (($1::bigint IS NULL AND id=ANY($3)) OR (course_section_id=$1 AND workflow_state <> 'deleted'))
               AND id>$2 ORDER BY id LIMIT 1000 FOR UPDATE")
             .bind(section).bind(cursor).bind(selection).fetch_all(&mut *tx).await?;
@@ -174,20 +174,20 @@ async fn apply_batch(
         let courses: std::collections::BTreeSet<_> = rows.iter().map(|e| e.1).collect();
         let now = env.now();
         if !restoring {
-            sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
+            sqlx::query("UPDATE enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
             .bind(&ids).bind(now).execute(&mut *tx).await?;
-            sqlx::query("UPDATE public.enrollment_states SET state = 'deleted', state_valid_until = NULL, updated_at = $2,
+            sqlx::query("UPDATE enrollment_states SET state = 'deleted', state_valid_until = NULL, updated_at = $2,
             lock_version = COALESCE(lock_version,0) + 1 WHERE enrollment_id = ANY($1)")
             .bind(&ids).bind(now).execute(&mut *tx).await?;
-            sqlx::query("UPDATE public.scores SET workflow_state = 'deleted', updated_at = $2 WHERE id IN
-            (SELECT id FROM public.scores WHERE enrollment_id = ANY($1) ORDER BY assignment_group_id NULLS FIRST, enrollment_id FOR UPDATE)")
+            sqlx::query("UPDATE scores SET workflow_state = 'deleted', updated_at = $2 WHERE id IN
+            (SELECT id FROM scores WHERE enrollment_id = ANY($1) ORDER BY assignment_group_id NULLS FIRST, enrollment_id FOR UPDATE)")
             .bind(&ids).bind(now).execute(&mut *tx).await?;
             for course in &courses {
                 let affected: Vec<i64> = sqlx::query_scalar(
-                "UPDATE public.group_memberships gm SET workflow_state = 'deleted', updated_at = $3
-                 FROM public.groups g WHERE g.id = gm.group_id AND g.context_type = 'Course'
+                "UPDATE group_memberships gm SET workflow_state = 'deleted', updated_at = $3
+                 FROM groups g WHERE g.id = gm.group_id AND g.context_type = 'Course'
                    AND g.context_id = $1 AND gm.workflow_state <> 'deleted' AND gm.user_id = ANY($2)
-                   AND NOT EXISTS (SELECT FROM public.enrollments e WHERE e.course_id = $1
+                   AND NOT EXISTS (SELECT FROM enrollments e WHERE e.course_id = $1
                        AND e.user_id = gm.user_id AND e.workflow_state <> 'deleted')
                  RETURNING g.id",
             )
@@ -198,7 +198,7 @@ async fn apply_batch(
             .await?;
                 if !affected.is_empty() {
                     let leaders: Vec<(i64,Option<String>)> = sqlx::query_as(
-                    "SELECT g.id, gc.auto_leader FROM public.groups g LEFT JOIN public.group_categories gc
+                    "SELECT g.id, gc.auto_leader FROM groups g LEFT JOIN group_categories gc
                      ON gc.id = g.group_category_id WHERE g.id = ANY($1) AND g.leader_id = ANY($2)"
                 ).bind(&affected).bind(&users).fetch_all(&mut *tx).await?;
                     for (group, auto) in leaders {
@@ -214,10 +214,10 @@ async fn apply_batch(
                     // Group.joins(:group_memberships) excludes the newly deleted
                     // memberships, so only a leader change touches the group.
                 }
-                sqlx::query("UPDATE public.calendar_events ce SET workflow_state = 'deleted', updated_at = $3
+                sqlx::query("UPDATE calendar_events ce SET workflow_state = 'deleted', updated_at = $3
                 WHERE effective_context_code = $4 AND workflow_state = 'locked' AND parent_calendar_event_id IS NOT NULL
                   AND end_at >= $3 AND context_type = 'User' AND context_id = ANY($2)
-                  AND NOT EXISTS (SELECT FROM public.enrollments e WHERE e.course_id = $1
+                  AND NOT EXISTS (SELECT FROM enrollments e WHERE e.course_id = $1
                      AND e.user_id = ce.context_id AND e.workflow_state = 'active')")
                 .bind(course).bind(&users).bind(now).bind(format!("course_{course}")).execute(&mut *tx).await?;
             }
@@ -265,10 +265,10 @@ async fn apply_batch(
             }
             if !restoring {
                 let removed: Vec<(i64,i64)> = sqlx::query_as(
-                "UPDATE public.assignment_override_students s SET workflow_state = 'deleted', updated_at = $3
-                 FROM public.assignments a WHERE a.id = s.assignment_id AND a.context_type = 'Course'
+                "UPDATE assignment_override_students s SET workflow_state = 'deleted', updated_at = $3
+                 FROM assignments a WHERE a.id = s.assignment_id AND a.context_type = 'Course'
                  AND a.context_id = $1 AND s.workflow_state <> 'deleted' AND s.user_id = ANY($2)
-                 AND NOT EXISTS (SELECT FROM public.enrollments e WHERE e.user_id = s.user_id
+                 AND NOT EXISTS (SELECT FROM enrollments e WHERE e.user_id = s.user_id
                      AND e.course_id = $1 AND e.workflow_state <> 'deleted')
                  RETURNING s.assignment_override_id, s.user_id"
             ).bind(course_id).bind(&users).bind(now).fetch_all(pool).await?;
@@ -305,7 +305,7 @@ async fn apply_batch(
                 )
                 .await?;
                 let admins: Vec<i64> = sqlx::query_scalar(
-                    "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 AND workflow_state = 'active'
+                    "SELECT DISTINCT user_id FROM enrollments WHERE course_id = $1 AND workflow_state = 'active'
                      AND type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment')"
                 ).bind(course_id).fetch_all(pool).await?;
                 for admin in admins {
@@ -313,7 +313,7 @@ async fn apply_batch(
                 }
             }
         }
-        sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = ANY($1)")
+        sqlx::query("UPDATE users SET updated_at = $2 WHERE id = ANY($1)")
             .bind(&users)
             .bind(now)
             .execute(pool)

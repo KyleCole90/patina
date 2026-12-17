@@ -16,7 +16,7 @@ pub(super) async fn capture(
     ]);
     let trace = std::backtrace::Backtrace::force_capture().to_string();
     sqlx::query_scalar(
-        "INSERT INTO public.error_reports (backtrace,message,created_at,updated_at,email,data,category)
+        "INSERT INTO error_reports (backtrace,message,created_at,updated_at,email,data,category)
          VALUES ($1,$2,$3,$3,$4,$5,$6) RETURNING id"
     )
     .bind(trace)

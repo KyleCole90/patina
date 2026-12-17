@@ -65,7 +65,7 @@ async fn clear_feature_flags(env: &Env<'_>, call: &Call) -> Result<(), JobError>
 
     let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
         "SELECT id, context_type, context_id, state
-         FROM public.feature_flags
+         FROM feature_flags
          WHERE feature = $1
          ORDER BY id ASC",
     )
@@ -79,13 +79,13 @@ async fn clear_feature_flags(env: &Env<'_>, call: &Call) -> Result<(), JobError>
         if context_type != "User" {
             let root_account_id: Option<i64> = match context_type.as_str() {
                 "Account" => sqlx::query_scalar(
-                    "SELECT COALESCE(NULLIF(root_account_id, 0), id) FROM public.accounts WHERE id = $1",
+                    "SELECT COALESCE(NULLIF(root_account_id, 0), id) FROM accounts WHERE id = $1",
                 )
                 .bind(context_id)
                 .fetch_optional(&mut *tx)
                 .await?,
                 "Course" => sqlx::query_scalar(
-                    "SELECT root_account_id FROM public.courses WHERE id = $1",
+                    "SELECT root_account_id FROM courses WHERE id = $1",
                 )
                 .bind(context_id)
                 .fetch_optional(&mut *tx)
@@ -112,33 +112,33 @@ async fn clear_feature_flags(env: &Env<'_>, call: &Call) -> Result<(), JobError>
                 auditors::insert_feature_flag(&mut tx, &rec).await?;
             }
         }
-        sqlx::query("DELETE FROM public.feature_flags WHERE id = $1")
+        sqlx::query("DELETE FROM feature_flags WHERE id = $1")
             .bind(flag_id)
             .execute(&mut *tx)
             .await?;
 
         if context_type == "Account" {
             let is_root: Option<bool> = sqlx::query_scalar(
-                "SELECT root_account_id IS NULL FROM public.accounts WHERE id = $1",
+                "SELECT root_account_id IS NULL FROM accounts WHERE id = $1",
             )
             .bind(context_id)
             .fetch_optional(&mut *tx)
             .await?;
             if touch_context || is_root == Some(true) {
-                sqlx::query("UPDATE public.accounts SET updated_at = $2 WHERE id = $1")
+                sqlx::query("UPDATE accounts SET updated_at = $2 WHERE id = $1")
                     .bind(context_id)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
             }
         } else if context_type == "Course" && touch_context {
-            sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
                 .bind(context_id)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
         } else if context_type == "User" && touch_context {
-            sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
                 .bind(context_id)
                 .bind(now)
                 .execute(&mut *tx)
@@ -157,7 +157,7 @@ async fn update_developer_key_scopes(env: &Env<'_>, call: &Call) -> Result<(), J
     let now = env.now();
 
     let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, scopes FROM public.developer_keys
+        "SELECT id, scopes FROM developer_keys
          WHERE id BETWEEN $1 AND $2 AND scopes IS NOT NULL
          ORDER BY id ASC",
     )
@@ -190,7 +190,7 @@ async fn update_developer_key_scopes(env: &Env<'_>, call: &Call) -> Result<(), J
         }
         let encoded = yaml::encode(&Y::Array(kept));
         sqlx::query(
-            "UPDATE public.developer_keys SET scopes = $2, updated_at = $3 WHERE id = $1",
+            "UPDATE developer_keys SET scopes = $2, updated_at = $3 WHERE id = $1",
         )
         .bind(dk_id)
         .bind(&encoded)
@@ -207,7 +207,7 @@ async fn recalculate_section_override_dates(env: &Env<'_>) -> Result<(), JobErro
     let shard = canvas_db::default_shard_id(pool).await?;
 
     let courses: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id, root_account_id FROM public.courses
+        "SELECT id, root_account_id FROM courses
          WHERE workflow_state = 'available'
          ORDER BY id ASC",
     )
@@ -216,7 +216,7 @@ async fn recalculate_section_override_dates(env: &Env<'_>) -> Result<(), JobErro
 
     for (course_id, root_account_id) in courses {
         let all_aids: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.assignments
+            "SELECT id FROM assignments
              WHERE context_type = 'Course' AND context_id = $1
              ORDER BY id ASC",
         )
@@ -227,8 +227,8 @@ async fn recalculate_section_override_dates(env: &Env<'_>) -> Result<(), JobErro
         for batch in all_aids.chunks(100) {
             let affected: Vec<i64> = sqlx::query_scalar(
                 "SELECT a.id
-                 FROM public.assignments a
-                 JOIN public.assignment_overrides ao ON ao.assignment_id = a.id
+                 FROM assignments a
+                 JOIN assignment_overrides ao ON ao.assignment_id = a.id
                  WHERE a.id = ANY($1)
                    AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating', 'migrating', 'failed_to_migrate')
                    AND ao.workflow_state = 'active'

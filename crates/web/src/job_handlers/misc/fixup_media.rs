@@ -109,8 +109,8 @@ async fn assoc_children_batch(
         .is_some_and(|f| matches!(f.state.as_str(), "on" | "allowed_on"));
     let sql = format!(
         "SELECT a.id, a.{field}, a.root_account_id, a.context_type, a.context_id
-         FROM public.{table} a
-         LEFT JOIN public.feature_flags f
+         FROM {table} a
+         LEFT JOIN feature_flags f
            ON f.context_type = 'Account' AND f.context_id = a.root_account_id
           AND f.feature = 'allow_attachment_association_creation'
          WHERE a.id = ANY($1)
@@ -132,15 +132,15 @@ async fn assoc_children_batch(
                 continue;
             };
             sqlx::query(
-                "INSERT INTO public.attachment_associations
+                "INSERT INTO attachment_associations
                  (attachment_id, context_id, context_type, root_account_id, context_concern, created_at, updated_at)
-                 SELECT id, $1, $2, $3, NULL, $7, $7 FROM public.attachments
+                 SELECT id, $1, $2, $3, NULL, $7, $7 FROM attachments
                  WHERE id = $4
                    AND (context_type NOT IN ('Group', 'Course')
                         OR $5::text IS NULL OR $5 NOT IN ('Group', 'Course')
                         OR (context_type = $5 AND context_id = $6))
                    AND NOT EXISTS (
-                       SELECT 1 FROM public.attachment_associations
+                       SELECT 1 FROM attachment_associations
                        WHERE context_id = $1 AND context_type = $2
                          AND context_concern IS NULL AND attachment_id = $4
                    )
@@ -178,7 +178,7 @@ async fn resolve_original_media_id(pool: &PgPool, mut att_id: i64, _depth: u8) -
     for _ in 0..=6 {
         let row: Option<(Option<String>, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
             "SELECT media_entry_id, migration_id, root_attachment_id, display_name
-             FROM public.attachments WHERE id = $1",
+             FROM attachments WHERE id = $1",
         )
         .bind(att_id)
         .fetch_optional(pool)
@@ -190,7 +190,7 @@ async fn resolve_original_media_id(pool: &PgPool, mut att_id: i64, _depth: u8) -
             return Ok(Some(mid));
         }
         if let Some(mid) = sqlx::query_scalar::<_, String>(
-            "SELECT media_id FROM public.media_objects WHERE attachment_id = $1 ORDER BY id DESC LIMIT 1",
+            "SELECT media_id FROM media_objects WHERE attachment_id = $1 ORDER BY id DESC LIMIT 1",
         )
         .bind(att_id)
         .fetch_optional(pool)
@@ -203,7 +203,7 @@ async fn resolve_original_media_id(pool: &PgPool, mut att_id: i64, _depth: u8) -
         }
         if let Some(root_att) = root_attachment_id {
             if let Some(mid) = sqlx::query_scalar::<_, String>(
-                "SELECT media_id FROM public.media_objects WHERE attachment_id = $1 ORDER BY id DESC LIMIT 1",
+                "SELECT media_id FROM media_objects WHERE attachment_id = $1 ORDER BY id DESC LIMIT 1",
             )
             .bind(root_att)
             .fetch_optional(pool)
@@ -220,7 +220,7 @@ async fn resolve_original_media_id(pool: &PgPool, mut att_id: i64, _depth: u8) -
                     if stem.len() == 32 {
                         let cand = format!("m-{stem}");
                         let exists: bool = sqlx::query_scalar(
-                            "SELECT EXISTS(SELECT 1 FROM public.media_objects WHERE media_id = $1)",
+                            "SELECT EXISTS(SELECT 1 FROM media_objects WHERE media_id = $1)",
                         )
                         .bind(&cand)
                         .fetch_one(pool)
@@ -251,7 +251,7 @@ async fn create_mo_extract_and_fix(env: &Env<'_>, call: &Call) -> Result<(), Job
         return Ok(());
     }
     let (table, _) = model_table_col(model)?;
-    let sql = format!("SELECT id, {field} FROM public.{table} WHERE id = ANY($1) ORDER BY id ASC");
+    let sql = format!("SELECT id, {field} FROM {table} WHERE id = ANY($1) ORDER BY id ASC");
     let rows: Vec<(i64, Option<String>)> = sqlx::query_as(&sql).bind(&ids).fetch_all(env.pool).await?;
 
     for (_, body) in rows {
@@ -280,7 +280,7 @@ async fn create_mo_extract_and_fix(env: &Env<'_>, call: &Call) -> Result<(), Job
                 continue;
             };
             let eligible: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.attachments WHERE id = $1 AND media_entry_id IS NULL AND migration_id IS NOT NULL)",
+                "SELECT EXISTS(SELECT 1 FROM attachments WHERE id = $1 AND media_entry_id IS NULL AND migration_id IS NOT NULL)",
             )
             .bind(att_id)
             .fetch_one(env.pool)
@@ -293,13 +293,13 @@ async fn create_mo_extract_and_fix(env: &Env<'_>, call: &Call) -> Result<(), Job
                 .filter(|s| !s.is_empty() && s != "maybe");
             if let Some(mid) = cand {
                 let exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM public.media_objects WHERE media_id = $1)",
+                    "SELECT EXISTS(SELECT 1 FROM media_objects WHERE media_id = $1)",
                 )
                 .bind(&mid)
                 .fetch_one(env.pool)
                 .await?;
                 if exists {
-                    sqlx::query("UPDATE public.attachments SET media_entry_id = $2 WHERE id = $1")
+                    sqlx::query("UPDATE attachments SET media_entry_id = $2 WHERE id = $1")
                         .bind(att_id)
                         .bind(&mid)
                         .execute(env.pool)
@@ -308,7 +308,7 @@ async fn create_mo_extract_and_fix(env: &Env<'_>, call: &Call) -> Result<(), Job
                 }
             }
             if let Some(mid) = resolve_original_media_id(env.pool, att_id, 0).await? {
-                sqlx::query("UPDATE public.attachments SET media_entry_id = $2 WHERE id = $1")
+                sqlx::query("UPDATE attachments SET media_entry_id = $2 WHERE id = $1")
                     .bind(att_id)
                     .bind(&mid)
                     .execute(env.pool)
@@ -329,7 +329,7 @@ async fn create_mo_main_fix(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         _ => return Err(JobError::new("Expected field")),
     };
     let (table, _) = model_table_col(&model)?;
-    let sql = format!("SELECT id FROM public.{table} WHERE {field} LIKE '%<iframe%' ORDER BY id ASC");
+    let sql = format!("SELECT id FROM {table} WHERE {field} LIKE '%<iframe%' ORDER BY id ASC");
     let ids: Vec<i64> = sqlx::query_scalar(&sql).fetch_all(env.pool).await?;
     for chunk in ids.chunks(100_000) {
         if env.local {
@@ -397,7 +397,7 @@ async fn replace_mo_html(
             if let Some(cap) = iframe_mo_re().captures(&src) {
                 let media_id = &cap[1];
                 let att: Option<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-                    "SELECT id, content_type, context_type, uuid FROM public.attachments
+                    "SELECT id, content_type, context_type, uuid FROM attachments
                      WHERE media_entry_id = $1 AND context_type = $2 AND context_id = $3
                      ORDER BY id ASC LIMIT 1",
                 )
@@ -410,7 +410,7 @@ async fn replace_mo_html(
                     a
                 } else {
                     let mo_type: Option<String> = sqlx::query_scalar(
-                        "SELECT media_type FROM public.media_objects WHERE media_id = $1 ORDER BY id DESC LIMIT 1",
+                        "SELECT media_type FROM media_objects WHERE media_id = $1 ORDER BY id DESC LIMIT 1",
                     )
                     .bind(media_id)
                     .fetch_optional(pool)
@@ -419,7 +419,7 @@ async fn replace_mo_html(
                     let ct_val = mo_type.unwrap_or_else(|| "video/*".into());
                     let u = canvas_web_core::file_store::generate_uuid();
                     let new_id: i64 = sqlx::query_scalar(
-                        "INSERT INTO public.attachments
+                        "INSERT INTO attachments
                          (context_type, context_id, media_entry_id, filename, display_name, content_type,
                           file_state, uuid, created_at, updated_at)
                          VALUES ($1, $2, $3, $3, $3, $4, 'available', $5, $6, $6)
@@ -484,7 +484,7 @@ async fn replace_mo_update_active_records(env: &Env<'_>, call: &Call) -> Result<
     let col = field.unwrap_or(default_col);
     let now = env.now();
     let sql = format!(
-        "SELECT id, {col}, context_type, context_id FROM public.{table}
+        "SELECT id, {col}, context_type, context_id FROM {table}
          WHERE id BETWEEN $1 AND $2
            AND ({col} LIKE '%media_objects_iframe%' OR {col} LIKE '%media_comment_m-%' OR {col} LIKE '%/media_objects/%')
          ORDER BY id ASC"
@@ -495,14 +495,14 @@ async fn replace_mo_update_active_records(env: &Env<'_>, call: &Call) -> Result<
             .bind(end_at)
             .fetch_all(env.pool)
             .await?;
-        let upd = format!("UPDATE public.{table} SET {col} = $2, updated_at = $3 WHERE id = $1");
+        let upd = format!("UPDATE {table} SET {col} = $2, updated_at = $3 WHERE id = $1");
         for (id, body, ct, cid) in rows {
             if let (Some(html), Some(ct), Some(cid)) = (body, ct, cid) {
                 let fixed = replace_mo_html(env.pool, &ct, cid, &html, now).await?;
                 if model == "WikiPage" {
                     let mut conn = env.pool.acquire().await?;
                     sqlx::query(
-                        "UPDATE public.wiki_pages SET body = $2, revised_at = $3, updated_at = $3 WHERE id = $1",
+                        "UPDATE wiki_pages SET body = $2, revised_at = $3, updated_at = $3 WHERE id = $1",
                     )
                     .bind(id)
                     .bind(&fixed)
@@ -538,7 +538,7 @@ async fn replace_mo_update_dataset(env: &Env<'_>, call: &Call) -> Result<(), Job
     let (table, default_col) = model_table_col(&model)?;
     let col = field.as_deref().unwrap_or(default_col);
     let bounds: (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
-        "SELECT MIN(id), MAX(id) FROM public.{table}
+        "SELECT MIN(id), MAX(id) FROM {table}
          WHERE {col} LIKE '%media_objects_iframe%' OR {col} LIKE '%media_comment_m-%' OR {col} LIKE '%/media_objects/%'"
     ))
     .fetch_one(env.pool)
@@ -601,7 +601,7 @@ async fn notorious_fix_these(env: &Env<'_>, call: &Call) -> Result<(), JobError>
     let ids = parse_ids(call.args.first().ok_or_else(|| JobError::new("Missing ids"))?)?;
     for id in ids {
         let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
-            "SELECT media_entry_id, root_attachment_id FROM public.attachments WHERE id = $1",
+            "SELECT media_entry_id, root_attachment_id FROM attachments WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(env.pool)
@@ -612,7 +612,7 @@ async fn notorious_fix_these(env: &Env<'_>, call: &Call) -> Result<(), JobError>
         let mut media_id = me_id.filter(|s| !s.is_empty() && s != "maybe");
         if media_id.is_none() {
             media_id = sqlx::query_scalar(
-                "SELECT media_id FROM public.media_objects WHERE attachment_id = $1 AND media_id <> 'maybe' ORDER BY id DESC LIMIT 1",
+                "SELECT media_id FROM media_objects WHERE attachment_id = $1 AND media_id <> 'maybe' ORDER BY id DESC LIMIT 1",
             )
             .bind(id)
             .fetch_optional(env.pool)
@@ -621,7 +621,7 @@ async fn notorious_fix_these(env: &Env<'_>, call: &Call) -> Result<(), JobError>
         if media_id.is_none() {
             if let Some(ra) = root_att {
                 media_id = sqlx::query_scalar(
-                    "SELECT media_id FROM public.media_objects WHERE attachment_id = $1 AND media_id <> 'maybe' ORDER BY id DESC LIMIT 1",
+                    "SELECT media_id FROM media_objects WHERE attachment_id = $1 AND media_id <> 'maybe' ORDER BY id DESC LIMIT 1",
                 )
                 .bind(ra)
                 .fetch_optional(env.pool)

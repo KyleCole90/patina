@@ -32,7 +32,7 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let pool = env.pool;
     let now = env.now();
     let active_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.attachments
+        "SELECT id FROM attachments
          WHERE id = ANY($1) AND file_state <> 'deleted'",
     )
     .bind(&ids)
@@ -45,7 +45,7 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     // 1. Soft-delete non-deleted ContentTags pointing at or owned by these attachments,
     //    and touch any affected ContextModules (matching ContentTag#destroy).
     let module_ids: Vec<i64> = sqlx::query_scalar::<_, Option<i64>>(
-        "UPDATE public.content_tags
+        "UPDATE content_tags
          SET workflow_state = 'deleted', updated_at = $2
          WHERE workflow_state <> 'deleted'
            AND ((content_type = 'Attachment' AND content_id = ANY($1))
@@ -60,7 +60,7 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     .flatten()
     .collect();
     if !module_ids.is_empty() {
-        sqlx::query("UPDATE public.context_modules SET updated_at = $2 WHERE id = ANY($1)")
+        sqlx::query("UPDATE context_modules SET updated_at = $2 WHERE id = ANY($1)")
             .bind(&module_ids)
             .bind(now)
             .execute(pool)
@@ -69,7 +69,7 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 2. Detach MediaObjects.
     sqlx::query(
-        "UPDATE public.media_objects SET attachment_id = NULL, updated_at = $2
+        "UPDATE media_objects SET attachment_id = NULL, updated_at = $2
          WHERE attachment_id = ANY($1)",
     )
     .bind(&active_ids)
@@ -79,7 +79,7 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 3. Soft-delete Lti::Asset rows and their dependent Lti::AssetReport rows.
     let asset_ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.lti_assets
+        "UPDATE lti_assets
          SET workflow_state = 'deleted', updated_at = $2
          WHERE attachment_id = ANY($1) AND workflow_state <> 'deleted'
          RETURNING id",
@@ -89,7 +89,7 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     .fetch_all(pool)
     .await?;
     if !asset_ids.is_empty() {
-        sqlx::query("DELETE FROM public.lti_asset_reports WHERE lti_asset_id = ANY($1)")
+        sqlx::query("DELETE FROM lti_asset_reports WHERE lti_asset_id = ANY($1)")
             .bind(&asset_ids)
             .execute(pool)
             .await?;
@@ -97,9 +97,9 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 4. Clear avatar_image_url on users whose avatar matches a deleted user attachment's uuid.
     let user_ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.users u
+        "UPDATE users u
          SET avatar_image_url = NULL
-         FROM public.attachments a
+         FROM attachments a
          WHERE a.id = ANY($1)
            AND a.context_type = 'User'
            AND a.context_id = u.id
@@ -127,14 +127,14 @@ async fn destroy_files(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     }
 
     // 5. Delete submission_draft_attachments.
-    sqlx::query("DELETE FROM public.submission_draft_attachments WHERE attachment_id = ANY($1)")
+    sqlx::query("DELETE FROM submission_draft_attachments WHERE attachment_id = ANY($1)")
         .bind(&active_ids)
         .execute(pool)
         .await?;
 
     // 6. Mark attachments deleted, record master course downstream changes, and enqueue live event.
     let deleted_ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.attachments
+        "UPDATE attachments
          SET file_state = 'deleted', deleted_at = $2, updated_at = $2, modified_at = $2
          WHERE id = ANY($1)
          RETURNING id",
@@ -192,7 +192,7 @@ async fn create_thumbnail_size(env: &Env<'_>, call: &Call) -> Result<(), JobErro
     let att_row: Option<(i64, Option<String>, Option<String>, Option<String>, Option<i64>)> =
         sqlx::query_as(
             "SELECT id, content_type, filename, namespace, root_attachment_id
-             FROM public.attachments WHERE id = $1",
+             FROM attachments WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -236,7 +236,7 @@ async fn create_thumbnail_size(env: &Env<'_>, call: &Call) -> Result<(), JobErro
     let source_id = att_root_id.unwrap_or(att_id);
     let source_filename = if let Some(root_id) = att_root_id {
         sqlx::query_scalar::<_, Option<String>>(
-            "SELECT filename FROM public.attachments WHERE id = $1",
+            "SELECT filename FROM attachments WHERE id = $1",
         )
         .bind(root_id)
         .fetch_optional(pool)
@@ -313,7 +313,7 @@ async fn create_thumbnail_size(env: &Env<'_>, call: &Call) -> Result<(), JobErro
     let now = env.now();
 
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.thumbnails WHERE parent_id = $1 AND thumbnail = $2 ORDER BY id ASC LIMIT 1",
+        "SELECT id FROM thumbnails WHERE parent_id = $1 AND thumbnail = $2 ORDER BY id ASC LIMIT 1",
     )
     .bind(att_id)
     .bind(target_size)
@@ -325,7 +325,7 @@ async fn create_thumbnail_size(env: &Env<'_>, call: &Call) -> Result<(), JobErro
             .write(att_id, &name, &bytes)
             .map_err(|e| JobError::new(e.to_string()))?;
         sqlx::query(
-            "UPDATE public.thumbnails
+            "UPDATE thumbnails
              SET content_type = $2, filename = $3, size = $4, width = $5, height = $6, updated_at = $7
              WHERE id = $1",
         )
@@ -340,7 +340,7 @@ async fn create_thumbnail_size(env: &Env<'_>, call: &Call) -> Result<(), JobErro
         .await?;
     } else {
         let _thumb_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.thumbnails
+            "INSERT INTO thumbnails
              (parent_id, content_type, filename, thumbnail, size, width, height, created_at, updated_at, uuid, namespace)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10)
              RETURNING id",

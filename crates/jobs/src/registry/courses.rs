@@ -40,13 +40,13 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         };
         let users = users.iter().map(integer).collect::<Result<Vec<_>, _>>()?;
         let root: i64 =
-            sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
+            sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id = $1")
                 .bind(new)
                 .fetch_optional(env.pool)
                 .await?
                 .ok_or_else(|| JobError::not_found("Course"))?;
         let favorites: Vec<i64> = sqlx::query_scalar(
-            "SELECT user_id FROM public.favorites WHERE user_id = ANY($1)
+            "SELECT user_id FROM favorites WHERE user_id = ANY($1)
                  AND context_type = 'Course' AND context_id = $2 ORDER BY id",
         )
         .bind(users)
@@ -78,7 +78,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     }
     let mut tx = env.pool.begin().await?;
     let (name, root): (Option<String>, i64) =
-        sqlx::query_as("SELECT name, root_account_id FROM public.courses WHERE id = $1")
+        sqlx::query_as("SELECT name, root_account_id FROM courses WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
@@ -96,7 +96,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 .and_then(|dt| dt.checked_sub_signed(TimeDelta::seconds(t.utc_offset.into())))
                 .ok_or_else(|| JobError::new("Invalid last_publish_attempt_at"))?;
             sqlx::query(
-                "UPDATE public.enrollments SET grade_publishing_status = 'error', grade_publishing_message = 'Timed out.'
+                "UPDATE enrollments SET grade_publishing_status = 'error', grade_publishing_message = 'Timed out.'
                  WHERE course_id = $1 AND type = 'StudentEnrollment'
                    AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
                    AND grade_publishing_status IN ('pending','publishing') AND last_publish_attempt_at = $2",
@@ -109,7 +109,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             };
             for (old, new) in roles {
                 sqlx::query(
-                    "UPDATE public.enrollments SET role_id = $3, updated_at = $4
+                    "UPDATE enrollments SET role_id = $3, updated_at = $4
                      WHERE course_id = $1 AND workflow_state <> 'deleted' AND role_id = $2",
                 )
                 .bind(id)
@@ -137,7 +137,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                     None | Some(R::Nil | R::Bool(false))
                 )
             }) {
-                sqlx::query("SELECT id FROM public.courses WHERE id = $1 FOR UPDATE")
+                sqlx::query("SELECT id FROM courses WHERE id = $1 FOR UPDATE")
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
@@ -216,7 +216,7 @@ fn clear_filter(value: &mut yaml::Value, section: &str) -> bool {
 
 async fn clear_section_filter(env: &Env<'_>, section: i64, shard: i64) -> Result<(), JobError> {
     let course: i64 =
-        sqlx::query_scalar("SELECT course_id FROM public.course_sections WHERE id = $1")
+        sqlx::query_scalar("SELECT course_id FROM course_sections WHERE id = $1")
             .bind(section)
             .fetch_optional(env.pool)
             .await?
@@ -227,7 +227,7 @@ async fn clear_section_filter(env: &Env<'_>, section: i64, shard: i64) -> Result
     loop {
         let mut tx = env.pool.begin().await?;
         let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT id, value FROM public.user_preference_values
+            "SELECT id, value FROM user_preference_values
              WHERE key = 'gradebook_settings' AND sub_key = $1 AND id > $2 ORDER BY id LIMIT 1000 FOR UPDATE",
         )
         .bind(&sub_key).bind(last).fetch_all(&mut *tx).await?;
@@ -236,7 +236,7 @@ async fn clear_section_filter(env: &Env<'_>, section: i64, shard: i64) -> Result
             last = id;
             let mut value = yaml::decode(&raw).map_err(|e| JobError::new(e.ruby_message()))?;
             if clear_filter(&mut value, &section) {
-                sqlx::query("UPDATE public.user_preference_values SET value = $2 WHERE id = $1")
+                sqlx::query("UPDATE user_preference_values SET value = $2 WHERE id = $1")
                     .bind(id)
                     .bind(yaml::encode(&value))
                     .execute(&mut *tx)

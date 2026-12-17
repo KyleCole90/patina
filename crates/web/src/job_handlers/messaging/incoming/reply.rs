@@ -91,9 +91,9 @@ async fn find_original_message(
         let end = start + TimeDelta::seconds(1);
         sqlx::query_as(
             "SELECT m.user_id, m.context_type, m.context_id, m.root_account_id,
-                    COALESCE((SELECT bool_and(workflow_state = 'suspended') FROM public.pseudonyms
+                    COALESCE((SELECT bool_and(workflow_state = 'suspended') FROM pseudonyms
                               WHERE user_id = m.user_id AND workflow_state <> 'deleted'), false) AS suspended
-               FROM public.messages m
+               FROM messages m
               WHERE m.id = $1 AND m.notification_id IS NOT NULL
                 AND m.created_at >= $2 AND m.created_at < $3
               LIMIT 1",
@@ -106,9 +106,9 @@ async fn find_original_message(
     } else {
         sqlx::query_as(
             "SELECT m.user_id, m.context_type, m.context_id, m.root_account_id,
-                    COALESCE((SELECT bool_and(workflow_state = 'suspended') FROM public.pseudonyms
+                    COALESCE((SELECT bool_and(workflow_state = 'suspended') FROM pseudonyms
                               WHERE user_id = m.user_id AND workflow_state <> 'deleted'), false) AS suspended
-               FROM public.messages m
+               FROM messages m
               WHERE m.id = $1 AND m.notification_id IS NOT NULL
               LIMIT 1",
         )
@@ -858,7 +858,7 @@ pub(super) async fn log_error_report(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO public.error_reports (category, message, backtrace, email, data, created_at, updated_at)
+        "INSERT INTO error_reports (category, message, backtrace, email, data, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $6)",
     )
     .bind(category)

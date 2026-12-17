@@ -63,7 +63,7 @@ async fn convert_assignment(
         .await?
         .ok_or_else(|| JobError::not_found("Assignment"))?;
     let has = |key: &str| matches!(hash_get(errors,key),Some(R::Array(items)) if !items.is_empty());
-    if sqlx::query("UPDATE public.assignments SET peer_reviews=false,peer_review_count=0,automatic_peer_reviews=false,group_category_id=NULL,updated_at=$2
+    if sqlx::query("UPDATE assignments SET peer_reviews=false,peer_review_count=0,automatic_peer_reviews=false,group_category_id=NULL,updated_at=$2
         WHERE id=$1 AND (peer_reviews IS DISTINCT FROM false OR peer_review_count IS DISTINCT FROM 0 OR automatic_peer_reviews IS DISTINCT FROM false OR group_category_id IS NOT NULL)")
         .bind(id).bind(env.now()).execute(env.pool).await?.rows_affected()>0 {version(env,id).await?;}
     if has("rubric")
@@ -91,7 +91,7 @@ async fn convert_assignment(
             .map_err(|e| JobError::new(e.0))?;
     }
     if has("submission_types") && meta.submission_types.as_deref() != Some("online_text_entry") {
-        sqlx::query("UPDATE public.assignments SET submission_types='online_text_entry',updated_at=$2 WHERE id=$1").bind(id).bind(env.now()).execute(env.pool).await?;
+        sqlx::query("UPDATE assignments SET submission_types='online_text_entry',updated_at=$2 WHERE id=$1").bind(id).bind(env.now()).execute(env.pool).await?;
         version(env, id).await?;
         if meta.submission_types.as_deref() == Some("not_graded") {
             canvas_web_core::routes::assignments::refresh_participation_counts(
@@ -106,7 +106,7 @@ async fn convert_assignment(
     }
     if has("workflow_state") && meta.workflow_state == "published" {
         sqlx::query(
-            "UPDATE public.assignments SET workflow_state='unpublished',updated_at=$2 WHERE id=$1",
+            "UPDATE assignments SET workflow_state='unpublished',updated_at=$2 WHERE id=$1",
         )
         .bind(id)
         .bind(env.now())

@@ -55,14 +55,14 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             }
             // insert_all uses database time and ignores unique conflicts.
             for (students, submissions) in students.chunks(1000).zip(submissions.chunks(1000)) {
-                sqlx::query("INSERT INTO public.content_participations
+                sqlx::query("INSERT INTO content_participations
                     (content_type, user_id, content_id, workflow_state, content_item, root_account_id, created_at, updated_at)
                     SELECT 'Submission', student, submission, 'unread', 'grade', $3, now(), now()
                     FROM unnest($1::bigint[], $2::bigint[]) AS rows(student, submission) ON CONFLICT DO NOTHING")
                     .bind(students).bind(submissions).bind(assignment.root_account_id).execute(env.pool).await?;
             }
             for (students, courses) in students.chunks(1000).zip(courses.chunks(1000)) {
-                sqlx::query("INSERT INTO public.content_participation_counts
+                sqlx::query("INSERT INTO content_participation_counts
                     (content_type, context_type, user_id, root_account_id, unread_count, context_id, created_at, updated_at)
                     SELECT 'Submission', 'Course', student, $3, 0, course, now(), now()
                     FROM unnest($1::bigint[], $2::bigint[]) AS rows(student, course) ON CONFLICT DO NOTHING")

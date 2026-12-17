@@ -162,7 +162,7 @@ fn docx(data: &Report, student: bool) -> Result<Vec<u8>, JobError> {
 }
 
 async fn generate(env: &Env<'_>, report: i64, pid: i64) -> Result<i64, JobError> {
-    let (course,user,root,params):(i64,i64,i64,Option<String>)=sqlx::query_as("SELECT course_id,user_id,root_account_id,parameters FROM public.course_reports WHERE id=$1")
+    let (course,user,root,params):(i64,i64,i64,Option<String>)=sqlx::query_as("SELECT course_id,user_id,root_account_id,parameters FROM course_reports WHERE id=$1")
         .bind(report).fetch_one(env.pool).await?;
     let account = canvas_db::accounts::find(env.pool, root)
         .await?
@@ -275,7 +275,7 @@ async fn generate(env: &Env<'_>, report: i64, pid: i64) -> Result<i64, JobError>
     )
     .await?;
     if let Err(error) = store.write_attachment(&row, &bytes, env.now()).await {
-        sqlx::query("DELETE FROM public.attachments WHERE id=$1")
+        sqlx::query("DELETE FROM attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)
             .await?;
@@ -293,7 +293,7 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
     if class != "CourseReport" || p != "Progress" {
         return Err(JobError::new("Invalid course report job"));
     }
-    let kind:String=sqlx::query_scalar("UPDATE public.course_reports SET workflow_state='running',start_at=$2,updated_at=$2,
+    let kind:String=sqlx::query_scalar("UPDATE course_reports SET workflow_state='running',start_at=$2,updated_at=$2,
         job_ids=CASE WHEN $3=ANY(job_ids) THEN job_ids ELSE array_append(job_ids,$3) END WHERE id=$1 RETURNING report_type")
         .bind(id).bind(env.now()).bind(job.job_id).fetch_optional(env.pool).await?.ok_or_else(||JobError::not_found("CourseReport"))?;
     let outcome = if kind == "course_pace_docx" {
@@ -304,13 +304,13 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
     let mut tx = env.pool.begin().await?;
     match outcome {
         Ok(attachment) => {
-            sqlx::query("UPDATE public.course_reports SET workflow_state='complete',attachment_id=COALESCE($2,attachment_id),updated_at=$3,end_at=$3 WHERE id=$1")
+            sqlx::query("UPDATE course_reports SET workflow_state='complete',attachment_id=COALESCE($2,attachment_id),updated_at=$3,end_at=$3 WHERE id=$1")
                 .bind(id).bind(attachment).bind(env.now()).execute(&mut *tx).await?;
             super::db::set_progress_completion(&mut tx, *pid, 100.).await?;
         }
         Err(error) => {
             let message = format!("Generating the report, {kind}, failed\n{}", error.message);
-            sqlx::query("UPDATE public.course_reports SET workflow_state='error',message=$2,updated_at=$3,end_at=$3 WHERE id=$1")
+            sqlx::query("UPDATE course_reports SET workflow_state='error',message=$2,updated_at=$3,end_at=$3 WHERE id=$1")
                 .bind(id).bind(message).bind(env.now()).execute(&mut *tx).await?;
             progress::fire(&mut tx, *pid, Event::Fail, env.now()).await?;
         }

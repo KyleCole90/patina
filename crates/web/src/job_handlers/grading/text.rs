@@ -187,7 +187,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         } else {
             "(submission_id,attempt) WHERE attachment_id IS NULL"
         };
-        let sql=format!("INSERT INTO public.submission_texts (submission_id,attachment_id,root_account_id,text,contains_images,attempt,updated_at,created_at,submission_type)
+        let sql=format!("INSERT INTO submission_texts (submission_id,attachment_id,root_account_id,text,contains_images,attempt,updated_at,created_at,submission_type)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT {index}
             DO UPDATE SET text=excluded.text,contains_images=excluded.contains_images,updated_at=excluded.updated_at,
                 created_at=excluded.created_at,submission_type=excluded.submission_type,root_account_id=excluded.root_account_id");

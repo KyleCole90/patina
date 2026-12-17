@@ -19,7 +19,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         .ok_or_else(|| JobError::not_found(class))?;
     let (aid,course,account,root,enabled):(i64,i64,i64,i64,bool)=sqlx::query_as(
  "SELECT a.id,c.id,c.account_id,c.root_account_id,COALESCE(a.turnitin_enabled,false)
- FROM public.submissions s JOIN public.assignments a ON a.id=s.assignment_id JOIN public.courses c ON c.id=a.context_id WHERE s.id=$1"
+ FROM submissions s JOIN assignments a ON a.id=s.assignment_id JOIN courses c ON c.id=a.context_id WHERE s.id=$1"
  ).bind(id).fetch_one(pool).await?;
     let check = call.method.starts_with("check_");
     let veri = call.method.contains("vericite");
@@ -87,7 +87,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         return Ok(());
     }
     // Submission#submitted_at backfills the previous modification time.
-    sqlx::query("UPDATE public.submissions SET submitted_at=COALESCE(submitted_at,updated_at),attempt=GREATEST(1,COALESCE(attempt,0)+CASE WHEN submitted_at IS NULL THEN 1 ELSE 0 END) WHERE id=$1 AND submission_type IS NOT NULL AND (submitted_at IS NULL OR COALESCE(attempt,0)<1)")
+    sqlx::query("UPDATE submissions SET submitted_at=COALESCE(submitted_at,updated_at),attempt=GREATEST(1,COALESCE(attempt,0)+CASE WHEN submitted_at IS NULL THEN 1 ELSE 0 END) WHERE id=$1 AND submission_type IS NOT NULL AND (submitted_at IS NULL OR COALESCE(attempt,0)<1)")
  .bind(id).execute(pool).await?;
     let provider = db::service(pool, account).await?;
     let can_submit = match provider {
@@ -101,7 +101,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             sub.submission_type.as_deref(),
             Some("online_upload" | "online_text_entry")
         ) {
-        let actual: i32 = sqlx::query_scalar("SELECT attempt FROM public.submissions WHERE id=$1")
+        let actual: i32 = sqlx::query_scalar("SELECT attempt FROM submissions WHERE id=$1")
             .bind(id)
             .fetch_one(pool)
             .await?;

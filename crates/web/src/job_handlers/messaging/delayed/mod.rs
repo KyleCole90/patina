@@ -149,7 +149,7 @@ async fn load_notification_by_id(
 ) -> Result<Option<NotificationRow>, JobError> {
     let login = env.login_pool();
     let row: Option<(i64, String, Option<String>, Option<i32>, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, category, delay_for, subject FROM public.notifications WHERE id = $1",
+        "SELECT id, name, category, delay_for, subject FROM notifications WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&login)
@@ -171,7 +171,7 @@ async fn load_notification_by_name(
 ) -> Result<Option<NotificationRow>, JobError> {
     let login = env.login_pool();
     let row: Option<(i64, String, Option<String>, Option<i32>, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, category, delay_for, subject FROM public.notifications WHERE name = $1 ORDER BY id LIMIT 1",
+        "SELECT id, name, category, delay_for, subject FROM notifications WHERE name = $1 ORDER BY id LIMIT 1",
     )
     .bind(name)
     .fetch_optional(&login)
@@ -2057,8 +2057,9 @@ pub(super) async fn enqueue_dispatch_for_shard(
             ("MessageDispatcher.deliver_batch", h)
         }
     };
+    let mut tx = canvas_db::shards::job_transaction(&login).await?;
     sqlx::query(
-        "INSERT INTO public.delayed_jobs (priority, attempts, handler, queue, run_at, created_at, updated_at, tag, max_attempts, shard_id)
+        "INSERT INTO delayed_jobs (priority, attempts, handler, queue, run_at, created_at, updated_at, tag, max_attempts, shard_id)
          VALUES (25, 0, $1, 'canvas_queue', $2, $3, $3, $4, 15, $5)",
     )
     .bind(handler)
@@ -2066,7 +2067,8 @@ pub(super) async fn enqueue_dispatch_for_shard(
     .bind(now)
     .bind(tag)
     .bind(target_shard)
-    .execute(&login)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }

@@ -53,15 +53,18 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     // When LiveEvents is disabled the resend still releases the next
     // strand member. No event payload is delivered by the disabled plugin.
     if call.tag == "DataFixup::ResendPlagiarismEvents.trigger_plagiarism_resubmit_by_time" {
+        let login = env.login_pool();
+        let mut tx = canvas_db::shards::job_transaction(&login).await?;
         sqlx::query(
-            "UPDATE public.delayed_jobs SET run_at=$1, updated_at=$2
-             WHERE id=(SELECT id FROM public.delayed_jobs WHERE strand='plagiarism_event_resend'
+            "UPDATE delayed_jobs SET run_at=$1, updated_at=$2
+             WHERE id=(SELECT id FROM delayed_jobs WHERE strand='plagiarism_event_resend'
                        AND locked_at IS NULL ORDER BY id LIMIT 1)"
         )
         .bind(env.now() + chrono::TimeDelta::minutes(3))
         .bind(env.now())
-        .execute(env.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         let [start, end] = call.args.as_slice() else {
             return Err(JobError::new("Expected a plagiarism resend interval"));
         };

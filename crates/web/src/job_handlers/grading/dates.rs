@@ -78,7 +78,7 @@ async fn failed(
 ) -> Result<(), JobError> {
     let mut conn = env.pool.acquire().await?;
     if let Some(percent) = completion {
-        sqlx::query("UPDATE public.progresses SET completion=$2 WHERE id=$1")
+        sqlx::query("UPDATE progresses SET completion=$2 WHERE id=$1")
             .bind(progress)
             .bind(percent)
             .execute(&mut *conn)
@@ -276,7 +276,7 @@ async fn save(env: &Env<'_>, change: Change, root: i64) -> Result<(), JobError> 
     let (day, date) = assignments::wide_all_day(due, a.due_at, a.all_day, a.all_day_date);
     let mut version = av::max_version_number(pool, "Assignment", a.id).await?;
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.assignments SET due_at=$2,unlock_at=$3,lock_at=$4,all_day=$5,all_day_date=$6,updated_at=$7 WHERE id=$1")
+    sqlx::query("UPDATE assignments SET due_at=$2,unlock_at=$3,lock_at=$4,all_day=$5,all_day_date=$6,updated_at=$7 WHERE id=$1")
         .bind(a.id).bind(due).bind(unlock).bind(lock).bind(day).bind(date).bind(now).execute(&mut *tx).await?;
     if changed {
         let attrs = av::load_row_attrs(&mut tx, "assignments", a.id)
@@ -288,7 +288,7 @@ async fn save(env: &Env<'_>, change: Change, root: i64) -> Result<(), JobError> 
     for &(id, [d, u, l], [fd, fu, fl]) in &change.overrides {
         let (day, date) = assignments::wide_all_day(d, None, false, None);
         sqlx::query(
-            "UPDATE public.assignment_overrides SET due_at=$2,unlock_at=$3,lock_at=$4,
+            "UPDATE assignment_overrides SET due_at=$2,unlock_at=$3,lock_at=$4,
             due_at_overridden=$5,unlock_at_overridden=$6,lock_at_overridden=$7,
             all_day=$8,all_day_date=$9,assignment_version=$10,updated_at=$11 WHERE id=$1",
         )
@@ -332,12 +332,12 @@ async fn save(env: &Env<'_>, change: Change, root: i64) -> Result<(), JobError> 
         )
         .await?;
     }
-    sqlx::query("UPDATE public.assignment_groups SET updated_at=$2 WHERE id=$1")
+    sqlx::query("UPDATE assignment_groups SET updated_at=$2 WHERE id=$1")
         .bind(a.assignment_group_id)
         .bind(now)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE public.courses SET updated_at=$2 WHERE id=$1")
+    sqlx::query("UPDATE courses SET updated_at=$2 WHERE id=$1")
         .bind(a.context_id)
         .bind(now)
         .execute(&mut *tx)
@@ -409,7 +409,7 @@ pub(super) async fn notify(env: &Env<'_>, id: i64) -> Result<(), JobError> {
     {
         return Ok(());
     }
-    let Some(raw)=sqlx::query_scalar::<_,String>("SELECT yaml FROM public.versions WHERE versionable_id=$1 AND versionable_type='Assignment' ORDER BY number DESC OFFSET 1 LIMIT 1")
+    let Some(raw)=sqlx::query_scalar::<_,String>("SELECT yaml FROM versions WHERE versionable_id=$1 AND versionable_type='Assignment' ORDER BY number DESC OFFSET 1 LIMIT 1")
         .bind(id).fetch_optional(pool).await? else{return Ok(())};
     let attrs = yaml::decode(&raw).map_err(|e| JobError::new(e.to_string()))?;
     let old = canvas_web_core::routes::quizzes::common::yaml_wide_dt(attrs.get("due_at"));

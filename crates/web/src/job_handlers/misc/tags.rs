@@ -69,7 +69,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let now = env.now();
 
     let progress_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.progresses
+        "SELECT id FROM progresses
          WHERE context_type = 'Course' AND context_id = $1
            AND tag = 'convert_tag_overrides_to_adhoc_overrides'
            AND workflow_state IN ('queued', 'running')
@@ -94,8 +94,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     )> = sqlx::query_as(
         "SELECT DISTINCT ao.set_id, ao.assignment_id, ao.quiz_id,
                 ao.discussion_topic_id, ao.wiki_page_id, ao.context_module_id
-         FROM public.assignment_overrides ao
-         JOIN public.groups g ON g.id = ao.set_id AND ao.set_type = 'Group'
+         FROM assignment_overrides ao
+         JOIN groups g ON g.id = ao.set_id AND ao.set_type = 'Group'
          WHERE ao.workflow_state = 'active'
            AND g.context_type = 'Course' AND g.context_id = $1
            AND g.non_collaborative = TRUE",
@@ -122,7 +122,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let mut converted = 0usize;
 
     sqlx::query(
-        "UPDATE public.progresses SET workflow_state = 'running', completion = 0, updated_at = $2 WHERE id = $1",
+        "UPDATE progresses SET workflow_state = 'running', completion = 0, updated_at = $2 WHERE id = $1",
     )
     .bind(progress_id)
     .bind(now)
@@ -144,7 +144,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         } else {
             100.0
         };
-        sqlx::query("UPDATE public.progresses SET completion = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE progresses SET completion = $2, updated_at = $3 WHERE id = $1")
             .bind(progress_id)
             .bind(pct)
             .bind(now)
@@ -153,7 +153,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     }
 
     sqlx::query(
-        "UPDATE public.progresses SET workflow_state = 'completed', completion = 100, updated_at = $2 WHERE id = $1",
+        "UPDATE progresses SET workflow_state = 'completed', completion = 100, updated_at = $2 WHERE id = $1",
     )
     .bind(progress_id)
     .bind(now)
@@ -169,7 +169,7 @@ async fn resolve_concrete(
 ) -> Result<Option<ConcreteKind>, sqlx::Error> {
     if let Some(id) = obj.assignment_id {
         let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE id = $1 AND workflow_state NOT IN ('deleted', 'deleting'))",
+            "SELECT EXISTS(SELECT 1 FROM assignments WHERE id = $1 AND workflow_state NOT IN ('deleted', 'deleting'))",
         )
         .bind(id)
         .fetch_one(pool)
@@ -178,7 +178,7 @@ async fn resolve_concrete(
     }
     if let Some(id) = obj.quiz_id {
         let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM public.quizzes WHERE id = $1 AND workflow_state <> 'deleted')",
+            "SELECT EXISTS(SELECT 1 FROM quizzes WHERE id = $1 AND workflow_state <> 'deleted')",
         )
         .bind(id)
         .fetch_one(pool)
@@ -187,7 +187,7 @@ async fn resolve_concrete(
     }
     if let Some(id) = obj.discussion_topic_id {
         let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM public.discussion_topics WHERE id = $1 AND workflow_state <> 'deleted')",
+            "SELECT EXISTS(SELECT 1 FROM discussion_topics WHERE id = $1 AND workflow_state <> 'deleted')",
         )
         .bind(id)
         .fetch_one(pool)
@@ -196,7 +196,7 @@ async fn resolve_concrete(
     }
     if let Some(id) = obj.wiki_page_id {
         let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM public.wiki_pages WHERE id = $1 AND workflow_state <> 'deleted')",
+            "SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE id = $1 AND workflow_state <> 'deleted')",
         )
         .bind(id)
         .fetch_one(pool)
@@ -205,7 +205,7 @@ async fn resolve_concrete(
     }
     if let Some(id) = obj.context_module_id {
         let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM public.context_modules WHERE id = $1 AND workflow_state <> 'deleted')",
+            "SELECT EXISTS(SELECT 1 FROM context_modules WHERE id = $1 AND workflow_state <> 'deleted')",
         )
         .bind(id)
         .fetch_one(pool)
@@ -221,7 +221,7 @@ async fn destroy_orphaned(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.assignment_overrides
+        "SELECT id FROM assignment_overrides
          WHERE workflow_state = 'active' AND set_type = 'Group'
            AND set_id IS NOT DISTINCT FROM $1
            AND assignment_id IS NOT DISTINCT FROM $2
@@ -255,8 +255,8 @@ async fn load_tag_overrides(
                 ao.discussion_topic_id, ao.attachment_id, ao.context_module_id,
                 ao.due_at, ao.all_day, ao.all_day_date, ao.unlock_at, ao.lock_at,
                 ao.unassign_item, ao.parent_override_id, ao.root_account_id
-         FROM public.assignment_overrides ao
-         JOIN public.groups g ON g.id = ao.set_id
+         FROM assignment_overrides ao
+         JOIN groups g ON g.id = ao.set_id
          WHERE ao.{col} = $1 AND ao.workflow_state = 'active'
            AND ao.set_type = 'Group' AND g.non_collaborative = TRUE
          ORDER BY ao.id ASC"
@@ -313,7 +313,7 @@ async fn students_in_groups(pool: &PgPool, group_ids: &[i64]) -> Result<BTreeSet
         return Ok(BTreeSet::new());
     }
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT gm.user_id FROM public.group_memberships gm
+        "SELECT gm.user_id FROM group_memberships gm
          WHERE gm.group_id = ANY($1) AND gm.workflow_state = 'accepted'",
     )
     .bind(group_ids)
@@ -329,8 +329,8 @@ async fn students_already_overridden(
     let (col, obj_id) = kind.col();
     let sql = format!(
         "SELECT aos.user_id
-         FROM public.assignment_override_students aos
-         JOIN public.assignment_overrides ao ON ao.id = aos.assignment_override_id
+         FROM assignment_override_students aos
+         JOIN assignment_overrides ao ON ao.id = aos.assignment_override_id
          WHERE ao.{col} = $1 AND ao.workflow_state = 'active'
            AND ao.set_type = 'ADHOC' AND aos.workflow_state = 'active'"
     );
@@ -352,7 +352,7 @@ async fn convert_one(
     // Checkpointed discussion assignment?
     if let ConcreteKind::Assignment(aid) = kind {
         let sub_rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT id, sub_assignment_tag FROM public.assignments
+            "SELECT id, sub_assignment_tag FROM assignments
              WHERE parent_assignment_id = $1 AND workflow_state NOT IN ('deleted', 'deleting')
                AND sub_assignment_tag IN ('reply_to_topic', 'reply_to_entry')",
         )
@@ -481,7 +481,7 @@ async fn convert_checkpointed(
         // Filter to students enrolled in the course
         let s_vec: Vec<i64> = students_to_override.iter().copied().collect();
         let valid_students: BTreeSet<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT user_id FROM public.enrollments
+            "SELECT DISTINCT user_id FROM enrollments
              WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
                AND workflow_state <> 'deleted' AND user_id = ANY($2)",
         )
@@ -494,7 +494,7 @@ async fn convert_checkpointed(
 
         // Map each student -> set of group_ids they belong to
         let gm_rows: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT user_id, group_id FROM public.group_memberships
+            "SELECT user_id, group_id FROM group_memberships
              WHERE workflow_state = 'accepted' AND group_id = ANY($1) AND user_id = ANY($2)",
         )
         .bind(&group_ids)
@@ -658,7 +658,7 @@ async fn insert_override_version(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let max_num: Option<i32> = sqlx::query_scalar(
-        "SELECT MAX(number) FROM public.versions
+        "SELECT MAX(number) FROM versions
          WHERE versionable_type = 'AssignmentOverride' AND versionable_id = $1",
     )
     .bind(oid)
@@ -668,7 +668,7 @@ async fn insert_override_version(
     let table = canvas_db::assignment_versions::versions_table(oid);
     let yaml = format!("---\nid: {oid}\n");
     let sql = format!(
-        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
+        "INSERT INTO {table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'AssignmentOverride', $2, $3, $4)"
     );
     sqlx::query(&sql)
@@ -689,7 +689,7 @@ async fn insert_adhoc_override(
 ) -> Result<i64, sqlx::Error> {
     let title = spec.title.as_deref().unwrap_or("No Title");
     let oid: i64 = sqlx::query_scalar(
-        "INSERT INTO public.assignment_overrides
+        "INSERT INTO assignment_overrides
          (assignment_id, assignment_version, quiz_id, wiki_page_id, discussion_topic_id,
           attachment_id, context_module_id, set_type, title, due_at, due_at_overridden,
           all_day, all_day_date, unlock_at, unlock_at_overridden,
@@ -724,7 +724,7 @@ async fn insert_adhoc_override(
     if let (Some(due_at), Some(root_id)) = (spec.due_at, spec.root_account_id) {
         if spec.assignment_id.is_some() && due_at > now {
             sqlx::query(
-                "INSERT INTO public.scheduled_smart_alerts
+                "INSERT INTO scheduled_smart_alerts
                  (context_type, alert_type, context_id, due_at, root_account_id, created_at, updated_at)
                  VALUES ('AssignmentOverride', 'due_date_reminder', $1, $2, $3, $4, $4)",
             )
@@ -740,7 +740,7 @@ async fn insert_adhoc_override(
 
     for uid in student_ids {
         sqlx::query(
-            "INSERT INTO public.assignment_override_students
+            "INSERT INTO assignment_override_students
              (assignment_override_id, user_id, workflow_state,
               assignment_id, quiz_id, wiki_page_id, discussion_topic_id,
               attachment_id, context_module_id, created_at, updated_at)
@@ -780,7 +780,7 @@ async fn soft_delete_overrides_tx(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE public.assignment_overrides SET workflow_state = 'deleted', updated_at = $2
+        "UPDATE assignment_overrides SET workflow_state = 'deleted', updated_at = $2
          WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -788,7 +788,7 @@ async fn soft_delete_overrides_tx(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE public.assignment_override_students SET workflow_state = 'deleted', updated_at = $2
+        "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $2
          WHERE assignment_override_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(ids)
@@ -796,7 +796,7 @@ async fn soft_delete_overrides_tx(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "DELETE FROM public.scheduled_smart_alerts
+        "DELETE FROM scheduled_smart_alerts
          WHERE context_type = 'AssignmentOverride' AND context_id = ANY($1)",
     )
     .bind(ids)

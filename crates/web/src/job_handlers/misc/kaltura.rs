@@ -111,7 +111,7 @@ async fn import_row(env: &Env<'_>, call: &Call, root: i64, row: &[String]) -> Re
     };
     if let Some(a) = &att {
         sqlx::query(
-            "UPDATE public.attachments SET media_entry_id = $2, updated_at = $3
+            "UPDATE attachments SET media_entry_id = $2, updated_at = $3
              WHERE id = $1 AND media_entry_id IS DISTINCT FROM $2",
         )
         .bind(a.id)
@@ -127,14 +127,14 @@ async fn import_row(env: &Env<'_>, call: &Call, root: i64, row: &[String]) -> Re
     let title = row.first().filter(|s| !s.is_empty()).map(String::as_str);
 
     let old: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.media_objects WHERE media_id = $1 ORDER BY id LIMIT 1",
+        "SELECT id FROM media_objects WHERE media_id = $1 ORDER BY id LIMIT 1",
     )
     .bind(media_id)
     .fetch_optional(env.pool)
     .await?;
     if let Some(id) = old {
         sqlx::query(
-            "UPDATE public.media_objects
+            "UPDATE media_objects
              SET root_account_id = COALESCE(root_account_id, $2),
                  title = COALESCE(title, $3),
                  user_id = COALESCE(user_id, $4),
@@ -159,7 +159,7 @@ async fn import_row(env: &Env<'_>, call: &Call, root: i64, row: &[String]) -> Re
 
     let mut tx = env.pool.begin().await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.media_objects
+        "INSERT INTO media_objects
          (media_id, title, workflow_state, user_id, context_type, context_id, root_account_id, attachment_id, created_at, updated_at)
          VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $8)
          RETURNING id",
@@ -245,7 +245,7 @@ pub(super) async fn add_media_files(env: &Env<'_>, call: &Call) -> Result<(), Jo
         media_att_ids.push(att.id);
 
         let root_uuid: Option<String> = if let Some(rid) = att.root_account_id {
-            sqlx::query_scalar("SELECT uuid FROM public.accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT uuid FROM accounts WHERE id = $1")
                 .bind(rid)
                 .fetch_optional(env.pool)
                 .await?
@@ -254,7 +254,7 @@ pub(super) async fn add_media_files(env: &Env<'_>, call: &Call) -> Result<(), Jo
             None
         };
         let user_uuid: Option<String> = if let Some(uid) = att.user_id {
-            sqlx::query_scalar("SELECT uuid FROM public.users WHERE id = $1")
+            sqlx::query_scalar("SELECT uuid FROM users WHERE id = $1")
                 .bind(uid)
                 .fetch_optional(env.pool)
                 .await?

@@ -10,7 +10,7 @@ pub(super) async fn copy(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let user = numeric_id(call.keyword("user_id").unwrap_or(&R::Nil))?;
     let source: Option<(i64, i64, Option<i64>, Option<i64>, NaiveDateTime)> = sqlx::query_as(
         "SELECT s.assignment_id, s.id, s.group_id, r.attachment_id, r.updated_at
-         FROM public.originality_reports r JOIN public.submissions s ON s.id = r.submission_id
+         FROM originality_reports r JOIN submissions s ON s.id = r.submission_id
          WHERE r.id = $1",
     )
     .bind(id)
@@ -21,7 +21,7 @@ pub(super) async fn copy(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     };
     let Some(group) = group else { return Ok(()) };
     let peers: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.submissions WHERE assignment_id = $1 AND group_id = $2
+        "SELECT id FROM submissions WHERE assignment_id = $1 AND group_id = $2
            AND id <> $3 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(assignment)
@@ -38,7 +38,7 @@ pub(super) async fn copy(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         // dup clears created_at and submission_time. The validation callback
         // reads the peer's submitted_at even for a report with an attachment.
         let copy: i64 = sqlx::query_scalar(
-            "INSERT INTO public.originality_reports
+            "INSERT INTO originality_reports
                 (submission_id, attachment_id, originality_score, originality_report_attachment_id,
                  originality_report_url, originality_report_lti_url, workflow_state, link_id,
                  error_message, root_account_id, created_at, updated_at, submission_time)
@@ -46,16 +46,16 @@ pub(super) async fn copy(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
                     r.originality_report_url, r.originality_report_lti_url, r.workflow_state, r.link_id,
                     r.error_message, r.root_account_id, $3, r.updated_at,
                     CASE WHEN s.submission_type IS NOT NULL THEN COALESCE(s.submitted_at, s.updated_at) END
-             FROM public.originality_reports r CROSS JOIN public.submissions s
+             FROM originality_reports r CROSS JOIN submissions s
              WHERE r.id = $1 AND s.id = $2 RETURNING id",
         ).bind(id).bind(peer).bind(env.now()).fetch_one(&mut *tx).await?;
         sqlx::query(
-            "INSERT INTO public.lti_links
+            "INSERT INTO lti_links
               (resource_link_id, vendor_code, product_code, resource_type_code, linkable_id,
                linkable_type, custom_parameters, resource_url, created_at, updated_at)
              SELECT $2, vendor_code, product_code, resource_type_code, $3, linkable_type,
                     custom_parameters, resource_url, $4, $4
-             FROM public.lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = $1
+             FROM lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = $1
              LIMIT 1",
         )
         .bind(id)
@@ -94,7 +94,7 @@ async fn missing(env: &Env<'_>, call: &Call, user: i64) -> Result<(), JobError> 
                 .transpose()
         };
         let replaced: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM public.originality_reports WHERE updated_at > $1
+            "SELECT EXISTS (SELECT FROM originality_reports WHERE updated_at > $1
                AND submission_id = $2 AND attachment_id IS NOT DISTINCT FROM $3)",
         )
         .bind(since)

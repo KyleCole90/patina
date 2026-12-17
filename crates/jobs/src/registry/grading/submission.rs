@@ -18,8 +18,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             ],
         ) if class == "Course" && asset == "Assignment" => {
             let found: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM public.courses WHERE id = $1)
-                AND EXISTS(SELECT FROM public.assignments WHERE id = $2)",
+                "SELECT EXISTS(SELECT FROM courses WHERE id = $1)
+                AND EXISTS(SELECT FROM assignments WHERE id = $2)",
             )
             .bind(id)
             .bind(assignment)
@@ -29,7 +29,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 return Err(JobError::not_found("Course or Assignment"));
             }
             sqlx::query(
-                "DELETE FROM public.ignores WHERE asset_type = 'Assignment' AND asset_id = $1
+                "DELETE FROM ignores WHERE asset_type = 'Assignment' AND asset_id = $1
                         AND purpose = 'grading' AND permanent = FALSE",
             )
             .bind(assignment)
@@ -84,7 +84,7 @@ pub(super) async fn save_count(env: &Env<'_>, id: i64, zero: bool) -> Result<boo
     };
     let changed = sub.body_word_count != Some(count) || was_missing || attempt != sub.attempt;
     if changed {
-        sqlx::query("UPDATE public.submissions SET body_word_count = $2, updated_at = $3, attempt = $4,
+        sqlx::query("UPDATE submissions SET body_word_count = $2, updated_at = $3, attempt = $4,
                      submitted_at = CASE WHEN $5 THEN updated_at ELSE submitted_at END WHERE id = $1")
             .bind(id).bind(count).bind(now).bind(attempt).bind(was_missing).execute(env.pool).await?;
     }

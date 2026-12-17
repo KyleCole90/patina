@@ -173,7 +173,7 @@ where
         .unwrap_or_else(|| "archive.zip".into());
     let id = save(env, store, cm, None, &name, &response.body, None).await?;
     cm.attachment_id = Some(id);
-    sqlx::query("UPDATE public.content_migrations SET attachment_id=$2,updated_at=$3 WHERE id=$1")
+    sqlx::query("UPDATE content_migrations SET attachment_id=$2,updated_at=$3 WHERE id=$1")
         .bind(cm.id)
         .bind(id)
         .bind(env.now())
@@ -195,7 +195,7 @@ async fn find_existing_for_md5(
         return Ok(None);
     };
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.attachments
+        "SELECT id FROM attachments
          WHERE md5 = $1 AND namespace = $2 AND root_attachment_id IS NULL
            AND content_type = $3 AND instfs_uuid IS NULL
            AND filename IS NOT NULL AND workflow_state <> 'pending_upload'
@@ -240,7 +240,7 @@ async fn save(
     let md5 = fs::md5_hex(bytes);
     let (ct, cid, state, workflow) = if let Some(fid) = folder {
         let ct = cm.context_type.as_deref().unwrap_or_default();
-        let candidates: Vec<(i64,Option<String>)> = sqlx::query_as("SELECT id,md5 FROM public.attachments
+        let candidates: Vec<(i64,Option<String>)> = sqlx::query_as("SELECT id,md5 FROM attachments
             WHERE context_type=$1 AND context_id=$2 AND folder_id=$3 AND display_name=$4 AND file_state<>'deleted' ORDER BY id")
             .bind(ct).bind(cm.context_id).bind(fid).bind(name).fetch_all(env.pool).await?;
         if !candidates.is_empty() {
@@ -249,7 +249,7 @@ async fn save(
                 .iter()
                 .find(|(_, hash)| hash.as_ref().is_some_and(|s| s == &md5 || s == &sha))
             {
-                sqlx::query("UPDATE public.attachments SET position=$2 WHERE id=$1")
+                sqlx::query("UPDATE attachments SET position=$2 WHERE id=$1")
                     .bind(id)
                     .bind(position)
                     .execute(env.pool)
@@ -286,20 +286,20 @@ async fn save(
     )
     .await?;
     if let Some(root_id) = find_existing_for_md5(env, store, &row).await? {
-        sqlx::query("UPDATE public.attachments SET root_attachment_id=$2 WHERE id=$1")
+        sqlx::query("UPDATE attachments SET root_attachment_id=$2 WHERE id=$1")
             .bind(row.id)
             .bind(root_id)
             .execute(env.pool)
             .await?;
     } else if let Err(error) = store.write_attachment(&row, bytes, env.now()).await {
-        sqlx::query("DELETE FROM public.attachments WHERE id=$1")
+        sqlx::query("DELETE FROM attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)
             .await?;
         return Err(file_error(error));
     }
     if ct == "Course" {
-        sqlx::query("UPDATE public.attachments a SET need_notify=true FROM public.courses c,public.folders f
+        sqlx::query("UPDATE attachments a SET need_notify=true FROM courses c,public.folders f
            WHERE a.id=$1 AND c.id=a.context_id AND f.id=a.folder_id AND c.workflow_state='available' AND f.workflow_state='visible'")
            .bind(row.id).execute(env.pool).await?;
     }
@@ -418,7 +418,7 @@ where
         .ok_or_else(|| JobError::not_found("Folder"))?;
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(file_error)?;
     let base: Option<i32> = sqlx::query_scalar(
-        "SELECT position FROM public.attachments WHERE context_type=$1 AND context_id=$2
+        "SELECT position FROM attachments WHERE context_type=$1 AND context_id=$2
         AND file_state='available' AND position IS NOT NULL ORDER BY id DESC LIMIT 1",
     )
     .bind(&ct)
@@ -456,12 +456,12 @@ where
             percent
         };
         if scaled - cm.progress.unwrap_or_default() >= 1. {
-            sqlx::query("UPDATE public.content_migrations SET progress=$2 WHERE id=$1")
+            sqlx::query("UPDATE content_migrations SET progress=$2 WHERE id=$1")
                 .bind(cm.id)
                 .bind(scaled)
                 .execute(env.pool)
                 .await?;
-            sqlx::query("UPDATE public.progresses SET completion=$2, updated_at=$3 WHERE id=$1")
+            sqlx::query("UPDATE progresses SET completion=$2, updated_at=$3 WHERE id=$1")
                 .bind(pid)
                 .bind(scaled)
                 .bind(env.now())
@@ -518,7 +518,7 @@ async fn migration_error(
         env.now(),
     )
     .await?;
-    sqlx::query("INSERT INTO public.migration_issues (content_migration_id, issue_type, description, workflow_state, error_report_id, created_at, updated_at)
+    sqlx::query("INSERT INTO migration_issues (content_migration_id, issue_type, description, workflow_state, error_report_id, created_at, updated_at)
             VALUES ($1,'error','There was an unexpected error, please contact support.','active',$2,$3,$3)")
             .bind(id).bind(report).bind(env.now()).execute(env.pool).await?;
     Ok(())

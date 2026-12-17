@@ -217,13 +217,13 @@ async fn set_cm_progress(
     pct: f64,
     now: NaiveDateTime,
 ) -> Result<(), JobError> {
-    sqlx::query("UPDATE public.content_migrations SET progress=$2, updated_at=$3 WHERE id=$1")
+    sqlx::query("UPDATE content_migrations SET progress=$2, updated_at=$3 WHERE id=$1")
         .bind(cm_id)
         .bind(pct)
         .bind(now)
         .execute(pool)
         .await?;
-    sqlx::query("UPDATE public.progresses SET completion=$2, updated_at=$3 WHERE id=$1")
+    sqlx::query("UPDATE progresses SET completion=$2, updated_at=$3 WHERE id=$1")
         .bind(pid)
         .bind(pct)
         .bind(now)
@@ -241,7 +241,7 @@ async fn add_migration_issue(
     now: NaiveDateTime,
 ) -> Result<(), JobError> {
     sqlx::query(
-        "INSERT INTO public.migration_issues
+        "INSERT INTO migration_issues
          (content_migration_id, description, workflow_state, issue_type, error_message, created_at, updated_at)
          VALUES ($1, $2, 'active', $3, $4, $5, $5)",
     )
@@ -374,7 +374,7 @@ async fn load_cm_archive_bytes(
         )
         .await?;
         cm.attachment_id = Some(att_id);
-        sqlx::query("UPDATE public.content_migrations SET attachment_id=$2, updated_at=$3 WHERE id=$1")
+        sqlx::query("UPDATE content_migrations SET attachment_id=$2, updated_at=$3 WHERE id=$1")
             .bind(cm.id)
             .bind(att_id)
             .bind(env.now())
@@ -396,7 +396,7 @@ pub async fn perform_cc_worker(env: &Env<'_>, migration_id: i64, job_id: i64) ->
         .ok_or_else(|| JobError::not_found("ContentMigration"))?;
     let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
     let captured = capture_cm_job_id(cm.migration_settings.as_deref(), job_id);
-    sqlx::query("UPDATE public.content_migrations SET migration_settings=$2, updated_at=$3 WHERE id=$1")
+    sqlx::query("UPDATE content_migrations SET migration_settings=$2, updated_at=$3 WHERE id=$1")
         .bind(cm.id)
         .bind(&captured)
         .bind(now)
@@ -436,13 +436,13 @@ async fn discussion_checkpoints_enabled(env: &Env<'_>, cm: &Migration) -> Result
     let account_id: Option<i64> = match cm.context_type.as_deref() {
         Some("Account") => Some(cm.context_id),
         Some("Course") => {
-            sqlx::query_scalar("SELECT account_id FROM public.courses WHERE id=$1")
+            sqlx::query_scalar("SELECT account_id FROM courses WHERE id=$1")
                 .bind(cm.context_id)
                 .fetch_optional(env.pool)
                 .await?
         }
         Some("Group") => {
-            sqlx::query_scalar("SELECT account_id FROM public.groups WHERE id=$1")
+            sqlx::query_scalar("SELECT account_id FROM groups WHERE id=$1")
                 .bind(cm.context_id)
                 .fetch_optional(env.pool)
                 .await?
@@ -610,7 +610,7 @@ async fn run_cc_worker_inner(
     let updated_settings = update_yaml_settings(cm.migration_settings.as_deref(), &updates);
 
     sqlx::query(
-        "UPDATE public.content_migrations
+        "UPDATE content_migrations
          SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
              workflow_state='exported', progress=100, updated_at=$5
          WHERE id=$1",
@@ -703,7 +703,7 @@ pub async fn perform_qti_worker_enabled(
         }
         let updated_settings = update_yaml_settings(cm.migration_settings.as_deref(), &updates);
         sqlx::query(
-            "UPDATE public.content_migrations
+            "UPDATE content_migrations
              SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
                  progress=100, updated_at=$5
              WHERE id=$1",
@@ -752,7 +752,7 @@ pub async fn perform_course_copy_worker(
     let pid = ensure_cm_progress(env.pool, &cm, now).await?;
     let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Start, now).await;
     sqlx::query(
-        "UPDATE public.content_migrations
+        "UPDATE content_migrations
          SET workflow_state='pre_processing', migration_settings=$2, started_at=COALESCE(started_at, $3), updated_at=$3
          WHERE id=$1",
     )
@@ -800,7 +800,7 @@ pub async fn perform_course_copy_worker(
         };
 
         let (ce_state, ce_att_id): (String, Option<i64>) = sqlx::query_as(
-            "SELECT workflow_state, attachment_id FROM public.content_exports WHERE id=$1",
+            "SELECT workflow_state, attachment_id FROM content_exports WHERE id=$1",
         )
         .bind(ce_id)
         .fetch_one(env.pool)
@@ -812,7 +812,7 @@ pub async fn perform_course_copy_worker(
                 &[("last_error", R::Str("ContentExport failed to export course.".into()))],
             );
             sqlx::query(
-                "UPDATE public.content_migrations SET workflow_state='failed', migration_settings=$2, updated_at=$3 WHERE id=$1",
+                "UPDATE content_migrations SET workflow_state='failed', migration_settings=$2, updated_at=$3 WHERE id=$1",
             )
             .bind(cm.id)
             .bind(&err_settings)
@@ -832,7 +832,7 @@ pub async fn perform_course_copy_worker(
                 ],
             );
             sqlx::query(
-                "UPDATE public.content_migrations
+                "UPDATE content_migrations
                  SET attachment_id=$2, exported_attachment_id=$2, workflow_state='exported',
                      migration_settings=$3, updated_at=$4
                  WHERE id=$1",
@@ -855,7 +855,7 @@ pub async fn perform_course_copy_worker(
                 )],
             );
             sqlx::query(
-                "UPDATE public.content_migrations
+                "UPDATE content_migrations
                  SET attachment_id=$2, migration_settings=$3, updated_at=$4
                  WHERE id=$1",
             )
@@ -869,13 +869,13 @@ pub async fn perform_course_copy_worker(
         }
 
         let current_state: String =
-            sqlx::query_scalar("SELECT workflow_state FROM public.content_migrations WHERE id=$1")
+            sqlx::query_scalar("SELECT workflow_state FROM content_migrations WHERE id=$1")
                 .bind(cm.id)
                 .fetch_one(env.pool)
                 .await?;
         if current_state == "exported" {
             sqlx::query(
-                "UPDATE public.content_migrations SET workflow_state='pre_processed', updated_at=$2 WHERE id=$1",
+                "UPDATE content_migrations SET workflow_state='pre_processed', updated_at=$2 WHERE id=$1",
             )
             .bind(cm.id)
             .bind(now)
@@ -900,7 +900,7 @@ pub async fn perform_course_copy_worker(
             perform_import_content(env, cm.id, job_id).await?;
 
             sqlx::query(
-                "UPDATE public.content_migrations
+                "UPDATE content_migrations
                  SET workflow_state='imported', progress=100, finished_at=$2, updated_at=$2
                  WHERE id=$1",
             )
@@ -927,8 +927,8 @@ async fn find_suitable_template_export(
 ) -> Result<Option<i64>, JobError> {
     let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT ce.id, ce.settings
-         FROM public.content_exports ce
-         JOIN public.courses c ON c.id = ce.context_id
+         FROM content_exports ce
+         JOIN courses c ON c.id = ce.context_id
          WHERE ce.context_type='Course' AND ce.context_id=$1
            AND ce.export_type='course_template_copy'
            AND ce.workflow_state='exported_for_course_copy'
@@ -972,7 +972,7 @@ async fn create_and_run_course_copy_export(
     }
     let ce_settings_yaml = encode_ruby(&R::Hash(ce_settings_entries));
     let ce_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.content_exports
+        "INSERT INTO content_exports
          (context_type, context_id, user_id, content_migration_id, export_type,
           settings, workflow_state, global_identifiers, created_at, updated_at)
          VALUES ('Course', $1, $2, $3, $4, $5, 'created', true, $6, $6)
@@ -991,7 +991,7 @@ async fn create_and_run_course_copy_export(
     let mut referenced_keys = Vec::new();
     for att_id in exp_out.referenced_file_ids {
         if let Ok(Some(mid)) = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT migration_id FROM public.attachments WHERE id=$1",
+            "SELECT migration_id FROM attachments WHERE id=$1",
         )
         .bind(att_id)
         .fetch_optional(env.pool)
@@ -1032,7 +1032,7 @@ async fn copy_course_attachments(
 
     // Map source folder_id -> full_name
     let src_folders: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, full_name, workflow_state FROM public.folders
+        "SELECT id, full_name, workflow_state FROM folders
          WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
     )
     .bind(source_course_id)
@@ -1044,7 +1044,7 @@ async fn copy_course_attachments(
         .collect();
 
     let src_atts: Vec<files::AttachmentRow> = sqlx::query_as(
-        "SELECT * FROM public.attachments
+        "SELECT * FROM attachments
          WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted'
          ORDER BY id",
     )
@@ -1083,7 +1083,7 @@ async fn copy_course_attachments(
         // Clone attachment referencing root_attachment_id (fast dedup, same as Rails `att.clone_for_context`)
         let root_att_id = att.root_attachment_id.unwrap_or(att.id);
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.attachments
+            "SELECT id FROM attachments
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND file_state<>'deleted'
              LIMIT 1",
         )
@@ -1093,7 +1093,7 @@ async fn copy_course_attachments(
         .await?;
         if let Some(eid) = existing {
             sqlx::query(
-                "UPDATE public.attachments
+                "UPDATE attachments
                  SET folder_id=$2, display_name=$3, locked=$4, lock_at=$5, unlock_at=$6, updated_at=$7
                  WHERE id=$1",
             )
@@ -1133,7 +1133,7 @@ async fn copy_course_attachments(
             )
             .await?;
             sqlx::query(
-                "UPDATE public.attachments
+                "UPDATE attachments
                  SET root_attachment_id=$2, migration_id=$3, lock_at=$4, unlock_at=$5, updated_at=$6
                  WHERE id=$1",
             )
@@ -1183,7 +1183,7 @@ pub async fn perform_import_content(
 
     let captured = capture_cm_job_id(cm.migration_settings.as_deref(), job_id);
     sqlx::query(
-        "UPDATE public.content_migrations
+        "UPDATE content_migrations
          SET workflow_state='importing', migration_settings=$2, started_at=COALESCE(started_at, $3), updated_at=$3
          WHERE id=$1",
     )
@@ -1279,7 +1279,7 @@ async fn run_import_content_inner(
         }
         if let Some(src_ce_id) = settings.get("master_course_export_id").and_then(V::as_i64) {
             if let Ok(Some(src_course_id)) = sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT context_id FROM public.content_exports WHERE id=$1 AND context_type='Course'",
+                "SELECT context_id FROM content_exports WHERE id=$1 AND context_type='Course'",
             )
             .bind(src_ce_id)
             .fetch_one(env.pool)
@@ -1365,7 +1365,7 @@ async fn run_import_content_inner(
     );
 
     sqlx::query(
-        "UPDATE public.content_migrations
+        "UPDATE content_migrations
          SET workflow_state='imported', progress=100, migration_settings=$2,
              finished_at=COALESCE(finished_at, $3), updated_at=$3
          WHERE id=$1",
@@ -1388,7 +1388,7 @@ async fn run_import_content_inner(
     if for_master_course {
         if is_truthy(settings.get("publish_after_completion")) {
             sqlx::query(
-                "UPDATE public.courses SET workflow_state='available', updated_at=$2
+                "UPDATE courses SET workflow_state='available', updated_at=$2
                  WHERE id=$1 AND workflow_state='unpublished'",
             )
             .bind(cm.context_id)
@@ -1402,7 +1402,7 @@ async fn run_import_content_inner(
     }
 
     if context_type == "Course" {
-        sqlx::query("UPDATE public.courses SET updated_at=$2 WHERE id=$1")
+        sqlx::query("UPDATE courses SET updated_at=$2 WHERE id=$1")
             .bind(cm.context_id)
             .bind(now)
             .execute(env.pool)
@@ -1425,7 +1425,7 @@ async fn migrate_quizzes_to_lti(
     for qid in quiz_ids {
         let row = sqlx::query(
             "SELECT id, title, quiz_type, assignment_id, assignment_group_id, due_at
-             FROM public.quizzes WHERE id=$1 AND workflow_state<>'deleted'",
+             FROM quizzes WHERE id=$1 AND workflow_state<>'deleted'",
         )
         .bind(qid)
         .fetch_optional(pool)
@@ -1442,7 +1442,7 @@ async fn migrate_quizzes_to_lti(
             let omit = qtype == "practice_quiz";
             let pts: Option<f64> = if omit { Some(0.0) } else { None };
             sqlx::query_scalar(
-                "INSERT INTO public.assignments
+                "INSERT INTO assignments
                    (context_id, context_type, root_account_id, title, assignment_group_id,
                     due_at, points_possible, omit_from_final_grade, workflow_state,
                     submission_types, created_at, updated_at)
@@ -1464,7 +1464,7 @@ async fn migrate_quizzes_to_lti(
         };
 
         sqlx::query(
-            "UPDATE public.assignments
+            "UPDATE assignments
              SET workflow_state='importing', submission_types='external_tool',
                  updated_at=$2
              WHERE id=$1",
@@ -1475,7 +1475,7 @@ async fn migrate_quizzes_to_lti(
         .await?;
 
         sqlx::query(
-            "UPDATE public.content_tags
+            "UPDATE content_tags
              SET content_type='Assignment', content_id=$2, updated_at=$3
              WHERE content_type='Quizzes::Quiz' AND content_id=$1 AND workflow_state<>'deleted'",
         )
@@ -1486,7 +1486,7 @@ async fn migrate_quizzes_to_lti(
         .await?;
 
         sqlx::query(
-            "UPDATE public.quizzes
+            "UPDATE quizzes
              SET workflow_state='deleted', assignment_id=NULL, updated_at=$2
              WHERE id=$1",
         )
@@ -1689,7 +1689,7 @@ async fn import_course_content(
     } else {
         // Preload existing course attachments into state.attachments for link resolution
         let existing_atts: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, migration_id FROM public.attachments
+            "SELECT id, migration_id FROM attachments
              WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted'",
         )
         .bind(course_id)
@@ -1775,7 +1775,7 @@ async fn import_course_content(
             .and_then(|c| c.get("syllabus_body"))
             .and_then(V::as_str)
         {
-            sqlx::query("UPDATE public.courses SET syllabus_body=$2, updated_at=$3 WHERE id=$1")
+            sqlx::query("UPDATE courses SET syllabus_body=$2, updated_at=$3 WHERE id=$1")
                 .bind(course_id)
                 .bind(syl)
                 .bind(now)
@@ -1817,19 +1817,19 @@ async fn ensure_course_wiki(
     now: NaiveDateTime,
 ) -> Result<i64, JobError> {
     let existing: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT wiki_id FROM public.courses WHERE id=$1")
+        sqlx::query_scalar("SELECT wiki_id FROM courses WHERE id=$1")
             .bind(course_id)
             .fetch_optional(pool)
             .await?;
     if let Some(Some(wid)) = existing {
         return Ok(wid);
     }
-    let title: String = sqlx::query_scalar("SELECT COALESCE(name, 'Course') FROM public.courses WHERE id=$1")
+    let title: String = sqlx::query_scalar("SELECT COALESCE(name, 'Course') FROM courses WHERE id=$1")
         .bind(course_id)
         .fetch_one(pool)
         .await?;
     let wid: i64 = sqlx::query_scalar(
-        "INSERT INTO public.wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
+        "INSERT INTO wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
          VALUES ($1, true, $2, $3, $3) RETURNING id",
     )
     .bind(&title)
@@ -1837,7 +1837,7 @@ async fn ensure_course_wiki(
     .bind(now)
     .fetch_one(pool)
     .await?;
-    sqlx::query("UPDATE public.courses SET wiki_id=$2, updated_at=$3 WHERE id=$1")
+    sqlx::query("UPDATE courses SET wiki_id=$2, updated_at=$3 WHERE id=$1")
         .bind(course_id)
         .bind(wid)
         .bind(now)
@@ -1853,7 +1853,7 @@ async fn ensure_course_root_folder(
     now: NaiveDateTime,
 ) -> Result<i64, JobError> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders
+        "SELECT id FROM folders
          WHERE context_type='Course' AND context_id=$1 AND parent_folder_id IS NULL AND workflow_state<>'deleted'
          ORDER BY id LIMIT 1",
     )
@@ -1864,7 +1864,7 @@ async fn ensure_course_root_folder(
         return Ok(id);
     }
     Ok(sqlx::query_scalar(
-        "INSERT INTO public.folders
+        "INSERT INTO folders
          (name, full_name, context_type, context_id, root_account_id, workflow_state, position, created_at, updated_at)
          VALUES ('course files', 'course files', 'Course', $1, $2, 'visible', 1, $3, $3)
          RETURNING id",
@@ -1889,7 +1889,7 @@ async fn ensure_course_folder_path(
     for segment in rel_dir.split('/').filter(|s| !s.is_empty()) {
         full_name = format!("{full_name}/{segment}");
         if let Some(fid) = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM public.folders
+            "SELECT id FROM folders
              WHERE context_type='Course' AND context_id=$1 AND parent_folder_id=$2 AND name=$3 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -1902,7 +1902,7 @@ async fn ensure_course_folder_path(
             parent_id = fid;
         } else {
             parent_id = sqlx::query_scalar(
-                "INSERT INTO public.folders
+                "INSERT INTO folders
                  (name, full_name, context_type, context_id, parent_folder_id, root_account_id,
                   workflow_state, position, created_at, updated_at)
                  VALUES ($1, $2, 'Course', $3, $4, $5, 'visible', 1, $6, $6)
@@ -2027,7 +2027,7 @@ async fn import_files(
             .unwrap_or("uncategorized");
 
         let existing: Option<i64> = match sqlx::query_scalar(
-            "SELECT id FROM public.attachments
+            "SELECT id FROM attachments
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND file_state<>'deleted'
              LIMIT 1",
         )
@@ -2040,7 +2040,7 @@ async fn import_files(
             None => {
                 // Match Rails `Attachment.find_from_path(hash[:path_name], context)`
                 sqlx::query_scalar(
-                    "SELECT id FROM public.attachments
+                    "SELECT id FROM attachments
                      WHERE context_type='Course' AND context_id=$1 AND folder_id=$2
                        AND display_name=$3 AND file_state<>'deleted'
                      LIMIT 1",
@@ -2056,7 +2056,7 @@ async fn import_files(
         let att_id = if let Some(eid) = existing {
             let md5 = fs::md5_hex(bytes);
             sqlx::query(
-                "UPDATE public.attachments
+                "UPDATE attachments
                  SET folder_id=$2, display_name=$3, locked=$4, file_state=$5,
                      lock_at=$6, unlock_at=$7, category=$8, size=$9, md5=$10,
                      migration_id=$11, updated_at=$12
@@ -2112,7 +2112,7 @@ async fn import_files(
             )
             .await?;
             sqlx::query(
-                "UPDATE public.attachments SET migration_id=$2, lock_at=$3, unlock_at=$4 WHERE id=$1",
+                "UPDATE attachments SET migration_id=$2, lock_at=$3, unlock_at=$4 WHERE id=$1",
             )
             .bind(row.id)
             .bind(mig_id)
@@ -2140,7 +2140,7 @@ async fn import_files(
     {
         let full = format!("course files/{}", path.trim_start_matches('/'));
         sqlx::query(
-            "UPDATE public.folders SET workflow_state='hidden', updated_at=$3
+            "UPDATE folders SET workflow_state='hidden', updated_at=$3
              WHERE context_type='Course' AND context_id=$1 AND full_name=$2",
         )
         .bind(state.context_id)
@@ -2158,7 +2158,7 @@ async fn import_files(
     {
         let full = format!("course files/{}", path.trim_start_matches('/'));
         sqlx::query(
-            "UPDATE public.folders SET locked=true, updated_at=$3
+            "UPDATE folders SET locked=true, updated_at=$3
              WHERE context_type='Course' AND context_id=$1 AND full_name=$2",
         )
         .bind(state.context_id)
@@ -2193,7 +2193,7 @@ async fn import_assessment_questions(
             .and_then(V::as_str)
             .unwrap_or("Unfiled Questions");
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.assessment_question_banks
+            "SELECT id FROM assessment_question_banks
              WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -2204,7 +2204,7 @@ async fn import_assessment_questions(
         .await?;
         let bid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.assessment_question_banks SET title=$2, updated_at=$3 WHERE id=$1",
+                "UPDATE assessment_question_banks SET title=$2, updated_at=$3 WHERE id=$1",
             )
             .bind(id)
             .bind(title)
@@ -2214,7 +2214,7 @@ async fn import_assessment_questions(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.assessment_question_banks
+                "INSERT INTO assessment_question_banks
                  (context_type, context_id, title, workflow_state, migration_id, root_account_id, created_at, updated_at)
                  VALUES ($1, $2, $3, 'active', $4, $5, $6, $6) RETURNING id",
             )
@@ -2254,7 +2254,7 @@ async fn import_assessment_questions(
                     .and_then(V::as_str)
                     .unwrap_or("Unfiled Questions");
                 let id: i64 = sqlx::query_scalar(
-                    "INSERT INTO public.assessment_question_banks
+                    "INSERT INTO assessment_question_banks
                      (context_type, context_id, title, workflow_state, migration_id, root_account_id, created_at, updated_at)
                      VALUES ($1, $2, $3, 'active', $4, $5, $6, $6) RETURNING id",
                 )
@@ -2272,7 +2272,7 @@ async fn import_assessment_questions(
         } else {
             if default_bank_id.is_none() {
                 let id: i64 = sqlx::query_scalar(
-                    "INSERT INTO public.assessment_question_banks
+                    "INSERT INTO assessment_question_banks
                      (context_type, context_id, title, workflow_state, root_account_id, created_at, updated_at)
                      VALUES ($1, $2, 'Unfiled Questions', 'active', $3, $4, $4) RETURNING id",
                 )
@@ -2310,7 +2310,7 @@ async fn import_assessment_questions(
         }
         let qdata_yaml = encode_ruby(&json_to_ruby(&q_clean));
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.assessment_questions
+            "SELECT id FROM assessment_questions
              WHERE assessment_question_bank_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -2320,7 +2320,7 @@ async fn import_assessment_questions(
         .await?;
         let qid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.assessment_questions
+                "UPDATE assessment_questions
                  SET name=$2, question_data=$3, assessment_question_bank_id=$4, updated_at=$5
                  WHERE id=$1",
             )
@@ -2334,7 +2334,7 @@ async fn import_assessment_questions(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.assessment_questions
+                "INSERT INTO assessment_questions
                  (name, question_data, context_type, context_id, workflow_state,
                   assessment_question_bank_id, migration_id, position, root_account_id, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $9) RETURNING id",
@@ -2416,7 +2416,7 @@ async fn ensure_global_root_outcome_group(
     now: NaiveDateTime,
 ) -> Result<i64, JobError> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.learning_outcome_groups
+        "SELECT id FROM learning_outcome_groups
          WHERE context_id IS NULL AND learning_outcome_group_id IS NULL AND workflow_state = 'active'
          LIMIT 1",
     )
@@ -2426,7 +2426,7 @@ async fn ensure_global_root_outcome_group(
         return Ok(id);
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.learning_outcome_groups
+        "INSERT INTO learning_outcome_groups
          (context_type, context_id, title, workflow_state, root_account_id, created_at, updated_at)
          VALUES (NULL, NULL, 'ROOT', 'active', 0, $1, $1) RETURNING id",
     )
@@ -2434,7 +2434,7 @@ async fn ensure_global_root_outcome_group(
     .fetch_one(pool)
     .await?;
     sqlx::query(
-        "UPDATE public.learning_outcome_groups SET root_learning_outcome_group_id=$1 WHERE id=$1",
+        "UPDATE learning_outcome_groups SET root_learning_outcome_group_id=$1 WHERE id=$1",
     )
     .bind(id)
     .execute(pool)
@@ -2444,7 +2444,7 @@ async fn ensure_global_root_outcome_group(
 
 async fn ensure_root_outcome_group(pool: &PgPool, state: &ImportState) -> Result<i64, JobError> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.learning_outcome_groups
+        "SELECT id FROM learning_outcome_groups
          WHERE context_type=$1 AND context_id=$2 AND learning_outcome_group_id IS NULL AND workflow_state<>'deleted'
          LIMIT 1",
     )
@@ -2456,7 +2456,7 @@ async fn ensure_root_outcome_group(pool: &PgPool, state: &ImportState) -> Result
         return Ok(id);
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.learning_outcome_groups
+        "INSERT INTO learning_outcome_groups
          (context_type, context_id, title, workflow_state, root_account_id, created_at, updated_at)
          VALUES ($1, $2, 'Root Outcome Group', 'active', $3, $4, $4) RETURNING id",
     )
@@ -2467,7 +2467,7 @@ async fn ensure_root_outcome_group(pool: &PgPool, state: &ImportState) -> Result
     .fetch_one(pool)
     .await?;
     sqlx::query(
-        "UPDATE public.learning_outcome_groups SET root_learning_outcome_group_id=$1 WHERE id=$1",
+        "UPDATE learning_outcome_groups SET root_learning_outcome_group_id=$1 WHERE id=$1",
     )
     .bind(id)
     .execute(pool)
@@ -2519,7 +2519,7 @@ fn import_outcome_node<'a>(
             let mut found = None;
             if !mig_id.is_empty() {
                 found = sqlx::query_scalar(
-                    "SELECT id FROM public.learning_outcome_groups
+                    "SELECT id FROM learning_outcome_groups
                      WHERE context_id IS NULL AND migration_id=$1
                      LIMIT 1",
                 )
@@ -2530,7 +2530,7 @@ fn import_outcome_node<'a>(
             if found.is_none() {
                 if let Some(vg) = vendor_guid.filter(|s| !s.is_empty()) {
                     found = sqlx::query_scalar(
-                        "SELECT id FROM public.learning_outcome_groups
+                        "SELECT id FROM learning_outcome_groups
                          WHERE context_id IS NULL AND vendor_guid=$1
                          LIMIT 1",
                     )
@@ -2542,7 +2542,7 @@ fn import_outcome_node<'a>(
             found
         } else {
             sqlx::query_scalar(
-                "SELECT id FROM public.learning_outcome_groups
+                "SELECT id FROM learning_outcome_groups
                  WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
                  LIMIT 1",
             )
@@ -2554,7 +2554,7 @@ fn import_outcome_node<'a>(
         };
         let gid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.learning_outcome_groups
+                "UPDATE learning_outcome_groups
                  SET title=$2, description=$3, vendor_guid=$4, low_grade=$5, high_grade=$6,
                      learning_outcome_group_id=$7, root_learning_outcome_group_id=$8,
                      workflow_state='active', updated_at=$9
@@ -2574,7 +2574,7 @@ fn import_outcome_node<'a>(
             id
         } else if is_global {
             sqlx::query_scalar(
-                "INSERT INTO public.learning_outcome_groups
+                "INSERT INTO learning_outcome_groups
                  (context_type, context_id, title, description, learning_outcome_group_id,
                   root_learning_outcome_group_id, workflow_state, migration_id, vendor_guid,
                   low_grade, high_grade, root_account_id, created_at, updated_at)
@@ -2593,7 +2593,7 @@ fn import_outcome_node<'a>(
             .await?
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.learning_outcome_groups
+                "INSERT INTO learning_outcome_groups
                  (context_type, context_id, title, description, learning_outcome_group_id,
                   root_learning_outcome_group_id, workflow_state, migration_id, vendor_guid,
                   low_grade, high_grade, root_account_id, created_at, updated_at)
@@ -2657,7 +2657,7 @@ fn import_outcome_node<'a>(
             let mut found = None;
             if !mig_id.is_empty() {
                 found = sqlx::query_scalar(
-                    "SELECT id FROM public.learning_outcomes
+                    "SELECT id FROM learning_outcomes
                      WHERE context_id IS NULL AND migration_id=$1
                      LIMIT 1",
                 )
@@ -2668,7 +2668,7 @@ fn import_outcome_node<'a>(
             if found.is_none() {
                 if let Some(vg) = vendor_guid.filter(|s| !s.is_empty()) {
                     found = sqlx::query_scalar(
-                        "SELECT id FROM public.learning_outcomes
+                        "SELECT id FROM learning_outcomes
                          WHERE context_id IS NULL AND vendor_guid=$1
                          LIMIT 1",
                     )
@@ -2680,7 +2680,7 @@ fn import_outcome_node<'a>(
             found
         } else {
             sqlx::query_scalar(
-                "SELECT id FROM public.learning_outcomes
+                "SELECT id FROM learning_outcomes
                  WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
                  LIMIT 1",
             )
@@ -2692,7 +2692,7 @@ fn import_outcome_node<'a>(
         };
         let oid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.learning_outcomes
+                "UPDATE learning_outcomes
                  SET short_description=$2, description=$3, data=$4, calculation_method=$5,
                      calculation_int=$6, display_name=$7, vendor_guid=$8, low_grade=$9, high_grade=$10,
                      workflow_state='active', updated_at=$11
@@ -2714,7 +2714,7 @@ fn import_outcome_node<'a>(
             id
         } else if is_global {
             sqlx::query_scalar(
-                "INSERT INTO public.learning_outcomes
+                "INSERT INTO learning_outcomes
                  (context_type, context_id, context_code, short_description, description, data,
                   workflow_state, migration_id, vendor_guid, low_grade, high_grade, display_name,
                   calculation_method, calculation_int, root_account_ids, created_at, updated_at)
@@ -2741,7 +2741,7 @@ fn import_outcome_node<'a>(
                 state.context_id
             );
             sqlx::query_scalar(
-                "INSERT INTO public.learning_outcomes
+                "INSERT INTO learning_outcomes
                  (context_type, context_id, context_code, short_description, description, data,
                   workflow_state, migration_id, vendor_guid, low_grade, high_grade, display_name,
                   calculation_method, calculation_int, root_account_ids, created_at, updated_at)
@@ -2787,7 +2787,7 @@ fn import_outcome_node<'a>(
             )
         };
         let tag_exists: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.content_tags
+            "SELECT id FROM content_tags
              WHERE context_type=$1 AND context_id=$2 AND content_type='LearningOutcome'
                AND content_id=$3 AND associated_asset_type='LearningOutcomeGroup' AND associated_asset_id=$4
                AND workflow_state<>'deleted'
@@ -2803,7 +2803,7 @@ fn import_outcome_node<'a>(
             tid
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.content_tags
+                "INSERT INTO content_tags
                  (content_type, content_id, context_type, context_id, context_code, title,
                   tag_type, workflow_state, associated_asset_type, associated_asset_id,
                   learning_outcome_id, migration_id, root_account_id, created_at, updated_at)
@@ -2850,7 +2850,7 @@ async fn import_rubrics(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         let pts = r.get("points_possible").and_then(V::as_f64);
         let data_yaml = encode_ruby(&json_to_ruby(r.get("data").unwrap_or(&json!([]))));
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.rubrics
+            "SELECT id FROM rubrics
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -2860,7 +2860,7 @@ async fn import_rubrics(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         .await?;
         let rid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.rubrics
+                "UPDATE rubrics
                  SET title=$2, description=$3, data=$4, points_possible=$5,
                      read_only=$6, reusable=$7, public=$8, hide_score_total=$9,
                      free_form_criterion_comments=$10, rating_order=$11, updated_at=$12
@@ -2883,7 +2883,7 @@ async fn import_rubrics(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.rubrics
+                "INSERT INTO rubrics
                  (context_type, context_id, context_code, user_id, title, description, data,
                   points_possible, read_only, reusable, public, hide_score_total,
                   free_form_criterion_comments, rating_order, workflow_state, migration_id,
@@ -2948,7 +2948,7 @@ async fn import_assignment_groups(
             }
         }
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.assignment_groups
+            "SELECT id FROM assignment_groups
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -2958,7 +2958,7 @@ async fn import_assignment_groups(
         .await?;
         let gid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.assignment_groups
+                "UPDATE assignment_groups
                  SET name=$2, position=COALESCE($3, position), group_weight=$4,
                      rules=NULLIF($5, ''), updated_at=$6
                  WHERE id=$1",
@@ -2974,7 +2974,7 @@ async fn import_assignment_groups(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.assignment_groups
+                "INSERT INTO assignment_groups
                  (context_type, context_id, context_code, root_account_id, name,
                   default_assignment_name, migration_id, position, group_weight, rules,
                   workflow_state, created_at, updated_at)
@@ -3004,7 +3004,7 @@ async fn ensure_default_assignment_group(pool: &PgPool, state: &mut ImportState)
         return Ok(gid);
     }
     if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.assignment_groups
+        "SELECT id FROM assignment_groups
          WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
          ORDER BY position NULLS LAST, id LIMIT 1",
     )
@@ -3015,7 +3015,7 @@ async fn ensure_default_assignment_group(pool: &PgPool, state: &mut ImportState)
         return Ok(id);
     }
     Ok(sqlx::query_scalar(
-        "INSERT INTO public.assignment_groups
+        "INSERT INTO assignment_groups
          (context_type, context_id, context_code, root_account_id, name,
           default_assignment_name, position, workflow_state, created_at, updated_at)
          VALUES ('Course', $1, $2, $3, 'Imported Assignments', 'Assignment', 1, 'available', $4, $4)
@@ -3050,7 +3050,7 @@ async fn import_external_feeds(
         let verbosity = f.get("verbosity").and_then(V::as_str).unwrap_or("full");
         let header_match = f.get("header_match").and_then(V::as_str);
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.external_feeds
+            "SELECT id FROM external_feeds
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 LIMIT 1",
         )
         .bind(state.context_id)
@@ -3059,7 +3059,7 @@ async fn import_external_feeds(
         .await?;
         let fid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.external_feeds SET title=$2, url=$3, verbosity=$4, header_match=$5, updated_at=$6 WHERE id=$1",
+                "UPDATE external_feeds SET title=$2, url=$3, verbosity=$4, header_match=$5, updated_at=$6 WHERE id=$1",
             )
             .bind(id)
             .bind(title)
@@ -3072,7 +3072,7 @@ async fn import_external_feeds(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.external_feeds
+                "INSERT INTO external_feeds
                  (context_type, context_id, user_id, title, url, verbosity, header_match,
                   migration_id, created_at, updated_at)
                  VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id",
@@ -3126,7 +3126,7 @@ async fn import_grading_standards(
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(1.0);
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.grading_standards
+            "SELECT id FROM grading_standards
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -3136,7 +3136,7 @@ async fn import_grading_standards(
         .await?;
         let gsid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.grading_standards
+                "UPDATE grading_standards
                  SET title=$2, data=$3, version=$4, points_based=$5, scaling_factor=$6, updated_at=$7
                  WHERE id=$1",
             )
@@ -3152,7 +3152,7 @@ async fn import_grading_standards(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.grading_standards
+                "INSERT INTO grading_standards
                  (context_type, context_id, context_code, user_id, title, data, version,
                   points_based, scaling_factor, workflow_state, migration_id, root_account_id,
                   created_at, updated_at)
@@ -3212,7 +3212,7 @@ async fn import_external_tools(
         let not_sel = is_truthy(t.get("not_selectable"));
         let settings_yaml = encode_ruby(&json_to_ruby(t.get("settings").unwrap_or(&json!({}))));
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.context_external_tools
+            "SELECT id FROM context_external_tools
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -3222,7 +3222,7 @@ async fn import_external_tools(
         .await?;
         let tid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.context_external_tools
+                "UPDATE context_external_tools
                  SET name=$2, description=$3, url=$4, domain=$5, settings=$6,
                      not_selectable=$7, updated_at=$8
                  WHERE id=$1",
@@ -3240,7 +3240,7 @@ async fn import_external_tools(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.context_external_tools
+                "INSERT INTO context_external_tools
                  (context_type, context_id, name, description, url, domain, consumer_key,
                   shared_secret, settings, workflow_state, migration_id, not_selectable,
                   tool_id, lti_version, root_account_id, created_at, updated_at)
@@ -3323,7 +3323,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         let pts = q.get("points_possible").and_then(V::as_f64);
 
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.quizzes
+            "SELECT id FROM quizzes
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -3334,7 +3334,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
 
         let quiz_id = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.quizzes
+                "UPDATE quizzes
                  SET title=$2, description=$3, points_possible=$4, workflow_state=$5,
                      quiz_type=$6, scoring_policy=$7, time_limit=$8, allowed_attempts=$9,
                      shuffle_answers=$10, show_correct_answers=$11, due_at=$12, lock_at=$13,
@@ -3371,7 +3371,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.quizzes
+                "INSERT INTO quizzes
                  (title, description, points_possible, context_type, context_id, workflow_state,
                   shuffle_answers, show_correct_answers, time_limit, allowed_attempts,
                   scoring_policy, quiz_type, due_at, lock_at, unlock_at,
@@ -3432,7 +3432,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                     .and_then(V::as_str)
                     .and_then(|bm| state.question_banks.get(bm).copied());
                 let qgid: i64 = sqlx::query_scalar(
-                    "INSERT INTO public.quiz_groups
+                    "INSERT INTO quiz_groups
                      (quiz_id, name, pick_count, question_points, position, migration_id,
                       assessment_question_bank_id, root_account_id, created_at, updated_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) RETURNING id",
@@ -3474,7 +3474,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                     };
                     let qdata = encode_ruby(&json_to_ruby(gq_val));
                     sqlx::query(
-                        "INSERT INTO public.quiz_questions
+                        "INSERT INTO quiz_questions
                          (quiz_id, quiz_group_id, assessment_question_id, question_data,
                           position, migration_id, workflow_state, root_account_id, created_at, updated_at)
                          VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $8)",
@@ -3512,7 +3512,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                     .unwrap_or(0.0);
                 let qdata = encode_ruby(&json_to_ruby(qdata_val));
                 sqlx::query(
-                    "INSERT INTO public.quiz_questions
+                    "INSERT INTO quiz_questions
                      (quiz_id, assessment_question_id, question_data, position, migration_id,
                       workflow_state, root_account_id, created_at, updated_at)
                      VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $7)",
@@ -3531,7 +3531,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             }
         }
         sqlx::query(
-            "UPDATE public.quizzes
+            "UPDATE quizzes
              SET question_count=$2, points_possible=COALESCE(points_possible, $3), updated_at=$4
              WHERE id=$1",
         )
@@ -3573,14 +3573,14 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                 .unwrap_or(ag_id);
             let a_mig = qa.and_then(|a| a.get("migration_id")).and_then(V::as_str);
             let existing_aid: Option<i64> = sqlx::query_scalar(
-                "SELECT assignment_id FROM public.quizzes WHERE id=$1",
+                "SELECT assignment_id FROM quizzes WHERE id=$1",
             )
             .bind(quiz_id)
             .fetch_one(pool)
             .await?;
             let asgn_id = if let Some(aid) = existing_aid {
                 sqlx::query(
-                    "UPDATE public.assignments
+                    "UPDATE assignments
                      SET title=$2, description=$3, points_possible=$4, workflow_state=$5,
                          assignment_group_id=$6, updated_at=$7
                      WHERE id=$1",
@@ -3644,13 +3644,13 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                 )
                 .await?;
                 if let Some(m) = a_mig {
-                    sqlx::query("UPDATE public.assignments SET migration_id=$2 WHERE id=$1")
+                    sqlx::query("UPDATE assignments SET migration_id=$2 WHERE id=$1")
                         .bind(created_id)
                         .bind(m)
                         .execute(&mut *tx)
                         .await?;
                 }
-                sqlx::query("UPDATE public.quizzes SET assignment_id=$2, updated_at=$3 WHERE id=$1")
+                sqlx::query("UPDATE quizzes SET assignment_id=$2, updated_at=$3 WHERE id=$1")
                     .bind(quiz_id)
                     .bind(created_id)
                     .bind(state.now)
@@ -3725,7 +3725,7 @@ async fn import_discussions_and_announcements(
                 .and_then(|m| state.external_feeds.get(m).copied());
 
             let existing: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM public.discussion_topics
+                "SELECT id FROM discussion_topics
                  WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
                  LIMIT 1",
             )
@@ -3736,7 +3736,7 @@ async fn import_discussions_and_announcements(
 
             let tid = if let Some(id) = existing {
                 sqlx::query(
-                    "UPDATE public.discussion_topics
+                    "UPDATE discussion_topics
                      SET title=$2, message=$3, workflow_state=$4, discussion_type=$5,
                          pinned=$6, require_initial_post=$7, delayed_post_at=$8, lock_at=$9,
                          todo_date=$10, attachment_id=COALESCE($11, attachment_id),
@@ -3761,7 +3761,7 @@ async fn import_discussions_and_announcements(
                 id
             } else {
                 sqlx::query_scalar(
-                    "INSERT INTO public.discussion_topics
+                    "INSERT INTO discussion_topics
                      (title, message, context_type, context_id, context_code, user_id,
                       type, workflow_state, discussion_type, pinned, require_initial_post,
                       posted_at, delayed_post_at, lock_at, todo_date, position,
@@ -3872,14 +3872,14 @@ async fn import_discussions_and_announcements(
                 )
                 .await?;
                 if let Some(m) = a_mig {
-                    sqlx::query("UPDATE public.assignments SET migration_id=$2 WHERE id=$1")
+                    sqlx::query("UPDATE assignments SET migration_id=$2 WHERE id=$1")
                         .bind(created_id)
                         .bind(m)
                         .execute(&mut *tx)
                         .await?;
                 }
                 sqlx::query(
-                    "UPDATE public.discussion_topics SET assignment_id=$2, updated_at=$3 WHERE id=$1",
+                    "UPDATE discussion_topics SET assignment_id=$2, updated_at=$3 WHERE id=$1",
                 )
                 .bind(tid)
                 .bind(created_id)
@@ -3954,7 +3954,7 @@ async fn import_wiki_pages(
         let front_page = w.get("front_page").and_then(V::as_bool).unwrap_or(false);
 
         let existing: Option<(i64, String)> = sqlx::query_as(
-            "SELECT id, url FROM public.wiki_pages
+            "SELECT id, url FROM wiki_pages
              WHERE wiki_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -3965,7 +3965,7 @@ async fn import_wiki_pages(
 
         let (page_id, final_url) = if let Some((eid, eurl)) = existing {
             sqlx::query(
-                "UPDATE public.wiki_pages
+                "UPDATE wiki_pages
                  SET title=$2, body=$3, workflow_state=$4, editing_roles=COALESCE($5, editing_roles),
                      todo_date=$6, publish_at=$7, lock_at=$8, unlock_at=$9, updated_at=$10
                  WHERE id=$1",
@@ -3988,7 +3988,7 @@ async fn import_wiki_pages(
             let mut candidate = url_name.clone();
             let mut suffix = 2u32;
             while sqlx::query_scalar::<_, i64>(
-                "SELECT id FROM public.wiki_pages WHERE wiki_id=$1 AND url=$2 AND workflow_state<>'deleted' LIMIT 1",
+                "SELECT id FROM wiki_pages WHERE wiki_id=$1 AND url=$2 AND workflow_state<>'deleted' LIMIT 1",
             )
             .bind(wiki_id)
             .bind(&candidate)
@@ -4022,7 +4022,7 @@ async fn import_wiki_pages(
             .await?;
             page.migration_id = Some(mig_id.to_string());
             sqlx::query(
-                "UPDATE public.wiki_pages
+                "UPDATE wiki_pages
                  SET migration_id=$2, lock_at=$3, unlock_at=$4
                  WHERE id=$1",
             )
@@ -4054,7 +4054,7 @@ async fn import_wiki_pages(
 
         if front_page {
             sqlx::query(
-                "UPDATE public.wikis SET front_page_url=$2, has_no_front_page=false, updated_at=$3 WHERE id=$1",
+                "UPDATE wikis SET front_page_url=$2, has_no_front_page=false, updated_at=$3 WHERE id=$1",
             )
             .bind(wiki_id)
             .bind(&final_url)
@@ -4134,7 +4134,7 @@ async fn import_assignments(
         let num = |k: &str| a.get(k).and_then(V::as_i64).and_then(|v| i32::try_from(v).ok());
 
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.assignments
+            "SELECT id FROM assignments
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -4145,7 +4145,7 @@ async fn import_assignments(
 
         let asgn_id = if let Some(eid) = existing {
             sqlx::query(
-                "UPDATE public.assignments
+                "UPDATE assignments
                  SET title=$2, description=$3, assignment_group_id=$4, points_possible=$5,
                      grading_type=$6, grading_standard_id=COALESCE($7, grading_standard_id),
                      submission_types=$8, workflow_state=$9, due_at=$10, lock_at=$11, unlock_at=$12,
@@ -4225,7 +4225,7 @@ async fn import_assignments(
             )
             .await?;
             sqlx::query(
-                "UPDATE public.assignments SET migration_id=$2, freeze_on_copy=$3 WHERE id=$1",
+                "UPDATE assignments SET migration_id=$2, freeze_on_copy=$3 WHERE id=$1",
             )
             .bind(id)
             .bind(mig_id)
@@ -4233,7 +4233,7 @@ async fn import_assignments(
             .execute(&mut *tx)
             .await?;
             sqlx::query(
-                "INSERT INTO public.post_policies
+                "INSERT INTO post_policies
                  (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $5)",
             )
@@ -4267,7 +4267,7 @@ async fn import_assignments(
         if let Some(rmig) = a.get("rubric_migration_id").and_then(V::as_str) {
             if let Some(&rid) = state.rubrics.get(rmig) {
                 let ra_exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM public.rubric_associations
+                    "SELECT id FROM rubric_associations
                      WHERE rubric_id=$1 AND association_type='Assignment' AND association_id=$2 AND workflow_state<>'deleted'
                      LIMIT 1",
                 )
@@ -4277,7 +4277,7 @@ async fn import_assignments(
                 .await?;
                 if ra_exists.is_none() {
                     sqlx::query(
-                        "INSERT INTO public.rubric_associations
+                        "INSERT INTO rubric_associations
                          (rubric_id, association_type, association_id, use_for_grading, title,
                           purpose, context_type, context_id, context_code, hide_score_total,
                           hide_points, hide_outcome_results, root_account_id, workflow_state,
@@ -4305,7 +4305,7 @@ async fn import_assignments(
         // Link to quiz if quiz_migration_id is present
         if let Some(qmig) = a.get("quiz_migration_id").and_then(V::as_str) {
             if let Some(&qid) = state.quizzes.get(qmig) {
-                sqlx::query("UPDATE public.quizzes SET assignment_id=$2, updated_at=$3 WHERE id=$1")
+                sqlx::query("UPDATE quizzes SET assignment_id=$2, updated_at=$3 WHERE id=$1")
                     .bind(qid)
                     .bind(asgn_id)
                     .bind(state.now)
@@ -4377,7 +4377,7 @@ async fn import_context_modules(
 
         let existing: Option<i64> = if !mig_id.is_empty() {
             sqlx::query_scalar(
-                "SELECT id FROM public.context_modules
+                "SELECT id FROM context_modules
                  WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
                  LIMIT 1",
             )
@@ -4391,7 +4391,7 @@ async fn import_context_modules(
 
         let mid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.context_modules
+                "UPDATE context_modules
                  SET name=$2, position=$3, workflow_state=$4, unlock_at=$5,
                      require_sequential_progress=$6, requirement_count=$7, updated_at=$8
                  WHERE id=$1",
@@ -4409,7 +4409,7 @@ async fn import_context_modules(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.context_modules
+                "INSERT INTO context_modules
                  (context_type, context_id, name, position, workflow_state, unlock_at,
                   migration_id, require_sequential_progress, requirement_count,
                   root_account_id, created_at, updated_at)
@@ -4518,7 +4518,7 @@ async fn import_context_modules(
             let item_wf = item_wf.as_str();
             let existing_tag: Option<i64> = if !item_mig.is_empty() {
                 sqlx::query_scalar(
-                    "SELECT id FROM public.content_tags
+                    "SELECT id FROM content_tags
                      WHERE context_module_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
                      LIMIT 1",
                 )
@@ -4528,7 +4528,7 @@ async fn import_context_modules(
                 .await?
             } else if let Some(cid) = content_id {
                 sqlx::query_scalar(
-                    "SELECT id FROM public.content_tags
+                    "SELECT id FROM content_tags
                      WHERE context_module_id=$1 AND content_type=$2 AND content_id=$3 AND workflow_state<>'deleted'
                      LIMIT 1",
                 )
@@ -4542,7 +4542,7 @@ async fn import_context_modules(
             };
             let tag_id: i64 = if let Some(eid) = existing_tag {
                 sqlx::query(
-                    "UPDATE public.content_tags
+                    "UPDATE content_tags
                      SET content_type=$2, content_id=$3, title=$4, url=$5,
                          position=$6, indent=$7, workflow_state=$8, new_tab=$9, updated_at=$10
                      WHERE id=$1",
@@ -4562,7 +4562,7 @@ async fn import_context_modules(
                 eid
             } else {
                 sqlx::query_scalar(
-                    "INSERT INTO public.content_tags
+                    "INSERT INTO content_tags
                      (content_type, content_id, context_type, context_id, context_code,
                       title, url, tag_type, context_module_id, position, indent,
                       migration_id, workflow_state, new_tab, root_account_id, created_at, updated_at)
@@ -4614,7 +4614,7 @@ async fn import_context_modules(
                 }
                 if !req_rows.is_empty() {
                     let yaml = encode_ruby(&R::Array(req_rows));
-                    sqlx::query("UPDATE public.context_modules SET completion_requirements=$2 WHERE id=$1")
+                    sqlx::query("UPDATE context_modules SET completion_requirements=$2 WHERE id=$1")
                         .bind(mid)
                         .bind(&yaml)
                         .execute(pool)
@@ -4655,7 +4655,7 @@ async fn import_context_modules(
             }
             if !rows.is_empty() {
                 let yaml = encode_ruby(&R::Array(rows));
-                sqlx::query("UPDATE public.context_modules SET prerequisites=$2 WHERE id=$1")
+                sqlx::query("UPDATE context_modules SET prerequisites=$2 WHERE id=$1")
                     .bind(mid)
                     .bind(&yaml)
                     .execute(pool)
@@ -4694,7 +4694,7 @@ async fn import_calendar_events(
             .map(|dt| dt.date());
         let blackout = e.get("blackout_date").and_then(V::as_bool).unwrap_or(false);
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.calendar_events
+            "SELECT id FROM calendar_events
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
@@ -4704,7 +4704,7 @@ async fn import_calendar_events(
         .await?;
         let eid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.calendar_events
+                "UPDATE calendar_events
                  SET title=$2, description=$3, start_at=$4, end_at=$5, all_day=$6,
                      all_day_date=$7, blackout_date=$8, updated_at=$9
                  WHERE id=$1",
@@ -4723,7 +4723,7 @@ async fn import_calendar_events(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.calendar_events
+                "INSERT INTO calendar_events
                  (title, description, start_at, end_at, context_type, context_id, context_code,
                   effective_context_code, user_id, all_day, all_day_date, blackout_date,
                   workflow_state, migration_id, root_account_id, created_at, updated_at)
@@ -4782,7 +4782,7 @@ async fn import_course_paces(
             .and_then(V::as_str)
             .unwrap_or("active");
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.course_paces WHERE course_id=$1 AND migration_id=$2 LIMIT 1",
+            "SELECT id FROM course_paces WHERE course_id=$1 AND migration_id=$2 LIMIT 1",
         )
         .bind(state.context_id)
         .bind(mig_id)
@@ -4790,7 +4790,7 @@ async fn import_course_paces(
         .await?;
         let cpid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.course_paces
+                "UPDATE course_paces
                  SET workflow_state=$2, end_date=$3, published_at=$4, exclude_weekends=$5,
                      hard_end_dates=$6, updated_at=$7
                  WHERE id=$1",
@@ -4807,7 +4807,7 @@ async fn import_course_paces(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.course_paces
+                "INSERT INTO course_paces
                  (course_id, workflow_state, end_date, published_at, exclude_weekends,
                   hard_end_dates, time_to_complete_calendar_days, migration_id,
                   root_account_id, created_at, updated_at)
@@ -4855,14 +4855,14 @@ async fn import_nav_menu_links(
             continue;
         }
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.nav_menu_links WHERE course_id=$1 AND migration_id=$2 LIMIT 1",
+            "SELECT id FROM nav_menu_links WHERE course_id=$1 AND migration_id=$2 LIMIT 1",
         )
         .bind(state.context_id)
         .bind(mig_id)
         .fetch_optional(pool)
         .await?;
         let lid = if let Some(id) = existing {
-            sqlx::query("UPDATE public.nav_menu_links SET label=$2, url=$3, updated_at=$4 WHERE id=$1")
+            sqlx::query("UPDATE nav_menu_links SET label=$2, url=$3, updated_at=$4 WHERE id=$1")
                 .bind(id)
                 .bind(label)
                 .bind(url)
@@ -4872,7 +4872,7 @@ async fn import_nav_menu_links(
             id
         } else {
             sqlx::query_scalar(
-                "INSERT INTO public.nav_menu_links
+                "INSERT INTO nav_menu_links
                  (course_id, label, url, workflow_state, course_nav, migration_id,
                   root_account_id, created_at, updated_at)
                  VALUES ($1, $2, $3, 'active', true, $4, $5, $6, $6) RETURNING id",
@@ -4905,7 +4905,7 @@ async fn import_course_settings(
         .and_then(V::as_str)
         .and_then(|m| state.grading_standards.get(m).copied());
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET default_view = COALESCE($2, default_view),
              group_weighting_scheme = COALESCE($3, group_weighting_scheme),
              grading_standard_id = COALESCE($4, grading_standard_id),
@@ -4946,13 +4946,13 @@ async fn import_course_settings(
             .and_then(V::as_bool)
             .unwrap_or(false);
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.post_policies WHERE course_id=$1 AND assignment_id IS NULL LIMIT 1",
+            "SELECT id FROM post_policies WHERE course_id=$1 AND assignment_id IS NULL LIMIT 1",
         )
         .bind(state.context_id)
         .fetch_optional(pool)
         .await?;
         if let Some(id) = existing {
-            sqlx::query("UPDATE public.post_policies SET post_manually=$2, updated_at=$3 WHERE id=$1")
+            sqlx::query("UPDATE post_policies SET post_manually=$2, updated_at=$3 WHERE id=$1")
                 .bind(id)
                 .bind(pm)
                 .bind(state.now)
@@ -4960,7 +4960,7 @@ async fn import_course_settings(
                 .await?;
         } else {
             sqlx::query(
-                "INSERT INTO public.post_policies
+                "INSERT INTO post_policies
                  (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at)
                  VALUES ($1, NULL, $2, $3, $4, $4)",
             )
@@ -4980,7 +4980,7 @@ async fn import_course_settings(
                 if let Some(mig) = fp.get("migration_id").and_then(V::as_str) {
                     if let Some((_, url)) = state.wiki_pages.get(mig) {
                         sqlx::query(
-                            "UPDATE public.wikis SET front_page_url=$2, has_no_front_page=false, updated_at=$3 WHERE id=$1",
+                            "UPDATE wikis SET front_page_url=$2, has_no_front_page=false, updated_at=$3 WHERE id=$1",
                         )
                         .bind(wiki_id)
                         .bind(url)
@@ -5011,13 +5011,13 @@ async fn import_late_policy(pool: &PgPool, state: &mut ImportState, data: &V) ->
     let min_pct = lp.get("late_submission_minimum_percent").and_then(V::as_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
 
     let existing: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM public.late_policies WHERE course_id=$1 LIMIT 1")
+        sqlx::query_scalar("SELECT id FROM late_policies WHERE course_id=$1 LIMIT 1")
             .bind(state.context_id)
             .fetch_optional(pool)
             .await?;
     if let Some(id) = existing {
         sqlx::query(
-            "UPDATE public.late_policies
+            "UPDATE late_policies
              SET missing_submission_deduction_enabled=$2, missing_submission_deduction=$3,
                  late_submission_deduction_enabled=$4, late_submission_deduction=$5,
                  late_submission_interval=$6, late_submission_minimum_percent_enabled=$7,
@@ -5037,7 +5037,7 @@ async fn import_late_policy(pool: &PgPool, state: &mut ImportState, data: &V) ->
         .await?;
     } else {
         sqlx::query(
-            "INSERT INTO public.late_policies
+            "INSERT INTO late_policies
              (course_id, missing_submission_deduction_enabled, missing_submission_deduction,
               late_submission_deduction_enabled, late_submission_deduction, late_submission_interval,
               late_submission_minimum_percent_enabled, late_submission_minimum_percent,
@@ -5079,7 +5079,7 @@ async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Re
         );
         if changed {
             let sql = format!(
-                "UPDATE public.{} SET {}=$2, updated_at=$3 WHERE id=$1",
+                "UPDATE {} SET {}=$2, updated_at=$3 WHERE id=$1",
                 target.table, target.column
             );
             sqlx::query(&sql)
@@ -5092,7 +5092,7 @@ async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Re
     }
     for (owner_type, owner_id, att_id) in resolver.linked_attachments {
         let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.attachment_associations
+            "SELECT id FROM attachment_associations
              WHERE attachment_id=$1 AND context_type=$2 AND context_id=$3 LIMIT 1",
         )
         .bind(att_id)
@@ -5102,7 +5102,7 @@ async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Re
         .await?;
         if exists.is_none() {
             sqlx::query(
-                "INSERT INTO public.attachment_associations
+                "INSERT INTO attachment_associations
                  (attachment_id, context_type, context_id, root_account_id, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $5)",
             )
@@ -5152,14 +5152,14 @@ async fn process_master_deletions(
             continue;
         }
         let sql = match kind.as_str() {
-            "Assignment" => "UPDATE public.assignments SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "AssignmentGroup" => "UPDATE public.assignment_groups SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "Attachment" => "UPDATE public.attachments SET file_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "ContextModule" => "UPDATE public.context_modules SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "DiscussionTopic" | "Announcement" => "UPDATE public.discussion_topics SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "Quizzes::Quiz" => "UPDATE public.quizzes SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "WikiPage" => "UPDATE public.wiki_pages SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "LearningOutcome" => "UPDATE public.learning_outcomes SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "Assignment" => "UPDATE assignments SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "AssignmentGroup" => "UPDATE assignment_groups SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "Attachment" => "UPDATE attachments SET file_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "ContextModule" => "UPDATE context_modules SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "DiscussionTopic" | "Announcement" => "UPDATE discussion_topics SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "Quizzes::Quiz" => "UPDATE quizzes SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "WikiPage" => "UPDATE wiki_pages SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "LearningOutcome" => "UPDATE learning_outcomes SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
             _ => continue,
         };
         sqlx::query(sql)
@@ -5180,7 +5180,7 @@ async fn update_master_migration_state(
 ) -> Result<(), JobError> {
     let completed_at = if state == "completed" { Some(now) } else { None };
     sqlx::query(
-        "UPDATE public.master_courses_master_migrations
+        "UPDATE master_courses_master_migrations
          SET workflow_state=$2, imports_completed_at=COALESCE($3, imports_completed_at), updated_at=$4
          WHERE id=$1",
     )
@@ -5200,7 +5200,7 @@ async fn insert_imported_into_module(
 ) -> Result<(), JobError> {
     let ctx_code = format!("course_{}", state.context_id);
     let mut pos: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(position), 0) FROM public.content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted'",
+        "SELECT COALESCE(MAX(position), 0) FROM content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted'",
     )
     .bind(module_id)
     .fetch_one(pool)
@@ -5214,7 +5214,7 @@ async fn insert_imported_into_module(
         for &cid in ids.into_iter().flatten() {
             pos += 1;
             sqlx::query(
-                "INSERT INTO public.content_tags
+                "INSERT INTO content_tags
                  (content_type, content_id, context_type, context_id, context_code,
                   tag_type, context_module_id, position, workflow_state, root_account_id,
                   created_at, updated_at)
@@ -5242,7 +5242,7 @@ async fn move_imported_to_assignment_group(
 ) -> Result<(), JobError> {
     if let Some(asgn_ids) = state.imported_assets.get("Assignment") {
         sqlx::query(
-            "UPDATE public.assignments SET assignment_group_id=$2, updated_at=$3 WHERE id = ANY($1)",
+            "UPDATE assignments SET assignment_group_id=$2, updated_at=$3 WHERE id = ANY($1)",
         )
         .bind(asgn_ids)
         .bind(ag_id)
@@ -5252,7 +5252,7 @@ async fn move_imported_to_assignment_group(
     }
     if let Some(quiz_ids) = state.imported_assets.get("Quizzes::Quiz") {
         sqlx::query(
-            "UPDATE public.quizzes SET assignment_group_id=$2, updated_at=$3 WHERE id = ANY($1)",
+            "UPDATE quizzes SET assignment_group_id=$2, updated_at=$3 WHERE id = ANY($1)",
         )
         .bind(quiz_ids)
         .bind(ag_id)

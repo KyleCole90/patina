@@ -30,7 +30,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             [R::Int(min), R::Int(max), R::Bool(all)],
         ) if class == "EnrollmentTerm" => {
             if !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM public.enrollment_terms WHERE id = $1)",
+                "SELECT EXISTS(SELECT FROM enrollment_terms WHERE id = $1)",
             )
             .bind(id)
             .fetch_one(env.pool)
@@ -54,7 +54,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 // The scores query reuses grading_periods.active *after*
                 // the periods are deleted, so those scores no longer match.
                 sqlx::query(
-                    "UPDATE public.grading_periods SET workflow_state = 'deleted', updated_at = $2
+                    "UPDATE grading_periods SET workflow_state = 'deleted', updated_at = $2
                             WHERE grading_period_group_id = $1 AND workflow_state = 'active'",
                 )
                 .bind(id)
@@ -85,7 +85,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             }
             let terms = if cleanup {
                 sqlx::query_scalar::<_, i64>(
-                    "UPDATE public.enrollment_terms SET grading_period_group_id = NULL,
+                    "UPDATE enrollment_terms SET grading_period_group_id = NULL,
                             updated_at = $2 WHERE grading_period_group_id = $1 RETURNING id",
                 )
                 .bind(id)

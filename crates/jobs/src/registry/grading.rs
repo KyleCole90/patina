@@ -68,7 +68,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         let R::ActiveRecord { class, id } = &call.receiver else {
             return Err(JobError::new("Expected student enrollment"));
         };
-        let (course,user):(i64,i64) = sqlx::query_as("SELECT course_id,user_id FROM public.enrollments WHERE id=$1 AND type='StudentEnrollment'")
+        let (course,user):(i64,i64) = sqlx::query_as("SELECT course_id,user_id FROM enrollments WHERE id=$1 AND type='StudentEnrollment'")
             .bind(id).fetch_optional(env.pool).await?.ok_or_else(||JobError::not_found(class))?;
         let mut conn = env.pool.acquire().await?;
         canvas_db::enrollments_store::restore_submissions_and_scores(&mut conn, course, user, *id)
@@ -142,7 +142,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             if class == "Assignment" =>
         {
             if !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM public.assignments WHERE id = $1)",
+                "SELECT EXISTS (SELECT FROM assignments WHERE id = $1)",
             )
             .bind(id)
             .fetch_one(pool)
@@ -151,7 +151,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 return Err(JobError::not_found(class));
             }
             sqlx::query(
-                "DELETE FROM public.assignment_configuration_tool_lookups WHERE assignment_id = $1",
+                "DELETE FROM assignment_configuration_tool_lookups WHERE assignment_id = $1",
             )
             .bind(id)
             .execute(pool)
@@ -184,7 +184,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         }
         (R::ActiveRecord { class, id }, method, args) if class == "Quizzes::Quiz" => {
             let minutes = sqlx::query_scalar::<_, Option<i32>>(
-                "SELECT time_limit FROM public.quizzes WHERE id = $1",
+                "SELECT time_limit FROM quizzes WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(pool)
@@ -198,7 +198,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 }
                 ("update_learning_outcome_results", [R::Str(state)]) => {
                     sqlx::query(
-                        "UPDATE public.learning_outcome_results SET workflow_state = $2, updated_at = $3
+                        "UPDATE learning_outcome_results SET workflow_state = $2, updated_at = $3
                                 WHERE associated_asset_type = 'Quizzes::Quiz' AND associated_asset_id = $1",
                     )
                     .bind(id)
@@ -250,13 +250,13 @@ fn numeric_id(value: &R) -> Result<i64, JobError> {
 // course's columns once. A blank cell deletes the row, including whitespace.
 async fn update_columns(env: &Env<'_>, course: i64, data: &[R]) -> Result<(), JobError> {
     let pool = env.pool;
-    let root: i64 = sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
+    let root: i64 = sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id = $1")
         .bind(course)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| JobError::not_found("Course"))?;
     let columns: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM public.custom_gradebook_columns WHERE course_id = $1")
+        sqlx::query_scalar("SELECT id FROM custom_gradebook_columns WHERE course_id = $1")
             .bind(course)
             .fetch_all(pool)
             .await?;
@@ -283,7 +283,7 @@ async fn update_columns(env: &Env<'_>, course: i64, data: &[R]) -> Result<(), Jo
         // ActiveRecord leaves updated_at alone on an unchanged datum and
         // only allocates a sequence number for a new cell.
         let existing = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM public.custom_gradebook_column_data WHERE custom_gradebook_column_id = $1 AND user_id = $2",
+            "SELECT id FROM custom_gradebook_column_data WHERE custom_gradebook_column_id = $1 AND user_id = $2",
         )
         .bind(column)
         .bind(user)
@@ -291,7 +291,7 @@ async fn update_columns(env: &Env<'_>, course: i64, data: &[R]) -> Result<(), Jo
         .await?;
         if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.custom_gradebook_column_data
+                "UPDATE custom_gradebook_column_data
                         SET content = $2, root_account_id = COALESCE(root_account_id, $3), updated_at = $4
                         WHERE id = $1 AND (content IS DISTINCT FROM $2 OR root_account_id IS NULL)",
             )
@@ -320,7 +320,7 @@ async fn touch_assignment(env: &Env<'_>, id: i64) -> Result<(), JobError> {
     let pool = env.pool;
     let now = env.now();
     let kind = sqlx::query_scalar::<_, Option<String>>(
-        "UPDATE public.assignments SET updated_at = $2 WHERE id = $1 RETURNING submission_types",
+        "UPDATE assignments SET updated_at = $2 WHERE id = $1 RETURNING submission_types",
     )
     .bind(id)
     .bind(now)
@@ -329,23 +329,23 @@ async fn touch_assignment(env: &Env<'_>, id: i64) -> Result<(), JobError> {
     .ok_or_else(|| JobError::not_found("Assignment"))?;
     let sql = match kind.as_deref() {
         Some("online_quiz") => {
-            "UPDATE public.quizzes SET updated_at = $2
-            WHERE id = (SELECT id FROM public.quizzes WHERE assignment_id = $1 LIMIT 1)"
+            "UPDATE quizzes SET updated_at = $2
+            WHERE id = (SELECT id FROM quizzes WHERE assignment_id = $1 LIMIT 1)"
         }
         Some("discussion_topic") => {
             "WITH root AS (
-                SELECT id, group_category_id FROM public.discussion_topics
+                SELECT id, group_category_id FROM discussion_topics
                 WHERE assignment_id = $1 AND root_topic_id IS NULL ORDER BY created_at LIMIT 1
-            ) UPDATE public.discussion_topics t SET updated_at = $2 FROM root
+            ) UPDATE discussion_topics t SET updated_at = $2 FROM root
               WHERE t.id = root.id OR (root.group_category_id IS NOT NULL AND t.root_topic_id = root.id)"
         }
         // WikiPage belongs_to :wiki, touch: true.
         Some("wiki_page") => {
             "WITH page AS (
-                UPDATE public.wiki_pages SET updated_at = $2
-                WHERE id = (SELECT id FROM public.wiki_pages WHERE assignment_id = $1 LIMIT 1)
+                UPDATE wiki_pages SET updated_at = $2
+                WHERE id = (SELECT id FROM wiki_pages WHERE assignment_id = $1 LIMIT 1)
                 RETURNING wiki_id
-            ) UPDATE public.wikis SET updated_at = $2 WHERE id IN (SELECT wiki_id FROM page)"
+            ) UPDATE wikis SET updated_at = $2 WHERE id IN (SELECT wiki_id FROM page)"
         }
         _ => return Ok(()),
     };

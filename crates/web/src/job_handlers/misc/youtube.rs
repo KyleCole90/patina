@@ -297,7 +297,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let now = env.now();
 
     let course_id: Option<i64> = sqlx::query_scalar(
-        "SELECT context_id FROM public.progresses WHERE id = $1 AND context_type = 'Course'",
+        "SELECT context_id FROM progresses WHERE id = $1 AND context_type = 'Course'",
     )
     .bind(progress_id)
     .fetch_optional(pool)
@@ -311,7 +311,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 1. Wiki pages
     let pages: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, url, body FROM public.wiki_pages
+        "SELECT id, title, url, body FROM wiki_pages
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -334,7 +334,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 2. Quizzes + QuizQuestions
     let quizzes: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, description FROM public.quizzes
+        "SELECT id, title, description FROM quizzes
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -346,7 +346,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         scan_field(desc.as_deref(), qid, "Quizzes::Quiz", "description", None, &mut embeds);
         let group_key = format!("Quizzes::Quiz|{qid}");
         let qqs: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, question_data FROM public.quiz_questions
+            "SELECT id, question_data FROM quiz_questions
              WHERE quiz_id = $1 AND workflow_state <> 'deleted' AND assessment_question_id IS NULL
              ORDER BY id ASC",
         )
@@ -381,8 +381,8 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     // 3. AssessmentQuestions
     let aqs: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
         "SELECT aq.id, aq.assessment_question_bank_id, aq.question_data
-         FROM public.assessment_questions aq
-         JOIN public.assessment_question_banks b ON b.id = aq.assessment_question_bank_id
+         FROM assessment_questions aq
+         JOIN assessment_question_banks b ON b.id = aq.assessment_question_bank_id
          WHERE aq.context_type = 'Course' AND aq.context_id = $1
            AND aq.workflow_state <> 'deleted' AND b.workflow_state <> 'deleted'
          ORDER BY aq.id ASC",
@@ -411,7 +411,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 4. DiscussionTopics + DiscussionEntries
     let topics: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, message, type FROM public.discussion_topics
+        "SELECT id, title, message, type FROM discussion_topics
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -428,7 +428,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         scan_field(msg.as_deref(), tid, rtype, "message", None, &mut embeds);
         let group_key = format!("{rtype}|{tid}");
         let entries: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, message FROM public.discussion_entries
+            "SELECT id, message FROM discussion_entries
              WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted'
              ORDER BY id ASC",
         )
@@ -458,7 +458,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 5. CalendarEvents
     let events: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, description FROM public.calendar_events
+        "SELECT id, title, description FROM calendar_events
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -481,7 +481,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 6. Assignments (excluding online_quiz, discussion_topic, external_tool)
     let assignments: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, description, submission_types FROM public.assignments
+        "SELECT id, title, description, submission_types FROM assignments
          WHERE context_type = 'Course' AND context_id = $1
            AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
          ORDER BY id ASC",
@@ -509,7 +509,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
     // 7. Course syllabus_body
     let syllabus: Option<String> =
-        sqlx::query_scalar("SELECT syllabus_body FROM public.courses WHERE id = $1")
+        sqlx::query_scalar("SELECT syllabus_body FROM courses WHERE id = $1")
             .bind(course_id)
             .fetch_optional(pool)
             .await?
@@ -534,9 +534,9 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
             .await?;
     let nq_tool: Option<i64> = if nq_enabled {
         sqlx::query_scalar(
-            "SELECT t.content_id FROM public.assignments a
-             JOIN public.content_tags t ON t.context_id = a.id AND t.context_type = 'Assignment'
-             JOIN public.context_external_tools e ON e.id = t.content_id AND t.content_type = 'ContextExternalTool'
+            "SELECT t.content_id FROM assignments a
+             JOIN content_tags t ON t.context_id = a.id AND t.context_type = 'Assignment'
+             JOIN context_external_tools e ON e.id = t.content_id AND t.content_type = 'ContextExternalTool'
              WHERE a.context_id = $1 AND a.context_type = 'Course' AND a.type = 'Assignment'
                AND a.workflow_state <> 'deleted' AND e.tool_id = 'Quizzes 2'
              ORDER BY a.id DESC LIMIT 1",
@@ -554,7 +554,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
             (Y::Symbol("total_count".into()), Y::Int(total_count)),
         ]);
         sqlx::query(
-            "UPDATE public.progresses
+            "UPDATE progresses
              SET results = $2, workflow_state = 'waiting_for_external_tool', updated_at = $3
              WHERE id = $1",
         )
@@ -584,7 +584,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
                 Y::Time(naive_utc_to_yaml_time(now)),
             ),
         ]);
-        sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
             .bind(progress_id)
             .bind(yaml::encode(&results))
             .bind(now)
@@ -596,7 +596,7 @@ async fn scan(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 
 async fn find_studio_tool(pool: &sqlx::PgPool, course_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
     let course_row: Option<(i64, i64)> =
-        sqlx::query_as("SELECT account_id, root_account_id FROM public.courses WHERE id = $1")
+        sqlx::query_as("SELECT account_id, root_account_id FROM courses WHERE id = $1")
             .bind(course_id)
             .fetch_optional(pool)
             .await?;
@@ -605,7 +605,7 @@ async fn find_studio_tool(pool: &sqlx::PgPool, course_id: i64) -> Result<Option<
     };
     // Check course first, then account chain up to root_account_id
     let course_tool: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, url FROM public.context_external_tools
+        "SELECT id, url FROM context_external_tools
          WHERE context_type = 'Course' AND context_id = $1
            AND workflow_state <> 'deleted' AND domain = 'arc.instructure.com' AND url IS NOT NULL
          ORDER BY id ASC LIMIT 1",
@@ -618,14 +618,14 @@ async fn find_studio_tool(pool: &sqlx::PgPool, course_id: i64) -> Result<Option<
     }
     sqlx::query_as(
         "WITH RECURSIVE chain AS (
-            SELECT id, parent_account_id, 0 AS depth FROM public.accounts WHERE id = $1
+            SELECT id, parent_account_id, 0 AS depth FROM accounts WHERE id = $1
             UNION ALL
             SELECT a.id, a.parent_account_id, c.depth + 1
-            FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id
+            FROM accounts a JOIN chain c ON a.id = c.parent_account_id
             WHERE c.depth < 20
          )
          SELECT cet.id, cet.url
-         FROM public.context_external_tools cet
+         FROM context_external_tools cet
          JOIN chain c ON cet.context_id = c.id AND cet.context_type = 'Account'
          WHERE cet.workflow_state <> 'deleted' AND cet.domain = 'arc.instructure.com' AND cet.url IS NOT NULL
          ORDER BY c.depth ASC, cet.id ASC LIMIT 1",
@@ -849,7 +849,7 @@ async fn update_resource_content(
     match embed.resource_type.as_str() {
         "WikiPage" => {
             let body: Option<String> = sqlx::query_scalar(
-                "SELECT body FROM public.wiki_pages WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                "SELECT body FROM wiki_pages WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
             )
             .bind(embed.id)
             .bind(course_id)
@@ -860,7 +860,7 @@ async fn update_resource_content(
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
                 let mut conn = pool.acquire().await?;
                 sqlx::query(
-                    "UPDATE public.wiki_pages SET body = $2, revised_at = $3, updated_at = $3 WHERE id = $1",
+                    "UPDATE wiki_pages SET body = $2, revised_at = $3, updated_at = $3 WHERE id = $1",
                 )
                 .bind(embed.id)
                 .bind(&updated)
@@ -873,7 +873,7 @@ async fn update_resource_content(
         }
         "Assignment" => {
             let desc: Option<String> = sqlx::query_scalar(
-                "SELECT description FROM public.assignments WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                "SELECT description FROM assignments WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
             )
             .bind(embed.id)
             .bind(course_id)
@@ -882,7 +882,7 @@ async fn update_resource_content(
             .flatten();
             if let Some(html) = desc {
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
-                sqlx::query("UPDATE public.assignments SET description = $2, updated_at = $3 WHERE id = $1")
+                sqlx::query("UPDATE assignments SET description = $2, updated_at = $3 WHERE id = $1")
                     .bind(embed.id)
                     .bind(&updated)
                     .bind(now)
@@ -892,7 +892,7 @@ async fn update_resource_content(
         }
         "DiscussionTopic" | "Announcement" => {
             let msg: Option<String> = sqlx::query_scalar(
-                "SELECT message FROM public.discussion_topics WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                "SELECT message FROM discussion_topics WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
             )
             .bind(embed.id)
             .bind(course_id)
@@ -901,7 +901,7 @@ async fn update_resource_content(
             .flatten();
             if let Some(html) = msg {
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
-                sqlx::query("UPDATE public.discussion_topics SET message = $2, updated_at = $3 WHERE id = $1")
+                sqlx::query("UPDATE discussion_topics SET message = $2, updated_at = $3 WHERE id = $1")
                     .bind(embed.id)
                     .bind(&updated)
                     .bind(now)
@@ -911,14 +911,14 @@ async fn update_resource_content(
         }
         "DiscussionEntry" => {
             let msg: Option<String> =
-                sqlx::query_scalar("SELECT message FROM public.discussion_entries WHERE id = $1")
+                sqlx::query_scalar("SELECT message FROM discussion_entries WHERE id = $1")
                     .bind(embed.id)
                     .fetch_optional(pool)
                     .await?
                     .flatten();
             if let Some(html) = msg {
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
-                sqlx::query("UPDATE public.discussion_entries SET message = $2, updated_at = $3 WHERE id = $1")
+                sqlx::query("UPDATE discussion_entries SET message = $2, updated_at = $3 WHERE id = $1")
                     .bind(embed.id)
                     .bind(&updated)
                     .bind(now)
@@ -928,7 +928,7 @@ async fn update_resource_content(
         }
         "CalendarEvent" => {
             let desc: Option<String> = sqlx::query_scalar(
-                "SELECT description FROM public.calendar_events WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                "SELECT description FROM calendar_events WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
             )
             .bind(embed.id)
             .bind(course_id)
@@ -937,7 +937,7 @@ async fn update_resource_content(
             .flatten();
             if let Some(html) = desc {
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
-                sqlx::query("UPDATE public.calendar_events SET description = $2, updated_at = $3 WHERE id = $1")
+                sqlx::query("UPDATE calendar_events SET description = $2, updated_at = $3 WHERE id = $1")
                     .bind(embed.id)
                     .bind(&updated)
                     .bind(now)
@@ -947,14 +947,14 @@ async fn update_resource_content(
         }
         "Course" => {
             let body: Option<String> =
-                sqlx::query_scalar("SELECT syllabus_body FROM public.courses WHERE id = $1")
+                sqlx::query_scalar("SELECT syllabus_body FROM courses WHERE id = $1")
                     .bind(course_id)
                     .fetch_optional(pool)
                     .await?
                     .flatten();
             if let Some(html) = body {
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
-                sqlx::query("UPDATE public.courses SET syllabus_body = $2, updated_at = $3 WHERE id = $1")
+                sqlx::query("UPDATE courses SET syllabus_body = $2, updated_at = $3 WHERE id = $1")
                     .bind(course_id)
                     .bind(&updated)
                     .bind(now)
@@ -964,7 +964,7 @@ async fn update_resource_content(
         }
         "Quizzes::Quiz" => {
             let desc: Option<String> = sqlx::query_scalar(
-                "SELECT description FROM public.quizzes WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                "SELECT description FROM quizzes WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
             )
             .bind(embed.id)
             .bind(course_id)
@@ -973,7 +973,7 @@ async fn update_resource_content(
             .flatten();
             if let Some(html) = desc {
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
-                sqlx::query("UPDATE public.quizzes SET description = $2, updated_at = $3 WHERE id = $1")
+                sqlx::query("UPDATE quizzes SET description = $2, updated_at = $3 WHERE id = $1")
                     .bind(embed.id)
                     .bind(&updated)
                     .bind(now)
@@ -988,7 +988,7 @@ async fn update_resource_content(
                 "quiz_questions"
             };
             let qdata: Option<String> = sqlx::query_scalar(&format!(
-                "SELECT question_data FROM public.{table} WHERE id = $1"
+                "SELECT question_data FROM {table} WHERE id = $1"
             ))
             .bind(embed.id)
             .fetch_optional(pool)
@@ -1006,7 +1006,7 @@ async fn update_resource_content(
                         }
                     }
                     sqlx::query(&format!(
-                        "UPDATE public.{table} SET question_data = $2, updated_at = $3 WHERE id = $1"
+                        "UPDATE {table} SET question_data = $2, updated_at = $3 WHERE id = $1"
                     ))
                     .bind(embed.id)
                     .bind(yaml::encode(&y))
@@ -1043,7 +1043,7 @@ async fn mark_embed_as_converted(
     now: chrono::NaiveDateTime,
 ) -> Result<(), JobError> {
     let raw: Option<String> =
-        sqlx::query_scalar("SELECT results FROM public.progresses WHERE id = $1")
+        sqlx::query_scalar("SELECT results FROM progresses WHERE id = $1")
             .bind(scan_id)
             .fetch_optional(pool)
             .await?
@@ -1118,7 +1118,7 @@ async fn mark_embed_as_converted(
             set_sym(root, "total_converted", Y::Int(prev_tc + 1));
         }
     }
-    sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
         .bind(scan_id)
         .bind(yaml::encode(&doc))
         .bind(now)
@@ -1152,8 +1152,8 @@ async fn perform_conversion(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let pool = env.pool;
     let now = env.now();
     let course_row: Option<(String, String)> = sqlx::query_as(
-        "SELECT c.name, COALESCE(a.uuid, '') FROM public.courses c
-         JOIN public.accounts a ON a.id = c.account_id
+        "SELECT c.name, COALESCE(a.uuid, '') FROM courses c
+         JOIN accounts a ON a.id = c.account_id
          WHERE c.id = $1",
     )
     .bind(course_id)
@@ -1174,7 +1174,7 @@ async fn perform_conversion(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 Y::Time(naive_utc_to_yaml_time(now)),
             ),
         ]);
-        sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
             .bind(progress_id)
             .bind(yaml::encode(&results))
             .bind(now)
@@ -1204,7 +1204,7 @@ async fn perform_conversion(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             Y::Time(naive_utc_to_yaml_time(now)),
         ),
     ]);
-    sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
         .bind(progress_id)
         .bind(yaml::encode(&results))
         .bind(now)
@@ -1230,7 +1230,7 @@ async fn perform_bulk(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let pool = env.pool;
     let now = env.now();
     let existing_raw: Option<String> =
-        sqlx::query_scalar("SELECT results FROM public.progresses WHERE id = $1")
+        sqlx::query_scalar("SELECT results FROM progresses WHERE id = $1")
             .bind(progress_id)
             .fetch_optional(pool)
             .await?
@@ -1239,8 +1239,8 @@ async fn perform_bulk(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         .unwrap_or_else(|_| Y::Hash(Vec::new()));
 
     let course_row: Option<(String, String)> = sqlx::query_as(
-        "SELECT c.name, COALESCE(a.uuid, '') FROM public.courses c
-         JOIN public.accounts a ON a.id = c.account_id
+        "SELECT c.name, COALESCE(a.uuid, '') FROM courses c
+         JOIN accounts a ON a.id = c.account_id
          WHERE c.id = $1",
     )
     .bind(course_id)
@@ -1259,7 +1259,7 @@ async fn perform_bulk(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
             );
             set_sym(pairs, "completed_at", Y::Time(naive_utc_to_yaml_time(now)));
         }
-        sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
             .bind(progress_id)
             .bind(yaml::encode(&results))
             .bind(now)
@@ -1269,7 +1269,7 @@ async fn perform_bulk(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     };
 
     let scan_raw: Option<String> =
-        sqlx::query_scalar("SELECT results FROM public.progresses WHERE id = $1")
+        sqlx::query_scalar("SELECT results FROM progresses WHERE id = $1")
             .bind(scan_id)
             .fetch_optional(pool)
             .await?
@@ -1364,7 +1364,7 @@ async fn perform_bulk(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         set_sym(pairs, "success", Y::Bool(failed == 0));
         set_sym(pairs, "completed_at", Y::Time(naive_utc_to_yaml_time(now)));
     }
-    sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
         .bind(progress_id)
         .bind(yaml::encode(&results))
         .bind(now)

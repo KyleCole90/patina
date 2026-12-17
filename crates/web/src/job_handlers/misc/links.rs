@@ -325,7 +325,7 @@ impl<'a> Validator<'a> {
                     return LinkStatus::MissingItem;
                 };
                 sqlx::query_scalar::<_, String>(
-                    "SELECT workflow_state FROM public.assignments WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                    "SELECT workflow_state FROM assignments WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
                 )
                 .bind(id)
                 .bind(self.course_id)
@@ -337,7 +337,7 @@ impl<'a> Validator<'a> {
             }
             "pages" | "wiki" => {
                 sqlx::query_scalar::<_, String>(
-                    "SELECT workflow_state FROM public.wiki_pages
+                    "SELECT workflow_state FROM wiki_pages
                      WHERE context_type = 'Course' AND context_id = $1 AND url = $2
                      ORDER BY CASE WHEN workflow_state = 'deleted' THEN 1 ELSE 0 END, id DESC LIMIT 1",
                 )
@@ -354,7 +354,7 @@ impl<'a> Validator<'a> {
                     return LinkStatus::MissingItem;
                 };
                 sqlx::query_scalar::<_, String>(
-                    "SELECT workflow_state FROM public.quizzes WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                    "SELECT workflow_state FROM quizzes WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
                 )
                 .bind(id)
                 .bind(self.course_id)
@@ -372,7 +372,7 @@ impl<'a> Validator<'a> {
                     return LinkStatus::MissingItem;
                 };
                 sqlx::query_scalar::<_, String>(
-                    "SELECT workflow_state FROM public.discussion_topics WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                    "SELECT workflow_state FROM discussion_topics WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
                 )
                 .bind(id)
                 .bind(self.course_id)
@@ -387,7 +387,7 @@ impl<'a> Validator<'a> {
                     return LinkStatus::MissingItem;
                 };
                 sqlx::query_as::<_, (String, Option<bool>)>(
-                    "SELECT file_state, locked FROM public.attachments WHERE id = $1",
+                    "SELECT file_state, locked FROM attachments WHERE id = $1",
                 )
                 .bind(id)
                 .fetch_optional(pool)
@@ -401,7 +401,7 @@ impl<'a> Validator<'a> {
                     return LinkStatus::MissingItem;
                 };
                 sqlx::query_scalar::<_, String>(
-                    "SELECT workflow_state FROM public.calendar_events WHERE id = $1",
+                    "SELECT workflow_state FROM calendar_events WHERE id = $1",
                 )
                 .bind(id)
                 .fetch_optional(pool)
@@ -416,7 +416,7 @@ impl<'a> Validator<'a> {
                         return LinkStatus::MissingItem;
                     };
                     sqlx::query_scalar::<_, String>(
-                        "SELECT workflow_state FROM public.content_tags WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                        "SELECT workflow_state FROM content_tags WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
                     )
                     .bind(item_id)
                     .bind(self.course_id)
@@ -430,7 +430,7 @@ impl<'a> Validator<'a> {
                         return LinkStatus::MissingItem;
                     };
                     sqlx::query_scalar::<_, String>(
-                        "SELECT workflow_state FROM public.context_modules WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+                        "SELECT workflow_state FROM context_modules WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
                     )
                     .bind(id)
                     .bind(self.course_id)
@@ -591,7 +591,7 @@ impl<'a> Validator<'a> {
     }
 
     async fn set_completion(&self, progress_id: i64, pct: f64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE public.progresses SET completion = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE progresses SET completion = $2, updated_at = $3 WHERE id = $1")
             .bind(progress_id)
             .bind(pct)
             .bind(self.env.now())
@@ -610,7 +610,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let now = env.now();
 
     let course_id: Option<i64> = sqlx::query_scalar(
-        "SELECT context_id FROM public.progresses WHERE id = $1 AND context_type = 'Course'",
+        "SELECT context_id FROM progresses WHERE id = $1 AND context_type = 'Course'",
     )
     .bind(progress_id)
     .fetch_optional(pool)
@@ -620,7 +620,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     };
 
     let course_row: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT syllabus_body, settings, root_account_id FROM public.courses WHERE id = $1",
+        "SELECT syllabus_body, settings, root_account_id FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -698,8 +698,8 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     // 3. Assessment questions
     let aqs: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
         "SELECT aq.id, aq.assessment_question_bank_id, aq.question_data
-         FROM public.assessment_questions aq
-         JOIN public.assessment_question_banks b ON b.id = aq.assessment_question_bank_id
+         FROM assessment_questions aq
+         JOIN assessment_question_banks b ON b.id = aq.assessment_question_bank_id
          WHERE aq.context_type = 'Course' AND aq.context_id = $1
            AND aq.workflow_state <> 'deleted' AND b.workflow_state <> 'deleted'
          ORDER BY aq.id ASC",
@@ -719,11 +719,11 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 
     // 4. Assignments (skip those backed by quiz or discussion_topic)
     let assignments: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT a.id, a.title, a.description FROM public.assignments a
+        "SELECT a.id, a.title, a.description FROM assignments a
          WHERE a.context_type = 'Course' AND a.context_id = $1
            AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
-           AND NOT EXISTS (SELECT 1 FROM public.quizzes q WHERE q.assignment_id = a.id AND q.workflow_state <> 'deleted')
-           AND NOT EXISTS (SELECT 1 FROM public.discussion_topics d WHERE d.assignment_id = a.id AND d.workflow_state <> 'deleted')
+           AND NOT EXISTS (SELECT 1 FROM quizzes q WHERE q.assignment_id = a.id AND q.workflow_state <> 'deleted')
+           AND NOT EXISTS (SELECT 1 FROM discussion_topics d WHERE d.assignment_id = a.id AND d.workflow_state <> 'deleted')
          ORDER BY a.id ASC",
     )
     .bind(course_id)
@@ -744,7 +744,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 
     // 5. Calendar events
     let events: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, description FROM public.calendar_events
+        "SELECT id, title, description FROM calendar_events
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -766,7 +766,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 
     // 6. Discussion topics
     let topics: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, message FROM public.discussion_topics
+        "SELECT id, title, message FROM discussion_topics
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -789,8 +789,8 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     // 7. ExternalUrl module items
     let mod_items: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT ct.context_module_id, cm.name, ct.title, ct.url
-         FROM public.content_tags ct
-         JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         FROM content_tags ct
+         JOIN context_modules cm ON cm.id = ct.context_module_id
          WHERE ct.context_type = 'Course' AND ct.context_id = $1
            AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
            AND ct.content_type = 'ExternalUrl'
@@ -832,7 +832,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 
     // 8. Quizzes + QuizQuestions
     let quizzes: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, description FROM public.quizzes
+        "SELECT id, title, description FROM quizzes
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -850,7 +850,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             });
         }
         let qqs: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, question_data FROM public.quiz_questions
+            "SELECT id, question_data FROM quiz_questions
              WHERE quiz_id = $1 AND workflow_state <> 'deleted'
              ORDER BY id ASC",
         )
@@ -870,7 +870,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 
     // 9. Wiki pages
     let pages: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT title, url, body FROM public.wiki_pages
+        "SELECT title, url, body FROM wiki_pages
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -928,7 +928,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         ),
         (Y::Symbol("version".into()), Y::Int(2)),
     ]);
-    sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
         .bind(progress_id)
         .bind(yaml::encode(&results))
         .bind(now)

@@ -178,10 +178,10 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let now = env.now();
     let week = now.date().iso_week();
     let mut tx = env.pool.begin().await?;
-    let message_id:i64=sqlx::query_scalar(&format!(r#"INSERT INTO public.messages_{}_{:02}
+    let message_id:i64=sqlx::query_scalar(&format!(r#"INSERT INTO messages_{}_{:02}
         (id,"to","from",subject,body,delay_for,dispatch_at,workflow_state,context_id,context_type,
          created_at,updated_at,path_type,from_name,to_email,root_account_id)
-        VALUES(nextval('public.messages_id_seq'),$1,$2,'Canvas Error Report',$3,0,$4,'staged',$5,'ErrorReport',
+        VALUES(nextval('messages_id_seq'),$1,$2,'Canvas Error Report',$3,0,$4,'staged',$5,'ErrorReport',
                $4,$4,'email','Instructure Canvas',true,$6) RETURNING id"#,week.year(),week.week()))
         .bind(destination).bind(email).bind(body).bind(now).bind(id).bind(report.account_id).fetch_one(&mut *tx).await?;
     let opts = RubyOptions {
