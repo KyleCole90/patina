@@ -305,8 +305,14 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
             .await?;
         }
     }
-    canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?;
+    let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?;
     tx.commit().await?;
+    if gained > 0 {
+        use canvas_web_core::routes::users::merge;
+        merge::enqueue_at(env.pool, now, merge::root_ids_job(user), 5)
+            .await
+            .map_err(|e| JobError::new(e.0))?;
+    }
     Ok(true)
 }
 
@@ -412,8 +418,14 @@ pub(super) async fn admin(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
         now,
     )
     .await?;
-    canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?;
+    let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?;
     tx.commit().await?;
+    if gained > 0 {
+        use canvas_web_core::routes::users::merge;
+        merge::enqueue_at(env.pool, now, merge::root_ids_job(user), 5)
+            .await
+            .map_err(|e| JobError::new(e.0))?;
+    }
     Ok(true)
 }
 
@@ -460,6 +472,51 @@ pub(super) async fn observer(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobEr
         WHERE root_account_id=$1 AND user_id=$2 AND observer_id=$3")
         .bind(row.root).bind(student).bind(observer).bind(row.batch).bind(&status).bind(now).execute(&mut *tx).await?.rows_affected()==0{
         return row.warning(env,format!("Can't delete a non-existent observer for observer: {o}, student: {s}")).await;
+    }
+    if status == "active" {
+        use canvas_db::enrollments_store as store;
+        use canvas_web_core::routes::enrollments::callbacks;
+        let ids:Vec<(i64,i64)>=sqlx::query_as("SELECT course_id,id FROM enrollments WHERE root_account_id=$1 AND user_id=$2 AND type='StudentEnrollment' AND workflow_state IN ('active','invited') ORDER BY id")
+            .bind(row.root).bind(student).fetch_all(&mut *tx).await?;
+        for (course, id) in ids {
+            let Some(e) = store::enrollment_in_course(env.pool, course, id).await? else {
+                continue;
+            };
+            let Some(course) = store::course_by_id(env.pool, course).await? else {
+                continue;
+            };
+            let Some(section) = store::section_by_id(env.pool, e.course_section_id).await? else {
+                continue;
+            };
+            let term = store::term_by_id(env.pool, row.root, course.enrollment_term_id).await?;
+            let overrides = store::term_overrides(env.pool, &[course.enrollment_term_id]).await?;
+            let mut linked = callbacks::plan_linked(
+                env.pool,
+                &course,
+                &e,
+                None,
+                &e.workflow_state,
+                &section,
+                term.as_ref(),
+                &overrides,
+                now,
+            )
+            .await
+            .map_err(|e| JobError::new(e.0))?;
+            linked.retain(|l| l.observer_id == observer);
+            callbacks::write_linked(&mut tx, &e, &e.workflow_state, &linked, now).await?;
+        }
+    } else {
+        let ids:Vec<i64>=sqlx::query_scalar("SELECT id FROM enrollments WHERE root_account_id=$1 AND user_id=$2 AND associated_user_id=$3 AND type='ObserverEnrollment' AND workflow_state<>'deleted'")
+            .bind(row.root).bind(observer).bind(student).fetch_all(&mut *tx).await?;
+        if !ids.is_empty() {
+            crate::job_handlers::courses::sections::destroy_batch(
+                env,
+                canvas_db::default_shard_id(env.pool).await?,
+                &ids,
+            )
+            .await?;
+        }
     }
     canvas_db::courses_rows::sync_user_account_associations(&mut tx, observer, false, now).await?;
     tx.commit().await?;

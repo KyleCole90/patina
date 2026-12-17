@@ -1,10 +1,12 @@
 //! SIS::CSV::ImportRefactored. Each segment reads rows by their zero-based
 //! index in one attachment. Diagnostics use one-based CSV line numbers.
 mod csv_file;
+mod enrollment;
 mod files;
 mod groups;
 mod identity;
 mod structure;
+mod teaching;
 use super::{Call, Env, JobError, PerformableMethod, R, RubyJob};
 use canvas_core::yaml::{self, Value as V};
 use canvas_web_core::file_store;
@@ -106,13 +108,17 @@ impl Row<'_> {
         Ok(())
     }
 
-    async fn apply(&self, env: &Env<'_>) -> Result<bool, JobError> {
+    async fn apply(&self, env: &Env<'_>, favorites: &mut Vec<i64>) -> Result<bool, JobError> {
         match self.file.kind {
             "group_category" | "group" => groups::group(env, self).await,
             "user" | "login" => identity::user(env, self).await,
             "admin" => identity::admin(env, self).await,
             "user_observer" => identity::observer(env, self).await,
             "change_sis_id" => identity::change_id(env, self).await,
+            "course" | "abstract_course" => teaching::course(env, self).await,
+            "section" => teaching::section(env, self).await,
+            "xlist" => teaching::xlist(env, self).await,
+            "enrollment" => enrollment::apply(env, self, favorites).await,
             "group_membership" => groups::membership(env, self).await,
             "account" => structure::account(env, self).await,
             "term" => structure::term(env, self).await,
@@ -285,6 +291,7 @@ impl Batch {
         .execute(env.pool)
         .await?;
         let mut count = 0i64;
+        let mut favorites = Vec::new();
         for (i, fields) in file.rows.iter().enumerate().skip(index).take(size) {
             if fields.iter().all(String::is_empty) {
                 continue;
@@ -298,9 +305,31 @@ impl Batch {
                 line: i + 2,
                 options: &self.options,
             };
-            if row.apply(env).await? {
+            if row.apply(env, &mut favorites).await? {
                 count += 1;
             }
+        }
+        for ids in favorites.chunks(1000) {
+            use super::{RubyOptions, Strand, priority, ruby};
+            let method = PerformableMethod::on_class("Enrollment", "batch_add_to_favorites")
+                .arg(R::Array(ids.iter().copied().map(R::Int).collect()))
+                .sender(if env.local {
+                    ruby::Sender::Other
+                } else {
+                    ruby::Sender::Bypass
+                });
+            let opts = RubyOptions {
+                priority: priority::LOW,
+                max_attempts: 1,
+                strand: Strand::One(format!("batch_add_to_favorites_{}", self.root)),
+                shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+                ..Default::default()
+            };
+            let mut tx = canvas_db::shards::job_transaction(env.pool).await?;
+            ruby::enqueue(&mut tx, &RubyJob::PerformableMethod(method), &opts, env.now())
+                .await
+                .map_err(|e| JobError::new(format!("{e:?}")))?;
+            tx.commit().await?;
         }
         sqlx::query("UPDATE parallel_importers SET ended_at=$2,updated_at=$2,workflow_state='completed',rows_processed=$3 WHERE id=$1")
             .bind(segment).bind(env.now()).bind(count).execute(env.pool).await?;
@@ -471,7 +500,11 @@ async fn import_matches_rails_rows_and_files() {
                     row[field] = reference[field].clone();
                 }
             }
-            if matches!(table.as_str(), "groups" | "group_memberships") && row["uuid"] != reference["uuid"] {
+            if matches!(
+                table.as_str(),
+                "enrollments" | "courses" | "groups" | "group_memberships"
+            ) && row["uuid"] != reference["uuid"]
+            {
                 assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
                 row["uuid"] = reference["uuid"].clone();
             }

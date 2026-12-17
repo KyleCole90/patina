@@ -287,6 +287,11 @@ pub(super) async fn account(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
     row.change(&mut tx, "Account", id, previous.as_deref(), state, now)
         .await?;
     tx.commit().await?;
+    if previous.is_none() {
+        canvas_web_core::routes::accounts::invalidate_inherited_caches_on_create(env.pool, id, now)
+            .await
+            .map_err(|e| JobError::new(e.0))?;
+    }
     if rebuild {
         for method in [
             PerformableMethod::on_record("Account", id, "update_account_associations"),
