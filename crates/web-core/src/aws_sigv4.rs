@@ -60,15 +60,17 @@ pub fn sign_post(
     signed
 }
 
-/// The headers that sign a GET to `url` (extracts host, path, and query):
-/// `headers` (lowercase names) plus x-amz-date, x-amz-content-sha256,
-/// optional session token, and `authorization`.
-pub fn sign_get(
+/// The headers that sign an arbitrary HTTP request to `url` (extracts host,
+/// path, and query): `headers` (lowercase names) plus x-amz-date,
+/// x-amz-content-sha256, optional session token, and `authorization`.
+pub fn sign_request(
+    method: &str,
     creds: &Creds,
     service: &str,
     region: &str,
     url: &str,
     headers: &[(&str, &str)],
+    body: &[u8],
     now: DateTime<Utc>,
 ) -> Vec<(String, String)> {
     let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -77,9 +79,16 @@ pub fn sign_get(
         None => (without_scheme, "/"),
     };
     let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let mut query_parts: Vec<&str> = if query.is_empty() {
+        Vec::new()
+    } else {
+        query.split('&').collect()
+    };
+    query_parts.sort();
+    let canonical_query = query_parts.join("&");
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date = now.format("%Y%m%d").to_string();
-    let payload_hash = hex(&Sha256::digest(b""));
+    let payload_hash = hex(&Sha256::digest(body));
     let mut signed: Vec<(String, String)> =
         headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string())).collect();
     signed.push(("host".into(), host.to_string()));
@@ -91,7 +100,7 @@ pub fn sign_get(
     signed.sort();
     let canonical_headers: String = signed.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
     let names = signed.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
-    let canonical = format!("GET\n{path}\n{query}\n{canonical_headers}\n{names}\n{payload_hash}");
+    let canonical = format!("{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{names}\n{payload_hash}");
     let scope = format!("{date}/{region}/{service}/aws4_request");
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
@@ -105,6 +114,20 @@ pub fn sign_get(
     signed.retain(|(k, _)| k != "host");
     signed.push(("authorization".into(), auth));
     signed
+}
+
+/// The headers that sign a GET to `url` (extracts host, path, and query):
+/// `headers` (lowercase names) plus x-amz-date, x-amz-content-sha256,
+/// optional session token, and `authorization`.
+pub fn sign_get(
+    creds: &Creds,
+    service: &str,
+    region: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    now: DateTime<Utc>,
+) -> Vec<(String, String)> {
+    sign_request("GET", creds, service, region, url, headers, b"", now)
 }
 
 /// Shared by request headers, presigned URLs and S3 form policies.

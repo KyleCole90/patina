@@ -505,22 +505,24 @@ async fn archive_matches_rails() {
     let (id, tag, handler): (i64, String, String) = serde_json::from_str(field("INPUT ")).unwrap();
     let course: i64 = field("COURSE ").parse().unwrap();
     let migration: i64 = field("MIGRATION ").parse().unwrap();
-    let store = canvas_web_core::file_store::LocalStore::from_env(true).unwrap();
-    let remote = log.lines().find_map(|line| line.strip_prefix("GET "));
-    if tag == archive::TAG && remote.is_none() {
-        let input: i64 = field("ATTACHMENT ").parse().unwrap();
-        store
-            .write(
-                input,
-                "inputs.zip",
-                &STANDARD.decode(field("INPUT_BYTES ")).unwrap(),
-            )
-            .unwrap();
-    }
     let pool = sqlx::PgPool::connect(&std::env::var("CANVAS_RUST_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
     let app = test_app(&pool);
+    let now: chrono::NaiveDateTime = "2026-04-02T00:00:00".parse().unwrap();
+    let store = canvas_web_core::file_store::LocalStore::from_env(true).unwrap();
+    let remote = log.lines().find_map(|line| line.strip_prefix("GET "));
+    if tag == archive::TAG && remote.is_none() {
+        let input: i64 = field("ATTACHMENT ").parse().unwrap();
+        let att = canvas_db::files_store::attachment_by_id(&pool, input)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .write_attachment(&att, &STANDARD.decode(field("INPUT_BYTES ")).unwrap(), now)
+            .await
+            .unwrap();
+    }
     let env = Env {
         pool: &pool,
         flags: &app.flags,
@@ -600,9 +602,7 @@ async fn archive_matches_rails() {
                 oracle["id"] = actual["attachment_id"].clone();
                 assert_eq!(attachment, oracle);
                 assert_eq!(
-                    store
-                        .read(source, attachment["filename"].as_str().unwrap())
-                        .unwrap(),
+                    store.read_attachment(&pool, &source_row, now).await.unwrap(),
                     STANDARD.decode(field("INPUT_BYTES ")).unwrap()
                 );
                 expected["attachment_id"] = actual["attachment_id"].clone();
@@ -615,12 +615,14 @@ async fn archive_matches_rails() {
                 }
             }
             if table == "attachments" {
-                let bytes = store
-                    .read(
-                        actual["id"].as_i64().unwrap(),
-                        actual["filename"].as_str().unwrap(),
-                    )
-                    .unwrap();
+                let att_row = canvas_db::files_store::attachment_by_id(
+                    &pool,
+                    actual["id"].as_i64().unwrap(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let bytes = store.read_attachment(&pool, &att_row, now).await.unwrap();
                 assert_eq!(
                     bytes,
                     STANDARD

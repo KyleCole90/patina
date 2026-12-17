@@ -134,6 +134,10 @@ impl LocalStore {
             }
         }
 
+        if storage == "s3" && path_prefix == "tmp/files" {
+            path_prefix = "attachments".to_string();
+        }
+
         let bucket = match storage.as_str() {
             "local" => None,
             "s3" => Some(s3::Bucket::load(&root, env_name, test_mode)?),
@@ -204,6 +208,52 @@ impl LocalStore {
 
     pub fn exists(&self, path_id: i64, filename: &str) -> bool {
         self.full_filename(path_id, filename).is_file()
+    }
+
+    pub async fn read_attachment(
+        &self,
+        pool: &canvas_db::PgPool,
+        att: &AttachmentRow,
+        now: NaiveDateTime,
+    ) -> std::io::Result<Vec<u8>> {
+        let target = if let Some(root_id) = att.root_attachment_id {
+            fdb::attachment_by_id(pool, root_id)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                .unwrap_or_else(|| att.clone())
+        } else {
+            att.clone()
+        };
+        if let Some((bucket, key)) = self.s3_object(&target) {
+            return bucket.get_bytes(&key, now).await;
+        }
+        let name = target
+            .filename
+            .as_deref()
+            .or(att.filename.as_deref())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing attachment filename"))?;
+        self.read(target.id, name)
+    }
+
+    pub async fn write_attachment(
+        &self,
+        att: &AttachmentRow,
+        bytes: &[u8],
+        now: NaiveDateTime,
+    ) -> std::io::Result<()> {
+        if let Some((bucket, key)) = self.s3_object(att) {
+            let ct = att
+                .content_type
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream");
+            return bucket.put_bytes(&key, ct, bytes, now).await;
+        }
+        let name = att
+            .filename
+            .as_deref()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing attachment filename"))?;
+        self.write(att.id, name, bytes).map(|_| ())
     }
 }
 

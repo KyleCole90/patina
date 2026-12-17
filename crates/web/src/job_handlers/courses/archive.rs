@@ -151,10 +151,10 @@ where
         let att = files::attachment_by_id(env.pool, id)
             .await?
             .ok_or_else(|| JobError::not_found("Attachment"))?;
-        let (path, name) = fs::resolve_storage_location(env.pool, &att)
-            .await?
-            .ok_or_else(|| JobError::not_found("Attachment file"))?;
-        return store.read(path, &name).map_err(file_error);
+        return store
+            .read_attachment(env.pool, &att, env.now())
+            .await
+            .map_err(file_error);
     }
     let Some(R::Str(url)) = url else {
         return Err(JobError::new("File required for content migration."));
@@ -180,6 +180,50 @@ where
         .execute(env.pool)
         .await?;
     Ok(response.body)
+}
+
+async fn find_existing_for_md5(
+    env: &Env<'_>,
+    store: &fs::LocalStore,
+    row: &files::AttachmentRow,
+) -> Result<Option<i64>, JobError> {
+    let (Some(md5), Some(ns), Some(ct)) = (
+        row.md5.as_deref().filter(|s| !s.is_empty()),
+        row.namespace.as_deref().filter(|s| !s.is_empty()),
+        row.content_type.as_deref().filter(|s| !s.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.attachments
+         WHERE md5 = $1 AND namespace = $2 AND root_attachment_id IS NULL
+           AND content_type = $3 AND instfs_uuid IS NULL
+           AND filename IS NOT NULL AND workflow_state <> 'pending_upload'
+           AND id <> $4
+         ORDER BY id",
+    )
+    .bind(md5)
+    .bind(ns)
+    .bind(ct)
+    .bind(row.id)
+    .fetch_all(env.pool)
+    .await?;
+    for cid in ids {
+        let Some(cand) = files::attachment_by_id(env.pool, cid).await? else {
+            continue;
+        };
+        let exists = if let Some((bucket, key)) = store.s3_object(&cand) {
+            bucket.exists(&key, env.now()).await.unwrap_or(false)
+        } else {
+            cand.filename
+                .as_deref()
+                .is_some_and(|fname| store.exists(cand.id, fname))
+        };
+        if exists {
+            return Ok(Some(cand.id));
+        }
+    }
+    Ok(None)
 }
 
 async fn save(
@@ -241,7 +285,13 @@ async fn save(
         position,
     )
     .await?;
-    if let Err(error) = store.write(row.id, &filename, bytes) {
+    if let Some(root_id) = find_existing_for_md5(env, store, &row).await? {
+        sqlx::query("UPDATE public.attachments SET root_attachment_id=$2 WHERE id=$1")
+            .bind(row.id)
+            .bind(root_id)
+            .execute(env.pool)
+            .await?;
+    } else if let Err(error) = store.write_attachment(&row, bytes, env.now()).await {
         sqlx::query("DELETE FROM public.attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)
