@@ -1223,7 +1223,6 @@ pub async fn sync_module_requirement_done(
     };
     let mut perm = ModPerm::load(call, scope, None, &[cm_id], &[tag_id]).await?;
     let now = call.ctx.clock.now_naive();
-    let yaml = crate::api::raised::stored_yaml;
     let prog = if complete {
         let is_student = perm
             .ask(|p| {
@@ -1247,13 +1246,38 @@ pub async fn sync_module_requirement_done(
         };
         prog
     };
+    let action = if complete { RequirementChange::MarkDone } else { RequirementChange::UndoIfMet };
+    change_requirement(pool, &mut perm, &course, &cm, prog, tag_id, action, now).await
+}
+
+/// The planner only undoes met checkboxes. A direct undo on a module item
+/// reevaluates the progression even if no requirement was marked as met.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RequirementChange {
+    MarkDone,
+    UndoIfMet,
+    Undo,
+}
+
+pub async fn change_requirement(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    prog: ProgressionRow,
+    tag_id: i64,
+    action: RequirementChange,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let yaml = crate::api::raised::stored_yaml;
+    let complete = action == RequirementChange::MarkDone;
     // write-safety: on the done path evaluate_for may have created the progression
     let after = |f: Fallback| if complete { Fallback::after_write(f) } else { f };
     let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(|e| after(yaml(e)))?;
     let mut inc =
         mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref()).map_err(|e| after(yaml(e)))?;
     let is_met = met.iter().any(|r| r.id == tag_id && r.kind == "must_mark_done");
-    if complete == is_met {
+    if action != RequirementChange::Undo && complete == is_met {
         return Ok(());
     }
     if complete {
@@ -1264,6 +1288,14 @@ pub async fn sync_module_requirement_done(
             met.remove(i);
         }
         inc.retain(|r| r.id != tag_id);
+        // uncomplete_requirement marks the in-memory progression outdated.
+        // Only evaluate saves it. A preliminary UPDATE increments lock_version twice.
+        let mut pending = prog;
+        pending.current = Some(false);
+        pending.requirements_met = Some(mdb::dump_requirements_met(&met));
+        pending.incomplete_requirements = Some(mdb::dump_incomplete_requirements(&inc));
+        evaluate_existing(pool, perm, course, cm, pending, now).await?;
+        return Ok(());
     }
     let updated = mdb::update_progression_requirements_outdated(
         pool,
@@ -1274,7 +1306,7 @@ pub async fn sync_module_requirement_done(
     )
     .await
     .map_err(Fallback::after_write)?;
-    evaluate_existing(pool, &mut perm, &course, &cm, updated, now).await.map_err(Fallback::after_write)?;
+    evaluate_existing(pool, perm, course, cm, updated, now).await.map_err(Fallback::after_write)?;
     Ok(())
 }
 
