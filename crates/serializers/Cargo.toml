@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
 canvas-policy = { path = "../policy" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }

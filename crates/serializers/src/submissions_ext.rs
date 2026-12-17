@@ -1016,7 +1016,10 @@ fn submission_attempt_json_with_qs_version(
             .unwrap_or_else(|| av.rows.submission_versions.get(&s.id).copied().unwrap_or(0));
         let preview_url = format!(
             "{}/courses/{}/assignments/{}/submissions/{}?preview=1&version={version}",
-            av.view.origin, a.context_id, a.id, s.user_id
+            av.view.origin,
+            canvas_core::id::GlobalId(a.context_id).to_param(),
+            canvas_core::id::GlobalId(a.id).to_param(),
+            s.user_id
         );
         // Preserve key order: insert before `has_originality_report`, `proxy_submitter`, `external_tool_url`, `student_entered_score`.
         insert_before_any(

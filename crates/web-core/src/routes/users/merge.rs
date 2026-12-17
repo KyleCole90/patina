@@ -149,7 +149,8 @@ pub async fn merge_users(
 
     // items, in order
     let source = if confirmation.is_some() { r#""cc_confirmation""# } else { "nil" };
-    let mut items: Vec<(i64, &str, String)> = vec![(target_id, "logs", yaml_str(&format!("{{merger_id: {me}, source: {source}}}")))];
+    let rel_me = canvas_db::shards::relative_id_for_parent(pool, me, target_id).await?;
+    let mut items: Vec<(i64, &str, String)> = vec![(target_id, "logs", yaml_str(&format!("{{merger_id: {rel_me}, source: {source}}}")))];
     if move_avatar {
         for (attr, value) in [
             ("avatar_image_source", &from.avatar_image_source),

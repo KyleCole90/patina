@@ -331,7 +331,7 @@ impl Vars13 {
                         .or(lti)
                 } else {
                     Some(opaque.unwrap_or_else(|| {
-                        hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + id), enc_key)
+                        hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, id)), enc_key)
                     }))
                 };
                 if let Some(v) = observed_id {

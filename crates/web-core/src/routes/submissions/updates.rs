@@ -24,18 +24,18 @@ pub async fn enqueue_submission_save_jobs(
         return Ok(());
     }
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let shard_id = shard_id_from_default(default_shard);
-    let to_gid = |id: i64| {
-        if default_shard == 0 {
-            id
-        } else {
-            default_shard * 10_000_000_000_000 + id
-        }
+    let cgid = canvas_core::id::GlobalId(course_id);
+    let (local_course, job_shard) = if cgid.shard() == 0 {
+        (course_id, default_shard)
+    } else {
+        (cgid.local(), cgid.shard())
     };
-    let mut conn = pool.acquire().await?;
+    let shard_id = shard_id_from_default(job_shard);
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
+    let mut tx = canvas_db::shards::job_transaction(pool).await?;
 
     let clear_job = RubyJob::PerformableMethod(
-        PerformableMethod::on_record("Course", course_id, "clear_todo_list_cache")
+        PerformableMethod::on_record("Course", local_course, "clear_todo_list_cache")
             .arg(RubyValue::Symbol("admins".into()))
             .sender(Sender::SelfObject),
     );
@@ -46,7 +46,7 @@ pub async fn enqueue_submission_save_jobs(
         shard_id,
         ..RubyOptions::default()
     };
-    enqueue(&mut conn, &clear_job, &clear_opts, now)
+    enqueue(&mut tx, &clear_job, &clear_opts, now)
         .await
         .map_err(Fallback::after_write)?;
 
@@ -55,8 +55,10 @@ pub async fn enqueue_submission_save_jobs(
         if !seen.insert(sub_id) {
             continue;
         }
+        let sgid = canvas_core::id::GlobalId(sub_id);
+        let local_sub = if sgid.shard() == 0 { sub_id } else { sgid.local() };
         let mod_job = RubyJob::PerformableMethod(
-            PerformableMethod::on_record("Submission", sub_id, "context_module_action")
+            PerformableMethod::on_record("Submission", local_sub, "context_module_action")
                 .sender(Sender::SelfObject),
         );
         let mod_opts = RubyOptions {
@@ -65,10 +67,11 @@ pub async fn enqueue_submission_save_jobs(
             shard_id,
             ..RubyOptions::default()
         };
-        enqueue(&mut conn, &mod_job, &mod_opts, now)
+        enqueue(&mut tx, &mod_job, &mod_opts, now)
             .await
             .map_err(Fallback::after_write)?;
     }
+    tx.commit().await.map_err(Fallback::after_write)?;
     Ok(())
 }
 

@@ -39,7 +39,7 @@ pub mod settings;
 pub mod tool_configurations_api;
 pub mod tool_finder;
 use axum::response::Response;
-use canvas_core::id::{GlobalId, IDS_PER_SHARD};
+use canvas_core::id::GlobalId;
 use canvas_db::PgPool;
 use canvas_db::lti_rows::{self as db, AccountRow, CourseRow, GroupRow};
 use canvas_flags::{Env as FlagEnv, Target};
@@ -275,7 +275,7 @@ impl<'a> Env<'a> {
             .ctx
             .app
             .encryption_keys.current();
-        let global_id = self.shard * IDS_PER_SHARD + context_id;
+        let global_id = canvas_db::shards::global_id(self.shard, context_id);
         let now = self.call.ctx.clock.now_naive();
         match context_type {
             "Course" => {

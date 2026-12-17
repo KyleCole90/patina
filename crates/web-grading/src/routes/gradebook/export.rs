@@ -161,8 +161,8 @@ pub async fn generate_csv(
     let mut students:Vec<Student>=sqlx::query_as(
         "SELECT u.id,e.id AS enrollment,coalesce(u.sortable_name,u.name,'') AS name,coalesce(cs.name,'') AS section,
                 e.type='StudentViewEnrollment' AS test, p.sis_user_id AS sis,p.unique_id AS login,p.integration_id AS integration
-         FROM public.enrollments e JOIN public.users u ON u.id=e.user_id JOIN public.course_sections cs ON cs.id=e.course_section_id
-         LEFT JOIN LATERAL (SELECT * FROM public.pseudonyms WHERE user_id=e.user_id AND account_id=$3 AND workflow_state='active'
+         FROM enrollments e JOIN users u ON u.id=e.user_id JOIN course_sections cs ON cs.id=e.course_section_id
+         LEFT JOIN LATERAL (SELECT * FROM pseudonyms WHERE user_id=e.user_id AND account_id=$3 AND workflow_state='active'
            ORDER BY sis_user_id IS NULL, position, id LIMIT 1) p ON TRUE
          WHERE e.course_id=$1 AND e.user_id=ANY($2) AND e.type IN ('StudentEnrollment','StudentViewEnrollment')
            AND (e.workflow_state='active' OR ($4 AND e.workflow_state='inactive') OR ($5 AND e.workflow_state='completed'))
@@ -243,7 +243,7 @@ pub async fn generate_csv(
     )
     .await?;
     for a in &assignments {
-        if a.anonymous_grading==Some(true)&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM public.submissions WHERE assignment_id=$1 AND workflow_state='graded' AND posted_at IS NULL)").bind(a.id).fetch_one(pool).await?{hidden.insert(a.id);}
+        if a.anonymous_grading==Some(true)&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM submissions WHERE assignment_id=$1 AND workflow_state='graded' AND posted_at IS NULL)").bind(a.id).fetch_one(pool).await?{hidden.insert(a.id);}
         if a.grading_type.as_deref() == Some("gpa_scale") {
             gpa.insert(
                 a.id,
@@ -405,14 +405,14 @@ pub async fn generate_csv(
         let enrollments: Vec<i64> = batch.iter().map(|s| s.enrollment).collect();
         let subs:Vec<(i64,i64,bool,Option<f64>,Option<i64>)>=sqlx::query_as(
             "SELECT user_id,assignment_id,coalesce(excused,false),score::float8,grading_period_id
-             FROM public.submissions WHERE assignment_id=ANY($1) AND user_id=ANY($2) AND workflow_state <> 'deleted'")
+             FROM submissions WHERE assignment_id=ANY($1) AND user_id=ANY($2) AND workflow_state <> 'deleted'")
              .bind(&assignment_ids).bind(&users).fetch_all(pool).await?;
         let subs: HashMap<_, _> = subs
             .into_iter()
             .map(|(u, a, e, s, p)| ((u, a), (e, s, p)))
             .collect();
         let cells:Vec<(i64,i64,Option<String>)>=sqlx::query_as(
-            "SELECT user_id,custom_gradebook_column_id,content FROM public.custom_gradebook_column_data
+            "SELECT user_id,custom_gradebook_column_id,content FROM custom_gradebook_column_data
              WHERE custom_gradebook_column_id=ANY($1) AND user_id=ANY($2)")
              .bind(&column_ids).bind(&users).fetch_all(pool).await?;
         let cells: HashMap<_, _> = cells.into_iter().map(|(u, c, s)| ((u, c), s)).collect();
@@ -420,7 +420,7 @@ pub async fn generate_csv(
             "SELECT enrollment_id,assignment_group_id,current_points::float8,final_points::float8,
                     current_score::float8,unposted_current_score::float8,final_score::float8,unposted_final_score::float8,
                     override_score::float8,cs.name AS status
-             FROM public.scores s LEFT JOIN public.custom_grade_statuses cs ON cs.id=s.custom_grade_status_id
+             FROM scores s LEFT JOIN custom_grade_statuses cs ON cs.id=s.custom_grade_status_id
              WHERE s.enrollment_id=ANY($1) AND s.workflow_state='active'
              AND ((assignment_group_id IS NOT NULL AND grading_period_id IS NULL)
                  OR (assignment_group_id IS NULL AND grading_period_id IS NOT DISTINCT FROM $2))")

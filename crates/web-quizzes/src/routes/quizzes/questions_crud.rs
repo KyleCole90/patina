@@ -81,7 +81,7 @@ impl FirstEdit {
         };
         let group_id = match quiz.assignment_group_id {
             Some(id) => id,
-            None => qdb::ensure_default_assignment_group_id(pool, course_id, root_account_id).await?,
+            None => qdb::ensure_default_assignment_group_id(pool, course_id, root_account_id, now).await?,
         };
         // `build_assignment` saves title, due date, group and workflow; the
         // quiz's `update_assignment` then syncs the rest, points included

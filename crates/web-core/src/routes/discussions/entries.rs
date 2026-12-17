@@ -15,17 +15,19 @@ pub async fn enqueue_materialized_view_update(
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
-    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard_id);
-    let global_topic_id = if default_shard_id == 0 {
-        topic_id
+    let gid = canvas_core::id::GlobalId(topic_id);
+    let (local_topic_id, job_shard) = if gid.shard() == 0 {
+        (topic_id, default_shard_id)
     } else {
-        default_shard_id * 10_000_000_000_000 + topic_id
+        (gid.local(), gid.shard())
     };
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(job_shard);
+    let global_topic_id = canvas_db::shards::global_id(default_shard_id, topic_id);
     let xlog = canvas_db::discussions_store::current_xlog_location(pool).await?;
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
         canvas_jobs::ruby::PerformableMethod::on_record(
             "DiscussionTopic::MaterializedView",
-            topic_id,
+            local_topic_id,
             "update_materialized_view",
         )
         .kwargs(vec![
@@ -39,10 +41,11 @@ pub async fn enqueue_materialized_view_update(
         shard_id: shard_opt,
         ..canvas_jobs::ruby::RubyOptions::default()
     };
-    let mut conn = pool.acquire().await?;
+    let mut tx = canvas_db::shards::job_transaction(pool).await?;
     // write-safety: singleton job; Rails' rerun updates the same row
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+    canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
+    tx.commit().await.map_err(Fallback::after_write)?;
     Ok(())
 }

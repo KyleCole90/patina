@@ -64,8 +64,8 @@ pub async fn apply_score(app: &AppState, env: &Env<'_>, call: &Call) -> Result<(
     } = grading_scope(app, env, *course, *teacher, false).await?;
     let request_id = call.job_id.to_string();
     let rows:Vec<(i64,i64,i64,Option<f64>)>=sqlx::query_as(
-      "SELECT s.id,s.assignment_id,s.user_id,a.points_possible::float8 FROM public.submissions s
-       JOIN public.assignments a ON a.id=s.assignment_id
+      "SELECT s.id,s.assignment_id,s.user_id,a.points_possible::float8 FROM submissions s
+       JOIN assignments a ON a.id=s.assignment_id
        WHERE a.context_type='Course' AND a.context_id=$1 AND a.id=ANY($2)
          AND a.submission_types <> 'not_graded'
          AND (a.moderated_grading IS NOT TRUE OR (a.grades_published_at IS NOT NULL AND a.final_grader_id=$3))

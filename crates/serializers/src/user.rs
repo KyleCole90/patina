@@ -297,11 +297,12 @@ impl View<'_> {
     /// `user_display_json(user, parent_context, includes)`.
     pub fn user_display_json(&self, user: i64, course: Option<i64>, includes: &[String]) -> Json {
         let u = self.user(user);
+        let uid_param = canvas_core::id::GlobalId(u.id).to_param();
         let html_url = match course {
-            Some(c) => format!("/courses/{c}/users/{}", u.id),
+            Some(c) => format!("/courses/{}/users/{uid_param}", canvas_core::id::GlobalId(c).to_param()),
             // `ApplicationController#user_url`: your own is your profile
-            None if self.viewer == Some(u.id) => format!("/about/{}", u.id),
-            None => format!("/users/{}", u.id),
+            None if self.viewer == Some(u.id) => format!("/about/{uid_param}"),
+            None => format!("/users/{uid_param}"),
         };
         let mut json = Map::new();
         json.insert("id".into(), u.id.into());

@@ -2856,7 +2856,10 @@ async fn create_submission_action(
         let mut resp = call.enc.render(StatusCode::CREATED, Value::Object(obj));
         let loc = format!(
             "{}/api/v1/courses/{}/assignments/{}/submissions/{}",
-            call.origin, ctx.course.id, asg.id, viewer
+            call.origin,
+            canvas_core::id::GlobalId(ctx.course.id).to_param(),
+            canvas_core::id::GlobalId(asg.id).to_param(),
+            canvas_core::id::GlobalId(viewer).to_param()
         );
         if let Ok(hv) = axum::http::HeaderValue::from_str(&loc) {
             resp.headers_mut().insert(axum::http::header::LOCATION, hv);

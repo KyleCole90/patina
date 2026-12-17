@@ -2600,11 +2600,17 @@ pub async fn enqueue_infer_encoding(
     now: chrono::NaiveDateTime,
 ) -> Result<(), crate::api::Fallback> {
     use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, Sender};
+    let gid = canvas_core::id::GlobalId(id);
+    let (local_id, job_shard) = if gid.shard() == 0 {
+        (id, shard)
+    } else {
+        (gid.local(), gid.shard())
+    };
     let job = RubyJob::PerformableMethod(
-        PerformableMethod::on_record("Attachment", id, "infer_encoding").sender(Sender::SelfObject),
+        PerformableMethod::on_record("Attachment", local_id, "infer_encoding").sender(Sender::SelfObject),
     );
     let opts = RubyOptions {
-        shard_id: ruby::shard_id_from_default(shard),
+        shard_id: ruby::shard_id_from_default(job_shard),
         ..Default::default()
     };
     ruby::enqueue(conn, &job, &opts, now).await.map_err(crate::api::Fallback::after_write)?;

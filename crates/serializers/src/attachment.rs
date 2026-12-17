@@ -404,7 +404,7 @@ pub fn attachment_json(
                 q.insert("access_token", tok.to_string());
                 q.insert("instfs_id", ifs.to_string());
             }
-            Some(format!("{origin}/files/{}/download?{}", a.id, encode_query(&q)))
+            Some(format!("{origin}/files/{}/download?{}", canvas_core::id::GlobalId(a.id).to_param(), encode_query(&q)))
         };
         if thumb.is_none()
             && a.content_type.as_deref() == Some("image/svg+xml")
@@ -760,16 +760,16 @@ pub fn folder_json(
     if p.feature_enabled(p.site_admin(), "files_a11y_rewrite") {
         m.insert(
             "all_url".into(),
-            format!("{origin}/api/v1/folders/{}/all", f.id).into(),
+            format!("{origin}/api/v1/folders/{}/all", canvas_core::id::GlobalId(f.id).to_param()).into(),
         );
     }
     m.insert(
         "folders_url".into(),
-        format!("{origin}/api/v1/folders/{}/folders", f.id).into(),
+        format!("{origin}/api/v1/folders/{}/folders", canvas_core::id::GlobalId(f.id).to_param()).into(),
     );
     m.insert(
         "files_url".into(),
-        format!("{origin}/api/v1/folders/{}/files", f.id).into(),
+        format!("{origin}/api/v1/folders/{}/files", canvas_core::id::GlobalId(f.id).to_param()).into(),
     );
     m.insert("files_count".into(), files_count.into());
     m.insert("folders_count".into(), folders_count.into());

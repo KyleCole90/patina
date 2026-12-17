@@ -364,7 +364,7 @@ pub async fn context_login(
     // writes from here on
     let now_naive = ctx.clock.now_naive();
     if let (Some(primary_id), Some(tag_id)) = (migrate, spec.tag_id) {
-        let rl_1_1 = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag_id), &enc_key);
+        let rl_1_1 = hmac_sha1_hex(&format!("content_tag_{}", canvas_db::shards::global_id(shard, tag_id)), &enc_key);
         rows::set_lti_1_1_id(pool, primary_id, &rl_1_1, now_naive).await?;
         // the launch reads the link after the save
         if let Some(l) = link.as_mut().filter(|l| l.id == primary_id) {
@@ -375,13 +375,13 @@ pub async fn context_login(
     let user_opaque = match user_ctx_id.clone() {
         Some(id) => id,
         None => {
-            let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user_id), &enc_key);
+            let id = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, user_id)), &enc_key);
             db::set_user_lti_context_id(pool, user_id, &id, now_naive).await?;
             id
         }
     };
     let now = ctx.clock.now().timestamp();
-    let dk_global = (shard * IDS_PER_SHARD + dk_id).to_string();
+    let dk_global = canvas_db::shards::global_id(shard, dk_id).to_string();
     let deployment_id = installation.deployment_id(ctx, tool.id, shard, &ctx_opaque_id).await?;
     super::eula::validate_message(&iss, &target_link_uri)?;
     let launch_rl_id = link.as_ref().map(|l| l.resource_link_uuid.clone()).unwrap_or_else(|| ctx_opaque_id.clone());

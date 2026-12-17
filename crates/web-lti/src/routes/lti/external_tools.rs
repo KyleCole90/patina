@@ -340,7 +340,7 @@ pub(super) async fn index_action(
                 return denied();
             }
             let chain = db::account_chain(e.pool, c.account_id).await?;
-            let url = format!("{}/api/v1/courses/{}/external_tools", e.call.origin, c.id);
+            let url = format!("{}/api/v1/courses/{}/external_tools", e.call.origin, crate::shard::to_param(c.id));
             (vec![c.id], chain, vec![], c.root_account_id, url, c.account_id)
         }
         IndexContext::Account(a) => {
@@ -348,7 +348,7 @@ pub(super) async fn index_action(
                 return denied();
             }
             let chain = db::account_chain(e.pool, a.id).await?;
-            let url = format!("{}/api/v1/accounts/{}/external_tools", e.call.origin, a.id);
+            let url = format!("{}/api/v1/accounts/{}/external_tools", e.call.origin, crate::shard::to_param(a.id));
             (vec![], chain, vec![], a.resolved_root_id(), url, a.id)
         }
         IndexContext::Group(g) => {
@@ -364,7 +364,7 @@ pub(super) async fn index_action(
                 (vec![], g.context_id)
             };
             let chain = db::account_chain(e.pool, acc_id).await?;
-            let url = format!("{}/api/v1/groups/{}/external_tools", e.call.origin, g.id);
+            let url = format!("{}/api/v1/groups/{}/external_tools", e.call.origin, crate::shard::to_param(g.id));
             (c_ids, chain, vec![g.id], g.root_account_id, url, acc_id)
         }
     };
@@ -674,9 +674,13 @@ async fn create_configured(
         .map(|s| (*s).to_string())
         .collect();
     let settings_yaml = dump_settings(&settings);
+    let now = e.call.ctx.clock.now_naive();
+    let mut scope = canvas_db::shards::WriteScope::for_parent(e.pool, ctx.id()).await?;
+    let local_ctx_id = scope.stored(ctx.id())?;
+    let local_root_id = scope.stored(ctx.root_account_id())?;
     let raw_hash = calculate_identity_hash(
         &name,
-        ctx.id(),
+        local_ctx_id,
         ctx.db_type(),
         domain.as_deref(),
         url.as_deref(),
@@ -686,19 +690,17 @@ async fn create_configured(
         &workflow_state,
         &settings,
     );
-    let now = e.call.ctx.clock.now_naive();
-    let mut tx = e.pool.begin().await?;
-    let identity_hash = if db::identity_hash_exists(&mut *tx, &raw_hash).await? {
+    let identity_hash = if db::identity_hash_exists(&mut *scope.tx, &raw_hash).await? {
         "duplicate".to_string()
     } else {
         raw_hash
     };
-    let tool = db::insert_external_tool(
-        &mut *tx,
+    let mut tool = db::insert_external_tool(
+        &mut *scope.tx,
         &NewExternalTool {
             context_type: ctx.db_type(),
-            context_id: ctx.id(),
-            root_account_id: ctx.root_account_id(),
+            context_id: local_ctx_id,
+            root_account_id: local_root_id,
             name: &name,
             description: description.as_deref(),
             url: url.as_deref(),
@@ -719,11 +721,21 @@ async fn create_configured(
         },
     )
     .await?;
-    schedule_update(&mut tx, e.shard, now, tool.id).await?;
-    duration.save(&mut tx, tool.id, ctx.root_account_id(), now).await?;
-    db::sync_tool_placements(&mut *tx, tool.id, &placements).await?;
-    db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
-    tx.commit().await?;
+    let local_tool_id = tool.id;
+    let job_shard = if scope.active_shard() != 0 { scope.active_shard() } else { e.shard };
+    duration.save(&mut scope.tx, local_tool_id, local_root_id, now).await?;
+    db::sync_tool_placements(&mut *scope.tx, local_tool_id, &placements).await?;
+    db::touch_context(&mut *scope.tx, ctx.db_type(), local_ctx_id, now).await?;
+    tool.id = scope.returned(tool.id)?;
+    tool.context_id = scope.returned_opt(tool.context_id)?;
+    tool.root_account_id = scope.returned(tool.root_account_id)?;
+    tool.developer_key_id = scope.returned_opt(tool.developer_key_id)?;
+    tool.lti_registration_id = scope.returned_opt(tool.lti_registration_id)?;
+    tool.app_id = scope.returned_opt(tool.app_id)?;
+    scope.tx.commit().await?;
+    let mut jtx = canvas_db::shards::job_transaction(e.pool).await.map_err(Fallback::after_write)?;
+    schedule_update(&mut jtx, job_shard, now, local_tool_id).await?;
+    jtx.commit().await.map_err(Fallback::after_write)?;
 
     if !e.call.ctx.api {
         return model_json(e, tool.id, &[])
@@ -879,9 +891,15 @@ pub(super) async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -
         .map(|s| (*s).to_string())
         .collect();
     let settings_yaml = dump_settings(&settings);
+    let now = e.call.ctx.clock.now_naive();
+    let mut scope = canvas_db::shards::WriteScope::for_parent(e.pool, ctx.id()).await?;
+    let local_ctx_id = scope.stored(ctx.id())?;
+    let local_root_id = scope.stored(ctx.root_account_id())?;
+    let local_tool_id = scope.stored(existing.id)?;
+    let job_shard = if scope.active_shard() != 0 { scope.active_shard() } else { e.shard };
     let raw_hash = calculate_identity_hash(
         &name,
-        ctx.id(),
+        local_ctx_id,
         ctx.db_type(),
         domain.as_deref(),
         url.as_deref(),
@@ -891,8 +909,6 @@ pub(super) async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -
         &workflow_state,
         &settings,
     );
-    let now = e.call.ctx.clock.now_naive();
-    let mut tx = e.pool.begin().await?;
     let unchanged = !imported && name == existing.name && description == existing.description
         && url == existing.url && domain == existing.domain && consumer_key == existing.consumer_key
         && shared_secret == existing.shared_secret && workflow_state == existing.workflow_state
@@ -904,18 +920,18 @@ pub(super) async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -
     } else {
         let identity_hash = if existing.identity_hash.as_deref() == Some(raw_hash.as_str()) {
             raw_hash
-        } else if db::identity_hash_exists(&mut *tx, &raw_hash).await? {
+        } else if db::identity_hash_exists(&mut *scope.tx, &raw_hash).await? {
             "duplicate".to_string()
         } else {
             raw_hash
         };
-        db::update_external_tool(
-            &mut *tx,
-            existing.id,
+        let mut updated = db::update_external_tool(
+            &mut *scope.tx,
+            local_tool_id,
             &NewExternalTool {
                 context_type: ctx.db_type(),
-                context_id: ctx.id(),
-                root_account_id: ctx.root_account_id(),
+                context_id: local_ctx_id,
+                root_account_id: local_root_id,
                 name: &name,
                 description: description.as_deref(),
                 url: url.as_deref(),
@@ -935,15 +951,25 @@ pub(super) async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -
                 now,
             },
         )
-        .await?
+        .await?;
+        updated.id = scope.returned(updated.id)?;
+        updated.context_id = scope.returned_opt(updated.context_id)?;
+        updated.root_account_id = scope.returned(updated.root_account_id)?;
+        updated.developer_key_id = scope.returned_opt(updated.developer_key_id)?;
+        updated.lti_registration_id = scope.returned_opt(updated.lti_registration_id)?;
+        updated.app_id = scope.returned_opt(updated.app_id)?;
+        updated
     };
-    if name != existing.name || url != existing.url || domain != existing.domain || tool.tool_id != existing.tool_id || settings != original_settings {
-        schedule_update(&mut tx, e.shard, now, tool.id).await?;
+    let should_schedule = name != existing.name || url != existing.url || domain != existing.domain || tool.tool_id != existing.tool_id || settings != original_settings;
+    duration.save(&mut scope.tx, local_tool_id, local_root_id, now).await?;
+    db::sync_tool_placements(&mut *scope.tx, local_tool_id, &placements).await?;
+    db::touch_context(&mut *scope.tx, ctx.db_type(), local_ctx_id, now).await?;
+    scope.tx.commit().await?;
+    if should_schedule {
+        let mut jtx = canvas_db::shards::job_transaction(e.pool).await.map_err(Fallback::after_write)?;
+        schedule_update(&mut jtx, job_shard, now, local_tool_id).await?;
+        jtx.commit().await.map_err(Fallback::after_write)?;
     }
-    duration.save(&mut tx, tool.id, ctx.root_account_id(), now).await?;
-    db::sync_tool_placements(&mut *tx, tool.id, &placements).await?;
-    db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
-    tx.commit().await?;
 
     if !e.call.ctx.api {
         // set_tool_attributes assigns these columns in this order. The
@@ -984,9 +1010,11 @@ pub(super) async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) 
         Err(invalid) => return Ok(invalid.render(e.call)),
     };
     let now = e.call.ctx.clock.now_naive();
-    let mut tx = e.pool.begin().await?;
-    super::deployment_writes::write_tool_destroy(&mut tx, &plan, now).await?;
-    tx.commit().await?;
+    let mut scope = canvas_db::shards::WriteScope::for_parent(e.pool, ctx.id()).await?;
+    let mut plan = plan;
+    plan.id = scope.stored(plan.id)?;
+    super::deployment_writes::write_tool_destroy(&mut scope.tx, &plan, now).await?;
+    scope.tx.commit().await?;
     super::deployment_writes::touch_after_tool_destroy(e, &plan, now).await?;
     let deleted = db::find_external_tool(e.pool, existing.id)
         .await

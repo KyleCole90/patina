@@ -1178,7 +1178,11 @@ async fn folder_api_index(
         };
         let slice = page.slice(&all);
         let json = render_folder_list_locked(&call, slice, Some(can_view_hidden), locked).await?;
-        let base_url = format!("{}/api/v1/folders/{}/folders", call.origin, folder.id);
+        let base_url = format!(
+            "{}/api/v1/folders/{}/folders",
+            call.origin,
+            canvas_core::id::GlobalId(folder.id).to_param()
+        );
         let link = page.link_header(&base_url, &call.params);
         Ok(api::with_link(call.json(json), &link))
     })
@@ -1232,7 +1236,11 @@ async fn folder_list_folders_and_files(
             .ask(|p| p.can_view_hidden_files(ctx, viewer.map(UserId)))
             .await?;
         let bp_course = (can_view_hidden && folder.context_type == "Course").then_some(folder.context_id);
-        let base_url = format!("{}/api/v1/folders/{}/all", call.origin, folder.id);
+        let base_url = format!(
+            "{}/api/v1/folders/{}/all",
+            call.origin,
+            canvas_core::id::GlobalId(folder.id).to_param()
+        );
         render_combined_folders_and_files(
             &call,
             Some(folder.id),
@@ -1906,7 +1914,7 @@ async fn list_all_folders_ctx(call: Call, kind: &'static str, raw_cid: String) -
         "{}/api/v1/{}/{}/folders",
         call.origin,
         rctx.url_segment(),
-        rctx.context_id
+        canvas_core::id::GlobalId(rctx.context_id).to_param()
     );
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(json), &link))
@@ -2138,9 +2146,9 @@ async fn folder_create_action(
         parent.full_name.as_deref().unwrap_or("")
     );
 
-    let mut locked = call.params.boolean("locked");
+    let mut locked = call.params.has("locked").then(|| call.params.boolean("locked"));
     let ws = if call.params.get("just_hide") == Some("1") {
-        locked = false;
+        locked = Some(false);
         "hidden"
     } else if call.params.has("hidden") {
         if call.params.boolean("hidden") {
@@ -2296,14 +2304,14 @@ async fn folder_update_inner(call: Call, raw_id: String) -> Outcome {
             };
         }
 
-        let mut locked = folder.locked.unwrap_or(false);
+        let mut locked = folder.locked;
         let mut ws = folder.workflow_state.clone();
         if call.params.get("just_hide") == Some("1") {
-            locked = false;
+            locked = Some(false);
             ws = "hidden".into();
         } else {
             if call.params.has("locked") {
-                locked = call.params.boolean("locked");
+                locked = Some(call.params.boolean("locked"));
             }
             if call.params.has("hidden") {
                 ws = if call.params.boolean("hidden") {
@@ -2967,7 +2975,7 @@ async fn files_api_index(
             "{}/api/v1/{}/{}/files",
             call.origin,
             c.url_segment(),
-            c.context_id
+            canvas_core::id::GlobalId(c.context_id).to_param()
         );
         (list, url)
     } else {
@@ -2986,7 +2994,11 @@ async fn files_api_index(
             now,
         )
         .await?;
-        let url = format!("{}/api/v1/folders/{}/files", call.origin, folder.id);
+        let url = format!(
+            "{}/api/v1/folders/{}/files",
+            call.origin,
+            canvas_core::id::GlobalId(folder.id).to_param()
+        );
         (list, url)
     };
 

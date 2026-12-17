@@ -1312,15 +1312,16 @@ pub async fn serialize_quiz_json_parts(
     let mut m = Map::new();
     m.insert("id".into(), id_val(quiz.id));
     m.insert("title".into(), fmt_opt_str(quiz.title.as_deref()));
+    let course_param = crate::shard::to_param(course.id);
+    let quiz_param = crate::shard::to_param(quiz.id);
     m.insert(
         "html_url".into(),
-        Value::String(format!("{origin}/courses/{}/quizzes/{}", course.id, quiz.id)),
+        Value::String(format!("{origin}/courses/{course_param}/quizzes/{quiz_param}")),
     );
     m.insert(
         "mobile_url".into(),
         Value::String(format!(
-            "{origin}/courses/{}/quizzes/{}?force_user=1&persist_headless=1",
-            course.id, quiz.id
+            "{origin}/courses/{course_param}/quizzes/{quiz_param}?force_user=1&persist_headless=1"
         )),
     );
     if !opts.skip_description {
@@ -1433,12 +1434,14 @@ pub async fn serialize_quiz_json_parts(
         "lockdown_browser_monitor_data".into(),
         fmt_opt_str(quiz.lockdown_browser_monitor_data.as_deref()),
     );
+    let course_param = canvas_core::id::GlobalId(course.id).to_param();
+    let quiz_param = canvas_core::id::GlobalId(quiz.id).to_param();
     if user_may_grade {
         let sg_url = match asg_meta {
             Some(a) if quiz.is_published() && (cp.manage_grades || cp.view_all_grades) => {
                 Value::String(format!(
-                    "{origin}/courses/{}/gradebook/speed_grader?assignment_id={}",
-                    course.id, a.id
+                    "{origin}/courses/{course_param}/gradebook/speed_grader?assignment_id={}",
+                    a.id
                 ))
             }
             _ => Value::Null,
@@ -1448,10 +1451,9 @@ pub async fn serialize_quiz_json_parts(
     if !opts.skip_permissions {
         m.insert("permissions".into(), rights.to_json());
     }
-    let reports_url = format!("{origin}/api/v1/courses/{}/quizzes/{}/reports", course.id, quiz.id);
+    let reports_url = format!("{origin}/api/v1/courses/{course_param}/quizzes/{quiz_param}/reports");
     let stats_url = format!(
-        "{origin}/api/v1/courses/{}/quizzes/{}/statistics",
-        course.id, quiz.id
+        "{origin}/api/v1/courses/{course_param}/quizzes/{quiz_param}/statistics",
     );
     if !opts.jsonapi {
         m.insert("quiz_reports_url".into(), Value::String(reports_url.clone()));
@@ -1461,8 +1463,7 @@ pub async fn serialize_quiz_json_parts(
         m.insert(
             "message_students_url".into(),
             Value::String(format!(
-                "{origin}/api/v1/courses/{}/quizzes/{}/submission_users/message",
-                course.id, quiz.id
+                "{origin}/api/v1/courses/{course_param}/quizzes/{quiz_param}/submission_users/message",
             )),
         );
     }
@@ -1470,8 +1471,7 @@ pub async fn serialize_quiz_json_parts(
         m.insert(
             "quiz_submission_html_url".into(),
             Value::String(format!(
-                "{origin}/courses/{}/quizzes/{}/submission_html",
-                course.id, quiz.id
+                "{origin}/courses/{course_param}/quizzes/{quiz_param}/submission_html",
             )),
         );
     }
@@ -1537,16 +1537,14 @@ pub async fn serialize_quiz_json_parts(
         m.insert(
             "preview_url".into(),
             Value::String(format!(
-                "{origin}/courses/{}/quizzes/{}/take?preview=1",
-                course.id, quiz.id
+                "{origin}/courses/{course_param}/quizzes/{quiz_param}/take?preview=1",
             )),
         );
     }
     m.insert(
         "quiz_submission_versions_html_url".into(),
         Value::String(format!(
-            "{origin}/courses/{}/quizzes/{}/submission_versions",
-            course.id, quiz.id
+            "{origin}/courses/{course_param}/quizzes/{quiz_param}/submission_versions",
         )),
     );
     m.insert(

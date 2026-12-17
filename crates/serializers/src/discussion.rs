@@ -1244,12 +1244,13 @@ impl<'a> DiscussionView<'a> {
             vec![]
         };
 
+        let tid_param = canvas_core::id::GlobalId(t.id).to_param();
         let html_url = match ctx {
             ContextKind::Course(cid) => {
-                format!("{}/courses/{cid}/discussion_topics/{}", self.view.origin, t.id)
+                format!("{}/courses/{}/discussion_topics/{tid_param}", self.view.origin, canvas_core::id::GlobalId(cid).to_param())
             }
             ContextKind::Group(gid) => {
-                format!("{}/groups/{gid}/discussion_topics/{}", self.view.origin, t.id)
+                format!("{}/groups/{}/discussion_topics/{tid_param}", self.view.origin, canvas_core::id::GlobalId(gid).to_param())
             }
         };
 

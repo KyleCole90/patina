@@ -406,7 +406,7 @@ async fn index_action(call: Call, raw_course: String, raw_asg: String, lang: Opt
     let enc_key = encryption_key(&call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
-    let body = perm
+    let mut body = perm
         .ask(|p| {
             let v = view(&call, p, &rows.base);
             let av = AssignmentView {
@@ -420,6 +420,22 @@ async fn index_action(call: Call, raw_course: String, raw_asg: String, lang: Opt
             Ok::<Vec<Value>, ProjectionError>(out)
         })
         .await??;
+
+    // `AssignmentOverrideApplicator.preload_student_ids_for_adhoc_overrides` plucks
+    // `user_id` directly from the override's shard, returning IDs relative to `override.shard`.
+    for item in &mut body {
+        if let Some(obj) = item.as_object_mut() {
+            if let (Some(ov_id), Some(Value::Array(sids))) =
+                (obj.get("id").and_then(Value::as_i64), obj.get_mut("student_ids"))
+            {
+                for sid in sids.iter_mut() {
+                    if let Some(uid) = sid.as_i64() {
+                        *sid = Value::from(canvas_db::shards::relative_id_for_parent(pool, uid, ov_id).await?);
+                    }
+                }
+            }
+        }
+    }
 
     Ok(call.json(Value::Array(body)))
 }

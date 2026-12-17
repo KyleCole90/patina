@@ -2096,9 +2096,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
         if applied.created {
             store::create_default_post_policy(pool, course.id, sub_id, course.root_account_id, now).await?;
             let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
-            let mut tx = pool.begin().await?;
-            av::insert_version(&mut tx, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
-            tx.commit().await?;
+            av::insert_version_now(pool, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
             if workflow_state == "published" && cmeta.workflow_state == "available" {
                 if let Some(d) = applied.due_at.filter(|d| *d > now) {
                     canvas_db::checkpoint_writes::insert_due_date_smart_alert(
@@ -3963,9 +3961,7 @@ pub async fn update_action_as(
         if applied.created {
             store::create_default_post_policy(pool, course.id, sub_id, course.root_account_id, now).await?;
             let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
-            let mut tx = pool.begin().await?;
-            av::insert_version(&mut tx, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
-            tx.commit().await?;
+            av::insert_version_now(pool, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
             if new_workflow_state == "published" && cmeta.workflow_state == "available" {
                 if let Some(d) = applied.due_at.filter(|d| *d > now) {
                     canvas_db::checkpoint_writes::insert_due_date_smart_alert(
@@ -3981,9 +3977,7 @@ pub async fn update_action_as(
             }
         } else if applied.changed {
             let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
-            let mut tx = pool.begin().await?;
-            av::insert_version(&mut tx, sub_id, &sub_attrs.version_yaml(&applied.lead), now).await?;
-            tx.commit().await?;
+            av::insert_version_now(pool, sub_id, &sub_attrs.version_yaml(&applied.lead), now).await?;
             if applied.due_changed
                 && new_workflow_state == "published"
                 && cmeta.workflow_state == "available"
@@ -4361,9 +4355,7 @@ pub async fn write_created_assignment(
         CreateCaller::Rest => attrs.new_record_version_yaml(),
         CreateCaller::Topic { .. } => attrs.version_yaml(&[]),
     };
-    let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, asg_id, &body, now).await?;
-    tx.commit().await?;
+    av::insert_version_now(pool, asg_id, &body, now).await?;
     Ok(())
 }
 
@@ -4376,9 +4368,7 @@ pub async fn write_created_overrides(pool: &canvas_db::PgPool, asg_id: i64, zone
         if let Some(z) = zone {
             o.in_zone(&z.iana, |t| z.utc_to_local(t));
         }
-        let mut tx = pool.begin().await?;
-        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &o.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
-        tx.commit().await?;
+        av::insert_typed_version_now(pool, "AssignmentOverride", id, &o.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
     }
     Ok(())
 }
@@ -4463,11 +4453,13 @@ pub async fn write_update_versions_in(
     for (k, v) in virtuals {
         post.set(k, v.clone());
     }
-    let mut tx = pool.begin().await?;
+    let mut scope = canvas_db::shards::WriteScope::for_parent(pool, asg_id).await?;
+    let local_asg_id = scope.stored(asg_id)?;
+    let tx = &mut scope.tx;
     match caller {
         UpdateCaller::Topic { publish: true, .. } => {
             if !post.same_except_updated_at(pre) {
-                av::insert_version(&mut tx, asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
+                av::insert_version(tx, local_asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
             }
         }
         UpdateCaller::Topic { rest, override_batch, early_save, .. } => {
@@ -4487,7 +4479,7 @@ pub async fn write_update_versions_in(
                 // GraphQL unpublish! runs before editing the topic's fields.
                 synced.set("workflow_state", Y::Str("unpublished".into()));
                 synced.set("updated_at", av::yaml_time(now));
-                av::insert_version(&mut tx, asg_id, &synced.version_yaml(&[]), now).await?;
+                av::insert_version(tx, local_asg_id, &synced.version_yaml(&[]), now).await?;
             }
             let mut changed = false;
             for k in ["title", "description", "submission_types", "workflow_state"] {
@@ -4506,7 +4498,7 @@ pub async fn write_update_versions_in(
                 } else {
                     &[]
                 };
-                av::insert_version(&mut tx, asg_id, &synced.version_yaml(lead), now).await?;
+                av::insert_version(tx, local_asg_id, &synced.version_yaml(lead), now).await?;
             }
             // update_api_assignment_with_overrides saves the parent before
             // the batch, even when the sync already wrote the same values.
@@ -4525,12 +4517,12 @@ pub async fn write_update_versions_in(
                 if let Some(z) = zone {
                     post.in_zone(&z.iana, |t| z.utc_to_local(t));
                 }
-                av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await?;
+                av::insert_version(tx, local_asg_id, &post.version_yaml(lead), now).await?;
             }
             if let Some(description) = final_description {
                 post.set("description", description);
                 let lead = ["only_visible_to_overrides", "due_at"];
-                av::insert_version(&mut tx, asg_id, &post.version_yaml(&lead), now).await?;
+                av::insert_version(tx, local_asg_id, &post.version_yaml(&lead), now).await?;
             }
         }
         UpdateCaller::Rest => {
@@ -4561,11 +4553,11 @@ pub async fn write_update_versions_in(
                 if let Some(z) = zone {
                     out.in_zone(&z.iana, |t| z.utc_to_local(t));
                 }
-                av::insert_version(&mut tx, asg_id, &out.version_yaml(lead), now).await?;
+                av::insert_version(tx, local_asg_id, &out.version_yaml(lead), now).await?;
             }
         }
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     let version = av::max_version_number(pool, "Assignment", asg_id).await?;
     for (id, stamp) in av::override_stamps(pool, asg_id).await? {
         let before = pre_overrides.iter().find(|(pid, _)| *pid == id);
@@ -4598,9 +4590,7 @@ pub async fn write_update_versions_in(
             }
             attrs.version_yaml(&lead)
         };
-        let mut tx = pool.begin().await?;
-        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now).await?;
-        tx.commit().await?;
+        av::insert_typed_version_now(pool, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now).await?;
     }
     Ok(())
 }
@@ -4685,7 +4675,7 @@ pub async fn destroy_row_saves(
     if before.get("workflow_state").and_then(canvas_core::yaml::Value::as_str) == Some("deleted") && fold.is_none() {
         // A repeated destroy still touches the group and refreshes course counts.
         store::touch_assignment_group_of(pool, asg_id, now).await?;
-        return super::refresh_participation_counts(pool, course_id, 1, now).await.map_err(Fallback::after_write);
+        return super::refresh_participation_counts_from_destroy(pool, course_id, 1, now).await.map_err(Fallback::after_write);
     }
 
     // `destroy` saves the row deleted; its overrides stay as they are
@@ -4713,9 +4703,7 @@ pub async fn destroy_row_saves(
         }
     }
     let post = av::load_attrs(pool, asg_id).await.map_err(crate::api::Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, asg_id, &post.version_yaml(version_lead), now).await?;
-    tx.commit().await?;
+    av::insert_version_now(pool, asg_id, &post.version_yaml(version_lead), now).await?;
     // the workflow change: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course_id).await?;
     store::delete_assignment_embeddings(pool, asg_id).await?;
@@ -4726,7 +4714,7 @@ pub async fn destroy_row_saves(
         }
         None => false,
     };
-    super::refresh_participation_counts(pool, course_id, 1, now).await?;
+    super::refresh_participation_counts_from_destroy(pool, course_id, 1, now).await?;
     // `ScheduledSmartAlert.where(context_type: "Assignment", ...)` (the literal, so a
     // SubAssignment's own reminder stays) and its overrides' reminders
     canvas_db::assignments_submittable::delete_destroyed_assignment_alerts(pool, asg_id).await?;

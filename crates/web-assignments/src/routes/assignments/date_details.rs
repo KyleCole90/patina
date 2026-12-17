@@ -431,6 +431,10 @@ async fn render_date_details_overrides(
         match o.set_type.as_deref() {
             Some("ADHOC") => {
                 let sids = students_by_ov.get(&o.id).cloned().unwrap_or_default();
+                let mut rel_sids = Vec::with_capacity(sids.len());
+                for &uid in &sids {
+                    rel_sids.push(canvas_db::shards::relative_id_for_parent(pool, uid, o.id).await?);
+                }
                 let students: Option<Vec<Value>> = if include_names {
                     Some(
                         sids.iter()
@@ -447,7 +451,7 @@ async fn render_date_details_overrides(
                 };
                 m.insert(
                     "student_ids".into(),
-                    Value::Array(sids.into_iter().map(Value::from).collect()),
+                    Value::Array(rel_sids.into_iter().map(Value::from).collect()),
                 );
                 if let Some(students) = students {
                     m.insert("students".into(), Value::Array(students));

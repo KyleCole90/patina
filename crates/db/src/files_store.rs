@@ -76,6 +76,15 @@ pub struct FolderRow {
     pub cloned_item_id: Option<i64>,
 }
 
+fn returned_folder(scope: &crate::shards::WriteScope, mut f: FolderRow) -> Result<FolderRow, sqlx::Error> {
+    f.id = scope.returned(f.id)?;
+    f.context_id = scope.returned(f.context_id)?;
+    f.parent_folder_id = scope.returned_opt(f.parent_folder_id)?;
+    f.root_account_id = scope.returned_opt(f.root_account_id)?;
+    f.cloned_item_id = scope.returned_opt(f.cloned_item_id)?;
+    Ok(f)
+}
+
 /// `usage_rights` row.
 #[derive(Clone, Debug, FromRow)]
 pub struct UsageRightsRow {
@@ -157,7 +166,7 @@ const FOLDER_COLS: &str = "id, name, full_name, context_id, context_type, parent
 
 pub async fn attachment_by_id(pool: &PgPool, id: i64) -> Result<Option<AttachmentRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {ATTACHMENT_COLS} FROM public.attachments WHERE id = $1"
+        "SELECT {ATTACHMENT_COLS} FROM attachments WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -169,7 +178,7 @@ pub async fn attachments_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Attach
         return Ok(vec![]);
     }
     sqlx::query_as(&format!(
-        "SELECT {ATTACHMENT_COLS} FROM public.attachments WHERE id = ANY($1)"
+        "SELECT {ATTACHMENT_COLS} FROM attachments WHERE id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(pool)
@@ -182,7 +191,7 @@ pub async fn attachment_by_id_and_uuid(
     uuid: &str,
 ) -> Result<Option<AttachmentRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {ATTACHMENT_COLS} FROM public.attachments WHERE id = $1 AND uuid = $2"
+        "SELECT {ATTACHMENT_COLS} FROM attachments WHERE id = $1 AND uuid = $2"
     ))
     .bind(id)
     .bind(uuid)
@@ -197,7 +206,7 @@ pub async fn attachment_by_migration_id(
     migration_id: &str,
 ) -> Result<Option<AttachmentRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {ATTACHMENT_COLS} FROM public.attachments
+        "SELECT {ATTACHMENT_COLS} FROM attachments
          WHERE context_type = $1 AND context_id = $2
            AND file_state <> 'deleted' AND migration_id = $3
          LIMIT 1"
@@ -217,7 +226,7 @@ pub async fn attachment_or_replacement(
     id: i64,
 ) -> Result<Option<AttachmentRow>, sqlx::Error> {
     let Some(att) = sqlx::query_as::<_, AttachmentRow>(&format!(
-        "SELECT {ATTACHMENT_COLS} FROM public.attachments
+        "SELECT {ATTACHMENT_COLS} FROM attachments
          WHERE id = $1 AND context_type = $2 AND context_id = $3"
     ))
     .bind(id)
@@ -233,7 +242,7 @@ pub async fn attachment_or_replacement(
     }
     if let Some(rep_id) = att.replacement_attachment_id {
         if let Some(rep) = sqlx::query_as::<_, AttachmentRow>(&format!(
-            "SELECT {ATTACHMENT_COLS} FROM public.attachments
+            "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE id = $1 AND context_type = $2 AND context_id = $3
                AND file_state IN ('available', 'hidden')"
         ))
@@ -259,7 +268,7 @@ pub async fn related_attachment_has_uuid(
     if let Some(cid) = att.cloned_item_id {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(
-                SELECT 1 FROM public.attachments
+                SELECT 1 FROM attachments
                 WHERE uuid = $1 AND (id = $2 OR root_attachment_id = $2 OR cloned_item_id = $3)
              )",
         )
@@ -271,7 +280,7 @@ pub async fn related_attachment_has_uuid(
     } else {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(
-                SELECT 1 FROM public.attachments
+                SELECT 1 FROM attachments
                 WHERE uuid = $1 AND (id = $2 OR root_attachment_id = $2)
              )",
         )
@@ -291,7 +300,7 @@ pub async fn failed_upload_attachment_ids(
         return Ok(HashSet::new());
     }
     let rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT attachment_id FROM public.attachment_upload_statuses
+        "SELECT DISTINCT attachment_id FROM attachment_upload_statuses
          WHERE attachment_id = ANY($1)",
     )
     .bind(ids)
@@ -309,7 +318,7 @@ pub async fn canvadoc_document_ids(
         return Ok(HashMap::new());
     }
     let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT attachment_id, document_id FROM public.canvadocs
+        "SELECT attachment_id, document_id FROM canvadocs
          WHERE attachment_id = ANY($1)",
     )
     .bind(ids)
@@ -325,7 +334,7 @@ pub async fn canvadoc_document_ids(
 pub async fn canvadocs_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let val: Option<bool> = sqlx::query_scalar(
         "SELECT settings IS NOT NULL AND NOT COALESCE(disabled, false)
-         FROM public.plugin_settings
+         FROM plugin_settings
          WHERE name = 'canvadocs'
          LIMIT 1",
     )
@@ -381,7 +390,7 @@ pub async fn canvadoc_submission_folder_ids(
         return Ok(HashSet::new());
     }
     let rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.folders
+        "SELECT id FROM folders
          WHERE id = ANY($1)
            AND (submission_context_code IS NOT NULL OR unique_type = 'student annotation documents')",
     )
@@ -413,9 +422,9 @@ pub async fn attachment_durations(
     let rows = sqlx::query_as::<_, FileDuration>(
         "SELECT d.attachment_id, c.account_id, d.id, trunc(extract(epoch from d.duration))::bigint AS seconds,
                 d.created_at, d.updated_at
-         FROM public.estimated_durations d
-         JOIN public.attachments a ON a.id = d.attachment_id AND a.context_type = 'Course'
-         JOIN public.courses c ON c.id = a.context_id AND c.horizon_course
+         FROM estimated_durations d
+         JOIN attachments a ON a.id = d.attachment_id AND a.context_type = 'Course'
+         JOIN courses c ON c.id = a.context_id AND c.horizon_course
          WHERE d.attachment_id = ANY($1)",
     )
     .bind(ids)
@@ -434,7 +443,7 @@ pub async fn usage_rights_by_ids(
     }
     let rows: Vec<UsageRightsRow> = sqlx::query_as(
         "SELECT id, context_id, context_type, use_justification, license, legal_copyright
-         FROM public.usage_rights
+         FROM usage_rights
          WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -449,7 +458,7 @@ pub async fn submission_ids_for_attachment(
     attachment_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT context_id FROM public.attachment_associations
+        "SELECT context_id FROM attachment_associations
          WHERE attachment_id = $1 AND context_type = 'Submission' AND context_id IS NOT NULL",
     )
     .bind(attachment_id)
@@ -465,10 +474,10 @@ pub async fn submission_includes_attachment(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(
-            SELECT 1 FROM public.attachment_associations
+            SELECT 1 FROM attachment_associations
             WHERE context_type = 'Submission' AND context_id = $1 AND attachment_id = $2
          ) OR EXISTS(
-            SELECT 1 FROM public.submissions
+            SELECT 1 FROM submissions
             WHERE id = $1 AND workflow_state <> 'deleted'
               AND ($2 = ANY(regexp_split_to_array(NULLIF(attachment_ids, ''), ',')::bigint[]))
          )",
@@ -493,7 +502,7 @@ pub async fn course_blueprint_status(
 ) -> Result<BlueprintStatus, sqlx::Error> {
     let is_master: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.master_courses_master_templates
+            SELECT 1 FROM master_courses_master_templates
             WHERE course_id = $1 AND workflow_state <> 'deleted' AND full_course IS TRUE
          )",
     )
@@ -505,7 +514,7 @@ pub async fn course_blueprint_status(
     }
     let is_child: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.master_courses_child_subscriptions
+            SELECT 1 FROM master_courses_child_subscriptions
             WHERE child_course_id = $1 AND workflow_state <> 'deleted'
          )",
     )
@@ -524,7 +533,7 @@ pub async fn attachment_master_restrictions(
     migration_id: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT restrictions FROM public.master_courses_master_content_tags
+        "SELECT restrictions FROM master_courses_master_content_tags
          WHERE migration_id = $1 LIMIT 1",
     )
     .bind(migration_id)
@@ -536,7 +545,7 @@ pub async fn attachment_master_restrictions(
 /// `MasterTemplate.full_template_for(course)`: `active.for_full_course.first`.
 pub async fn full_master_template_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.master_courses_master_templates
+        "SELECT id FROM master_courses_master_templates
          WHERE course_id = $1 AND workflow_state = 'active' AND full_course IS TRUE
          ORDER BY id LIMIT 1",
     )
@@ -555,7 +564,7 @@ pub async fn master_content_tag_restrictions(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT migration_id, restrictions FROM public.master_courses_master_content_tags
+        "SELECT migration_id, restrictions FROM master_courses_master_content_tags
          WHERE migration_id = ANY($1) AND ($2::bigint IS NULL OR master_template_id = $2)",
     )
     .bind(migration_ids)
@@ -571,8 +580,8 @@ pub async fn child_course_folder_restrictions(
     course_id: i64,
 ) -> Result<Vec<(Option<i64>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT a.folder_id, t.restrictions FROM public.attachments a
-         INNER JOIN public.master_courses_master_content_tags t ON a.migration_id = t.migration_id
+        "SELECT DISTINCT a.folder_id, t.restrictions FROM attachments a
+         INNER JOIN master_courses_master_content_tags t ON a.migration_id = t.migration_id
          WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.file_state <> 'deleted'
            AND a.migration_id IS NOT NULL AND a.migration_id LIKE 'mastercourse_%'",
     )
@@ -588,9 +597,9 @@ pub async fn folders_with_ancestors(pool: &PgPool, ids: &[i64]) -> Result<Vec<i6
     }
     sqlx::query_scalar(
         "WITH RECURSIVE t AS (
-           SELECT id, parent_folder_id FROM public.folders WHERE id = ANY($1)
+           SELECT id, parent_folder_id FROM folders WHERE id = ANY($1)
            UNION
-           SELECT f.id, f.parent_folder_id FROM public.folders f INNER JOIN t ON f.id = t.parent_folder_id
+           SELECT f.id, f.parent_folder_id FROM folders f INNER JOIN t ON f.id = t.parent_folder_id
          ) SELECT DISTINCT id FROM t",
     )
     .bind(ids)
@@ -604,7 +613,7 @@ pub async fn folders_with_ancestors(pool: &PgPool, ids: &[i64]) -> Result<Vec<i6
 
 pub async fn folder_by_id(pool: &PgPool, id: i64) -> Result<Option<FolderRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders WHERE id = $1"
+        "SELECT {FOLDER_COLS} FROM folders WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -616,7 +625,7 @@ pub async fn folders_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<FolderRow>
         return Ok(vec![]);
     }
     sqlx::query_as(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders WHERE id = ANY($1)"
+        "SELECT {FOLDER_COLS} FROM folders WHERE id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(pool)
@@ -630,7 +639,7 @@ pub async fn active_folder_in_context(
     folder_id: i64,
 ) -> Result<Option<FolderRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE id = $1 AND context_type = $2 AND context_id = $3
            AND workflow_state <> 'deleted'"
     ))
@@ -693,7 +702,7 @@ pub async fn get_or_create_root_folder(
 ) -> Result<FolderRow, sqlx::Error> {
     let name = root_folder_name(context_type);
     if let Some(existing) = sqlx::query_as::<_, FolderRow>(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE context_type = $1 AND context_id = $2
            AND parent_folder_id IS NULL AND name = $3
            AND workflow_state <> 'deleted'
@@ -721,10 +730,10 @@ pub async fn get_or_create_root_folder(
     .bind(name)
     .bind(context_type)
     .bind(scope.stored(context_id)?)
-    .bind(folder_root_account_id(context_type, root_account_id))
+    .bind(scope.stored(folder_root_account_id(context_type, root_account_id))?)
     .bind(now)
     .fetch_optional(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = __r.map(|f| returned_folder(&scope, f)).transpose()?; scope.tx.commit().await?; __r };
 
     if let Some(f) = inserted {
         touch_context(pool, context_type, context_id, now).await?;
@@ -732,7 +741,7 @@ pub async fn get_or_create_root_folder(
     }
 
     sqlx::query_as::<_, FolderRow>(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE context_type = $1 AND context_id = $2
            AND parent_folder_id IS NULL AND name = $3
            AND workflow_state <> 'deleted'
@@ -752,7 +761,7 @@ pub async fn get_or_create_root_folder(
 // write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn user_default_folder(pool: &PgPool, user_id: i64, name: &str, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders
+        "SELECT id FROM folders
          WHERE context_id = $1 AND context_type = 'User' AND workflow_state <> 'deleted' AND name = $2
          ORDER BY id ASC LIMIT 1",
     )
@@ -775,7 +784,7 @@ pub async fn user_default_folder(pool: &PgPool, user_id: i64, name: &str, now: N
     .bind(name)
     .bind(format!("{}/{name}", root.full_name.as_deref().unwrap_or("my files")))
     .bind(scope.stored(user_id)?)
-    .bind(root.id)
+    .bind(scope.stored(root.id)?)
     .bind(now)
     .fetch_one(&mut *scope.tx)
     .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
@@ -795,7 +804,7 @@ pub async fn get_or_create_unfiled_folder(
     let root =
         get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
     if let Some(existing) = sqlx::query_as::<_, FolderRow>(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE context_type = $1 AND context_id = $2
            AND parent_folder_id = $3 AND workflow_state = 'visible'
            AND name SIMILAR TO 'unfiled(\\s\\d+)?'
@@ -822,12 +831,12 @@ pub async fn get_or_create_unfiled_folder(
     .bind(full_name)
     .bind(context_type)
     .bind(scope.stored(context_id)?)
-    .bind(root.id)
+    .bind(scope.stored(root.id)?)
     .bind(pos)
     .bind(scope.stored(root_account_id)?)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = returned_folder(&scope, __r)?; scope.tx.commit().await?; __r };
     touch_context(pool, context_type, context_id, now).await?;
     Ok(f)
 }
@@ -844,7 +853,7 @@ pub async fn get_or_create_unique_folder(
     now: NaiveDateTime,
 ) -> Result<FolderRow, sqlx::Error> {
     if let Some(existing) = sqlx::query_as::<_, FolderRow>(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE context_type = $1 AND context_id = $2
            AND workflow_state <> 'deleted' AND unique_type = $3
          LIMIT 1"
@@ -874,18 +883,18 @@ pub async fn get_or_create_unique_folder(
     .bind(&full_name)
     .bind(context_type)
     .bind(scope.stored(context_id)?)
-    .bind(root.id)
+    .bind(scope.stored(root.id)?)
     .bind(pos)
     .bind(unique_type)
     .bind(scope.stored(root_account_id)?)
     .bind(now)
     .fetch_optional(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = __r.map(|f| returned_folder(&scope, f)).transpose()?; scope.tx.commit().await?; __r };
     if let Some(f) = inserted {
         return Ok(f);
     }
     sqlx::query_as::<_, FolderRow>(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE context_type = $1 AND context_id = $2
            AND workflow_state <> 'deleted' AND unique_type = $3
          LIMIT 1"
@@ -945,7 +954,7 @@ async fn assert_path(
     }
     for seg in parts {
         let existing = sqlx::query_as::<_, FolderRow>(&format!(
-            "SELECT {FOLDER_COLS} FROM public.folders
+            "SELECT {FOLDER_COLS} FROM folders
              WHERE parent_folder_id = $1 AND name = $2 AND workflow_state <> 'deleted'
                AND (NOT $3 OR submission_context_code IS NULL)
              ORDER BY id ASC LIMIT 1"
@@ -986,13 +995,13 @@ async fn assert_path(
             .bind(&full_name)
             .bind(context_type)
             .bind(scope.stored(context_id)?)
-            .bind(current.id)
+            .bind(scope.stored(current.id)?)
             .bind(ws)
             .bind(pos)
             .bind(scope.stored(root_account_id)?)
             .bind(now)
             .fetch_one(&mut *scope.tx)
-            .await?; scope.tx.commit().await?; __r };
+            .await?; let __r = returned_folder(&scope, __r)?; scope.tx.commit().await?; __r };
             // `after_save :touch_context`
             touch_context(pool, context_type, context_id, now).await?;
         }
@@ -1030,7 +1039,7 @@ fn resolve_components<'a>(
         let rest = &components[1..];
         let children: Vec<FolderRow> = if include_hidden_and_locked {
             sqlx::query_as(&format!(
-                "SELECT {FOLDER_COLS} FROM public.folders
+                "SELECT {FOLDER_COLS} FROM folders
                  WHERE parent_folder_id = $1 AND workflow_state <> 'deleted' AND name = $2
                  ORDER BY id ASC"
             ))
@@ -1040,7 +1049,7 @@ fn resolve_components<'a>(
             .await?
         } else {
             sqlx::query_as(&format!(
-                "SELECT {FOLDER_COLS} FROM public.folders
+                "SELECT {FOLDER_COLS} FROM folders
                  WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
                    AND workflow_state <> 'hidden'
                    AND (locked IS NULL OR locked = false)
@@ -1079,7 +1088,7 @@ pub async fn all_visible_folder_ids(
     let root =
         get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
     let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, parent_folder_id FROM public.folders
+        "SELECT id, parent_folder_id FROM folders
          WHERE context_type = $1 AND context_id = $2
            AND workflow_state <> 'deleted' AND workflow_state <> 'hidden'
            AND (locked IS NULL OR locked = false)
@@ -1118,7 +1127,7 @@ pub async fn folder_counts(
     }
     let file_rows: Vec<(i64, i64)> = if can_view_hidden {
         sqlx::query_as(
-            "SELECT folder_id, COUNT(*) FROM public.attachments
+            "SELECT folder_id, COUNT(*) FROM attachments
              WHERE folder_id = ANY($1) AND file_state <> 'deleted'
              GROUP BY folder_id",
         )
@@ -1127,7 +1136,7 @@ pub async fn folder_counts(
         .await?
     } else {
         sqlx::query_as(
-            "SELECT folder_id, COUNT(*) FROM public.attachments
+            "SELECT folder_id, COUNT(*) FROM attachments
              WHERE folder_id = ANY($1)
                AND file_state <> 'deleted' AND file_state <> 'hidden'
                AND locked IS NOT TRUE
@@ -1143,7 +1152,7 @@ pub async fn folder_counts(
 
     let sub_rows: Vec<(i64, i64)> = if can_view_hidden {
         sqlx::query_as(
-            "SELECT parent_folder_id, COUNT(*) FROM public.folders
+            "SELECT parent_folder_id, COUNT(*) FROM folders
              WHERE parent_folder_id = ANY($1) AND workflow_state <> 'deleted'
              GROUP BY parent_folder_id",
         )
@@ -1152,7 +1161,7 @@ pub async fn folder_counts(
         .await?
     } else {
         sqlx::query_as(
-            "SELECT parent_folder_id, COUNT(*) FROM public.folders
+            "SELECT parent_folder_id, COUNT(*) FROM folders
              WHERE parent_folder_id = ANY($1)
                AND workflow_state <> 'deleted' AND workflow_state <> 'hidden'
                AND (locked IS NULL OR locked = false)
@@ -1178,8 +1187,8 @@ pub async fn folder_counts(
 /// `Folder#has_contents?`
 pub async fn folder_has_contents(pool: &PgPool, folder_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM public.attachments WHERE folder_id = $1 AND file_state <> 'deleted')
-             OR EXISTS(SELECT 1 FROM public.folders WHERE parent_folder_id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE folder_id = $1 AND file_state <> 'deleted')
+             OR EXISTS(SELECT 1 FROM folders WHERE parent_folder_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(folder_id)
     .fetch_one(pool)
@@ -1195,7 +1204,7 @@ pub async fn duplicate_folders(
         return Ok(vec![]);
     };
     sqlx::query_as(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
            AND name = $2 AND id <> $3
          ORDER BY id ASC"
@@ -1215,7 +1224,7 @@ pub async fn deduplicate_folder_name(
     exclude_id: Option<i64>,
 ) -> Result<String, sqlx::Error> {
     let existing: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM public.folders
+        "SELECT name FROM folders
          WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
            AND id <> $2 AND name IS NOT NULL",
     )
@@ -1268,7 +1277,7 @@ pub async fn deduplicate_folder_name(
 
 pub async fn next_folder_position(pool: &PgPool, parent_folder_id: i64) -> Result<i32, sqlx::Error> {
     let max: Option<i32> = sqlx::query_scalar(
-        "SELECT MAX(position) FROM public.folders WHERE parent_folder_id = $1",
+        "SELECT MAX(position) FROM folders WHERE parent_folder_id = $1",
     )
     .bind(parent_folder_id)
     .fetch_one(pool)
@@ -1278,7 +1287,7 @@ pub async fn next_folder_position(pool: &PgPool, parent_folder_id: i64) -> Resul
 
 pub async fn next_attachment_position(pool: &PgPool, folder_id: i64) -> Result<i32, sqlx::Error> {
     let max: Option<i32> = sqlx::query_scalar(
-        "SELECT MAX(position) FROM public.attachments WHERE folder_id = $1",
+        "SELECT MAX(position) FROM attachments WHERE folder_id = $1",
     )
     .bind(folder_id)
     .fetch_one(pool)
@@ -1297,9 +1306,9 @@ pub async fn would_recurse_folder(
     }
     sqlx::query_scalar::<_, bool>(
         "WITH RECURSIVE anc AS (
-            SELECT id, parent_folder_id FROM public.folders WHERE id = $1
+            SELECT id, parent_folder_id FROM folders WHERE id = $1
             UNION
-            SELECT f.id, f.parent_folder_id FROM public.folders f
+            SELECT f.id, f.parent_folder_id FROM folders f
             JOIN anc ON anc.parent_folder_id = f.id
          )
          SELECT EXISTS(SELECT 1 FROM anc WHERE id = $2)",
@@ -1422,7 +1431,7 @@ pub async fn list_folders(
     desc: bool,
     now: NaiveDateTime,
 ) -> Result<Vec<FolderRow>, sqlx::Error> {
-    let mut sql = format!("SELECT {FOLDER_COLS} FROM public.folders WHERE workflow_state <> 'deleted'");
+    let mut sql = format!("SELECT {FOLDER_COLS} FROM folders WHERE workflow_state <> 'deleted'");
     let mut bind_idx = 1usize;
 
     if parent_folder_id.is_some() {
@@ -1489,8 +1498,8 @@ pub async fn list_files(
     now: NaiveDateTime,
 ) -> Result<Vec<AttachmentRow>, sqlx::Error> {
     let join = match sort {
-        "user" | "modified_by" => " LEFT OUTER JOIN public.users u ON attachments.user_id = u.id",
-        "rights" => " LEFT OUTER JOIN public.usage_rights ur ON attachments.usage_rights_id = ur.id",
+        "user" | "modified_by" => " LEFT OUTER JOIN users u ON attachments.user_id = u.id",
+        "rights" => " LEFT OUTER JOIN usage_rights ur ON attachments.usage_rights_id = ur.id",
         _ => "",
     };
     let cols = ATTACHMENT_COLS
@@ -1499,7 +1508,7 @@ pub async fn list_files(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut sql = format!("SELECT {cols} FROM public.attachments{join} WHERE ");
+    let mut sql = format!("SELECT {cols} FROM attachments{join} WHERE ");
     let mut bind_idx = 1usize;
 
     if can_view_hidden {
@@ -1625,7 +1634,7 @@ pub async fn list_files(
 pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<FileCourseRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, account_id, root_account_id, workflow_state, storage_quota, settings, locale
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1635,7 +1644,7 @@ pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<FileCourseRow>
 pub async fn find_group(pool: &PgPool, id: i64) -> Result<Option<FileGroupRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, context_id, context_type, account_id, root_account_id, workflow_state, storage_quota
-         FROM public.groups WHERE id = $1",
+         FROM groups WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1645,7 +1654,7 @@ pub async fn find_group(pool: &PgPool, id: i64) -> Result<Option<FileGroupRow>, 
 pub async fn find_user(pool: &PgPool, id: i64) -> Result<Option<FileUserRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, workflow_state, storage_quota, locale, browser_locale
-         FROM public.users WHERE id = $1",
+         FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1657,7 +1666,7 @@ pub async fn find_account(pool: &PgPool, id: i64) -> Result<Option<FileAccountRo
         "SELECT id, name, parent_account_id, root_account_id, workflow_state,
                 storage_quota, default_storage_quota, default_user_storage_quota,
                 default_group_storage_quota, settings, default_locale
-         FROM public.accounts WHERE id = $1",
+         FROM accounts WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1670,12 +1679,12 @@ pub async fn account_chain(pool: &PgPool, start_id: i64) -> Result<Vec<FileAccou
             SELECT id, name, parent_account_id, root_account_id, workflow_state,
                    storage_quota, default_storage_quota, default_user_storage_quota,
                    default_group_storage_quota, settings, default_locale, 0 AS depth
-            FROM public.accounts WHERE id = $1
+            FROM accounts WHERE id = $1
             UNION ALL
             SELECT a.id, a.name, a.parent_account_id, a.root_account_id, a.workflow_state,
                    a.storage_quota, a.default_storage_quota, a.default_user_storage_quota,
                    a.default_group_storage_quota, a.settings, a.default_locale, c.depth + 1
-            FROM public.accounts a JOIN chain c ON c.parent_account_id = a.id
+            FROM accounts a JOIN chain c ON c.parent_account_id = a.id
             WHERE c.depth < 20
          )
          SELECT id, name, parent_account_id, root_account_id, workflow_state,
@@ -1733,8 +1742,8 @@ pub async fn get_quota(
                 } else {
                     let root_ids: Vec<i64> = sqlx::query_scalar(
                         "SELECT DISTINCT COALESCE(a.root_account_id, a.id)
-                         FROM public.user_account_associations uaa
-                         JOIN public.accounts a ON a.id = uaa.account_id
+                         FROM user_account_associations uaa
+                         JOIN accounts a ON a.id = uaa.account_id
                          WHERE uaa.user_id = $1 AND a.workflow_state <> 'deleted'",
                     )
                     .bind(context_id)
@@ -1792,12 +1801,12 @@ pub async fn get_quota(
     let excluded: Vec<i64> = match context_type {
         "User" => {
             sqlx::query_scalar(
-                "SELECT a.id FROM public.attachments a
+                "SELECT a.id FROM attachments a
                  WHERE a.context_type = 'User' AND a.context_id = $1
                    AND (
-                     EXISTS(SELECT 1 FROM public.attachment_associations aa
+                     EXISTS(SELECT 1 FROM attachment_associations aa
                             WHERE aa.attachment_id = a.id AND aa.context_type = 'Submission')
-                     OR EXISTS(SELECT 1 FROM public.folders f
+                     OR EXISTS(SELECT 1 FROM folders f
                                WHERE f.id = a.folder_id AND f.submission_context_code IS NOT NULL)
                    )",
             )
@@ -1807,8 +1816,8 @@ pub async fn get_quota(
         }
         "Group" => {
             sqlx::query_scalar(
-                "SELECT a.id FROM public.attachments a
-                 JOIN public.folders f ON f.id = a.folder_id
+                "SELECT a.id FROM attachments a
+                 JOIN folders f ON f.id = a.folder_id
                  WHERE a.context_type = 'Group' AND a.context_id = $1
                    AND f.submission_context_code IS NOT NULL",
             )
@@ -1819,7 +1828,7 @@ pub async fn get_quota(
         "Account" => {
             let is_root: bool = sqlx::query_scalar(
                 "SELECT root_account_id IS NULL OR (root_account_id % 10000000000000) = 0
-                 FROM public.accounts WHERE id = $1",
+                 FROM accounts WHERE id = $1",
             )
             .bind(context_id)
             .fetch_optional(pool)
@@ -1827,13 +1836,13 @@ pub async fn get_quota(
             .unwrap_or(false);
             if is_root {
                 sqlx::query_scalar(
-                    "SELECT a.id FROM public.attachments a
+                    "SELECT a.id FROM attachments a
                      WHERE a.folder_id IN (
-                       SELECT id FROM public.folders
+                       SELECT id FROM folders
                        WHERE context_type = 'Account' AND context_id = $1 AND workflow_state <> 'deleted'
                          AND (parent_folder_id IS NULL
                               OR parent_folder_id IN (
-                                SELECT id FROM public.folders
+                                SELECT id FROM folders
                                 WHERE context_type = 'Account' AND context_id = $1
                                   AND parent_folder_id IS NULL AND workflow_state <> 'deleted'
                               ))
@@ -1851,7 +1860,7 @@ pub async fn get_quota(
 
     let used: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(COALESCE(CASE WHEN size < $3 THEN $3 ELSE size END, 0)), 0)::bigint
-         FROM public.attachments
+         FROM attachments
          WHERE context_type = $1 AND context_id = $2
            AND file_state = 'available'
            AND root_attachment_id IS NULL
@@ -1987,7 +1996,7 @@ pub async fn active_display_name_exists(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(
-            SELECT 1 FROM public.attachments
+            SELECT 1 FROM attachments
             WHERE folder_id = $1 AND display_name = $2
               AND file_state <> 'deleted' AND id <> $3
          )",
@@ -2005,7 +2014,7 @@ pub async fn active_display_names_in_folder(
     exclude_id: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT display_name FROM public.attachments
+        "SELECT display_name FROM attachments
          WHERE folder_id = $1 AND file_state <> 'deleted' AND id <> $2
            AND display_name IS NOT NULL",
     )
@@ -2104,7 +2113,7 @@ pub async fn overwrite_duplicates(
         return Ok(att.clone());
     };
     let dups: Vec<AttachmentRow> = sqlx::query_as(&format!(
-        "SELECT {ATTACHMENT_COLS} FROM public.attachments
+        "SELECT {ATTACHMENT_COLS} FROM attachments
          WHERE folder_id = $1 AND display_name = $2
            AND file_state <> 'deleted' AND id <> $3
          ORDER BY id ASC"
@@ -2243,7 +2252,7 @@ pub async fn find_or_create_usage_rights(
 ) -> Result<UsageRightsRow, sqlx::Error> {
     let existing: Option<UsageRightsRow> = sqlx::query_as(
         "SELECT id, context_id, context_type, use_justification, license, legal_copyright
-         FROM public.usage_rights
+         FROM usage_rights
          WHERE context_type = $1 AND context_id = $2
            AND use_justification = $3 AND license = $4
            AND (legal_copyright IS NOT DISTINCT FROM $5)
@@ -2286,15 +2295,15 @@ pub async fn enumerate_folder_file_ids(
     }
     sqlx::query_scalar(
         "WITH RECURSIVE tree AS (
-            SELECT id FROM public.folders
+            SELECT id FROM folders
             WHERE id = ANY($1) AND context_type = $2 AND context_id = $3
               AND workflow_state <> 'deleted'
             UNION
-            SELECT f.id FROM public.folders f
+            SELECT f.id FROM folders f
             JOIN tree t ON f.parent_folder_id = t.id
             WHERE f.workflow_state <> 'deleted'
          )
-         SELECT a.id FROM public.attachments a
+         SELECT a.id FROM attachments a
          WHERE a.folder_id IN (SELECT id FROM tree)
            AND a.file_state <> 'deleted'
          ORDER BY a.id ASC",
@@ -2361,7 +2370,7 @@ pub async fn insert_folder(
     context_id: i64,
     parent_folder_id: i64,
     workflow_state: &str,
-    locked: bool,
+    locked: Option<bool>,
     lock_at: Option<crate::civil_date::WideTime>,
     unlock_at: Option<crate::civil_date::WideTime>,
     position: i32,
@@ -2408,7 +2417,7 @@ pub async fn update_folder(
     full_name: &str,
     parent_folder_id: Option<i64>,
     workflow_state: &str,
-    locked: bool,
+    locked: Option<bool>,
     lock_at: Option<crate::civil_date::WideTime>,
     unlock_at: Option<crate::civil_date::WideTime>,
     position: Option<i32>,
@@ -2450,7 +2459,7 @@ pub async fn copy_attachment_row(
     position: i32,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, viewer.unwrap_or(0)).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, dest_folder.id).await?;
     let mut __res: AttachmentRow = {
     let root_att_id = src.root_attachment_id.unwrap_or(src.id);
     let root_account_id = dest_folder.root_account_id.unwrap_or(0);
@@ -2517,7 +2526,7 @@ pub async fn update_attachment_metadata(
     duration: Option<DurationChange>,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id.unwrap_or(0)).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, attachment_id).await?;
     let att = sqlx::query_as::<_, AttachmentRow>(&format!(
         "UPDATE attachments
          SET folder_id = $1, display_name = $2, lock_at = $3, unlock_at = $4,
@@ -2588,7 +2597,7 @@ pub async fn active_attachment_ids_in_context(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.attachments
+        "SELECT id FROM attachments
          WHERE context_type = $1 AND context_id = $2
            AND file_state <> 'deleted' AND id = ANY($3)",
     )
@@ -2604,7 +2613,7 @@ pub async fn user_sortable_name(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT sortable_name FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT sortable_name FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -2616,7 +2625,7 @@ pub async fn usage_rights_justification(
     pool: &PgPool,
     ur_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT use_justification FROM public.usage_rights WHERE id = $1")
+    sqlx::query_scalar("SELECT use_justification FROM usage_rights WHERE id = $1")
         .bind(ur_id)
         .fetch_optional(pool)
         .await
@@ -2626,7 +2635,7 @@ pub async fn usage_rights_justification(
 /// Whether `courses.horizon_course` is true for `course_id`.
 pub async fn course_is_horizon(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar::<_, Option<bool>>(
-        "SELECT horizon_course FROM public.courses WHERE id = $1",
+        "SELECT horizon_course FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -2640,7 +2649,7 @@ pub async fn account_settings_yaml(
     pool: &PgPool,
     account_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT settings FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
         .await
@@ -2650,7 +2659,7 @@ pub async fn account_settings_yaml(
 /// Returns whether a `purgatories` row with `workflow_state = 'active'` already exists.
 pub async fn has_active_purgatory(pool: &PgPool, attachment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.purgatories
+        "SELECT EXISTS(SELECT 1 FROM purgatories
          WHERE attachment_id = $1 AND workflow_state = 'active')",
     )
     .bind(attachment_id)
@@ -2665,7 +2674,7 @@ pub async fn upsert_purgatory(
     deleted_by_user_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, deleted_by_user_id.unwrap_or(0)).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, att.id).await?;
     let old_filename = att.filename.as_deref().unwrap_or("");
     let existing: Option<i64> =
         sqlx::query_scalar("SELECT id FROM purgatories WHERE attachment_id = $1 LIMIT 1")
@@ -2813,7 +2822,7 @@ pub fn clone_folder<'a>(
 {
     Box::pin(async move {
         let src_cloned_item_id: Option<i64> = sqlx::query_scalar(
-            "SELECT cloned_item_id FROM public.folders WHERE id = $1",
+            "SELECT cloned_item_id FROM folders WHERE id = $1",
         )
         .bind(src_folder.id)
         .fetch_optional(pool)
@@ -2837,7 +2846,7 @@ pub fn clone_folder<'a>(
 
         if !force_copy {
             let existing = sqlx::query_as::<_, FolderRow>(&format!(
-                "SELECT {FOLDER_COLS} FROM public.folders
+                "SELECT {FOLDER_COLS} FROM folders
                  WHERE context_type = $1 AND context_id = $2 AND workflow_state <> 'deleted'
                    AND (id = $3 OR cloned_item_id = $4)
                  ORDER BY (id = $3) DESC, id LIMIT 1"
@@ -2856,7 +2865,7 @@ pub fn clone_folder<'a>(
         let unique_type: Option<String> = match src_folder.unique_type.as_deref() {
             Some(ut) if !ut.is_empty() => {
                 let exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM public.folders
+                    "SELECT EXISTS(SELECT 1 FROM folders
                      WHERE context_type = $1 AND context_id = $2
                        AND workflow_state <> 'deleted' AND unique_type = $3)",
                 )
@@ -2910,7 +2919,7 @@ pub fn clone_folder<'a>(
 
         // Clone active subfolders first (matches Folder#subcontent order)
         let sub_folders: Vec<FolderRow> = sqlx::query_as(&format!(
-            "SELECT {FOLDER_COLS} FROM public.folders
+            "SELECT {FOLDER_COLS} FROM folders
              WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
              ORDER BY position ASC NULLS LAST, id ASC"
         ))
@@ -2923,7 +2932,7 @@ pub fn clone_folder<'a>(
 
         // Clone active attachments into new_folder
         let files: Vec<AttachmentRow> = sqlx::query_as(&format!(
-            "SELECT {ATTACHMENT_COLS} FROM public.attachments
+            "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE folder_id = $1 AND file_state <> 'deleted'
              ORDER BY position ASC NULLS LAST, id ASC"
         ))
@@ -2933,7 +2942,7 @@ pub fn clone_folder<'a>(
         let mut att_pos = 1i32;
         for f in &files {
             let f_cloned_item_id: Option<i64> = sqlx::query_scalar(
-                "SELECT cloned_item_id FROM public.attachments WHERE id = $1",
+                "SELECT cloned_item_id FROM attachments WHERE id = $1",
             )
             .bind(f.id)
             .fetch_optional(pool)
@@ -3001,7 +3010,7 @@ pub fn clone_folder<'a>(
 /// `attachment.context_module_tags.exists?` (`ContextModuleItem`).
 pub async fn attachment_has_module_tags(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.content_tags \
+        "SELECT EXISTS(SELECT 1 FROM content_tags \
          WHERE content_type = 'Attachment' AND content_id = $1 \
          AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
     )
@@ -3012,7 +3021,7 @@ pub async fn attachment_has_module_tags(pool: &PgPool, id: i64) -> Result<bool, 
 
 /// `Enrollment#type` for `@context_membership`.
 pub async fn enrollment_type(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT type FROM public.enrollments WHERE id = $1")
+    sqlx::query_scalar("SELECT type FROM enrollments WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -3021,7 +3030,7 @@ pub async fn enrollment_type(pool: &PgPool, id: i64) -> Result<Option<String>, s
 /// `InstAccessToken.find_user_by_uuid_prefer_local`: `User.active.where(uuid:).order(:id).first`.
 pub async fn active_user_id_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.users WHERE uuid = $1 AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
+        "SELECT id FROM users WHERE uuid = $1 AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
     )
     .bind(uuid)
     .fetch_optional(pool)
@@ -3030,7 +3039,7 @@ pub async fn active_user_id_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<
 
 /// Whether the user has any `account_users` row (an admin anywhere).
 pub async fn user_has_account_users(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.account_users WHERE user_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_users WHERE user_id = $1)")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -3039,7 +3048,7 @@ pub async fn user_has_account_users(pool: &PgPool, user_id: i64) -> Result<bool,
 /// Whether the user has an active `account_users` row on this account.
 pub async fn user_is_direct_account_user(pool: &PgPool, account_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.account_users WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active')",
+        "SELECT EXISTS(SELECT 1 FROM account_users WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active')",
     )
     .bind(account_id)
     .bind(user_id)
@@ -3050,7 +3059,7 @@ pub async fn user_is_direct_account_user(pool: &PgPool, account_id: i64, user_id
 /// Whether the user has an active pseudonym on the account (`SisPseudonym.for(..., require_sis: false)`).
 pub async fn user_has_active_pseudonym_on(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS(SELECT 1 FROM pseudonyms WHERE user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted')",
     )
     .bind(user_id)
     .bind(account_id)
@@ -3062,13 +3071,13 @@ pub async fn user_has_active_pseudonym_on(pool: &PgPool, user_id: i64, account_i
 /// through `@context.context`: an assignment's or a quiz submission's quiz's.
 pub async fn context_course_id(pool: &PgPool, context_type: &str, context_id: i64) -> Result<Option<i64>, sqlx::Error> {
     let sql = match context_type {
-        "Assignment" => "SELECT context_id FROM public.assignments WHERE id = $1 AND context_type = 'Course'",
+        "Assignment" => "SELECT context_id FROM assignments WHERE id = $1 AND context_type = 'Course'",
         "Submission" => {
-            "SELECT a.context_id FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id \
+            "SELECT a.context_id FROM submissions s JOIN assignments a ON a.id = s.assignment_id \
              WHERE s.id = $1 AND a.context_type = 'Course'"
         }
         "Quizzes::QuizSubmission" => {
-            "SELECT q.context_id FROM public.quiz_submissions qs JOIN public.quizzes q ON q.id = qs.quiz_id \
+            "SELECT q.context_id FROM quiz_submissions qs JOIN quizzes q ON q.id = qs.quiz_id \
              WHERE qs.id = $1 AND q.context_type = 'Course'"
         }
         _ => return Ok(None),
@@ -3082,7 +3091,7 @@ pub async fn context_course_id(pool: &PgPool, context_type: &str, context_id: i6
 /// the account's settings can't be read as a plain flag.
 pub async fn course_account_limits_user(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
     let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
-        "SELECT a.id, a.settings, a.workflow_state FROM public.courses c JOIN public.accounts a ON a.id = c.account_id WHERE c.id = $1",
+        "SELECT a.id, a.settings, a.workflow_state FROM courses c JOIN accounts a ON a.id = c.account_id WHERE c.id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -3100,7 +3109,7 @@ pub async fn course_account_limits_user(pool: &PgPool, course_id: i64, user_id: 
         return Ok(Some(false));
     }
     let enrolled: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
+        "SELECT EXISTS(SELECT 1 FROM enrollments e JOIN courses c ON c.id = e.course_id \
          WHERE e.user_id = $1 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND e.workflow_state <> 'deleted' AND c.account_id = $2)",
     )
     .bind(user_id)
@@ -3115,8 +3124,8 @@ pub async fn course_account_limits_user(pool: &PgPool, course_id: i64, user_id: 
 /// `enable_limited_access_for_students`. `None` when a setting isn't a plain flag.
 pub async fn user_in_limited_access_account(pool: &PgPool, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
     let settings: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT DISTINCT a.settings FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
-         JOIN public.accounts a ON a.id = c.account_id \
+        "SELECT DISTINCT a.settings FROM enrollments e JOIN courses c ON c.id = e.course_id \
+         JOIN accounts a ON a.id = c.account_id \
          WHERE e.user_id = $1 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND e.workflow_state <> 'deleted'",
     )
     .bind(user_id)
@@ -3177,8 +3186,8 @@ pub async fn currentish_enrollments(
     sqlx::query_as(
         "SELECT e.id, e.course_id, e.type AS enrollment_type, c.workflow_state = 'available' AS course_available, es.state, es.restricted_access, \
          COALESCE(es.state_is_current AND es.access_is_current AND (es.state_valid_until IS NULL OR es.state_valid_until > $2), false) AS state_current \
-         FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         FROM enrollments e JOIN courses c ON c.id = e.course_id \
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.user_id = $1 AND (e.workflow_state='active' AND (c.workflow_state='available' OR c.workflow_state IN ('created', 'claimed') \
          AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')) \
          OR e.workflow_state='invited' AND (c.workflow_state='available' OR c.workflow_state<>'deleted' \
@@ -3192,7 +3201,7 @@ pub async fn currentish_enrollments(
 
 /// Whether the user has any group membership row (`current_groups` candidates).
 pub async fn user_has_group_memberships(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.group_memberships WHERE user_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM group_memberships WHERE user_id = $1)")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -3260,7 +3269,7 @@ pub async fn attachment_association_root(
     concern: Option<&str>,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COALESCE(root_account_id, 0) FROM public.attachment_associations WHERE attachment_id = $1 \
+        "SELECT COALESCE(root_account_id, 0) FROM attachment_associations WHERE attachment_id = $1 \
          AND context_type = $2 AND context_id = $3 AND context_concern IS NOT DISTINCT FROM $4 LIMIT 1",
     )
     .bind(attachment_id)
@@ -3279,8 +3288,8 @@ pub async fn assessment_question_context(
 ) -> Result<Option<(Option<String>, Option<i64>, bool)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT b.context_type, b.context_id, \
-                EXISTS(SELECT 1 FROM public.quiz_questions qq WHERE qq.assessment_question_id = q.id) \
-         FROM public.assessment_questions q JOIN public.assessment_question_banks b ON b.id = q.assessment_question_bank_id \
+                EXISTS(SELECT 1 FROM quiz_questions qq WHERE qq.assessment_question_id = q.id) \
+         FROM assessment_questions q JOIN assessment_question_banks b ON b.id = q.assessment_question_bank_id \
          WHERE q.id = $1",
     )
     .bind(question_id)
@@ -3290,7 +3299,7 @@ pub async fn assessment_question_context(
 
 /// `AssessmentQuestion#name`, for the question as `@context`.
 pub async fn assessment_question_name(pool: &PgPool, question_id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM public.assessment_questions WHERE id = $1").bind(question_id).fetch_optional(pool).await
+    sqlx::query_scalar("SELECT name FROM assessment_questions WHERE id = $1").bind(question_id).fetch_optional(pool).await
 }
 
 /// `Attachment#clone_for(context)` into a context with no folders (an
@@ -3308,7 +3317,7 @@ pub async fn clone_attachment_into(
     uuid: &str,
     now: NaiveDateTime,
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
-    let src: Option<(Option<i64>,)> = sqlx::query_as("SELECT cloned_item_id FROM public.attachments WHERE id = $1")
+    let src: Option<(Option<i64>,)> = sqlx::query_as("SELECT cloned_item_id FROM attachments WHERE id = $1")
         .bind(source_id)
         .fetch_optional(pool)
         .await?;
@@ -3328,7 +3337,7 @@ pub async fn clone_attachment_into(
         }
     };
     let existing: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, uuid FROM public.attachments \
+        "SELECT id, uuid FROM attachments \
          WHERE context_type = $1 AND context_id = $2 AND file_state <> 'deleted' \
            AND (id = $3 OR (cloned_item_id = $4 AND (migration_id IS NULL OR migration_id = $5))) \
          ORDER BY id = $3 DESC LIMIT 1",
@@ -3415,7 +3424,7 @@ pub async fn root_folder_ids_by_name(
     name: &str,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.folders \
+        "SELECT id FROM folders \
          WHERE context_type = $1 AND context_id = $2 \
            AND parent_folder_id IS NULL AND workflow_state <> 'deleted' \
            AND name = $3",
@@ -3434,7 +3443,7 @@ pub async fn sub_folder_ids_by_name(
     name: &str,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.folders \
+        "SELECT id FROM folders \
          WHERE parent_folder_id = $1 AND workflow_state <> 'deleted' AND name = $2",
     )
     .bind(parent_folder_id)
@@ -3449,7 +3458,7 @@ pub async fn visible_folder_attachment_ids(
     folder_id: i64,
 ) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, display_name, filename FROM public.attachments \
+        "SELECT id, display_name, filename FROM attachments \
          WHERE folder_id = $1 AND file_state IN ('available', 'public')",
     )
     .bind(folder_id)
@@ -3474,7 +3483,7 @@ pub async fn find_thumbnail_by_id(
 ) -> Result<Option<ThumbnailRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, parent_id, content_type, filename, thumbnail, uuid
-         FROM public.thumbnails WHERE id = $1",
+         FROM thumbnails WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -3488,7 +3497,7 @@ pub async fn find_thumbnail_by_parent_and_size(
 ) -> Result<Option<ThumbnailRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, parent_id, content_type, filename, thumbnail, uuid
-         FROM public.thumbnails
+         FROM thumbnails
          WHERE parent_id = $1 AND thumbnail = $2
          ORDER BY id ASC LIMIT 1",
     )
@@ -3504,7 +3513,7 @@ pub async fn root_folders_in_context(
     context_id: i64,
 ) -> Result<Vec<FolderRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders
+        "SELECT {FOLDER_COLS} FROM folders
          WHERE context_type = $1 AND context_id = $2
            AND parent_folder_id IS NULL AND workflow_state <> 'deleted'
          ORDER BY position ASC NULLS LAST, id ASC"
@@ -3608,7 +3617,7 @@ pub async fn active_context_images(
 ) -> Result<Vec<AttachmentRow>, sqlx::Error> {
     if include_hidden_locked {
         sqlx::query_as(&format!(
-            "SELECT {ATTACHMENT_COLS} FROM public.attachments
+            "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE context_type = $1 AND context_id = $2
                AND file_state <> 'deleted' AND content_type LIKE 'image%'
              ORDER BY display_name ASC, id ASC"
@@ -3619,8 +3628,8 @@ pub async fn active_context_images(
         .await
     } else {
         sqlx::query_as(&format!(
-            "SELECT a.* FROM public.attachments a
-             JOIN public.folders f ON f.id = a.folder_id
+            "SELECT a.* FROM attachments a
+             JOIN folders f ON f.id = a.folder_id
              WHERE a.context_type = $1 AND a.context_id = $2
                AND a.file_state = 'available' AND a.content_type LIKE 'image%'
                AND a.locked IS NOT TRUE
@@ -3636,7 +3645,7 @@ pub async fn active_context_images(
 
 
 pub async fn attachment_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.attachments t WHERE id = $1")
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM attachments t WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -3656,12 +3665,12 @@ pub async fn assignment_attachment_visible(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         r#"SELECT EXISTS (
-             SELECT 1 FROM public.submissions s
+             SELECT 1 FROM submissions s
              WHERE s.assignment_id = $1 AND (
                (s.workflow_state <> 'deleted'
                 AND (s.user_id = $4 OR EXISTS (
-                  SELECT 1 FROM public.enrollments o
-                  JOIN public.enrollments e ON e.user_id = o.associated_user_id AND e.course_id = o.course_id
+                  SELECT 1 FROM enrollments o
+                  JOIN enrollments e ON e.user_id = o.associated_user_id AND e.course_id = o.course_id
                   WHERE o.course_id = $2 AND o.user_id = $4 AND o.type = 'ObserverEnrollment'
                     AND o.workflow_state NOT IN ('rejected', 'deleted')
                     AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -3670,21 +3679,21 @@ pub async fn assignment_attachment_visible(
                 AND (
                   $3 = ANY(string_to_array(NULLIF(s.attachment_ids, ''), ',')::bigint[])
                   OR EXISTS (
-                    SELECT 1 FROM public.versions v WHERE v.versionable_type = 'Submission' AND v.versionable_id = s.id
+                    SELECT 1 FROM versions v WHERE v.versionable_type = 'Submission' AND v.versionable_id = s.id
                       AND $3 = ANY(string_to_array((regexp_match(v.yaml, 'attachment_ids: [''"]([0-9,]+)[''"]'))[1], ',')::bigint[])
                   )
                   OR EXISTS (
-                    SELECT 1 FROM public.submission_comments c WHERE c.submission_id = s.id
+                    SELECT 1 FROM submission_comments c WHERE c.submission_id = s.id
                       AND c.provisional_grade_id IS NULL AND c.draft = false AND c.hidden = false
                       AND $3 = ANY(string_to_array(NULLIF(c.attachment_ids, ''), ',')::bigint[])
                   )
                 ))
                OR ($5 AND (s.attachment_id = $3 OR $3 = ANY(string_to_array(NULLIF(s.attachment_ids, ''), ',')::bigint[]))
-                 AND EXISTS (SELECT 1 FROM public.attachment_associations aa WHERE aa.context_type = 'Submission'
+                 AND EXISTS (SELECT 1 FROM attachment_associations aa WHERE aa.context_type = 'Submission'
                              AND aa.context_id = s.id AND aa.attachment_id = $3)
-                 AND EXISTS (SELECT 1 FROM public.assessment_requests r WHERE r.asset_type = 'Submission'
+                 AND EXISTS (SELECT 1 FROM assessment_requests r WHERE r.asset_type = 'Submission'
                              AND r.asset_id = s.id AND r.assessor_id = $4)
-                 AND EXISTS (SELECT 1 FROM public.enrollments e WHERE e.course_id = $2 AND e.user_id = s.user_id
+                 AND EXISTS (SELECT 1 FROM enrollments e WHERE e.course_id = $2 AND e.user_id = s.user_id
                              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND e.workflow_state = 'active'))
              )
            )"#,
@@ -3706,8 +3715,8 @@ pub async fn assessment_question_quizzes(
     viewer: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT q.id FROM public.quizzes q JOIN public.quiz_questions qq ON qq.quiz_id = q.id
-         JOIN public.enrollments e ON e.course_id = q.context_id AND e.user_id = $2
+        "SELECT DISTINCT q.id FROM quizzes q JOIN quiz_questions qq ON qq.quiz_id = q.id
+         JOIN enrollments e ON e.course_id = q.context_id AND e.user_id = $2
          WHERE qq.assessment_question_id = $1 AND q.context_type = 'Course' AND e.workflow_state = 'active'",
     )
     .bind(question)
@@ -3718,7 +3727,7 @@ pub async fn assessment_question_quizzes(
 
 /// Attachment#make_childless picks one surviving copy to own the content.
 pub async fn first_attachment_child(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.attachments WHERE root_attachment_id=$1 ORDER BY id LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM attachments WHERE root_attachment_id=$1 ORDER BY id LIMIT 1")
         .bind(id).fetch_optional(pool).await
 }
 
@@ -3779,7 +3788,7 @@ pub async fn purge_generated_attachment(
 /// finds the user; `Some(true)` when it's `deleted?` (merged away).
 pub async fn user_active_or_merged(pool: &PgPool, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT workflow_state = 'deleted' FROM public.users
+        "SELECT workflow_state = 'deleted' FROM users
          WHERE id = $1 AND (workflow_state <> 'deleted' OR merged_into_user_id IS NOT NULL)",
     )
     .bind(user_id)
@@ -3792,15 +3801,15 @@ pub async fn user_active_or_merged(pool: &PgPool, user_id: i64) -> Result<Option
 pub async fn user_after_merge_for_file(pool: &PgPool, from_user: i64, file_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT users.id FROM (WITH RECURSIVE user_mergers AS ( \
-           SELECT umd.from_user_id, umd.user_id FROM public.user_merge_data umd \
+           SELECT umd.from_user_id, umd.user_id FROM user_merge_data umd \
            WHERE umd.from_user_id = $1 AND umd.workflow_state = 'active' \
            UNION \
-           SELECT umd.from_user_id, umd.user_id FROM public.user_merge_data umd \
+           SELECT umd.from_user_id, umd.user_id FROM user_merge_data umd \
            INNER JOIN user_mergers ON user_mergers.user_id = umd.from_user_id \
            WHERE umd.workflow_state = 'active' AND umd.user_id < 10000000000000 \
          ) SELECT * FROM user_mergers) AS user_mergers \
-         INNER JOIN public.users ON users.id = user_mergers.user_id \
-         INNER JOIN public.attachments ON attachments.context_type = 'User' AND attachments.context_id = users.id \
+         INNER JOIN users ON users.id = user_mergers.user_id \
+         INNER JOIN attachments ON attachments.context_type = 'User' AND attachments.context_id = users.id \
          WHERE attachments.id = $2 ORDER BY users.id ASC LIMIT 1",
     )
     .bind(from_user)
@@ -3811,7 +3820,7 @@ pub async fn user_after_merge_for_file(pool: &PgPool, from_user: i64, file_id: i
 
 pub async fn merged_user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1 AND workflow_state = 'deleted' AND merged_into_user_id IS NOT NULL)",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND workflow_state = 'deleted' AND merged_into_user_id IS NOT NULL)",
     )
     .bind(user_id)
     .fetch_one(pool)

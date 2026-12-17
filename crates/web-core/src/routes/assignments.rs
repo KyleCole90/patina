@@ -471,15 +471,22 @@ pub async fn recompute_student_scores(
         return Ok(());
     }
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
     // the singleton names the course's global id
-    let course_gid = default_shard * 10_000_000_000_000 + course_id;
+    let cgid = canvas_core::id::GlobalId(course_id);
+    let (local_course, job_shard) = if cgid.shard() == 0 {
+        (course_id, default_shard)
+    } else {
+        (cgid.local(), cgid.shard())
+    };
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(job_shard);
+    let course_gid = canvas_db::shards::global_id(default_shard, course_id);
     let (job, opts) =
-        canvas_jobs::ruby::course_recompute_student_scores(course_id, course_gid, None, None, true, shard_id);
-    let mut conn = pool.acquire().await?;
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        canvas_jobs::ruby::course_recompute_student_scores(local_course, course_gid, None, None, true, shard_id);
+    let mut tx = canvas_db::shards::job_transaction(pool).await?;
+    canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
+    tx.commit().await.map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -496,8 +503,144 @@ pub async fn refresh_participation_counts(
         return Ok(());
     }
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let mut conn = pool.acquire().await?;
-    refresh_participation_counts_in(&mut conn, default_shard, course_id, times, now).await
+    let cgid = canvas_core::id::GlobalId(course_id);
+    let gid = canvas_db::shards::global_id(default_shard, course_id);
+    let (local_course, job_shard) = if cgid.shard() == 0 {
+        (course_id, default_shard)
+    } else {
+        (cgid.local(), cgid.shard())
+    };
+    for _ in 0..times {
+        let mut scope = canvas_db::shards::WriteScope::for_parent(pool, course_id)
+            .await
+            .map_err(Fallback::after_write)?;
+        let progress = canvas_jobs::progress::create(
+            &mut scope.tx,
+            "refresh_content_participation_counts",
+            "Course",
+            local_course,
+            None,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        let local_pid = progress.id;
+        scope.tx.commit().await.map_err(Fallback::after_write)?;
+
+        let mut opts = canvas_jobs::ruby::progress_job_options(
+            canvas_jobs::ruby::shard_id_from_default(job_shard),
+        );
+        opts.singleton = Some(format!("refresh_content_participation_counts:{gid}"));
+        if opts.queue.is_empty() {
+            opts.queue = "canvas_queue".into();
+        }
+        let pm = canvas_jobs::ruby::PerformableMethod::new(
+            canvas_jobs::ruby::Target::ActiveRecord { class: "Course".into(), id: local_course },
+            "refresh_content_participation_counts",
+        )
+        .arg(canvas_jobs::ruby::RubyValue::ActiveRecord { class: "Progress".into(), id: local_pid });
+        let job = canvas_jobs::ruby::RubyJob::ProgressWork { progress_id: local_pid, method: pm };
+
+        let mut jtx = canvas_db::shards::job_transaction(pool)
+            .await
+            .map_err(Fallback::after_write)?;
+        let result = canvas_jobs::ruby::enqueue(&mut jtx, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        jtx.commit().await.map_err(Fallback::after_write)?;
+
+        if let Some(job_id) = result.id().map(|id| id.to_string()) {
+            let mut scope = canvas_db::shards::WriteScope::for_parent(pool, course_id)
+                .await
+                .map_err(Fallback::after_write)?;
+            canvas_db::gradebook_rows::set_progress_delayed_job_id(
+                &mut scope.tx,
+                local_pid,
+                &job_id,
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            scope.tx.commit().await.map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(())
+}
+
+/// `AbstractAssignment#destroy` calls `refresh_course_content_participation_counts`
+/// after `save!` exits `self.shard.activate`, so `Progress` is created on
+/// `course`'s shard while `Delayed::Job.enqueue` runs on `Shard.default`.
+pub(crate) async fn refresh_participation_counts_from_destroy(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    times: usize,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if times == 0 {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let cgid = canvas_core::id::GlobalId(course_id);
+    let gid = canvas_db::shards::global_id(default_shard, course_id);
+    let local_course = if cgid.shard() == 0 { course_id } else { cgid.local() };
+    let job_course_id = if cgid.shard() == 0 { course_id } else { gid };
+    for _ in 0..times {
+        let mut scope = canvas_db::shards::WriteScope::for_parent(pool, course_id)
+            .await
+            .map_err(Fallback::after_write)?;
+        let progress = canvas_jobs::progress::create(
+            &mut scope.tx,
+            "refresh_content_participation_counts",
+            "Course",
+            local_course,
+            None,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        let local_pid = progress.id;
+        let global_pid = scope.returned(local_pid).map_err(Fallback::after_write)?;
+        scope.tx.commit().await.map_err(Fallback::after_write)?;
+
+        let mut opts = canvas_jobs::ruby::progress_job_options(
+            canvas_jobs::ruby::shard_id_from_default(default_shard),
+        );
+        opts.singleton = Some(format!("refresh_content_participation_counts:{gid}"));
+        if opts.queue.is_empty() {
+            opts.queue = "canvas_queue".into();
+        }
+        let job_pid = if cgid.shard() == 0 { local_pid } else { global_pid };
+        let pm = canvas_jobs::ruby::PerformableMethod::new(
+            canvas_jobs::ruby::Target::ActiveRecord { class: "Course".into(), id: job_course_id },
+            "refresh_content_participation_counts",
+        )
+        .arg(canvas_jobs::ruby::RubyValue::ActiveRecord { class: "Progress".into(), id: job_pid });
+        let job = canvas_jobs::ruby::RubyJob::ProgressWork { progress_id: job_pid, method: pm };
+
+        let mut jtx = canvas_db::shards::job_transaction(pool)
+            .await
+            .map_err(Fallback::after_write)?;
+        let result = canvas_jobs::ruby::enqueue(&mut jtx, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        jtx.commit().await.map_err(Fallback::after_write)?;
+
+        if let Some(job_id) = result.id().map(|id| id.to_string()) {
+            let mut scope = canvas_db::shards::WriteScope::for_parent(pool, course_id)
+                .await
+                .map_err(Fallback::after_write)?;
+            canvas_db::gradebook_rows::set_progress_delayed_job_id(
+                &mut scope.tx,
+                local_pid,
+                &job_id,
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            scope.tx.commit().await.map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn refresh_participation_counts_in(
@@ -507,7 +650,7 @@ pub async fn refresh_participation_counts_in(
     times: usize,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let gid = default_shard * canvas_core::id::IDS_PER_SHARD + course_id;
+    let gid = canvas_db::shards::global_id(default_shard, course_id);
     for _ in 0..times {
         let progress = canvas_jobs::progress::create(conn, "refresh_content_participation_counts", "Course", course_id, None, now)
             .await
@@ -544,22 +687,39 @@ pub async fn enqueue_slm_recompute(
         return Ok(());
     }
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let cgid = canvas_core::id::GlobalId(course_id);
+    let (local_course, job_shard) = if cgid.shard() == 0 {
+        (course_id, default_shard)
+    } else {
+        (cgid.local(), cgid.shard())
+    };
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(job_shard);
+    let local_asgs: Vec<i64> = assignment_ids
+        .into_iter()
+        .map(|id| {
+            let g = canvas_core::id::GlobalId(id);
+            if g.shard() == job_shard { g.local() } else { id }
+        })
+        .collect();
+    let local_exec = executing_user_id
+        .map(|uid| canvas_db::shards::relative_to(uid, default_shard, job_shard))
+        .transpose()?;
     let (job, opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
-        course_id,
-        course_id,
-        assignment_ids,
+        local_course,
+        canvas_db::shards::global_id(default_shard, course_id),
+        local_asgs,
         Vec::new(),
         update_grades,
-        executing_user_id,
+        local_exec,
         caller,
         true,
         shard_id,
     );
-    let mut conn = pool.acquire().await?;
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+    let mut tx = canvas_db::shards::job_transaction(pool).await?;
+    canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
+    tx.commit().await.map_err(Fallback::after_write)?;
     Ok(())
 }
 

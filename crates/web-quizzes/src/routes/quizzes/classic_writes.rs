@@ -775,7 +775,7 @@ async fn classic_quizzes_create_action(
         let resolved_ag = match req_ag {
             Some(id) => qdb::find_active_course_assignment_group_id(pool, course.id, id).await?,
             None => Some(
-                qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id)
+                qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id, call.ctx.clock.now_naive())
                     .await?,
             ),
         };
@@ -886,7 +886,8 @@ async fn classic_quizzes_create_action(
     let mut first = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     if explicit_graded {
         if let Some(aid) = assignment_id {
-            first.set("assignment_id", canvas_core::yaml::Value::Int(aid));
+            let local_aid = canvas_db::shards::relative_id_for_parent(pool, aid, quiz.id).await?;
+            first.set("assignment_id", canvas_core::yaml::Value::Int(local_aid));
         }
     } else {
         first.set("assignment_group_id", canvas_core::yaml::Value::Nil);

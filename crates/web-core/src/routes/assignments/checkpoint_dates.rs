@@ -175,9 +175,7 @@ pub async fn sync_parent_dates(
 ) -> Result<(), Fallback> {
     cdb::set_parent_availability(pool, parent_id, unlock_at, lock_at, now).await?;
     let attrs = av::load_attrs(pool, parent_id).await.map_err(crate::api::Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, parent_id, &attrs.version_yaml(lead), now).await?;
-    tx.commit().await?;
+    av::insert_version_now(pool, parent_id, &attrs.version_yaml(lead), now).await?;
     store::touch_assignment_group_of(pool, parent_id, now).await?;
     Ok(())
 }

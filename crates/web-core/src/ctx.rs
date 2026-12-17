@@ -518,8 +518,9 @@ impl Ctx {
         if let Some(rc) = rc {
             if let Some(Login { source: Source::Token(t), .. }) = &login {
                 let base = crate::session_sync::global_base(pool).await?;
-                rc.add_meta("at", base + t.id);
-                rc.add_meta("dk", base + t.developer_key_id);
+                let to_gid = |id: i64| if canvas_core::id::GlobalId(id).shard() == 0 { base + id } else { id };
+                rc.add_meta("at", to_gid(t.id));
+                rc.add_meta("dk", to_gid(t.developer_key_id));
                 if let Some(utid) = canvas_db::page_views::unified_tool_id(pool, t.developer_key_id).await? {
                     rc.add_meta("utid", utid);
                 }
@@ -578,8 +579,9 @@ impl Ctx {
         // report both `@current_user` and `@real_current_user`.
         if let (Some(l), Some(slot)) = (&login, parts.extensions.get::<crate::session_sync::UserIdSlot>()) {
             let base = crate::session_sync::global_base(pool).await?;
-            let gid = base + l.user.id;
-            let real_gid = l.real.as_ref().map(|r| base + r.user.id);
+            let to_gid = |id: i64| if canvas_core::id::GlobalId(id).shard() == 0 { base + id } else { id };
+            let gid = to_gid(l.user.id);
+            let real_gid = l.real.as_ref().map(|r| to_gid(r.user.id));
             let session_gid = real_gid.unwrap_or(gid);
             // with no session cookie (a token, or the test pseudonym header)
             // the write starts a new session, which the store commits
@@ -593,10 +595,15 @@ impl Ctx {
         // `set_page_view` reads the user `load_user` found
         if let (Some(l), Some(slot)) = (&login, parts.extensions.get::<crate::page_view::Slot>()) {
             let base = crate::session_sync::global_base(pool).await?;
+            let global_user_id = if canvas_core::id::GlobalId(l.user.id).shard() == 0 {
+                base + l.user.id
+            } else {
+                l.user.id
+            };
             slot.set_user(crate::page_view::User {
                 config: canvas_db::page_views::config(pool).await?,
                 user_id: l.user.id,
-                global_user_id: base + l.user.id,
+                global_user_id,
                 real_user_id: l.real.as_ref().map(|r| r.user.id),
                 account_id: domain_root_account.id,
                 developer_key_id: match &l.source {

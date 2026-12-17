@@ -1003,7 +1003,9 @@ async fn unsaved_submission_show(
         "entered_score": null,
         "preview_url": format!(
             "{}/courses/{}/assignments/{}/submissions/{target_uid}?preview=1&version=0",
-            call.origin, course_id, asg.id
+            call.origin,
+            canvas_core::id::GlobalId(course_id).to_param(),
+            canvas_core::id::GlobalId(asg.id).to_param()
         ),
     });
     let mut hash = attempt.as_object().cloned().unwrap_or_default();

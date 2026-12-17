@@ -277,7 +277,7 @@ pub fn topic_stream_yaml_ordered(
     times: StreamTimes<'_>,
     leading: &[&str],
 ) -> String {
-    let shared_stamp = Some(topic.created_at).filter(|c| *c == topic.updated_at);
+    let shared_stamp = Some(topic.created_at).filter(|c| *c == topic.updated_at && leading.is_empty());
     let mut tw = TimeWriter { style: times, zone_written: false, shared_stamp, anchors: 0, zone_anchor: 0, stamp_anchor: 0 };
     let mut out = String::with_capacity(2048);
     out.push_str("---\n");

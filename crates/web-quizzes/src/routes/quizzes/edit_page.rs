@@ -730,6 +730,7 @@ async fn quizzes_edit_inner(
             pool,
             course_id,
             course_env.root_account_id,
+            req.ctx.clock.now_naive(),
         )
         .await?;
         asg_groups.push(default_group);

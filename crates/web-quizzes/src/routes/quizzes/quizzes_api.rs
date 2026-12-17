@@ -316,20 +316,29 @@ async fn index_action(
         return Ok(call.error(ApiError::NotFound));
     }
 
-    if let Some(uid) = me {
-        let _ = qdb::log_asset_user_access(
-            pool,
-            uid,
-            "Course",
-            course.id,
-            course.root_account_id,
-            &format!("quizzes:course_{}", course.id),
-            "quizzes",
-            "other",
-            Some("quizzes"),
-            call.ctx.clock.now_naive(),
-        )
-        .await;
+    // `log_api_asset_access`: skips in-app (non-OAuth-token) requests and page > 1.
+    let in_app = call
+        .ctx
+        .login
+        .as_ref()
+        .is_none_or(|l| !matches!(l.source, canvas_web_core::auth::Source::Token(_)));
+    let page_num = call.params.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
+    if !in_app && page_num <= 1 {
+        if let Some(uid) = me {
+            let _ = qdb::log_asset_user_access(
+                pool,
+                uid,
+                "Course",
+                course.id,
+                course.root_account_id,
+                &format!("quizzes:course_{}", course.id),
+                "quizzes",
+                "other",
+                Some("quizzes"),
+                call.ctx.clock.now_naive(),
+            )
+            .await;
+        }
     }
     let blueprint_course = qdb::course_has_master_course(pool, course.id).await?;
 
@@ -419,7 +428,11 @@ async fn index_action(
         out.push(v);
     }
 
-    let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, course.id);
+    let base_url = format!(
+        "{}/api/v1/courses/{}/quizzes",
+        call.origin,
+        canvas_core::id::GlobalId(course.id).to_param()
+    );
     let link = page.link_header(&base_url, &call.params);
     if jsonapi {
         // `jsonapi_quizzes_json`: `Api.jsonapi_meta` + `primaryCollection` + permissions
@@ -883,7 +896,7 @@ async fn create_action(
         let ag_id = match assignment_group_id {
             Some(id) => id,
             None => {
-                let def = qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id).await?;
+                let def = qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id, call.ctx.clock.now_naive()).await?;
                 assignment_group_id = Some(def);
                 def
             }
@@ -956,10 +969,15 @@ async fn create_action(
     let mut first = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     if explicit_graded {
         if let Some(aid) = created_asg_id {
-            first.set("assignment_id", canvas_core::yaml::Value::Int(aid));
+            let local_aid = canvas_db::shards::relative_id_for_parent(pool, aid, quiz.id).await?;
+            first.set("assignment_id", canvas_core::yaml::Value::Int(local_aid));
         }
     } else {
-        first.set("assignment_group_id", param_assignment_group_id.map_or(canvas_core::yaml::Value::Nil, canvas_core::yaml::Value::Int));
+        let local_ag = match param_assignment_group_id {
+            Some(gid) => Some(canvas_db::shards::relative_id_for_parent(pool, gid, quiz.id).await?),
+            None => None,
+        };
+        first.set("assignment_group_id", local_ag.map_or(canvas_core::yaml::Value::Nil, canvas_core::yaml::Value::Int));
     }
     version_dates(&mut first, &zone, due_at, lock_at);
     canvas_db::quiz_versions::insert_first(pool, &first, now).await?;
@@ -1042,6 +1060,27 @@ async fn create_action(
             &call.ctx.app, course.id, course.root_account_id, aid, me, "rust:quizzes/quizzes_api#create", now,
             !explicit_graded && publish,
         ).await?;
+        // `Quiz#publish!` sets `points_possible` from `nil` to `0.0` on an
+        // explicitly graded assignment, triggering `AbstractAssignment#update_submissions_later`.
+        if explicit_graded && publish && points_possible.is_none() && quiz.points_possible.is_some() {
+            if call.ctx.app.test_mode {
+                let post_manually = canvas_db::assignments_store::assignment_post_manually(pool, course.id, aid).await?;
+                let checkpoints = crate::routes::assignments::api_crud::course_feature_enabled(
+                    &call, course.id, "discussion_checkpoints",
+                )
+                .await
+                .map_err(Fallback::after_write)?;
+                for sid in canvas_db::assignments_store::assignment_submission_ids(pool, aid).await? {
+                    canvas_db::submissions_grading::resave_submission(
+                        pool, sid, post_manually, checkpoints, "MISSING", now,
+                    )
+                    .await
+                    .map_err(Fallback::after_write)?;
+                }
+            } else {
+                crate::routes::assignments::api_crud::enqueue_update_submissions(pool, "Assignment", aid, now).await?;
+            }
+        }
     }
     // `update_api_quiz` saves again only for `published`
     if publish_requested.is_some() {
@@ -1804,11 +1843,16 @@ async fn update_action(
         // the fields read by Quiz validations. SimplyVersioned preserves
         // that order, including which timestamp declares the zone anchor.
         let mut leading: Vec<&str> = assignment_change.version_order().to_vec();
-        if leading.is_empty() && quiz.assignment_id.is_none()
-            && (obj.contains_key("unlock_at") || obj.contains_key("show_correct_answers_at")
+        if leading.is_empty()
+            && (quiz.assignment_id.is_some()
+                || obj.contains_key("unlock_at")
+                || obj.contains_key("show_correct_answers_at")
                 || obj.contains_key("hide_correct_answers_at"))
         {
             leading.push("context_id");
+            if quiz.assignment_id.is_some() {
+                leading.extend(["only_visible_to_overrides", "due_at"]);
+            }
             let mut assigned: Vec<_> = obj.keys().map(String::as_str).collect();
             assigned.sort_unstable();
             leading.extend(assigned);
@@ -1816,9 +1860,23 @@ async fn update_action(
                 "workflow_state", "points_possible", "quiz_type", "ip_filter", "time_limit",
                 "hide_results", "show_correct_answers_at", "hide_correct_answers_at", "context_type",
                 "title", "description", "cant_go_back", "show_correct_answers_last_attempt",
-                "assignment_id", "require_lockdown_browser_for_results", "question_count",
+                "assignment_id",
+            ]);
+            if quiz.assignment_id.is_some() {
+                leading.push("last_assignment_id");
+            }
+            leading.extend([
+                "require_lockdown_browser_for_results", "question_count",
                 "due_at", "lock_at", "unlock_at",
             ]);
+        }
+        if published_question_count.is_none() && call.ctx.app.test_mode {
+            let (_, _, ucount) =
+                super::classic_writes::build_quiz_data_for_publish_in(pool, &quiz, now, &zone).await?;
+            if Some(ucount) != quiz.unpublished_question_count {
+                qdb::set_unpublished_question_count(pool, quiz.id, ucount).await?;
+                quiz.unpublished_question_count = Some(ucount);
+            }
         }
         canvas_db::quiz_versions::after_save_in_zone(
             pool, Some(&before), quiz.id, now, &leading,

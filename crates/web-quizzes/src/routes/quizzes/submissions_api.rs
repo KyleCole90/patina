@@ -351,7 +351,10 @@ async fn events_index_action(
 
     let base_url = format!(
         "{}/api/v1/courses/{}/quizzes/{}/submissions/{}/events",
-        call.origin, course.id, quiz.id, qs.id
+        call.origin,
+        canvas_core::id::GlobalId(course.id).to_param(),
+        canvas_core::id::GlobalId(quiz.id).to_param(),
+        canvas_core::id::GlobalId(qs.id).to_param()
     );
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(
@@ -721,7 +724,9 @@ async fn submissions_index_action(
         };
         let base_url = format!(
             "{}/api/v1/courses/{}/quizzes/{}/submissions",
-            call.origin, course.id, quiz.id
+            call.origin,
+            canvas_core::id::GlobalId(course.id).to_param(),
+            canvas_core::id::GlobalId(quiz.id).to_param()
         );
         let link = page.link_header(&base_url, &call.params);
         (page.slice(&all_subs).to_vec(), None, Some(link))

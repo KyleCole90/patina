@@ -1220,8 +1220,6 @@ pub async fn version_override(
         // the attributes the save touched first lead the yaml
         Some((_, lead)) => after.version_yaml(lead),
     };
-    let mut tx = pool.begin().await?;
-    av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now).await?;
-    tx.commit().await?;
+    av::insert_typed_version_now(pool, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now).await?;
     Ok(())
 }

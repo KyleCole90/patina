@@ -293,9 +293,7 @@ impl DestroyPlan {
         // the same record, so its version keeps the destroy's leading keys
         canvas_db::assignments_submittable::clear_has_sub_assignments(pool, asg_id, now).await.map_err(Fallback::after_write)?;
         let post = av::load_attrs(pool, asg_id).await.map_err(Fallback::after_write)?;
-        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-        av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await.map_err(Fallback::after_write)?;
-        tx.commit().await.map_err(Fallback::after_write)?;
+        av::insert_version_now(pool, asg_id, &post.version_yaml(lead), now).await.map_err(Fallback::after_write)?;
     }
     for item in linked {
         match item {

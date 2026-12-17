@@ -1513,16 +1513,18 @@ impl AssignmentView<'_> {
         } else {
             a.id
         };
+        let asg_param = canvas_core::id::GlobalId(url_asg_id).to_param();
+        let course_param = canvas_core::id::GlobalId(course_id).to_param();
         hash.insert(
             "html_url".into(),
-            Value::String(format!("{}/courses/{course_id}/assignments/{url_asg_id}", self.view.origin)),
+            Value::String(format!("{}/courses/{course_id}/assignments/{asg_param}", self.view.origin)),
         );
 
         if self.can_view_speed_grader(course_id) {
             hash.insert(
                 "speed_grader_url".into(),
                 Value::String(format!(
-                    "{}/courses/{course_id}/gradebook/speed_grader?assignment_id={}",
+                    "{}/courses/{course_param}/gradebook/speed_grader?assignment_id={}",
                     self.view.origin, a.id
                 )),
             );
@@ -1916,10 +1918,13 @@ impl AssignmentView<'_> {
 
         locked_json(&mut hash, lock_info.as_ref(), "assignment", Some(course_id), self.view.origin, now)?;
 
+        let dl_course_param = canvas_core::id::GlobalId(course_id).to_param();
         let dl_url = if let Some(q) = quiz {
-            format!("{}/courses/{course_id}/quizzes/{}/submissions?zip=1", self.view.origin, q.id)
+            let q_param = canvas_core::id::GlobalId(q.id).to_param();
+            format!("{}/courses/{dl_course_param}/quizzes/{q_param}/submissions?zip=1", self.view.origin)
         } else {
-            format!("{}/courses/{course_id}/assignments/{}/submissions?zip=1", self.view.origin, a.id)
+            let a_param = canvas_core::id::GlobalId(a.id).to_param();
+            format!("{}/courses/{dl_course_param}/assignments/{a_param}/submissions?zip=1", self.view.origin)
         };
         hash.insert("submissions_download_url".into(), Value::String(dl_url));
 

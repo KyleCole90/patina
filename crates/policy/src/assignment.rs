@@ -484,6 +484,12 @@ impl<'a> Policy<'a> {
         let Some(u) = user else {
             return false;
         };
+        // Rails `AbstractAssignment#enrollment_active_for_assignment?` queries
+        // `Enrollment.where(user_id:, course_id: context_id)` on `Shard.default`
+        // without `.shard(self)`, so enrollments on remote shards are not seen.
+        if a.course_id.0 >= 10_000_000_000_000 {
+            return false;
+        }
         let active_secs: Vec<i64> = self
             .facts
             .coursework

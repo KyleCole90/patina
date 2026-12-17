@@ -140,12 +140,12 @@ pub async fn load_user(
             None => match services_jwt_login(app, pool, clock, root, &tok, req.rcs_host).await? {
                 Some(l) => Some(l),
                 None if !req.api && !file_api_tokens_enabled(app, root.id).await? => {
-                    session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym).await?
+                    session_login(app, pool, app.test_mode, clock, root, session, req.test_pseudonym).await?
                 }
                 None => Some(token_login(app, pool, clock, root, &tok, req).await?),
             },
         },
-        None => session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym).await?,
+        None => session_login(app, pool, app.test_mode, clock, root, session, req.test_pseudonym).await?,
     };
     finish_session_login(app, clock, root, session, req, login).await
 }
@@ -289,11 +289,11 @@ async fn token_login(
     }
 
     let user = match token.user_id {
-        Some(id) => users::find(pool, id).await?,
+        Some(id) => find_user_on_owning_shard(app, pool, id).await?,
         None => None,
     };
     let real_user = match token.real_user_id {
-        Some(id) => users::find(pool, id).await?,
+        Some(id) => find_user_on_owning_shard(app, pool, id).await?,
         None => None,
     };
     let real = match real_user {
@@ -388,7 +388,22 @@ async fn authorized_for_account(
         && key.account_id.is_none_or(|a| a == root.id))
 }
 
+async fn find_user_on_owning_shard(
+    app: &App,
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<User>, CtxError> {
+    let shard = canvas_core::id::GlobalId(id).shard();
+    if shard > 0
+        && let Some(scoped) = app.db.including(&[shard]).await?
+    {
+        return Ok(users::find(scoped.default_pool(), id).await?);
+    }
+    Ok(users::find(pool, id).await?)
+}
+
 async fn session_login(
+    app: &App,
     pool: &PgPool,
     test_mode: bool,
     clock: &Clock,
@@ -399,7 +414,16 @@ async fn session_login(
     let pseudonym = match (test_pseudonym, session.and_then(|s| s.credentials.as_ref())) {
         // the test header stands in for a logged-in session record, as the
         // Rails test mode's PseudonymSession#record does, unchecked
-        (Some(id), _) => pseudonyms::find(pool, id).await?,
+        (Some(id), _) => {
+            let shard = canvas_core::id::GlobalId(id).shard();
+            if shard > 0
+                && let Some(scoped) = app.db.including(&[shard]).await?
+            {
+                pseudonyms::find(scoped.default_pool(), id).await?
+            } else {
+                pseudonyms::find(pool, id).await?
+            }
+        }
         (None, Some((id, persistence))) => match pseudonyms::find(pool, id.local()).await? {
             Some(p)
                 if p.persistence_token == *persistence
@@ -420,7 +444,7 @@ async fn session_login(
     let Some(pseudonym) = pseudonym else {
         return Ok(None);
     };
-    let Some(user) = users::find(pool, pseudonym.user_id).await? else {
+    let Some(user) = find_user_on_owning_shard(app, pool, pseudonym.user_id).await? else {
         return Ok(None);
     };
     if let Some(session) = session {

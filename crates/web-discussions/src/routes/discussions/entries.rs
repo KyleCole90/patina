@@ -681,7 +681,13 @@ pub(crate) async fn view_action(
                         let mut m = v.user_display_json(uid, None, &[])?;
                         m.insert(
                             "html_url".into(),
-                            format!("{}/groups/{gid}/users/{uid}", call.origin).into(),
+                            format!(
+                                "{}/groups/{}/users/{}",
+                                call.origin,
+                                canvas_core::id::GlobalId(gid).to_param(),
+                                canvas_core::id::GlobalId(uid).to_param()
+                            )
+                            .into(),
                         );
                         m
                     }

@@ -842,7 +842,7 @@ pub async fn user_can_manage_global_outcomes(
 
 async fn load_plugin_ab_config(pool: &PgPool) -> Result<(Option<String>, Option<String>), sqlx::Error> {
     let row: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT settings FROM public.plugin_settings WHERE name = 'academic_benchmark_importer' LIMIT 1",
+        "SELECT settings FROM plugin_settings WHERE name = 'academic_benchmark_importer' LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;

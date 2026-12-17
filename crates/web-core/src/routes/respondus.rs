@@ -1113,7 +1113,7 @@ impl Api<'_> {
                     use canvas_db::quizzes_store as db;
                     let group = match quiz.assignment_group_id {
                         Some(id) => id,
-                        None => db::ensure_default_assignment_group_id(pool, p.course, p.root).await.map_err(db_err)?,
+                        None => db::ensure_default_assignment_group_id(pool, p.course, p.root, now).await.map_err(db_err)?,
                     };
                     let aid = db::insert_quiz_linked_assignment(
                         pool, p.course, p.root, group, quiz.title.as_deref().unwrap_or_default(),

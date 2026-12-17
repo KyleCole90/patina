@@ -108,7 +108,7 @@ pub fn prepare_tool_destroy(tool: &db::ExternalToolRow) -> Result<Result<ToolDes
     let raw_hash = (tool.workflow_state != "deleted" || changed).then(|| {
         calculate_identity_hash(
             &tool.name,
-            ctx_id,
+            canvas_core::id::GlobalId(ctx_id).local(),
             &ctx_type,
             domain,
             url,
@@ -147,5 +147,12 @@ pub async fn write_tool_destroy(tx: &mut canvas_db::PgConnection, d: &ToolDestro
 
 /// `after_save :touch_context`, run after the commit.
 pub async fn touch_after_tool_destroy(e: &Env<'_>, d: &ToolDestroy, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
-    db::touch_context(e.pool, &d.ctx_type, d.ctx_id, now).await.map_err(|_| Fallback::AFTER_WRITE)
+    let mut scope = canvas_db::shards::WriteScope::for_parent(e.pool, d.ctx_id)
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?;
+    let local_ctx_id = scope.stored(d.ctx_id).map_err(|_| Fallback::AFTER_WRITE)?;
+    db::touch_context(&mut *scope.tx, &d.ctx_type, local_ctx_id, now)
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?;
+    scope.tx.commit().await.map_err(|_| Fallback::AFTER_WRITE)
 }

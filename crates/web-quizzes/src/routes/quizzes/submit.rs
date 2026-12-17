@@ -1147,7 +1147,7 @@ pub(super) async fn enqueue_submission_save_jobs(
     };
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
-    let gid = |id: i64| if default_shard == 0 { id } else { default_shard * 10_000_000_000_000 + id };
+    let gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let mut conn = pool.acquire().await?;
     let clear = RubyJob::PerformableMethod(
         PerformableMethod::on_record("Course", course_id, "clear_todo_list_cache")

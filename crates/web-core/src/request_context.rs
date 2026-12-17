@@ -130,7 +130,11 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         }
     }
     req.extensions_mut().insert(rc.clone());
-    let mut res = crate::after_write::scope(next.run(req)).await;
+    let mut res = canvas_db::shards::with_base_write_pool(
+        app.db.default_pool().clone(),
+        crate::after_write::scope(next.run(req)),
+    )
+    .await;
     if res.extensions().get::<Proxied>().is_some() {
         return res;
     }

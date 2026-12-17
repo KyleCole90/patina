@@ -58,8 +58,8 @@ impl ResolvedContext {
 
     pub fn api_prefix(&self) -> String {
         match self {
-            ResolvedContext::Course(c) => format!("/api/v1/courses/{}", c.id),
-            ResolvedContext::Group(g) => format!("/api/v1/groups/{}", g.id),
+            ResolvedContext::Course(c) => format!("/api/v1/courses/{}", crate::shard::to_param(c.id)),
+            ResolvedContext::Group(g) => format!("/api/v1/groups/{}", crate::shard::to_param(g.id)),
         }
     }
 }

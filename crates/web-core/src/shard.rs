@@ -19,10 +19,39 @@ pub fn to_param(id: i64) -> String {
 }
 
 fn collect_id(raw: &str, ids: &mut Vec<i64>) {
-    if let Some(gid) = GlobalId::parse(raw.trim().trim_end_matches(".json"))
+    let trimmed = raw.trim().trim_end_matches(".json");
+    if let Some(gid) = GlobalId::parse(trimmed)
         && gid.shard() > 0
     {
         ids.push(gid.shard());
+        return;
+    }
+    for prefix in [
+        "course_",
+        "user_",
+        "group_",
+        "section_",
+        "account_",
+        "assignment_",
+        "quiz_",
+        "discussion_",
+        "announcement_",
+        "folder_",
+        "attachment_",
+        "calendar_event_",
+        "appointment_group_",
+        "context_module_",
+        "wiki_page_",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let token = rest.split('_').next().unwrap_or(rest);
+            if let Some(gid) = GlobalId::parse(token)
+                && gid.shard() > 0
+            {
+                ids.push(gid.shard());
+            }
+            return;
+        }
     }
 }
 
@@ -39,11 +68,22 @@ fn collect_param(name: &str, value: &Param, ids: &mut Vec<i64>) {
             }
         }
         Param::Str(s) | Param::Num(s)
-            if matches!(name, "id" | "ids" | "recipients")
-                || name.ends_with("_id")
+            if matches!(
+                name,
+                "id" | "ids"
+                    | "recipients"
+                    | "context_code"
+                    | "context_codes"
+                    | "filter"
+                    | "asset_string"
+                    | "asset_strings"
+                    | "scope"
+            ) || name.ends_with("_id")
                 || name.ends_with("_ids") =>
         {
-            collect_id(s, ids)
+            for part in s.split(',') {
+                collect_id(part, ids);
+            }
         }
         _ => {}
     }
@@ -64,7 +104,7 @@ pub(crate) async fn for_principals(
     login: Option<&crate::auth::Login>,
 ) -> Result<AppState, canvas_db::Error> {
     let mut ids = Vec::new();
-    if let Some(login) = login.filter(|l| l.authenticated_with_jwt()) {
+    if let Some(login) = login {
         for id in [Some(login.user.id), login.real.as_ref().map(|r| r.user.id)].into_iter().flatten() {
             let shard = GlobalId(id).shard();
             if shard > 0 {
@@ -106,12 +146,12 @@ mod tests {
     #[test]
     fn nested_ids_select_shards_but_free_text_does_not() {
         let params = Params::from_query(
-            "filter[account_ids][]=126%7E4&filter[account_ids][]=1270000000000012&body=1280000000000012",
+            "filter[account_ids][]=126%7E4&filter[account_ids][]=1270000000000012&context_codes[]=course_1290000000000001&recipients[]=course_130~5_students&body=1280000000000012",
         );
         let mut ids = Vec::new();
         for (key, value) in params.entries() {
             collect_param(key, value, &mut ids);
         }
-        assert_eq!(ids, [126, 127]);
+        assert_eq!(ids, [126, 127, 129, 130]);
     }
 }

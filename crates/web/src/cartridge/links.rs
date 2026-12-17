@@ -151,7 +151,7 @@ impl ImportLinkResolver {
             ..Default::default()
         };
         let asgns: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, migration_id FROM public.assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+            "SELECT id, migration_id FROM assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
         )
         .bind(course_id)
         .fetch_all(pool)
@@ -162,7 +162,7 @@ impl ImportLinkResolver {
             }
         }
         let topics: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, migration_id, type FROM public.discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+            "SELECT id, migration_id, type FROM discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
         )
         .bind(course_id)
         .fetch_all(pool)
@@ -176,7 +176,7 @@ impl ImportLinkResolver {
             }
         }
         let quizzes: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, migration_id FROM public.quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+            "SELECT id, migration_id FROM quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
         )
         .bind(course_id)
         .fetch_all(pool)
@@ -187,7 +187,7 @@ impl ImportLinkResolver {
             }
         }
         let mods: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, migration_id FROM public.context_modules WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+            "SELECT id, migration_id FROM context_modules WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
         )
         .bind(course_id)
         .fetch_all(pool)
@@ -198,7 +198,7 @@ impl ImportLinkResolver {
             }
         }
         let pages: Vec<(Option<String>, String)> = sqlx::query_as(
-            "SELECT migration_id, url FROM public.wiki_pages WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+            "SELECT migration_id, url FROM wiki_pages WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
         )
         .bind(course_id)
         .fetch_all(pool)
@@ -211,8 +211,8 @@ impl ImportLinkResolver {
         }
         let atts: Vec<(i64, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT a.id, a.migration_id, a.uuid, f.full_name, a.display_name
-             FROM public.attachments a
-             LEFT JOIN public.folders f ON f.id = a.folder_id
+             FROM attachments a
+             LEFT JOIN folders f ON f.id = a.folder_id
              WHERE a.context_type='Course' AND a.context_id=$1 AND a.file_state<>'deleted'",
         )
         .bind(course_id)

@@ -514,7 +514,10 @@ impl AssignmentView<'_> {
                 .unwrap_or_else(|| self.rows.submission_versions.get(&s.id).copied().unwrap_or(0));
             let preview_url = format!(
                 "{}/courses/{}/assignments/{}/submissions/{}?preview=1&version={version}",
-                self.view.origin, course_id, a.id, s.user_id
+                self.view.origin,
+                canvas_core::id::GlobalId(course_id).to_param(),
+                canvas_core::id::GlobalId(a.id).to_param(),
+                s.user_id
             );
             hash.insert("preview_url".into(), Value::String(preview_url));
         }

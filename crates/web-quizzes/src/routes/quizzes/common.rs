@@ -646,19 +646,21 @@ pub fn serialize_quiz_submission_json(
             Value::Null
         },
     );
+    let course_param = canvas_core::id::GlobalId(course_id).to_param();
+    let quiz_param = canvas_core::id::GlobalId(quiz.id).to_param();
+    let qs_param = canvas_core::id::GlobalId(qs.id).to_param();
     m.insert(
         "html_url".into(),
         Value::String(format!(
-            "{origin}/courses/{course_id}/quizzes/{}/submissions/{}",
-            quiz.id, qs.id
+            "{origin}/courses/{course_param}/quizzes/{quiz_param}/submissions/{qs_param}"
         )),
     );
     if qs.is_completed() || overdue_and_needs {
         m.insert(
             "result_url".into(),
             Value::String(format!(
-                "{origin}/courses/{course_id}/quizzes/{}/history?quiz_submission_id={}&version={version_number}",
-                quiz.id, qs.id
+                "{origin}/courses/{course_param}/quizzes/{quiz_param}/history?quiz_submission_id={}&version={version_number}",
+                qs.id
             )),
         );
     }
@@ -928,7 +930,7 @@ impl AssignmentChange {
         ).await?;
         let group = match quiz.assignment_group_id {
             Some(id) => id,
-            None => qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id).await?,
+            None => qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id, now).await?,
         };
         let id = qdb::insert_quiz_linked_assignment(
             pool, course.id, course.root_account_id, group,
