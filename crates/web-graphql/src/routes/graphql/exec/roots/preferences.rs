@@ -1,6 +1,7 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
 mod comments;
 mod messages;
+mod posting;
 mod score;
 mod thread;
 
@@ -50,6 +51,35 @@ fn shape(field: &Sel) -> bool {
                         && c.children.iter().all(|s| {
                             matches!(s.name.as_str(), "__typename" | "_id" | "id" | "name")
                         })
+                }
+                "progress" => {
+                    shape(c)
+                        && c.children.iter().all(|k| {
+                            matches!(
+                                k.name.as_str(),
+                                "__typename"
+                                    | "id"
+                                    | "_id"
+                                    | "state"
+                                    | "tag"
+                                    | "completion"
+                                    | "message"
+                                    | "createdAt"
+                                    | "updatedAt"
+                            )
+                        })
+                }
+                "sections" => {
+                    shape(c)
+                        && c.children.iter().all(|k| {
+                            matches!(k.name.as_str(), "__typename" | "id" | "_id" | "name")
+                        })
+                }
+                "assignment" => {
+                    c.sub
+                        && c.children
+                            .iter()
+                            .all(|k| !k.sub && super::supported("Assignment", k))
                 }
                 "submissionComment" => comments::supported(c),
                 "standardGradeStatus" => shape(c),
@@ -267,6 +297,37 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSpeedGraderSettingsInput!",
             &[("gradeByQuestion", "Boolean!")],
         ),
+        "postAssignmentGrades" => (
+            "PostAssignmentGradesInput!",
+            &[
+                ("assignmentId", "ID!"),
+                ("sectionIds", "[ID!]"),
+                ("gradedOnly", "Boolean"),
+                ("onlyStudentIds", "[ID!]"),
+                ("skipStudentIds", "[ID!]"),
+            ],
+        ),
+        "hideAssignmentGrades" => (
+            "HideAssignmentGradesInput!",
+            &[
+                ("assignmentId", "ID!"),
+                ("sectionIds", "[ID!]"),
+                ("onlyStudentIds", "[ID!]"),
+                ("skipStudentIds", "[ID!]"),
+            ],
+        ),
+        "postAssignmentGradesForSections" => (
+            "PostAssignmentGradesForSectionsInput!",
+            &[
+                ("assignmentId", "ID!"),
+                ("sectionIds", "[ID!]!"),
+                ("gradedOnly", "Boolean"),
+            ],
+        ),
+        "hideAssignmentGradesForSections" => (
+            "HideAssignmentGradesForSectionsInput!",
+            &[("assignmentId", "ID!"), ("sectionIds", "[ID!]!")],
+        ),
         "deleteSubmissionComment" => (
             "DeleteSubmissionCommentInput!",
             &[("submissionCommentId", "ID!")],
@@ -382,6 +443,14 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     let mut saved_scale = None;
     match field.name.as_str() {
+        "postAssignmentGrades"
+        | "hideAssignmentGrades"
+        | "postAssignmentGradesForSections"
+        | "hideAssignmentGradesForSections" => {
+            if let Err(response) = posting::apply(req, field, input, &mut payload).await {
+                return response;
+            }
+        }
         "deleteSubmissionComment" | "postDraftSubmissionComment" => {
             if let Err(response) = comments::apply(req, field, &input, &mut payload).await {
                 return response;

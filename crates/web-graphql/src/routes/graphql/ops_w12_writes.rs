@@ -10,8 +10,6 @@ use std::sync::OnceLock;
 use chrono::NaiveDateTime;
 
 use canvas_db::grading_config_rows as gcr;
-use canvas_jobs::progress as jprogress;
-use canvas_jobs::ruby::{self, RubyValue};
 use canvas_db::graphql_w12_writes as wdb;
 use canvas_db::submissions_grading as sgrading;
 use canvas_core::yaml::{self, Value as Yaml};
@@ -542,106 +540,7 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
 
 /// `Mutations::PostAssignmentGrades`: enqueues `Progress` + `assignment.post_submissions`.
 async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
-    let v = &req.variables;
-    let pool = req.call.ctx.app.db.default_pool();
-    let now = req.call.ctx.clock.now_naive();
-    let graded_only = matches!(v.get("gradedOnly"), Some(Value::Bool(true)));
-    let not_found = || root_field_error(req, "postAssignmentGrades", "not found");
-    let aid = match prepared_id_for(req, "postAssignmentGrades", v.get("assignmentId"), "Assignment") {
-        Err(res) => return res,
-        Ok(Some(IdArg::Id(id))) => id,
-        Ok(Some(_)) => return not_found(),
-        Ok(None) => return required_variable(req, "assignmentId"),
-    };
-    let Some(asg) = wdb::assignment_brief(pool, aid).await.map_err(db_err)? else {
-        return not_found();
-    };
-    let is_assignment_or_pr = asg.assignment_type == "Assignment"
-        || (asg.assignment_type == "SubAssignment" && asg.sub_assignment_tag.as_deref() == Some("peer_review"));
-    if !is_assignment_or_pr || asg.workflow_state == "deleted" || asg.context_type != "Course" {
-        return not_found();
-    }
-    let Some(course) = ordb::find_course(pool, asg.context_id).await.map_err(db_err)? else {
-        return not_found();
-    };
-    let ctx = ContextObj::Course(course);
-    let me = Some(UserId(req.user_id));
-    let mut perm =
-        Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
-    if !perm.context_grants(&ctx, me, "manage_grades").await? {
-        return not_found();
-    }
-    if asg.moderated_grading == Some(true) && asg.grades_published_at.is_none() {
-        let msg = "Assignments under moderation cannot be posted before grades are published";
-        return root_field_error(req, "postAssignmentGrades", msg);
-    }
-    if graded_only && asg.anonymous_grading == Some(true) {
-        let msg = "Anonymous assignments cannot be posted by graded only";
-        return root_field_error(req, "postAssignmentGrades", msg);
-    }
-    let ContextObj::Course(course) = ctx else { unreachable!() };
-    let vis_sections: Option<Vec<i64>> = if wdb::full_visibility_instructor(pool, course.id, req.user_id)
-        .await
-        .map_err(db_err)?
-    {
-        None
-    } else {
-        let vis = canvas_db::graphql_reads::user_section_visibilities(pool, course.id, req.user_id)
-            .await
-            .map_err(db_err)?;
-        if !vis.is_empty() && vis.iter().all(|(_, limited)| *limited) {
-            Some(vis.into_iter().map(|(s, _)| s).collect())
-        } else {
-            None
-        }
-    };
-    let ids = wdb::postable_submission_ids_filtered(pool, asg.id, course.id, graded_only, vis_sections.as_deref())
-        .await
-        .map_err(db_err)?;
-
-    let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-    let mut conn = pool.acquire().await.map_err(db_err)?;
-    let progress = jprogress::create(&mut conn, "post_assignment_grades", "Course", course.id, None, now)
-        .await
-        .map_err(db_err)?;
-    let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
-    opts.priority = canvas_jobs::queue::priority::HIGH;
-    let sym = |s: &str| RubyValue::Symbol(s.into());
-    let kwargs = vec![
-        ("progress".to_string(), RubyValue::ActiveRecord { class: "Progress".into(), id: progress.id }),
-        ("submission_ids".to_string(), RubyValue::Array(ids.into_iter().map(RubyValue::Int).collect())),
-        (
-            "posting_params".to_string(),
-            RubyValue::Hash(vec![
-                (sym("graded_only"), RubyValue::Bool(graded_only)),
-                (sym("section_names"), RubyValue::Nil),
-            ]),
-        ),
-        ("skip_content_participation_refresh".to_string(), RubyValue::Bool(false)),
-    ];
-    let target_class = if asg.assignment_type == "SubAssignment" { "SubAssignment" } else { "Assignment" };
-    ruby::progress_process_job(
-        &mut conn,
-        &progress,
-        ruby::Target::ActiveRecord { class: target_class.into(), id: asg.id },
-        "post_submissions",
-        vec![],
-        kwargs,
-        opts,
-        true,
-        now,
-    )
-    .await
-    .map_err(Fallback::after_write)?;
-    let mut body = Map::new();
-    body.insert(
-        "progress".into(),
-        json!({"_id": progress.id.to_string(), "state": "queued", "__typename": "Progress"}),
-    );
-    body.insert("__typename".into(), Value::String("PostAssignmentGradesPayload".into()));
-    let mut data = Map::new();
-    data.insert("postAssignmentGrades".into(), Value::Object(body));
-    Ok(req.call.json(data_response(data)))
+    super::exec::roots::registered_mutation(req, DOC_POST_GRADES).await
 }
 
 // ---- UpdateSubmissionScore ----
