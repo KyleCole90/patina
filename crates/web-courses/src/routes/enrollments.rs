@@ -6,6 +6,7 @@
 
 pub use canvas_web_core::routes::enrollments::*;
 pub(crate) mod api;
+pub use api::enroll_batch;
 pub(crate) mod current_state;
 mod pairings;
 mod sections;

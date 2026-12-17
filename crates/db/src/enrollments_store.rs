@@ -1879,6 +1879,13 @@ pub async fn update_enrollment_reused(
              start_at = $7, end_at = $8,
              temporary_enrollment_source_user_id = $9, temporary_enrollment_pairing_id = $10,
              sis_batch_id = CASE WHEN $11 THEN NULL ELSE sis_batch_id END,
+             stuck_sis_fields = CASE WHEN start_at IS DISTINCT FROM $7 OR end_at IS DISTINCT FROM $8 THEN
+                 array_to_string(ARRAY(
+                     SELECT DISTINCT f COLLATE \"C\" FROM unnest(string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY[
+                         CASE WHEN end_at IS DISTINCT FROM $8 THEN 'end_at' END,
+                         CASE WHEN start_at IS DISTINCT FROM $7 THEN 'start_at' END
+                     ]) f WHERE f <> '' ORDER BY 1
+                 ), ',') ELSE stuck_sis_fields END,
              updated_at = $12
          WHERE id = $1",
     )
@@ -3232,7 +3239,7 @@ pub async fn cancel_future_appointments(
 /// the user has a current or invited enrollment in some favorite course.
 pub async fn add_to_favorites(pool: &PgPool, user_id: i64, course_id: i64, root_account_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO favorites (user_id, context_id, context_type, root_account_id, created_at, updated_at)
+        "WITH added AS (INSERT INTO favorites (user_id, context_id, context_type, root_account_id, created_at, updated_at)
          SELECT $1, $2, 'Course', $3, $4, $4
          WHERE EXISTS (
            SELECT 1 FROM enrollments JOIN courses ON courses.id = enrollments.course_id
@@ -3241,7 +3248,8 @@ pub async fn add_to_favorites(pool: &PgPool, user_id: i64, course_id: i64, root_
              AND ((enrollments.workflow_state = 'active' AND (courses.workflow_state = 'available' OR courses.workflow_state IN ('created', 'claimed') AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')))
                OR (enrollments.workflow_state = 'invited' AND (courses.workflow_state = 'available' OR courses.workflow_state <> 'deleted' AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment'))))
          )
-         ON CONFLICT (user_id, context_id, context_type) DO NOTHING",
+         ON CONFLICT (user_id, context_id, context_type) DO NOTHING RETURNING user_id)
+         UPDATE users SET updated_at = $4 WHERE id IN (SELECT user_id FROM added)",
     )
     .bind(user_id)
     .bind(course_id)
@@ -3623,4 +3631,25 @@ pub async fn restore_submissions_and_scores(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+pub async fn enrollment_state_matches(
+    tx: &mut PgConnection,
+    enrollment_id: i64,
+    es_state: &str,
+    es_start: Option<crate::civil_date::WideTime>,
+    es_until: Option<crate::civil_date::WideTime>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM enrollment_states WHERE enrollment_id=$1
+             AND state=$2 AND state_started_at IS NOT DISTINCT FROM $3
+             AND state_valid_until IS NOT DISTINCT FROM $4 AND state_is_current
+             AND access_is_current AND NOT restricted_access)",
+    )
+    .bind(enrollment_id)
+    .bind(es_state)
+    .bind(es_start)
+    .bind(es_until)
+    .fetch_one(&mut *tx)
+    .await
 }

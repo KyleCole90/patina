@@ -43,10 +43,19 @@ pub async fn touch(
     token: &AccessToken,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    if token
-        .last_used_at
-        .is_some_and(|t| t >= now - chrono::Duration::minutes(10))
-    {
+    touch_at(pool, token.id, token.last_used_at, now, now).await
+}
+
+/// A delayed cross-region use has two times. Throttle at execution, then
+/// persist the time of the original request when the row is still current.
+pub async fn touch_at(
+    pool: &PgPool,
+    id: i64,
+    last_used_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    at: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if last_used_at.is_some_and(|t| t >= now - chrono::Duration::minutes(10)) {
         return Ok(());
     }
     sqlx::query(
@@ -55,9 +64,9 @@ pub async fn touch(
                       WHERE id = $1 AND last_used_at IS NOT DISTINCT FROM $3
                       FOR UPDATE SKIP LOCKED)",
     )
-    .bind(token.id)
-    .bind(now)
-    .bind(token.last_used_at)
+    .bind(id)
+    .bind(at)
+    .bind(last_used_at)
     .execute(pool)
     .await?;
     Ok(())

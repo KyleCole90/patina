@@ -1958,27 +1958,7 @@ pub async fn create(
         }
     }
 
-    let active = canvas_db::shards::ActiveShard::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
-    let local_course = active.stored(course.id)?;
-    let owner = if active.id == 0 {
-        course.clone()
-    } else {
-        store::scoped_course(&active.pool, local_course).await?.ok_or(Fallback::NOT_FOUND)?
-    };
-    let sec = match section {
-        Some(s) => s,
-        None => match store::default_section(pool, course.id).await? {
-            Some(s) => s,
-            // write-safety: default section; Rails' rerun finds it
-            None => {
-                let mut section = store::create_default_section(&active.pool, &owner, now).await?;
-                section.id = active.returned(section.id)?;
-                section.course_id = course.id;
-                section.root_account_id = course.root_account_id;
-                section
-            }
-        },
-    };
+    let (active, owner, sec) = enrollment_context(&call, &course, section).await?;
 
     let start_at = parse_opt_dt(&call, params.value("enrollment[start_at]")).await?;
     let end_at = parse_opt_dt(&call, params.value("enrollment[end_at]")).await?;
@@ -2004,13 +1984,82 @@ pub async fn create(
         (None, None)
     };
 
+    let enrollment_id = save_enrollment(&call, EnrollmentSave {
+        active: &active, owner: &owner, course: &course, sec: &sec, role: &role, target_user: &target_user, resolved_type,
+        associated_user_id, self_enrolled, limit_priv, start_at, end_at, temp_source, temp_pairing,
+        temporary: raw_temp_source.is_some(),
+        notify: params.boolean("enrollment[notify]"),
+        requested: params.get("enrollment[enrollment_state]").filter(|s| !s.is_empty()).map(str::to_string),
+    }).await?;
+
+    let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
+    Ok(call.json(list.remove(0)))
+}
+
+
+async fn enrollment_context(
+    call: &Call,
+    course: &CourseRow,
+    section: Option<SectionRow>,
+) -> Result<(canvas_db::shards::ActiveShard, CourseRow, SectionRow), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let active = canvas_db::shards::ActiveShard::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+    let local_course = active.stored(course.id)?;
+    let owner = if active.id == 0 {
+        course.clone()
+    } else {
+        store::scoped_course(&active.pool, local_course).await?.ok_or(Fallback::NOT_FOUND)?
+    };
+    let sec = match section {
+        Some(s) => s,
+        None => match store::default_section(pool, course.id).await? {
+            Some(s) => s,
+            // write-safety: default section; Rails' rerun finds it
+            None => {
+                let mut section = store::create_default_section(&active.pool, &owner, now).await?;
+                section.id = active.returned(section.id)?;
+                section.course_id = course.id;
+                section.root_account_id = course.root_account_id;
+                section
+            }
+        },
+    };
+
+    Ok((active, owner, sec))
+}
+
+struct EnrollmentSave<'a> {
+    active: &'a canvas_db::shards::ActiveShard,
+    owner: &'a CourseRow,
+    course: &'a CourseRow,
+    sec: &'a SectionRow,
+    role: &'a RoleRow,
+    target_user: &'a UserRow,
+    resolved_type: String,
+    associated_user_id: Option<i64>,
+    self_enrolled: Option<bool>,
+    limit_priv: bool,
+    start_at: Option<crate::time_parse::WideTime>,
+    end_at: Option<crate::time_parse::WideTime>,
+    temp_source: Option<i64>,
+    temp_pairing: Option<i64>,
+    temporary: bool,
+    notify: bool,
+    requested: Option<String>,
+}
+
+async fn save_enrollment(call: &Call, save: EnrollmentSave<'_>) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let EnrollmentSave {
+        active, owner, course, sec, role, target_user, resolved_type, associated_user_id, self_enrolled, limit_priv,
+        start_at, end_at, temp_source, temp_pairing, temporary, notify, requested,
+    } = save;
     // Determine desired `workflow_state` exactly as `Course#enroll_user`
-    let mut state = params
-        .get("enrollment[enrollment_state]")
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let mut state = requested;
     let user_registered = target_user.workflow_state == "registered";
-    if state.is_none() && (resolved_type == "ObserverEnrollment" || raw_temp_source.is_some()) && user_registered {
+    if state.is_none() && (resolved_type == "ObserverEnrollment" || temporary) && user_registered {
         state = Some("active".into());
     }
     let course_available = course.workflow_state == "available";
@@ -2031,6 +2080,7 @@ pub async fn create(
     let term_overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let chain = store::account_chain_ids(pool, course.account_id).await?;
 
+    let local_course = owner.id;
     let user = active.stored(target_user.id)?;
     let local_section = active.stored(sec.id)?;
     let local_role = active.stored(role.id)?;
@@ -2053,13 +2103,13 @@ pub async fn create(
     // `notify=true` saves with broadcasts (`no_notify` saves without): plan
     // them against the state the save below writes, before it writes
     let mut broadcast = crate::notifications_enrollment::EnrollmentBroadcast::default();
-    if params.boolean("enrollment[notify]") {
+    if notify {
         let planned = match was.as_deref() {
             Some(w) if w == "active" => w.to_string(),
             Some(_) | None => state.clone(),
         };
         let (es, _, _) = compute_enrollment_state(
-            &planned, &resolved_type, start_at, end_at, &course, &sec, term.as_ref(), &term_overrides, now,
+            &planned, &resolved_type, start_at, end_at, course, sec, term.as_ref(), &term_overrides, now,
         );
         let save = crate::notifications_enrollment::EnrollmentSave {
             user_id: target_user.id,
@@ -2154,14 +2204,23 @@ pub async fn create(
         &resolved_type,
         start_at,
         end_at,
-        &course,
-        &sec,
+        course,
+        sec,
         term.as_ref(),
         &term_overrides,
         now,
     );
-    // a new enrollment's create callback saves a blank state row first
-    for _ in 0..if was.is_none() { 2 } else { usize::from(changed) } {
+    // EnrollmentState saves only when a value changed. Creation also
+    // creates a blank state before the first recalculation.
+    let saves = if was.is_none() {
+        2
+    } else if !changed {
+        0
+    } else {
+        let current = store::enrollment_state_matches(&mut tx, enrollment_id, &es_state, es_start, es_until).await?;
+        i32::from(!current)
+    };
+    for _ in 0..saves {
         store::upsert_enrollment_state(&mut *tx, enrollment_id, owner.root_account_id, &es_state, es_start, es_until, false, now)
             .await?;
     }
@@ -2196,12 +2255,127 @@ pub async fn create(
         }
     }
     crate::routes::users::sync_new_roots_on(pool, now, user, gained, active.id).await?;
-    super::callbacks::after_enrollment_saved(&active.pool, &owner, enrollment_id, was.as_deref(), now).await?;
+    super::callbacks::after_enrollment_saved(&active.pool, owner, enrollment_id, was.as_deref(), now).await?;
     let enrollment_id = active.returned(enrollment_id).map_err(Fallback::after_write)?;
     broadcast.send(&call.ctx, enrollment_id).await?;
 
-    let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
-    Ok(call.json(list.remove(0)))
+    Ok(enrollment_id)
+}
+
+/// Enrollment::BulkUpdate looks up the complete input before saving each pair.
+pub async fn enroll_batch(
+    call: &Call,
+    users: &[String],
+    courses: &[String],
+    kind: &str,
+    role_id: Option<i64>,
+    start: Option<String>,
+    end: Option<String>,
+) -> Result<Vec<(i64, String)>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let start_at = parse_opt_dt(call, start.map(Param::Str).as_ref()).await?;
+    let end_at = parse_opt_dt(call, end.map(Param::Str).as_ref()).await?;
+    let mut targets = Vec::new();
+    let mut ids = HashSet::new();
+    for raw in users {
+        if let Ok(user) = api_find_user(call, raw).await? {
+            if ids.insert(user.id) {
+                targets.push(user);
+            }
+        }
+    }
+    ids.clear();
+    let mut contexts = Vec::new();
+    for raw in courses {
+        if let Ok(course) = enrollment_course(call, raw).await? {
+            if ids.insert(course.id) {
+                contexts.push(course);
+            }
+        }
+    }
+    let role = match role_id {
+        Some(id) => store::role_by_id(pool, id).await?,
+        None => None,
+    };
+    let mut errors = Vec::<(i64, String)>::new();
+    for target_user in &targets {
+        for course in &contexts {
+            let root = course.root_account_id;
+            if !(store::user_has_pseudonym_in_account(pool, target_user.id, root).await?
+                || (canvas_core::id::GlobalId(course.id).shard() != canvas_core::id::GlobalId(target_user.id).shard() && store::has_home_login(pool, target_user.id).await?)
+                || (target_user.workflow_state == "creation_pending"
+                    && store::user_has_enrollment_in_course(pool, target_user.id, course.id)
+                        .await?))
+            {
+                // The Ruby job appends to errors[user.id] before initializing
+                // it. The first exception installs the string for later pairs.
+                if let Some((_, message)) =
+                    errors.iter_mut().find(|(uid, _)| *uid == target_user.id)
+                {
+                    message.push_str(&format!(
+                        "User {} cannot be enrolled in course {}",
+                        target_user.id, course.id
+                    ));
+                } else {
+                    errors.push((
+                        target_user.id,
+                        format!(
+                            "Error processing user {}: undefined method '<<' for nil",
+                            target_user.id
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let result: Result<i64, Fallback> = async {
+                let custom = role
+                    .as_ref()
+                    .filter(|r| r.root_account_id == root && r.workflow_state == "active");
+                let default_role;
+                let role = match custom {
+                    Some(r) => r,
+                    None => {
+                        default_role = store::built_in_role(pool, kind, root)
+                            .await?
+                            .ok_or_else(|| Fallback::after_write("Missing enrollment role"))?;
+                        &default_role
+                    }
+                };
+                let (active, owner, sec) = enrollment_context(call, course, None).await?;
+                save_enrollment(
+                    call,
+                    EnrollmentSave {
+                        active: &active,
+                        owner: &owner,
+                        course,
+                        sec: &sec,
+                        role,
+                        target_user,
+                        resolved_type: kind.to_string(),
+                        associated_user_id: None,
+                        self_enrolled: None,
+                        limit_priv: false,
+                        start_at,
+                        end_at,
+                        temp_source: None,
+                        temp_pairing: None,
+                        temporary: false,
+                        notify: true,
+                        requested: None,
+                    },
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = result {
+                errors.push((
+                    target_user.id,
+                    format!("Error processing user {}: {}", target_user.id, err.0),
+                ));
+            }
+        }
+    }
+    Ok(errors)
 }
 
 async fn create_self_enrollment(
