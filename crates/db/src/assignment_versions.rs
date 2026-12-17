@@ -397,6 +397,21 @@ pub async fn load_row_attrs(
     table: &'static str,
     id: i64,
 ) -> Result<RowAttrs, VersionError> {
+    let Some((local, path)) = crate::shards::untranslated(&mut *conn, id).await? else {
+        return load_row_attrs_here(conn, table, id).await;
+    };
+    let row = load_row_attrs_here(&mut *conn, table, local).await;
+    crate::shards::retranslate(conn, &path).await?;
+    let mut row = row?;
+    row.id = id;
+    Ok(row)
+}
+
+async fn load_row_attrs_here(
+    conn: &mut sqlx::PgConnection,
+    table: &'static str,
+    id: i64,
+) -> Result<RowAttrs, VersionError> {
     let assignment_id = id;
     let is_assignment = table == "assignments";
     let context_type = attachment_context(table).unwrap_or("");
@@ -549,6 +564,22 @@ pub async fn insert_version(
 
 /// [`insert_version`] for any `versionable_type` with its `keep`.
 pub async fn insert_typed_version(
+    tx: &mut Transaction<'_, Postgres>,
+    versionable_type: &str,
+    id: i64,
+    yaml_body: &str,
+    keep: i32,
+    now: NaiveDateTime,
+) -> Result<i32, sqlx::Error> {
+    let Some((local, path)) = crate::shards::untranslated(&mut **tx, id).await? else {
+        return insert_typed_version_here(tx, versionable_type, id, yaml_body, keep, now).await;
+    };
+    let number = insert_typed_version_here(tx, versionable_type, local, yaml_body, keep, now).await;
+    crate::shards::retranslate(&mut **tx, &path).await?;
+    number
+}
+
+async fn insert_typed_version_here(
     tx: &mut Transaction<'_, Postgres>,
     versionable_type: &str,
     id: i64,

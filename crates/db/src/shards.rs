@@ -397,6 +397,92 @@ pub async fn begin_write(pool: &PgPool) -> Result<Transaction, sqlx::Error> {
     Ok(tx)
 }
 
+/// A write transaction on `parent`'s shard in which unqualified table names
+/// resolve to views keyed relative to the login shard, like the request's
+/// read views; their triggers store keys and asset strings relative to the
+/// shard. Code written against login-relative ids writes a remote shard as
+/// is. Same as `begin_write` when `parent` is on the login shard.
+pub async fn begin_translated(pool: &PgPool, parent: i64) -> Result<Transaction, sqlx::Error> {
+    let active = GlobalId(parent).shard();
+    let login = if active == 0 { 0 } else { default_shard_id(pool).await? };
+    if active == 0 || active == login {
+        return begin_write(pool).await;
+    }
+    if login == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    let (server, schema) = destination(pool, Some(active)).await?;
+    let state = "SELECT COALESCE(current_setting('canvas.write_views', true), ''),
+                        COALESCE(current_setting('canvas.read_shards', true), '') <> ''";
+    let mut tx = server.begin().await?;
+    let (mut have, reads): (String, bool) = sqlx::query_as(state).fetch_one(&mut *tx).await?;
+    if reads {
+        // A shard on the login server: never replace the request
+        // connection's read views with write views.
+        tx.rollback().await?;
+        let base = BASE_WRITE_POOL.try_with(Clone::clone)
+            .map_err(|_| sqlx::Error::Protocol("no base write pool for a translated write".into()))?;
+        tx = base.begin().await?;
+        (have, _) = sqlx::query_as::<_, (String, bool)>(state).fetch_one(&mut *tx).await?;
+    }
+    let tag = format!("{schema}:{active}:{login}");
+    if have != tag {
+        // Fully qualified defaults in the generated DDL.
+        sqlx::query("SET LOCAL search_path = pg_catalog").execute(&mut *tx).await?;
+        sqlx::Executor::execute(&mut *tx, include_str!("shard_write_functions.sql")).await?;
+        let ddl: Vec<String> = sqlx::query_scalar(include_str!("shard_write_views.sql"))
+            .bind(&schema)
+            .bind(IDS_PER_SHARD)
+            .bind(active)
+            .bind(login)
+            .fetch_all(&mut *tx)
+            .await?;
+        sqlx::Executor::execute(&mut *tx, ddl.join("\n").as_str()).await?;
+        sqlx::query("SELECT set_config('canvas.write_views', $1, false)").bind(&tag).execute(&mut *tx).await?;
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT set_config('search_path', 'pg_temp, ' || quote_ident(nspname), true)
+           FROM pg_namespace WHERE nspname::text = $1",
+    ).bind(&schema).fetch_one(&mut *tx).await?;
+    Ok(tx)
+}
+
+/// Inside a `begin_translated` transaction, switch to the shard's own tables
+/// and return `id` stored relative to the shard plus the search_path to
+/// restore: versions serialize a record the way Switchman stores it.
+/// `None` (nothing switched) outside a translated transaction.
+pub async fn untranslated(conn: &mut sqlx::PgConnection, id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
+    let (tag, path): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(current_setting('canvas.write_views', true), ''), current_setting('search_path')",
+    ).fetch_one(&mut *conn).await?;
+    let mut parts = tag.splitn(3, ':');
+    let (Some(schema), Some(active), Some(login)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    if !path.starts_with("pg_temp, ") {
+        return Ok(None);
+    }
+    let parse = |v: &str| v.parse::<i64>().map_err(|e| sqlx::Error::Decode(e.into()));
+    let local = relative_to(id, parse(login)?, parse(active)?)?;
+    sqlx::query_scalar::<_, String>(
+        "SELECT set_config('search_path', quote_ident(nspname) || ', pg_temp', true)
+           FROM pg_namespace WHERE nspname::text = $1",
+    ).bind(schema).fetch_one(&mut *conn).await?;
+    Ok(Some((local, path)))
+}
+
+/// Undo [`untranslated`].
+pub async fn retranslate(conn: &mut sqlx::PgConnection, path: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('search_path', $1, true)").bind(path).execute(conn).await?;
+    Ok(())
+}
+
+/// `begin_translated` on the shard of the first non-login-shard id in `ids`.
+pub async fn begin_translated_any(pool: &PgPool, ids: &[i64]) -> Result<Transaction, sqlx::Error> {
+    let parent = ids.iter().copied().find(|&id| GlobalId(id).shard() != 0).unwrap_or(0);
+    begin_translated(pool, parent).await
+}
+
 tokio::task_local! {
     /// Clean base login-server pool (without `pg_temp.*` projection views)
     /// bound around sharded HTTP requests so default-shard `WriteScope`

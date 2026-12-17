@@ -27,6 +27,13 @@ impl GlobalId {
         }
     }
 
+    /// The value of a key column with no Switchman reflection (Rails renders
+    /// it as stored): local when it is on `owner`'s non-default shard.
+    pub fn stored_on(self, owner: i64) -> i64 {
+        let shard = GlobalId(owner).shard();
+        if shard != 0 && self.shard() == shard { self.local() } else { self.0 }
+    }
+
     /// `"123"` or the short form `"S~L"` (`lib/api.rb` `ID`), as `api_find` takes them.
     pub fn parse(s: &str) -> Option<GlobalId> {
         let num = |p: &str| {
@@ -50,6 +57,15 @@ impl GlobalId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_on_localizes_only_the_owners_shard() {
+        let owner = 2 * IDS_PER_SHARD + 5;
+        assert_eq!(GlobalId(2 * IDS_PER_SHARD + 1).stored_on(owner), 1);
+        assert_eq!(GlobalId(3 * IDS_PER_SHARD + 1).stored_on(owner), 3 * IDS_PER_SHARD + 1);
+        assert_eq!(GlobalId(7).stored_on(owner), 7);
+        assert_eq!(GlobalId(2 * IDS_PER_SHARD + 1).stored_on(5), 2 * IDS_PER_SHARD + 1);
+    }
 
     #[test]
     fn splits_and_parses() {

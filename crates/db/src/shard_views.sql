@@ -30,8 +30,10 @@ WITH columns AS (
   SELECT c.tbl, s.id,
          format('SELECT %s FROM %I.%I%s',
            string_agg(CASE WHEN c.sharded THEN
+             -- signed, like Switchman's signed_id_operation
              format('CASE WHEN %1$I BETWEEN 1 AND %2$s - 1 THEN %1$I + %3$s
-                          WHEN %1$I / %2$s = %4$s THEN %1$I %% %2$s ELSE %1$I END',
+                          WHEN %1$I BETWEEN 1 - %2$s AND -1 THEN %1$I - %3$s
+                          WHEN %1$I / %2$s IN (%4$s, -%4$s) THEN %1$I %% %2$s ELSE %1$I END',
                     c.col, $2::bigint, s.id * $2, $3::bigint)
              ELSE quote_ident(c.col) END, ', ' ORDER BY c.attnum),
            s.name, c.tbl,
