@@ -292,6 +292,92 @@ pub(super) async fn sticker(
     Ok(())
 }
 
+pub(super) async fn group_filter(
+    req: &GqlRequest,
+    field: &Sel,
+    input: &Value,
+    payload: &mut Value,
+) -> Result<(), Outcome> {
+    use crate::routes::speedgrader::common as sg;
+    let pool = req.call.ctx.app.db.default_pool();
+    let uid = req.user_id;
+    let assignment = helpers::prepared_find_id(
+        req,
+        &helpers::id_text(&input["assignmentId"]),
+        "Assignment",
+        &field.key,
+    )?;
+    let course = helpers::prepared_find_id(
+        req,
+        &helpers::id_text(&input["courseId"]),
+        "Course",
+        &field.key,
+    )?;
+    if graphql_rows::find_course(pool, course)
+        .await
+        .map_err(|e| Err(db_err(e)))?
+        .is_none()
+    {
+        return Err(settings::failure(req, field, "not found"));
+    }
+    let (manage, view) =
+        ops_reads::course_rights_pair(req, course, "manage_grades", "view_all_grades")
+            .await
+            .map_err(Err)?;
+    if !manage && !view {
+        return Err(settings::failure(req, field, "not found"));
+    }
+    // The assignment is only used to identify the student when opening
+    // an anonymous submission. A missing submission selects the default.
+    let student = match input
+        .get("anonymousId")
+        .filter(|id| !id.is_null())
+        .map(helpers::id_text)
+    {
+        Some(raw) if !raw.trim().is_empty() => {
+            canvas_db::speedgrader_rows::find_submission_user_by_anonymous_id(
+                pool, assignment, &raw,
+            )
+            .await
+            .map_err(|e| Err(db_err(e)))?
+        }
+        _ => None,
+    };
+    let gid = sg::global_id(pool, course).await.map_err(Err)?;
+    let raw = canvas_db::gradebook_rows::user_preferences(pool, uid)
+        .await
+        .map_err(|e| Err(db_err(e)))?;
+    let settings = sg::get_gradebook_settings(pool, uid, raw.as_deref(), gid)
+        .await
+        .map_err(Err)?;
+    let (initial, selected, reason) =
+        sg::plan_speedgrader_student_group(pool, course, &settings, student)
+            .await
+            .map_err(Err)?;
+    let name = match selected {
+        Some(id) => canvas_db::groups_collab_store::find_group(pool, id)
+            .await
+            .map_err(|e| Err(db_err(e)))?
+            .and_then(|g| g.name),
+        None => None,
+    };
+    if initial != selected {
+        sg::save_speedgrader_student_group(
+            pool,
+            gid,
+            uid,
+            &settings,
+            selected,
+            req.call.ctx.clock.now_naive(),
+        )
+        .await
+        .map_err(Err)?;
+    }
+    payload["groupName"] = json!(name);
+    payload["reasonForChange"] = json!(reason);
+    Ok(())
+}
+
 fn grade_error(e: canvas_db::submissions_grading::GradeError) -> Fallback {
     use canvas_db::submissions_grading::GradeError::*;
     match e {

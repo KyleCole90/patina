@@ -202,6 +202,14 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpsertStandardGradeStatusInput!",
             &[("id", "ID"), ("color", "String!"), ("name", "String!")],
         ),
+        "updateGradebookGroupFilter" => (
+            "UpdateGradebookGroupFilterInput!",
+            &[
+                ("anonymousId", "ID"),
+                ("assignmentId", "ID!"),
+                ("courseId", "ID!"),
+            ],
+        ),
         "setCoursePostPolicy" => (
             "SetCoursePostPolicyInput!",
             &[("courseId", "ID!"), ("postManually", "Boolean!")],
@@ -587,6 +595,13 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         "upsertStandardGradeStatus" => {
             if let Err(response) =
                 super::grading_settings::standard(req, field, &input, &mut payload).await
+            {
+                return response;
+            }
+        }
+        "updateGradebookGroupFilter" => {
+            if let Err(response) =
+                super::grading_settings::group_filter(req, field, &input, &mut payload).await
             {
                 return response;
             }
