@@ -1398,10 +1398,24 @@ pub async fn update_submission_comment(
     set_edited_at: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    update_submission_comment_with_author(pool, id, comment, draft, set_edited_at, now, None).await
+}
+
+/// SubmissionComment#infer_details fills an absent name during the same save.
+pub async fn update_submission_comment_with_author(
+    pool: &PgPool,
+    id: i64,
+    comment: Option<&str>,
+    draft: Option<bool>,
+    set_edited_at: bool,
+    now: NaiveDateTime,
+    author_name: Option<&str>,
+) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
         "UPDATE submission_comments
          SET comment = COALESCE($2, comment),
+             author_name = COALESCE(author_name, $6),
              draft = COALESCE($3, draft),
              edited_at = CASE WHEN $4 THEN $5 ELSE edited_at END,
              updated_at = $5
@@ -1412,6 +1426,7 @@ pub async fn update_submission_comment(
     .bind(draft)
     .bind(set_edited_at)
     .bind(now)
+    .bind(author_name)
     .execute(&mut *scope.tx)
     .await?;
     scope.tx.commit().await?;
