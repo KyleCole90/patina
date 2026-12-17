@@ -36,6 +36,14 @@ pub(super) const TAGS: &[&str] = &[
     "Course#touch_admins",
     "ContentMigration#queue_migration",
     "ContentExport#export",
+    "EpubExport#export",
+    "EpubExport#mark_exported",
+    "EpubExport#generate",
+    "EpubExport#convert_to_epub",
+    "WebZipExport#export",
+    "WebZipExport#mark_exported",
+    "WebZipExport#generate",
+    "WebZipExport#convert_to_offline_web_zip",
     "ContentMigration#import_content",
     "CC::Importer::CCWorker#perform",
     "Canvas::Migration::Worker::CourseCopyWorker#perform",
@@ -370,6 +378,38 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         )
         .await?;
         return Ok(());
+    }
+    if matches!(
+        call.tag.as_str(),
+        "EpubExport#export"
+            | "EpubExport#mark_exported"
+            | "EpubExport#generate"
+            | "EpubExport#convert_to_epub"
+            | "WebZipExport#export"
+            | "WebZipExport#mark_exported"
+            | "WebZipExport#generate"
+            | "WebZipExport#convert_to_offline_web_zip"
+    ) {
+        let R::ActiveRecord { class, id } = &call.receiver else {
+            return Err(JobError::new("Expected EpubExport or WebZipExport"));
+        };
+        if !matches!(class.as_str(), "EpubExport" | "WebZipExport") {
+            return Err(JobError::new("Expected EpubExport or WebZipExport"));
+        }
+        return match call.tag.as_str() {
+            "EpubExport#export" => cartridge::epub::run_epub_export(env, *id, false, call.shard_id).await,
+            "WebZipExport#export" => cartridge::epub::run_epub_export(env, *id, true, call.shard_id).await,
+            "EpubExport#mark_exported" | "WebZipExport#mark_exported" => {
+                cartridge::epub::run_mark_exported(env, *id, call.shard_id).await
+            }
+            "EpubExport#generate" => cartridge::epub::run_generate(env, *id, false, call.shard_id).await,
+            "WebZipExport#generate" => cartridge::epub::run_generate(env, *id, true, call.shard_id).await,
+            "EpubExport#convert_to_epub" => cartridge::epub::run_convert_to_epub(env, *id).await,
+            "WebZipExport#convert_to_offline_web_zip" => {
+                cartridge::epub::run_convert_to_offline_web_zip(env, *id, call.shard_id).await
+            }
+            _ => unreachable!(),
+        };
     }
     if call.tag == "ContentMigration#import_content" {
         let R::ActiveRecord { class, id } = &call.receiver else {
@@ -769,6 +809,16 @@ pub(super) async fn on_permanent_failure(
                 && class == "ContentExport"
             {
                 let _ = cartridge::export::fail_content_export(env, *id, error).await;
+            }
+        }
+        "EpubExport#export"
+        | "EpubExport#generate"
+        | "WebZipExport#export"
+        | "WebZipExport#generate" => {
+            if let R::ActiveRecord { class, id } = &call.receiver
+                && matches!(class.as_str(), "EpubExport" | "WebZipExport")
+            {
+                let _ = cartridge::epub::mark_as_failed(env, *id).await;
             }
         }
         "ContentMigration#import_content" => {

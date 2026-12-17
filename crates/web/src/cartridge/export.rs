@@ -324,6 +324,7 @@ pub async fn run_content_export(
         _ => export_course(env, &ce, &store, version, deletions).await,
     };
 
+    let is_course_export = !matches!(ce.export_type.as_str(), "zip" | "user_data" | "quizzes2");
     match outcome {
         Ok(res) => {
             if let Some(p) = pid {
@@ -343,12 +344,9 @@ pub async fn run_content_export(
             .bind(env.now())
             .execute(env.pool)
             .await?;
-            // epub_export.try(:mark_exported)
-            sqlx::query("UPDATE epub_exports SET workflow_state='exported', updated_at=$2 WHERE content_export_id=$1 AND workflow_state<>'exported'")
-                .bind(ce.id)
-                .bind(env.now())
-                .execute(env.pool)
-                .await?;
+            if is_course_export {
+                let _ = super::epub::enqueue_mark_exported_for_content_export(env, ce.id, None).await;
+            }
             Ok(res)
         }
         Err(err) => {
@@ -365,6 +363,9 @@ pub async fn run_content_export(
             if let Some(p) = pid {
                 let mut conn = env.pool.acquire().await?;
                 let _ = progress::fire(&mut conn, p, Event::Fail, env.now()).await;
+            }
+            if is_course_export {
+                let _ = super::epub::enqueue_mark_exported_for_content_export(env, ce.id, None).await;
             }
             Ok(ExportResult {
                 workflow_state: "failed".into(),
