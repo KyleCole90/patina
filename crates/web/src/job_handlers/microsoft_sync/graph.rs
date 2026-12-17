@@ -191,7 +191,16 @@ impl Graph {
                     || (!add && code == 404)
                     || (add && code == 400 && message.contains("already exist")))
                 {
-                    return Err(Failure::http(code, None));
+                    let retry_after = item["headers"].as_object().and_then(|h| {
+                        h.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                            .and_then(|(_, v)| {
+                                v.as_str()
+                                    .map(str::to_owned)
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            })
+                    });
+                    return Err(Failure::http(code, retry_after.as_deref()));
                 }
             }
         }
