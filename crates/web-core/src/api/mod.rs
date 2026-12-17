@@ -393,9 +393,6 @@ where
     }
 }
 
-/// Maximum body buffered by the standard API parameter parser.
-const MAX_BODY: usize = 32 << 20;
-
 /// Build the [`Call`] and run `handler` with controller rescue enabled.
 pub async fn serve<F, Fut>(app: AppState, req: Request, handler: F) -> Response
 where
@@ -463,8 +460,8 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return failsafe();
     };
     let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     match split_upload(ct, &bytes, &field) {
@@ -534,36 +531,79 @@ fn split_upload(ct: &str, body: &[u8], field: &dyn Fn(&str) -> bool) -> Option<(
     Some((text, file))
 }
 
-/// Leading JSON whitespace is not part of the parsed parameters. Drain
-/// it incrementally for large bodies before enforcing the buffer limit.
-async fn parameter_bytes(parts: &Parts, body: Body, limit: usize) -> Result<axum::body::Bytes, ()> {
+/// Read a request body according to how Rack/Rails parses its `Content-Type`:
+/// - `application/x-www-form-urlencoded` (or `POST` without `Content-Type`):
+///   enforce Rack's 4 MiB `BYTESIZE_LIMIT` and return `failsafe()` (500) if exceeded.
+/// - JSON media types: drain leading ASCII whitespace incrementally and read
+///   the JSON payload without an artificial 16/32 MiB 413 cap.
+/// - `multipart/*`: read without an artificial 16/32 MiB 413 cap (`multipart_fields`
+///   enforces Rack's 16 MiB non-file retained limit while skipping file parts).
+/// - All other media types: drain frames without buffering (Rails ignores the body).
+pub async fn read_param_body(parts: &Parts, body: Body) -> Result<axum::body::Bytes, Response> {
     use axum::body::HttpBody;
-    let json = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json")));
-    if !json || body.size_hint().upper().is_some_and(|n| n <= limit as u64) {
-        return to_bytes(body, limit).await.map_err(|_| ());
-    }
+    let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let media = content_type.map(|c| c.split([';', ',']).next().unwrap_or("").trim().to_ascii_lowercase());
     let mut body = std::pin::pin!(body);
+    match media.as_deref() {
+        Some("application/x-www-form-urlencoded") => {
+            read_form_bounded(&mut body, params::FORM_BYTESIZE_LIMIT).await
+        }
+        None if parts.method == axum::http::Method::POST => {
+            read_form_bounded(&mut body, params::FORM_BYTESIZE_LIMIT).await
+        }
+        Some(m) if JSON_MEDIA.contains(&m) => {
+            let mut bytes = Vec::new();
+            while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+                let Ok(chunk) = frame.map_err(|_| failsafe())?.into_data() else { continue };
+                let mut data = chunk.as_ref();
+                if bytes.is_empty() {
+                    while matches!(data.first(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        data = &data[1..];
+                    }
+                }
+                bytes.extend_from_slice(data);
+            }
+            Ok(bytes.into())
+        }
+        Some("multipart/form-data" | "multipart/related" | "multipart/mixed") => {
+            let mut bytes = Vec::new();
+            while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+                let Ok(chunk) = frame.map_err(|_| failsafe())?.into_data() else { continue };
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes.into())
+        }
+        _ => {
+            while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+                if frame.is_err() {
+                    return Err(axum::http::StatusCode::BAD_REQUEST.into_response());
+                }
+            }
+            Ok(axum::body::Bytes::new())
+        }
+    }
+}
+
+async fn read_form_bounded(
+    body: &mut std::pin::Pin<&mut Body>,
+    limit: usize,
+) -> Result<axum::body::Bytes, Response> {
+    use axum::body::HttpBody;
     let mut bytes = Vec::new();
-    let mut too_large = false;
+    let mut overflow = false;
     while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
-        let Ok(chunk) = frame.map_err(|_| ())?.into_data() else { continue };
-        if too_large {
+        let Ok(chunk) = frame.map_err(|_| failsafe())?.into_data() else { continue };
+        if overflow {
             continue;
         }
-        let mut data = chunk.as_ref();
-        if bytes.is_empty() {
-            while matches!(data.first(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                data = &data[1..];
-            }
-        }
-        if data.len() > limit - bytes.len() {
-            too_large = true;
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            overflow = true;
+            bytes.clear();
         } else {
-            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&chunk);
         }
     }
-    if too_large { Err(()) } else { Ok(bytes.into()) }
+    if overflow { Err(failsafe()) } else { Ok(bytes.into()) }
 }
 
 async fn run<F, Fut>(
@@ -578,10 +618,9 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let (parts, body) = req.into_parts();
-    // An upload's original body has already passed its route's size limit.
-    let limit = original.as_ref().map_or(MAX_BODY, |b| MAX_BODY.max(b.len()));
-    let Ok(bytes) = parameter_bytes(&parts, body, limit).await else {
-        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
     };
     let mut params = match request_params(&app, &parts, &bytes).await {
         Ok(params) => params,

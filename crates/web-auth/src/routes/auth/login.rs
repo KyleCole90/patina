@@ -16,7 +16,7 @@
 //! 6. Suspended/deleted pseudonym and deleted user refusal.
 
 pub use canvas_web_core::routes::auth::login::*;
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -37,10 +37,6 @@ use crate::routes::auth::session_cookie::{
     SessionHash, SessionVal, fresh_csrf_cookie, hash_get, hash_get_str,
 };
 use crate::routes::auth::{Outcome, account_setting_str, parse_local_id};
-
-// Keep buffering bounded, including for chunked requests. Login forms and
-// provider callbacks can exceed the default API body limit.
-pub(super) const MAX_BODY: usize = 16 << 20;
 
 const LOGIN_SAVED_SESSION_KEYS: &[&str] = &[
     "return_to",
@@ -142,8 +138,9 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
     // Rack reads request parameters before routing. ExceptionsApp then
     // dispatches /404, whose layout includes the forwarding frame.
     let (mut parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     if let Err(res) = api::request_params(&app, &parts, &bytes).await {
         return res;
@@ -230,7 +227,7 @@ type LoginRequest = (Ctx, axum::http::request::Parts, axum::body::Bytes, Params)
 
 pub(super) async fn prepare(app: &AppState, req: Request) -> Result<LoginRequest, Response> {
     let (mut parts, body) = req.into_parts();
-    let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+    let bytes = api::read_param_body(&parts, body).await?;
     let params = api::request_params(app, &parts, &bytes).await?;
     parts.extensions.insert(crate::ctx::AllowVoidedSession);
     let ctx = match Ctx::build(app, &parts).await {

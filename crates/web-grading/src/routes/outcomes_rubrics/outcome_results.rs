@@ -224,7 +224,7 @@ pub async fn outcome_order(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_body(app, req, 1 << 20, None, move |call, body, _| async move {
+    api::serve_body(app, req, usize::MAX, None, move |call, body, _| async move {
         outcome_order_action(call, course_id, &body).await
     })
     .await

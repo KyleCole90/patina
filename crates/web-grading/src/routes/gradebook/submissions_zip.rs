@@ -14,7 +14,7 @@ use crate::api::{Call, Fallback};
 use crate::file_store::{self, LocalStore};
 use crate::AppState;
 
-const MAX_BODY: usize = 512 * 1024 * 1024;
+const MAX_BODY: usize = usize::MAX;
 
 pub async fn submissions_zip_upload(
     State(app): State<AppState>,

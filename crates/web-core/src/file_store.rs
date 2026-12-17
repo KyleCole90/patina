@@ -52,7 +52,6 @@ use crate::{AppState, Source};
 
 const CONTENT_LENGTH_RANGE: i64 = 10_737_418_240; // 10.gigabytes
 const POLICY_EXPIRATION_MINUTES: i64 = 30;
-const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Local file store (attachment_fu FileSystemBackend layout)
@@ -200,6 +199,34 @@ impl LocalStore {
             size: bytes.len() as i64,
             md5: md5_hex(bytes),
         })
+    }
+
+    /// Persist a streamed upload tempfile to local storage without buffering
+    /// the file in memory. Uses `rename` when on the same filesystem, falling
+    /// back to `copy` + unlink across mounts.
+    pub fn persist_file(
+        &self,
+        path_id: i64,
+        filename: &str,
+        temp: &mut TempUploadFile,
+        size: i64,
+        md5: String,
+    ) -> std::io::Result<StoredFile> {
+        let dest = self.full_filename(path_id, filename);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::rename(&temp.path, &dest).is_err() {
+            std::fs::copy(&temp.path, &dest)?;
+            let _ = std::fs::remove_file(&temp.path);
+        }
+        temp.persisted = true;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+        }
+        Ok(StoredFile { path: dest, size, md5 })
     }
 
     pub fn read(&self, path_id: i64, filename: &str) -> std::io::Result<Vec<u8>> {
@@ -1236,56 +1263,357 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Option<MultipartForm>
     Some(MultipartForm { fields, file })
 }
 
-/// A multipart upload with no policy or signature is a 400 even if the
-/// file exceeds the in-memory upload limit. Keep a small prefix of each
-/// part after overflow, including policy fields following a large file.
-/// Never pass a truncated file to storage.
-async fn upload_bytes(body: Body, headers: &axum::http::HeaderMap) -> Result<axum::body::Bytes, ()> {
-    use axum::body::HttpBody;
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let boundary = extract_boundary(ct).map(|s| format!("--{s}").into_bytes()).unwrap_or_default();
-    let mut body = std::pin::pin!(body);
-    let mut bytes = Vec::new();
-    let mut overflow = false;
-    let mut scanned = 0;
-    let mut part_start = 0;
-    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
-        let Ok(chunk) = frame.map_err(|_| ())?.into_data() else { continue };
-        bytes.extend_from_slice(&chunk);
-        if !overflow && bytes.len() <= MAX_UPLOAD_BODY {
-            continue;
-        }
-        overflow = true;
-        if boundary.is_empty() || boundary.len() > 256 {
-            bytes.clear();
-            continue;
-        }
-        while let Some(offset) = find_bytes(&bytes[scanned..], &boundary) {
-            let mut end = scanned + offset;
-            if end > part_start + 65536 + 2 {
-                bytes.drain(part_start + 65536..end - 2);
-                end = part_start + 65536 + 2;
+/// Tempfile backing a streamed multipart file part; deleted automatically on
+/// drop unless persisted into [`LocalStore`].
+pub struct TempUploadFile {
+    path: PathBuf,
+    persisted: bool,
+}
+
+impl TempUploadFile {
+    fn create() -> std::io::Result<(Self, std::fs::File)> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        for _ in 0..64 {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.join(format!("canvas-upload-{pid}-{n}.tmp"));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((Self { path, persisted: false }, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
-            scanned = end + boundary.len();
-            part_start = scanned;
         }
-        // Keep a boundary split across two frames and the CRLF preceding it.
-        let tail = boundary.len() + 2;
-        if bytes.len() > part_start + 65536 + tail {
-            bytes.drain(part_start + 65536..bytes.len() - tail);
-        }
-        scanned = part_start.max(bytes.len().saturating_sub(tail));
-        if bytes.len() > MAX_UPLOAD_BODY {
-            return Err(());
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp upload file collision"))
+    }
+}
+
+impl Drop for TempUploadFile {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
-    if !overflow {
-        return Ok(bytes.into());
+}
+
+struct StreamedFile {
+    filename: Option<String>,
+    content_type: Option<String>,
+    temp: TempUploadFile,
+    size: i64,
+    md5: String,
+}
+
+struct StreamedMultipart {
+    fields: Vec<(String, String)>,
+    file: Option<StreamedFile>,
+}
+
+impl StreamedMultipart {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
     }
-    if parse_multipart(ct, &bytes).is_some_and(|form| form.field("Policy").is_some() && form.field("Signature").is_some()) {
-        return Err(());
+}
+
+enum MultipartStreamErr {
+    BadRequest,
+    RetainedLimit,
+    Io(std::io::Error),
+}
+
+async fn drain_body(body: &mut std::pin::Pin<&mut Body>) {
+    use axum::body::HttpBody;
+    while let Some(Ok(_)) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {}
+}
+
+/// Stream a `multipart/form-data` upload directly from the request body:
+/// file parts spill to a tempfile with incremental MD5 (no 64 MiB cap), while
+/// non-file fields enforce Rack's 16 MiB retained-size limit.
+async fn stream_multipart_upload(
+    ct: &str,
+    body: Body,
+) -> Result<StreamedMultipart, MultipartStreamErr> {
+    use axum::body::HttpBody;
+    use std::io::Write;
+
+    let mut body = std::pin::pin!(body);
+    let Some(boundary) = extract_boundary(ct) else {
+        drain_body(&mut body).await;
+        return Err(MultipartStreamErr::BadRequest);
+    };
+    if boundary.is_empty() || boundary.len() > 70 {
+        drain_body(&mut body).await;
+        return Err(MultipartStreamErr::BadRequest);
     }
-    Ok(axum::body::Bytes::new())
+    let delim = format!("--{boundary}").into_bytes();
+    let tail_keep = delim.len() + 2;
+
+    enum State {
+        Preamble,
+        AfterBoundary,
+        PartHeaders,
+        FieldBody {
+            name: String,
+            data: Vec<u8>,
+        },
+        FileBody {
+            field_name: String,
+            filename: Option<String>,
+            content_type: Option<String>,
+            writer: std::io::BufWriter<std::fs::File>,
+            temp: TempUploadFile,
+            hasher: Md5Hasher,
+            size: i64,
+        },
+        Done,
+    }
+
+    let mut state = State::Preamble;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut file_out: Option<StreamedFile> = None;
+    let mut retained_size: usize = 0;
+    let mut part_count: usize = 0;
+    let mut eof = false;
+
+    loop {
+        // Make progress on buffered bytes before reading the next frame.
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            match &mut state {
+                State::Preamble => {
+                    if let Some(pos) = find_bytes(&buf, &delim) {
+                        buf.drain(..pos + delim.len());
+                        state = State::AfterBoundary;
+                        progressed = true;
+                    } else if buf.len() > 16 * 1024 + delim.len() || eof {
+                        drain_body(&mut body).await;
+                        return Err(MultipartStreamErr::BadRequest);
+                    }
+                }
+                State::AfterBoundary => {
+                    if buf.len() >= 2 {
+                        if &buf[..2] == b"--" {
+                            state = State::Done;
+                            progressed = true;
+                        } else if &buf[..2] == b"\r\n" {
+                            buf.drain(..2);
+                            state = State::PartHeaders;
+                            progressed = true;
+                        } else if buf[0] == b'\n' {
+                            buf.drain(..1);
+                            state = State::PartHeaders;
+                            progressed = true;
+                        } else {
+                            drain_body(&mut body).await;
+                            return Err(MultipartStreamErr::BadRequest);
+                        }
+                    } else if eof {
+                        if buf.first() == Some(&b'\n') {
+                            buf.drain(..1);
+                            state = State::PartHeaders;
+                            progressed = true;
+                        } else {
+                            return Err(MultipartStreamErr::BadRequest);
+                        }
+                    }
+                }
+                State::PartHeaders => {
+                    let found = find_bytes(&buf, b"\r\n\r\n")
+                        .map(|i| (i, 4))
+                        .or_else(|| find_bytes(&buf, b"\n\n").map(|i| (i, 2)));
+                    if let Some((hdr_end, sep_len)) = found {
+                        if hdr_end > 64 * 1024 {
+                            drain_body(&mut body).await;
+                            return Err(MultipartStreamErr::BadRequest);
+                        }
+                        part_count += 1;
+                        if part_count >= 4096 {
+                            drain_body(&mut body).await;
+                            return Err(MultipartStreamErr::RetainedLimit);
+                        }
+                        let headers_str = match std::str::from_utf8(&buf[..hdr_end]) {
+                            Ok(s) => s.to_owned(),
+                            Err(_) => {
+                                drain_body(&mut body).await;
+                                return Err(MultipartStreamErr::BadRequest);
+                            }
+                        };
+                        buf.drain(..hdr_end + sep_len);
+                        let mut name = None;
+                        let mut filename = None;
+                        let mut part_ct = None;
+                        for line in headers_str.lines() {
+                            let line = line.trim_end_matches('\r');
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                let v = v.trim();
+                                if kl == "content-disposition" {
+                                    name = extract_header_param(v, "name");
+                                    filename = extract_header_param(v, "filename");
+                                } else if kl == "content-type" {
+                                    part_ct = Some(v.to_string());
+                                }
+                            }
+                        }
+                        let field_name = name.unwrap_or_default();
+                        if filename.is_some()
+                            || field_name == "file"
+                            || field_name == "attachment[uploaded_data]"
+                        {
+                            let (temp, f) = match TempUploadFile::create() {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    drain_body(&mut body).await;
+                                    return Err(MultipartStreamErr::Io(e));
+                                }
+                            };
+                            state = State::FileBody {
+                                field_name,
+                                filename,
+                                content_type: part_ct,
+                                writer: std::io::BufWriter::with_capacity(64 * 1024, f),
+                                temp,
+                                hasher: Md5Hasher::new(),
+                                size: 0,
+                            };
+                        } else {
+                            state = State::FieldBody { name: field_name, data: Vec::new() };
+                        }
+                        progressed = true;
+                    } else if buf.len() > 64 * 1024 || eof {
+                        drain_body(&mut body).await;
+                        return Err(MultipartStreamErr::BadRequest);
+                    }
+                }
+                State::FieldBody { name, data } => {
+                    if let Some((data_end, next_start)) = find_part_boundary(&buf, &delim, eof) {
+                        let chunk = &buf[..data_end];
+                        retained_size = retained_size.saturating_add(chunk.len());
+                        if retained_size > crate::api::params::MULTIPART_RETAINED_LIMIT {
+                            drain_body(&mut body).await;
+                            return Err(MultipartStreamErr::RetainedLimit);
+                        }
+                        data.extend_from_slice(chunk);
+                        let field_name = std::mem::take(name);
+                        let field_val = String::from_utf8_lossy(data).into_owned();
+                        if !field_name.is_empty() {
+                            fields.push((field_name, field_val));
+                        }
+                        buf.drain(..next_start);
+                        state = State::AfterBoundary;
+                        progressed = true;
+                    } else if eof {
+                        return Err(MultipartStreamErr::BadRequest);
+                    } else if buf.len() > tail_keep {
+                        let safe = buf.len() - tail_keep;
+                        retained_size = retained_size.saturating_add(safe);
+                        if retained_size > crate::api::params::MULTIPART_RETAINED_LIMIT {
+                            drain_body(&mut body).await;
+                            return Err(MultipartStreamErr::RetainedLimit);
+                        }
+                        data.extend_from_slice(&buf[..safe]);
+                        buf.drain(..safe);
+                    }
+                }
+                State::FileBody { writer, hasher, size, .. } => {
+                    if let Some((data_end, next_start)) = find_part_boundary(&buf, &delim, eof) {
+                        let chunk = &buf[..data_end];
+                        if let Err(e) = writer.write_all(chunk).and_then(|()| writer.flush()) {
+                            drain_body(&mut body).await;
+                            return Err(MultipartStreamErr::Io(e));
+                        }
+                        hasher.update(chunk);
+                        *size += chunk.len() as i64;
+                        buf.drain(..next_start);
+                        let finished = std::mem::replace(&mut state, State::AfterBoundary);
+                        if let State::FileBody { field_name, filename, content_type, temp, hasher, size, .. } = finished {
+                            if !field_name.is_empty() {
+                                file_out = Some(StreamedFile {
+                                    filename,
+                                    content_type,
+                                    temp,
+                                    size,
+                                    md5: hasher.finish(),
+                                });
+                            }
+                        }
+                        progressed = true;
+                    } else if eof {
+                        return Err(MultipartStreamErr::BadRequest);
+                    } else if buf.len() > tail_keep {
+                        let safe = buf.len() - tail_keep;
+                        if let Err(e) = writer.write_all(&buf[..safe]) {
+                            drain_body(&mut body).await;
+                            return Err(MultipartStreamErr::Io(e));
+                        }
+                        hasher.update(&buf[..safe]);
+                        *size += safe as i64;
+                        buf.drain(..safe);
+                    }
+                }
+                State::Done => {
+                    drain_body(&mut body).await;
+                    return Ok(StreamedMultipart { fields, file: file_out });
+                }
+            }
+        }
+        if eof {
+            return Err(MultipartStreamErr::BadRequest);
+        }
+        match std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+            Some(Ok(frame)) => {
+                if let Ok(chunk) = frame.into_data() {
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+            Some(Err(_)) => return Err(MultipartStreamErr::BadRequest),
+            None => eof = true,
+        }
+    }
+}
+
+/// Find the end of the current part body and the start of the bytes immediately
+/// after `--{boundary}` inside `buf`. Returns `(data_end, after_delim)`.
+fn find_part_boundary(buf: &[u8], delim: &[u8], eof: bool) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    while let Some(rel) = find_bytes(&buf[offset..], delim) {
+        let pos = offset + rel;
+        let (data_end, line_ok) = if pos >= 2 && &buf[pos - 2..pos] == b"\r\n" {
+            (pos - 2, true)
+        } else if pos >= 1 && buf[pos - 1] == b'\n' {
+            (pos - 1, true)
+        } else if pos == 0 {
+            (0, true)
+        } else {
+            (pos, false)
+        };
+        let after = pos + delim.len();
+        if line_ok {
+            if buf.len() >= after + 2 {
+                if &buf[after..after + 2] == b"--"
+                    || &buf[after..after + 2] == b"\r\n"
+                    || buf[after] == b'\n'
+                {
+                    return Some((data_end, after));
+                }
+            } else if eof {
+                if buf.get(after) == Some(&b'\n') {
+                    return Some((data_end, after));
+                }
+            } else {
+                // Wait for the 2 bytes following the boundary to arrive.
+                return None;
+            }
+        }
+        offset = pos + 1;
+    }
+    None
 }
 
 /// `FilesController#api_create` (`POST /files_api`): receives the multipart file
@@ -1295,20 +1623,28 @@ pub async fn receive_upload(app: AppState, req: axum::extract::Request) -> Respo
     let (parts, body) = req.into_parts();
     // Only multipart requests can supply a signed policy and a file.
     // Drain other media types without closing the socket mid-upload.
-    let multipart = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
-    let bytes = if multipart {
-        match upload_bytes(body, &parts.headers).await {
-            Ok(bytes) => bytes,
-            Err(()) => return StatusCode::PAYLOAD_TOO_LARGE.into_response_empty(),
+    let ct = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let multipart = ct.to_ascii_lowercase().starts_with("multipart/form-data");
+    let form = if multipart {
+        match stream_multipart_upload(ct, body).await {
+            Ok(form) => Some(form),
+            Err(MultipartStreamErr::BadRequest) => None,
+            Err(MultipartStreamErr::RetainedLimit) => return crate::api::failsafe(),
+            Err(MultipartStreamErr::Io(e)) => {
+                upload_error(e);
+                return crate::after_write::respond(&app, &parts, Body::empty()).await;
+            }
         }
     } else {
-        use axum::body::HttpBody;
         let mut body = std::pin::pin!(body);
-        while let Some(Ok(_)) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {}
-        axum::body::Bytes::new()
+        drain_body(&mut body).await;
+        None
     };
-    let res = receive_upload_inner(&app, &parts, &bytes).await;
+    let res = receive_upload_inner(&app, &parts, form).await;
     match res {
         Ok(mut resp) => {
             if resp.status() == StatusCode::BAD_REQUEST {
@@ -1316,14 +1652,16 @@ pub async fn receive_upload(app: AppState, req: axum::extract::Request) -> Respo
                     .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
                 let mime = if json { "application/json" } else { "text/html" };
                 resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-                if !parts.headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest")) {
-                    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                    resp.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-                }
+            }
+            // ApplicationController#cache_buster: every non-XHR response,
+            // the success redirect included (/files_api is not api_request?).
+            if !parts.headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest")) {
+                resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                resp.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
             }
             resp
         }
-        Err(()) => crate::after_write::respond(&app, &parts, Body::from(bytes)).await,
+        Err(()) => crate::after_write::respond(&app, &parts, Body::empty()).await,
     }
 }
 
@@ -1337,33 +1675,27 @@ fn upload_error(error: impl std::fmt::Debug + 'static) {
 async fn receive_upload_inner(
     app: &AppState,
     parts: &axum::http::request::Parts,
-    bytes: &[u8],
+    form: Option<StreamedMultipart>,
 ) -> Result<Response, ()> {
     let store = LocalStore::from_env(app.test_mode).map_err(|_| ())?;
     let now = crate::ctx::request_clock(app, &parts.headers).now_naive();
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let ct = h("content-type").unwrap_or("");
     let query_params = Params::from_query(parts.uri.query().unwrap_or(""));
 
-    let (policy_str, sig_str, file_opt, extra_on_dup, extra_quota, extra_inc) =
-        if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
-            let Some(form) = parse_multipart(ct, bytes) else {
-                return Ok(StatusCode::BAD_REQUEST.into_response_empty());
-            };
-            let p = form.field("Policy").map(str::to_string);
-            let s = form.field("Signature").map(str::to_string);
-            let od = form.field("on_duplicate").map(str::to_string);
-            let qe = form.field("quota_exemption").map(str::to_string);
-            let inc: Vec<String> = form
-                .fields
-                .iter()
-                .filter(|(k, _)| k == "success_include" || k == "success_include[]")
-                .map(|(_, v)| v.clone())
-                .collect();
-            (p, s, form.file, od, qe, inc)
-        } else {
-            return Ok(StatusCode::BAD_REQUEST.into_response_empty());
-        };
+    let Some(form) = form else {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    };
+    let policy_str = form.field("Policy").map(str::to_string);
+    let sig_str = form.field("Signature").map(str::to_string);
+    let extra_on_dup = form.field("on_duplicate").map(str::to_string);
+    let extra_quota = form.field("quota_exemption").map(str::to_string);
+    let extra_inc: Vec<String> = form
+        .fields
+        .iter()
+        .filter(|(k, _)| k == "success_include" || k == "success_include[]")
+        .map(|(_, v)| v.clone())
+        .collect();
+    let file_opt = form.file;
 
     let (Some(policy_str), Some(sig_str)) = (policy_str, sig_str) else {
         return Ok(StatusCode::BAD_REQUEST.into_response_empty());
@@ -1383,7 +1715,7 @@ async fn receive_upload_inner(
         return Ok(StatusCode::BAD_REQUEST.into_response_empty());
     }
 
-    let Some(uploaded) = file_opt else {
+    let Some(mut uploaded) = file_opt else {
         return Ok(StatusCode::BAD_REQUEST.into_response_empty());
     };
 
@@ -1418,7 +1750,7 @@ async fn receive_upload_inner(
 
     let stored_fname = replacement_filename(&fname, now);
     let stored = store
-        .write(att.id, &stored_fname, &uploaded.bytes)
+        .persist_file(att.id, &stored_fname, &mut uploaded.temp, uploaded.size, uploaded.md5)
         .map_err(upload_error)?;
 
     let att = fdb::update_uploaded_attachment(
@@ -2285,43 +2617,46 @@ pub fn decode_jwt(token: &str, keys: &[String], now_ts: i64) -> Option<Value> {
     Some(payload)
 }
 
-/// Pure RFC 1321 MD5 hex digest (32 lowercase hex chars).
-pub fn md5_hex(input: &[u8]) -> String {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-    ];
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
+/// Incremental RFC 1321 MD5 hasher for streaming uploads.
+struct Md5Hasher {
+    state: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut msg = input.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+impl Md5Hasher {
+    fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        const K: [u32; 64] = [
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+            0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+            0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+            0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+            0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+            0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+            0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        ];
         let mut m = [0u32; 16];
-        for (i, w) in chunk.chunks_exact(4).enumerate() {
+        for (i, w) in block.chunks_exact(4).enumerate() {
             m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        let [mut a, mut b, mut c, mut d] = *state;
         for i in 0..64 {
             let (f, g) = match i {
                 0..=15 => ((b & c) | ((!b) & d), i),
@@ -2335,19 +2670,65 @@ pub fn md5_hex(input: &[u8]) -> String {
             c = b;
             b = b.wrapping_add(f.rotate_left(S[i]));
         }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
     }
 
-    let mut out = String::with_capacity(32);
-    for w in [a0, b0, c0, d0] {
-        for byte in w.to_le_bytes() {
-            out.push_str(&format!("{byte:02x}"));
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        for chunk in input.chunks_exact(64) {
+            let block: &[u8; 64] = chunk.try_into().unwrap();
+            Self::compress(&mut self.state, block);
+        }
+        let rem = input.chunks_exact(64).remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
-    out
+
+    fn finish(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_le_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = String::with_capacity(32);
+        for w in self.state {
+            for byte in w.to_le_bytes() {
+                out.push_str(&format!("{byte:02x}"));
+            }
+        }
+        out
+    }
+}
+
+/// Pure RFC 1321 MD5 hex digest (32 lowercase hex chars).
+pub fn md5_hex(input: &[u8]) -> String {
+    let mut h = Md5Hasher::new();
+    h.update(input);
+    h.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -2615,4 +2996,30 @@ pub async fn enqueue_infer_encoding(
     };
     ruby::enqueue(conn, &job, &opts, now).await.map_err(crate::api::Fallback::after_write)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn incremental_md5_matches_one_shot() {
+        let data: Vec<u8> = (0..1000).map(|i| (i * 31 % 251) as u8).collect();
+        let mut h = Md5Hasher::new();
+        for chunk in data.chunks(17) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finish(), md5_hex(&data));
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"hello world"), "5eb63bbbe01eeed093cb22bb8f5acdc3");
+    }
+
+    #[test]
+    fn part_boundary_finds_crlf_and_lf() {
+        let delim = b"--abc";
+        assert_eq!(find_part_boundary(b"hello\r\n--abc--", delim, false), Some((5, 12)));
+        assert_eq!(find_part_boundary(b"hello\n--abc\r\n", delim, false), Some((5, 11)));
+        // Incomplete boundary tail waits for more frames when not EOF.
+        assert_eq!(find_part_boundary(b"hello\r\n--abc-", delim, false), None);
+    }
 }

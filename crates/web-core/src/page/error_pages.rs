@@ -249,9 +249,9 @@ pub async fn raised(app: &AppState, parts: Parts, body: Body, context_to_rails: 
     let Some(raise) = raise.filter(|_| !parts.uri.path().starts_with("/api/")) else {
         return crate::after_write::respond(app, &parts, body).await;
     };
-    let Ok(bytes) = axum::body::to_bytes(body, crate::rescue::body_limit(&parts)).await else {
-        use axum::response::IntoResponse;
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match crate::api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     let mut res = raised_page(app.clone(), parts, bytes, raise, &[], context_to_rails, at).await;
     // the rescue renders on a fresh response: `no-cache`, no `Pragma`
@@ -1497,8 +1497,9 @@ pub async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str)
         }
         return routing_error(app, parts, body).await;
     }
-    let Ok(bytes) = axum::body::to_bytes(body, crate::rescue::body_limit(&parts)).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match crate::api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     let enc = crate::api::Encoding::from_headers(&parts.headers);
     let api = parts.uri.path().starts_with("/api/");

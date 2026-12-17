@@ -37,8 +37,9 @@ async fn redirect_proxy(State(app): State<AppState>, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
     // `OAuthProxyController` skips `load_user`, so no `_csrf_token` cookie is set.
     parts.extensions.remove::<crate::session_sync::UserIdSlot>();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return axum::response::IntoResponse::into_response(StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = match crate::api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     let request_context = rc.clone();
     let res = crate::page::serve_error_page(app, parts, bytes, move |r| async move {

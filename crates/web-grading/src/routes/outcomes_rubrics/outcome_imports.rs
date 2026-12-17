@@ -30,7 +30,7 @@ use crate::api::{self, ApiError, Call, Fallback};
 use crate::file_store::{self, LocalStore};
 use crate::AppState;
 
-const MAX_IMPORT_UPLOAD_BODY: usize = 32 * 1024 * 1024;
+const MAX_IMPORT_UPLOAD_BODY: usize = usize::MAX;
 
 pub async fn account_create(
     State(app): State<AppState>,

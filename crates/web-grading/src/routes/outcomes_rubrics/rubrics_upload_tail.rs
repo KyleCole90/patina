@@ -28,7 +28,7 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::file_store::{self, LocalStore};
 
-const MAX_UPLOAD_BODY: usize = 10 * 1024 * 1024;
+const MAX_UPLOAD_BODY: usize = usize::MAX;
 
 const TEMPLATE_CSV: &str = "\
 Rubric Name,Criteria Name,Criteria Description,Criteria Enable Range,Rating Name,Rating Description,Rating Points,Rating Name,Rating Description,Rating Points,Rating Name,Rating Description,Rating Points\n\
@@ -372,8 +372,9 @@ pub async fn root_assessment_questions_no_context(
         .await;
     }
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match crate::api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     crate::page::serve_error_page(app, parts, bytes, |r| async move {
         let shell = if r.ctx.login.is_some() {

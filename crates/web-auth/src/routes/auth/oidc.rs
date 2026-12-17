@@ -1131,8 +1131,9 @@ async fn oauth2_provider_new(
 pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Response {
     // `request.request_parameters["logout_token"]`: the body's, never the query's
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, super::login::MAX_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match crate::api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     let body_params = crate::api::Params::from_query("");
     let body_params = match header(&parts.headers, "content-type") {

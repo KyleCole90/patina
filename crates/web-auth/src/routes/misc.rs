@@ -739,8 +739,9 @@ async fn oembed_retrieve(State(app): State<AppState>, req: Request) -> Response 
     let cookie = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match crate::api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     crate::page::serve_error_page(app, parts, bytes, move |r| async move {
         let html = accept.contains("text/html") || accept.contains("*/*");

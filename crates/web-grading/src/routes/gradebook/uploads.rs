@@ -19,7 +19,7 @@ use crate::file_store::{self, LocalStore};
 use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
 use crate::redirect::found;
 
-const MAX_UPLOAD_BODY: usize = 16 * 1024 * 1024;
+const MAX_UPLOAD_BODY: usize = usize::MAX;
 
 /// `GET /courses/{course_id}/gradebook_uploads/{id}` (`gradebook_uploads#show`).
 pub async fn show_by_id(
@@ -383,7 +383,12 @@ async fn render_show(
         String::new()
     };
     let gb_url = html_escape(&format!("{}/courses/{course_id}/gradebook", shell.base_url));
-    let form_action = html_escape(&req.path);
+    // form_tag({}) is url_for of the current action: create's first route is
+    // the singular `resource :gradebook_upload`, not the POST path.
+    let form_action = match req.path.strip_suffix("/gradebook_uploads") {
+        Some(course_path) => html_escape(&format!("{course_path}/gradebook_upload")),
+        None => html_escape(&req.path),
+    };
     let cancel_href = html_escape(referer.unwrap_or("javascript:history.back()"));
     let t = |k: &str, d: &str| html_escape(&crate::i18n::t(l, k, d, &[]));
     let ti = |d: &str| html_escape(&crate::i18n::t_inferred(l, d, &[]));

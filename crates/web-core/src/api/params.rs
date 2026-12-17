@@ -200,7 +200,11 @@ impl Params {
     }
 
     /// Adds an `application/x-www-form-urlencoded` body.
+    /// Rack 3.2's `Rack::QueryParser::BYTESIZE_LIMIT` rejects bodies > 4 MiB.
     pub fn with_form(self, body: &[u8]) -> Params {
+        if body.len() > FORM_BYTESIZE_LIMIT {
+            return self.under(Hash::new(), false);
+        }
         let mut tree = Hash::new();
         let pairs: Vec<_> = form_urlencoded::parse(body).collect();
         let valued = has_value(body);
@@ -381,6 +385,11 @@ fn segments(name: &str) -> Option<Vec<&str>> {
     Some(out)
 }
 
+/// `Rack::QueryParser::BYTESIZE_LIMIT` (4 MiB).
+pub const FORM_BYTESIZE_LIMIT: usize = 4 * 1024 * 1024;
+/// `Rack::Multipart::Parser::BUFFERED_UPLOAD_BYTESIZE_LIMIT` (16 MiB) across
+/// non-file parts; file parts stream to disk with no retained-size cap.
+pub const MULTIPART_RETAINED_LIMIT: usize = 16 * 1024 * 1024;
 /// `Rack::Multipart.multipart_part_limit`.
 const MULTIPART_PART_LIMIT: usize = 128;
 
@@ -403,6 +412,7 @@ pub fn multipart_fields(content_type: &str, body: &[u8]) -> Option<Vec<(String, 
     let mut out = Vec::new();
     let mut files = 0;
     let mut parts = 0;
+    let mut retained_size = 0usize;
     while !rest.starts_with(b"--") {
         parts += 1;
         if parts >= 4096 {
@@ -461,10 +471,15 @@ pub fn multipart_fields(content_type: &str, body: &[u8]) -> Option<Vec<(String, 
             }
             continue;
         }
+        let value_bytes = &part[header_end + 4..];
+        retained_size = retained_size.saturating_add(value_bytes.len());
+        if retained_size > MULTIPART_RETAINED_LIMIT {
+            return None;
+        }
         let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
             format!("{}[]", header("content-type").unwrap_or("text/plain"))
         });
-        out.push((name, std::str::from_utf8(&part[header_end + 4..]).ok()?.to_owned()));
+        out.push((name, std::str::from_utf8(value_bytes).ok()?.to_owned()));
     }
     Some(out)
 }

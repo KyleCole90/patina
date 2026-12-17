@@ -288,8 +288,9 @@ where
     if !matches!(parts.method, axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH) {
         return serve_parts(app, parts, body, None, false, handler).await;
     }
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match crate::api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
     };
     let params = match crate::api::request_params(&app, &parts, &bytes).await {
         Ok(params) => params,
@@ -424,9 +425,9 @@ pub async fn finish(
     match outcome {
         Ok(res) => res,
         // `InvalidAuthenticityToken` from the handler's own check: the `AUT` answer
-        Err(Fallback::INVALID_AUTHENTICITY) => match axum::body::to_bytes(body, crate::rescue::body_limit(&parts)).await {
+        Err(Fallback::INVALID_AUTHENTICITY) => match crate::api::read_param_body(&parts, body).await {
             Ok(bytes) => Box::pin(crate::page::error_pages::invalid_authenticity(app, parts, bytes)).await,
-            Err(_) => axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(res) => res,
         },
         Err(exit) => match Box::pin(proxy::rescue_controller(&app, parts, body, exit.0)).await {
             Ok(response) => response,

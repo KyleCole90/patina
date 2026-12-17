@@ -3,7 +3,6 @@
 //! then `require_context` raises `RecordNotFound` ("Context is required"),
 //! rendering `shared/errors/404_message` (HTML for non-XHR, JSON for XHR).
 
-use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -74,8 +73,9 @@ pub(super) async fn context_required(State(app): State<AppState>, req: Request) 
     }
 
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     page::serve_error_page(app, parts, bytes, move |mut r| async move {
         if r.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {

@@ -8,7 +8,7 @@ pub use canvas_web_core::routes::chrome::*;
 use std::sync::OnceLock;
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -396,8 +396,9 @@ pub async fn error_reports_web_create(State(app): State<AppState>, req: Request)
 
 async fn error_reports_post(app: AppState, req: Request, is_api: bool) -> Response {
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     let outcome = match Ctx::build(&app, &parts).await {
         Ok(ctx) => create_error_report(ctx, &parts, &bytes, is_api).await,
@@ -1247,8 +1248,9 @@ pub async fn horizon_validate_course(
 /// `CanvasSecurity::ServicesJwt.refresh_for_user` with `symmetric: true`.
 pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match api::read_param_body(&parts, body).await {
+        Ok(bytes) => bytes,
+        Err(res) => return res,
     };
     let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
     let domain = crate::ctx::host_with_port(&parts).to_string();
