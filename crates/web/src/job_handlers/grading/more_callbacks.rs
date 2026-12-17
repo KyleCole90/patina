@@ -111,7 +111,7 @@ async fn invalidate(env: &Env<'_>, id: i64) -> Result<(), JobError> {
 async fn clear(env: &Env<'_>, id: i64, tag: &str) -> Result<(), JobError> {
     let mut pending = vec![id];
     let now = env.now();
-    let shard = canvas_db::default_shard_id(env.pool).await?;
+    let shard = env.current_shard_id().await?;
     while let Some(id) = pending.pop() {
         let (context, course, lock, unlock): (
             String,

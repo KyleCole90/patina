@@ -37,7 +37,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         [R::Nil] => None,
         _ => return Err(invalid()),
     };
-    let prev:Option<String> = sqlx::query_scalar("SELECT yaml FROM public.versions WHERE versionable_type = 'Assignment' AND versionable_id = $1 ORDER BY number DESC OFFSET 1 LIMIT 1")
+    let prev:Option<String> = sqlx::query_scalar("SELECT yaml FROM versions WHERE versionable_type = 'Assignment' AND versionable_id = $1 ORDER BY number DESC OFFSET 1 LIMIT 1")
         .bind(id).fetch_optional(env.pool).await?;
     let points = match prev {
         Some(data) => canvas_core::yaml::decode(&data)
@@ -64,8 +64,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         let users = gradebook_rows::admin_visible_student_ids(env.pool, course).await?;
         periods::recompute(env, course, &users, None, true).await
     } else {
-        let shard = canvas_db::default_shard_id(env.pool).await?;
-        let global = shard * canvas_core::id::IDS_PER_SHARD + course;
+        let shard = env.current_shard_id().await?;
+        let global = canvas_db::shards::global_id(shard, course);
         periods::enqueue(
             env,
             ruby::course_recompute_student_scores(course, global, None, None, true, call.shard_id),

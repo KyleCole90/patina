@@ -23,7 +23,7 @@ async fn enqueue(
     } else {
         "post_scheduled_comments"
     };
-    let shard = canvas_db::default_shard_id(env.pool).await?;
+    let shard = env.current_shard_id().await?;
     let global = |id: i64| shard * canvas_core::id::IDS_PER_SHARD + id;
     let now = env.now();
     let mut conn = env.pool.acquire().await?;

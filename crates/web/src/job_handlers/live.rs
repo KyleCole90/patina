@@ -84,7 +84,7 @@ pub(super) async fn emit(env: &Env<'_>, call: &Call, event: &str, body: Value) -
             .bind(account.id)
             .fetch_one(env.pool)
             .await?;
-    let base = canvas_db::default_shard_id(env.pool).await? * canvas_core::id::IDS_PER_SHARD;
+    let base = env.current_shard_id().await? * canvas_core::id::IDS_PER_SHARD;
     let now = env.now().and_utc();
     let data = json!({"attributes":{
         "job_id":(base+call.job_id).to_string(),"job_tag":call.tag,"producer":"canvas",

@@ -277,7 +277,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(
             },
             multi,
         )?;
-        let shard = call.shard_id.unwrap_or(canvas_db::default_shard_id(env.pool).await?);
+        let shard = call.shard_id.unwrap_or(env.current_shard_id().await?);
         super::generate(
             env.pool,
             account,

@@ -141,7 +141,7 @@ async fn current_shard_id(env: &Env<'_>, call: &Call) -> Result<i64, sqlx::Error
     if let Some(sid) = env.shard_id().or(call.shard_id) {
         return Ok(sid);
     }
-    canvas_db::default_shard_id(env.pool).await
+    env.current_shard_id().await
 }
 
 async fn current_db_server_id(env: &Env<'_>, call: &Call) -> Result<String, sqlx::Error> {
@@ -1176,7 +1176,7 @@ async fn override_asset_user_accesses(
         let sql = format!(
             "UPDATE asset_user_accesses
              SET root_account_id = \"{target_table}\".root_account_id
-             FROM public.\"{target_table}\"
+             FROM \"{target_table}\"
              WHERE asset_user_accesses.id BETWEEN $1 AND $2
                AND asset_user_accesses.context_type = 'User'
                AND asset_user_accesses.asset_code LIKE $3

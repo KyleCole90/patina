@@ -147,7 +147,7 @@ async fn destroy(env: &Env<'_>, row: &AttachmentRow, keep: &[i64]) -> Result<(),
             db::touch_context(env.pool, &kind, context, env.now()).await?;
         }
         if infer {
-            let shard = canvas_db::default_shard_id(env.pool).await?;
+            let shard = env.current_shard_id().await?;
             file_store::enqueue_infer_encoding(&mut *env.pool.acquire().await?, id, shard, env.now())
                 .await
                 .map_err(|e| JobError::new(e.0))?;

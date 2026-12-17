@@ -170,7 +170,7 @@ impl Import {
         let notification =
             canvas_db::notify_store::notification_by_name(env.pool, "New Context Group Membership")
                 .await?;
-        let shard = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
+        let shard = ruby::shard_id_from_default(env.current_shard_id().await?);
         for (group, users) in members.drain(..) {
             let mut inserted = Vec::with_capacity(users.len());
             for uid in users {

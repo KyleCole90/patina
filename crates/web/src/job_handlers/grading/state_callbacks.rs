@@ -15,7 +15,7 @@ async fn process(
     if env.local {
         return super::super::courses::process_states_for_ids(env, ids).await;
     }
-    let shard = canvas_db::default_shard_id(env.pool).await?;
+    let shard = env.current_shard_id().await?;
     let opts = RubyOptions {
         priority: priority::LOW,
         shard_id: ruby::shard_id_from_default(shard),
@@ -51,7 +51,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         .fetch_optional(env.pool)
         .await?
         .ok_or_else(|| JobError::not_found("EnrollmentTerm"))?;
-    let gid = canvas_db::default_shard_id(env.pool).await? * canvas_core::id::IDS_PER_SHARD + root;
+    let gid = env.current_shard_id().await? * canvas_core::id::IDS_PER_SHARD + root;
     let mut last = 0_i64;
     loop {
         let ids:Vec<i64>=sqlx::query_scalar("SELECT e.id FROM enrollments e JOIN courses c ON c.id=e.course_id WHERE c.enrollment_term_id=$1 AND e.id>$2 AND ($3::text IS NULL OR e.type=$3) ORDER BY e.id LIMIT 1000").bind(id).bind(last).bind(kind).fetch_all(env.pool).await?;

@@ -62,8 +62,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 .execute(env.pool)
                 .await?;
             }
-            let shard = canvas_db::default_shard_id(env.pool).await?;
-            let global = |id: i64| shard * canvas_core::id::IDS_PER_SHARD + id;
+            let shard = env.current_shard_id().await?;
+            let global = |id: i64| canvas_db::shards::global_id(shard, id);
             let shard_id = ruby::shard_id_from_default(shard);
             if let Some(course) = group.course_id {
                 if cleanup || env.local {
@@ -125,15 +125,17 @@ pub(super) async fn enqueue(
     env: &Env<'_>,
     (job, opts): (RubyJob, RubyOptions),
 ) -> Result<(), JobError> {
-    let mut conn = env.pool.acquire().await?;
-    ruby::enqueue(&mut conn, &job, &opts, env.now())
+    let mut tx = env.job_tx().await?;
+    ruby::enqueue(&mut tx, &job, &opts, env.now())
         .await
         .map_err(|e| JobError::new(format!("{e:?}")))?;
+    tx.commit().await?;
     Ok(())
 }
 
 pub(in crate::registry) async fn flag(env: &Env<'_>, account: i64, name: &str) -> Result<bool, JobError> {
-    let site_admin_id = canvas_db::accounts::special(env.pool, "site_admin")
+    let login = env.login_pool();
+    let site_admin_id = canvas_db::accounts::special(&login, "site_admin")
         .await?
         .map(|a| a.id);
     let flags = canvas_flags::Env {
@@ -169,8 +171,8 @@ pub(super) async fn recompute(
     };
     grade_calculator::recompute_final_score(env.pool, users, course, env.now(), opts).await?;
     if !env.local {
-        let shard = canvas_db::default_shard_id(env.pool).await?;
-        let global = |id: i64| shard * canvas_core::id::IDS_PER_SHARD + id;
+        let shard = env.current_shard_id().await?;
+        let global = |id: i64| canvas_db::shards::global_id(shard, id);
         let job = RubyJob::PerformableMethod(
             PerformableMethod::on_class("ScoreStatisticsGenerator", "update_score_statistics")
                 .arg(R::Int(course)),

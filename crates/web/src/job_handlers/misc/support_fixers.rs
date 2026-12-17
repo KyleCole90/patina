@@ -196,7 +196,7 @@ async fn assignment_resubmission(env: &Env<'_>, call: &Call) -> Result<(), JobEr
         return Err(JobError::new("Missing @assignment"));
     };
     let sub_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.submissions WHERE assignment_id = $1 ORDER BY id ASC",
+        "SELECT id FROM submissions WHERE assignment_id = $1 ORDER BY id ASC",
     )
     .bind(assignment_id)
     .fetch_all(env.pool)
@@ -221,7 +221,7 @@ async fn ap_notice_resubmission(env: &Env<'_>, call: &Call) -> Result<(), JobErr
     let subs: Vec<(i64, i64, Option<i64>, Option<i64>)> = match class.as_str() {
         "Assignment" => {
             sqlx::query_as(
-                "SELECT id, user_id, group_id, real_submitter_id FROM public.submissions
+                "SELECT id, user_id, group_id, real_submitter_id FROM submissions
                  WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id ASC",
             )
             .bind(id)
@@ -230,7 +230,7 @@ async fn ap_notice_resubmission(env: &Env<'_>, call: &Call) -> Result<(), JobErr
         }
         "Course" => {
             sqlx::query_as(
-                "SELECT id, user_id, group_id, real_submitter_id FROM public.submissions
+                "SELECT id, user_id, group_id, real_submitter_id FROM submissions
                  WHERE course_id = $1 AND workflow_state <> 'deleted' ORDER BY id ASC",
             )
             .bind(id)
@@ -244,7 +244,7 @@ async fn ap_notice_resubmission(env: &Env<'_>, call: &Call) -> Result<(), JobErr
             continue;
         }
         let assignment: Option<i64> =
-            sqlx::query_scalar("SELECT assignment_id FROM public.submissions WHERE id = $1")
+            sqlx::query_scalar("SELECT assignment_id FROM submissions WHERE id = $1")
                 .bind(sub_id)
                 .fetch_optional(env.pool)
                 .await?;
@@ -294,7 +294,7 @@ async fn ap_discussion_resubmission(env: &Env<'_>, call: &Call) -> Result<(), Jo
     let topic_ids: Vec<(i64, i64)> = match class.as_str() {
         "DiscussionTopic" => {
             sqlx::query_as(
-                "SELECT id, assignment_id FROM public.discussion_topics
+                "SELECT id, assignment_id FROM discussion_topics
                  WHERE id = $1 AND assignment_id IS NOT NULL",
             )
             .bind(id)
@@ -303,10 +303,10 @@ async fn ap_discussion_resubmission(env: &Env<'_>, call: &Call) -> Result<(), Jo
         }
         "Course" => {
             sqlx::query_as(
-                "SELECT dt.id, dt.assignment_id FROM public.discussion_topics dt
+                "SELECT dt.id, dt.assignment_id FROM discussion_topics dt
                  WHERE dt.context_type = 'Course' AND dt.context_id = $1
                    AND dt.assignment_id IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM public.lti_asset_processors ap WHERE ap.assignment_id = dt.assignment_id AND ap.workflow_state = 'active')
+                   AND EXISTS (SELECT 1 FROM lti_asset_processors ap WHERE ap.assignment_id = dt.assignment_id AND ap.workflow_state = 'active')
                  ORDER BY dt.id ASC",
             )
             .bind(id)
@@ -319,7 +319,7 @@ async fn ap_discussion_resubmission(env: &Env<'_>, call: &Call) -> Result<(), Jo
     for (tid, aid) in topic_ids {
         let has_ap: bool = if let Some(tid_filter) = tool_id {
             sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.lti_asset_processors
+                "SELECT EXISTS(SELECT 1 FROM lti_asset_processors
                  WHERE assignment_id = $1 AND workflow_state = 'active' AND context_external_tool_id = $2)",
             )
             .bind(aid)
@@ -328,7 +328,7 @@ async fn ap_discussion_resubmission(env: &Env<'_>, call: &Call) -> Result<(), Jo
             .await?
         } else {
             sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.lti_asset_processors
+                "SELECT EXISTS(SELECT 1 FROM lti_asset_processors
                  WHERE assignment_id = $1 AND workflow_state = 'active')",
             )
             .bind(aid)
@@ -340,8 +340,8 @@ async fn ap_discussion_resubmission(env: &Env<'_>, call: &Call) -> Result<(), Jo
         }
         let ver_ids: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT ON (dev.discussion_entry_id) dev.id
-             FROM public.discussion_entry_versions dev
-             JOIN public.discussion_entries de ON de.id = dev.discussion_entry_id
+             FROM discussion_entry_versions dev
+             JOIN discussion_entries de ON de.id = dev.discussion_entry_id
              WHERE de.discussion_topic_id = $1 AND de.workflow_state <> 'deleted'
              ORDER BY dev.discussion_entry_id, dev.version DESC",
         )

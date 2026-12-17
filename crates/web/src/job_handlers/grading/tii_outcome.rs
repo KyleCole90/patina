@@ -242,7 +242,7 @@ impl Client {
             return Err(JobError::new(e.to_string()));
         }
         if mime.starts_with("text/") {
-            let shard = canvas_db::default_shard_id(env.pool).await?;
+            let shard = env.current_shard_id().await?;
             let mut tx = env.pool.begin().await?;
             file_store::enqueue_infer_encoding(&mut tx, att.id, shard, env.now())
                 .await

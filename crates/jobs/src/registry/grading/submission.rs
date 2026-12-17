@@ -134,7 +134,7 @@ mod tests {
 /// Course#refresh_content_participation_counts refreshes existing counters only.
 pub(super) async fn refresh_counts(env: &Env<'_>, course: i64) -> Result<(), JobError> {
     let rows: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT id, user_id, content_type FROM public.content_participation_counts
+        "SELECT id, user_id, content_type FROM content_participation_counts
          WHERE context_type='Course' AND context_id=$1",
     )
     .bind(course)
@@ -147,7 +147,7 @@ pub(super) async fn refresh_counts(env: &Env<'_>, course: i64) -> Result<(), Job
             0
         };
         sqlx::query(
-            "UPDATE public.content_participation_counts SET unread_count=$2, updated_at=$3
+            "UPDATE content_participation_counts SET unread_count=$2, updated_at=$3
              WHERE id=$1 AND unread_count IS DISTINCT FROM $2",
         )
         .bind(id)

@@ -10,6 +10,7 @@ pub(super) const TAGS: &[&str] = &[
     "Course#remap_enrollment_roles",
     "Course#touch_content_if_public_visibility_changed",
     "Course#recompute_student_scores_without_send_later",
+    "Course#recompute_student_scores",
     "CourseSection#remove_from_gradebook_filters",
     "CourseSection.carry_over_course_favorites",
 ];
@@ -152,7 +153,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 courses_rows::touch_course_public_content(&mut tx, id, Some(wiki), now).await?;
             }
         }
-        "recompute_student_scores_without_send_later" => {
+        "recompute_student_scores_without_send_later" | "recompute_student_scores" => {
             tx.commit().await?;
             let mut students = gradebook_rows::admin_visible_student_ids(env.pool, id).await?;
             match call.args.first() {
@@ -221,7 +222,7 @@ async fn clear_section_filter(env: &Env<'_>, section: i64, shard: i64) -> Result
             .fetch_optional(env.pool)
             .await?
             .ok_or_else(|| JobError::not_found("CourseSection"))?;
-    let sub_key = (shard * canvas_core::id::IDS_PER_SHARD + course).to_string();
+    let sub_key = canvas_db::shards::global_id(shard, course).to_string();
     let mut last = 0_i64;
     let section = section.to_string();
     loop {

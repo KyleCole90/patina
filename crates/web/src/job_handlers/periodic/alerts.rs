@@ -128,7 +128,7 @@ async fn evaluate(env: &Env<'_>, course: i64) -> Result<(), JobError> {
             }
             let key = format!(
                 "canvas:alerts:{}:{}:{}:{}",
-                canvas_db::default_shard_id(env.pool).await?,
+                env.current_shard_id().await?,
                 alert.id,
                 alert.updated_at.and_utc().timestamp_micros(),
                 student
@@ -230,7 +230,7 @@ async fn deliver(
         })
         .collect();
     let mut summaries = vec![];
-    let shard = canvas_db::default_shard_id(env.pool).await?;
+    let shard = env.current_shard_id().await?;
     for s in &plan.summaries {
         summaries.push(ns::SummaryText {
             subject: subject.clone(),

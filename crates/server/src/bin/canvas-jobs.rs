@@ -103,11 +103,18 @@ async fn run(dir: &Path, socket: &Path, command: &str, config: Option<&Path>) ->
         env::var("HOSTNAME").unwrap_or_else(|_| "rust".into()),
         std::process::id()
     );
+    let frozen_now = app
+        .test_mode
+        .then(|| env::var("CANVAS_TEST_NOW").ok())
+        .flatten()
+        .and_then(|s| canvas_jobs::chrono::DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.naive_utc());
+    let now_fn = move || frozen_now.unwrap_or_else(|| canvas_jobs::chrono::Utc::now().naive_utc());
     let env = worker::Env {
         pool: app.db.default_pool(),
         flags: &app.flags,
         local: app.test_mode,
-        now: &|| canvas_jobs::chrono::Utc::now().naive_utc(),
+        now: &now_fn,
     };
     let pool = pools::Pool::load(config, app.test_mode)?;
     match command {

@@ -42,6 +42,19 @@ impl Env<'_> {
     pub fn shard_id(&self) -> Option<i64> {
         ACTIVE_SHARD.try_with(|s| *s).ok().flatten()
     }
+
+    /// Current Switchman shard ID: active job shard if set, else default shard on login server.
+    pub async fn current_shard_id(&self) -> Result<i64, sqlx::Error> {
+        match self.shard_id() {
+            Some(id) => Ok(id),
+            None => canvas_db::default_shard_id(&self.login_pool()).await,
+        }
+    }
+
+    /// Open a write transaction on the Switchman delayed_jobs shard (via login server).
+    pub async fn job_tx(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+        canvas_db::shards::job_transaction(&self.login_pool()).await
+    }
 }
 
 /// Why a job raised.
@@ -102,17 +115,36 @@ impl crate::registry::Call {
     async fn perform_with_progress(&self, env: &Env<'_>) -> Result<(), JobError> {
         use crate::progress::{self, Event};
         let Some(id) = self.progress_id() else { return self.perform(env).await };
+        let pid_shard = canvas_core::id::GlobalId(id).shard();
+        let local_pid = if pid_shard == 0 { id } else { canvas_core::id::GlobalId(id).local() };
         {
-            let mut conn = env.pool.acquire().await?;
-            if progress::find(&mut conn, id).await?.is_none() {
-                return Err(JobError::not_found("progress"));
+            if pid_shard > 0 {
+                let mut scope = canvas_db::shards::WriteScope::for_shard(&env.login_pool(), pid_shard).await?;
+                if progress::find(&mut scope.tx, local_pid).await?.is_none() {
+                    return Err(JobError::not_found("progress"));
+                }
+                progress::fire(&mut scope.tx, local_pid, Event::Start, env.now()).await?;
+                scope.tx.commit().await?;
+            } else {
+                let mut conn = env.pool.acquire().await?;
+                if progress::find(&mut conn, local_pid).await?.is_none() {
+                    return Err(JobError::not_found("progress"));
+                }
+                progress::fire(&mut conn, local_pid, Event::Start, env.now()).await?;
             }
-            progress::fire(&mut conn, id, Event::Start, env.now()).await?;
         }
         self.perform(env).await?;
-        let mut conn = env.pool.acquire().await?;
-        if progress::find(&mut conn, id).await?.is_some_and(|p| p.workflow_state == "running") {
-            progress::fire(&mut conn, id, Event::Complete, env.now()).await?;
+        if pid_shard > 0 {
+            let mut scope = canvas_db::shards::WriteScope::for_shard(&env.login_pool(), pid_shard).await?;
+            if progress::find(&mut scope.tx, local_pid).await?.is_some_and(|p| p.workflow_state == "running") {
+                progress::fire(&mut scope.tx, local_pid, Event::Complete, env.now()).await?;
+            }
+            scope.tx.commit().await?;
+        } else {
+            let mut conn = env.pool.acquire().await?;
+            if progress::find(&mut conn, local_pid).await?.is_some_and(|p| p.workflow_state == "running") {
+                progress::fire(&mut conn, local_pid, Event::Complete, env.now()).await?;
+            }
         }
         Ok(())
     }
@@ -204,9 +236,18 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
                     job.on_permanent_failure(&shard_env, &error).await?;
                 } else if let Some(Ok(call)) = &call {
                     if let Some(id) = call.progress_id() {
-                        let mut conn = shard_env.pool.acquire().await?;
-                        crate::progress::set_message(&mut conn, id, "Unexpected error, ID: unknown", shard_env.now()).await?;
-                        crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, shard_env.now()).await?;
+                        let pid_shard = canvas_core::id::GlobalId(id).shard();
+                        let local_pid = if pid_shard == 0 { id } else { canvas_core::id::GlobalId(id).local() };
+                        if pid_shard > 0 {
+                            let mut scope = canvas_db::shards::WriteScope::for_shard(&shard_env.login_pool(), pid_shard).await?;
+                            crate::progress::set_message(&mut scope.tx, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
+                            crate::progress::fire(&mut scope.tx, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+                            scope.tx.commit().await?;
+                        } else {
+                            let mut conn = shard_env.pool.acquire().await?;
+                            crate::progress::set_message(&mut conn, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
+                            crate::progress::fire(&mut conn, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+                        }
                     }
                     call.on_permanent_failure(&shard_env, &error).await?;
                 }

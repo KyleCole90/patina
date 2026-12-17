@@ -117,7 +117,7 @@ async fn queue_late_policy(
 ) -> Result<(), JobError> {
     let single = ids.len() == 1;
     let eligible: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT a.id, a.type FROM public.assignments a JOIN public.courses c ON c.id = a.context_id
+        "SELECT a.id, a.type FROM assignments a JOIN courses c ON c.id = a.context_id
          WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.id = ANY($2)
            AND a.workflow_state = 'published' AND NOT COALESCE(a.has_sub_assignments, FALSE)
            AND CASE WHEN $3 THEN a.points_possible > 0 ELSE c.workflow_state IN ('available','completed') END",
@@ -130,8 +130,8 @@ async fn queue_late_policy(
     if eligible.is_empty() {
         return Ok(());
     }
-    let shard = canvas_db::default_shard_id(env.pool).await?;
-    let global = |id: i64| shard * canvas_core::id::IDS_PER_SHARD + id;
+    let shard = env.current_shard_id().await?;
+    let global = |id: i64| canvas_db::shards::global_id(shard, id);
     let singleton = if single {
         format!(
             "late_policy_applicator:calculator:Assignment:{}",
@@ -216,9 +216,9 @@ pub(super) async fn resume(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let enabled = |name| matches!(field(opts, name), Ok(R::Bool(true)));
     let update = enabled("update_grades");
     let sis = enabled("sis_import");
-    let shard = canvas_db::default_shard_id(env.pool).await?;
-    let global = shard * canvas_core::id::IDS_PER_SHARD + *id;
-    let auditable = sqlx::query_scalar("SELECT id FROM public.assignments WHERE id = ANY($1) AND (moderated_grading OR anonymous_grading)")
+    let shard = env.current_shard_id().await?;
+    let global = canvas_db::shards::global_id(shard, *id);
+    let auditable = sqlx::query_scalar("SELECT id FROM assignments WHERE id = ANY($1) AND (moderated_grading OR anonymous_grading)")
         .bind(&assignments).fetch_all(env.pool).await?;
     let (job, mut options) = ruby::submission_lifecycle_manager_recompute_course(
         *id,
@@ -265,8 +265,9 @@ pub(super) async fn resume(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         None
     };
     if sis {
-        let running:i64=sqlx::query_scalar("SELECT count(*) FROM public.delayed_jobs WHERE locked_at IS NOT NULL AND shard_id IS NOT DISTINCT FROM $1 AND tag = 'SubmissionLifecycleManager#recompute_for_sis_import'")
-            .bind(call.shard_id).fetch_one(env.pool).await?;
+        let login = env.login_pool();
+        let running:i64=sqlx::query_scalar("SELECT count(*) FROM delayed_jobs WHERE locked_at IS NOT NULL AND shard_id IS NOT DISTINCT FROM $1 AND tag = 'SubmissionLifecycleManager#recompute_for_sis_import'")
+            .bind(call.shard_id).fetch_one(&login).await?;
         if running >= 10 {
             options.run_at = Some(env.now() + chrono::TimeDelta::seconds(10));
             method = PerformableMethod::on_class("SubmissionLifecycleManager", &call.method)
@@ -292,7 +293,7 @@ impl Env<'_> {
         let Some((course, update, audit)) = sqlx::query_as::<_, (i64, bool, bool)>(
             "SELECT context_id, COALESCE(only_visible_to_overrides,FALSE),
                     COALESCE(moderated_grading OR anonymous_grading,FALSE)
-             FROM public.assignments WHERE id = $1 AND workflow_state <> 'deleted'",
+             FROM assignments WHERE id = $1 AND workflow_state <> 'deleted'",
         )
         .bind(assignment)
         .fetch_optional(self.pool)
@@ -300,8 +301,8 @@ impl Env<'_> {
         else {
             return Ok(());
         };
-        let shard = canvas_db::default_shard_id(self.pool).await?;
-        let global = |id| shard * canvas_core::id::IDS_PER_SHARD + id;
+        let shard = self.current_shard_id().await?;
+        let global = |id| canvas_db::shards::global_id(shard, id);
         let (job, mut options) = ruby::submission_lifecycle_manager_recompute_course(
             course,
             global(course),

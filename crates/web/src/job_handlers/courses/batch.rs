@@ -41,13 +41,13 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
     };
     let pool = env.pool;
     let account: i64 = sqlx::query_scalar(
-        "SELECT context_id FROM public.progresses WHERE id=$1 AND context_type='Account'",
+        "SELECT context_id FROM progresses WHERE id=$1 AND context_type='Account'",
     )
     .bind(pid)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| JobError::not_found("Progress"))?;
-    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM public.users WHERE id=$1)")
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM users WHERE id=$1)")
         .bind(user)
         .fetch_one(pool)
         .await?
@@ -124,9 +124,9 @@ async fn update_one(
 ) -> Result<(), JobError> {
     let pool = env.pool;
     let associated:bool=sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM public.courses c JOIN public.accounts a ON a.id = $1 WHERE c.id=$2 AND
+        "SELECT EXISTS(SELECT FROM courses c JOIN accounts a ON a.id = $1 WHERE c.id=$2 AND
             CASE WHEN a.root_account_id=0 THEN c.root_account_id=a.id ELSE EXISTS(
-                SELECT FROM public.course_account_associations ca WHERE ca.course_id=c.id
+                SELECT FROM course_account_associations ca WHERE ca.course_id=c.id
                 AND ca.account_id=a.id AND ca.course_section_id IS NULL) END)"
     ).bind(account).bind(id).fetch_one(pool).await?;
     let course = db::course_by_id(pool, id)

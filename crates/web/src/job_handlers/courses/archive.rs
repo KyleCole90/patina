@@ -304,7 +304,7 @@ async fn save(
         return Err(file_error(error));
     }
     if ct == "Course" {
-        sqlx::query("UPDATE attachments a SET need_notify=true FROM courses c,public.folders f
+        sqlx::query("UPDATE attachments a SET need_notify=true FROM courses c,folders f
            WHERE a.id=$1 AND c.id=a.context_id AND f.id=a.folder_id AND c.workflow_state='available' AND f.workflow_state='visible'")
            .bind(row.id).execute(env.pool).await?;
     }

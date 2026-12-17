@@ -69,7 +69,7 @@ async fn provision_ai_experiences(env: &Env<'_>, call: &Call) -> Result<(), JobE
         return Err(JobError::new("Expected an account"));
     };
     let root = sqlx::query_scalar::<_, i64>(
-        "SELECT COALESCE(NULLIF(root_account_id, 0), id) FROM public.accounts WHERE id = $1",
+        "SELECT COALESCE(NULLIF(root_account_id, 0), id) FROM accounts WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(env.pool)
@@ -103,13 +103,13 @@ async fn course_progress_live_event(env: &Env<'_>, call: &Call) -> Result<(), Jo
         sqlx::query_as(
             "SELECT c.id, c.account_id, c.name, c.root_account_id, c.sis_source_id,
                     u.id, u.name,
-                    (SELECT cc.path FROM public.communication_channels cc
+                    (SELECT cc.path FROM communication_channels cc
                      WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'deleted'
                      ORDER BY cc.position ASC NULLS LAST, cc.id ASC LIMIT 1)
-             FROM public.context_module_progressions p
-             JOIN public.context_modules cm ON cm.id = p.context_module_id
-             JOIN public.courses c ON c.id = cm.context_id AND cm.context_type = 'Course'
-             JOIN public.users u ON u.id = p.user_id
+             FROM context_module_progressions p
+             JOIN context_modules cm ON cm.id = p.context_module_id
+             JOIN courses c ON c.id = cm.context_id AND cm.context_type = 'Course'
+             JOIN users u ON u.id = p.user_id
              WHERE p.id = $1",
         )
         .bind(prog_id)
@@ -206,11 +206,11 @@ async fn emit_live_event(
         _ => Creds::from_env().ok_or_else(|| JobError::new("Missing Kinesis credentials"))?,
     };
     let (uuid, guid): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT uuid, lti_guid FROM public.accounts WHERE id = $1")
+        sqlx::query_as("SELECT uuid, lti_guid FROM accounts WHERE id = $1")
             .bind(root_account_id)
             .fetch_one(env.pool)
             .await?;
-    let base = canvas_db::default_shard_id(env.pool).await? * canvas_core::id::IDS_PER_SHARD;
+    let base = env.current_shard_id().await? * canvas_core::id::IDS_PER_SHARD;
     let now = env.now().and_utc();
     let data = json!({
         "attributes": {

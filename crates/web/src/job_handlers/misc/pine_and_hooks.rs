@@ -35,8 +35,8 @@ async fn course_has_root_account(env: &Env<'_>, course_id: i64) -> Result<bool, 
     sqlx::query_scalar(
         "SELECT EXISTS(
              SELECT 1
-             FROM public.courses c
-             JOIN public.accounts a ON a.id = c.root_account_id
+             FROM courses c
+             JOIN accounts a ON a.id = c.root_account_id
              WHERE c.id = $1
          )",
     )
@@ -57,8 +57,8 @@ async fn context_has_root_account(
         "Course" => {
             let row: Option<(Option<i64>,)> = sqlx::query_as(
                 "SELECT a.id
-                 FROM public.courses c
-                 LEFT JOIN public.accounts a ON a.id = c.root_account_id
+                 FROM courses c
+                 LEFT JOIN accounts a ON a.id = c.root_account_id
                  WHERE c.id = $1",
             )
             .bind(cid)
@@ -72,7 +72,7 @@ async fn context_has_root_account(
         }
         "Account" => {
             let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.accounts WHERE id = $1)")
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1)")
                     .bind(cid)
                     .fetch_one(env.pool)
                     .await?;
@@ -85,8 +85,8 @@ async fn context_has_root_account(
         "Group" => {
             let row: Option<(Option<i64>,)> = sqlx::query_as(
                 "SELECT a.id
-                 FROM public.groups g
-                 LEFT JOIN public.accounts a ON a.id = g.root_account_id
+                 FROM groups g
+                 LEFT JOIN accounts a ON a.id = g.root_account_id
                  WHERE g.id = $1",
             )
             .bind(cid)
@@ -110,7 +110,7 @@ async fn context_has_root_account(
 async fn attachment_ingest_to_pine(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let id = receiver_id(call, "Attachment")?;
     let row: Option<(Option<String>, Option<i64>)> =
-        sqlx::query_as("SELECT context_type, context_id FROM public.attachments WHERE id = $1")
+        sqlx::query_as("SELECT context_type, context_id FROM attachments WHERE id = $1")
             .bind(id)
             .fetch_optional(env.pool)
             .await?;
@@ -137,7 +137,7 @@ async fn attachment_ingest_to_pine(env: &Env<'_>, call: &Call) -> Result<(), Job
 async fn attachment_delete_from_pine_job(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let id = receiver_id(call, "Attachment")?;
     let row: Option<(Option<String>, Option<i64>)> =
-        sqlx::query_as("SELECT context_type, context_id FROM public.attachments WHERE id = $1")
+        sqlx::query_as("SELECT context_type, context_id FROM attachments WHERE id = $1")
             .bind(id)
             .fetch_optional(env.pool)
             .await?;
@@ -160,7 +160,7 @@ async fn wiki_page_ingest_to_pine(env: &Env<'_>, call: &Call) -> Result<(), JobE
     let row: Option<(Option<String>, Option<String>, Option<String>, Option<i64>)> =
         sqlx::query_as(
             "SELECT workflow_state, body, context_type, context_id
-             FROM public.wiki_pages
+             FROM wiki_pages
              WHERE id = $1",
         )
         .bind(id)
@@ -195,7 +195,7 @@ async fn wiki_page_ingest_to_pine(env: &Env<'_>, call: &Call) -> Result<(), JobE
 async fn wiki_page_delete_from_pine_job(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let id = receiver_id(call, "WikiPage")?;
     let row: Option<(Option<String>, Option<i64>)> =
-        sqlx::query_as("SELECT context_type, context_id FROM public.wiki_pages WHERE id = $1")
+        sqlx::query_as("SELECT context_type, context_id FROM wiki_pages WHERE id = $1")
             .bind(id)
             .fetch_optional(env.pool)
             .await?;
@@ -219,7 +219,7 @@ async fn wiki_page_delete_from_pine_job(env: &Env<'_>, call: &Call) -> Result<()
 async fn account_all_courses(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let id = receiver_id(call, "Account")?;
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.accounts WHERE id = $1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1)")
             .bind(id)
             .fetch_one(env.pool)
             .await?;

@@ -42,7 +42,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     {
         return Err(JobError::not_found("GradingStandard"));
     }
-    let shard = canvas_db::default_shard_id(env.pool).await?;
+    let shard = env.current_shard_id().await?;
     let server = canvas_db::lti_ags::default_database_server_id(env.pool)
         .await?
         .unwrap_or_else(|| {

@@ -188,7 +188,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         priority: 25,
         max_attempts: 15,
         run_at: Some(now),
-        shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+        shard_id: ruby::shard_id_from_default(env.current_shard_id().await?),
         ..Default::default()
     };
     ruby::enqueue(

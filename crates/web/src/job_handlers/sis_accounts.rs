@@ -355,7 +355,7 @@ mod tests {
                 "pseudonyms" => "to_jsonb(t) - 'perishable_token'",
                 _ => "t",
             };
-            let query = format!("SELECT COALESCE(jsonb_agg({fields} ORDER BY {key}),'[]')::text FROM public.{table} t");
+            let query = format!("SELECT COALESCE(jsonb_agg({fields} ORDER BY {key}),'[]')::text FROM {table} t");
             let actual: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
             assert_eq!(actual, expected, "{table}");
         }
@@ -478,7 +478,7 @@ mod tests {
             } else {
                 "id"
             };
-            let query = format!("SELECT COALESCE(jsonb_agg(t ORDER BY {key}),'[]') FROM public.{table} t");
+            let query = format!("SELECT COALESCE(jsonb_agg(t ORDER BY {key}),'[]') FROM {table} t");
             let mut actual: serde_json::Value = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
             let expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
             if matches!(table.as_str(), "accounts" | "courses" | "enrollment_terms") {

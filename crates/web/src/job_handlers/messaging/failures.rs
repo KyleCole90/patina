@@ -220,7 +220,7 @@ async fn failure(env: &Env<'_>, summary: &Value) -> Result<(), JobError> {
         return Ok(());
     };
     if id >= 10_000_000_000_000 {
-        let shard = canvas_db::default_shard_id(env.pool).await?;
+        let shard = env.current_shard_id().await?;
         if id / 10_000_000_000_000 != shard {
             return Err(JobError::new(
                 "notification failure belongs to another shard",

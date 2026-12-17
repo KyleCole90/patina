@@ -20,7 +20,7 @@ pub(super) async fn run(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         return reconcile(env, call, *id).await;
     }
     let Some(shard) = call.shard_id else { return Ok(()) };
-    if shard == canvas_db::default_shard_id(env.pool).await? {
+    if shard == canvas_db::default_shard_id(&env.login_pool()).await? {
         return Ok(());
     }
     let roots: Vec<i64> = sqlx::query_scalar(

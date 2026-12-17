@@ -7,7 +7,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         (R::ActiveRecord { id, .. }, "call_outcome_alignment_service_clone", []) => {
             let (root,source,course,original):(i64,i64,i64,i64)=sqlx::query_as(
                 "SELECT a.root_account_id,a.duplicate_of_id,a.context_id,orig.context_id
-                   FROM public.assignments a JOIN public.assignments orig ON orig.id=a.duplicate_of_id
+                   FROM assignments a JOIN assignments orig ON orig.id=a.duplicate_of_id
                   WHERE a.id=$1").bind(id).fetch_optional(env.pool).await?.ok_or_else(||JobError::not_found("Assignment"))?;
             let account = canvas_db::accounts::find(env.pool, root)
                 .await?

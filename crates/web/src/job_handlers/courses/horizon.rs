@@ -224,7 +224,7 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
         canvas_web_courses::routes::courses::activate_horizon(
             env.pool,
             &course,
-            canvas_db::default_shard_id(env.pool).await?,
+            env.current_shard_id().await?,
             ingest,
             env.now(),
         )

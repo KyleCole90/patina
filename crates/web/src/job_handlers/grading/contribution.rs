@@ -81,7 +81,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             return Err(invalid());
         }
         if let Some(sub) = &sub {
-            let version:(i64,String,Option<i64>)=sqlx::query_as("SELECT v.id,COALESCE(v.message,''),e.attachment_id FROM public.discussion_entry_versions v JOIN public.discussion_entries e ON e.id=v.discussion_entry_id WHERE v.id=$1")
+            let version:(i64,String,Option<i64>)=sqlx::query_as("SELECT v.id,COALESCE(v.message,''),e.attachment_id FROM discussion_entry_versions v JOIN discussion_entries e ON e.id=v.discussion_entry_id WHERE v.id=$1")
  .bind(id).fetch_optional(env.pool).await?.ok_or_else(||JobError::not_found(class))?;
             let assets = resubmit::entry_assets(&n, sub.id, [version])
                 .await

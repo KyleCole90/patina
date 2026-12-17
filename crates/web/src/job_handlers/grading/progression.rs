@@ -18,7 +18,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     };
     let pool = env.pool;
     let prog: modules::ProgressionRow =
-        sqlx::query_as("SELECT * FROM public.context_module_progressions WHERE id=$1")
+        sqlx::query_as("SELECT * FROM context_module_progressions WHERE id=$1")
             .bind(id)
             .fetch_optional(pool)
             .await?

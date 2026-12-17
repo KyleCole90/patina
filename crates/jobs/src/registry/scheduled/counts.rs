@@ -14,7 +14,7 @@ pub(super) async fn run(env: &Env<'_>) -> Result<(), JobError> {
     )
     .fetch_all(env.pool)
     .await?;
-    let base = canvas_db::default_shard_id(env.pool).await? * canvas_core::id::IDS_PER_SHARD;
+    let base = env.current_shard_id().await? * canvas_core::id::IDS_PER_SHARD;
     for (id, name, status) in roots {
         let (courses, teachers, students, users): (i64, i64, i64, i64) = sqlx::query_as(
             "WITH available AS (SELECT id FROM courses WHERE root_account_id=$1 AND workflow_state='available'

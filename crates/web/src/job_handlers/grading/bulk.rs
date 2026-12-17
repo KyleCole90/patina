@@ -69,7 +69,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let now = env.now();
     let mut scope = grading_scope(super::super::app(), env, *course, *teacher, true).await?;
     if let Some(sid) = section {
-        scope.visible=sqlx::query_scalar("SELECT DISTINCT user_id FROM public.enrollments WHERE course_id=$1 AND course_section_id=$2 AND user_id=ANY($3) AND workflow_state NOT IN ('deleted','rejected') AND type IN ('StudentEnrollment','StudentViewEnrollment')")
+        scope.visible=sqlx::query_scalar("SELECT DISTINCT user_id FROM enrollments WHERE course_id=$1 AND course_section_id=$2 AND user_id=ANY($3) AND workflow_state NOT IN ('deleted','rejected') AND type IN ('StudentEnrollment','StudentViewEnrollment')")
           .bind(course).bind(sid).bind(&scope.visible).fetch_all(pool).await?;
     }
     let mut affected = std::collections::BTreeSet::new();
@@ -133,7 +133,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                     };
                     let ids = save(env, &scope, aid, uid, &opts, false).await?;
                     let users: Vec<i64> = sqlx::query_scalar(
-                        "SELECT user_id FROM public.submissions WHERE id=ANY($1)",
+                        "SELECT user_id FROM submissions WHERE id=ANY($1)",
                     )
                     .bind(ids)
                     .fetch_all(pool)
@@ -534,7 +534,7 @@ pub(super) async fn comment(
             let author = users.iter().find(|u| u.id == teacher);
             let user = users.iter().find(|u| u.id == student);
             let title: Option<String> =
-                sqlx::query_scalar("SELECT title FROM public.assignments WHERE id=$1")
+                sqlx::query_scalar("SELECT title FROM assignments WHERE id=$1")
                     .bind(a.id)
                     .fetch_one(pool)
                     .await?;

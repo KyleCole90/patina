@@ -30,8 +30,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         },
     };
     let Some((course,root,title,name))=sqlx::query_as::<_,(i64,i64,String,String)>(
-        "SELECT c.id,c.root_account_id,COALESCE(a.title,''),COALESCE(c.name,'') FROM public.assignments a
-            JOIN public.courses c ON c.id=a.context_id AND a.context_type='Course'
+        "SELECT c.id,c.root_account_id,COALESCE(a.title,''),COALESCE(c.name,'') FROM assignments a
+            JOIN courses c ON c.id=a.context_id AND a.context_type='Course'
             WHERE a.id=$1 AND a.due_at IS NOT NULL AND a.workflow_state<>'deleted'")
         .bind(assignment).fetch_optional(pool).await? else{return Ok(())};
     let users = if let Some(ov) = ov {
@@ -49,9 +49,9 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         None
     };
     let students: Vec<(i64, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
-        "SELECT s.user_id,s.cached_due_date FROM public.submissions s WHERE s.assignment_id=$1
+        "SELECT s.user_id,s.cached_due_date FROM submissions s WHERE s.assignment_id=$1
         AND s.workflow_state='unsubmitted' AND ($2::bigint[] IS NULL OR s.user_id=ANY($2))
-        AND NOT EXISTS(SELECT 1 FROM public.asset_user_accesses x WHERE x.user_id=s.user_id
+        AND NOT EXISTS(SELECT 1 FROM asset_user_accesses x WHERE x.user_id=s.user_id
             AND x.asset_code=$3 AND x.last_access>=$4) ORDER BY s.id",
     )
     .bind(assignment)

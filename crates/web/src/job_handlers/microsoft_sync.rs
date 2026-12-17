@@ -325,7 +325,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(
         .fetch_optional(env.pool)
         .await?
         .ok_or_else(|| JobError::not_found("MicrosoftSync::Group"))?;
-    let shard = call.shard_id.unwrap_or(canvas_db::default_shard_id(env.pool).await?);
+    let shard = call.shard_id.unwrap_or(env.current_shard_id().await?);
     let global = shard * canvas_core::id::IDS_PER_SHARD + id;
     let job = Job {
         env,

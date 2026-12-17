@@ -40,8 +40,8 @@ pub(super) async fn grades(env: &Env<'_>, user: i64) -> Result<(), JobError> {
             .bind(user.to_string())
             .fetch_one(env.pool)
             .await?;
-        let shard = canvas_db::default_shard_id(env.pool).await?;
-        let global = shard * canvas_core::id::IDS_PER_SHARD + course;
+        let shard = env.current_shard_id().await?;
+        let global = canvas_db::shards::global_id(shard, course);
         let (mut job, mut opts) = ruby::submission_lifecycle_manager_recompute_course(
             course,
             global,
@@ -67,10 +67,11 @@ pub(super) async fn grades(env: &Env<'_>, user: i64) -> Result<(), JobError> {
         opts.singleton = Some(format!(
             "cached_due_date:calculator:Course:{global}:Users:{digest}:UpdateGrades:1"
         ));
-        let mut conn = env.pool.acquire().await?;
-        ruby::enqueue(&mut conn, &job, &opts, env.now())
+        let mut tx = env.job_tx().await?;
+        ruby::enqueue(&mut tx, &job, &opts, env.now())
             .await
             .map_err(|e| JobError::new(format!("{e:?}")))?;
+        tx.commit().await?;
     }
     Ok(())
 }

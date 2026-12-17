@@ -291,20 +291,20 @@ impl Options {
              WHERE accessibility_course_statistics.workflow_state NOT IN ('queued','in_progress') RETURNING id")
             .bind(course).bind(self.root).bind(now).fetch_optional(&mut *tx).await?;
         if let Some(id) = stat {
+            let login = env.login_pool();
             let delay = canvas_db::settings::get(
-                env.pool,
+                &login,
                 "accessibility_course_statistics_calculation_delay",
             )
             .await?
             .and_then(|v| v.parse().ok())
             .unwrap_or(300);
-            let shard = canvas_db::default_shard_id(env.pool).await?;
-            let global = shard * 10_000_000_000_000;
+            let shard = env.current_shard_id().await?;
             let tag = "accessibility_course_statistics";
             let opts = ruby::RubyOptions {
                 run_at: Some(now + chrono::TimeDelta::seconds(delay)),
-                strand: Strand::N(tag.into(), Some((global + self.account).to_string())),
-                singleton: Some(format!("{tag}_{}", global + course)),
+                strand: Strand::N(tag.into(), Some(canvas_db::shards::global_id(shard, self.account).to_string())),
+                singleton: Some(format!("{tag}_{}", canvas_db::shards::global_id(shard, course))),
                 shard_id: ruby::shard_id_from_default(shard),
                 ..Default::default()
             };
@@ -313,14 +313,16 @@ impl Options {
                 "perform_calculation",
             )
             .arg(R::Int(id));
+            let mut jtx = env.job_tx().await?;
             ruby::enqueue(
-                &mut tx,
+                &mut jtx,
                 &ruby::RubyJob::PerformableMethod(method),
                 &opts,
                 now,
             )
             .await
             .map_err(|e| JobError::new(format!("{e:?}")))?;
+            jtx.commit().await?;
         }
         tx.commit().await?;
         Ok(())
@@ -514,7 +516,7 @@ async fn queue_user_courses(env: &Env<'_>, pid: i64, user: i64, root: i64) -> Re
     let courses:Vec<(i64,i64)>=sqlx::query_as("SELECT id, account_id FROM courses c WHERE workflow_state NOT IN ('deleted','completed')
         AND EXISTS(SELECT 1 FROM enrollments WHERE course_id=c.id AND user_id=$1 AND workflow_state='active'
                    AND type IN ('TeacherEnrollment','DesignerEnrollment')) ORDER BY id").bind(user).fetch_all(env.pool).await?;
-    let shard = canvas_db::default_shard_id(env.pool).await?;
+    let shard = env.current_shard_id().await?;
     for (id, account) in courses {
         if !all {
             let Some(a) = Target::load(&flags, ContextRef::Account(account)).await? else {

@@ -588,7 +588,7 @@ async fn import_matches_rails_rows_and_files() {
     }
     for (table, expected) in tables {
         assert!(table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
-        let query = format!("SELECT COALESCE(jsonb_agg(t ORDER BY to_jsonb(t)),'[]') FROM public.{table} t");
+        let query = format!("SELECT COALESCE(jsonb_agg(t ORDER BY to_jsonb(t)),'[]') FROM {table} t");
         let mut rows: Value = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
         let expected: Value = serde_json::from_str(&expected).unwrap();
         let actual = rows.as_array_mut().unwrap();
@@ -750,7 +750,7 @@ async fn two_server_sis_import_matches_rails() {
             for (table, expected) in tables {
                 assert!(table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
                 let query =
-                    format!("SELECT COALESCE(jsonb_agg(t ORDER BY to_jsonb(t)),'[]') FROM public.{table} t");
+                    format!("SELECT COALESCE(jsonb_agg(t ORDER BY to_jsonb(t)),'[]') FROM {table} t");
                 let mut rows: Value = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
                 let expected: Value = serde_json::from_str(&expected).unwrap();
                 let actual = rows.as_array_mut().unwrap();

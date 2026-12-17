@@ -40,7 +40,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             e.workflow_state.as_deref() == Some("deleted"),
         )
     } else {
-        let users:Vec<i64>=sqlx::query_scalar("SELECT DISTINCT user_id FROM (SELECT user_id FROM public.discussion_entries WHERE discussion_topic_id=$1 UNION ALL SELECT user_id FROM public.discussion_topics WHERE id=$1) posters WHERE user_id IS NOT NULL ORDER BY user_id")
+        let users:Vec<i64>=sqlx::query_scalar("SELECT DISTINCT user_id FROM (SELECT user_id FROM discussion_entries WHERE discussion_topic_id=$1 UNION ALL SELECT user_id FROM discussion_topics WHERE id=$1) posters WHERE user_id IS NOT NULL ORDER BY user_id")
  .bind(id).fetch_all(pool).await?;
         (*id, users, false)
     };
@@ -60,7 +60,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         "Course" => topic.context_id,
         "Group" => {
             let course: Option<i64> = sqlx::query_scalar(
-                "SELECT context_id FROM public.groups WHERE context_type='Course' AND id=$1",
+                "SELECT context_id FROM groups WHERE context_type='Course' AND id=$1",
             )
             .bind(topic.context_id)
             .fetch_optional(pool)

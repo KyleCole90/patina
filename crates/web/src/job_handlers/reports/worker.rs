@@ -105,7 +105,7 @@ pub(in crate::job_handlers) async fn perform(env: &Env<'_>, call: &Call) -> Resu
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    let shard = call.shard_id.unwrap_or(canvas_db::default_shard_id(env.pool).await?);
+    let shard = call.shard_id.unwrap_or(env.current_shard_id().await?);
     if let Err(e) = super::generate(env.pool, account, user, kind, env.flags, shard, now, Some(id), None).await {
         tracing::error!(report=id, error=%e, "Account report generation failed");
         fail(env, id, call.shard_id).await?;

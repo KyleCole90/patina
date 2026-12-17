@@ -629,7 +629,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 _ => Err(invalid()),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let root = sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id=$1")
+        let root = sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id=$1")
             .bind(assessment.context_id)
             .fetch_one(env.pool)
             .await?;
@@ -712,7 +712,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     }
     if call.method == "do_auto_peer_review" {
         let (course, root): (i64, i64) = sqlx::query_as(
-            "SELECT context_id, root_account_id FROM public.assignments WHERE id = $1",
+            "SELECT context_id, root_account_id FROM assignments WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -735,7 +735,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         let remove = call.method == "destroy_related_submissions";
         let (course, assignment): (i64,Option<i64>) = sqlx::query_as(
             "SELECT context_id, CASE WHEN $2 THEN COALESCE(last_assignment_id,assignment_id) ELSE assignment_id END
-             FROM public.quizzes WHERE id = $1"
+             FROM quizzes WHERE id = $1"
         ).bind(id).bind(remove).fetch_optional(pool).await?.ok_or_else(|| JobError::not_found(class))?;
         let Some(assignment) = assignment else {
             return Ok(());
@@ -806,7 +806,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let root: i64 =
-                sqlx::query_scalar("SELECT root_account_id FROM public.assignments WHERE id = $1")
+                sqlx::query_scalar("SELECT root_account_id FROM assignments WHERE id = $1")
                     .bind(id)
                     .fetch_optional(pool)
                     .await?
@@ -837,7 +837,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             let (assignment, user, score, submitted): (i64, i64, Option<f64>, bool) = sqlx::query_as(
                 "SELECT assignment_id, user_id, score::float8,
                         submission_type IS NOT NULL AND COALESCE(submitted_at, updated_at) IS NOT NULL
-                 FROM public.submissions WHERE id = $1",
+                 FROM submissions WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(pool)
@@ -851,7 +851,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 return Ok(());
             };
             if !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM public.users WHERE id = $1)",
+                "SELECT EXISTS(SELECT FROM users WHERE id = $1)",
             )
             .bind(user)
             .fetch_one(pool)
@@ -923,7 +923,7 @@ pub(super) async fn on_permanent_failure(
 // each set of prerequisites independently, guarding against cycles.
 async fn relock_quiz(env: &Env<'_>, quiz_id: i64, clock: &Clock) -> Result<(), JobError> {
     let (course_id, assignment): (i64, Option<i64>) =
-        sqlx::query_as("SELECT context_id, assignment_id FROM public.quizzes WHERE id = $1")
+        sqlx::query_as("SELECT context_id, assignment_id FROM quizzes WHERE id = $1")
             .bind(quiz_id)
             .fetch_optional(env.pool)
             .await?
@@ -940,8 +940,8 @@ async fn relock_quiz(env: &Env<'_>, quiz_id: i64, clock: &Clock) -> Result<(), J
     for (kind, id) in [("Quizzes::Quiz", Some(quiz_id)), ("Assignment", assignment)] {
         let Some(id) = id else { continue };
         let stack = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM public.context_modules WHERE id IN (
-                 SELECT context_module_id FROM public.content_tags
+            "SELECT id FROM context_modules WHERE id IN (
+                 SELECT context_module_id FROM content_tags
                  WHERE content_type = $1 AND content_id = $2 AND workflow_state <> 'deleted'
              )",
         )
@@ -1021,13 +1021,13 @@ async fn visibility(
         _ => return Err(invalid()),
     };
     let (course, root): (i64, i64) =
-        sqlx::query_as("SELECT context_id, root_account_id FROM public.assignments WHERE id = $1")
+        sqlx::query_as("SELECT context_id, root_account_id FROM assignments WHERE id = $1")
             .bind(assignment)
             .fetch_optional(pool)
             .await?
             .ok_or_else(|| JobError::not_found("Assignment"))?;
     let rows: Vec<(i64,i64)> = sqlx::query_as(
-        "SELECT id, user_id FROM public.submissions
+        "SELECT id, user_id FROM submissions
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' AND ($2::bigint[] IS NULL OR id = ANY($2))"
     ).bind(assignment).bind(selected).fetch_all(pool).await?;
     if rows.is_empty() {
@@ -1136,9 +1136,9 @@ async fn grade_outstanding(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         (R::Class(_), [R::ActiveRecord { class, id }]) if class == "Course" => {
             sqlx::query_as::<_, (i64, Vec<i64>)>(
                 "SELECT q.id,array_agg(s.id ORDER BY s.id)
-                 FROM public.quiz_submissions s JOIN public.quizzes q ON q.id=s.quiz_id
+                 FROM quiz_submissions s JOIN quizzes q ON q.id=s.quiz_id
                  WHERE q.context_id=$1 AND s.user_id IN (
-                   SELECT user_id FROM public.enrollments WHERE course_id=$1
+                   SELECT user_id FROM enrollments WHERE course_id=$1
                     AND workflow_state IN ('active','inactive')
                     AND type IN ('StudentEnrollment','StudentViewEnrollment'))
                    AND ((s.workflow_state='untaken' AND s.end_at<$2)
@@ -1223,7 +1223,7 @@ async fn update_associated_rubrics(env: &Env<'_>, call: &Call) -> Result<(), Job
         root
     } else {
         let (kind,context,root):(String,i64,i64) = sqlx::query_as(
-            "SELECT context_type, context_id, root_account_id FROM public.outcome_proficiencies WHERE id=$1",
+            "SELECT context_type, context_id, root_account_id FROM outcome_proficiencies WHERE id=$1",
         ).bind(id).fetch_optional(env.pool).await?.ok_or_else(||JobError::not_found(class))?;
         scope = Some((kind, context));
         Some(root)

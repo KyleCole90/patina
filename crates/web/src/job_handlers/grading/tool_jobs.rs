@@ -22,7 +22,7 @@ async fn schedule(
             "ContextExternalTool#migrate_content_to_1_3".into(),
             Some(legacy.to_string()),
         ),
-        shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+        shard_id: ruby::shard_id_from_default(env.current_shard_id().await?),
         ..Default::default()
     };
     let mut conn = env.pool.acquire().await?;
