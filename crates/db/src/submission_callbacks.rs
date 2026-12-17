@@ -563,3 +563,60 @@ mod tests {
         );
     }
 }
+
+/// The extracted documents for one attempt are saved together. The body and
+/// attachment rows use separate partial unique indexes.
+pub async fn save_extracted_text(
+    pool: &PgPool,
+    id: i64,
+    root_account_id: Option<i64>,
+    submission_type: Option<&str>,
+    attempt: i32,
+    docs: Vec<(Option<i64>, bool, String)>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    for (file, images, text) in docs {
+        let index = if file.is_some() {
+            "(submission_id,attachment_id,attempt) WHERE attachment_id IS NOT NULL"
+        } else {
+            "(submission_id,attempt) WHERE attachment_id IS NULL"
+        };
+        let sql=format!("INSERT INTO submission_texts (submission_id,attachment_id,root_account_id,text,contains_images,attempt,updated_at,created_at,submission_type)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT {index}
+            DO UPDATE SET text=excluded.text,contains_images=excluded.contains_images,updated_at=excluded.updated_at,
+                created_at=excluded.created_at,submission_type=excluded.submission_type,root_account_id=excluded.root_account_id");
+        sqlx::query(&sql)
+            .bind(scope.stored(id)?)
+            .bind(scope.stored_opt(file)?)
+            .bind(scope.stored_opt(root_account_id)?)
+            .bind(text)
+            .bind(images)
+            .bind(attempt)
+            .bind(now)
+            .bind(submission_type)
+            .execute(&mut *scope.tx)
+            .await?;
+    }
+    scope.tx.commit().await
+}
+
+pub async fn extracted_text(pool: &PgPool, id: i64, attempt: i32) -> Result<(String, bool), sqlx::Error> {
+    let rows = sqlx::query_as::<_, (Option<String>, Option<bool>)>(
+        "SELECT text, contains_images FROM public.submission_texts WHERE submission_id=$1 AND attempt=$2 ORDER BY id",
+    )
+    .bind(id)
+    .bind(attempt)
+    .fetch_all(pool)
+    .await?;
+    let mut text = String::new();
+    let mut images = false;
+    for (part, has_images) in rows {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(part.as_deref().unwrap_or_default());
+        images |= has_images.unwrap_or(false);
+    }
+    Ok((text, images))
+}

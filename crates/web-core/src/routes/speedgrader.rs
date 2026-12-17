@@ -6,6 +6,7 @@ pub mod json;
 pub mod page;
 pub mod rubric_assessments;
 pub mod rubric_assessments_extra;
+pub mod submission_text;
 pub use rubric_assessments::{calculate_outcome_percent, parse_outcome_scoring, proficiency_scoring, write_result_version};
 pub use rubric_assessments_extra::enqueue_student_outcome_rollup;
 
