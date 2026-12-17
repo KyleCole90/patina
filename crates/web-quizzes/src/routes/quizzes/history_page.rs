@@ -199,7 +199,7 @@ fn render_correct_answer_protection(
 
 fn submission_duration_seconds(sub: &QuizSubmissionRow) -> i64 {
     match (sub.started_at, sub.finished_at) {
-        (Some(s), Some(f)) => (f - s).num_seconds().max(0),
+        (Some(s), Some(f)) => f.seconds_since(s.into()).max(0),
         _ => 0,
     }
 }
@@ -208,7 +208,7 @@ fn right_side_duration_seconds(sub: &QuizSubmissionRow) -> i64 {
     let Some(s) = sub.started_at else {
         return 0;
     };
-    let end = sub.finished_at.map(Into::into).or(sub.end_at).unwrap_or_else(|| s.into());
+    let end = sub.finished_at.or(sub.end_at).unwrap_or_else(|| s.into());
     end.seconds_since(s.into()).max(0)
 }
 
@@ -882,7 +882,7 @@ pub(super) async fn render_quiz_submission_results_html(
         out.push_str("</div>");
     }
     if let Some(fin) = sub.finished_at {
-        let _ = write!(out, "<div>Submitted {}</div>", datetime_string_local(fin, now));
+        let _ = write!(out, "<div>Submitted {}</div>", super::show_page::format_quiz_date(fin, now, datetime_string_local));
     }
     let _ = write!(
         out,

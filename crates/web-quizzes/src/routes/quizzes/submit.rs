@@ -506,11 +506,11 @@ async fn complete(
     let kept = kept_score(pool, quiz, &qs, grade.score).await?;
     // `finished_at ||= opts[:finished_at] || Time.zone.now` (grade_by_ids passes
     // `finished_at_fallback`: `[end_at, now].min`)
-    let finished_at = match mode {
+    let finished_at: crate::time_parse::WideTime = match mode {
         Completion::Outstanding { .. } => {
-            qs.finished_at.unwrap_or_else(|| qs.end_at.and_then(|e| e.min(now.into()).naive()).unwrap_or(now))
+            qs.finished_at.unwrap_or_else(|| qs.end_at.map_or_else(|| now.into(), |e| e.min(now.into())))
         }
-        _ => qs.finished_at.unwrap_or(now),
+        _ => qs.finished_at.unwrap_or_else(|| now.into()),
     };
     // `[end_at, now].min` keeps `end_at` on a tie
     let finished_is_end_at = matches!(mode, Completion::Outstanding { .. })
@@ -558,7 +558,7 @@ async fn complete(
     // The quiz submission's UPDATE lands before the assignment submission's
     // save (`grade_submission!` is an `after_update`), which reads its state.
     let outcomes = super::outcomes::Outcomes::plan(ctx, course, quiz, &qs, &quiz_data_yaml,
-        &sub_yaml, attempt, Some(finished_at), grade.workflow_state, None, kept).await?;
+        &sub_yaml, attempt, finished_at.naive(), grade.workflow_state, None, kept).await?;
     let regrade = super::regrade::Run::plan(pool, quiz, &qs, super::regrade::Attempt {
         answers: sub_yaml.clone(), questions: quiz_data_yaml.clone(), score: grade.score,
     }, origin).await?;
@@ -680,7 +680,7 @@ pub(super) async fn save_linked_grade(
         quiz_submission_id: row.id,
         qs_score: row.score,
         kept_score: row.kept_score,
-        finished_at: row.finished_at,
+        finished_at: row.finished_at.and_then(|t| t.naive()),
         pending_review: row.workflow_state == "pending_review",
         attempt: row.attempt.unwrap_or(0),
         post_manually,
@@ -934,7 +934,11 @@ fn version_yaml(
             time.year = end.year as i32;
             Yaml::Time(time)
         })),
-        (s("finished_at"), t(row.finished_at)),
+        (s("finished_at"), opt(row.finished_at, |fin| {
+            let mut time = canvas_jobs::ruby::naive_utc_to_yaml_time(fin.representative);
+            time.year = fin.year as i32;
+            Yaml::Time(time)
+        })),
         (s("attempt"), i32_(row.attempt)),
         (s("workflow_state"), Yaml::Str(row.workflow_state.clone())),
         (s("created_at"), yaml_time(row.created_at)),

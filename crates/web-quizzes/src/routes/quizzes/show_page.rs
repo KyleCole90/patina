@@ -113,7 +113,7 @@ fn admin_overridden_dates(
     // `select_override`: adhoc first, then any nil value, then min/max.
     fn pick<'a>(
         cands: Vec<&'a QuizOverrideRow>,
-        get: fn(&QuizOverrideRow) -> Option<NaiveDateTime>,
+        get: fn(&QuizOverrideRow) -> Option<WideTime>,
         max: bool,
         adhoc_first: bool,
     ) -> Option<&'a QuizOverrideRow> {
@@ -144,20 +144,20 @@ fn admin_overridden_dates(
         true,
         true,
     ))
-        .map_or(quiz.due_at, |o| o.due_at.map(Into::into));
+        .map_or(quiz.due_at, |o| o.due_at);
     let unlock = chosen(pick(
         ovs.iter()
             .copied()
             .filter(|o| o.unlock_at_overridden)
-            .filter(|o| o.set_type == "ADHOC" || !(o.lock_at_overridden && o.lock_at.is_some_and(|l| l <= now)))
+            .filter(|o| o.set_type == "ADHOC" || !(o.lock_at_overridden && o.lock_at.is_some_and(|l| l <= now.into())))
             .collect(),
         |o| o.unlock_at,
         false,
         true,
     ))
-    .map_or(quiz.unlock_at, |o| o.unlock_at.map(Into::into));
+    .map_or(quiz.unlock_at, |o| o.unlock_at);
     let lock = chosen(pick(ovs.iter().copied().filter(|o| o.lock_at_overridden).collect(), |o| o.lock_at, true, false))
-        .map_or(quiz.lock_at, |o| o.lock_at.map(Into::into));
+        .map_or(quiz.lock_at, |o| o.lock_at);
     (due, unlock, lock)
 }
 
@@ -2386,7 +2386,13 @@ fn render_teacher_details(out: &mut String, a: &ShowContentArgs<'_>) {
 }
 
 pub(super) fn format_quiz_date(date: WideTime, now: NaiveDateTime, render: fn(NaiveDateTime, NaiveDateTime) -> String) -> String {
-    let text = render(date.representative, now);
+    // DatePresenter renders Time#to_date, which is Julian before 1582-10-15:
+    // shift the clock so the Gregorian label reads as the Julian date.
+    let (civil, ruby) = (date.civil_date(), date.ruby_date());
+    let julian_shift = chrono::NaiveDate::from_ymd_opt(civil.year(), civil.month(), civil.day())
+        .zip(chrono::NaiveDate::from_ymd_opt(ruby.year(), ruby.month(), ruby.day()))
+        .map_or(chrono::TimeDelta::zero(), |(c, r)| r - c);
+    let text = render(date.representative + julian_shift, now);
     let clock_year = chrono::Datelike::year(&date.representative);
     if date.year == i64::from(clock_year) {
         text
@@ -2432,7 +2438,7 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
         let title = format_quiz_date(due_at, a.now, crate::page::dates::title);
         let _ = write!(
             out,
-            "<span data-tooltip data-html-tooltip-title=\"{title}\"> {ds} </span>"
+            "<span data-tooltip data-html-tooltip-title=\"{title}\">\n{ds}\n</span>"
         );
     } else {
         out.push_str("No due date");
@@ -2540,7 +2546,7 @@ struct AttemptVersion {
     version_number: i64,
     attempt: i32,
     started_at: Option<NaiveDateTime>,
-    finished_at: Option<NaiveDateTime>,
+    finished_at: Option<WideTime>,
     end_at: Option<WideTime>,
     score: Option<f64>,
     score_before_regrade: Option<f64>,
@@ -2684,7 +2690,7 @@ async fn submission_versions_inner(
                 version_number: *num,
                 attempt: att,
                 started_at: parse_yaml_opt_time(doc.get("started_at")),
-                finished_at: parse_yaml_opt_time(doc.get("finished_at")),
+                finished_at: super::common::yaml_wide_dt(doc.get("finished_at")),
                 end_at: super::common::yaml_wide_dt(doc.get("end_at")),
                 score: parse_yaml_opt_f64(doc.get("score")),
                 score_before_regrade: parse_yaml_opt_f64(doc.get("score_before_regrade")),
@@ -2731,7 +2737,7 @@ async fn submission_versions_inner(
         } else {
             ""
         };
-        let dur_secs = match (v.finished_at.map(Into::into).or(v.end_at), v.started_at) {
+        let dur_secs = match (v.finished_at.or(v.end_at), v.started_at) {
             (Some(end), Some(start)) => end.seconds_since(start.into()),
             _ => 0,
         };

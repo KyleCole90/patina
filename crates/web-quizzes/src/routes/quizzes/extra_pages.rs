@@ -574,7 +574,7 @@ async fn quizzes_moderate_html_inner(
             Some(s) if !s.is_settings_only() => {
                 if s.is_completed() {
                     let secs = match (s.started_at, s.finished_at) {
-                        (Some(st), Some(fi)) => (fi - st).num_seconds().abs(),
+                        (Some(st), Some(fi)) => fi.seconds_since(st.into()).abs(),
                         _ => 0,
                     };
                     let mins = (secs + 30) / 60;

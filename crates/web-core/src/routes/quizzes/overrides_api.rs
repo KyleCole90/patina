@@ -35,9 +35,9 @@ pub async fn serialize_new_quiz_json(
     now: chrono::NaiveDateTime,
 ) -> Result<Value, Fallback> {
     let base = BaseDates {
-        due_at: nq.due_at.map(Into::into),
-        unlock_at: nq.unlock_at.map(Into::into),
-        lock_at: nq.lock_at.map(Into::into),
+        due_at: nq.due_at,
+        unlock_at: nq.unlock_at,
+        lock_at: nq.lock_at,
         only_visible_to_overrides: nq.only_visible_to_overrides,
     };
     let due_dates = resolve_dates_visible_to(

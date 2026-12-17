@@ -395,7 +395,7 @@ pub(super) async fn end_at_without_time_limit(
     let Some(uid) = sub.user_id else {
         return Ok(None);
     };
-    Ok(qdb::course_user_active_enrollment_valid_until(pool, course_id, uid).await?.map(Into::into))
+    Ok(qdb::course_user_active_enrollment_valid_until(pool, course_id, uid).await?)
 }
 
 /// Exact `QuizSubmission#needs_grading?(strict:)` including `timer_without_autosubmission`.
@@ -537,7 +537,7 @@ pub fn serialize_quiz_submission_json(
 ) -> Value {
     let time_spent: Value = match (qs.started_at, qs.finished_at) {
         (Some(st), Some(fin)) => {
-            let secs_f = (fin - st).num_microseconds().unwrap_or(0) as f64 / 1_000_000.0
+            let secs_f = (fin.unix_nanos() - WideTime::from(st).unix_nanos()) as f64 / 1_000_000_000.0
                 + f64::from(qs.extra_time.unwrap_or(0));
             Value::Number((secs_f.round() as i64).into())
         }

@@ -857,12 +857,12 @@ impl Api<'_> {
                 continue;
             }
             let cached = states.iter().find(|s| s.enrollment_id == e.id);
-            let stale = cached.is_none_or(|s| !s.state_is_current || s.state_valid_until.is_some_and(|t| t < self.now));
+            let stale = cached.is_none_or(|s| !s.state_is_current || s.state_valid_until.is_some_and(|t| t < self.now.into()));
             let active = if stale || cached.is_none_or(|s| !s.access_is_current) {
                 use canvas_db::enrollments_store as es;
                 let course = es::course_by_id(pool, e.course_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
                 let (state, start, until) = if let Some(s) = cached.filter(|_| !stale) {
-                    (s.state.clone().unwrap_or_default(), s.state_started_at.map(Into::into), s.state_valid_until.map(Into::into))
+                    (s.state.clone().unwrap_or_default(), s.state_started_at.map(Into::into), s.state_valid_until)
                 } else {
                     let sec = es::section_by_id(pool, e.course_section_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
                     let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await.map_err(db_err)?;

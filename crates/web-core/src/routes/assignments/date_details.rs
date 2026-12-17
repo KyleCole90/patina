@@ -168,8 +168,8 @@ pub async fn apply_quiz_override_batch(
         let overrides = canvas_db::quizzes_store::active_overrides_for_quizzes(pool, &[quiz_id], &[asg.id]).await?;
         for save in saves {
             let due = overrides.iter().find(|ov| ov.id == save.id).and_then(|ov| ov.due_at);
-            if let Some(d) = due.filter(|d| *d > now && asg.workflow_state == "published") {
-                canvas_db::checkpoint_writes::upsert_override_smart_alert(pool, save.id, d.into(), root_account_id, now).await?;
+            if let Some(d) = due.filter(|d| *d > now.into() && asg.workflow_state == "published") {
+                canvas_db::checkpoint_writes::upsert_override_smart_alert(pool, save.id, d, root_account_id, now).await?;
             } else {
                 canvas_db::checkpoint_writes::delete_override_smart_alert(pool, save.id).await?;
             }

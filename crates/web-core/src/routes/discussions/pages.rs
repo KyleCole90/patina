@@ -68,20 +68,28 @@ pub async fn rce_env_for_course(
 pub async fn not_started_message(
     req: &Req,
     l: &str,
-    start: Option<chrono::NaiveDateTime>,
+    start: Option<impl Into<crate::time_parse::WideTime>>,
 ) -> Result<Option<String>, Fallback> {
     let now = req.ctx.clock.now_naive();
-    let Some(start) = start.filter(|date| *date > now) else { return Ok(None) };
+    let Some(start) = start.map(Into::into).filter(|date| *date > now.into()) else { return Ok(None) };
     let zone = crate::time_parse::request_zone(&req.ctx).await?;
-    let date = zone.utc_to_local(start);
+    let date = zone.utc_to_local(start.representative);
     let today = zone.utc_to_local(now);
-    let display = match date.date().signed_duration_since(today.date()).num_days() {
-        0 => crate::i18n::t(l, "date.days.today", "Today", &[]),
-        1 => crate::i18n::t(l, "date.days.tomorrow", "Tomorrow", &[]),
-        _ if chrono::Datelike::iso_week(&date) == chrono::Datelike::iso_week(&today) => {
-            crate::i18n::date_format(l, date, "weekday", "%a")
+    let display = if let Some(naive) = start.naive() {
+        let local = zone.utc_to_local(naive);
+        match local.date().signed_duration_since(today.date()).num_days() {
+            0 => crate::i18n::t(l, "date.days.today", "Today", &[]),
+            1 => crate::i18n::t(l, "date.days.tomorrow", "Tomorrow", &[]),
+            _ if chrono::Datelike::iso_week(&local) == chrono::Datelike::iso_week(&today) => {
+                crate::i18n::date_format(l, local, "weekday", "%a")
+            }
+            _ => crate::i18n::date_string(l, local, today),
         }
-        _ => crate::i18n::date_string(l, date, today),
+    } else {
+        let base = crate::i18n::date_string(l, date, today);
+        let clock_year = chrono::Datelike::year(&date);
+        let actual_year = start.year + i64::from(clock_year) - i64::from(chrono::Datelike::year(&start.representative));
+        base.replacen(&clock_year.to_string(), &actual_year.to_string(), 1)
     };
     Ok(Some(crate::i18n::t(
         l, "application.errors.unauthorized.not_started_yet",

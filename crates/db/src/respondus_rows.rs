@@ -171,7 +171,7 @@ pub struct EnrollmentStateRow {
     pub access_is_current: bool,
     pub restricted_access: bool,
     pub state_started_at: Option<NaiveDateTime>,
-    pub state_valid_until: Option<NaiveDateTime>,
+    pub state_valid_until: Option<crate::civil_date::WideTime>,
 }
 
 pub async fn enrollment_states(pool: &PgPool, ids: &[i64]) -> Result<Vec<EnrollmentStateRow>, sqlx::Error> {

@@ -2594,7 +2594,7 @@ pub async fn grading_period_scores(
 pub async fn enrollment_states_for_display(
     pool: &PgPool,
     enrollment_ids: &[i64],
-) -> Result<Vec<(i64, String, Option<NaiveDateTime>)>, sqlx::Error> {
+) -> Result<Vec<(i64, String, Option<crate::civil_date::WideTime>)>, sqlx::Error> {
     if enrollment_ids.is_empty() {
         return Ok(vec![]);
     }

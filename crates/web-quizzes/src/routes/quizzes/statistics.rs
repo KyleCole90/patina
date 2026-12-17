@@ -770,8 +770,8 @@ fn quiz_questions(quiz: &QuizRow) -> Result<Vec<Obj>, Fallback> {
     Ok(out.into_iter().filter(|q| q.get("answers").is_some_and(truthy)).collect())
 }
 
-fn secs(a: NaiveDateTime, b: NaiveDateTime) -> f64 {
-    (a - b).num_microseconds().map_or(0.0, |us| us as f64 / 1e6)
+fn secs(a: crate::time_parse::WideTime, b: NaiveDateTime) -> f64 {
+    (a.unix_nanos() - crate::time_parse::WideTime::from(b).unix_nanos()) as f64 / 1e9
 }
 
 /// `StudentAnalysis#generate(legacy: false, section_ids:)`

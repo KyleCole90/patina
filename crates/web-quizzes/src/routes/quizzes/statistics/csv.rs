@@ -278,7 +278,7 @@ pub async fn statistics_csv(
                     .join(", "),
             ))
         }
-        row.push(sub.finished_at.map(|t| format!("{t} UTC")));
+        row.push(sub.finished_at.map(|t| format!("{}-{} UTC", t.iso_year(), t.representative.format("%m-%d %H:%M:%S"))));
         if stats.all_versions {
             row.push(sub.attempt.map(|i| i.to_string()))
         }

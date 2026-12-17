@@ -552,7 +552,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
         super::submit::kept_score(pool, quiz, qs, score).await?
     };
     let outcomes = super::outcomes::Outcomes::plan(&call.ctx, &l.course, quiz, qs, outcome_questions,
-        &new_data, ver_attempt.unwrap_or_default() as i32, qs.finished_at, workflow, p.grader_id, projected_kept).await?;
+        &new_data, ver_attempt.unwrap_or_default() as i32, qs.finished_at.and_then(|t| t.naive()), workflow, p.grader_id, projected_kept).await?;
 
     // Writes start here.
     if let Some(sid) = qs.submission_id.filter(|_| qs.user_id.is_some()) {
@@ -592,7 +592,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
             quiz_submission_id: qs.id,
             qs_score: effective_score,
             kept_score: Some(kept),
-            finished_at: qs.finished_at,
+            finished_at: qs.finished_at.and_then(|t| t.naive()),
             pending_review: row.workflow_state == "pending_review",
             attempt: qs.attempt.unwrap_or(1),
             post_manually,

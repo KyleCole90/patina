@@ -946,9 +946,9 @@ pub fn resolve_dates_visible_to(
         }
         let rd = ResolvedDate {
             id: Some(o.id),
-            due_at: o.due_at.map(Into::into),
-            unlock_at: o.unlock_at.map(Into::into),
-            lock_at: o.lock_at.map(Into::into),
+            due_at: o.due_at,
+            unlock_at: o.unlock_at,
+            lock_at: o.lock_at,
             title,
             base: false,
             set_type: Some(o.set_type.clone()),
@@ -1772,7 +1772,7 @@ pub fn parse_version_quiz_submission(
     qs.score_before_regrade = yaml_opt_f64(y.get("score_before_regrade"));
     qs.started_at = yaml_opt_dt(y.get("started_at"));
     qs.end_at = yaml_wide_dt(y.get("end_at"));
-    qs.finished_at = yaml_opt_dt(y.get("finished_at"));
+    qs.finished_at = yaml_wide_dt(y.get("finished_at"));
     if let Some(ws) = yaml_opt_str(y.get("workflow_state")) {
         qs.workflow_state = ws;
     }

@@ -334,7 +334,7 @@ pub async fn update_outcomes(
             return Ok(());
         }
         (decode(qs.quiz_data.as_deref().unwrap_or(""))?,
-         decode(qs.submission_data.as_deref().unwrap_or(""))?, qs.finished_at)
+         decode(qs.submission_data.as_deref().unwrap_or(""))?, qs.finished_at.and_then(|t| t.naive()))
     } else {
         let mut saved = None;
         for (_, raw) in db::quiz_submission_versions_raw(pool, qs.id).await?.into_iter().rev() {

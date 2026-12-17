@@ -218,19 +218,19 @@ pub(crate) fn effective_dates_for_user(
         .filter(|o| o.due_at_overridden)
         .filter_map(|o| o.due_at)
         .max()
-        .map(Into::into).or(quiz.due_at);
+        .or(quiz.due_at);
     let unlock_at = matching
         .iter()
         .filter(|o| o.unlock_at_overridden)
         .filter_map(|o| o.unlock_at)
         .min()
-        .map(Into::into).or(quiz.unlock_at);
+        .or(quiz.unlock_at);
     let lock_at = matching
         .iter()
         .filter(|o| o.lock_at_overridden)
         .filter_map(|o| o.lock_at)
         .max()
-        .map(Into::into).or(quiz.lock_at);
+        .or(quiz.lock_at);
     (due_at, unlock_at, lock_at)
 }
 

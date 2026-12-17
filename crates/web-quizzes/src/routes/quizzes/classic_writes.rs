@@ -466,12 +466,12 @@ pub(super) fn quiz_ar_attributes(quiz: &QuizRow) -> Result<Map<String, Value>, F
 
 fn finished_in_words(
     started_at: Option<NaiveDateTime>,
-    finished_at: Option<NaiveDateTime>,
+    finished_at: Option<crate::time_parse::WideTime>,
 ) -> Value {
     let (Some(s), Some(f)) = (started_at, finished_at) else {
         return Value::Null;
     };
-    let secs = (f - s).num_seconds().abs();
+    let secs = f.seconds_since(s.into()).abs();
     let mins = (secs + 30) / 60;
     let text = match mins {
         0 => "less than a minute".to_string(),

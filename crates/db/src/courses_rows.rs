@@ -5005,7 +5005,7 @@ pub async fn first_context_enrollment_state(
     pool: &PgPool,
     course_id: i64,
     user_id: i64,
-) -> Result<Option<(Option<String>, Option<NaiveDateTime>)>, sqlx::Error> {
+) -> Result<Option<(Option<String>, Option<crate::civil_date::WideTime>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT es.state, es.state_valid_until FROM enrollments e
          LEFT JOIN enrollment_states es ON es.enrollment_id = e.id

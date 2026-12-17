@@ -366,8 +366,8 @@ async fn quizzes_index_inner(
                 read_course_content: ctx.can("read_course_content"),
                 select_final_grade: ctx.can("select_final_grade"),
             };
-            let key = |due: Option<NaiveDateTime>, lock: Option<NaiveDateTime>, title: Option<&str>| {
-                let d = due.or(lock).map(WideTime::from);
+            let key = |due: Option<WideTime>, lock: Option<WideTime>, title: Option<&str>| {
+                let d = due.or(lock);
                 (d.is_none(), d, title.unwrap_or("").to_lowercase())
             };
             let mut graded: Vec<((bool, Option<WideTime>, String), Value)> = Vec::new();

@@ -156,7 +156,7 @@ fn effective_lock_at_for_user(
         .filter(|o| o.lock_at_overridden)
         .filter_map(|o| o.lock_at)
         .max()
-        .map(Into::into).or(quiz.lock_at)
+        .or(quiz.lock_at)
 }
 
 fn time_left_secs(dt: Option<impl Into<WideTime>>, now: NaiveDateTime) -> Value {

@@ -3705,7 +3705,7 @@ pub struct ShowEnrollmentRow {
     pub restricted_access: Option<bool>,
     pub state_is_current: Option<bool>,
     pub access_is_current: Option<bool>,
-    pub state_valid_until: Option<chrono::NaiveDateTime>,
+    pub state_valid_until: Option<crate::civil_date::WideTime>,
 }
 
 pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnrollmentRow>, sqlx::Error> {

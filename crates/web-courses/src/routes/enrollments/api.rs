@@ -151,7 +151,7 @@ fn bookmark_link_header(
 // Enrollment JSON rendering (with `:user` include support)
 // ---------------------------------------------------------------------------
 
-fn compute_temp_display_state(state: &str, state_valid_until: Option<NaiveDateTime>) -> &str {
+fn compute_temp_display_state(state: &str, state_valid_until: Option<crate::time_parse::WideTime>) -> &str {
     match state {
         "pending_active" | "pending_invited" => "future",
         "active" | "invited" => "active",
