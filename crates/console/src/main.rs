@@ -23,7 +23,7 @@ const HELP: &str = "canvas-console [-c 'COMMAND']
   token create KEY_ID|default USER_ID [JSON_SCOPES]
   token masquerade KEY_ID|default USER_ID ACTOR_ID [JSON_SCOPES]
   enrollment COURSE_ID ENROLLMENT_ID deactivate|reactivate|conclude|unconclude
-  reports ACCOUNT_ID TYPE | report run|enqueue ACCOUNT_ID USER_ID TYPE
+  reports ACCOUNT_ID TYPE | report run|enqueue ACCOUNT_ID USER_ID TYPE [JSON_PARAMS]
   shards | on SHARD_ID COMMAND
   jobs list [QUEUE|all] | jobs failed [QUEUE|all] | jobs hold|unhold|requeue ID
   jobs run [QUEUE|all]
@@ -242,11 +242,25 @@ async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
             .fetch_all(pool)
             .await?
         ),
-        ["report", "run", account, user, kind] => {
-            json!(ops::reports::run(pool, account.parse()?, user.parse()?, kind, &registry()?).await.map_err(|e| e.to_string())?)
-        }
-        ["report", "enqueue", account, user, kind] => {
-            json!(ops::run_report(pool, account.parse()?, user.parse()?, kind).await?)
+        ["report", action @ ("run" | "enqueue"), account, user, kind, rest @ ..] => {
+            let params = if !rest.is_empty() {
+                let parsed: Value = serde_json::from_str(tail(line, 5)?)?;
+                if !parsed.is_object() {
+                    return Err("report parameters must be a JSON object".into());
+                }
+                Some(parsed)
+            } else {
+                None
+            };
+            if *action == "run" {
+                json!(
+                    ops::reports::run_with_params(pool, account.parse()?, user.parse()?, kind, params, &registry()?)
+                        .await
+                        .map_err(|e| e.to_string())?
+                )
+            } else {
+                json!(ops::run_report_with_params(pool, account.parse()?, user.parse()?, kind, params).await?)
+            }
         }
         ["reports", account, kind] => json!(
             db::accounts_ext_rows::list_account_reports(pool, account.parse()?, kind, 100, 0)

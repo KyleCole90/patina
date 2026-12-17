@@ -40,11 +40,9 @@ a pseudonym ID and returns [account, login, provider].
 Prefix an ID command with `on SHARD_ID`. Supply local IDs for that
 command only. Output uses IDs as stored on the selected shard. Other
 servers use the Switchman registry and `CANVAS_DATABASE_URL_<server>`.
-When a shard shares a database through a separate schema, the console
-rejects operations whose callbacks still use public tables. These include
-site admin grants, flag writes, enrollment changes, token issuance, job
-execution and synchronous reports. This prevents writes to a matching
-ID in the default schema.
+When a shard shares a database through a separate schema, `on SHARD_ID`
+pins `search_path` to that schema (without `public`) so callbacks and
+queries stay isolated from same-numbered rows on the default shard.
 
 ## Settings and caches
 
@@ -59,8 +57,10 @@ ID in the default schema.
   the entire Canvas Redis database**, including non-cache data. Verify
   the selected database before use. Configured cache stores use the
   environment's YAML and dynamic settings. A namespaced store deletes
-  matching keys only. Null and process-local stores have no persistent
-  entries. Consul event delivery and TLS Redis URLs are unsupported.
+  matching keys only (except `multi` and `ha_store`, which flush the DB to
+  match Switchman). Null and process-local stores have no persistent
+  entries. TLS Redis URLs (`rediss://`) and Consul-event (`consul_event` /
+  `consul_datacenters`) delivery are supported using `config/consul.yml`.
 - Flags use Rails model semantics. Set on or off for any applicable
   context, allowed or allowed_on for accounts. A set returns its state.
 
@@ -73,13 +73,13 @@ ID in the default schema.
   Run requires ENCRYPTION_KEY. It returns the count dispatched, including
   attempts that fail. Unregistered Rails handlers stay queued.
 - Reports list up to 100 nondeleted reports of a type, newest first.
-  `report run 1 17 public_courses_csv` writes the local file and returns
-  the completed report ID. Use the report names from AccountReports.
-  Exports run in memory using English defaults. SIS and provisioning
-  select courses. Missing submissions uses the last 14 days. Multiple
-  grading periods produces a ZIP with one CSV per term. Outcome results
-  cover Canvas assignments and classic quizzes. Use `report enqueue`
-  for asynchronous work on a worker with AccountReport support.
+  `report run 1 17 public_courses_csv [JSON_PARAMS]` writes the file, sends
+  the `Report Generated` (or `Report Generation Failed`) notification unless
+  `skip_message` is set, and returns the completed report ID. Use the report
+  names from AccountReports. Reports infer locale from the user/account,
+  support non-default JSON options and `CSVWithI18n` formatting, include
+  external New Quizzes outcomes when provisioned, and support multi-file
+  SIS/provisioning ZIPs. Use `report enqueue` for asynchronous work.
 
 ## Access
 

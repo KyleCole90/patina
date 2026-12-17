@@ -33,16 +33,18 @@ pub(super) async fn export(
     pool: &PgPool,
     account: i64,
     root: i64,
+    user: i64,
     kind: &str,
     registry: &canvas_flags::Registry,
     params: &Parameters,
     inline: bool,
 ) -> Result<Files> {
+    let use_default_courses = inline && !params.any_sis_selected();
     let selected = REPORTS
         .iter()
         .copied()
         .filter(|&name| {
-            if inline {
+            if use_default_courses {
                 name == "courses"
             } else {
                 params.enabled(name)
@@ -58,7 +60,7 @@ pub(super) async fn export(
     let mut count = 0;
     for &name in &selected {
         let (csv, rows) = if name == "courses" {
-            super::courses(pool, account, root, kind, registry, params).await?
+            super::courses(pool, account, root, user, kind, registry, params).await?
         } else {
             table(pool, account, root, name, kind == "sis_export_csv", registry, params).await?
         };
@@ -129,7 +131,10 @@ async fn table(
     let (provisioning,import,query)=match name {
         "users"=>("canvas_user_id,user_id,integration_id,authentication_provider_id,login_id,first_name,last_name,full_name,sortable_name,short_name,email,status,created_by_sis,uuid",
             "user_id,integration_id,authentication_provider_id,login_id,password,first_name,last_name,full_name,sortable_name,short_name,email,status",
-            "SELECT ARRAY[p.user_id::text,p.sis_user_id,p.integration_id,p.authentication_provider_id::text,p.unique_id,NULL,NULL,u.name,u.sortable_name,u.short_name,
+            "SELECT ARRAY[p.user_id::text,p.sis_user_id,p.integration_id,p.authentication_provider_id::text,p.unique_id,
+              CASE WHEN strpos(coalesce(u.sortable_name,''),',')>0 THEN btrim(split_part(u.sortable_name,',',2)) ELSE u.sortable_name END,
+              CASE WHEN strpos(coalesce(u.sortable_name,''),',')>0 THEN btrim(split_part(u.sortable_name,',',1)) ELSE '' END,
+              u.name,u.sortable_name,u.short_name,
              (SELECT path FROM communication_channels WHERE user_id=u.id AND path_type='email' AND workflow_state='active' ORDER BY position LIMIT 1),
              p.workflow_state,(p.sis_batch_id IS NOT NULL)::text,u.uuid]
              FROM pseudonyms p JOIN users u ON u.id=p.user_id WHERE p.account_id=$1
@@ -169,6 +174,7 @@ async fn table(
              LEFT JOIN logins other ON other.user_id=e.associated_user_id WHERE e.root_account_id=$1 AND e.type<>'StudentViewEnrollment'
              AND (NOT $5 OR e.sis_batch_id IS NOT NULL) AND (NOT $6 OR (e.workflow_state NOT IN ('rejected','invited','creation_pending')
              AND (c.sis_source_id IS NOT NULL OR s.sis_source_id IS NOT NULL)))
+             AND ($7::text[] IS NULL OR e.type=ANY($7)) AND ($8::text[] IS NULL OR e.workflow_state=ANY($8))
              AND CASE WHEN $4 THEN e.workflow_state<>'deleted' OR e.sis_batch_id IS NOT NULL ELSE e.workflow_state NOT IN ('deleted','completed') AND es.state<>'completed' END ORDER BY e.id"),
         "admins"=>("admin_user_name,canvas_user_id,user_id,canvas_account_id,account_id,role_id,role,status,created_by_sis","user_id,account_id,role_id,role,status",
             "SELECT ARRAY[u.name,u.id::text,p.sis_user_id,a.id::text,a.sis_source_id,r.id::text,r.name,au.workflow_state,(au.sis_batch_id IS NOT NULL)::text]
@@ -241,15 +247,18 @@ async fn table(
         })
         .collect::<Vec<_>>();
     let mut csv = format!("{headers}\n");
-    let rows: Vec<Vec<Option<String>>> = sqlx::query_scalar(&format!("{SCOPE}{query}"))
+    let sql = format!("{SCOPE}{query}");
+    let mut q = sqlx::query_scalar(&sql)
         .bind(root)
         .bind(account)
         .bind(params.term)
         .bind(params.enabled("include_deleted"))
         .bind(params.enabled("created_by_sis"))
-        .bind(sis)
-        .fetch_all(pool)
-        .await?;
+        .bind(sis);
+    if name == "enrollments" {
+        q = q.bind(params.enrollment_filter()).bind(params.enrollment_states());
+    }
+    let rows: Vec<Vec<Option<String>>> = q.fetch_all(pool).await?;
     for mut fields in rows.iter().cloned() {
         if name == "users" {
             let (first, last, _) = canvas_serializers::user::name_parts(fields[8].as_deref(), true);

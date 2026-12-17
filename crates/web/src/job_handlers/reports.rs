@@ -98,11 +98,14 @@ async fn courses(
     pool: &PgPool,
     account: i64,
     root: i64,
+    user: i64,
     kind: &str,
     registry: &canvas_flags::Registry,
     parameters: &parameters::Parameters,
 ) -> Result<(String, i64)> {
     let term = parameters.term;
+    let include_deleted = parameters.enabled("include_deleted");
+    let created_by_sis = parameters.enabled("created_by_sis");
     let storage = kind == "course_storage_csv";
     let sis = kind == "sis_export_csv";
     let provisioning = kind == "provisioning_csv";
@@ -124,9 +127,11 @@ async fn courses(
             pool,
             account,
             root,
+            user,
             kind == "outcome_results_csv",
             outcome_export::scales(pool, root, registry).await?,
-            term,
+            registry,
+            parameters,
             format_date,
         )
         .await;
@@ -167,10 +172,14 @@ async fn courses(
                 AND NOT EXISTS(SELECT FROM wiki_pages WHERE wiki_id=c.wiki_id AND workflow_state<>'deleted')
             WHEN 'public_courses_csv' THEN c.is_public AND c.workflow_state<>'deleted'
             WHEN 'unpublished_courses_csv' THEN c.workflow_state IN ('claimed','created')
-            WHEN 'sis_export_csv' THEN c.sis_source_id IS NOT NULL AND c.workflow_state NOT IN ('completed','deleted')
-            WHEN 'provisioning_csv' THEN c.workflow_state NOT IN ('completed','deleted')
+            WHEN 'sis_export_csv' THEN c.sis_source_id IS NOT NULL AND (NOT $6 OR c.sis_batch_id IS NOT NULL)
+                AND CASE WHEN $5 THEN (c.workflow_state='deleted' AND c.updated_at>now()-interval '120 days') OR c.workflow_state<>'deleted' OR c.sis_source_id IS NOT NULL
+                    ELSE c.workflow_state NOT IN ('completed','deleted') END
+            WHEN 'provisioning_csv' THEN (NOT $6 OR c.sis_batch_id IS NOT NULL)
+                AND CASE WHEN $5 THEN (c.workflow_state='deleted' AND c.updated_at>now()-interval '120 days') OR c.workflow_state<>'deleted' OR c.sis_source_id IS NOT NULL
+                    ELSE c.workflow_state NOT IN ('completed','deleted') END
             WHEN 'course_storage_csv' THEN c.workflow_state<>'deleted' ELSE false END ORDER BY c.id")
-        .bind(root).bind(account).bind(kind).bind(term).fetch_all(pool).await?;
+        .bind(root).bind(account).bind(kind).bind(term).bind(include_deleted).bind(created_by_sis).fetch_all(pool).await?;
     for r in &records {
         let id: i64 = r.try_get("id")?;
         let text = |col: &str| r.try_get::<Option<String>, _>(col).map(Option::unwrap_or_default);
@@ -193,11 +202,21 @@ async fn courses(
                 fields.push(r.try_get::<i64, _>("enrollment_term_id")?.to_string());
             }
             fields.push(text("term_sis")?);
-            let status = match text("workflow_state")?.as_str() {
-                _ if sis => "active",
-                "created" | "claimed" => "unpublished",
-                "available" => "active",
-                _ => "",
+            let wf = text("workflow_state")?;
+            let status = if sis {
+                match wf.as_str() {
+                    "deleted" => "deleted",
+                    "completed" => "completed",
+                    _ => "active",
+                }
+            } else {
+                match wf.as_str() {
+                    "created" | "claimed" => "unpublished",
+                    "completed" => "concluded",
+                    "deleted" => "deleted",
+                    "available" => "active",
+                    _ => "",
+                }
             };
             fields.push(status.to_owned());
         }
@@ -271,6 +290,17 @@ async fn courses(
 }
 
 pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &canvas_flags::Registry) -> Result<i64> {
+    run_with_params(pool, account, user, kind, None, registry).await
+}
+
+pub async fn run_with_params(
+    pool: &PgPool,
+    account: i64,
+    user: i64,
+    kind: &str,
+    params: Option<serde_json::Value>,
+    registry: &canvas_flags::Registry,
+) -> Result<i64> {
     let selected: Option<String> = sqlx::query_scalar("SELECT current_setting('canvas.console_shard',true)")
         .fetch_one(pool)
         .await?;
@@ -288,8 +318,26 @@ pub async fn run(pool: &PgPool, account: i64, user: i64, kind: &str, registry: &
         Utc::now().naive_utc(),
         None,
         None,
+        params.as_ref(),
     )
     .await
+}
+
+/// `AccountReport#title`: `report_type.titleize`, where CSV is a Canvas acronym.
+pub(super) fn account_report_title(kind: &str) -> String {
+    kind.split('_')
+        .map(|part| {
+            if part == "csv" {
+                return part.to_uppercase();
+            }
+            let mut chars = part.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().to_string() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn title(kind: &str) -> Option<&'static str> {
@@ -318,6 +366,39 @@ fn title(kind: &str) -> Option<&'static str> {
     })
 }
 
+fn localized_title(kind: &str, locale: &str) -> Option<String> {
+    use canvas_web_core::i18n;
+    Some(match kind {
+        "students_with_no_submissions_csv" => {
+            i18n::t(locale, "students_with_no_submissions_title", "Students with no submissions", &[])
+        }
+        "student_assignment_outcome_map_csv" => {
+            i18n::t(locale, "student_assignment_outcome_map_title", "Student Competency", &[])
+        }
+        "outcome_results_csv" => i18n::t(locale, "outcome_results_title", "Outcome Results", &[]),
+        "outcome_export_csv" => i18n::t_inferred(locale, "Outcome Export", &[]),
+        "grade_export_csv" => i18n::t(locale, "grade_export_title", "Grade Export", &[]),
+        "mgp_grade_export_csv" => i18n::t_inferred(locale, "Multiple Grading Periods Grade Export", &[]),
+        "unused_courses_csv" => i18n::t(locale, "unused_courses_title", "Unused Courses", &[]),
+        "last_user_access_csv" => i18n::t(locale, "last_user_access_title", "Last User Access", &[]),
+        "last_enrollment_activity_csv" => i18n::t_inferred(locale, "Last Enrollment Activity", &[]),
+        "zero_activity_csv" => i18n::t(locale, "zero_activity_title", "Zero Activity", &[]),
+        "eportfolio_report_csv" => i18n::t_inferred(locale, "Eportfolio Report", &[]),
+        "user_access_tokens_csv" => i18n::t(locale, "user_access_tokens_title", "User Access Tokens", &[]),
+        "lti_report_csv" => i18n::t_inferred(locale, "LTI Report", &[]),
+        "developer_key_report_csv" => i18n::t_inferred(locale, "Developer Keys Report", &[]),
+        "sis_export_csv" => i18n::t(locale, "sis_export_title", "SIS Export", &[]),
+        "provisioning_csv" => i18n::t(locale, "provisioning_title", "Provisioning", &[]),
+        "unpublished_courses_csv" => i18n::t(locale, "unpublished_courses_title", "Unpublished Courses", &[]),
+        "public_courses_csv" => i18n::t(locale, "public_courses_title", "Public Courses", &[]),
+        "recently_deleted_courses_csv" => {
+            i18n::t(locale, "recently_deleted_courses_title", "Recently Deleted Courses", &[])
+        }
+        "course_storage_csv" => i18n::t_inferred(locale, "Course Storage", &[]),
+        _ => return None,
+    })
+}
+
 async fn generate(
     pool: &PgPool,
     account: i64,
@@ -328,8 +409,10 @@ async fn generate(
     now: NaiveDateTime,
     queued: Option<i64>,
     compiled: Option<grades::Export>,
+    inline_params: Option<&serde_json::Value>,
 ) -> Result<i64> {
-    let title = title(kind).ok_or("unknown account report")?;
+    use canvas_web_core::i18n;
+    let _ = title(kind).ok_or("unknown account report")?;
     let owner = db::accounts_rows::find_account(pool, account)
         .await?
         .ok_or("account not found")?;
@@ -337,24 +420,11 @@ async fn generate(
     let root = owner.resolved_root_account_id();
     let store = file_store::LocalStore::from_env(std::env::var("RAILS_ENV").as_deref() == Ok("test"))
         .map_err(|e| format!("file store: {e:?}"))?;
-    let parameters = parameters::Parameters::load(pool, root, queued).await?;
+    let parameters = parameters::Parameters::load(pool, account, root, user, queued, inline_params).await?;
+    let locale = parameters.locale.clone();
+    let localized_report_title = localized_title(kind, &locale).ok_or("unknown account report")?;
 
-    let mut parameters = parameters;
-    if kind == "zero_activity_csv"
-        && let Some(start) = parameters.start
-    {
-        parameters
-            .label
-            .push_str(&format!(" Start At: {};", parameters.format_time(start)));
-    }
-    if matches!(
-        kind,
-        "zero_activity_csv" | "last_user_access_csv" | "last_enrollment_activity_csv"
-    ) {
-        parameters.label.push_str(&parameters.course_label());
-    }
     let dev = kind == "developer_key_report_csv";
-
     let mut date_range = None;
     let multi = kind == "mgp_grade_export_csv";
     let compiling = compiled.is_some();
@@ -373,6 +443,14 @@ async fn generate(
             if let Some(id) = queued
                 && !plan.batches.is_empty()
             {
+                let mut parts = vec![parameters.term_label()];
+                if let Some(d) = parameters.include_deleted_label() {
+                    parts.push(d);
+                }
+                if let Some(l) = parameters.limiting_period_label() {
+                    parts.push(l);
+                }
+                let sched_extra = parts.join(" ");
                 runners::schedule(
                     pool,
                     id,
@@ -383,7 +461,7 @@ async fn generate(
                     plan,
                     multi,
                     parameters.enabled("include_deleted"),
-                    &parameters.finish("---\nlocale: en\nextra_text: 'Term: All Terms;'\n")?,
+                    &parameters.finish(Some(&sched_extra), &[]),
                 )
                 .await?;
                 return Ok(id);
@@ -394,12 +472,22 @@ async fn generate(
         grade_export = Some(grade);
         (String::new(), count)
     } else if kind == "students_with_no_submissions_csv" {
-        let (csv, count, options, params) =
+        let (csv, count, extra, pairs) =
             activity::missing_submissions(pool, account, root, now, &parameters).await?;
-        date_range = Some((options, params));
+        date_range = Some((extra, pairs));
         (csv, count)
     } else if matches!(kind, "sis_export_csv" | "provisioning_csv") {
-        let files = sis::export(pool, account, root, kind, registry, &parameters, queued.is_none()).await?;
+        let files = sis::export(
+            pool,
+            account,
+            root,
+            user,
+            kind,
+            registry,
+            &parameters,
+            queued.is_none() && inline_params.is_none(),
+        )
+        .await?;
         let count = files.count;
         sis_files = Some(files);
         (String::new(), count)
@@ -408,48 +496,119 @@ async fn generate(
     } else if kind == "outcome_export_csv" {
         outcome_export::export(pool, account, root, registry).await?
     } else {
-        courses(pool, account, root, kind, registry, &parameters).await?
+        courses(pool, account, root, user, kind, registry, &parameters).await?
     };
     let multi = multi || sis_files.as_ref().is_some_and(|f| f.zipped);
-    let names = sis_files
-        .as_ref()
-        .map(|files| format!("Term: All Terms; Reports: {} ", files.names));
-    let basic = dev
-        || kind == "outcome_export_csv"
-        || matches!(
+
+    // Assemble localized extra_text matching Rails per report type
+    let mut extra_pairs: Vec<(String, canvas_core::yaml::RubyValue)> = Vec::new();
+    let extra_text = if let Some((extra, pairs)) = date_range {
+        extra_pairs = pairs;
+        extra
+    } else if dev || kind == "outcome_export_csv" {
+        String::new()
+    } else if kind == "eportfolio_report_csv" {
+        let mut parts = Vec::new();
+        if let Some(d) = parameters.include_deleted_label() {
+            parts.push(d);
+        }
+        if parameters.enabled("no_enrollments") {
+            parts.push(i18n::t_inferred(&locale, "Only users with no enrollments", &[]));
+        }
+        parts.join(" ")
+    } else if matches!(kind, "user_access_tokens_csv" | "lti_report_csv") {
+        parameters.include_deleted_label().unwrap_or_default()
+    } else if let Some(files) = &sis_files {
+        if queued.is_none() && inline_params.is_none() {
+            extra_pairs.push(("courses".into(), canvas_core::yaml::RubyValue::Bool(true)));
+        }
+        let mut parts = vec![parameters.term_label()];
+        if let Some(d) = parameters.include_deleted_label() {
+            parts.push(d);
+        }
+        if let Some(roles) = parameters.enrollment_filter() {
+            parts.push(format!("Include Enrollment Roles: {};", parameters::to_sentence(&roles)));
+        }
+        if let Some(states) = parameters.enrollment_states() {
+            parts.push(format!("Include Enrollment States: {};", parameters::to_sentence(&states)));
+        }
+        let files_str = format!("{} ", files.names);
+        parts.push(i18n::t(
+            &locale,
+            "account_reports.sis_exporter.reports",
+            "Reports: %{files}",
+            &[("files", &files_str)],
+        ));
+        parts.join(" ")
+    } else {
+        // StudentReports adds the include_deleted text in `initialize`,
+        // before `report_extra_text` adds term and course.
+        let student = matches!(
             kind,
-            "user_access_tokens_csv" | "eportfolio_report_csv" | "lti_report_csv"
+            "zero_activity_csv" | "last_user_access_csv" | "last_enrollment_activity_csv"
         );
-    let options = if let Some((options, _)) = &date_range {
-        options.as_str()
-    } else if basic {
-        ""
-    } else if let Some(names) = &names {
-        names.as_str()
-    } else {
-        "Term: All Terms;"
+        let mut parts = Vec::new();
+        if student && let Some(d) = parameters.include_deleted_label() {
+            parts.push(d);
+        }
+        parts.push(parameters.term_label());
+        if matches!(
+            kind,
+            "grade_export_csv"
+                | "mgp_grade_export_csv"
+                | "outcome_results_csv"
+                | "student_assignment_outcome_map_csv"
+        ) && let Some(d) = parameters.include_deleted_label()
+        {
+            parts.push(d);
+        }
+        if matches!(kind, "grade_export_csv" | "mgp_grade_export_csv")
+            && let Some(l) = parameters.limiting_period_label()
+        {
+            parts.push(l);
+        }
+        if kind == "outcome_results_csv"
+            && let Some(ord) = parameters.order()
+        {
+            parts.push(i18n::t(
+                &locale,
+                "account_reports.outcomes.order",
+                "Order: %{order}",
+                &[("order", ord)],
+            ));
+        }
+        if kind == "zero_activity_csv"
+            && let Some(start) = parameters.start
+        {
+            let s = parameters.format_time(start);
+            parts.push(i18n::t(
+                &locale,
+                "account_reports.default.start_text",
+                "Start At: %{start_at};",
+                &[("start_at", &s)],
+            ));
+        }
+        if student {
+            let cl = parameters.course_label();
+            if !cl.is_empty() {
+                parts.push(cl.trim().to_owned());
+            }
+        }
+        parts.join(" ")
     };
-    let options = options.replacen("Term: All Terms;", &parameters.label, 1);
-    let message = format!(
-        "{title} report successfully generated with the following settings. Account: {}; {options}",
-        owner.name.unwrap_or_default()
+
+    let acct_name = owner.name.unwrap_or_default();
+    let message = i18n::t(
+        &locale,
+        "account_reports.default.message",
+        "%{type} report successfully generated with the following settings. Account: %{account}; %{options}",
+        &[
+            ("type", &localized_report_title),
+            ("account", &acct_name),
+            ("options", &extra_text),
+        ],
     );
-    let sis_params = names.as_ref().map(|s| {
-        format!(
-            "---\n{}locale: en\nextra_text: '{s}'\n",
-            if queued.is_none() { "courses: true\n" } else { "" }
-        )
-    });
-    let params = if let Some((_, params)) = &date_range {
-        params.as_str()
-    } else if let Some(params) = &sis_params {
-        params.as_str()
-    } else if basic {
-        "---\nlocale: en\n"
-    } else {
-        "---\nlocale: en\nextra_text: 'Term: All Terms;'\n"
-    };
-    let params = parameters.finish(params)?;
+    let params = parameters.finish((!extra_text.is_empty()).then_some(extra_text.as_str()), &extra_pairs);
     let folder = files::get_or_create_unfiled_folder(pool, "Account", account, root, now).await?;
     let report_id = match queued {
         Some(id) => id,
@@ -571,20 +730,37 @@ async fn generate(
             return Err("report stopped".into());
         }
         tx.commit().await?;
-        if queued.is_some() && !parameters.enabled("skip_message") {
-            worker::notify(pool, report_id, account, root, user, Some(att.id), &message, now).await?;
+        if !parameters.enabled("skip_message") {
+            worker::notify(pool, report_id, account, root, user, Some(att.id), &message, &locale, now).await?;
         }
         Ok(())
     }
     .await;
     if let Err(error) = result {
+        let title_en = account_report_title(kind);
+        let fail_msg = i18n::t_inferred(
+            &locale,
+            "Generating the report, %{title}, failed.",
+            &[("title", &title_en)],
+        );
+        let fail_text = i18n::t_inferred(
+            &locale,
+            "Failed, the report failed to generate a file. Please try again.",
+            &[],
+        );
+        let fail_params = parameters.finish(Some(&fail_text), &[]);
         sqlx::query(
-            "UPDATE account_reports SET workflow_state='error',updated_at=now()
+            "UPDATE account_reports SET workflow_state='error',message=$2,parameters=$3,progress=100,end_at=now(),updated_at=now()
                      WHERE id=$1 AND workflow_state='created'",
         )
         .bind(report_id)
+        .bind(&fail_msg)
+        .bind(&fail_params)
         .execute(pool)
         .await?;
+        if !parameters.enabled("skip_message") {
+            let _ = worker::notify(pool, report_id, account, root, user, None, &fail_msg, &locale, now).await;
+        }
         return Err(format!("report {} failed: {error}", report_id).into());
     }
     Ok(report_id)

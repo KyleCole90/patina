@@ -187,7 +187,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(
                 .ok_or("missing account")?
                 .resolved_root_account_id();
             let ids = batch.iter().map(|s| s.parse()).collect::<std::result::Result<Vec<i64>, _>>()?;
-            let parameters = super::parameters::Parameters::load(env.pool, root, Some(report)).await?;
+            let parameters = super::parameters::Parameters::load(env.pool, account, root, user, Some(report), None).await?;
             rows = grades::plan(env.pool, account, root, multi, env.flags, grades::Mode::Batch(&ids), &parameters)
                 .await?
                 .rows;
@@ -288,6 +288,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(
             start.unwrap_or(now),
             Some(report),
             Some(export),
+            None,
         )
         .await?;
         sqlx::query("DELETE FROM account_report_rows WHERE account_report_id=$1")

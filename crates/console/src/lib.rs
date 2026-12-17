@@ -350,6 +350,38 @@ pub async fn requeue(pool: &PgPool, id: i64) -> Result<i64> {
 
 /// AccountReport#run_report schedules the work on the root account strand.
 pub async fn run_report(pool: &PgPool, account: i64, user: i64, kind: &str) -> Result<i64> {
+    run_report_with_params(pool, account, user, kind, None).await
+}
+
+fn json_to_ruby(v: serde_json::Value) -> canvas_core::yaml::RubyValue {
+    use canvas_core::yaml::RubyValue as R;
+    match v {
+        serde_json::Value::Null => R::Nil,
+        serde_json::Value::Bool(b) => R::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                R::Int(i)
+            } else {
+                R::Float(n.as_f64().unwrap_or_default())
+            }
+        }
+        serde_json::Value::String(s) => R::Str(s),
+        serde_json::Value::Array(items) => R::Array(items.into_iter().map(json_to_ruby).collect()),
+        serde_json::Value::Object(map) => R::Hash(
+            map.into_iter()
+                .map(|(k, v)| (R::Str(k), json_to_ruby(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub async fn run_report_with_params(
+    pool: &PgPool,
+    account: i64,
+    user: i64,
+    kind: &str,
+    params: Option<serde_json::Value>,
+) -> Result<i64> {
     use canvas_jobs::{
         queue::{Strand, priority},
         ruby::{self, PerformableMethod, RubyJob, RubyOptions},
@@ -359,18 +391,25 @@ pub async fn run_report(pool: &PgPool, account: i64, user: i64, kind: &str) -> R
         .ok_or("account not found")?;
     db::users::find(pool, user).await?.ok_or("user not found")?;
     let shard = active_shard(pool).await?;
+    let root_gid = global_id(pool, owner.resolved_root_account_id()).await?;
     let now = Utc::now().naive_utc();
-    let row = db::accounts_ext_rows::insert_account_report(pool, account, user, kind, None, now).await?;
+    let encoded_params = params.map(|v| canvas_core::yaml::encode_ruby(&json_to_ruby(v)));
+    let row = db::accounts_ext_rows::insert_account_report(
+        pool,
+        account,
+        user,
+        kind,
+        encoded_params.as_deref(),
+        now,
+    )
+    .await?;
     let mut method = PerformableMethod::on_record("AccountReport", row.id, "run_report")
         .kwarg("synchronous", canvas_core::yaml::RubyValue::Bool(true))
         .sender(ruby::Sender::Other);
     method.permanent_fail_cb = Some("mark_as_errored".into());
     let opts = RubyOptions {
         priority: priority::LOW,
-        strand: Strand::N(
-            "account_reports".into(),
-            Some(owner.resolved_root_account_id().to_string()),
-        ),
+        strand: Strand::N("account_reports".into(), Some(root_gid.to_string())),
         shard_id: ruby::shard_id_from_default(shard),
         ..Default::default()
     };

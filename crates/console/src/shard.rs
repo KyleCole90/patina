@@ -74,22 +74,6 @@ pub async fn select_shard<'a>(pool: &PgPool, line: &'a str) -> Result<(PgPool, &
         }
         (*pool.connect_options()).clone()
     };
-    // Several older model callbacks still explicitly qualify public tables.
-    if schema != "public"
-        && !matches!(
-            cmd.as_slice(),
-            [
-                "user" | "course" | "account" | "login" | "tokens" | "enrollments" | "reports" | "keys" | "unlock",
-                ..
-            ] | ["flag", "get", ..]
-                | ["password", "reset", ..]
-                | ["key", "create", ..]
-                | ["report", "enqueue", ..]
-                | ["jobs", "list" | "failed" | "hold" | "unhold" | "requeue", ..]
-        )
-    {
-        return Err("this operation requires a shard with its own public schema".into());
-    }
     let selected = PgPoolOptions::new()
         .max_connections(6)
         .after_connect(move |conn, _| {

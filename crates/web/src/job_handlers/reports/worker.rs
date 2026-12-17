@@ -42,9 +42,12 @@ pub(in crate::job_handlers) async fn perform(env: &Env<'_>, call: &Call) -> Resu
         .await
         .map_err(|e| JobError::new(format!("account report settings: {e:?}")))?;
     if super::title(kind).is_none() || enabled.is_some_and(|reports| !reports.contains(kind)) {
+        let locale = super::parameters::Parameters::infer_locale(env.pool, account, user)
+            .await
+            .unwrap_or_else(|_| "en".into());
         sqlx::query("UPDATE account_reports SET parameters=coalesce(parameters,$2) WHERE id=$1")
             .bind(id)
-            .bind("---\nlocale: en\n")
+            .bind(format!("---\nlocale: {locale}\n"))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -52,45 +55,36 @@ pub(in crate::job_handlers) async fn perform(env: &Env<'_>, call: &Call) -> Resu
         return Ok(());
     }
     if matches!(state.as_str(), "aborted" | "deleted") {
-        let title = kind
-            .split('_')
-            .map(|part| {
-                if matches!(part, "csv" | "sis" | "lti") {
-                    return part.to_uppercase();
-                }
-                let mut chars = part.chars();
-                chars
-                    .next()
-                    .map(|c| c.to_uppercase().to_string() + chars.as_str())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let root = canvas_db::accounts_rows::find_account(env.pool, account)
+            .await?
+            .ok_or_else(|| JobError::not_found("Account"))?
+            .resolved_root_account_id();
+        let locale = super::parameters::Parameters::infer_locale(env.pool, account, user)
+            .await
+            .unwrap_or_else(|_| "en".into());
+        let title = super::account_report_title(kind);
         let mut params = parameters
             .as_deref()
             .map(canvas_core::yaml::decode_ruby)
             .transpose()
             .map_err(|e| JobError::new(format!("report parameters: {e:?}")))?
             .unwrap_or(R::Hash(vec![]));
+        let aborted_text = canvas_web_core::i18n::t_inferred(&locale, "Report has been aborted", &[]);
         if let R::Hash(fields) = &mut params {
-            fields.retain(|(key, _)| key != &R::Str("extra_text".into()));
-            fields.push((R::Str("extra_text".into()), R::Str("Report has been aborted".into())));
+            fields.retain(|(key, _)| key != &R::Str("extra_text".into()) && key != &R::Str("locale".into()));
+            fields.push((R::Str("locale".into()), R::Str(locale.clone())));
+            fields.push((R::Str("extra_text".into()), R::Str(aborted_text)));
         }
         let message = format!("Generating the report, {title}, stopped.");
         sqlx::query("UPDATE account_reports SET message=$2,parameters=$3,progress=100,end_at=COALESCE(end_at,$4),updated_at=$4 WHERE id=$1")
             .bind(id).bind(&message)
             .bind(canvas_core::yaml::encode_ruby(&params)).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
-        let root = canvas_db::accounts_rows::find_account(env.pool, account)
-            .await?
-            .ok_or_else(|| JobError::not_found("Account"))?
-            .resolved_root_account_id();
-        if !super::parameters::Parameters::load(env.pool, root, Some(id))
+        let loaded = super::parameters::Parameters::load(env.pool, account, root, user, Some(id), None)
             .await
-            .map_err(|e| JobError::new(e.to_string()))?
-            .enabled("skip_message")
-        {
-            notify(env.pool, id, account, root, user, None, &message, now).await?;
+            .map_err(|e| JobError::new(e.to_string()))?;
+        if !loaded.enabled("skip_message") {
+            notify(env.pool, id, account, root, user, None, &message, &locale, now).await?;
         }
         return Ok(());
     }
@@ -106,9 +100,55 @@ pub(in crate::job_handlers) async fn perform(env: &Env<'_>, call: &Call) -> Resu
     .await?;
     tx.commit().await?;
     let shard = call.shard_id.unwrap_or(env.current_shard_id().await?);
-    if let Err(e) = super::generate(env.pool, account, user, kind, env.flags, shard, now, Some(id), None).await {
+    if let Err(e) = super::generate(env.pool, account, user, kind, env.flags, shard, now, Some(id), None, None).await {
         tracing::error!(report=id, error=%e, "Account report generation failed");
-        fail(env, id, call.shard_id).await?;
+        fail_and_notify(env, id, account, user, kind, call.shard_id).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn fail_and_notify(
+    env: &Env<'_>,
+    id: i64,
+    account: i64,
+    user: i64,
+    kind: &str,
+    shard_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    let now = env.now();
+    let root = canvas_db::accounts_rows::find_account(env.pool, account)
+        .await?
+        .map(|a| a.resolved_root_account_id())
+        .unwrap_or(account);
+    let params = super::parameters::Parameters::load(env.pool, account, root, user, Some(id), None)
+        .await
+        .ok();
+    let locale = params.as_ref().map(|p| p.locale.as_str()).unwrap_or("en");
+    let title = super::account_report_title(kind);
+    let message = canvas_web_core::i18n::t_inferred(
+        locale,
+        "Generating the report, %{title}, failed.",
+        &[("title", &title)],
+    );
+    let fail_text = canvas_web_core::i18n::t_inferred(
+        locale,
+        "Failed, the report failed to generate a file. Please try again.",
+        &[],
+    );
+    let updated_params = params.as_ref().map(|p| p.finish(Some(&fail_text), &[]));
+    sqlx::query(
+        "UPDATE account_reports SET message=$2,parameters=COALESCE($3,parameters),progress=100,
+        end_at=COALESCE(end_at,$4),updated_at=$4 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(&message)
+    .bind(updated_params)
+    .bind(now)
+    .execute(env.pool)
+    .await?;
+    fail(env, id, shard_id).await?;
+    if !params.as_ref().is_some_and(|p| p.enabled("skip_message")) {
+        notify(env.pool, id, account, root, user, None, &message, locale, now).await?;
     }
     Ok(())
 }
@@ -176,26 +216,61 @@ pub(super) async fn notify(
     user: i64,
     attachment: Option<i64>,
     message: &str,
+    locale: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     use canvas_db::notify_store as store;
-    use canvas_web_core::{notifications as mail, redirect::html_escape};
-    let subject = if attachment.is_some() {
+    use canvas_web_core::{i18n, notifications as mail, redirect::html_escape};
+    let notif_name = if attachment.is_some() {
         "Report Generated"
     } else {
         "Report Generation Failed"
     };
-    let Some(notification) = store::notification_by_name(pool, subject).await? else {
+    let Some(notification) = store::notification_by_name(pool, notif_name).await? else {
         return Ok(());
     };
+    let subject = if attachment.is_some() {
+        i18n::t(locale, "messages.report_generated.email.subject", "Report Generated", &[])
+    } else {
+        i18n::t(
+            locale,
+            "messages.report_generation_failed.email.subject",
+            "Report Generation Failed",
+            &[],
+        )
+    };
     let plan = store::plan_for(pool, &notification, &[user], &[], Some(root), None, Some(now)).await?;
-    let base = std::env::var("CANVAS_BASE_URL").unwrap_or_else(|_| "http://localhost".to_owned());
+    let base = std::env::var("CANVAS_BASE_URL").unwrap_or_else(|_| {
+        if let Some(host) = super::outcomes::default_host_from_domain_yml() {
+            let scheme = if std::env::var("RAILS_ENV").as_deref() == Ok("production") {
+                "https"
+            } else {
+                "http"
+            };
+            format!("{scheme}://{host}")
+        } else {
+            "http://localhost".to_owned()
+        }
+    });
     let (link, body, footer) = if let Some(id) = attachment {
         let link = format!("{base}/accounts/{account}/files/{id}/download");
-        let body = format!("  \n{message}\n\n\nClick here to download the report:\n{link}\n");
+        let plain_label = i18n::t(
+            locale,
+            "messages.report_generated.email.link_message",
+            "Click here to download the report:",
+            &[],
+        );
+        let html_label = i18n::t(
+            locale,
+            "messages.report_generated.email.html.link_message",
+            "Click here to download the report",
+            &[],
+        );
+        let body = format!("  \n{message}\n\n\n{plain_label}\n{link}\n");
         let footer = format!(
-            "<a href=\"{}\">\n    Click here to download the report\n  </a>",
-            html_escape(&link)
+            "<a href=\"{}\">\n    {}\n  </a>",
+            html_escape(&link),
+            html_escape(&html_label)
         );
         (link, body, Some(footer))
     } else {
@@ -206,11 +281,12 @@ pub(super) async fn notify(
         .map_err(|e| sqlx::Error::Protocol(format!("report sender: {e:?}")))?;
     let indent = if attachment.is_some() { "  " } else { "" };
     let inner = format!(
-        "{indent}\n<p><strong>{subject}</strong></p>\n\n<p>{}</p>\n",
+        "{indent}\n<p><strong>{}</strong></p>\n\n<p>{}</p>\n",
+        html_escape(&subject),
         html_escape(message)
     );
     let rendered = store::Rendered {
-        subject: subject.into(),
+        subject,
         body: mail::with_footer(&base, &body),
         html_body: mail::layout(&base, &inner, footer.as_deref()),
         url: Some(link),

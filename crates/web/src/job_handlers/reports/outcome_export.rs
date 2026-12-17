@@ -95,9 +95,16 @@ pub(super) async fn export(
         if scores {
             let criterion =
                 OutcomeCriterion::from_yaml(o.try_get("data")?).map_err(|e| format!("outcome criterion: {e:?}"))?;
-            fields.push(criterion.mastery_points.map(|v| v.to_string()).unwrap_or_default());
+            let fmt_f = |v: f64| {
+                if v.fract() == 0.0 && v.is_finite() {
+                    format!("{v:.1}")
+                } else {
+                    v.to_string()
+                }
+            };
+            fields.push(criterion.mastery_points.map(fmt_f).unwrap_or_default());
             for rating in criterion.ratings {
-                fields.extend([rating.points.to_string(), rating.description])
+                fields.extend([fmt_f(rating.points), rating.description])
             }
         }
         row(&mut csv, &fields.iter().map(String::as_str).collect::<Vec<_>>());

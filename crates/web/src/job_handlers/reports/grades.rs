@@ -44,7 +44,17 @@ fn score_fields(
         {
             fields.push(state.to_owned());
         }
-        fields.push(score.map(|v| v.to_string()).unwrap_or_default());
+        fields.push(
+            score
+                .map(|v| {
+                    if v.fract() == 0.0 && v.is_finite() {
+                        format!("{v:.1}")
+                    } else {
+                        v.to_string()
+                    }
+                })
+                .unwrap_or_default(),
+        );
     }
     for score in values {
         fields.push(score.zip(scheme).map(|(s, g)| g.score_to_grade(s)).unwrap_or_default());

@@ -1,6 +1,7 @@
-//! The default AccountReports activity exports, with term filtering.
+//! The default AccountReports activity exports, with term and option filtering.
 use super::{Result, row};
 use canvas_jobs::chrono::NaiveDateTime;
+use canvas_web_core::i18n;
 use sqlx::PgPool;
 
 const ACCESS: &str =
@@ -41,7 +42,9 @@ const PORTFOLIOS: &str = "SELECT ARRAY[e.name,e.id::text,u.name,u.id::text,p.sis
         e.public::text,e.workflow_state],ARRAY[]::timestamp[]
     FROM eportfolios e JOIN users u ON u.id=e.user_id JOIN pseudonyms p ON p.user_id=u.id
     WHERE p.account_id=$1 AND $2::bigint IS NOT NULL AND u.workflow_state<>'deleted'
-      AND e.workflow_state<>'deleted' ORDER BY e.id";
+      AND CASE WHEN $3 THEN e.workflow_state='deleted' ELSE e.workflow_state<>'deleted' END
+      AND (NOT $4 OR NOT EXISTS(SELECT FROM enrollments en WHERE en.user_id=e.user_id))
+    ORDER BY e.id";
 
 const TOKENS: &str = "SELECT ARRAY[u.id::text,u.sortable_name,t.id::text,t.purpose,t.token_hint,
         CASE WHEN k.name='User-Generated' OR k.id::text=(SELECT value FROM settings WHERE name='User-Generated_developer_key_id')
@@ -49,18 +52,19 @@ const TOKENS: &str = "SELECT ARRAY[u.id::text,u.sortable_name,t.id::text,t.purpo
         ARRAY[t.created_at,t.permanent_expires_at,t.last_used_at]
     FROM access_tokens t JOIN users u ON u.id=t.user_id LEFT JOIN developer_keys k ON k.id=t.developer_key_id
     JOIN LATERAL (SELECT workflow_state FROM pseudonyms WHERE account_id=$1 AND user_id=u.id
-        ORDER BY sis_user_id IS NULL,unique_id,position LIMIT 1) p ON p.workflow_state<>'deleted'
-    WHERE $1=$2 OR EXISTS(SELECT FROM user_account_associations ua WHERE ua.account_id=$2 AND ua.user_id=u.id)
-    ORDER BY t.id";
+        ORDER BY sis_user_id IS NULL,unique_id,position LIMIT 1) p ON ($3 OR p.workflow_state<>'deleted')
+    WHERE (NOT $4 OR (t.workflow_state<>'deleted' AND (t.permanent_expires_at IS NULL OR t.permanent_expires_at>now())))
+      AND ($1=$2 OR EXISTS(SELECT FROM user_account_associations ua WHERE ua.account_id=$2 AND ua.user_id=u.id))
+    ORDER BY t.user_id,u.sortable_name,t.last_used_at DESC,t.id";
 
 const TOOLS: &str = "WITH RECURSIVE tree AS (SELECT $2::bigint id UNION SELECT a.id FROM accounts a JOIN tree ON tree.id=a.parent_account_id)
     SELECT ARRAY[t.context_type,t.context_id::text,a.name,c.name,t.id::text,t.name,t.tool_id,
         to_char(t.created_at,'YYYY-MM-DD HH24:MI:SS UTC'),t.workflow_state,t.url,t.settings],ARRAY[]::timestamp[]
     FROM context_external_tools t
-    LEFT JOIN courses c ON t.context_type='Course' AND c.id=t.context_id AND c.workflow_state<>'deleted'
-    LEFT JOIN accounts a ON t.context_type='Account' AND a.id=t.context_id AND a.workflow_state<>'deleted'
-    WHERE t.workflow_state NOT IN ('deleted','disabled') AND (a.id IN (SELECT id FROM tree) OR
-      (c.root_account_id=$1 AND EXISTS(SELECT FROM accounts ca WHERE ca.id=c.account_id AND ca.workflow_state<>'deleted')
+    LEFT JOIN courses c ON t.context_type='Course' AND c.id=t.context_id AND ($3 OR c.workflow_state<>'deleted')
+    LEFT JOIN accounts a ON t.context_type='Account' AND a.id=t.context_id AND ($3 OR a.workflow_state<>'deleted')
+    WHERE ($3 OR t.workflow_state NOT IN ('deleted','disabled')) AND (a.id IN (SELECT id FROM tree) OR
+      (c.root_account_id=$1 AND EXISTS(SELECT FROM accounts ca WHERE ca.id=c.account_id AND ($3 OR ca.workflow_state<>'deleted'))
        AND ($1=$2 OR EXISTS(SELECT FROM course_account_associations ca WHERE ca.account_id=$2
            AND ca.course_id=c.id AND ca.course_section_id IS NULL)))) ORDER BY t.id";
 
@@ -107,6 +111,13 @@ pub(super) async fn export(
             .bind(params.term)
             .bind(params.course)
             .bind(params.enabled("include_deleted")),
+        "eportfolio_report_csv" => query
+            .bind(params.enabled("include_deleted"))
+            .bind(params.enabled("no_enrollments")),
+        "user_access_tokens_csv" => query
+            .bind(params.enabled("include_deleted"))
+            .bind(params.enabled("exclude_deleted_and_expired")),
+        "lti_report_csv" => query.bind(params.enabled("include_deleted")),
         _ => query,
     };
     let records: Vec<Record> = query.fetch_all(pool).await?;
@@ -147,7 +158,7 @@ pub(super) async fn missing_submissions(
     root: i64,
     end: NaiveDateTime,
     params: &super::parameters::Parameters,
-) -> Result<(String, i64, String, String)> {
+) -> Result<(String, i64, String, Vec<(String, canvas_core::yaml::RubyValue)>)> {
     let span = chrono::Duration::weeks(2);
     let end = params.end.or_else(|| params.start.map(|s| s + span)).unwrap_or(end);
     let start = params.start.unwrap_or(end - span).max(end - span);
@@ -173,7 +184,9 @@ pub(super) async fn missing_submissions(
     .bind(account)
     .bind(start)
     .bind(end)
-    .bind(params.term).bind(params.course).bind(&states)
+    .bind(params.term)
+    .bind(params.course)
+    .bind(&states)
     .fetch_all(pool)
     .await?;
     let mut csv = String::from(
@@ -194,37 +207,44 @@ pub(super) async fn missing_submissions(
         );
     }
     let iso = |date: NaiveDateTime| params.format_time(date);
-    let date = |date: NaiveDateTime| date.format("%Y-%m-%d %H:%M:%S.%9f Z").to_string();
-    let range = format!("Term: All Terms; Start At: {}; End At: {};", iso(start), iso(end));
-    let range = format!(
-        "{range}{}{}",
-        params.course_label(),
-        if include {
-            " Include Enrollment State: true;"
-        } else {
-            ""
-        }
-    );
-    let states = states.map(|s| s.join(" ")).unwrap_or_else(|| "all".into());
-    let params = format!(
-        "---\nlocale: en\nstart_at: !ruby/object:ActiveSupport::TimeWithZone
-  utc: {start}
-  zone: &1 !ruby/object:ActiveSupport::TimeZone
-    name: Etc/UTC
-  time: {start}
-end_at: !ruby/object:ActiveSupport::TimeWithZone
-  utc: {end}
-  zone: *1
-  time: {end}
-extra_text: '{range}
-  Enrollment States: {states};'\n",
-        start = date(start),
-        end = date(end)
-    );
-    Ok((
-        csv,
-        records.len() as i64,
-        format!("{range} Enrollment States: {states};"),
-        params,
-    ))
+    let mut parts = vec![
+        params.term_label(),
+        i18n::t(
+            &params.locale,
+            "account_reports.default.start_text",
+            "Start At: %{start_at};",
+            &[("start_at", &iso(start))],
+        ),
+        i18n::t(
+            &params.locale,
+            "account_reports.default.end_text",
+            "End At: %{end_at};",
+            &[("end_at", &iso(end))],
+        ),
+    ];
+    let course_lbl = params.course_label();
+    if !course_lbl.is_empty() {
+        parts.push(course_lbl.trim().to_owned());
+    }
+    if include {
+        parts.push(i18n::t(
+            &params.locale,
+            "account_reports.student.enrollment_state",
+            "Include Enrollment State: true;",
+            &[],
+        ));
+    }
+    let states_str = states.map(|s| s.join(" ")).unwrap_or_else(|| "all".into());
+    parts.push(i18n::t(
+        &params.locale,
+        "account_reports.student.enrollment_states",
+        "Enrollment States: %{states};",
+        &[("states", &states_str)],
+    ));
+    let extra_text = parts.join(" ");
+    let extra_pairs = vec![
+        ("start_at".into(), canvas_core::yaml::RubyValue::Str(iso(start))),
+        ("end_at".into(), canvas_core::yaml::RubyValue::Str(iso(end))),
+    ];
+    Ok((csv, records.len() as i64, extra_text, extra_pairs))
 }
