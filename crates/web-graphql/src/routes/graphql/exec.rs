@@ -210,7 +210,7 @@ impl Flat<'_> {
                         self.flatten(&f.selection_set.node, &ty, &[], &mut children, depth + 1)?;
                     }
                     if keep {
-                        out.push(Sel {
+                        merge(out, Sel {
                             key: f.alias.as_ref().unwrap_or(&f.name).node.to_string(),
                             name,
                             args,
@@ -232,7 +232,7 @@ impl Flat<'_> {
                     };
                     self.flatten(&fr.selection_set.node, &scope2, &conds2, &mut inner, depth + 1)?;
                     if keep {
-                        out.extend(inner);
+                        inner.into_iter().for_each(|sel| merge(out, sel));
                     }
                 }
                 Selection::FragmentSpread(sp) => {
@@ -246,12 +246,24 @@ impl Flat<'_> {
                     let mut inner = Vec::new();
                     self.flatten(&def.node.selection_set.node, &scope2, &conds2, &mut inner, depth + 1)?;
                     if keep {
-                        out.extend(inner);
+                        inner.into_iter().for_each(|sel| merge(out, sel));
                     }
                 }
             }
         }
         Some(())
+    }
+}
+
+/// Field merging: an identical leaf selected twice is one field, as in
+/// graphql-ruby. apollo-client adds `__typename` beside fragment spreads
+/// that already select it.
+fn merge(out: &mut Vec<Sel>, sel: Sel) {
+    let repeat = !sel.sub && out.iter().any(|o| {
+        !o.sub && o.key == sel.key && o.name == sel.name && o.args == sel.args && o.conds == sel.conds
+    });
+    if !repeat {
+        out.push(sel);
     }
 }
 
