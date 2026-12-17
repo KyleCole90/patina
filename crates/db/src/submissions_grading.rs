@@ -2141,26 +2141,33 @@ struct AssignmentChanged {
 
 /// `update_muted_status!`'s save: `muted`, then what Assignment's
 /// before_save callbacks assign, in order.
-const MUTED_SAVE_LEADING: &[&str] = &[
-    "muted",
-    "workflow_state",
-    "final_grader_id",
-    "grader_count",
-    "grader_names_visible_to_final_grader",
-    "grader_comments_visible_to_graders",
-    "graders_anonymous_to_graders",
-    "group_category_id",
-    "turnitin_enabled",
-    "vericite_enabled",
-    "anonymous_grading",
-    "moderated_grading",
-    "lti_context_id",
-    "title",
-    "peer_review_count",
-    "peer_reviews",
-    "context_type",
-    "points_possible",
-];
+fn muted_save_leading(moderated: bool, has_sis_id: bool) -> Vec<&'static str> {
+    let mut leading = vec!["muted", "workflow_state"];
+    // Assignments without moderation clear these attributes before validation.
+    if !moderated {
+        leading.extend([
+            "final_grader_id", "grader_count", "grader_names_visible_to_final_grader",
+            "grader_comments_visible_to_graders", "graders_anonymous_to_graders",
+        ]);
+    }
+    leading.extend([
+        "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading",
+        "moderated_grading", "lti_context_id",
+    ]);
+    if moderated {
+        leading.push("grader_count");
+    }
+    // The scoped uniqueness validator reads these attributes when the SIS
+    // ID is non-nil, before the default_values callback touches title.
+    if has_sis_id {
+        leading.extend(["root_account_id", "sis_source_id", "id"]);
+    }
+    if moderated {
+        leading.push("final_grader_id");
+    }
+    leading.extend(["title", "peer_review_count", "peer_reviews", "context_type", "points_possible"]);
+    leading
+}
 
 /// `find_or_create_submissions` assigns `assignment` and `user`, then
 /// `grade_student` the grade: the in-memory attribute order Rails versions.
@@ -3082,7 +3089,32 @@ pub async fn save_sticker(
     ).await
 }
 
+/// Attribute assignments in UpdateSubmissionGradeStatus. Excusing is a
+/// grade_student operation and follows that path instead of a direct save.
+pub enum SubmissionStatus {
+    Custom(Option<i64>),
+    Late(String),
+    Clear { explicit_none: bool },
+}
+
+pub async fn save_grade_status(
+    pool: &PgPool,
+    submission_id: i64,
+    status: SubmissionStatus,
+    grader_id: i64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    save_loaded_submission(
+        pool, submission_id, LoadedChange::Status(status, grader_id), false,
+        post_manually, discussion_checkpoints_enabled, request_id, now,
+    ).await
+}
+
 enum LoadedChange {
+    Status(SubmissionStatus, i64),
     Sticker(Option<String>),
     Resave,
     JobResave,
@@ -3113,6 +3145,25 @@ async fn save_loaded_submission(
         LoadedChange::Score(score) => {
             sub.score = Some(score);
             &["score", "workflow_state", "grade"][..]
+        }
+        LoadedChange::Status(status, grader_id) => {
+            sub.grader_id = Some(grader_id);
+            match status {
+                SubmissionStatus::Custom(id) => {
+                    sub.custom_grade_status_id = id;
+                    &["custom_grade_status_id", "grader_id", "workflow_state", "grade"][..]
+                }
+                SubmissionStatus::Late(status) => {
+                    sub.late_policy_status = Some(status);
+                    &["late_policy_status", "grader_id", "workflow_state", "grade"][..]
+                }
+                SubmissionStatus::Clear { explicit_none } => {
+                    sub.custom_grade_status_id = None;
+                    sub.late_policy_status = explicit_none.then(|| "none".to_string());
+                    sub.excused = Some(false);
+                    &["custom_grade_status_id", "late_policy_status", "excused", "grader_id", "workflow_state", "grade"][..]
+                }
+            }
         }
         LoadedChange::Sticker(sticker) => {
             sub.sticker = sticker;
@@ -4800,9 +4851,12 @@ async fn update_muted_status(
     .bind(local_assignment)
     .fetch_one(&mut *scope.tx)
     .await?;
+    // update!(muted:) validates the assignment. In particular a stale
+    // moderated assignment with zero graders cannot save a new version.
     let muted_changed = sqlx::query(
         "UPDATE assignments SET muted = $2, updated_at = $3
-         WHERE id = $1 AND COALESCE(muted, FALSE) IS DISTINCT FROM $2",
+         WHERE id = $1 AND COALESCE(muted, FALSE) IS DISTINCT FROM $2
+           AND (moderated_grading IS NOT TRUE OR grader_count > 0)",
     )
     .bind(local_assignment)
     .bind(has_unposted)
@@ -4817,7 +4871,11 @@ async fn update_muted_status(
             crate::assignment_versions::VersionError::Db(e) => e,
             crate::assignment_versions::VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
         })?;
-        crate::assignment_versions::insert_version(&mut scope.tx, local_assignment, &attrs.version_yaml(MUTED_SAVE_LEADING), now).await?;
+        let leading = muted_save_leading(
+            matches!(attrs.get("moderated_grading"), Some(Yaml::Bool(true))),
+            !matches!(attrs.get("sis_source_id"), None | Some(Yaml::Nil)),
+        );
+        crate::assignment_versions::insert_version(&mut scope.tx, local_assignment, &attrs.version_yaml(&leading), now).await?;
         sqlx::query(
             "UPDATE assignment_groups SET updated_at = $2
              WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)",
