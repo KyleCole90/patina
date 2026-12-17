@@ -19,7 +19,7 @@ pub struct SourcedidRows {
 
 pub async fn load(pool: &PgPool, course_id: i64, assignment_id: i64, user_id: i64) -> Result<SourcedidRows, sqlx::Error> {
     let course: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS(SELECT 1 FROM courses WHERE id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -28,7 +28,7 @@ pub async fn load(pool: &PgPool, course_id: i64, assignment_id: i64, user_id: i6
         return Ok(SourcedidRows::default());
     }
     let student: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+        "SELECT EXISTS(SELECT 1 FROM enrollments WHERE course_id = $1 AND user_id = $2
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment'))",
     )
@@ -37,7 +37,7 @@ pub async fn load(pool: &PgPool, course_id: i64, assignment_id: i64, user_id: i6
     .fetch_one(pool)
     .await?;
     let assignment_turnitin: Option<bool> = sqlx::query_scalar(
-        "SELECT turnitin_enabled FROM public.assignments
+        "SELECT turnitin_enabled FROM assignments
          WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND workflow_state <> 'deleted'",
     )
     .bind(assignment_id)
@@ -45,7 +45,7 @@ pub async fn load(pool: &PgPool, course_id: i64, assignment_id: i64, user_id: i6
     .fetch_optional(pool)
     .await?;
     let tag_url: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT url FROM public.content_tags WHERE context_type = 'Assignment' AND context_id = $1 ORDER BY id LIMIT 1",
+        "SELECT url FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 ORDER BY id LIMIT 1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)

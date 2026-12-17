@@ -725,11 +725,11 @@ pub async fn group_topic_has_student_entries(
 ) -> Result<bool, Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.discussion_entries de \
-           INNER JOIN public.enrollments e ON e.user_id = de.user_id AND e.course_id = $2 \
+           SELECT 1 FROM discussion_entries de \
+           INNER JOIN enrollments e ON e.user_id = de.user_id AND e.course_id = $2 \
              AND e.type = 'StudentEnrollment' AND e.workflow_state <> 'deleted' \
            WHERE de.discussion_topic_id = $1 AND de.workflow_state <> 'deleted' \
-             AND de.user_id IN (SELECT user_id FROM public.group_memberships \
+             AND de.user_id IN (SELECT user_id FROM group_memberships \
                WHERE group_id = $3 AND workflow_state <> 'deleted'))",
     )
     .bind(topic_id)
@@ -983,8 +983,8 @@ pub async fn unlink_topic_assignment(pool: &PgPool, topic_id: i64) -> Result<(),
 /// admins can see (`visible_to_admins_only?`, e.g. its lock date has passed).
 pub async fn active_course_admin_ids(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<Vec<i64>, Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
-         INNER JOIN public.users u ON u.id = e.user_id \
+        "SELECT DISTINCT e.user_id FROM enrollments e \
+         INNER JOIN users u ON u.id = e.user_id \
          WHERE e.course_id = $1 AND e.workflow_state = 'active' \
            AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
            AND (e.start_at IS NULL OR e.start_at <= $2) AND (e.end_at IS NULL OR e.end_at >= $2) \
@@ -1078,9 +1078,9 @@ pub async fn course_restricts_quantitative_data(pool: &PgPool, course_id: i64) -
 pub async fn missing_topic_group_constraint(pool: &PgPool, category_id: i64) -> Result<Option<String>, Error> {
     sqlx::query_scalar(
         "SELECT conname::text FROM pg_constraint
-         WHERE conrelid = 'public.discussion_topics'::regclass
-           AND confrelid = 'public.group_categories'::regclass AND contype = 'f'
-           AND NOT EXISTS (SELECT FROM public.group_categories WHERE id = $1)",
+         WHERE conrelid = 'discussion_topics'::regclass
+           AND confrelid = 'group_categories'::regclass AND contype = 'f'
+           AND NOT EXISTS (SELECT FROM group_categories WHERE id = $1)",
     )
     .bind(category_id)
     .fetch_optional(pool)

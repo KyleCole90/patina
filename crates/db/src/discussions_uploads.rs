@@ -16,7 +16,7 @@ const FOLDER_COLS: &str = "id, name, full_name, context_id, context_type, parent
 /// saved when missing. A user's folders take root account 0.
 pub async fn user_unfiled_folder(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(FolderRow, bool), sqlx::Error> {
     let find_root = format!(
-        "SELECT {FOLDER_COLS} FROM public.folders WHERE context_id = $1 AND context_type = 'User'
+        "SELECT {FOLDER_COLS} FROM folders WHERE context_id = $1 AND context_type = 'User'
            AND workflow_state <> 'deleted' AND parent_folder_id IS NULL AND name = 'my files' ORDER BY id LIMIT 1"
     );
     let mut created = false;
@@ -42,7 +42,7 @@ pub async fn user_unfiled_folder(pool: &PgPool, user_id: i64, now: NaiveDateTime
         }
     };
     let found = sqlx::query_as::<_, FolderRow>(&format!(
-        "SELECT {FOLDER_COLS} FROM public.folders WHERE context_id = $1 AND context_type = 'User'
+        "SELECT {FOLDER_COLS} FROM folders WHERE context_id = $1 AND context_type = 'User'
            AND parent_folder_id = $2 AND workflow_state = 'visible' AND (name SIMILAR TO 'unfiled(\\s\\d+)?')
          ORDER BY id LIMIT 1"
     ))
@@ -78,7 +78,7 @@ pub async fn md5_root_candidates(
     content_type: &str,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, filename FROM public.attachments WHERE md5 = $1 AND namespace = $2 AND root_attachment_id IS NULL
+        "SELECT id, filename FROM attachments WHERE md5 = $1 AND namespace = $2 AND root_attachment_id IS NULL
            AND content_type = $3 AND instfs_uuid IS NULL AND filename IS NOT NULL AND workflow_state <> 'pending_upload'",
     )
     .bind(md5)

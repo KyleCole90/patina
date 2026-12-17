@@ -37,7 +37,7 @@ pub async fn plugin_setting(
     name: &str,
 ) -> Result<Option<(Option<String>, Option<bool>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT settings, disabled FROM public.plugin_settings WHERE name = $1 ORDER BY id ASC LIMIT 1",
+        "SELECT settings, disabled FROM plugin_settings WHERE name = $1 ORDER BY id ASC LIMIT 1",
     )
     .bind(name)
     .fetch_optional(pool)

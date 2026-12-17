@@ -13,7 +13,7 @@ pub async fn settings(pool: &PgPool) -> Result<Vec<(String, Option<String>)>, sq
 
 /// `ContextExternalTool.find_by(id:).domain`.
 pub async fn tool_domain(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT domain FROM public.context_external_tools WHERE id = $1")
+    sqlx::query_scalar::<_, Option<String>>("SELECT domain FROM context_external_tools WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -26,8 +26,8 @@ pub async fn token_developer_key(
     crypted_token: &str,
 ) -> Result<Option<(Option<i64>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT t.developer_key_id, k.unified_tool_id FROM public.access_tokens t
-         LEFT JOIN public.developer_keys k ON k.id = t.developer_key_id WHERE t.crypted_token = $1",
+        "SELECT t.developer_key_id, k.unified_tool_id FROM access_tokens t
+         LEFT JOIN developer_keys k ON k.id = t.developer_key_id WHERE t.crypted_token = $1",
     )
     .bind(crypted_token)
     .fetch_optional(pool)
@@ -44,7 +44,7 @@ pub async fn client_configs(
 ) -> Result<Vec<(String, Option<i32>, Option<i32>, Option<i32>, Option<i32>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.type, c.throttle_maximum, c.throttle_high_water_mark, c.throttle_outflow, c.throttle_upfront_cost
-         FROM public.oauth_client_configs c
+         FROM oauth_client_configs c
          JOIN unnest($1::text[], $2::text[]) AS w(type, identifier) ON w.type = c.type AND w.identifier = c.identifier
          WHERE c.workflow_state <> 'deleted' AND c.root_account_id = ANY($3)",
     )

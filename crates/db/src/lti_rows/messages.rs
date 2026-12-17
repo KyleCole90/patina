@@ -30,7 +30,7 @@ pub async fn resolve(
         Target::Resource(link) => {
             let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
                 "SELECT vendor_code, product_code, resource_type_code, resource_url
-                 FROM public.lti_links WHERE resource_link_id = $1 LIMIT 1",
+                 FROM lti_links WHERE resource_link_id = $1 LIMIT 1",
             )
             .bind(link)
             .fetch_optional(pool)
@@ -58,8 +58,8 @@ pub async fn resolve(
     };
     let message = sqlx::query_as::<_, LaunchMessage>(
         "SELECT mh.id, rh.tool_proxy_id, rh.name, mh.launch_path, mh.parameters, mh.capabilities
-         FROM public.lti_message_handlers mh
-         JOIN public.lti_resource_handlers rh ON rh.id = mh.resource_handler_id
+         FROM lti_message_handlers mh
+         JOIN lti_resource_handlers rh ON rh.id = mh.resource_handler_id
          WHERE mh.id = $1 OR (rh.tool_proxy_id = ANY($2) AND rh.resource_type_code = $3 AND mh.message_type = $4)
          ORDER BY array_position($2, rh.tool_proxy_id), mh.id LIMIT 1",
     )

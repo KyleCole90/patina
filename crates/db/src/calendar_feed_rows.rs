@@ -6,7 +6,7 @@ use sqlx::PgPool;
 /// `find_user_from_uuid`: a merged user's old uuid (`UserPastLtiId`) first, then `users.uuid`.
 pub async fn user_id_for_feed_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i64>, sqlx::Error> {
     let past: Option<i64> = sqlx::query_scalar(
-        "SELECT u.id FROM public.user_past_lti_ids p JOIN public.users u ON u.id = p.user_id
+        "SELECT u.id FROM user_past_lti_ids p JOIN users u ON u.id = p.user_id
          WHERE p.user_uuid = $1 ORDER BY p.id LIMIT 1",
     )
     .bind(uuid)
@@ -15,7 +15,7 @@ pub async fn user_id_for_feed_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i
     if past.is_some() {
         return Ok(past);
     }
-    sqlx::query_scalar("SELECT id FROM public.users WHERE uuid = $1 ORDER BY id LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM users WHERE uuid = $1 ORDER BY id LIMIT 1")
         .bind(uuid)
         .fetch_optional(pool)
         .await
@@ -23,7 +23,7 @@ pub async fn user_id_for_feed_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i
 
 /// `Course.where(uuid:).first`.
 pub async fn course_id_for_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.courses WHERE uuid = $1 ORDER BY id LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM courses WHERE uuid = $1 ORDER BY id LIMIT 1")
         .bind(uuid)
         .fetch_optional(pool)
         .await
@@ -34,7 +34,7 @@ pub async fn course_names(
     pool: &PgPool,
     ids: &[i64],
 ) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, course_code FROM public.courses WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name, course_code FROM courses WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -46,7 +46,7 @@ pub async fn course_active_assignment_ids(
     course_id: i64,
 ) -> Result<Vec<(i64, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, has_sub_assignments FROM public.assignments
+        "SELECT id, has_sub_assignments FROM assignments
          WHERE context_type = 'Course' AND context_id = $1 AND type = 'Assignment'
            AND workflow_state <> 'deleted'
          ORDER BY id",
@@ -62,7 +62,7 @@ pub async fn active_sub_assignment_ids(
     parent_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.assignments
+        "SELECT id FROM assignments
          WHERE type = 'SubAssignment' AND parent_assignment_id = ANY($1)
            AND workflow_state <> 'deleted'
          ORDER BY id",
@@ -80,7 +80,7 @@ pub async fn reply_to_entry_required_counts(
 ) -> Result<Vec<(i64, Option<i32>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT ON (assignment_id) assignment_id, reply_to_entry_required_count
-         FROM public.discussion_topics
+         FROM discussion_topics
          WHERE assignment_id = ANY($1) AND root_topic_id IS NULL
          ORDER BY assignment_id, created_at, id",
     )
@@ -99,13 +99,13 @@ pub async fn context_user_names(
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     let sql = match context_type {
         "Course" => {
-            "SELECT u.id, u.name FROM public.users u WHERE u.id = ANY($2) AND EXISTS (
-               SELECT 1 FROM public.enrollments e
+            "SELECT u.id, u.name FROM users u WHERE u.id = ANY($2) AND EXISTS (
+               SELECT 1 FROM enrollments e
                WHERE e.user_id = u.id AND e.course_id = $1 AND e.workflow_state <> 'deleted')"
         }
         _ => {
-            "SELECT u.id, u.name FROM public.users u WHERE u.id = ANY($2) AND EXISTS (
-               SELECT 1 FROM public.group_memberships m
+            "SELECT u.id, u.name FROM users u WHERE u.id = ANY($2) AND EXISTS (
+               SELECT 1 FROM group_memberships m
                WHERE m.user_id = u.id AND m.group_id = $1 AND m.workflow_state <> 'deleted')"
         }
     };
@@ -130,9 +130,10 @@ pub async fn log_user_asset_access(
     let asset_code = asset_code.to_owned();
     crate::asset_access::after_answer(async move {
         let pool = &pool;
+        let asset_code = crate::asset_access::local_asset_code(&asset_code);
         let asset_code = asset_code.as_str();
         let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
-            "SELECT id, view_score FROM public.asset_user_accesses
+            "SELECT id, view_score FROM asset_user_accesses
              WHERE user_id = $1 AND context_id = $1 AND context_type = 'User' AND asset_code = $2
              ORDER BY id LIMIT 1",
         )
@@ -141,7 +142,7 @@ pub async fn log_user_asset_access(
         .fetch_optional(pool)
         .await?;
         if let Some((id, view_score)) = existing {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query(
                 "UPDATE asset_user_accesses
                  SET view_score = $2, last_access = $3, updated_at = $3,
                      action_level = CASE WHEN action_level = 'participate' THEN action_level ELSE 'view' END
@@ -154,7 +155,7 @@ pub async fn log_user_asset_access(
             .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|_| crate::asset_access::record(id, false))
         } else {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query_scalar::<_, i64>(
                 "INSERT INTO asset_user_accesses
                     (asset_code, asset_group_code, user_id, context_id, context_type,
                      last_access, created_at, updated_at, asset_category, view_score,

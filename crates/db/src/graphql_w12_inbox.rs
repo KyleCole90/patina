@@ -192,7 +192,7 @@ pub async fn course_section_dates(
 ) -> Result<Vec<(i64, Option<chrono::NaiveDateTime>, bool)>, Error> {
     sqlx::query_as(
         "SELECT id, end_at, COALESCE(restrict_enrollments_to_section_dates, false)
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
@@ -204,11 +204,11 @@ pub async fn course_section_dates(
 pub async fn first_associated_root_account(pool: &PgPool, user_id: i64) -> Result<Option<i64>, Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT COALESCE(NULLIF(a.root_account_id, 0), a.id) AS rid
-         FROM public.accounts a
+         FROM accounts a
          WHERE a.workflow_state <> 'deleted'
-           AND (EXISTS (SELECT 1 FROM public.user_account_associations uaa
+           AND (EXISTS (SELECT 1 FROM user_account_associations uaa
                          WHERE uaa.user_id = $1 AND uaa.account_id = a.id)
-             OR EXISTS (SELECT 1 FROM public.pseudonyms p
+             OR EXISTS (SELECT 1 FROM pseudonyms p
                          WHERE p.user_id = $1 AND p.account_id = a.id AND p.workflow_state <> 'deleted'))
          ORDER BY rid ASC
          LIMIT 1",
@@ -224,7 +224,7 @@ pub async fn available_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, 
         return Ok(Vec::new());
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.users
+        "SELECT id FROM users
          WHERE id = ANY($1) AND workflow_state IN ('registered', 'pre_registered')",
     )
     .bind(ids)
@@ -235,7 +235,7 @@ pub async fn available_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, 
 /// Whether `user_id` has an active membership in `group_id`.
 pub async fn has_group_membership(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.group_memberships
+        "SELECT EXISTS(SELECT 1 FROM group_memberships
          WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted')",
     )
     .bind(group_id)
@@ -264,11 +264,11 @@ pub async fn message_attachments(pool: &PgPool, message_id: i64) -> Result<Vec<M
     sqlx::query_as(
         "SELECT a.id, a.display_name, a.filename, a.content_type, a.uuid, a.file_state,
                 a.locked, a.unlock_at, a.lock_at,
-                (SELECT t.id FROM public.thumbnails t
+                (SELECT t.id FROM thumbnails t
                  WHERE t.parent_id = a.id AND t.thumbnail = 'thumb'
                  ORDER BY t.id ASC LIMIT 1) AS thumbnail_id
-         FROM public.attachment_associations aa
-         JOIN public.attachments a ON a.id = aa.attachment_id
+         FROM attachment_associations aa
+         JOIN attachments a ON a.id = aa.attachment_id
          WHERE aa.context_type = 'ConversationMessage' AND aa.context_id = $1
          ORDER BY aa.id ASC",
     )
@@ -280,7 +280,7 @@ pub async fn message_attachments(pool: &PgPool, message_id: i64) -> Result<Vec<M
 /// Whether `CanvasKaltura::ClientV3.config` is non-nil (plugin_settings `kaltura` exists with partner_id & subpartner_id).
 pub async fn kaltura_plugin_settings(pool: &PgPool) -> Result<Option<String>, Error> {
     sqlx::query_scalar(
-        "SELECT settings FROM public.plugin_settings
+        "SELECT settings FROM plugin_settings
          WHERE name = 'kaltura' AND (disabled IS NULL OR disabled = false)
          ORDER BY id ASC LIMIT 1",
     )

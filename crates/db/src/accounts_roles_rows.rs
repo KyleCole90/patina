@@ -55,7 +55,7 @@ pub async fn list_account_users(
         qb.push_bind(pat.clone());
         qb.push(") ESCAPE '!' OR LOWER(p.sis_user_id) LIKE LOWER(");
         qb.push_bind(pat.clone());
-        qb.push(") ESCAPE '!')) OR EXISTS (SELECT 1 FROM public.communication_channels cc WHERE cc.user_id = u.id AND cc.workflow_state <> 'deleted' AND LOWER(cc.path) LIKE LOWER(");
+        qb.push(") ESCAPE '!')) OR EXISTS (SELECT 1 FROM communication_channels cc WHERE cc.user_id = u.id AND cc.workflow_state <> 'deleted' AND LOWER(cc.path) LIKE LOWER(");
         qb.push_bind(pat);
         qb.push(") ESCAPE '!')");
         if st.bytes().all(|b| b.is_ascii_digit()) {
@@ -112,7 +112,7 @@ pub async fn find_account_user_by_id(
 }
 
 pub async fn find_user_by_id(pool: &PgPool, id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, workflow_state FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT id, workflow_state FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -125,8 +125,8 @@ pub async fn find_user_by_sis(
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT u.id, u.workflow_state
-         FROM public.users u
-         INNER JOIN public.pseudonyms p ON p.user_id = u.id
+         FROM users u
+         INNER JOIN pseudonyms p ON p.user_id = u.id
          WHERE p.account_id = $1 AND p.sis_user_id = $2 AND p.workflow_state <> 'deleted'
          ORDER BY p.position ASC, p.id ASC
          LIMIT 1",
@@ -141,7 +141,7 @@ pub async fn find_existing_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i6
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.users WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -156,7 +156,7 @@ pub async fn user_has_pseudonym_in_accounts(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM public.pseudonyms
+             SELECT 1 FROM pseudonyms
              WHERE user_id = $1 AND account_id = ANY($2) AND workflow_state <> 'deleted'
          )",
     )
@@ -172,7 +172,7 @@ pub async fn user_has_any_active_pseudonym(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM public.pseudonyms
+             SELECT 1 FROM pseudonyms
              WHERE user_id = $1 AND workflow_state <> 'deleted'
          )",
     )
@@ -493,7 +493,7 @@ pub async fn active_role_with_name_exists(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM public.roles
+             SELECT 1 FROM roles
              WHERE account_id = $1 AND name = $2 AND workflow_state = 'active'
                AND ($3::bigint IS NULL OR id <> $3)
          )",
@@ -719,7 +719,7 @@ pub async fn manage_role_override(
 
 pub async fn enabled_plugins(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT name FROM public.plugin_settings WHERE disabled IS NOT TRUE",
+        "SELECT name FROM plugin_settings WHERE disabled IS NOT TRUE",
     )
     .fetch_all(pool)
     .await
@@ -765,16 +765,16 @@ pub struct AdminNoticeUser {
 pub async fn admin_notice_user(pool: &PgPool, user_id: i64) -> Result<Option<AdminNoticeUser>, sqlx::Error> {
     sqlx::query_as(
         "SELECT u.name, u.workflow_state,
-                (SELECT path FROM public.communication_channels
+                (SELECT path FROM communication_channels
                  WHERE user_id = u.id AND path_type = 'email' AND workflow_state <> 'retired'
                  ORDER BY position, id LIMIT 1) AS email,
-                (SELECT unique_id FROM public.pseudonyms
+                (SELECT unique_id FROM pseudonyms
                  WHERE user_id = u.id AND workflow_state <> 'deleted'
                  ORDER BY position, id LIMIT 1) AS login,
-                (SELECT confirmation_code FROM public.communication_channels
+                (SELECT confirmation_code FROM communication_channels
                  WHERE user_id = u.id AND workflow_state <> 'retired'
                  ORDER BY position, id LIMIT 1) AS cc_code
-         FROM public.users u WHERE u.id = $1",
+         FROM users u WHERE u.id = $1",
     )
     .bind(user_id)
     .fetch_optional(pool)

@@ -13,11 +13,11 @@ use crate::modules_rows::PlainCheckpoint;
 /// review sub, other children, an estimated duration).
 pub async fn duplicable_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Option<Vec<PlainCheckpoint>>, sqlx::Error> {
     let blocked: bool = sqlx::query_scalar(
-        "SELECT NOT COALESCE((SELECT has_sub_assignments FROM public.assignments WHERE id = $1), false)
-           OR EXISTS (SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted'
+        "SELECT NOT COALESCE((SELECT has_sub_assignments FROM assignments WHERE id = $1), false)
+           OR EXISTS (SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted'
                       AND (type <> 'SubAssignment' OR sub_assignment_tag NOT IN ('reply_to_topic', 'reply_to_entry')))
-           OR EXISTS (SELECT 1 FROM public.estimated_durations WHERE assignment_id IN
-                      (SELECT id FROM public.assignments WHERE id = $1 OR parent_assignment_id = $1))",
+           OR EXISTS (SELECT 1 FROM estimated_durations WHERE assignment_id IN
+                      (SELECT id FROM assignments WHERE id = $1 OR parent_assignment_id = $1))",
     )
     .bind(parent_id)
     .fetch_one(pool)
@@ -27,7 +27,7 @@ pub async fn duplicable_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Opt
     }
     // `sub_assignments.each`: the association's SQL, no ORDER BY
     let rows = sqlx::query_as(
-        "SELECT id, sub_assignment_tag AS tag, points_possible, due_at, unlock_at, lock_at FROM public.assignments
+        "SELECT id, sub_assignment_tag AS tag, points_possible, due_at, unlock_at, lock_at FROM assignments
          WHERE type = 'SubAssignment' AND parent_assignment_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(parent_id)
@@ -38,7 +38,7 @@ pub async fn duplicable_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Opt
 
 /// An assignment's `position`.
 pub async fn assignment_list_position(pool: &PgPool, id: i64) -> Result<Option<i32>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<i32>>("SELECT position FROM public.assignments WHERE id = $1")
+    sqlx::query_scalar::<_, Option<i32>>("SELECT position FROM assignments WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await

@@ -82,7 +82,7 @@ pub async fn find_active_account_by_sis(
                 allowed_services, settings, uuid, default_locale, stuck_sis_fields,
                 lti_guid, course_template_id, brand_config_md5, allow_sis_import,
                 created_at, updated_at
-         FROM public.accounts
+         FROM accounts
          WHERE root_account_id = $1 AND sis_source_id = $2 AND workflow_state <> 'deleted'
          LIMIT 1",
     )
@@ -104,7 +104,7 @@ pub async fn find_active_account_by_integration_id(
                 allowed_services, settings, uuid, default_locale, stuck_sis_fields,
                 lti_guid, course_template_id, brand_config_md5, allow_sis_import,
                 created_at, updated_at
-         FROM public.accounts
+         FROM accounts
          WHERE root_account_id = $1 AND integration_id = $2 AND workflow_state <> 'deleted'
          LIMIT 1",
     )
@@ -149,7 +149,7 @@ pub async fn account_chain(pool: &PgPool, id: i64) -> Result<Vec<AccountRow>, sq
 }
 
 pub async fn user_is_fake_student(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT workflow_state = 'fake_student' FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT workflow_state = 'fake_student' FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -164,20 +164,20 @@ pub async fn user_adminable_account_ids(
     order_by_name: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let sql = if order_by_name {
-        "SELECT a.id FROM public.accounts a
+        "SELECT a.id FROM accounts a
          WHERE a.workflow_state <> 'deleted'
            AND a.id IN (
                SELECT DISTINCT au.account_id
-               FROM public.account_users au
+               FROM account_users au
                WHERE au.user_id = $1 AND au.workflow_state = 'active'
            )
          ORDER BY a.name ASC, a.id ASC"
     } else {
-        "SELECT a.id FROM public.accounts a
+        "SELECT a.id FROM accounts a
          WHERE a.workflow_state <> 'deleted'
            AND a.id IN (
                SELECT DISTINCT au.account_id
-               FROM public.account_users au
+               FROM account_users au
                WHERE au.user_id = $1 AND au.workflow_state = 'active'
            )
          ORDER BY a.id ASC"
@@ -342,12 +342,12 @@ pub async fn course_accounts_for_user(
     user_id: i64,
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name FROM public.accounts
+        "SELECT id, name FROM accounts
          WHERE id IN (
              SELECT DISTINCT a.id
-             FROM public.accounts a
-             INNER JOIN public.courses c ON c.account_id = a.id
-             INNER JOIN public.enrollments e ON e.course_id = c.id
+             FROM accounts a
+             INNER JOIN courses c ON c.account_id = a.id
+             INNER JOIN enrollments e ON e.course_id = c.id
              WHERE e.user_id = $1
                AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
                AND (
@@ -376,8 +376,8 @@ pub async fn find_terms_of_service(
 ) -> Result<Option<TosRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT tos.id, tos.terms_type, c.content
-         FROM public.terms_of_services tos
-         LEFT JOIN public.terms_of_service_contents c ON c.id = tos.terms_of_service_content_id
+         FROM terms_of_services tos
+         LEFT JOIN terms_of_service_contents c ON c.id = tos.terms_of_service_content_id
          WHERE tos.account_id = $1 AND tos.workflow_state <> 'deleted'
          LIMIT 1",
     )
@@ -554,7 +554,7 @@ pub async fn sis_source_id_taken(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM public.accounts
+             SELECT 1 FROM accounts
              WHERE root_account_id = $1
                AND sis_source_id = $2
                AND workflow_state <> 'deleted'
@@ -653,15 +653,15 @@ pub async fn sub_account_has_active_courses(
 ) -> Result<bool, sqlx::Error> {
     let sql = if is_root {
         "SELECT EXISTS(
-             SELECT 1 FROM public.courses
+             SELECT 1 FROM courses
              WHERE root_account_id = $1 AND workflow_state <> 'deleted'
          )"
     } else {
         "SELECT EXISTS(
-             SELECT 1 FROM public.courses c
+             SELECT 1 FROM courses c
              WHERE c.workflow_state <> 'deleted'
                AND EXISTS (
-                   SELECT 1 FROM public.course_account_associations caa
+                   SELECT 1 FROM course_account_associations caa
                    WHERE caa.account_id = $1 AND caa.course_section_id IS NULL AND caa.course_id = c.id
                )
          )"
@@ -675,7 +675,7 @@ pub async fn sub_account_has_active_children(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM public.accounts
+             SELECT 1 FROM accounts
              WHERE parent_account_id = $1 AND workflow_state <> 'deleted'
          )",
     )
@@ -745,7 +745,7 @@ impl CopiedAsset {
     }
 
     pub async fn exists(self, pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM public.{} WHERE id = $1)", self.table()))
+        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {} WHERE id = $1)", self.table()))
             .bind(id).fetch_one(pool).await
     }
 }
@@ -754,7 +754,7 @@ pub async fn course_passback_status(
     pool: &PgPool, course_id: i64,
 ) -> Result<Option<crate::enrollments_store::PassbackStatusRow>, sqlx::Error> {
     sqlx::query_as("SELECT id, course_id, course_section_id, status, message, grades_posted_at
-                    FROM public.sis_post_grades_statuses WHERE course_id = $1 ORDER BY id DESC LIMIT 1")
+                    FROM sis_post_grades_statuses WHERE course_id = $1 ORDER BY id DESC LIMIT 1")
         .bind(course_id).fetch_optional(pool).await
 }
 
@@ -791,7 +791,7 @@ pub struct CoursesApiFilter {
 fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &CoursesApiFilter) {
     qb.push(" FROM courses");
     if let Some((kind, key)) = &f.copied_asset {
-        qb.push(" INNER JOIN public.").push(kind.table())
+        qb.push(" INNER JOIN ").push(kind.table())
             .push(" AS copied ON copied.context_id = courses.id AND copied.context_type = 'Course' AND copied.migration_id = ")
             .push_bind(key.clone());
         if matches!(kind, CopiedAsset::ModuleItem) {
@@ -1112,17 +1112,17 @@ pub async fn resolve_user_id_by_sis(
 ) -> Result<Option<i64>, sqlx::Error> {
     let sql = match kind {
         "sis_user_id" => {
-            "SELECT user_id FROM public.pseudonyms
+            "SELECT user_id FROM pseudonyms
              WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state <> 'deleted'
              ORDER BY id LIMIT 1"
         }
         "sis_login_id" => {
-            "SELECT user_id FROM public.pseudonyms
+            "SELECT user_id FROM pseudonyms
              WHERE account_id = $1 AND LOWER(unique_id) = LOWER($2) AND workflow_state <> 'deleted'
              ORDER BY id LIMIT 1"
         }
         "sis_integration_id" => {
-            "SELECT user_id FROM public.pseudonyms
+            "SELECT user_id FROM pseudonyms
              WHERE account_id = $1 AND integration_id = $2 AND workflow_state <> 'deleted'
              ORDER BY id LIMIT 1"
         }
@@ -1145,12 +1145,12 @@ pub async fn resolve_account_id_by_sis(
 ) -> Result<Option<i64>, sqlx::Error> {
     let sql = match kind {
         "sis_account_id" => {
-            "SELECT id FROM public.accounts
+            "SELECT id FROM accounts
              WHERE root_account_id = $1 AND sis_source_id = $2 AND workflow_state <> 'deleted'
              ORDER BY id LIMIT 1"
         }
         "sis_integration_id" => {
-            "SELECT id FROM public.accounts
+            "SELECT id FROM accounts
              WHERE root_account_id = $1 AND integration_id = $2 AND workflow_state <> 'deleted'
              ORDER BY id LIMIT 1"
         }
@@ -1171,7 +1171,7 @@ pub async fn user_in_root_account(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM public.user_account_associations
+             SELECT 1 FROM user_account_associations
              WHERE account_id = $1 AND user_id = $2
          )",
     )
@@ -1392,7 +1392,7 @@ pub async fn find_terms_of_service_full(
 ) -> Result<Option<TermsOfServiceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, terms_type, passive, terms_of_service_content_id, account_id
-         FROM public.terms_of_services
+         FROM terms_of_services
          WHERE account_id = $1",
     )
     .bind(account_id)
@@ -1469,7 +1469,7 @@ pub async fn find_terms_of_service_content(
 ) -> Result<Option<TermsOfServiceContentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, content, account_id
-         FROM public.terms_of_service_contents
+         FROM terms_of_service_contents
          WHERE account_id = $1",
     )
     .bind(account_id)

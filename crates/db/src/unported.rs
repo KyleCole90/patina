@@ -15,12 +15,12 @@ async fn exists(pool: &PgPool, sql: &str, id: Option<i64>) -> Result<bool, sqlx:
 
 /// `NavMenuLink` rows, which add user and course navigation tabs.
 pub async fn nav_menu_links(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    exists(pool, "SELECT EXISTS (SELECT 1 FROM public.nav_menu_links)", None).await
+    exists(pool, "SELECT EXISTS (SELECT 1 FROM nav_menu_links)", None).await
 }
 
 /// Global announcements (`AccountNotification`).
 pub async fn account_notifications(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    exists(pool, "SELECT EXISTS (SELECT 1 FROM public.account_notifications)", None).await
+    exists(pool, "SELECT EXISTS (SELECT 1 FROM account_notifications)", None).await
 }
 
 /// Group memberships that aren't deleted: the Groups nav link and
@@ -28,7 +28,7 @@ pub async fn account_notifications(pool: &PgPool) -> Result<bool, sqlx::Error> {
 pub async fn group_memberships(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     exists(
         pool,
-        "SELECT EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted')",
         Some(user_id),
     )
     .await
@@ -44,11 +44,11 @@ pub async fn has_current_active_groups(
     sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1
-           FROM public.group_memberships gm
-           JOIN public.groups g ON g.id = gm.group_id
-           LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id
-           LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
-           LEFT JOIN public.accounts a ON g.context_type = 'Account' AND a.id = g.context_id
+           FROM group_memberships gm
+           JOIN groups g ON g.id = gm.group_id
+           LEFT JOIN courses c ON g.context_type = 'Course' AND c.id = g.context_id
+           LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
+           LEFT JOIN accounts a ON g.context_type = 'Account' AND a.id = g.context_id
            WHERE gm.user_id = $1
              AND gm.workflow_state = 'accepted'
              AND g.non_collaborative = false
@@ -83,7 +83,7 @@ pub async fn preference_value(
     key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT value FROM public.user_preference_values
+        "SELECT value FROM user_preference_values
          WHERE user_id = $1 AND key = $2 AND sub_key IS NULL
          LIMIT 1",
     )
@@ -111,7 +111,7 @@ pub async fn user_preference_values_besides(pool: &PgPool, user_id: i64, nicknam
 }
 
 const USER_PREFERENCE_VALUES_SQL: &str = "SELECT EXISTS (
-            SELECT 1 FROM public.user_preference_values
+            SELECT 1 FROM user_preference_values
             WHERE user_id = $1
               AND key NOT IN (
                 'gradebook_version', 'gradebook_settings',
@@ -135,9 +135,9 @@ const USER_PREFERENCE_VALUES_SQL: &str = "SELECT EXISTS (
 async fn k5_chain(pool: &PgPool, start: &str, id: i64) -> Result<bool, sqlx::Error> {
     let sql = format!(
         r"WITH RECURSIVE k5 AS (
-            SELECT id FROM public.accounts WHERE settings LIKE '%enable_as_k5_account%'
+            SELECT id FROM accounts WHERE settings LIKE '%enable_as_k5_account%'
             UNION
-            SELECT m[1]::bigint FROM public.accounts a,
+            SELECT m[1]::bigint FROM accounts a,
               regexp_matches(substring(a.settings FROM E'k5_accounts:\n((?:- [0-9]+\n)+)'), '- ([0-9]+)', 'g') m
             WHERE a.settings LIKE E'%k5_accounts:\n- %'
           ),
@@ -145,7 +145,7 @@ async fn k5_chain(pool: &PgPool, start: &str, id: i64) -> Result<bool, sqlx::Err
           chain AS (
             SELECT id FROM start
             UNION
-            SELECT a.parent_account_id FROM public.accounts a JOIN chain ON a.id = chain.id
+            SELECT a.parent_account_id FROM accounts a JOIN chain ON a.id = chain.id
             WHERE a.parent_account_id IS NOT NULL
           )
           SELECT EXISTS (SELECT 1 FROM chain JOIN k5 USING (id))"
@@ -158,8 +158,8 @@ async fn k5_chain(pool: &PgPool, start: &str, id: i64) -> Result<bool, sqlx::Err
 pub async fn k5_user_association(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     k5_chain(
         pool,
-        "SELECT c.account_id AS id FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id WHERE e.user_id = $1
-         UNION SELECT account_id FROM public.account_users WHERE user_id = $1",
+        "SELECT c.account_id AS id FROM enrollments e JOIN courses c ON c.id = e.course_id WHERE e.user_id = $1
+         UNION SELECT account_id FROM account_users WHERE user_id = $1",
         user_id,
     )
     .await
@@ -167,7 +167,7 @@ pub async fn k5_user_association(pool: &PgPool, user_id: i64) -> Result<bool, sq
 
 /// `Course#elementary_enabled?` or `use_classic_font_in_k5?` could be true.
 pub async fn k5_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
-    k5_chain(pool, "SELECT account_id AS id FROM public.courses WHERE id = $1", course_id).await
+    k5_chain(pool, "SELECT account_id AS id FROM courses WHERE id = $1", course_id).await
 }
 
 /// `tab_configuration` of each course in
@@ -175,10 +175,10 @@ pub async fn k5_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Erro
 /// (the K-5 dashboard's `HIDE_K5_DASHBOARD_GRADES_TAB`).
 pub async fn k5_active_course_tab_configs(pool: &PgPool, user_id: i64) -> Result<Vec<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT c.tab_configuration FROM public.courses c
+        "SELECT c.tab_configuration FROM courses c
          WHERE NOT c.homeroom_course AND c.id IN (
-           SELECT e.course_id FROM public.enrollments e
-           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           SELECT e.course_id FROM enrollments e
+           JOIN enrollment_states es ON es.enrollment_id = e.id
            WHERE e.user_id = $1 AND es.state = 'active')",
     )
     .bind(user_id)

@@ -5,7 +5,7 @@ use sqlx::{FromRow, PgPool};
 
 /// `Pseudonym.find(id)`: `(user_id, account_id)`.
 pub async fn pseudonym_owner(pool: &PgPool, id: i64) -> Result<Option<(i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT user_id, account_id FROM public.pseudonyms WHERE id = $1")
+    sqlx::query_as("SELECT user_id, account_id FROM pseudonyms WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -29,7 +29,7 @@ pub async fn channel_for_nonce(
 ) -> Result<Option<ResetChannel>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.id, c.workflow_state, c.path_type, c.build_pseudonym_on_confirm
-         FROM public.communication_channels c
+         FROM communication_channels c
          WHERE c.user_id = $1 AND c.confirmation_code = $2
            AND (c.confirmation_code_expires_at IS NULL OR c.confirmation_code_expires_at > $3)
          ORDER BY c.position, c.id LIMIT 1",
@@ -42,7 +42,7 @@ pub async fn channel_for_nonce(
 }
 
 pub async fn user_workflow_state(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT workflow_state FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT workflow_state FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await

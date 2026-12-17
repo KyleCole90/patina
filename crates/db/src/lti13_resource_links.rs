@@ -16,7 +16,7 @@ pub struct PrimaryLink {
 /// `assignment.lti_resource_links.empty?` (every workflow state).
 pub async fn assignment_has_links(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.lti_resource_links WHERE context_type = 'Assignment' AND context_id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM lti_resource_links WHERE context_type = 'Assignment' AND context_id = $1)",
     )
     .bind(assignment_id)
     .fetch_one(pool)
@@ -26,8 +26,8 @@ pub async fn assignment_has_links(pool: &PgPool, assignment_id: i64) -> Result<b
 /// `primary_resource_link`: `find_by(resource_link_uuid: lti_context_id, context: self)`.
 pub async fn primary_link(pool: &PgPool, assignment_id: i64) -> Result<Option<PrimaryLink>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT l.id, l.custom::text AS custom, l.url, l.title FROM public.lti_resource_links l
-         JOIN public.assignments a ON a.id = $1
+        "SELECT l.id, l.custom::text AS custom, l.url, l.title FROM lti_resource_links l
+         JOIN assignments a ON a.id = $1
          WHERE l.resource_link_uuid::text = a.lti_context_id
            AND l.context_type = 'Assignment' AND l.context_id = $1 LIMIT 1",
     )
@@ -77,7 +77,7 @@ pub struct LineItem {
 /// `assignment.line_items.order(:created_at).first`
 pub async fn assignment_line_item(pool: &PgPool, assignment_id: i64) -> Result<Option<LineItem>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, label, score_maximum, start_date_time, end_date_time FROM public.lti_line_items
+        "SELECT id, label, score_maximum, start_date_time, end_date_time FROM lti_line_items
          WHERE assignment_id = $1 ORDER BY created_at LIMIT 1",
     )
     .bind(assignment_id)

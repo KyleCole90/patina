@@ -7,7 +7,7 @@ use sqlx::{FromRow, PgPool};
 pub async fn course_has_active_groups(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.groups
+            SELECT 1 FROM groups
             WHERE context_type = 'Course'
               AND context_id = $1
               AND workflow_state != 'deleted'
@@ -26,7 +26,7 @@ pub async fn course_has_wiki_pages(pool: &PgPool, wiki_id: Option<i64>) -> Resul
     };
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.wiki_pages
+            SELECT 1 FROM wiki_pages
             WHERE wiki_id = $1
               AND workflow_state != 'deleted'
         )",
@@ -41,7 +41,7 @@ pub async fn course_self_enrollment_code(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT self_enrollment_code FROM public.courses WHERE id = $1")
+    sqlx::query_scalar("SELECT self_enrollment_code FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await
@@ -70,7 +70,7 @@ pub async fn first_course_enrollment_detail(
         sqlx::query_as(
             "SELECT id, type, workflow_state, COALESCE(uuid, '') AS uuid,
                     self_enrolled, associated_user_id
-             FROM public.enrollments
+             FROM enrollments
              WHERE course_id = $1 AND user_id = $2 AND associated_user_id = $3
              ORDER BY id ASC
              LIMIT 1",
@@ -84,7 +84,7 @@ pub async fn first_course_enrollment_detail(
         sqlx::query_as(
             "SELECT id, type, workflow_state, COALESCE(uuid, '') AS uuid,
                     self_enrolled, associated_user_id
-             FROM public.enrollments
+             FROM enrollments
              WHERE course_id = $1 AND user_id = $2
              ORDER BY id ASC
              LIMIT 1",
@@ -106,8 +106,8 @@ pub async fn user_is_student_or_fake_student(
     sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1
-            FROM public.enrollments e
-            JOIN public.enrollment_states es ON es.enrollment_id = e.id
+            FROM enrollments e
+            JOIN enrollment_states es ON es.enrollment_id = e.id
             WHERE e.course_id = $1
               AND e.user_id = $2
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -127,7 +127,7 @@ pub async fn user_has_student_enrollment(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments
+            SELECT 1 FROM enrollments
             WHERE user_id = $1
               AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
               AND workflow_state NOT IN ('rejected', 'inactive', 'deleted')
@@ -154,7 +154,7 @@ pub async fn grading_standard_by_id(
 ) -> Result<Option<GradingStandardDetail>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, data, version, points_based, scaling_factor::double precision AS scaling_factor
-         FROM public.grading_standards
+         FROM grading_standards
          WHERE id = $1",
     )
     .bind(id)
@@ -178,7 +178,7 @@ pub async fn active_outcome_proficiency_id(
     context_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.outcome_proficiencies
+        "SELECT id FROM outcome_proficiencies
          WHERE context_type = $1 AND context_id = $2 AND workflow_state = 'active'
          LIMIT 1",
     )
@@ -195,7 +195,7 @@ pub async fn outcome_proficiency_ratings(
 ) -> Result<Vec<OutcomeProficiencyRatingRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT description, points, mastery, color
-         FROM public.outcome_proficiency_ratings
+         FROM outcome_proficiency_ratings
          WHERE outcome_proficiency_id = $1 AND workflow_state = 'active'
          ORDER BY points DESC, id ASC",
     )
@@ -229,7 +229,7 @@ pub async fn k5_latest_announcement_candidates(
         sqlx::query_as(
             "SELECT id, COALESCE(is_section_specific, false) AS is_section_specific,
                     COALESCE(unlock_at, delayed_post_at, posted_at, created_at) AS effective_date
-             FROM public.discussion_topics
+             FROM discussion_topics
              WHERE type = 'Announcement'
                AND context_type = 'Course'
                AND context_id = $1
@@ -247,7 +247,7 @@ pub async fn k5_latest_announcement_candidates(
         sqlx::query_as(
             "SELECT dt.id, COALESCE(dt.is_section_specific, false) AS is_section_specific,
                     COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) AS effective_date
-             FROM public.discussion_topics dt
+             FROM discussion_topics dt
              WHERE dt.type = 'Announcement'
                AND dt.context_type = 'Course'
                AND dt.context_id = $1
@@ -259,8 +259,8 @@ pub async fn k5_latest_announcement_candidates(
                    COALESCE(dt.is_section_specific, false) = true
                    AND EXISTS (
                      SELECT 1
-                     FROM public.discussion_topic_section_visibilities dtsv
-                     JOIN public.enrollments e ON e.course_section_id = dtsv.course_section_id
+                     FROM discussion_topic_section_visibilities dtsv
+                     JOIN enrollments e ON e.course_section_id = dtsv.course_section_id
                      WHERE dtsv.discussion_topic_id = dt.id
                        AND dtsv.workflow_state = 'active'
                        AND e.user_id = ANY($5)
@@ -289,7 +289,7 @@ pub async fn user_observing_full_course(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments
+            SELECT 1 FROM enrollments
             WHERE course_id = $1
               AND user_id = $2
               AND type = 'ObserverEnrollment'
@@ -313,8 +313,8 @@ pub async fn observed_users_for_course(
 ) -> Result<(bool, Vec<(i64, Option<String>)>), sqlx::Error> {
     let has_own: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments e
-            JOIN public.enrollment_states es ON es.enrollment_id = e.id
+            SELECT 1 FROM enrollments e
+            JOIN enrollment_states es ON es.enrollment_id = e.id
             WHERE e.user_id = $1
               AND e.course_id = $2
               AND es.restricted_access = false
@@ -329,11 +329,11 @@ pub async fn observed_users_for_course(
 
     let observed: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT u.id, u.sortable_name
-         FROM public.users u
+         FROM users u
          WHERE u.id IN (
             SELECT DISTINCT e.associated_user_id
-            FROM public.enrollments e
-            JOIN public.enrollment_states es ON es.enrollment_id = e.id
+            FROM enrollments e
+            JOIN enrollment_states es ON es.enrollment_id = e.id
             WHERE e.user_id = $1
               AND e.course_id = $2
               AND e.type = 'ObserverEnrollment'
@@ -362,12 +362,12 @@ pub async fn wiki_page_content_restricted(
     sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1
-            FROM public.master_courses_child_content_tags cct
-            JOIN public.master_courses_child_subscriptions cs
+            FROM master_courses_child_content_tags cct
+            JOIN master_courses_child_subscriptions cs
               ON cs.id = cct.child_subscription_id
-            JOIN public.master_courses_master_templates mt
+            JOIN master_courses_master_templates mt
               ON mt.id = cs.master_template_id
-            LEFT JOIN public.master_courses_master_content_tags mct
+            LEFT JOIN master_courses_master_content_tags mct
               ON mct.master_template_id = cs.master_template_id
              AND mct.migration_id = cct.migration_id
              AND mct.content_type = cct.content_type
@@ -389,8 +389,8 @@ pub async fn observer_course_ids_for_user(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.course_id
-         FROM public.enrollments e
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = $1
            AND e.type = 'ObserverEnrollment'
            AND e.associated_user_id = $2
@@ -411,7 +411,7 @@ pub async fn account_active_homeroom_courses(
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, COALESCE(name, '') AS name
-         FROM public.courses
+         FROM courses
          WHERE account_id = $1
            AND workflow_state <> 'deleted'
            AND homeroom_course = true
@@ -430,8 +430,8 @@ pub async fn teacher_homeroom_courses(
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT c.id, COALESCE(c.name, '') AS name
-         FROM public.courses c
-         JOIN public.enrollments e ON e.course_id = c.id
+         FROM courses c
+         JOIN enrollments e ON e.course_id = c.id
          WHERE e.user_id = $1
            AND e.type = 'TeacherEnrollment'
            AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
@@ -451,7 +451,7 @@ pub async fn homeroom_synced_subjects(
 ) -> Result<Vec<(i64, String, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, COALESCE(name, '') AS name, account_id
-         FROM public.courses
+         FROM courses
          WHERE homeroom_course_id = $1
            AND sync_enrollments_from_homeroom = true
            AND homeroom_course = false
@@ -471,7 +471,7 @@ pub async fn latest_sync_homeroom_progress(
 ) -> Result<Option<(i64, String, NaiveDateTime)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, workflow_state, updated_at
-         FROM public.progresses
+         FROM progresses
          WHERE context_type = 'Course'
            AND context_id = $1
            AND tag = 'sync_homeroom_enrollments'

@@ -99,7 +99,7 @@ pub(super) async fn merge_submissions(conn: &mut PgConnection, md: i64, from: i6
             Work::Submission => {
                 sqlx::query_as(
                     "WITH moves AS (
-                    SELECT a.id, b.id AS other FROM public.submissions a LEFT JOIN public.submissions b
+                    SELECT a.id, b.id AS other FROM submissions a LEFT JOIN submissions b
                       ON a.assignment_id = b.assignment_id AND b.user_id = $2
                     WHERE a.user_id = $1 AND (
                       (((a.score IS NOT NULL AND a.workflow_state = 'graded') OR a.excused)
@@ -115,11 +115,11 @@ pub(super) async fn merge_submissions(conn: &mut PgConnection, md: i64, from: i6
             Work::Quiz => {
                 sqlx::query_as(
                     "WITH moves AS (
-                    SELECT a.id, a.quiz_id FROM public.quiz_submissions a LEFT JOIN public.submissions s ON s.id = a.submission_id
+                    SELECT a.id, a.quiz_id FROM quiz_submissions a LEFT JOIN submissions s ON s.id = a.submission_id
                     WHERE a.user_id = $1 AND (s.user_id = $2 OR NOT EXISTS (
-                      SELECT 1 FROM public.quiz_submissions b WHERE b.quiz_id = a.quiz_id AND b.user_id = $2)))
+                      SELECT 1 FROM quiz_submissions b WHERE b.quiz_id = a.quiz_id AND b.user_id = $2)))
                  SELECT ARRAY(SELECT id FROM moves), ARRAY(
-                   SELECT b.id FROM public.quiz_submissions b LEFT JOIN public.submissions s ON s.id = b.submission_id
+                   SELECT b.id FROM quiz_submissions b LEFT JOIN submissions s ON s.id = b.submission_id
                    WHERE b.user_id = $2 AND (s.user_id = $1 OR b.quiz_id IN (SELECT quiz_id FROM moves)))",
                 )
                 .bind(from)
@@ -139,9 +139,9 @@ pub(super) async fn merge_submissions(conn: &mut PgConnection, md: i64, from: i6
         versions(conn, work.names().1, &back, from, target).await?;
         if matches!(work, Work::Submission) {
             let (ids, conflicts): (Vec<i64>, Vec<i64>) = sqlx::query_as(
-                "WITH overrides AS (SELECT id, assignment_id FROM public.assignment_override_students WHERE user_id = $1)
-                 SELECT ARRAY(SELECT id FROM overrides WHERE assignment_id IN (SELECT assignment_id FROM public.submissions WHERE id = ANY($2))),
-                        ARRAY(SELECT id FROM overrides WHERE assignment_id IN (SELECT assignment_id FROM public.submissions WHERE id = ANY($3)))",
+                "WITH overrides AS (SELECT id, assignment_id FROM assignment_override_students WHERE user_id = $1)
+                 SELECT ARRAY(SELECT id FROM overrides WHERE assignment_id IN (SELECT assignment_id FROM submissions WHERE id = ANY($2))),
+                        ARRAY(SELECT id FROM overrides WHERE assignment_id IN (SELECT assignment_id FROM submissions WHERE id = ANY($3)))",
             ).bind(from).bind(&forward).bind(&back).fetch_one(&mut *conn).await?;
             if !ids.is_empty() {
                 Work::Override.record(conn, md, &ids).await?;

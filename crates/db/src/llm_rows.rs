@@ -16,7 +16,7 @@ pub struct TopicForLlm {
 pub async fn topic_for_llm(pool: &PgPool, topic_id: i64) -> Result<Option<TopicForLlm>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, context_id, user_id, title, message, summary_enabled \
-         FROM public.discussion_topics WHERE id = $1",
+         FROM discussion_topics WHERE id = $1",
     )
     .bind(topic_id)
     .fetch_optional(pool)
@@ -26,7 +26,7 @@ pub async fn topic_for_llm(pool: &PgPool, topic_id: i64) -> Result<Option<TopicF
 /// `course.enrollments.active.select(:user_id, :type)` (no ORDER BY, matching Rails).
 pub async fn active_course_enrollments(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT user_id, type FROM public.enrollments \
+        "SELECT user_id, type FROM enrollments \
          WHERE course_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
@@ -45,7 +45,7 @@ pub struct SummaryEntryRow {
 /// `topic.discussion_entries.active` (no ORDER BY, matching Rails).
 pub async fn active_topic_entries(pool: &PgPool, topic_id: i64) -> Result<Vec<SummaryEntryRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, parent_id, user_id, message FROM public.discussion_entries \
+        "SELECT id, parent_id, user_id, message FROM discussion_entries \
          WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(topic_id)
@@ -68,7 +68,7 @@ pub async fn find_matching_summary(
     parent_id: Option<i64>,
 ) -> Result<Option<ExistingSummary>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, summary FROM public.discussion_topic_summaries \
+        "SELECT id, summary FROM discussion_topic_summaries \
          WHERE discussion_topic_id = $1 AND llm_config_version = $2 AND dynamic_content_hash = $3 \
            AND parent_id IS NOT DISTINCT FROM $4 \
          ORDER BY created_at DESC LIMIT 1",
@@ -193,10 +193,10 @@ pub async fn insight_candidate_entries(pool: &PgPool, topic_id: i64, course_id: 
         "SELECT de.id, de.user_id, de.message, de.attachment_id, \
                 a.display_name AS att_display_name, a.filename AS att_filename, \
                 a.content_type AS att_content_type, a.word_count AS att_word_count \
-         FROM public.discussion_entries de \
-         LEFT JOIN public.attachments a ON a.id = de.attachment_id \
+         FROM discussion_entries de \
+         LEFT JOIN attachments a ON a.id = de.attachment_id \
          WHERE de.discussion_topic_id = $1 AND de.parent_id IS NULL AND de.workflow_state <> 'deleted' \
-           AND de.user_id IN (SELECT user_id FROM public.enrollments \
+           AND de.user_id IN (SELECT user_id FROM enrollments \
                               WHERE course_id = $2 AND workflow_state <> 'deleted' AND type = 'StudentEnrollment')",
     )
     .bind(topic_id)
@@ -217,7 +217,7 @@ pub async fn existing_insight_entry_hashes(
     }
     sqlx::query_as(
         "SELECT discussion_entry_id, dynamic_content_hash \
-         FROM public.discussion_topic_insight_entries \
+         FROM discussion_topic_insight_entries \
          WHERE discussion_topic_id = $1 AND discussion_entry_id = ANY($2) AND dynamic_content_hash = ANY($3)",
     )
     .bind(topic_id)
@@ -229,7 +229,7 @@ pub async fn existing_insight_entry_hashes(
 
 /// `course.locale`.
 pub async fn course_locale(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT locale FROM public.courses WHERE id = $1").bind(course_id).fetch_optional(pool).await.map(Option::flatten)
+    sqlx::query_scalar("SELECT locale FROM courses WHERE id = $1").bind(course_id).fetch_optional(pool).await.map(Option::flatten)
 }
 
 /// `processed_entries`: the latest insight entry per discussion entry in this locale,
@@ -243,8 +243,8 @@ pub async fn processed_insight_entries(
     sqlx::query_as(
         "SELECT state, user_id FROM ( \
            SELECT DISTINCT ON (ie.discussion_entry_id) de.workflow_state AS state, de.user_id, ie.discussion_entry_id \
-           FROM public.discussion_topic_insight_entries ie \
-           JOIN public.discussion_entries de ON de.id = ie.discussion_entry_id \
+           FROM discussion_topic_insight_entries ie \
+           JOIN discussion_entries de ON de.id = ie.discussion_entry_id \
            WHERE ie.discussion_topic_id = $1 AND ie.locale = $2 \
              AND (de.workflow_state <> 'deleted' OR ie.discussion_topic_insight_id = $3) \
            ORDER BY ie.discussion_entry_id ASC, ie.created_at DESC) latest \

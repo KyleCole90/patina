@@ -58,7 +58,7 @@ pub async fn recompute_for_students(
     // `AbstractAssignment.auditable` and `moderated_grading` among the ids
     let flags: Vec<(i64, bool, bool)> = sqlx::query_as(
         "SELECT id, COALESCE(anonymous_grading, FALSE), COALESCE(moderated_grading, FALSE) \
-         FROM public.assignments WHERE id = ANY($1) AND workflow_state <> 'deleted'",
+         FROM assignments WHERE id = ANY($1) AND workflow_state <> 'deleted'",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -74,7 +74,7 @@ pub async fn recompute_for_students(
     let mut edd_students: Vec<(i64, Vec<i64>)> = Vec::new();
     if !auditable.is_empty() || !moderated.is_empty() {
         let students: Vec<i64> = sqlx::query_scalar(
-            "SELECT user_id FROM public.enrollments \
+            "SELECT user_id FROM enrollments \
              WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
              AND ($2::bigint[] IS NULL OR user_id = ANY($2)) \
              GROUP BY user_id \
@@ -117,7 +117,7 @@ pub async fn recompute_for_students(
         HashMap::new()
     } else {
         sqlx::query_as::<_, (i64, crate::civil_date::WideTime)>(
-            "SELECT s.id, s.cached_due_date FROM public.submissions s \
+            "SELECT s.id, s.cached_due_date FROM submissions s \
              JOIN UNNEST($1::int8[], $2::int8[]) AS v(a, u) ON s.assignment_id = v.a AND s.user_id = v.u \
              WHERE s.cached_due_date IS NOT NULL",
         )
@@ -135,18 +135,18 @@ pub async fn recompute_for_students(
             continue;
         }
         let existing: Vec<i64> = sqlx::query_scalar(
-            "SELECT student_id FROM public.moderated_grading_selections WHERE assignment_id = $1",
+            "SELECT student_id FROM moderated_grading_selections WHERE assignment_id = $1",
         )
         .bind(aid)
         .fetch_all(pool)
         .await?;
         for sid in students.iter().filter(|s| !existing.contains(s)) {
-            { let mut scope = crate::shards::WriteScope::for_any(pool, users).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, *aid).await?; let __r = sqlx::query(
                 "INSERT INTO moderated_grading_selections (assignment_id, student_id, created_at, updated_at) \
                  VALUES ($1, $2, $3, $3)",
             )
-            .bind(aid)
-            .bind(sid)
+            .bind(scope.stored(*aid)?)
+            .bind(scope.stored(*sid)?)
             .bind(now)
             .execute(&mut *scope.tx)
             .await?; scope.tx.commit().await?; __r };
@@ -156,9 +156,9 @@ pub async fn recompute_for_students(
             .filter(|s| !students.contains(s) && only_users.is_none_or(|ids| ids.contains(s)))
             .collect();
         if !extra.is_empty() {
-            { let mut scope = crate::shards::WriteScope::for_any(pool, users).await?; let __r = sqlx::query("DELETE FROM moderated_grading_selections WHERE assignment_id = $1 AND student_id = ANY($2)")
-                .bind(aid)
-                .bind(&extra)
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, *aid).await?; let __r = sqlx::query("DELETE FROM moderated_grading_selections WHERE assignment_id = $1 AND student_id = ANY($2)")
+                .bind(scope.stored(*aid)?)
+                .bind(scope.stored_slice(&extra)?)
                 .execute(&mut *scope.tx)
                 .await?; scope.tx.commit().await?; __r };
         }
@@ -180,7 +180,7 @@ pub async fn recompute_for_students(
     // `record_due_date_changes_for_auditable_assignments!`
     if let (Some(user), false) = (run.executing_user, audit_pairs.is_empty()) {
         let updated: Vec<(i64, i64, Option<crate::civil_date::WideTime>)> = sqlx::query_as(
-            "SELECT s.id, s.assignment_id, s.cached_due_date FROM public.submissions s \
+            "SELECT s.id, s.assignment_id, s.cached_due_date FROM submissions s \
              JOIN UNNEST($1::int8[], $2::int8[]) AS v(a, u) ON s.assignment_id = v.a AND s.user_id = v.u",
         )
         .bind(&pair_asgs)
@@ -194,14 +194,14 @@ pub async fn recompute_for_students(
             }
             let quoted = |t: Option<crate::civil_date::WideTime>| t.map_or("null".to_string(), |t| format!("\"{}\"", t.utc_iso()));
             let payload = format!("{{\"due_at\":[{},{}]}}", quoted(old_due), quoted(new_due));
-            { let mut scope = crate::shards::WriteScope::for_any(pool, users).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, aid).await?; let __r = sqlx::query(
                 "INSERT INTO anonymous_or_moderation_events \
                  (assignment_id, submission_id, user_id, event_type, payload, created_at, updated_at) \
                  VALUES ($1, $2, $3, 'submission_updated', $4::jsonb, $5, $5)",
             )
-            .bind(aid)
-            .bind(sub_id)
-            .bind(user)
+            .bind(scope.stored(aid)?)
+            .bind(scope.stored(sub_id)?)
+            .bind(scope.stored(user)?)
             .bind(payload)
             .bind(now)
             .execute(&mut *scope.tx)
@@ -223,8 +223,8 @@ pub async fn recompute_for_students(
 /// The account of `course_id` when a checkpointed parent is among `ids`.
 pub async fn checkpointed_parent_account(pool: &PgPool, course_id: i64, ids: &[i64]) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT c.account_id FROM public.courses c WHERE c.id = $1 AND EXISTS ( \
-           SELECT 1 FROM public.assignments a WHERE a.id = ANY($2) \
+        "SELECT c.account_id FROM courses c WHERE c.id = $1 AND EXISTS ( \
+           SELECT 1 FROM assignments a WHERE a.id = ANY($2) \
              AND COALESCE(a.has_sub_assignments, FALSE) AND a.workflow_state <> 'deleted')",
     )
     .bind(course_id)
@@ -235,14 +235,14 @@ pub async fn checkpointed_parent_account(pool: &PgPool, course_id: i64, ids: &[i
 
 /// An override's `due_at`.
 pub async fn override_due_at(pool: &PgPool, id: i64) -> Result<Option<NaiveDateTime>, sqlx::Error> {
-    sqlx::query_scalar("SELECT due_at FROM public.assignment_overrides WHERE id = $1").bind(id).fetch_one(pool).await
+    sqlx::query_scalar("SELECT due_at FROM assignment_overrides WHERE id = $1").bind(id).fetch_one(pool).await
 }
 
 /// `participating_students` of a course, or of one section in it: users with
 /// an active student enrollment.
 pub async fn participating_student_ids(pool: &PgPool, course_id: i64, section_id: Option<i64>) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e WHERE e.course_id = $1 AND e.workflow_state = 'active' \
+        "SELECT DISTINCT e.user_id FROM enrollments e WHERE e.course_id = $1 AND e.workflow_state = 'active' \
          AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND ($2::int8 IS NULL OR e.course_section_id = $2) \
          ORDER BY e.user_id",
     )
@@ -256,7 +256,7 @@ pub async fn participating_student_ids(pool: &PgPool, course_id: i64, section_id
 /// designers in the section or not limited to their own.
 pub async fn section_participating_admin_ids(pool: &PgPool, course_id: i64, section_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e WHERE e.course_id = $1 AND e.workflow_state = 'active' \
+        "SELECT DISTINCT e.user_id FROM enrollments e WHERE e.course_id = $1 AND e.workflow_state = 'active' \
          AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment') \
          AND (e.course_section_id = $2 OR NOT COALESCE(e.limit_privileges_to_course_section, false)) ORDER BY e.user_id",
     )
@@ -269,7 +269,7 @@ pub async fn section_participating_admin_ids(pool: &PgPool, course_id: i64, sect
 /// An override's ADHOC students.
 pub async fn override_student_ids(pool: &PgPool, override_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_id FROM public.assignment_override_students WHERE assignment_override_id = $1 \
+        "SELECT user_id FROM assignment_override_students WHERE assignment_override_id = $1 \
          AND workflow_state = 'active' ORDER BY id",
     )
     .bind(override_id)
@@ -280,7 +280,7 @@ pub async fn override_student_ids(pool: &PgPool, override_id: i64) -> Result<Vec
 /// The course has a late policy with a deduction enabled.
 pub async fn late_policy_enabled(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.late_policies WHERE course_id = $1 \
+        "SELECT EXISTS(SELECT 1 FROM late_policies WHERE course_id = $1 \
          AND (missing_submission_deduction_enabled OR late_submission_deduction_enabled))",
     )
     .bind(course_id)
@@ -292,14 +292,14 @@ pub async fn late_policy_enabled(pool: &PgPool, course_id: i64) -> Result<bool, 
 /// override of the assignment that overrides `due_at` `applies_to_students`.
 pub async fn participants_with_overridden_due_at(pool: &PgPool, course_id: i64, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT u.user_id FROM public.assignment_overrides o CROSS JOIN LATERAL ( \
-           SELECT s.user_id FROM public.assignment_override_students s \
+        "SELECT DISTINCT u.user_id FROM assignment_overrides o CROSS JOIN LATERAL ( \
+           SELECT s.user_id FROM assignment_override_students s \
              WHERE o.set_type = 'ADHOC' AND s.assignment_override_id = o.id AND s.workflow_state = 'active' \
-           UNION SELECT e.user_id FROM public.enrollments e \
+           UNION SELECT e.user_id FROM enrollments e \
              WHERE o.set_type IN ('CourseSection', 'Course') AND e.course_id = $1 AND e.workflow_state = 'active' \
                AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
                AND (o.set_type = 'Course' OR e.course_section_id = o.set_id) \
-           UNION SELECT m.user_id FROM public.group_memberships m \
+           UNION SELECT m.user_id FROM group_memberships m \
              WHERE o.set_type = 'Group' AND m.group_id = o.set_id AND m.workflow_state = 'accepted' \
          ) u WHERE o.assignment_id = $2 AND o.workflow_state = 'active' AND o.due_at_overridden ORDER BY u.user_id",
     )

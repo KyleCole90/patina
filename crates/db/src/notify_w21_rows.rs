@@ -24,7 +24,7 @@ pub async fn wiki_can_update_user_ids(
         return Ok(HashSet::new());
     }
     let admins: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
+        "SELECT DISTINCT user_id FROM enrollments \
          WHERE course_id = $1 AND user_id = ANY($2) \
            AND workflow_state = 'active' \
            AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')",
@@ -52,8 +52,8 @@ pub async fn wiki_page_locked_for_students(
     }
     let mod_rows: Vec<(String, Option<NaiveDateTime>, Option<String>)> = sqlx::query_as(
         "SELECT m.workflow_state, m.unlock_at, m.prerequisites \
-         FROM public.content_tags t \
-         JOIN public.context_modules m ON m.id = t.context_module_id \
+         FROM content_tags t \
+         JOIN context_modules m ON m.id = t.context_module_id \
          WHERE t.content_type = 'WikiPage' AND t.content_id = $1 \
            AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted' \
            AND m.workflow_state <> 'deleted'",
@@ -79,8 +79,8 @@ pub async fn wiki_page_selective_participants(
     assignment_id: Option<i64>,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let admins: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT DISTINCT e.user_id FROM enrollments e \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND es.state = 'active' \
            AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
          ORDER BY e.user_id",
@@ -89,8 +89,8 @@ pub async fn wiki_page_selective_participants(
     .fetch_all(pool)
     .await?;
     let all_students: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT DISTINCT e.user_id FROM enrollments e \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND es.state = 'active' \
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
          ORDER BY e.user_id",
@@ -102,10 +102,10 @@ pub async fn wiki_page_selective_participants(
         sqlx::query_scalar(
             "SELECT DISTINCT u.uid FROM unnest($1::bigint[]) AS u(uid) \
              WHERE EXISTS ( \
-               SELECT 1 FROM public.assignment_overrides ao \
-               LEFT JOIN public.assignment_override_students aos \
+               SELECT 1 FROM assignment_overrides ao \
+               LEFT JOIN assignment_override_students aos \
                  ON aos.assignment_override_id = ao.id AND aos.workflow_state = 'active' \
-               LEFT JOIN public.enrollments se \
+               LEFT JOIN enrollments se \
                  ON ao.set_type = 'CourseSection' AND se.course_section_id = ao.set_id \
                  AND se.user_id = u.uid AND se.workflow_state = 'active' \
                WHERE ao.assignment_id = $2 AND ao.workflow_state = 'active' \
@@ -121,10 +121,10 @@ pub async fn wiki_page_selective_participants(
         sqlx::query_scalar(
             "SELECT DISTINCT u.uid FROM unnest($1::bigint[]) AS u(uid) \
              WHERE EXISTS ( \
-               SELECT 1 FROM public.assignment_overrides ao \
-               LEFT JOIN public.assignment_override_students aos \
+               SELECT 1 FROM assignment_overrides ao \
+               LEFT JOIN assignment_override_students aos \
                  ON aos.assignment_override_id = ao.id AND aos.workflow_state = 'active' \
-               LEFT JOIN public.enrollments se \
+               LEFT JOIN enrollments se \
                  ON ao.set_type = 'CourseSection' AND se.course_section_id = ao.set_id \
                  AND se.user_id = u.uid AND se.workflow_state = 'active' \
                WHERE ao.wiki_page_id = $2 AND ao.workflow_state = 'active' \
@@ -148,7 +148,7 @@ pub async fn wiki_page_selective_participants(
 
 pub async fn group_accepted_user_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.group_memberships \
+        "SELECT DISTINCT user_id FROM group_memberships \
          WHERE group_id = $1 AND workflow_state = 'accepted' ORDER BY user_id",
     )
     .bind(group_id)
@@ -157,7 +157,7 @@ pub async fn group_accepted_user_ids(pool: &PgPool, group_id: i64) -> Result<Vec
 }
 
 pub async fn group_membership_count(pool: &PgPool, group_id: i64) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM public.group_memberships WHERE group_id = $1")
+    sqlx::query_scalar("SELECT count(*) FROM group_memberships WHERE group_id = $1")
         .bind(group_id)
         .fetch_one(pool)
         .await
@@ -178,8 +178,8 @@ pub async fn group_can_participate(
         "Course" => {
             sqlx::query_scalar(
                 "SELECT EXISTS ( \
-                   SELECT 1 FROM public.enrollments e \
-                   INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+                   SELECT 1 FROM enrollments e \
+                   INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
                    WHERE e.course_id = $1 AND e.user_id = $2 \
                      AND e.type <> 'StudentViewEnrollment' AND es.state = 'active' \
                  )",
@@ -192,7 +192,7 @@ pub async fn group_can_participate(
         "Account" => {
             sqlx::query_scalar(
                 "SELECT EXISTS ( \
-                   SELECT 1 FROM public.user_account_associations \
+                   SELECT 1 FROM user_account_associations \
                    WHERE account_id = $1 AND user_id = $2 \
                  )",
             )
@@ -207,8 +207,8 @@ pub async fn group_can_participate(
 
 pub async fn course_active_admin_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT DISTINCT e.user_id FROM enrollments e \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND es.state = 'active' \
            AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
          ORDER BY e.user_id",
@@ -220,7 +220,7 @@ pub async fn course_active_admin_ids(pool: &PgPool, course_id: i64) -> Result<Ve
 
 pub async fn user_display_name(pool: &PgPool, user_id: i64) -> Result<String, sqlx::Error> {
     Ok(
-        sqlx::query_scalar("SELECT COALESCE(name, '') FROM public.users WHERE id = $1")
+        sqlx::query_scalar("SELECT COALESCE(name, '') FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(pool)
             .await?
@@ -232,7 +232,7 @@ pub async fn course_collab_eligible_user_ids(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<HashSet<i64>, sqlx::Error> {
-    let ws: Option<String> = sqlx::query_scalar("SELECT workflow_state FROM public.courses WHERE id = $1")
+    let ws: Option<String> = sqlx::query_scalar("SELECT workflow_state FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await?;
@@ -240,8 +240,8 @@ pub async fn course_collab_eligible_user_ids(
         return Ok(HashSet::new());
     }
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT DISTINCT e.user_id FROM enrollments e \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND es.state = 'active'",
     )
     .bind(course_id)
@@ -255,7 +255,7 @@ pub async fn collaborator_rows_for_collab(
     collab_id: i64,
 ) -> Result<Vec<(i64, Option<i64>, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, user_id, group_id FROM public.collaborators WHERE collaboration_id = $1 ORDER BY id",
+        "SELECT id, user_id, group_id FROM collaborators WHERE collaboration_id = $1 ORDER BY id",
     )
     .bind(collab_id)
     .fetch_all(pool)

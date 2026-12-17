@@ -25,17 +25,17 @@ pub async fn course_for_code(pool: &PgPool, root_id: i64, code: &str) -> Result<
     sqlx::query_as(
         "SELECT c.id, c.name, c.workflow_state, c.self_enrollment, c.sis_source_id, c.self_enrollment_limit,
                 COALESCE(CASE WHEN c.restrict_enrollments_to_course_dates THEN c.conclude_at END,
-                         (SELECT o.end_at FROM public.enrollment_dates_overrides o
+                         (SELECT o.end_at FROM enrollment_dates_overrides o
                           WHERE o.enrollment_term_id = t.id AND o.enrollment_type = 'StudentEnrollment'
                           ORDER BY o.id LIMIT 1), t.end_at) AS student_end_at,
-                EXISTS (SELECT 1 FROM public.master_courses_master_templates m
+                EXISTS (SELECT 1 FROM master_courses_master_templates m
                         WHERE m.course_id = c.id AND m.workflow_state = 'active') AS is_master,
                 ARRAY(WITH RECURSIVE chain(id, settings, parent, depth) AS (
-                        SELECT a.id, a.settings, a.parent_account_id, 0 FROM public.accounts a WHERE a.id = c.account_id
+                        SELECT a.id, a.settings, a.parent_account_id, 0 FROM accounts a WHERE a.id = c.account_id
                         UNION ALL
-                        SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM public.accounts a JOIN chain ON a.id = chain.parent)
+                        SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM accounts a JOIN chain ON a.id = chain.parent)
                       SELECT settings FROM chain ORDER BY depth) AS account_settings
-         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         FROM courses c LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
          WHERE c.root_account_id = $1 AND c.self_enrollment_code = $2
          ORDER BY c.id LIMIT 1",
     )
@@ -50,7 +50,7 @@ pub async fn course_for_code(pool: &PgPool, root_id: i64, code: &str) -> Result<
 pub async fn user_is_student(pool: &PgPool, course_id: i64, user_id: i64, include_future: bool) -> Result<bool, sqlx::Error> {
     let states: &[&str] = if include_future { &["active", "invited", "pending_invited", "pending_active"] } else { &["active"] };
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments e JOIN public.enrollment_states s ON s.enrollment_id = e.id
+        "SELECT EXISTS (SELECT 1 FROM enrollments e JOIN enrollment_states s ON s.enrollment_id = e.id
                         WHERE e.course_id = $1 AND e.user_id = $2 AND e.type = 'StudentEnrollment' AND s.state = ANY($3))",
     )
     .bind(course_id)
@@ -63,7 +63,7 @@ pub async fn user_is_student(pool: &PgPool, course_id: i64, user_id: i64, includ
 /// `Course#self_enrolled_students.size`.
 pub async fn self_enrolled_count(pool: &PgPool, course_id: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.enrollments
+        "SELECT COUNT(*) FROM enrollments
          WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') AND self_enrolled
            AND workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')",
     )
@@ -75,7 +75,7 @@ pub async fn self_enrolled_count(pool: &PgPool, course_id: i64) -> Result<i64, s
 /// The root's first active authentication provider: (auth_type, jit_provisioning, settings).
 pub async fn first_provider(pool: &PgPool, root_id: i64) -> Result<Option<(String, Option<bool>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT auth_type, jit_provisioning, settings::text FROM public.authentication_providers
+        "SELECT auth_type, jit_provisioning, settings::text FROM authentication_providers
          WHERE account_id = $1 AND workflow_state = 'active' ORDER BY position NULLS LAST, id LIMIT 1",
     )
     .bind(root_id)
@@ -87,7 +87,7 @@ pub async fn first_provider(pool: &PgPool, root_id: i64) -> Result<Option<(Strin
 /// `all_student_enrollments` row (any state but deleted).
 pub async fn users_who_have_been_students(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments
+        "SELECT DISTINCT user_id FROM enrollments
          WHERE course_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')",
     )
@@ -101,10 +101,10 @@ pub async fn users_who_have_been_students(pool: &PgPool, course_id: i64, user_id
 pub async fn course_account_settings_chain(pool: &PgPool, course_id: i64) -> Result<Vec<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE chain(id, settings, parent, depth) AS (
-           SELECT a.id, a.settings, a.parent_account_id, 0 FROM public.accounts a
-             JOIN public.courses c ON c.account_id = a.id WHERE c.id = $1
+           SELECT a.id, a.settings, a.parent_account_id, 0 FROM accounts a
+             JOIN courses c ON c.account_id = a.id WHERE c.id = $1
            UNION ALL
-           SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM public.accounts a JOIN chain ON a.id = chain.parent)
+           SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM accounts a JOIN chain ON a.id = chain.parent)
          SELECT settings FROM chain ORDER BY depth",
     )
     .bind(course_id)
@@ -114,7 +114,7 @@ pub async fn course_account_settings_chain(pool: &PgPool, course_id: i64) -> Res
 
 /// `Enrollment#self_enrolled`.
 pub async fn enrollment_self_enrolled(pool: &PgPool, enrollment_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT COALESCE(self_enrolled, false) FROM public.enrollments WHERE id = $1")
+    sqlx::query_scalar("SELECT COALESCE(self_enrolled, false) FROM enrollments WHERE id = $1")
         .bind(enrollment_id)
         .fetch_one(pool)
         .await
@@ -143,9 +143,9 @@ pub async fn index_enrollment_states(
         "SELECT e.id AS enrollment_id, s.state, s.restricted_access,
                 (s.state_is_current AND s.access_is_current AND (s.state_valid_until IS NULL OR s.state_valid_until > $2)) AS current,
                 cs.start_at AS section_start_at, cs.end_at AS section_end_at, cs.name AS section_name
-         FROM public.enrollments e
-         LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
-         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
+         FROM enrollments e
+         LEFT JOIN enrollment_states s ON s.enrollment_id = e.id
+         LEFT JOIN course_sections cs ON cs.id = e.course_section_id
          WHERE e.id = ANY($1)",
     )
     .bind(enrollment_ids)
@@ -163,9 +163,9 @@ pub async fn course_nav_menu_links(
     account_ids: &[i64],
 ) -> Result<Vec<(i64, String, String, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, label, url, true FROM public.nav_menu_links WHERE course_id = $1 AND workflow_state = 'active'
+        "SELECT id, label, url, true FROM nav_menu_links WHERE course_id = $1 AND workflow_state = 'active'
          UNION ALL
-         (SELECT id, label, url, false FROM public.nav_menu_links
+         (SELECT id, label, url, false FROM nav_menu_links
           WHERE account_id = ANY($2) AND course_nav AND workflow_state = 'active' ORDER BY account_id, id)",
     )
     .bind(course_id)
@@ -180,7 +180,7 @@ pub async fn course_grading_assignments(pool: &PgPool, course_id: i64) -> Result
     sqlx::query_as(
         "SELECT id, (COALESCE(moderated_grading, false) AND grades_published_at IS NULL),
                 COALESCE(has_sub_assignments, false)
-         FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
+         FROM assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
     .fetch_all(pool)

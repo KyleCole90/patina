@@ -5,7 +5,7 @@ use sqlx::PgPool;
 /// `MediaObject.by_media_id(media_id).take` found a row.
 pub async fn media_object_exists(pool: &PgPool, media_id: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.media_objects
+        "SELECT EXISTS (SELECT 1 FROM media_objects
                          WHERE media_id = $1 OR (old_media_id = $1 AND old_media_id IS NOT NULL))",
     )
     .bind(media_id)
@@ -16,7 +16,7 @@ pub async fn media_object_exists(pool: &PgPool, media_id: &str) -> Result<bool, 
 /// A `plugin_settings` row named `name` exists (`Canvas::Plugin#settings`
 /// reads it; with none, the plugin has only its default settings).
 pub async fn plugin_setting_exists(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.plugin_settings WHERE name = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plugin_settings WHERE name = $1)")
         .bind(name)
         .fetch_one(pool)
         .await
@@ -24,7 +24,7 @@ pub async fn plugin_setting_exists(pool: &PgPool, name: &str) -> Result<bool, sq
 
 /// `developer_keys.unified_tool_id` (`None` when the key is missing too).
 pub async fn developer_key_unified_tool_id(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    let v: Option<Option<String>> = sqlx::query_scalar("SELECT unified_tool_id FROM public.developer_keys WHERE id = $1")
+    let v: Option<Option<String>> = sqlx::query_scalar("SELECT unified_tool_id FROM developer_keys WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -34,7 +34,7 @@ pub async fn developer_key_unified_tool_id(pool: &PgPool, id: i64) -> Result<Opt
 /// `@context.web_conferences.find(id)`'s `type` for a course conference.
 pub async fn course_conference_type(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<String>, sqlx::Error> {
     let v: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT type FROM public.web_conferences WHERE context_type = 'Course' AND context_id = $1 AND id = $2",
+        "SELECT type FROM web_conferences WHERE context_type = 'Course' AND context_id = $1 AND id = $2",
     )
     .bind(course_id)
     .bind(id)
@@ -68,7 +68,7 @@ pub async fn annotation_submission(pool: &PgPool, id: i64) -> Result<Option<Anno
         "SELECT s.id, s.user_id, s.attempt, s.extra_attempts, s.root_account_id,
                 s.assignment_id, a.context_id AS course_id, s.anonymous_id, s.posted_at, s.group_id, s.submission_type,
                 a.workflow_state AS assignment_workflow_state, a.annotatable_attachment_id, a.allowed_attempts
-           FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+           FROM submissions s JOIN assignments a ON a.id = s.assignment_id
           WHERE s.id = $1 AND s.workflow_state <> 'deleted'",
     )
     .bind(id)
@@ -86,7 +86,7 @@ pub async fn annotation_context_launch_id(
 ) -> Result<Option<String>, sqlx::Error> {
     match attempt {
         None => sqlx::query_scalar(
-            "SELECT launch_id FROM public.canvadocs_annotation_contexts
+            "SELECT launch_id FROM canvadocs_annotation_contexts
               WHERE submission_id = $1 AND attachment_id = $2 AND submission_attempt IS NULL LIMIT 1",
         )
         .bind(submission_id)
@@ -94,7 +94,7 @@ pub async fn annotation_context_launch_id(
         .fetch_optional(pool)
         .await,
         Some(n) => sqlx::query_scalar(
-            "SELECT launch_id FROM public.canvadocs_annotation_contexts
+            "SELECT launch_id FROM canvadocs_annotation_contexts
               WHERE submission_id = $1 AND submission_attempt = $2 LIMIT 1",
         )
         .bind(submission_id)
@@ -138,8 +138,8 @@ pub async fn quiz_assignment_submission(
     user_id: i64,
 ) -> Result<Option<(Option<String>, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT a.submission_types, s.id FROM public.assignments a
-           LEFT JOIN public.submissions s ON s.assignment_id = a.id AND s.user_id = $2
+        "SELECT a.submission_types, s.id FROM assignments a
+           LEFT JOIN submissions s ON s.assignment_id = a.id AND s.user_id = $2
           WHERE a.id = $1 ORDER BY s.id LIMIT 1",
     )
     .bind(assignment_id)
@@ -163,7 +163,7 @@ pub async fn link_quiz_submission(pool: &PgPool, quiz_submission_id: i64, submis
 /// The BigBlueButton plugin rows: (name, settings YAML, disabled).
 pub async fn bbb_plugin_settings(pool: &PgPool) -> Result<Vec<(String, Option<String>, Option<bool>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT name, settings, disabled FROM public.plugin_settings
+        "SELECT name, settings, disabled FROM plugin_settings
           WHERE name IN ('big_blue_button', 'big_blue_button_fallback') ORDER BY id",
     )
     .fetch_all(pool)

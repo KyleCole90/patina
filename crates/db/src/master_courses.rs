@@ -675,8 +675,8 @@ pub async fn course_blueprint_status(
 ) -> Result<BlueprintStatus, sqlx::Error> {
     let (is_master, is_child): (bool, bool) = sqlx::query_as(
         "SELECT
-           EXISTS (SELECT 1 FROM public.master_courses_master_templates WHERE course_id = $1 AND workflow_state = 'active'),
-           EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state = 'active')",
+           EXISTS (SELECT 1 FROM master_courses_master_templates WHERE course_id = $1 AND workflow_state = 'active'),
+           EXISTS (SELECT 1 FROM master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state = 'active')",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -699,7 +699,7 @@ pub async fn full_template_for(
         "SELECT id, course_id, root_account_id, workflow_state, full_course,
                 default_restrictions, default_restrictions_by_type,
                 COALESCE(use_default_restrictions_by_type, false) AS use_default_restrictions_by_type
-         FROM public.master_courses_master_templates
+         FROM master_courses_master_templates
          WHERE course_id = $1 AND workflow_state = 'active' AND full_course = true
          ORDER BY id ASC
          LIMIT 1",
@@ -718,7 +718,7 @@ pub async fn child_content_restrictions(
         return Ok(Restrictions::empty());
     };
     let raw: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT restrictions FROM public.master_courses_master_content_tags
+        "SELECT restrictions FROM master_courses_master_content_tags
          WHERE migration_id = $1
          LIMIT 1",
     )
@@ -743,7 +743,7 @@ pub async fn child_content_restrictions_batch(
     }
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT migration_id, restrictions
-         FROM public.master_courses_master_content_tags
+         FROM master_courses_master_content_tags
          WHERE migration_id = ANY($1)",
     )
     .bind(&mids)
@@ -767,7 +767,7 @@ pub async fn master_content_tag_restrictions_by_content(
     }
     let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT content_id, restrictions
-         FROM public.master_courses_master_content_tags
+         FROM master_courses_master_content_tags
          WHERE master_template_id = $1 AND content_type = $2 AND content_id = ANY($3)",
     )
     .bind(template_id)
@@ -792,7 +792,7 @@ pub async fn master_content_tag_restrictions_by_migration(
     }
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT migration_id, restrictions
-         FROM public.master_courses_master_content_tags
+         FROM master_courses_master_content_tags
          WHERE master_template_id = $1 AND migration_id = ANY($2)",
     )
     .bind(template_id)
@@ -812,8 +812,8 @@ pub async fn locked_folder_ids_for_course(
 ) -> Result<HashSet<i64>, sqlx::Error> {
     let pairs: Vec<(Option<i64>, Option<String>)> = sqlx::query_as(
         "SELECT DISTINCT a.folder_id, mct.restrictions
-         FROM public.attachments a
-         INNER JOIN public.master_courses_master_content_tags mct
+         FROM attachments a
+         INNER JOIN master_courses_master_content_tags mct
            ON a.migration_id = mct.migration_id
          WHERE a.context_type = 'Course'
            AND a.context_id = $1
@@ -842,9 +842,9 @@ pub async fn locked_folder_ids_for_course(
     locked.dedup();
     let all_ids: Vec<i64> = sqlx::query_scalar(
         "WITH RECURSIVE t AS (
-           SELECT id, parent_folder_id FROM public.folders WHERE id = ANY($1)
+           SELECT id, parent_folder_id FROM folders WHERE id = ANY($1)
            UNION
-           SELECT f.id, f.parent_folder_id FROM public.folders f INNER JOIN t ON f.id = t.parent_folder_id
+           SELECT f.id, f.parent_folder_id FROM folders f INNER JOIN t ON f.id = t.parent_folder_id
          )
          SELECT DISTINCT id FROM t",
     )
@@ -860,7 +860,7 @@ pub async fn attachment_migration_id(
     attachment_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     let row: Option<Option<String>> =
-        sqlx::query_scalar("SELECT migration_id FROM public.attachments WHERE id = $1")
+        sqlx::query_scalar("SELECT migration_id FROM attachments WHERE id = $1")
             .bind(attachment_id)
             .fetch_optional(pool)
             .await?;
@@ -876,8 +876,8 @@ pub async fn attachment_locked_for_preview(
 ) -> Result<bool, sqlx::Error> {
     let raw: Option<Option<String>> = sqlx::query_scalar(
         "SELECT mct.restrictions
-         FROM public.master_courses_child_content_tags cct
-         INNER JOIN public.master_courses_master_content_tags mct
+         FROM master_courses_child_content_tags cct
+         INNER JOIN master_courses_master_content_tags mct
            ON mct.migration_id = cct.migration_id
          WHERE cct.content_type = 'Attachment' AND cct.content_id = $1
          ORDER BY cct.id ASC, mct.id ASC
@@ -900,13 +900,13 @@ pub async fn folder_tree_child_attachment_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE tree AS (
-           SELECT id FROM public.folders WHERE id = $1 AND workflow_state <> 'deleted'
+           SELECT id FROM folders WHERE id = $1 AND workflow_state <> 'deleted'
            UNION
-           SELECT f.id FROM public.folders f
+           SELECT f.id FROM folders f
            INNER JOIN tree t ON f.parent_folder_id = t.id
            WHERE f.workflow_state <> 'deleted'
          )
-         SELECT a.id FROM public.attachments a
+         SELECT a.id FROM attachments a
          INNER JOIN tree t ON a.folder_id = t.id
          WHERE a.file_state <> 'deleted'
            AND a.migration_id IS NOT NULL
@@ -941,7 +941,7 @@ pub async fn content_migration_id(
         "CalendarEvent" => "calendar_events",
         _ => return Ok(None),
     };
-    let sql = format!("SELECT migration_id FROM public.{table} WHERE id = $1");
+    let sql = format!("SELECT migration_id FROM {table} WHERE id = $1");
     let row: Option<Option<String>> = sqlx::query_scalar(&sql)
         .bind(content_id)
         .fetch_optional(pool)
@@ -1024,7 +1024,7 @@ pub async fn find_assignment_submittable(
     match submission_types {
         Some("online_quiz") => {
             let id: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM public.quizzes WHERE assignment_id = $1 ORDER BY id ASC LIMIT 1",
+                "SELECT id FROM quizzes WHERE assignment_id = $1 ORDER BY id ASC LIMIT 1",
             )
             .bind(assignment_id)
             .fetch_optional(pool)
@@ -1033,7 +1033,7 @@ pub async fn find_assignment_submittable(
         }
         Some("discussion_topic") => {
             let id: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM public.discussion_topics WHERE assignment_id = $1 ORDER BY id ASC LIMIT 1",
+                "SELECT id FROM discussion_topics WHERE assignment_id = $1 ORDER BY id ASC LIMIT 1",
             )
             .bind(assignment_id)
             .fetch_optional(pool)
@@ -1042,7 +1042,7 @@ pub async fn find_assignment_submittable(
         }
         Some("wiki_page") => {
             let id: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM public.wiki_pages WHERE assignment_id = $1 ORDER BY id ASC LIMIT 1",
+                "SELECT id FROM wiki_pages WHERE assignment_id = $1 ORDER BY id ASC LIMIT 1",
             )
             .bind(assignment_id)
             .fetch_optional(pool)
@@ -1294,7 +1294,7 @@ pub async fn clear_syllabus_master_template_id(
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
     let raw: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT settings FROM public.courses WHERE id = $1",
+        "SELECT settings FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -1343,7 +1343,7 @@ pub async fn destroy_subscriptions_for_template(
 ) -> Result<(), sqlx::Error> {
     let subs: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT id, child_course_id
-         FROM public.master_courses_child_subscriptions
+         FROM master_courses_child_subscriptions
          WHERE master_template_id = $1 AND workflow_state = 'active'
          ORDER BY id ASC",
     )

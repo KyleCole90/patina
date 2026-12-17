@@ -71,7 +71,7 @@ pub struct ToolProxyUpdate {
 pub async fn vendor_matches(pool: &PgPool, vendor: &str, key: Option<i64>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT CASE WHEN $2::bigint IS NULL THEN count(*)=0 ELSE count(*) FILTER (WHERE id=$2)>0 END
-                       FROM public.developer_keys WHERE vendor_code=$1",
+                       FROM developer_keys WHERE vendor_code=$1",
     )
     .bind(vendor)
     .bind(key)
@@ -81,7 +81,7 @@ pub async fn vendor_matches(pool: &PgPool, vendor: &str, key: Option<i64>) -> Re
 
 /// `validates :guid, uniqueness: true` against the other proxies.
 pub async fn guid_taken(pool: &PgPool, guid: &str, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.lti_tool_proxies WHERE guid = $1 AND id <> $2)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM lti_tool_proxies WHERE guid = $1 AND id <> $2)")
         .bind(guid)
         .bind(id)
         .fetch_one(pool)
@@ -369,7 +369,7 @@ impl ToolProxyUpdateTx {
 
     /// `ToolSetting.where(tool_proxy:).first`, read inside the transaction.
     pub async fn first_tool_setting(&mut self, tool_proxy_id: i64) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
-        sqlx::query_as("SELECT id, custom FROM public.lti_tool_settings WHERE tool_proxy_id = $1 ORDER BY id LIMIT 1")
+        sqlx::query_as("SELECT id, custom FROM lti_tool_settings WHERE tool_proxy_id = $1 ORDER BY id LIMIT 1")
             .bind(tool_proxy_id)
             .fetch_optional(&mut *self.0)
             .await

@@ -56,11 +56,11 @@ const KEY_COLUMNS: &str = "k.id, k.account_id, k.root_account_id, k.name, k.crea
     k.public_jwk::text AS public_jwk, k.public_jwk_url, k.oidc_initiation_url, k.allow_includes,
     k.visible, k.is_lti_key, k.test_cluster_only, k.auto_expire_tokens, k.force_token_reuse,
     k.authorized_flows::text[] AS authorized_flows, k.client_type,
-    (SELECT a.name FROM public.accounts a WHERE a.id = k.account_id) AS account_name,
-    (SELECT max(t.last_used_at) FROM public.access_tokens t
+    (SELECT a.name FROM accounts a WHERE a.id = k.account_id) AS account_name,
+    (SELECT max(t.last_used_at) FROM access_tokens t
       WHERE t.developer_key_id = k.id AND t.workflow_state = 'active') AS last_used_at,
-    (EXISTS (SELECT 1 FROM public.lti_ims_registrations r WHERE r.developer_key_id = k.id)
-      OR EXISTS (SELECT 1 FROM public.lti_tool_configurations c WHERE c.developer_key_id = k.id)) AS lti_attached";
+    (EXISTS (SELECT 1 FROM lti_ims_registrations r WHERE r.developer_key_id = k.id)
+      OR EXISTS (SELECT 1 FROM lti_tool_configurations c WHERE c.developer_key_id = k.id)) AS lti_attached";
 
 /// Which keys `DeveloperKeysController#index_scope` lists.
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +77,7 @@ pub async fn list(pool: &PgPool, owner: Owner, id: Option<i64>) -> Result<Vec<Ke
         Owner::Account(a) => (false, false, Some(a)),
     };
     sqlx::query_as(&format!(
-        "SELECT {KEY_COLUMNS} FROM public.developer_keys k
+        "SELECT {KEY_COLUMNS} FROM developer_keys k
          WHERE k.workflow_state <> 'deleted'
            AND (CASE WHEN $1 THEN k.account_id IS NULL ELSE k.account_id = $3 END)
            AND (NOT $2 OR k.visible)
@@ -94,7 +94,7 @@ pub async fn list(pool: &PgPool, owner: Owner, id: Option<i64>) -> Result<Vec<Ke
 
 /// `DeveloperKey.find_by(id:)`, deleted or not.
 pub async fn find(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<Key>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {KEY_COLUMNS} FROM public.developer_keys k WHERE k.id = $1"))
+    sqlx::query_as(&format!("SELECT {KEY_COLUMNS} FROM developer_keys k WHERE k.id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -103,7 +103,7 @@ pub async fn find(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<Key>, sql
 /// Ids of nondeleted keys owned by any of `accounts`.
 pub async fn nondeleted_ids_in(pool: &PgPool, accounts: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.developer_keys WHERE workflow_state <> 'deleted' AND account_id = ANY($1)",
+        "SELECT id FROM developer_keys WHERE workflow_state <> 'deleted' AND account_id = ANY($1)",
     )
     .bind(accounts)
     .fetch_all(pool)
@@ -122,9 +122,9 @@ pub struct ActiveToken {
 /// The key's `access_tokens` association (`workflow_state = 'active'`).
 pub async fn active_tokens(pool: impl PgExecutor<'_>, key: i64) -> Result<Vec<ActiveToken>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT t.id, t.purpose, EXISTS (SELECT 1 FROM public.notification_endpoints n
+        "SELECT t.id, t.purpose, EXISTS (SELECT 1 FROM notification_endpoints n
            WHERE n.access_token_id = t.id AND n.workflow_state = 'active') AS has_endpoints
-         FROM public.access_tokens t WHERE t.developer_key_id = $1 AND t.workflow_state = 'active'",
+         FROM access_tokens t WHERE t.developer_key_id = $1 AND t.workflow_state = 'active'",
     )
     .bind(key)
     .fetch_all(pool)
@@ -138,9 +138,9 @@ pub async fn notification_endpoints(
 ) -> Result<Vec<crate::comm_channels_extra::UserNotificationEndpointRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n.id, n.access_token_id, n.arn, k.sns_arn
-         FROM public.notification_endpoints n
-         JOIN public.access_tokens t ON t.id = n.access_token_id
-         JOIN public.developer_keys k ON k.id = t.developer_key_id
+         FROM notification_endpoints n
+         JOIN access_tokens t ON t.id = n.access_token_id
+         JOIN developer_keys k ON k.id = t.developer_key_id
          WHERE n.access_token_id = ANY($1) AND n.workflow_state = 'active'",
     )
     .bind(token_ids)
@@ -284,7 +284,7 @@ pub async fn binding_for(
     let first = |accounts: Vec<i64>, explicit_only: bool| async move {
         sqlx::query_as::<_, Binding>(
             "SELECT b.id, b.account_id, b.developer_key_id, b.workflow_state
-             FROM public.developer_key_account_bindings b
+             FROM developer_key_account_bindings b
              JOIN unnest($2::int8[]) WITH ORDINALITY AS i (id, ord) ON i.id = b.account_id
              WHERE b.developer_key_id = $1 AND (NOT $3 OR b.workflow_state <> 'allow')
              ORDER BY i.ord LIMIT 1",
@@ -309,7 +309,7 @@ pub async fn binding_for(
 /// `account.developer_key_account_bindings.find_by(developer_key_id:)`.
 pub async fn find_binding(db: impl PgExecutor<'_>, account: i64, key: i64) -> Result<Option<Binding>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id, developer_key_id, workflow_state FROM public.developer_key_account_bindings
+        "SELECT id, account_id, developer_key_id, workflow_state FROM developer_key_account_bindings
          WHERE account_id = $1 AND developer_key_id = $2 ORDER BY id LIMIT 1",
     )
     .bind(account)
@@ -321,7 +321,7 @@ pub async fn find_binding(db: impl PgExecutor<'_>, account: i64, key: i64) -> Re
 /// Every binding of a key (`developer_key_account_bindings.find_each`).
 pub async fn bindings_of(db: impl PgExecutor<'_>, key: i64) -> Result<Vec<Binding>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id, developer_key_id, workflow_state FROM public.developer_key_account_bindings
+        "SELECT id, account_id, developer_key_id, workflow_state FROM developer_key_account_bindings
          WHERE developer_key_id = $1 ORDER BY id",
     )
     .bind(key)
@@ -370,9 +370,9 @@ pub async fn set_binding_state(
 pub async fn account_chain(pool: &PgPool, account: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE chain (id, parent, depth) AS (
-           SELECT id, parent_account_id, 0 FROM public.accounts WHERE id = $1
+           SELECT id, parent_account_id, 0 FROM accounts WHERE id = $1
            UNION ALL
-           SELECT a.id, a.parent_account_id, c.depth + 1 FROM public.accounts a JOIN chain c ON a.id = c.parent
+           SELECT a.id, a.parent_account_id, c.depth + 1 FROM accounts a JOIN chain c ON a.id = c.parent
          ) SELECT id FROM chain ORDER BY depth",
     )
     .bind(account)
@@ -391,7 +391,7 @@ pub struct AccountRow {
 }
 
 pub async fn account(pool: &PgPool, id: i64) -> Result<Option<AccountRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, root_account_id, parent_account_id, workflow_state FROM public.accounts WHERE id = $1")
+    sqlx::query_as("SELECT id, name, root_account_id, parent_account_id, workflow_state FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await

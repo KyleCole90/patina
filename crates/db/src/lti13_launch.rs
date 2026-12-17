@@ -13,7 +13,7 @@ pub struct LaunchUser {
 }
 
 pub async fn user(pool: &PgPool, id: i64) -> Result<Option<LaunchUser>, sqlx::Error> {
-    sqlx::query_as("SELECT name, sortable_name, avatar_image_url, avatar_image_source FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT name, sortable_name, avatar_image_url, avatar_image_source FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -22,7 +22,7 @@ pub async fn user(pool: &PgPool, id: i64) -> Result<Option<LaunchUser>, sqlx::Er
 /// `User#email`: `communication_channels.email.unretired.first&.path`.
 pub async fn email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT path FROM public.communication_channels
+        "SELECT path FROM communication_channels
          WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
          ORDER BY position, id LIMIT 1",
     )
@@ -34,7 +34,7 @@ pub async fn email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::
 /// Whether any of the user's pseudonyms carry a SIS id (`$Person.sourcedId`).
 pub async fn has_sis_pseudonym(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND sis_user_id IS NOT NULL AND workflow_state <> 'deleted')",
+        "SELECT EXISTS(SELECT 1 FROM pseudonyms WHERE user_id = $1 AND sis_user_id IS NOT NULL AND workflow_state <> 'deleted')",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -43,7 +43,7 @@ pub async fn has_sis_pseudonym(pool: &PgPool, user_id: i64) -> Result<bool, sqlx
 
 /// `course.sis_source_id` (`$CourseSection.sourcedId`).
 pub async fn course_sis_source_id(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT sis_source_id FROM public.courses WHERE id = $1")
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT sis_source_id FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await?
@@ -53,7 +53,7 @@ pub async fn course_sis_source_id(pool: &PgPool, course_id: i64) -> Result<Optio
 /// `@user.observer_enrollments.current.where(course_id:)` exists.
 pub async fn observes_in_course(pool: &PgPool, user_id: i64, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE user_id = $1 AND course_id = $2
+        "SELECT EXISTS(SELECT 1 FROM enrollments WHERE user_id = $1 AND course_id = $2
            AND type = 'ObserverEnrollment' AND workflow_state NOT IN ('deleted', 'rejected', 'completed', 'inactive'))",
     )
     .bind(user_id)
@@ -64,7 +64,7 @@ pub async fn observes_in_course(pool: &PgPool, user_id: i64, course_id: i64) -> 
 
 /// `developer_key.scopes`, as the YAML text the column holds.
 pub async fn developer_key_scopes(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT scopes FROM public.developer_keys WHERE id = $1")
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT scopes FROM developer_keys WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -84,8 +84,8 @@ pub struct ResourceLink {
 pub async fn assignment_resource_link(pool: &PgPool, assignment_id: i64) -> Result<Option<ResourceLink>, sqlx::Error> {
     sqlx::query_as(
         "SELECT l.id, l.resource_link_uuid::text AS resource_link_uuid, l.custom::text AS custom, l.lti_1_1_id, l.title
-         FROM (SELECT lti_resource_link_id FROM public.lti_line_items WHERE assignment_id = $1 ORDER BY created_at LIMIT 1) li
-         JOIN public.lti_resource_links l ON l.id = li.lti_resource_link_id",
+         FROM (SELECT lti_resource_link_id FROM lti_line_items WHERE assignment_id = $1 ORDER BY created_at LIMIT 1) li
+         JOIN lti_resource_links l ON l.id = li.lti_resource_link_id",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -103,10 +103,10 @@ pub async fn tag_resource_link(pool: &PgPool, tag_id: i64) -> Result<Option<(Res
     }
     let row: Option<Row> = sqlx::query_as(
         "SELECT l.id, l.resource_link_uuid::text AS resource_link_uuid, l.custom::text AS custom, l.lti_1_1_id, l.title,
-                (SELECT t2.title FROM public.content_tags t2
+                (SELECT t2.title FROM content_tags t2
                  WHERE t2.associated_asset_type = 'Lti::ResourceLink' AND t2.associated_asset_id = l.id LIMIT 1) AS tag_title
-         FROM public.content_tags t
-         JOIN public.lti_resource_links l ON l.id = t.associated_asset_id
+         FROM content_tags t
+         JOIN lti_resource_links l ON l.id = t.associated_asset_id
          WHERE t.id = $1 AND t.associated_asset_type = 'Lti::ResourceLink'",
     )
     .bind(tag_id)
@@ -118,7 +118,7 @@ pub async fn tag_resource_link(pool: &PgPool, tag_id: i64) -> Result<Option<(Res
 /// `content.lti_version` of a tag whose content is a `ContextExternalTool`
 /// (any state).
 pub async fn tool_lti_version(pool: &PgPool, tool_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT lti_version FROM public.context_external_tools WHERE id = $1")
+    sqlx::query_scalar("SELECT lti_version FROM context_external_tools WHERE id = $1")
         .bind(tool_id)
         .fetch_optional(pool)
         .await
@@ -126,7 +126,7 @@ pub async fn tool_lti_version(pool: &PgPool, tool_id: i64) -> Result<Option<Stri
 
 /// `content_tags.link_settings` of the launching tag.
 pub async fn tag_link_settings(pool: &PgPool, tag_id: i64) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT link_settings::text FROM public.content_tags WHERE id = $1")
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT link_settings::text FROM content_tags WHERE id = $1")
         .bind(tag_id)
         .fetch_optional(pool)
         .await?
@@ -135,7 +135,7 @@ pub async fn tag_link_settings(pool: &PgPool, tag_id: i64) -> Result<Option<Stri
 
 /// `assignment.description`.
 pub async fn assignment_description(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT description FROM public.assignments WHERE id = $1")
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT description FROM assignments WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -147,19 +147,19 @@ pub async fn assignment_description(pool: &PgPool, id: i64) -> Result<Option<Str
 /// with its `lti_1_1_id`.
 pub async fn migration_state(pool: &PgPool, assignment_id: i64) -> Result<(bool, bool, Option<(i64, Option<String>)>), sqlx::Error> {
     let active_items: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.lti_line_items WHERE assignment_id = $1 AND workflow_state = 'active')",
+        "SELECT EXISTS(SELECT 1 FROM lti_line_items WHERE assignment_id = $1 AND workflow_state = 'active')",
     )
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
     let any_links: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.lti_resource_links WHERE context_type = 'Assignment' AND context_id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM lti_resource_links WHERE context_type = 'Assignment' AND context_id = $1)",
     )
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
     let primary: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT l.id, l.lti_1_1_id FROM public.lti_resource_links l JOIN public.assignments a ON a.id = $1
+        "SELECT l.id, l.lti_1_1_id FROM lti_resource_links l JOIN assignments a ON a.id = $1
          WHERE l.context_type = 'Assignment' AND l.context_id = $1 AND l.resource_link_uuid::text = a.lti_context_id LIMIT 1",
     )
     .bind(assignment_id)
@@ -199,13 +199,13 @@ pub async fn asset_processor_tools(pool: &PgPool, assignment_id: i64, user_id: i
     sqlx::query_as(
         "SELECT t.id, t.name, t.context_type, t.context_id, t.settings, t.asset_processor_eula_required,
                 dk.scopes AS developer_key_scopes,
-                (SELECT e.accepted FROM public.lti_asset_processor_eula_acceptances e
+                (SELECT e.accepted FROM lti_asset_processor_eula_acceptances e
                   WHERE e.user_id = $2 AND e.context_external_tool_id = t.id AND e.workflow_state = 'active'
                   LIMIT 1) AS accepted
-         FROM (SELECT context_external_tool_id FROM public.lti_asset_processors
+         FROM (SELECT context_external_tool_id FROM lti_asset_processors
                WHERE assignment_id = $1 AND workflow_state = 'active') ap
-         JOIN public.context_external_tools t ON t.id = ap.context_external_tool_id
-         LEFT JOIN public.developer_keys dk ON dk.id = t.developer_key_id",
+         JOIN context_external_tools t ON t.id = ap.context_external_tool_id
+         LEFT JOIN developer_keys dk ON dk.id = t.developer_key_id",
     )
     .bind(assignment_id)
     .bind(user_id)
@@ -238,9 +238,9 @@ pub async fn asset_report(pool: &PgPool, id: i64) -> Result<Option<ReportRow>, s
                 a.discussion_entry_version_id AS asset_entry_version_id, a.submission_attempt AS asset_attempt,
                 s.id AS submission_id, s.user_id AS submission_user_id, s.lti_id AS submission_lti_id, s.submission_type,
                 s.attempt AS submission_attempt
-         FROM public.lti_asset_reports r
-         JOIN public.lti_assets a ON a.id = r.lti_asset_id
-         LEFT JOIN public.submissions s ON s.id = a.submission_id
+         FROM lti_asset_reports r
+         JOIN lti_assets a ON a.id = r.lti_asset_id
+         LEFT JOIN submissions s ON s.id = a.submission_id
          WHERE r.id = $1",
     )
     .bind(id)
@@ -266,7 +266,7 @@ pub async fn asset_processor(pool: &PgPool, id: i64) -> Result<Option<ProcessorR
         "SELECT p.context_external_tool_id, p.assignment_id, p.url, p.report::text AS report, p.custom::text AS custom,
                 CASE WHEN a.context_type = 'Course' THEN a.context_id END AS course_id,
                 a.title AS assignment_title, a.lti_context_id AS assignment_lti_context_id
-         FROM public.lti_asset_processors p JOIN public.assignments a ON a.id = p.assignment_id
+         FROM lti_asset_processors p JOIN assignments a ON a.id = p.assignment_id
          WHERE p.id = $1",
     )
     .bind(id)
@@ -276,7 +276,7 @@ pub async fn asset_processor(pool: &PgPool, id: i64) -> Result<Option<ProcessorR
 
 /// `lti_registrations.workflow_state`.
 pub async fn registration_state(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT workflow_state FROM public.lti_registrations WHERE id = $1")
+    sqlx::query_scalar("SELECT workflow_state FROM lti_registrations WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -285,7 +285,7 @@ pub async fn registration_state(pool: &PgPool, id: i64) -> Result<Option<String>
 /// `@assignment.context_module_tags.first`: `first` orders by id.
 pub async fn assignment_first_module_tag_id(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.content_tags WHERE content_id = $1 AND content_type = 'Assignment' \
+        "SELECT id FROM content_tags WHERE content_id = $1 AND content_type = 'Assignment' \
          AND tag_type = 'context_module' AND workflow_state <> 'deleted' ORDER BY id ASC LIMIT 1",
     )
     .bind(assignment_id)
@@ -300,7 +300,7 @@ pub async fn assignment_by_lti_context_id(
     lti_context_id: &str,
 ) -> Result<Option<(i64, String, i64, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, context_type, context_id, workflow_state, title FROM public.assignments WHERE lti_context_id = $1 LIMIT 1",
+        "SELECT id, context_type, context_id, workflow_state, title FROM assignments WHERE lti_context_id = $1 LIMIT 1",
     )
     .bind(lti_context_id)
     .fetch_optional(pool)
@@ -327,8 +327,8 @@ pub async fn sis_pseudonym(
     if let Some(cid) = course_id {
         if let Some(row) = sqlx::query_as::<_, SisPseudonymRow>(
             "SELECT p.id, p.sis_user_id, p.sis_communication_channel_id
-             FROM public.enrollments e
-             JOIN public.pseudonyms p ON p.id = e.sis_pseudonym_id
+             FROM enrollments e
+             JOIN pseudonyms p ON p.id = e.sis_pseudonym_id
              WHERE e.course_id = $1 AND e.user_id = $2 AND e.sis_pseudonym_id IS NOT NULL
                AND p.sis_user_id IS NOT NULL AND p.workflow_state <> 'deleted'
              ORDER BY e.id LIMIT 1",
@@ -343,7 +343,7 @@ pub async fn sis_pseudonym(
     }
     if let Some(row) = sqlx::query_as::<_, SisPseudonymRow>(
         "SELECT p.id, p.sis_user_id, p.sis_communication_channel_id
-         FROM public.pseudonyms p
+         FROM pseudonyms p
          WHERE p.user_id = $1 AND p.account_id = $2
            AND p.workflow_state <> 'deleted' AND p.sis_user_id IS NOT NULL
          ORDER BY (p.sis_user_id IS NULL), p.unique_id, p.position LIMIT 1",
@@ -357,7 +357,7 @@ pub async fn sis_pseudonym(
     }
     sqlx::query_as::<_, SisPseudonymRow>(
         "SELECT p.id, p.sis_user_id, p.sis_communication_channel_id
-         FROM public.pseudonyms p
+         FROM pseudonyms p
          WHERE p.user_id = $1 AND p.workflow_state <> 'deleted' AND p.sis_user_id IS NOT NULL
          ORDER BY (p.sis_user_id IS NULL), p.unique_id, p.position LIMIT 1",
     )
@@ -374,7 +374,7 @@ pub async fn sis_email_for_pseudonym(
 ) -> Result<Option<String>, sqlx::Error> {
     if let Some(cc_id) = sis_cc_id {
         if let Some(path) = sqlx::query_scalar::<_, String>(
-            "SELECT path FROM public.communication_channels WHERE id = $1",
+            "SELECT path FROM communication_channels WHERE id = $1",
         )
         .bind(cc_id)
         .fetch_optional(pool)
@@ -384,7 +384,7 @@ pub async fn sis_email_for_pseudonym(
         }
     }
     sqlx::query_scalar(
-        "SELECT path FROM public.communication_channels
+        "SELECT path FROM communication_channels
          WHERE pseudonym_id = $1 AND workflow_state = 'active'
          ORDER BY position, id LIMIT 1",
     )
@@ -402,8 +402,8 @@ pub async fn current_observee_ids(
 ) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT u.id, u.lti_id, u.lti_context_id
-         FROM public.enrollments e
-         JOIN public.users u ON u.id = e.associated_user_id
+         FROM enrollments e
+         JOIN users u ON u.id = e.associated_user_id
          WHERE e.user_id = $1 AND e.course_id = $2
            AND e.type = 'ObserverEnrollment'
            AND e.workflow_state NOT IN ('deleted', 'rejected', 'completed', 'inactive')

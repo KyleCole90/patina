@@ -19,7 +19,7 @@ pub struct FedUser {
 pub async fn user(pool: &PgPool, id: i64) -> Result<Option<FedUser>, sqlx::Error> {
     sqlx::query_as(
         "SELECT name, short_name, sortable_name, time_zone, locale, preferences, stuck_sis_fields
-         FROM public.users WHERE id = $1",
+         FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -134,7 +134,7 @@ pub async fn insert_user_and_login(
 pub async fn login_id_taken(pool: &PgPool, account_id: i64, column: &str, value: &str) -> Result<bool, sqlx::Error> {
     let column = if column == "integration_id" { "integration_id" } else { "sis_user_id" };
     sqlx::query_scalar(&format!(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND {column} = $2)"
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms WHERE account_id = $1 AND {column} = $2)"
     ))
     .bind(account_id)
     .bind(value)
@@ -175,7 +175,7 @@ pub async fn role_by_name(
     name: &str,
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
     let built_in: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, base_role_type FROM public.roles
+        "SELECT id, base_role_type FROM roles
          WHERE workflow_state = 'built_in' AND root_account_id = $1 AND name = $2 ORDER BY id LIMIT 1",
     )
     .bind(root_account_id)
@@ -186,7 +186,7 @@ pub async fn role_by_name(
         return Ok(built_in);
     }
     sqlx::query_as(
-        "SELECT id, base_role_type FROM public.roles
+        "SELECT id, base_role_type FROM roles
          WHERE workflow_state <> 'deleted' AND name = $2 AND account_id = ANY($1)
          ORDER BY (CASE WHEN workflow_state = 'active' THEN 0 ELSE 1 END) * cardinality($1)
                   + COALESCE(array_position($1, account_id), cardinality($1)), id
@@ -201,7 +201,7 @@ pub async fn role_by_name(
 /// The user's account users on one account: id, role id, workflow state.
 pub async fn account_users(pool: &PgPool, account_id: i64, user_id: i64) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, role_id, workflow_state FROM public.account_users WHERE account_id = $1 AND user_id = $2 ORDER BY id",
+        "SELECT id, role_id, workflow_state FROM account_users WHERE account_id = $1 AND user_id = $2 ORDER BY id",
     )
     .bind(account_id)
     .bind(user_id)
@@ -212,7 +212,7 @@ pub async fn account_users(pool: &PgPool, account_id: i64, user_id: i64) -> Resu
 /// `user.communication_channels.email.by_path(path).first`: id and state.
 pub async fn email_channel(pool: &PgPool, user_id: i64, path: &str) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state FROM public.communication_channels
+        "SELECT id, workflow_state FROM communication_channels
          WHERE user_id = $1 AND path_type IN ('email', 'personal_email') AND LOWER(path) = LOWER($2)
          ORDER BY id LIMIT 1",
     )

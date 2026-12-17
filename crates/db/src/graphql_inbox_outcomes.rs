@@ -58,7 +58,7 @@ pub async fn account_default_time_zone(
     account_id: i64,
 ) -> Result<Option<String>, Error> {
     let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT default_time_zone FROM public.accounts WHERE id = $1 LIMIT 1")
+        sqlx::query_as("SELECT default_time_zone FROM accounts WHERE id = $1 LIMIT 1")
             .bind(account_id)
             .fetch_optional(pool)
             .await?;
@@ -69,8 +69,8 @@ pub async fn account_default_time_zone(
 pub async fn horizon_student_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.course_id \
-         FROM public.enrollments e \
-         INNER JOIN public.courses c ON c.id = e.course_id \
+         FROM enrollments e \
+         INNER JOIN courses c ON c.id = e.course_id \
          WHERE e.user_id = $1 \
            AND e.type = 'StudentEnrollment' \
            AND c.workflow_state = 'available' \
@@ -92,8 +92,8 @@ pub async fn conversation_messages_counts_for_user(
     }
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT cm.conversation_id, COUNT(DISTINCT cm.id) \
-         FROM public.conversation_messages cm \
-         INNER JOIN public.conversation_message_participants cmp \
+         FROM conversation_messages cm \
+         INNER JOIN conversation_message_participants cmp \
            ON cmp.conversation_message_id = cm.id \
          WHERE cm.conversation_id = ANY($1) \
            AND cmp.user_id = $2 \
@@ -117,7 +117,7 @@ pub async fn conversation_participants_by_conversation_ids(
     }
     sqlx::query_as(
         "SELECT id, conversation_id, user_id, label, subscribed, workflow_state, updated_at \
-         FROM public.conversation_participants \
+         FROM conversation_participants \
          WHERE conversation_id = ANY($1)",
     )
     .bind(conversation_ids)
@@ -140,8 +140,8 @@ pub async fn latest_visible_message_per_conversation(
         "SELECT DISTINCT ON (cm.conversation_id) \
                 cm.id, cm.conversation_id, cm.author_id, cm.created_at, cm.body, \
                 cm.media_comment_id, cm.has_attachments, cm.has_media_objects \
-         FROM public.conversation_messages cm \
-         INNER JOIN public.conversation_message_participants cmp \
+         FROM conversation_messages cm \
+         INNER JOIN conversation_message_participants cmp \
            ON cmp.conversation_message_id = cm.id \
          WHERE cm.conversation_id = ANY($1) \
            AND cmp.user_id = $2 \
@@ -164,8 +164,8 @@ pub async fn visible_messages_for_conversation(
         "SELECT DISTINCT ON (cm.created_at, cm.id) \
                 cm.id, cm.conversation_id, cm.author_id, cm.created_at, cm.body, \
                 cm.media_comment_id, cm.has_attachments, cm.has_media_objects \
-         FROM public.conversation_messages cm \
-         INNER JOIN public.conversation_message_participants cmp \
+         FROM conversation_messages cm \
+         INNER JOIN conversation_message_participants cmp \
            ON cmp.conversation_message_id = cm.id \
          WHERE cm.conversation_id = $1 \
            AND cmp.user_id = $2 \
@@ -189,7 +189,7 @@ pub async fn message_participant_user_ids(
     }
     sqlx::query_as(
         "SELECT conversation_message_id, user_id \
-         FROM public.conversation_message_participants \
+         FROM conversation_message_participants \
          WHERE conversation_message_id = ANY($1) \
            AND user_id IS NOT NULL \
          ORDER BY id ASC",
@@ -209,7 +209,7 @@ pub async fn messages_with_attachment_associations(
     }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT context_id \
-         FROM public.attachment_associations \
+         FROM attachment_associations \
          WHERE context_type = 'ConversationMessage' \
            AND context_id = ANY($1)",
     )
@@ -229,7 +229,7 @@ pub async fn find_outcome_group_by_id(
     id: i64,
 ) -> Result<Option<LearningOutcomeGroupRow>, Error> {
     let sql = format!(
-        "SELECT {GROUP_COLS} FROM public.learning_outcome_groups WHERE id = $1 LIMIT 1"
+        "SELECT {GROUP_COLS} FROM learning_outcome_groups WHERE id = $1 LIMIT 1"
     );
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
@@ -240,7 +240,7 @@ pub async fn active_child_outcome_groups(
     parent_id: i64,
 ) -> Result<Vec<LearningOutcomeGroupRow>, Error> {
     let sql = format!(
-        "SELECT {GROUP_COLS} FROM public.learning_outcome_groups \
+        "SELECT {GROUP_COLS} FROM learning_outcome_groups \
          WHERE learning_outcome_group_id = $1 \
            AND workflow_state NOT IN ('deleted', 'archived') \
          ORDER BY id ASC"
@@ -256,11 +256,11 @@ pub async fn recursive_outcome_group_ids(
     sqlx::query_scalar(
         "WITH RECURSIVE levels AS ( \
            SELECT id, id AS parent_id \
-           FROM public.learning_outcome_groups \
+           FROM learning_outcome_groups \
            WHERE id = $1 AND workflow_state NOT IN ('deleted', 'archived') \
            UNION ALL \
            SELECT child.id AS id, parent.parent_id AS parent_id \
-           FROM public.learning_outcome_groups child \
+           FROM learning_outcome_groups child \
            INNER JOIN levels parent ON parent.id = child.learning_outcome_group_id \
            WHERE child.workflow_state <> 'deleted' \
          ) \
@@ -273,7 +273,7 @@ pub async fn recursive_outcome_group_ids(
 
 pub async fn outcome_group_exists(pool: &PgPool, group_id: i64) -> Result<bool, Error> {
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.learning_outcome_groups WHERE id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM learning_outcome_groups WHERE id = $1)",
     )
     .bind(group_id)
     .fetch_one(pool)
@@ -291,8 +291,8 @@ pub async fn distinct_outcome_ids_in_groups(
     }
     sqlx::query_scalar(
         "SELECT DISTINCT ct.content_id \
-         FROM public.content_tags ct \
-         INNER JOIN public.learning_outcomes lo ON lo.id = ct.content_id \
+         FROM content_tags ct \
+         INNER JOIN learning_outcomes lo ON lo.id = ct.content_id \
          WHERE ct.associated_asset_id = ANY($1) \
            AND ct.associated_asset_type = 'LearningOutcomeGroup' \
            AND ct.tag_type = 'learning_outcome_association' \
@@ -385,9 +385,9 @@ pub async fn search_group_outcomes(
                     lo.calculation_int AS outcome_calculation_int, \
                     lo.context_id AS outcome_context_id, \
                     lo.context_type AS outcome_context_type \
-             FROM public.content_tags ct \
-             INNER JOIN public.learning_outcomes lo ON lo.id = ct.content_id \
-             INNER JOIN public.learning_outcome_groups logs ON logs.id = ct.associated_asset_id \
+             FROM content_tags ct \
+             INNER JOIN learning_outcomes lo ON lo.id = ct.content_id \
+             INNER JOIN learning_outcome_groups logs ON logs.id = ct.associated_asset_id \
              WHERE ct.associated_asset_id = ANY($1) \
                AND ct.associated_asset_type = 'LearningOutcomeGroup' \
                AND ct.tag_type = 'learning_outcome_association' \
@@ -425,9 +425,9 @@ pub async fn search_group_outcomes(
                     lo.calculation_int AS outcome_calculation_int, \
                     lo.context_id AS outcome_context_id, \
                     lo.context_type AS outcome_context_type \
-             FROM public.content_tags ct \
-             INNER JOIN public.learning_outcomes lo ON lo.id = ct.content_id \
-             INNER JOIN public.learning_outcome_groups logs ON logs.id = ct.associated_asset_id \
+             FROM content_tags ct \
+             INNER JOIN learning_outcomes lo ON lo.id = ct.content_id \
+             INNER JOIN learning_outcome_groups logs ON logs.id = ct.associated_asset_id \
              WHERE ct.associated_asset_id = ANY($1) \
                AND ct.associated_asset_type = 'LearningOutcomeGroup' \
                AND ct.tag_type = 'learning_outcome_association' \
@@ -455,7 +455,7 @@ pub async fn active_outcome_link_counts(
     }
     let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT context_type, context_id, content_id, COUNT(*) \
-         FROM public.content_tags \
+         FROM content_tags \
          WHERE tag_type = 'learning_outcome_association' \
            AND associated_asset_type = 'LearningOutcomeGroup' \
            AND content_type = 'LearningOutcome' \
@@ -483,7 +483,7 @@ pub async fn active_outcome_alignments(
     }
     sqlx::query_as(
         "SELECT DISTINCT learning_outcome_id, context_type, context_id \
-         FROM public.content_tags \
+         FROM content_tags \
          WHERE tag_type = 'learning_outcome' \
            AND workflow_state <> 'deleted' \
            AND learning_outcome_id = ANY($1)",
@@ -515,7 +515,7 @@ pub async fn friendly_descriptions_with_id(
     }
     let rows: Vec<FriendlyDescWithIdRow> = sqlx::query_as(
         "SELECT id, learning_outcome_id, context_type, context_id, description \
-         FROM public.outcome_friendly_descriptions \
+         FROM outcome_friendly_descriptions \
          WHERE workflow_state <> 'deleted' \
            AND learning_outcome_id = ANY($1) \
            AND ((context_type = 'Course' AND context_id = $2) \
@@ -563,7 +563,7 @@ pub async fn imported_outcome_ids(
     }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT content_id \
-         FROM public.content_tags \
+         FROM content_tags \
          WHERE tag_type = 'learning_outcome_association' \
            AND associated_asset_type = 'LearningOutcomeGroup' \
            AND content_type = 'LearningOutcome' \
@@ -596,8 +596,8 @@ pub async fn bookmarked_rubrics_for_context(
     let sql = format!(
         "SELECT * FROM ( \
            SELECT DISTINCT ON (r.id) {RUBRIC_FULL_COLS_PREFIXED} \
-           FROM public.rubric_associations ra \
-           INNER JOIN public.rubrics r ON r.id = ra.rubric_id \
+           FROM rubric_associations ra \
+           INNER JOIN rubrics r ON r.id = ra.rubric_id \
            WHERE ra.context_type = $1 \
              AND ra.context_id = $2 \
              AND ra.workflow_state = 'active' \
@@ -627,8 +627,8 @@ pub async fn rubric_ids_with_assignment_associations(
     }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT ra.rubric_id \
-         FROM public.rubric_associations ra \
-         INNER JOIN public.courses c \
+         FROM rubric_associations ra \
+         INNER JOIN courses c \
            ON ra.context_id = c.id AND ra.context_type = 'Course' \
          WHERE ra.association_type = 'Assignment' \
            AND ra.workflow_state = 'active' \
@@ -650,7 +650,7 @@ pub async fn rubric_for_grading_association_count(
     rubric_id: i64,
 ) -> Result<i64, Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.rubric_associations \
+        "SELECT COUNT(*) FROM rubric_associations \
          WHERE rubric_id = $1 AND workflow_state = 'active' AND purpose = 'grading'",
     )
     .bind(rubric_id)
@@ -667,7 +667,7 @@ pub async fn rubric_association_for_context(
     context_id: i64,
 ) -> Result<Option<RubricAssociationFullRow>, Error> {
     let sql = format!(
-        "SELECT {RA_FULL_COLS} FROM public.rubric_associations \
+        "SELECT {RA_FULL_COLS} FROM rubric_associations \
          WHERE rubric_id = $1 \
            AND workflow_state = 'active' \
            AND context_type = $2 \
@@ -687,12 +687,12 @@ pub async fn rubric_association_for_context(
 pub async fn rubric_is_unassessed(pool: &PgPool, rubric_id: i64) -> Result<bool, Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.rubrics r \
-           LEFT JOIN public.rubric_associations associations_for_unassessed \
+           SELECT 1 FROM rubrics r \
+           LEFT JOIN rubric_associations associations_for_unassessed \
              ON r.id = associations_for_unassessed.rubric_id \
              AND associations_for_unassessed.purpose = 'grading' \
              AND associations_for_unassessed.workflow_state = 'active' \
-           LEFT JOIN public.rubric_assessments assessments_for_unassessed \
+           LEFT JOIN rubric_assessments assessments_for_unassessed \
              ON associations_for_unassessed.id = assessments_for_unassessed.rubric_association_id \
            WHERE r.id = $1 \
              AND r.workflow_state NOT IN ('archived', 'deleted', 'draft') \
@@ -731,8 +731,8 @@ pub async fn enrollments_with_courses_for_users(
     }
     sqlx::query_as(
         "SELECT e.id, e.user_id, e.course_id, e.workflow_state, e.type, c.name AS course_name \
-         FROM public.enrollments e \
-         LEFT JOIN public.courses c ON c.id = e.course_id \
+         FROM enrollments e \
+         LEFT JOIN courses c ON c.id = e.course_id \
          WHERE e.user_id = ANY($1) \
            AND e.course_id = ANY($2) \
          ORDER BY e.id ASC",
@@ -752,8 +752,8 @@ pub async fn user_is_course_instructor(
 ) -> Result<bool, Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments e \
-           INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+           SELECT 1 FROM enrollments e \
+           INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
            WHERE e.course_id = $1 \
              AND e.user_id = $2 \
              AND e.workflow_state <> 'deleted' \
@@ -786,8 +786,8 @@ pub async fn course_observer_enrollments_for_users(
     }
     sqlx::query_as(
         "SELECT DISTINCT e.id, e.user_id, e.associated_user_id, u.name AS associated_user_name \
-         FROM public.enrollments e \
-         LEFT JOIN public.users u ON u.id = e.associated_user_id \
+         FROM enrollments e \
+         LEFT JOIN users u ON u.id = e.associated_user_id \
          WHERE e.course_id = $1 \
            AND e.type = 'ObserverEnrollment' \
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \

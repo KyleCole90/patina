@@ -1781,8 +1781,8 @@ pub async fn find_grading_period_for_course(
 ) -> Result<Option<GradingPeriodDates>, sqlx::Error> {
     let course_gps: Vec<GradingPeriodDates> = sqlx::query_as(
         "SELECT gp.id, gp.start_date, gp.end_date \
-         FROM public.grading_periods gp \
-         JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id \
+         FROM grading_periods gp \
+         JOIN grading_period_groups gpg ON gpg.id = gp.grading_period_group_id \
          WHERE gpg.course_id = $1 AND gp.workflow_state = 'active'",
     )
     .bind(course_id)
@@ -1793,9 +1793,9 @@ pub async fn find_grading_period_for_course(
     }
     sqlx::query_as(
         "SELECT gp.id, gp.start_date, gp.end_date \
-         FROM public.grading_periods gp \
-         JOIN public.enrollment_terms et ON et.grading_period_group_id = gp.grading_period_group_id \
-         JOIN public.courses c ON c.enrollment_term_id = et.id \
+         FROM grading_periods gp \
+         JOIN enrollment_terms et ON et.grading_period_group_id = gp.grading_period_group_id \
+         JOIN courses c ON c.enrollment_term_id = et.id \
          WHERE c.id = $1 AND gp.workflow_state = 'active' AND gp.id = $2 \
          LIMIT 1",
     )

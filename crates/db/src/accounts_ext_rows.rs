@@ -1061,7 +1061,7 @@ pub async fn first_active_auth_provider_type(
     account_id: i64,
 ) -> Result<Option<String>, DbError> {
     Ok(sqlx::query_scalar(
-        "SELECT auth_type FROM public.authentication_providers
+        "SELECT auth_type FROM authentication_providers
          WHERE account_id = $1 AND workflow_state = 'active'
          ORDER BY position NULLS LAST, id
          LIMIT 1",
@@ -1100,8 +1100,8 @@ pub async fn account_avatar_counts(
 ) -> Result<AccountAvatarCounts, DbError> {
     let rows: Vec<(Option<String>, i64)> = sqlx::query_as(
         "SELECT u.avatar_state, COUNT(DISTINCT u.id)
-         FROM public.users u
-         INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+         FROM users u
+         INNER JOIN user_account_associations uaa ON uaa.user_id = u.id
          WHERE uaa.account_id = $1
            AND u.avatar_image_url IS NOT NULL
            AND u.avatar_state IS NOT NULL
@@ -1144,11 +1144,11 @@ pub async fn list_account_avatar_users(
             "SELECT DISTINCT ON (u.avatar_image_updated_at, u.id)
                     u.id, u.name, u.short_name, u.avatar_state,
                     u.avatar_image_url, u.avatar_image_source,
-                    (SELECT cc.path FROM public.communication_channels cc
+                    (SELECT cc.path FROM communication_channels cc
                      WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
                      ORDER BY cc.position, cc.id LIMIT 1) AS email
-             FROM public.users u
-             INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+             FROM users u
+             INNER JOIN user_account_associations uaa ON uaa.user_id = u.id
              WHERE uaa.account_id = $1
                AND u.avatar_image_url IS NOT NULL
                AND u.avatar_state IS NOT NULL
@@ -1166,11 +1166,11 @@ pub async fn list_account_avatar_users(
             "SELECT DISTINCT ON (u.avatar_image_updated_at, u.id)
                     u.id, u.name, u.short_name, u.avatar_state,
                     u.avatar_image_url, u.avatar_image_source,
-                    (SELECT cc.path FROM public.communication_channels cc
+                    (SELECT cc.path FROM communication_channels cc
                      WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
                      ORDER BY cc.position, cc.id LIMIT 1) AS email
-             FROM public.users u
-             INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+             FROM users u
+             INNER JOIN user_account_associations uaa ON uaa.user_id = u.id
              WHERE uaa.account_id = $1
                AND u.avatar_image_url IS NOT NULL
                AND u.avatar_state = $2
@@ -1207,7 +1207,7 @@ pub async fn account_settings_extras(
     root_account_id: i64,
 ) -> Result<AccountSettingsExtras, DbError> {
     let has_alerts: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.alerts \
+        "SELECT EXISTS(SELECT 1 FROM alerts \
          WHERE context_type = 'Account' AND context_id = $1)",
     )
     .bind(account_id)
@@ -1215,7 +1215,7 @@ pub async fn account_settings_extras(
     .await?;
 
     let has_ext_keys: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.external_integration_keys \
+        "SELECT EXISTS(SELECT 1 FROM external_integration_keys \
          WHERE context_type = 'Account' AND context_id = $1)",
     )
     .bind(account_id)
@@ -1223,7 +1223,7 @@ pub async fn account_settings_extras(
     .await?;
 
     let nav_links = sqlx::query_as(
-        "SELECT id, label, url, course_nav, account_nav, user_nav FROM public.nav_menu_links
+        "SELECT id, label, url, course_nav, account_nav, user_nav FROM nav_menu_links
          WHERE account_id = $1 AND workflow_state = 'active' ORDER BY id",
     )
     .bind(account_id)
@@ -1231,7 +1231,7 @@ pub async fn account_settings_extras(
     .await?;
 
     let turnitin: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT turnitin_pledge, turnitin_originality FROM public.accounts WHERE id = $1",
+        "SELECT turnitin_pledge, turnitin_originality FROM accounts WHERE id = $1",
     )
     .bind(account_id)
     .fetch_optional(pool)
@@ -1239,7 +1239,7 @@ pub async fn account_settings_extras(
     let (turnitin_pledge, turnitin_originality) = turnitin.unwrap_or((None, None));
 
     let template_courses: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, COALESCE(name, '') FROM public.courses \
+        "SELECT id, COALESCE(name, '') FROM courses \
          WHERE root_account_id = $1 AND template = TRUE AND workflow_state <> 'deleted' \
          ORDER BY LOWER(COALESCE(name, '')) ASC, id ASC",
     )
@@ -1263,7 +1263,7 @@ pub async fn account_settings_announcements(
     limit: i64,
 ) -> Result<Vec<i64>, DbError> {
     Ok(sqlx::query_scalar(
-        "SELECT id FROM public.account_notifications \
+        "SELECT id FROM account_notifications \
          WHERE account_id = $1 AND workflow_state <> 'deleted' \
          ORDER BY start_at DESC LIMIT $2",
     )
@@ -1291,12 +1291,12 @@ pub async fn account_settings_admins(
     Ok(sqlx::query_as::<_, AccountSettingsAdminRow>(
         "SELECT au.id, au.user_id, au.role_id, r.name AS role_name, \
                 u.name AS user_name, u.sortable_name, \
-                (SELECT cc.path FROM public.communication_channels cc \
+                (SELECT cc.path FROM communication_channels cc \
                  WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired' \
                  ORDER BY cc.position, cc.id LIMIT 1) AS email \
-         FROM public.account_users au \
-         INNER JOIN public.users u ON u.id = au.user_id \
-         INNER JOIN public.roles r ON r.id = au.role_id \
+         FROM account_users au \
+         INNER JOIN users u ON u.id = au.user_id \
+         INNER JOIN roles r ON r.id = au.role_id \
          WHERE au.account_id = $1 \
            AND au.workflow_state = 'active'",
     )
@@ -1311,7 +1311,7 @@ pub async fn has_active_auth_provider(
     auth_type: &str,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.authentication_providers \
+        "SELECT EXISTS(SELECT 1 FROM authentication_providers \
          WHERE account_id = $1 AND workflow_state = 'active' AND auth_type = $2)",
     )
     .bind(root_account_id)
@@ -1325,7 +1325,7 @@ pub async fn has_non_canvas_auth_provider(
     root_account_id: i64,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.authentication_providers \
+        "SELECT EXISTS(SELECT 1 FROM authentication_providers \
          WHERE account_id = $1 AND workflow_state = 'active' AND auth_type <> 'canvas')",
     )
     .bind(root_account_id)
@@ -1360,7 +1360,7 @@ pub async fn list_alerts_for_context(
 ) -> Result<Vec<AlertRow>, DbError> {
     Ok(sqlx::query_as::<_, AlertRow>(
         "SELECT id, context_id, context_type, recipients, repetition \
-         FROM public.alerts \
+         FROM alerts \
          WHERE context_type = $1 AND context_id = $2 \
          ORDER BY id ASC",
     )
@@ -1379,7 +1379,7 @@ pub async fn load_alert_criteria(
     }
     Ok(sqlx::query_as::<_, AlertCriterionRow>(
         "SELECT id, alert_id, criterion_type, threshold \
-         FROM public.alert_criteria \
+         FROM alert_criteria \
          WHERE alert_id = ANY($1) \
          ORDER BY id ASC",
     )
@@ -1396,7 +1396,7 @@ pub async fn find_alert_in_context(
 ) -> Result<Option<AlertRow>, DbError> {
     Ok(sqlx::query_as::<_, AlertRow>(
         "SELECT id, context_id, context_type, recipients, repetition \
-         FROM public.alerts \
+         FROM alerts \
          WHERE id = $1 AND context_type = $2 AND context_id = $3",
     )
     .bind(id)
@@ -1564,8 +1564,8 @@ pub async fn account_settings_announcements_full(
                 an.send_message, an.messages_sent_at, \
                 u.short_name AS author_short_name, u.name AS author_name, \
                 u.pronouns AS author_pronouns \
-         FROM public.account_notifications an \
-         LEFT JOIN public.users u ON u.id = an.user_id \
+         FROM account_notifications an \
+         LEFT JOIN users u ON u.id = an.user_id \
          WHERE an.account_id = $1 AND an.workflow_state <> 'deleted' \
          ORDER BY an.created_at DESC \
          LIMIT $2",
@@ -1579,7 +1579,7 @@ pub async fn account_settings_announcements_full(
 /// `report_snapshots.detailed.order(:created_at).last.try(:data)`.
 pub async fn detailed_snapshot(pool: &PgPool, account_id: i64) -> Result<Option<String>, DbError> {
     Ok(sqlx::query_scalar(
-        "SELECT COALESCE(data, '{}') FROM public.report_snapshots
+        "SELECT COALESCE(data, '{}') FROM report_snapshots
           WHERE account_id = $1 AND report_type = 'counts_detailed' ORDER BY created_at DESC LIMIT 1",
     )
     .bind(account_id)
@@ -1616,17 +1616,17 @@ pub async fn account_recent_courses(
     let scope = if is_root {
         "c.root_account_id = $1"
     } else {
-        "EXISTS (SELECT 1 FROM public.course_account_associations caa
+        "EXISTS (SELECT 1 FROM course_account_associations caa
                  WHERE caa.account_id = $1 AND caa.course_section_id IS NULL
                    AND caa.course_id = c.id)"
     };
     let sql = format!(
         "SELECT c.id, c.name, c.created_at, c.start_at, c.conclude_at,
                 teacher.id AS teacher_id, teacher.name AS teacher_name
-         FROM public.courses c
+         FROM courses c
          LEFT JOIN LATERAL (
-            SELECT u.id, u.name FROM public.users u
-              JOIN public.enrollments e ON e.user_id = u.id
+            SELECT u.id, u.name FROM users u
+              JOIN enrollments e ON e.user_id = u.id
              WHERE e.course_id = c.id AND e.type = 'TeacherEnrollment'
                AND e.workflow_state NOT IN ('rejected', 'deleted') ORDER BY e.id LIMIT 1
          ) teacher ON true
@@ -1655,14 +1655,14 @@ pub async fn account_recent_logins(
 ) -> Result<Vec<StatsLoginRow>, DbError> {
     Ok(sqlx::query_as(
         "WITH recent AS (
-            SELECT DISTINCT p.current_login_at, u.id FROM public.users u
-              JOIN public.user_account_associations a ON a.user_id = u.id
-              JOIN public.pseudonyms p ON p.user_id = u.id
+            SELECT DISTINCT p.current_login_at, u.id FROM users u
+              JOIN user_account_associations a ON a.user_id = u.id
+              JOIN pseudonyms p ON p.user_id = u.id
              WHERE a.account_id = $1 AND p.current_login_at > $2 - interval '1 month'
              ORDER BY p.current_login_at DESC LIMIT 25
          )
          SELECT u.id, u.name, p.current_login_at, p.last_login_at
-           FROM public.users u JOIN public.pseudonyms p ON p.user_id = u.id
+           FROM users u JOIN pseudonyms p ON p.user_id = u.id
           WHERE u.id IN (SELECT id FROM recent) AND p.current_login_at > $2 - interval '1 month'
           ORDER BY p.current_login_at DESC",
     )
@@ -1690,7 +1690,7 @@ pub async fn account_user_record(pool: &PgPool, id: i64) -> Result<Option<Accoun
     Ok(sqlx::query_as(
         "SELECT id, account_id, user_id, created_at, updated_at, role_id, workflow_state,
                 sis_batch_id, root_account_id
-         FROM public.account_users WHERE id = $1",
+         FROM account_users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1710,7 +1710,7 @@ pub struct TermSelect {
 
 pub async fn term_select(pool: &PgPool, root_id: i64, now: NaiveDateTime) -> Result<TermSelect, sqlx::Error> {
     let default: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, name FROM public.enrollment_terms
+        "SELECT id, name FROM enrollment_terms
          WHERE root_account_id = $1 AND workflow_state <> 'deleted' AND name = 'Default Term' ORDER BY id LIMIT 1",
     )
     .bind(root_id)
@@ -1718,7 +1718,7 @@ pub async fn term_select(pool: &PgPool, root_id: i64, now: NaiveDateTime) -> Res
     .await?;
     let bucket = |cond: &str| {
         format!(
-            "SELECT id, name FROM public.enrollment_terms
+            "SELECT id, name FROM enrollment_terms
              WHERE root_account_id = $1 AND workflow_state <> 'deleted' AND name <> 'Default Term' AND {cond}
              ORDER BY (name COLLATE public.\"und-u-kn-true\"), id"
         )
@@ -1867,7 +1867,7 @@ pub async fn set_parent_account(pool: &PgPool, account_id: i64, parent: i64, now
 /// with that SIS id in the domain root account.
 pub async fn user_ids_by_sis_user_id(pool: &PgPool, root_id: i64, sis: &str) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.pseudonyms
+        "SELECT DISTINCT user_id FROM pseudonyms
          WHERE sis_user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted' ORDER BY user_id",
     )
     .bind(sis)
@@ -1887,7 +1887,7 @@ pub struct RemovePseudonym {
 /// The user's active pseudonyms in every account, by `[position, id]`.
 pub async fn active_pseudonyms_for_user(pool: &PgPool, user_id: i64) -> Result<Vec<RemovePseudonym>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id, sis_user_id FROM public.pseudonyms
+        "SELECT id, account_id, sis_user_id FROM pseudonyms
          WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position NULLS LAST, id",
     )
     .bind(user_id)
@@ -1899,7 +1899,7 @@ pub async fn active_pseudonyms_for_user(pool: &PgPool, user_id: i64) -> Result<V
 /// (`account.pseudonyms.active.where(user_id:).sis`).
 pub async fn has_active_sis_pseudonym(pool: &PgPool, root_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND user_id = $2
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms WHERE account_id = $1 AND user_id = $2
                         AND workflow_state <> 'deleted' AND sis_user_id IS NOT NULL)",
     )
     .bind(root_id)
@@ -1921,7 +1921,7 @@ pub struct RemoveScope {
 
 pub async fn remove_scope(pool: &PgPool, root_id: i64, user_id: i64) -> Result<RemoveScope, sqlx::Error> {
     let enrollments: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT id, course_id, workflow_state FROM public.enrollments
+        "SELECT id, course_id, workflow_state FROM enrollments
          WHERE user_id = $1 AND root_account_id = $2 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(user_id)
@@ -1929,7 +1929,7 @@ pub async fn remove_scope(pool: &PgPool, root_id: i64, user_id: i64) -> Result<R
     .fetch_all(pool)
     .await?;
     let account_user_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT au.id FROM public.account_users au JOIN public.accounts a ON a.id = au.account_id
+        "SELECT au.id FROM account_users au JOIN accounts a ON a.id = au.account_id
          WHERE au.user_id = $1 AND au.workflow_state <> 'deleted' AND (a.id = $2 OR a.root_account_id = $2)
          ORDER BY au.id",
     )
@@ -1940,8 +1940,8 @@ pub async fn remove_scope(pool: &PgPool, root_id: i64, user_id: i64) -> Result<R
     // associated_accounts includes subaccounts. Rails samples this
     // before removing any enrollments or logins.
     let other_roots: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.user_account_associations uaa
-          JOIN public.accounts a ON a.id = uaa.account_id WHERE uaa.user_id = $1 AND a.id <> $2)",
+        "SELECT EXISTS (SELECT 1 FROM user_account_associations uaa
+          JOIN accounts a ON a.id = uaa.account_id WHERE uaa.user_id = $1 AND a.id <> $2)",
     )
     .bind(user_id)
     .bind(root_id)
@@ -2048,7 +2048,7 @@ pub async fn user_json_row(pool: &PgPool, id: i64) -> Result<Option<UserJsonRow>
                 unread_conversations_count, stuck_sis_fields, public, initial_enrollment_type, crocodoc_id,
                 last_logged_out, lti_context_id, turnitin_id, lti_id, pronouns, root_account_ids,
                 merged_into_user_id, instructure_identity_id
-         FROM public.users WHERE id = $1",
+         FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -2056,7 +2056,7 @@ pub async fn user_json_row(pool: &PgPool, id: i64) -> Result<Option<UserJsonRow>
 }
 
 pub async fn has_account_reports(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.account_reports WHERE account_id = $1 AND workflow_state <> 'deleted')")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM account_reports WHERE account_id = $1 AND workflow_state <> 'deleted')")
         .bind(account_id)
         .fetch_one(pool)
         .await
@@ -2068,10 +2068,10 @@ pub async fn has_account_reports(pool: &PgPool, account_id: i64) -> Result<bool,
 pub async fn sis_import_state(pool: &PgPool, account_id: i64, user_id: i64) -> Result<(Option<i64>, i64, bool), sqlx::Error> {
     sqlx::query_as(
         "SELECT a.current_sis_batch_id,
-                (SELECT COUNT(*) FROM public.sis_batches b WHERE b.account_id = a.id AND b.workflow_state = 'created'),
-                EXISTS (SELECT 1 FROM public.account_users au
+                (SELECT COUNT(*) FROM sis_batches b WHERE b.account_id = a.id AND b.workflow_state = 'created'),
+                EXISTS (SELECT 1 FROM account_users au
                         WHERE au.account_id = a.id AND au.user_id = $2 AND au.workflow_state = 'active')
-         FROM public.accounts a WHERE a.id = $1",
+         FROM accounts a WHERE a.id = $1",
     )
     .bind(account_id)
     .bind(user_id)
@@ -2081,7 +2081,7 @@ pub async fn sis_import_state(pool: &PgPool, account_id: i64, user_id: i64) -> R
 
 /// A `brand_configs` row as `row_to_json` (column order, for `as_json`).
 pub async fn brand_config_json(pool: &PgPool, md5: &str) -> Result<Option<String>, DbError> {
-    Ok(sqlx::query_scalar("SELECT row_to_json(b)::text FROM public.brand_configs b WHERE md5 = $1")
+    Ok(sqlx::query_scalar("SELECT row_to_json(b)::text FROM brand_configs b WHERE md5 = $1")
         .bind(md5)
         .fetch_optional(pool)
         .await?)
@@ -2091,7 +2091,7 @@ pub async fn brand_config_json(pool: &PgPool, md5: &str) -> Result<Option<String
 /// any other account's own, including the site admin's.
 pub async fn brand_configs_besides_root(pool: &PgPool, root_id: i64) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.accounts WHERE brand_config_md5 IS NOT NULL AND id <> $1)",
+        "SELECT EXISTS (SELECT 1 FROM accounts WHERE brand_config_md5 IS NOT NULL AND id <> $1)",
     )
     .bind(root_id)
     .fetch_one(pool)
@@ -2100,7 +2100,7 @@ pub async fn brand_configs_besides_root(pool: &PgPool, root_id: i64) -> Result<b
 
 /// `account.brand_config_md5`.
 pub async fn account_brand_md5(pool: &PgPool, account_id: i64) -> Result<Option<String>, DbError> {
-    Ok(sqlx::query_scalar("SELECT brand_config_md5 FROM public.accounts WHERE id = $1")
+    Ok(sqlx::query_scalar("SELECT brand_config_md5 FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
         .await?
@@ -2162,7 +2162,7 @@ pub async fn all_accounts_name_like(
     limit: i64,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name FROM public.accounts
+        "SELECT id, name FROM accounts
          WHERE root_account_id = $1 AND workflow_state <> 'deleted' AND LOWER(accounts.name) LIKE $2
          ORDER BY name LIMIT $3",
     )

@@ -57,15 +57,15 @@ pub async fn grade_summary_assignments(
                 a.has_sub_assignments, a.peer_reviews, a.anonymous_grading,
                 a.anonymous_peer_reviews,
                 ag.name AS ag_name, ag.group_weight AS ag_group_weight
-         FROM public.assignments a
-         INNER JOIN public.assignment_groups ag ON ag.id = a.assignment_group_id
+         FROM assignments a
+         INNER JOIN assignment_groups ag ON ag.id = a.assignment_group_id
          WHERE a.context_type = 'Course' AND a.context_id = $1
            AND a.type = 'Assignment'
            AND a.workflow_state <> 'deleted'
            AND (NOT $2 OR a.workflow_state = 'published')
            AND (NOT $3 OR a.hide_in_gradebook = FALSE)
            AND ($4::bigint IS NULL OR EXISTS (
-                SELECT 1 FROM public.submissions s
+                SELECT 1 FROM submissions s
                 WHERE s.assignment_id = a.id AND s.workflow_state <> 'deleted'
                   AND s.grading_period_id = $4))
          ORDER BY ag.position, a.position, a.id",
@@ -84,25 +84,25 @@ pub async fn grade_summary_assignments(
 pub async fn course_has_differentiation(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     let found: Option<i32> = sqlx::query_scalar(
         "SELECT 1 WHERE EXISTS (
-           SELECT 1 FROM public.assignment_overrides ao
-           LEFT JOIN public.assignments a ON a.id = ao.assignment_id
-           LEFT JOIN public.context_modules cm ON cm.id = ao.context_module_id
-           LEFT JOIN public.quizzes q ON q.id = ao.quiz_id
-           LEFT JOIN public.wiki_pages wp ON wp.id = ao.wiki_page_id
-           LEFT JOIN public.discussion_topics dt ON dt.id = ao.discussion_topic_id
+           SELECT 1 FROM assignment_overrides ao
+           LEFT JOIN assignments a ON a.id = ao.assignment_id
+           LEFT JOIN context_modules cm ON cm.id = ao.context_module_id
+           LEFT JOIN quizzes q ON q.id = ao.quiz_id
+           LEFT JOIN wiki_pages wp ON wp.id = ao.wiki_page_id
+           LEFT JOIN discussion_topics dt ON dt.id = ao.discussion_topic_id
            WHERE ao.workflow_state = 'active'
              AND ((a.context_type = 'Course' AND a.context_id = $1)
                OR (cm.context_type = 'Course' AND cm.context_id = $1)
                OR (q.context_type = 'Course' AND q.context_id = $1)
                OR (wp.context_type = 'Course' AND wp.context_id = $1)
                OR (dt.context_type = 'Course' AND dt.context_id = $1)))
-         OR EXISTS (SELECT 1 FROM public.assignments WHERE context_type = 'Course'
+         OR EXISTS (SELECT 1 FROM assignments WHERE context_type = 'Course'
              AND context_id = $1 AND only_visible_to_overrides AND workflow_state <> 'deleted')
-         OR EXISTS (SELECT 1 FROM public.quizzes WHERE context_type = 'Course'
+         OR EXISTS (SELECT 1 FROM quizzes WHERE context_type = 'Course'
              AND context_id = $1 AND only_visible_to_overrides AND workflow_state <> 'deleted')
-         OR EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course'
+         OR EXISTS (SELECT 1 FROM discussion_topics WHERE context_type = 'Course'
              AND context_id = $1 AND only_visible_to_overrides AND workflow_state <> 'deleted')
-         OR EXISTS (SELECT 1 FROM public.wiki_pages WHERE context_type = 'Course'
+         OR EXISTS (SELECT 1 FROM wiki_pages WHERE context_type = 'Course'
              AND context_id = $1 AND only_visible_to_overrides AND workflow_state <> 'deleted')",
     )
     .bind(course_id)
@@ -151,11 +151,11 @@ pub async fn user_submissions(
                 s.submitted_at, s.updated_at, s.student_entered_score, s.late_policy_status,
                 s.seconds_late_override, s.cached_due_date, s.cached_quiz_lti,
                 s.grade_matches_current_submission, s.attempt,
-                EXISTS (SELECT 1 FROM public.auto_grade_results agr
+                EXISTS (SELECT 1 FROM auto_grade_results agr
                         WHERE agr.submission_id = s.id
                           AND agr.attempt = COALESCE(s.attempt, 1)) AS auto_grade_result_present
-         FROM public.submissions s
-         LEFT JOIN public.custom_grade_statuses cgs ON cgs.id = s.custom_grade_status_id
+         FROM submissions s
+         LEFT JOIN custom_grade_statuses cgs ON cgs.id = s.custom_grade_status_id
          WHERE s.assignment_id = ANY($1) AND s.user_id = $2
            AND s.workflow_state IN ('submitted', 'pending_review', 'graded', 'unsubmitted')
          ORDER BY s.user_id, s.id",
@@ -177,7 +177,7 @@ pub async fn assignment_submission_meta(
         "SELECT s.assignment_id,
                 ARRAY_AGG(s.grading_period_id ORDER BY s.id),
                 BOOL_OR(s.submission_type IS NOT NULL AND s.user_id IS NOT NULL)
-         FROM public.submissions s
+         FROM submissions s
          WHERE s.assignment_id = ANY($1) AND s.workflow_state <> 'deleted'
          GROUP BY s.assignment_id",
     )
@@ -193,7 +193,7 @@ pub async fn active_rubric_assignment_ids(
     assignment_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT association_id FROM public.rubric_associations
+        "SELECT DISTINCT association_id FROM rubric_associations
          WHERE association_type = 'Assignment' AND association_id = ANY($1)
            AND purpose = 'grading' AND workflow_state = 'active'",
     )
@@ -204,7 +204,7 @@ pub async fn active_rubric_assignment_ids(
 
 pub async fn any_rubric_assessments(pool: &PgPool, submission_ids: &[i64]) -> Result<bool, sqlx::Error> {
     let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM public.rubric_assessments WHERE artifact_type = 'Submission'
+        "SELECT 1 FROM rubric_assessments WHERE artifact_type = 'Submission'
            AND artifact_id = ANY($1) LIMIT 1",
     )
     .bind(submission_ids)
@@ -215,7 +215,7 @@ pub async fn any_rubric_assessments(pool: &PgPool, submission_ids: &[i64]) -> Re
 
 pub async fn any_lti_asset_processors(pool: &PgPool, assignment_ids: &[i64]) -> Result<bool, sqlx::Error> {
     let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM public.lti_asset_processors WHERE assignment_id = ANY($1) LIMIT 1",
+        "SELECT 1 FROM lti_asset_processors WHERE assignment_id = ANY($1) LIMIT 1",
     )
     .bind(assignment_ids)
     .fetch_optional(pool)
@@ -241,7 +241,7 @@ pub async fn score_statistics(
 ) -> Result<Vec<ScoreStatisticRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT assignment_id, count, lower_q, maximum, mean, median, minimum, upper_q
-         FROM public.score_statistics WHERE assignment_id = ANY($1)",
+         FROM score_statistics WHERE assignment_id = ANY($1)",
     )
     .bind(assignment_ids)
     .fetch_all(pool)
@@ -263,8 +263,8 @@ pub async fn assignment_modules(
 ) -> Result<Vec<AsgModuleRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT ct.content_id AS assignment_id, cm.id AS module_id, cm.name, cm.position
-         FROM public.content_tags ct
-         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         FROM content_tags ct
+         INNER JOIN context_modules cm ON cm.id = ct.context_module_id
          WHERE ct.content_type = 'Assignment' AND ct.content_id = ANY($1)
            AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
          ORDER BY ct.id",
@@ -291,16 +291,16 @@ pub async fn module_tags(pool: &PgPool, module_ids: &[i64]) -> Result<Vec<Module
                 CASE
                   WHEN ct.content_id IS NULL OR ct.content_id = 0 THEN TRUE
                   WHEN ct.content_type = 'Assignment' THEN a.id IS NOT NULL
-                  WHEN ct.content_type = 'WikiPage' THEN EXISTS (SELECT 1 FROM public.wiki_pages w WHERE w.id = ct.content_id)
-                  WHEN ct.content_type IN ('Quizzes::Quiz', 'Quiz') THEN EXISTS (SELECT 1 FROM public.quizzes q WHERE q.id = ct.content_id)
-                  WHEN ct.content_type = 'DiscussionTopic' THEN EXISTS (SELECT 1 FROM public.discussion_topics d WHERE d.id = ct.content_id)
-                  WHEN ct.content_type = 'Attachment' THEN EXISTS (SELECT 1 FROM public.attachments f WHERE f.id = ct.content_id)
+                  WHEN ct.content_type = 'WikiPage' THEN EXISTS (SELECT 1 FROM wiki_pages w WHERE w.id = ct.content_id)
+                  WHEN ct.content_type IN ('Quizzes::Quiz', 'Quiz') THEN EXISTS (SELECT 1 FROM quizzes q WHERE q.id = ct.content_id)
+                  WHEN ct.content_type = 'DiscussionTopic' THEN EXISTS (SELECT 1 FROM discussion_topics d WHERE d.id = ct.content_id)
+                  WHEN ct.content_type = 'Attachment' THEN EXISTS (SELECT 1 FROM attachments f WHERE f.id = ct.content_id)
                   WHEN ct.content_type IN ('ExternalUrl', 'ContextModuleSubHeader') THEN TRUE
                   ELSE NULL
                 END AS content_exists,
                 a.title AS assignment_title
-         FROM public.content_tags ct
-         LEFT JOIN public.assignments a ON ct.content_type = 'Assignment' AND a.id = ct.content_id
+         FROM content_tags ct
+         LEFT JOIN assignments a ON ct.content_type = 'Assignment' AND a.id = ct.content_id
          WHERE ct.context_module_id = ANY($1) AND ct.tag_type = 'context_module'
          ORDER BY ct.context_module_id, ct.position, ct.title, ct.id",
     )
@@ -334,8 +334,8 @@ pub async fn submission_comments(
         "SELECT sc.id, sc.submission_id, sc.comment, sc.created_at, sc.author_id, sc.draft,
                 sc.hidden, sc.attempt, sc.assessment_request_id, sc.anonymous,
                 u.name AS author_name, u.short_name AS author_short_name
-         FROM public.submission_comments sc
-         LEFT JOIN public.users u ON u.id = sc.author_id
+         FROM submission_comments sc
+         LEFT JOIN users u ON u.id = sc.author_id
          WHERE sc.submission_id = ANY($1) AND sc.provisional_grade_id IS NULL
          ORDER BY sc.submission_id, sc.created_at, sc.id",
     )
@@ -351,7 +351,7 @@ pub async fn submission_participations(
     user_id: i64,
 ) -> Result<Vec<(i64, Option<String>, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT content_id, content_item, workflow_state FROM public.content_participations
+        "SELECT content_id, content_item, workflow_state FROM content_participations
          WHERE content_type = 'Submission' AND content_id = ANY($1) AND user_id = $2",
     )
     .bind(submission_ids)
@@ -367,7 +367,7 @@ pub async fn unread_rubric_submission_ids(
     submission_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT content_id FROM public.content_participations
+        "SELECT DISTINCT content_id FROM content_participations
          WHERE content_type = 'Submission' AND content_id = ANY($1)
            AND workflow_state = 'unread' AND content_item = 'rubric'",
     )
@@ -379,7 +379,7 @@ pub async fn unread_rubric_submission_ids(
 /// `post_policies` rows for the course: (assignment_id, post_manually).
 pub async fn post_policies(pool: &PgPool, course_id: i64) -> Result<Vec<(Option<i64>, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT assignment_id, COALESCE(post_manually, FALSE) FROM public.post_policies
+        "SELECT assignment_id, COALESCE(post_manually, FALSE) FROM post_policies
          WHERE course_id = $1",
     )
     .bind(course_id)
@@ -394,7 +394,7 @@ pub async fn user_enrollments(
     user_id: i64,
 ) -> Result<Vec<(String, String, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT type, workflow_state, associated_user_id FROM public.enrollments
+        "SELECT type, workflow_state, associated_user_id FROM enrollments
          WHERE course_id = $1 AND user_id = $2",
     )
     .bind(course_id)
@@ -408,7 +408,7 @@ pub async fn grading_standard(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<(Option<String>, Option<String>, Option<i32>)>, sqlx::Error> {
-    sqlx::query_as("SELECT title, data, version FROM public.grading_standards WHERE id = $1")
+    sqlx::query_as("SELECT title, data, version FROM grading_standards WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -419,7 +419,7 @@ pub async fn course_name_code(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT name, course_code FROM public.courses WHERE id = $1")
+    sqlx::query_as("SELECT name, course_code FROM courses WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -433,7 +433,7 @@ pub async fn has_active_or_pending_observer_enrollment(
     user_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+        "SELECT 1 FROM enrollments WHERE course_id = $1 AND user_id = $2
            AND type = 'ObserverEnrollment'
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') LIMIT 1",
     )
@@ -446,7 +446,7 @@ pub async fn has_active_or_pending_observer_enrollment(
 
 /// `users.name` (`User#short_name` is `short_name || name`).
 pub async fn user_name(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT name FROM public.users WHERE id = $1")
+    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT name FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -498,8 +498,8 @@ pub async fn student_assignment(pool: &PgPool, id: i64) -> Result<Option<Student
                 a.workflow_state, a.could_be_locked, a.moderated_grading, a.anonymous_grading,
                 a.peer_reviews, a.has_sub_assignments, a.anonymous_peer_reviews,
                 a.grading_standard_id, ag.name AS ag_name
-         FROM public.assignments a
-         LEFT JOIN public.assignment_groups ag ON ag.id = a.assignment_group_id
+         FROM assignments a
+         LEFT JOIN assignment_groups ag ON ag.id = a.assignment_group_id
          WHERE a.id = $1",
     )
     .bind(id)
@@ -557,14 +557,14 @@ pub async fn student_submission(pool: &PgPool, id: i64) -> Result<Option<Student
                 s.turnitin_data, s.url, s.posted_at, s.posted_comments_at, s.excused,
                 s.grade_matches_current_submission, s.cached_due_date, s.cached_quiz_lti,
                 s.seconds_late_override, s.grader_id,
-                EXISTS (SELECT 1 FROM public.auto_grade_results agr WHERE agr.submission_id = s.id
+                EXISTS (SELECT 1 FROM auto_grade_results agr WHERE agr.submission_id = s.id
                           AND agr.attempt = COALESCE(s.attempt, 1)) AS auto_grade_result_present,
-                EXISTS (SELECT 1 FROM public.submission_drafts d WHERE d.submission_id = s.id) AS has_drafts,
-                EXISTS (SELECT 1 FROM public.assessment_requests ar WHERE ar.assessor_asset_id = s.id
+                EXISTS (SELECT 1 FROM submission_drafts d WHERE d.submission_id = s.id) AS has_drafts,
+                EXISTS (SELECT 1 FROM assessment_requests ar WHERE ar.assessor_asset_id = s.id
                           AND ar.assessor_asset_type = 'Submission') AS has_assigned_assessments,
-                EXISTS (SELECT 1 FROM public.originality_reports o WHERE o.submission_id = s.id) AS has_originality_reports
-         FROM public.submissions s
-         LEFT JOIN public.custom_grade_statuses cgs ON cgs.id = s.custom_grade_status_id
+                EXISTS (SELECT 1 FROM originality_reports o WHERE o.submission_id = s.id) AS has_originality_reports
+         FROM submissions s
+         LEFT JOIN custom_grade_statuses cgs ON cgs.id = s.custom_grade_status_id
          WHERE s.id = $1",
     )
     .bind(id)
@@ -579,9 +579,9 @@ pub async fn unviewed_comment_attempts(
     user_id: i64,
 ) -> Result<Vec<Option<i32>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT sc.attempt FROM public.submission_comments sc
+        "SELECT sc.attempt FROM submission_comments sc
          WHERE sc.submission_id = $1 AND sc.provisional_grade_id IS NULL
-           AND NOT EXISTS (SELECT 1 FROM public.viewed_submission_comments v
+           AND NOT EXISTS (SELECT 1 FROM viewed_submission_comments v
                            WHERE v.submission_comment_id = sc.id AND v.user_id = $2)",
     )
     .bind(submission_id)
@@ -596,8 +596,8 @@ pub async fn assignment_module_list(
     assignment_id: i64,
 ) -> Result<Vec<(i64, Option<String>, Option<i32>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT cm.id, cm.name, cm.position FROM public.content_tags ct
-         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
+        "SELECT cm.id, cm.name, cm.position FROM content_tags ct
+         INNER JOIN context_modules cm ON cm.id = ct.context_module_id
          WHERE ct.content_type = 'Assignment' AND ct.content_id = $1
            AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
          ORDER BY ct.id",
@@ -611,10 +611,10 @@ pub async fn assignment_module_list(
 pub async fn closest_turnitin_originality(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE chain(id, parent_account_id, turnitin_originality, depth) AS (
-           SELECT id, parent_account_id, turnitin_originality, 0 FROM public.accounts WHERE id = $1
+           SELECT id, parent_account_id, turnitin_originality, 0 FROM accounts WHERE id = $1
            UNION ALL
            SELECT a.id, a.parent_account_id, a.turnitin_originality, c.depth + 1
-           FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id)
+           FROM accounts a JOIN chain c ON a.id = c.parent_account_id)
          SELECT turnitin_originality FROM chain
          WHERE turnitin_originality IS NOT NULL AND turnitin_originality <> ''
          ORDER BY depth LIMIT 1",
@@ -663,9 +663,9 @@ async fn assigned_assessment_rows(pool: &PgPool, submission_id: i64) -> Result<V
         "SELECT ar.id, ar.user_id, u.name AS user_name, u.short_name AS user_short_name, ar.workflow_state,
                 ar.asset_id, ar.asset_type, s.submission_type AS asset_submission_type,
                 s.anonymous_id AS asset_anonymous_id
-         FROM public.assessment_requests ar
-         LEFT JOIN public.users u ON u.id = ar.user_id
-         LEFT JOIN public.submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id
+         FROM assessment_requests ar
+         LEFT JOIN users u ON u.id = ar.user_id
+         LEFT JOIN submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id
          WHERE ar.assessor_asset_id = $1 AND ar.assessor_asset_type = 'Submission'",
     )
     .bind(submission_id)
@@ -681,23 +681,23 @@ pub async fn course_alignment_stats(
 ) -> Result<(i64, i64, i64, i64, i64, i64, i64), sqlx::Error> {
     sqlx::query_as(
         "SELECT
-           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+           (SELECT COUNT(*) FROM content_tags WHERE context_type = 'Course' AND context_id = $1
               AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome_association'
               AND associated_asset_type = 'LearningOutcomeGroup' AND content_type = 'LearningOutcome'),
-           (SELECT COUNT(DISTINCT learning_outcome_id) FROM public.content_tags WHERE context_type = 'Course'
+           (SELECT COUNT(DISTINCT learning_outcome_id) FROM content_tags WHERE context_type = 'Course'
               AND context_id = $1 AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
               AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')),
-           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+           (SELECT COUNT(*) FROM content_tags WHERE context_type = 'Course' AND context_id = $1
               AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
               AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')),
-           (SELECT COUNT(*) FROM public.assignments WHERE context_type = 'Course' AND context_id = $1
+           (SELECT COUNT(*) FROM assignments WHERE context_type = 'Course' AND context_id = $1
               AND type = 'Assignment' AND workflow_state <> 'deleted'),
-           (SELECT COUNT(DISTINCT content_id) FROM public.content_tags WHERE context_type = 'Course'
+           (SELECT COUNT(DISTINCT content_id) FROM content_tags WHERE context_type = 'Course'
               AND context_id = $1 AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
               AND content_type = 'Assignment'),
-           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+           (SELECT COUNT(*) FROM content_tags WHERE context_type = 'Course' AND context_id = $1
               AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome' AND content_type = 'Assignment'),
-           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+           (SELECT COUNT(*) FROM content_tags WHERE context_type = 'Course' AND context_id = $1
               AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
               AND content_type = 'AssessmentQuestionBank')",
     )
@@ -775,16 +775,16 @@ pub async fn outcome_alignments_in(
         "WITH asg AS (
            SELECT a.id AS assignment_id, a.submission_types AS assignment_submission_types,
                   a.workflow_state AS assignment_workflow_state, dt.id AS discussion_id, q.id AS quiz_id
-           FROM public.assignments a
-           LEFT JOIN public.discussion_topics dt ON dt.assignment_id = a.id AND dt.root_topic_id IS NULL
-           LEFT JOIN public.quizzes q ON q.assignment_id = a.id
+           FROM assignments a
+           LEFT JOIN discussion_topics dt ON dt.assignment_id = a.id AND dt.root_topic_id IS NULL
+           LEFT JOIN quizzes q ON q.assignment_id = a.id
            WHERE a.context_type = $5 AND a.context_id = $1 AND a.type = 'Assignment'
              AND a.workflow_state <> 'deleted'),
          mods AS (
            SELECT cm.id AS module_id, cm.name AS module_name, cm.workflow_state AS module_workflow_state,
                   mt.content_id AS assignment_content_id, mt.content_type AS assignment_content_type
-           FROM public.context_modules cm
-           JOIN public.content_tags mt ON mt.context_module_id = cm.id
+           FROM context_modules cm
+           JOIN content_tags mt ON mt.context_module_id = cm.id
            WHERE cm.context_type = $5 AND cm.context_id = $1 AND cm.workflow_state <> 'deleted'
              AND mt.workflow_state <> 'deleted'),
          direct AS (
@@ -797,10 +797,10 @@ pub async fn outcome_alignments_in(
                   END AS title,
                   asg.assignment_id, asg.assignment_submission_types, asg.assignment_workflow_state,
                   asg.discussion_id, asg.quiz_id, mods.module_id, mods.module_name, mods.module_workflow_state
-           FROM public.content_tags ct
+           FROM content_tags ct
            LEFT JOIN asg ON ct.content_type = 'Assignment' AND ct.content_id = asg.assignment_id
-           LEFT JOIN public.assessment_question_banks qb ON ct.content_type = 'AssessmentQuestionBank' AND qb.id = ct.content_id
-           LEFT JOIN public.rubrics r ON ct.content_type = 'Rubric' AND r.id = ct.content_id
+           LEFT JOIN assessment_question_banks qb ON ct.content_type = 'AssessmentQuestionBank' AND qb.id = ct.content_id
+           LEFT JOIN rubrics r ON ct.content_type = 'Rubric' AND r.id = ct.content_id
            LEFT JOIN mods ON (asg.quiz_id = mods.assignment_content_id AND mods.assignment_content_type = 'Quizzes::Quiz')
                           OR (asg.discussion_id = mods.assignment_content_id AND mods.assignment_content_type = 'DiscussionTopic')
                           OR (asg.assignment_id = mods.assignment_content_id AND mods.assignment_content_type = 'Assignment')
@@ -815,13 +815,13 @@ pub async fn outcome_alignments_in(
                   a.id AS assignment_id, a.submission_types AS assignment_submission_types,
                   a.workflow_state AS assignment_workflow_state, NULL::bigint AS discussion_id, q.id AS quiz_id,
                   mods.module_id, mods.module_name, mods.module_workflow_state
-           FROM public.content_tags ct
-           JOIN public.assessment_question_banks b ON b.id = ct.content_id AND b.workflow_state <> 'deleted'
+           FROM content_tags ct
+           JOIN assessment_question_banks b ON b.id = ct.content_id AND b.workflow_state <> 'deleted'
              AND b.context_type = $5 AND b.context_id = $1
-           JOIN public.assessment_questions aq ON aq.assessment_question_bank_id = b.id AND aq.workflow_state <> 'deleted'
-           JOIN public.quiz_questions qq ON qq.assessment_question_id = aq.id AND qq.workflow_state <> 'deleted'
-           JOIN public.quizzes q ON q.id = qq.quiz_id AND q.workflow_state <> 'deleted'
-           JOIN public.assignments a ON a.id = q.assignment_id AND a.workflow_state <> 'deleted'
+           JOIN assessment_questions aq ON aq.assessment_question_bank_id = b.id AND aq.workflow_state <> 'deleted'
+           JOIN quiz_questions qq ON qq.assessment_question_id = aq.id AND qq.workflow_state <> 'deleted'
+           JOIN quizzes q ON q.id = qq.quiz_id AND q.workflow_state <> 'deleted'
+           JOIN assignments a ON a.id = q.assignment_id AND a.workflow_state <> 'deleted'
              AND a.context_type = $5 AND a.context_id = $1 AND a.type = 'Assignment'
            LEFT JOIN mods ON q.id = mods.assignment_content_id AND mods.assignment_content_type = 'Quizzes::Quiz'
            WHERE ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
@@ -837,7 +837,7 @@ pub async fn outcome_alignments_in(
                 a.title, a.id, a.submission_types, a.workflow_state, NULL, NULL,
                 mods.module_id, mods.module_name, mods.module_workflow_state
          FROM unnest($3::bigint[], $4::bigint[]) os(outcome_id, quiz_id)
-         JOIN public.assignments a ON a.id = os.quiz_id
+         JOIN assignments a ON a.id = os.quiz_id
          LEFT JOIN mods ON mods.assignment_content_id = a.id AND mods.assignment_content_type = 'Assignment'
          WHERE a.context_type = $5 AND a.context_id = $1 AND a.type = 'Assignment'
            AND a.workflow_state <> 'deleted'",
@@ -859,7 +859,7 @@ pub async fn course_indirect_alignment_stats(
     external_quiz_ids: &[i64],
 ) -> Result<(i64, i64), sqlx::Error> {
     let direct_art_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT content_id FROM public.content_tags
+        "SELECT DISTINCT content_id FROM content_tags
          WHERE tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
            AND context_type = 'Course' AND context_id = $1 AND content_type = 'Assignment'
            AND content_id IS NOT NULL",
@@ -868,7 +868,7 @@ pub async fn course_indirect_alignment_stats(
     .fetch_all(pool)
     .await?;
     let bank_rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT content_id, COUNT(*)::bigint FROM public.content_tags
+        "SELECT content_id, COUNT(*)::bigint FROM content_tags
          WHERE tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
            AND context_type = 'Course' AND context_id = $1 AND content_type = 'AssessmentQuestionBank'
            AND content_id IS NOT NULL
@@ -883,9 +883,9 @@ pub async fn course_indirect_alignment_stats(
     for (bank_id, outcome_count) in bank_rows {
         let quiz_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
             "SELECT DISTINCT q.id, q.assignment_id
-             FROM public.assessment_questions aq
-             JOIN public.quiz_questions qq ON qq.assessment_question_id = aq.id AND qq.workflow_state <> 'deleted'
-             JOIN public.quizzes q ON q.id = qq.quiz_id AND q.workflow_state <> 'deleted'
+             FROM assessment_questions aq
+             JOIN quiz_questions qq ON qq.assessment_question_id = aq.id AND qq.workflow_state <> 'deleted'
+             JOIN quizzes q ON q.id = qq.quiz_id AND q.workflow_state <> 'deleted'
                AND q.context_type = 'Course' AND q.context_id = $1
              WHERE aq.assessment_question_bank_id = $2",
         )
@@ -906,7 +906,7 @@ pub async fn course_name_code_settings(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Option<(Option<String>, Option<String>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT name, course_code, settings FROM public.courses WHERE id = $1")
+    sqlx::query_as("SELECT name, course_code, settings FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await
@@ -921,25 +921,25 @@ pub async fn direct_alignments(
         "WITH asg AS (
            SELECT a.id AS assignment_id, a.submission_types AS assignment_submission_types,
                   a.workflow_state AS assignment_workflow_state, dt.id AS discussion_id, q.id AS quiz_id
-           FROM public.assignments a
-           LEFT JOIN public.discussion_topics dt ON dt.assignment_id = a.id AND dt.root_topic_id IS NULL
-           LEFT JOIN public.quizzes q ON q.assignment_id = a.id
+           FROM assignments a
+           LEFT JOIN discussion_topics dt ON dt.assignment_id = a.id AND dt.root_topic_id IS NULL
+           LEFT JOIN quizzes q ON q.assignment_id = a.id
            WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
              AND a.workflow_state <> 'deleted'),
          mods AS (
            SELECT cm.id AS module_id, cm.name AS module_name, cm.workflow_state AS module_workflow_state,
                   mt.content_id AS assignment_content_id, mt.content_type AS assignment_content_type
-           FROM public.context_modules cm
-           JOIN public.content_tags mt ON mt.context_module_id = cm.id
+           FROM context_modules cm
+           JOIN content_tags mt ON mt.context_module_id = cm.id
            WHERE cm.context_type = 'Course' AND cm.context_id = $1 AND cm.workflow_state <> 'deleted'
              AND mt.workflow_state <> 'deleted')
          SELECT ct.id, ct.learning_outcome_id, ct.content_id, ct.content_type, ct.context_id, ct.context_type,
                 CASE WHEN ct.content_type = 'Rubric' THEN r.title ELSE ct.title END AS title,
                 asg.assignment_id, asg.assignment_submission_types, asg.assignment_workflow_state,
                 asg.discussion_id, asg.quiz_id, mods.module_id, mods.module_name, mods.module_workflow_state
-         FROM public.content_tags ct
+         FROM content_tags ct
          LEFT JOIN asg ON ct.content_type = 'Assignment' AND ct.content_id = asg.assignment_id
-         LEFT JOIN public.rubrics r ON ct.content_type = 'Rubric' AND r.id = ct.content_id
+         LEFT JOIN rubrics r ON ct.content_type = 'Rubric' AND r.id = ct.content_id
          LEFT JOIN mods ON (asg.quiz_id = mods.assignment_content_id AND mods.assignment_content_type = 'Quizzes::Quiz')
                         OR (asg.discussion_id = mods.assignment_content_id AND mods.assignment_content_type = 'DiscussionTopic')
                         OR (asg.assignment_id = mods.assignment_content_id AND mods.assignment_content_type = 'Assignment')
@@ -962,7 +962,7 @@ pub async fn course_aligned_outcome_ids(pool: &PgPool, course_id: i64) -> Result
 pub async fn aligned_outcome_ids(pool: &PgPool, kind: &str, id: i64) -> Result<Vec<(i64, bool)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT learning_outcome_id, BOOL_OR(content_type = 'AssessmentQuestionBank')
-         FROM public.content_tags
+         FROM content_tags
          WHERE tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
            AND context_type = $2 AND context_id = $1
            AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')
@@ -979,8 +979,8 @@ pub async fn aligned_outcome_ids(pool: &PgPool, kind: &str, id: i64) -> Result<V
 ///   .where(associated_user_id: ids).distinct.pluck(:user_id)`
 pub async fn active_observer_ids_of(pool: &PgPool, course_id: i64, student_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+        "SELECT DISTINCT e.user_id FROM enrollments e
+         JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND e.type = 'ObserverEnrollment'
            AND es.state = 'active' AND e.associated_user_id = ANY($2)
          ORDER BY e.user_id",
@@ -1028,24 +1028,24 @@ pub async fn viewable_submissions(
     sqlx::query_as(
         "SELECT DISTINCT s.id, s.user_id, s.assignment_id, a.context_id AS course_id, s.workflow_state,
                 s.attempt, s.posted_at, s.posted_comments_at, s.submitted_at, s.grade, s.score,
-                (SELECT sc.created_at FROM public.submission_comments sc
+                (SELECT sc.created_at FROM submission_comments sc
                  WHERE sc.submission_id = s.id AND sc.provisional_grade_id IS NULL
                  ORDER BY sc.created_at DESC LIMIT 1) AS last_comment_created_at,
                 s.last_comment_at, a.title AS assignment_title,
                 a.workflow_state = 'published' AS assignment_published,
                 a.moderated_grading, a.anonymous_grading, a.anonymous_peer_reviews
-         FROM public.stream_item_instances sii
-         JOIN public.stream_items si ON si.id = sii.stream_item_id
-         JOIN public.submissions s ON s.id = si.asset_id
-         JOIN public.assignments a ON a.id = s.assignment_id
+         FROM stream_item_instances sii
+         JOIN stream_items si ON si.id = sii.stream_item_id
+         JOIN submissions s ON s.id = si.asset_id
+         JOIN assignments a ON a.id = s.assignment_id
          WHERE sii.user_id = $1 AND sii.hidden = FALSE AND si.asset_type = 'Submission'
            AND s.workflow_state <> 'deleted' AND s.submission_comments_count > 0
            AND sii.context_type = 'Course'
            AND (($2::bigint IS NOT NULL AND sii.context_id = $2)
              OR ($2::bigint IS NULL AND sii.context_id IN (
-                 SELECT e.course_id FROM public.enrollments e
-                 JOIN public.courses c ON c.id = e.course_id
-                 JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                 SELECT e.course_id FROM enrollments e
+                 JOIN courses c ON c.id = e.course_id
+                 JOIN enrollment_states es ON es.enrollment_id = e.id
                  WHERE e.user_id = $1 AND e.workflow_state = 'active'
                    AND c.workflow_state = 'available' AND es.state = 'active')))
            AND ($3::bigint IS NULL OR s.user_id = $3)",
@@ -1060,7 +1060,7 @@ pub async fn viewable_submissions(
 /// Comment ids `user_id` has viewed (`viewed_submission_comments`).
 pub async fn viewed_comment_ids(pool: &PgPool, user_id: i64, comment_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT submission_comment_id FROM public.viewed_submission_comments
+        "SELECT submission_comment_id FROM viewed_submission_comments
          WHERE user_id = $1 AND submission_comment_id = ANY($2)",
     )
     .bind(user_id)
@@ -1077,7 +1077,7 @@ pub async fn course_conclusion(
     sqlx::query_as(
         "SELECT c.name, c.workflow_state, c.conclude_at IS NOT NULL,
                 COALESCE(t.end_at IS NOT NULL, FALSE)
-         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         FROM courses c LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
          WHERE c.id = $1",
     )
     .bind(id)
@@ -1088,7 +1088,7 @@ pub async fn course_conclusion(
 /// The user has `course_nicknames` preferences.
 pub async fn user_has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM public.user_preference_values WHERE user_id = $1 AND key = 'course_nicknames' LIMIT 1",
+        "SELECT 1 FROM user_preference_values WHERE user_id = $1 AND key = 'course_nicknames' LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -1096,7 +1096,7 @@ pub async fn user_has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bo
     if found.is_some() {
         return Ok(true);
     }
-    let prefs: Option<Option<String>> = sqlx::query_scalar("SELECT preferences FROM public.users WHERE id = $1")
+    let prefs: Option<Option<String>> = sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await?;
@@ -1106,7 +1106,7 @@ pub async fn user_has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bo
 /// Any non-deleted, enabled external tool in the course or its account chain.
 pub async fn any_external_tool(pool: &PgPool, course_id: i64, account_ids: &[i64]) -> Result<bool, sqlx::Error> {
     let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM public.context_external_tools t
+        "SELECT 1 FROM context_external_tools t
          WHERE t.workflow_state NOT IN ('deleted', 'disabled')
            AND ((t.context_type = 'Course' AND t.context_id = $1)
              OR (t.context_type = 'Account' AND t.context_id = ANY($2)))
@@ -1126,7 +1126,7 @@ pub async fn grading_period_scores(
     grading_period_id: i64,
 ) -> Result<Vec<(i64, Option<f64>, Option<f64>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT enrollment_id, unposted_current_score, unposted_final_score FROM public.scores
+        "SELECT enrollment_id, unposted_current_score, unposted_final_score FROM scores
          WHERE enrollment_id = ANY($1) AND grading_period_id = $2 AND workflow_state = 'active'",
     )
     .bind(enrollment_ids)
@@ -1138,7 +1138,7 @@ pub async fn grading_period_scores(
 /// The user's non-deleted enrollments in the course: (section, limit_privileges_to_course_section).
 pub async fn user_section_visibilities(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<(i64, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT course_section_id, COALESCE(limit_privileges_to_course_section, FALSE) FROM public.enrollments
+        "SELECT course_section_id, COALESCE(limit_privileges_to_course_section, FALSE) FROM enrollments
          WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
@@ -1150,7 +1150,7 @@ pub async fn user_section_visibilities(pool: &PgPool, course_id: i64, user_id: i
 /// Users with an active student enrollment in any of the sections.
 pub async fn users_in_sections(pool: &PgPool, course_id: i64, section_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments
+        "SELECT DISTINCT user_id FROM enrollments
          WHERE course_id = $1 AND course_section_id = ANY($2)
            AND type = 'StudentEnrollment' AND workflow_state = 'active'",
     )
@@ -1162,7 +1162,7 @@ pub async fn users_in_sections(pool: &PgPool, course_id: i64, section_ids: &[i64
 
 /// Enrollment ids in the course whose section is one of `section_ids`.
 pub async fn enrollment_ids_in_sections(pool: &PgPool, course_id: i64, section_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.enrollments WHERE course_id = $1 AND course_section_id = ANY($2)")
+    sqlx::query_scalar("SELECT id FROM enrollments WHERE course_id = $1 AND course_section_id = ANY($2)")
         .bind(course_id)
         .bind(section_ids)
         .fetch_all(pool)
@@ -1177,7 +1177,7 @@ pub async fn viewable_submission_by_id(pool: &PgPool, id: i64) -> Result<Option<
                 NULL::timestamp AS last_comment_created_at, s.last_comment_at, a.title AS assignment_title,
                 a.workflow_state = 'published' AS assignment_published,
                 a.moderated_grading, a.anonymous_grading, a.anonymous_peer_reviews
-         FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+         FROM submissions s JOIN assignments a ON a.id = s.assignment_id
          WHERE s.id = $1 AND a.context_type = 'Course'",
     )
     .bind(id)
@@ -1188,14 +1188,14 @@ pub async fn viewable_submission_by_id(pool: &PgPool, id: i64) -> Result<Option<
 /// Any of the courses may have an `alt_name` setting (`friendly_name`
 /// for an elementary course).
 pub async fn any_course_alt_name(pool: &PgPool, ids: &[i64]) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = ANY($1) AND settings LIKE '%alt_name%')")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM courses WHERE id = ANY($1) AND settings LIKE '%alt_name%')")
         .bind(ids)
         .fetch_one(pool)
         .await
 }
 
 pub async fn user_preferences_raw(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT preferences FROM public.users WHERE id = $1")
+    sqlx::query_scalar::<_, Option<String>>("SELECT preferences FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -1283,8 +1283,8 @@ pub async fn messageable_users_page(
 pub async fn course_teacher_ta_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.user_id
-         FROM public.enrollments e
-         INNER JOIN public.users u ON u.id = e.user_id
+         FROM enrollments e
+         INNER JOIN users u ON u.id = e.user_id
          WHERE e.course_id = $1
            AND e.type IN ('TeacherEnrollment', 'TaEnrollment')
            AND e.workflow_state IN ('active', 'invited', 'completed')
@@ -1298,7 +1298,7 @@ pub async fn course_teacher_ta_user_ids(pool: &PgPool, course_id: i64) -> Result
 /// Active `discussion_topic_section_visibilities.course_section_id` for a topic.
 pub async fn topic_section_visibility_ids(pool: &PgPool, topic_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT course_section_id FROM public.discussion_topic_section_visibilities
+        "SELECT course_section_id FROM discussion_topic_section_visibilities
          WHERE discussion_topic_id = $1 AND workflow_state = 'active'",
     )
     .bind(topic_id)
@@ -1318,8 +1318,8 @@ pub async fn user_active_section_ids(
     sqlx::query_as(
         "SELECT e.user_id, e.course_section_id, e.type,
                 COALESCE(e.limit_privileges_to_course_section, false)
-         FROM public.enrollments e
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.course_id = $1
            AND e.user_id = ANY($2)
            AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
@@ -1341,8 +1341,8 @@ pub async fn user_active_group_ids(
     }
     sqlx::query_as(
         "SELECT gm.user_id, gm.group_id
-         FROM public.group_memberships gm
-         INNER JOIN public.groups g ON g.id = gm.group_id
+         FROM group_memberships gm
+         INNER JOIN groups g ON g.id = gm.group_id
          WHERE gm.user_id = ANY($1)
            AND gm.workflow_state = 'accepted'
            AND g.workflow_state <> 'deleted'",
@@ -1385,9 +1385,9 @@ pub async fn rubric_assessments_for_submissions(
                 ras.hide_score_total AS ra_hide_score_total,
                 ras.use_for_grading AS ra_use_for_grading,
                 ra.assessor_id, u.name AS assessor_name, u.short_name AS assessor_short_name
-         FROM public.rubric_assessments ra
-         LEFT JOIN public.rubric_associations ras ON ras.id = ra.rubric_association_id
-         LEFT JOIN public.users u ON u.id = ra.assessor_id
+         FROM rubric_assessments ra
+         LEFT JOIN rubric_associations ras ON ras.id = ra.rubric_association_id
+         LEFT JOIN users u ON u.id = ra.assessor_id
          WHERE ra.artifact_type = 'Submission'
            AND ra.artifact_id = ANY($1)
          ORDER BY ra.id",
@@ -1407,7 +1407,7 @@ pub async fn user_course_enrollment_types(
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT user_id, type FROM public.enrollments
+        "SELECT user_id, type FROM enrollments
          WHERE course_id = $1 AND user_id = ANY($2)
            AND workflow_state NOT IN ('deleted', 'rejected')
          ORDER BY id",
@@ -1444,8 +1444,8 @@ pub async fn lti_asset_processors_for_assignments(
                 CASE WHEN jsonb_typeof(lap.icon->'url') = 'string' THEN lap.icon->>'url' END AS icon_url,
                 lap.context_external_tool_id AS cet_id, lap.text, lap.iframe::text, lap.window::text AS window_settings,
                 COALESCE(a.submission_types LIKE '%discussion_topic%', false) AS discussion
-         FROM public.lti_asset_processors lap
-         JOIN public.assignments a ON a.id = lap.assignment_id
+         FROM lti_asset_processors lap
+         JOIN assignments a ON a.id = lap.assignment_id
          WHERE lap.assignment_id = ANY($1)
            AND lap.workflow_state <> 'deleted'
          ORDER BY lap.id",
@@ -1498,20 +1498,20 @@ pub async fn lti_asset_reports_for_submissions(
                 la.submission_attempt, la.discussion_entry_version_id,
                 dev.message AS dev_message, dev.created_at AS dev_created_at,
                 s.attachment_ids AS sub_attachment_ids, s.attempt AS sub_attempt
-         FROM public.lti_asset_reports r
-         INNER JOIN public.lti_assets la ON la.id = r.lti_asset_id
-         INNER JOIN public.lti_asset_processors lap ON lap.id = r.lti_asset_processor_id
-         INNER JOIN public.submissions s ON s.id = la.submission_id
-         INNER JOIN public.submissions requested ON requested.id = s.id OR
+         FROM lti_asset_reports r
+         INNER JOIN lti_assets la ON la.id = r.lti_asset_id
+         INNER JOIN lti_asset_processors lap ON lap.id = r.lti_asset_processor_id
+         INNER JOIN submissions s ON s.id = la.submission_id
+         INNER JOIN submissions requested ON requested.id = s.id OR
               (requested.group_id = s.group_id AND requested.assignment_id = s.assignment_id)
-         LEFT JOIN public.attachments att ON att.id = la.attachment_id
-         LEFT JOIN public.discussion_entry_versions dev ON dev.id = la.discussion_entry_version_id
+         LEFT JOIN attachments att ON att.id = la.attachment_id
+         LEFT JOIN discussion_entry_versions dev ON dev.id = la.discussion_entry_version_id
          WHERE r.workflow_state <> 'deleted'
            AND lap.workflow_state <> 'deleted'
            AND requested.id = ANY($1)
            AND (NOT $2 OR r.visible_to_owner = true)
            AND (la.discussion_entry_version_id IS NULL OR NOT EXISTS (
-                SELECT 1 FROM public.discussion_entry_versions dev2
+                SELECT 1 FROM discussion_entry_versions dev2
                 WHERE dev2.discussion_entry_id = dev.discussion_entry_id
                   AND dev2.version > dev.version))
          ORDER BY requested.id, (s.id = requested.id) DESC, s.id, la.created_at DESC, r.id",
@@ -1529,7 +1529,7 @@ pub async fn group_set_for_user(
     user_id: i64,
 ) -> Result<Option<(i64, Option<String>, Option<(i64, Option<String>)>)>, sqlx::Error> {
     let cat: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, name FROM public.group_categories
+        "SELECT id, name FROM group_categories
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(group_category_id)
@@ -1540,8 +1540,8 @@ pub async fn group_set_for_user(
     };
     let grp: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT g.id, g.name
-         FROM public.groups g
-         INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+         FROM groups g
+         INNER JOIN group_memberships gm ON gm.group_id = g.id
          WHERE g.group_category_id = $1
            AND g.workflow_state <> 'deleted'
            AND gm.user_id = $2
@@ -1580,9 +1580,9 @@ pub async fn student_submission_files(
     sqlx::query_as(
         "SELECT a.id, a.display_name, a.content_type, a.filename, a.size, a.uuid,
                 a.locked, a.unlock_at, a.lock_at,
-                (SELECT t.uuid FROM public.thumbnails t
+                (SELECT t.uuid FROM thumbnails t
                  WHERE t.parent_id = a.id ORDER BY t.id LIMIT 1) AS thumbnail_uuid
-         FROM public.attachments a
+         FROM attachments a
          WHERE a.id = ANY($1) AND a.file_state <> 'deleted'",
     )
     .bind(attachment_ids)
@@ -1596,7 +1596,7 @@ pub async fn quiz_submission_completed(
     submission_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let ws: Option<String> = sqlx::query_scalar(
-        "SELECT workflow_state FROM public.quiz_submissions
+        "SELECT workflow_state FROM quiz_submissions
          WHERE submission_id = $1 ORDER BY id DESC LIMIT 1",
     )
     .bind(submission_id)
@@ -1607,7 +1607,7 @@ pub async fn quiz_submission_completed(
 
 /// `User#short_name` (`COALESCE(short_name, name)`) for `proxySubmitter`.
 pub async fn user_short_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT COALESCE(short_name, name) FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -1634,7 +1634,7 @@ pub async fn media_object_with_tracks(
     media_id: &str,
 ) -> Result<Option<(MediaObjectBasicRow, Vec<MediaTrackBasicRow>)>, sqlx::Error> {
     let mo: Option<MediaObjectBasicRow> = sqlx::query_as(
-        "SELECT id, media_type, title FROM public.media_objects
+        "SELECT id, media_type, title FROM media_objects
          WHERE media_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id DESC LIMIT 1",
     )
@@ -1645,7 +1645,7 @@ pub async fn media_object_with_tracks(
         return Ok(None);
     };
     let tracks: Vec<MediaTrackBasicRow> = sqlx::query_as(
-        "SELECT id, locale, content, kind FROM public.media_tracks
+        "SELECT id, locale, content, kind FROM media_tracks
          WHERE media_object_id = $1 ORDER BY id",
     )
     .bind(mo.id)
@@ -1676,7 +1676,7 @@ pub async fn submission_draft_for_attempt(
         "SELECT id, active_submission_type, body, url, media_object_id,
                 context_external_tool_id, lti_launch_url,
                 resource_link_lookup_uuid::text AS resource_link_lookup_uuid
-         FROM public.submission_drafts
+         FROM submission_drafts
          WHERE submission_id = $1 AND submission_attempt = $2
          ORDER BY id LIMIT 1",
     )
@@ -1688,7 +1688,7 @@ pub async fn submission_draft_for_attempt(
         return Ok(None);
     };
     let att_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT attachment_id FROM public.submission_draft_attachments
+        "SELECT attachment_id FROM submission_draft_attachments
          WHERE submission_draft_id = $1 ORDER BY id",
     )
     .bind(draft.id)
@@ -1696,7 +1696,7 @@ pub async fn submission_draft_for_attempt(
     .await?;
     let cet = match draft.context_external_tool_id {
         Some(tid) => sqlx::query_as(
-            "SELECT id, description, name, settings FROM public.context_external_tools
+            "SELECT id, description, name, settings FROM context_external_tools
              WHERE id = $1 AND workflow_state <> 'deleted'",
         )
         .bind(tid)
@@ -1725,7 +1725,7 @@ pub async fn submission_originality_reports(
     sqlx::query_as(
         "SELECT id, attachment_id, originality_score, originality_report_url,
                 workflow_state, submission_time
-         FROM public.originality_reports
+         FROM originality_reports
          WHERE submission_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id",
     )

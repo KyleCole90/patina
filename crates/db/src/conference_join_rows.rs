@@ -7,7 +7,7 @@ use sqlx::{PgConnection, PgPool};
 /// The participant row's `participation_type`, if the user has a row.
 pub async fn participant_type(pool: &PgPool, conference_id: i64, user_id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT participation_type FROM public.web_conference_participants \
+        "SELECT participation_type FROM web_conference_participants \
          WHERE web_conference_id = $1 AND user_id = $2 ORDER BY id LIMIT 1",
     )
     .bind(conference_id)
@@ -69,7 +69,7 @@ pub async fn touch_conference(pool: &PgPool, conference_id: i64, now: NaiveDateT
 
 /// The conference's `uuid` (`feed_code` uses it).
 pub async fn conference_uuid(pool: &PgPool, conference_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT uuid FROM public.web_conferences WHERE id = $1")
+    sqlx::query_scalar("SELECT uuid FROM web_conferences WHERE id = $1")
         .bind(conference_id)
         .fetch_optional(pool)
         .await
@@ -78,7 +78,7 @@ pub async fn conference_uuid(pool: &PgPool, conference_id: i64) -> Result<Option
 
 /// The conference author's `name` column (`user["name"]`).
 pub async fn user_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await

@@ -38,7 +38,7 @@ pub async fn recompute(pool: &PgPool, run: &MembershipSlm<'_>, iso8601: Iso8601<
     // `AbstractAssignment.auditable` (any workflow state) and `moderated_grading`
     let flags: Vec<(i64, bool, bool)> = sqlx::query_as(
         "SELECT id, COALESCE(anonymous_grading, FALSE), COALESCE(moderated_grading, FALSE) \
-         FROM public.assignments WHERE id = ANY($1)",
+         FROM assignments WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -71,7 +71,7 @@ pub async fn recompute(pool: &PgPool, run: &MembershipSlm<'_>, iso8601: Iso8601<
         HashMap::new()
     } else {
         sqlx::query_as::<_, (i64, NaiveDateTime)>(
-            "SELECT s.id, s.cached_due_date FROM public.submissions s \
+            "SELECT s.id, s.cached_due_date FROM submissions s \
              JOIN UNNEST($1::int8[], $2::int8[]) AS v(a, u) ON s.assignment_id = v.a AND s.user_id = v.u \
              WHERE s.cached_due_date IS NOT NULL",
         )
@@ -86,7 +86,7 @@ pub async fn recompute(pool: &PgPool, run: &MembershipSlm<'_>, iso8601: Iso8601<
     // `create_moderation_selections_for_assignment(assignment, students, users)`
     for (aid, students) in edd.iter().filter(|(a, _)| moderated.contains(a)) {
         let existing: Vec<i64> =
-            sqlx::query_scalar("SELECT student_id FROM public.moderated_grading_selections WHERE assignment_id = $1")
+            sqlx::query_scalar("SELECT student_id FROM moderated_grading_selections WHERE assignment_id = $1")
                 .bind(aid)
                 .fetch_all(pool)
                 .await?;
@@ -124,7 +124,7 @@ pub async fn recompute(pool: &PgPool, run: &MembershipSlm<'_>, iso8601: Iso8601<
     // `record_due_date_changes_for_auditable_assignments!`
     if let (Some(user), false) = (run.executing_user, pairs.is_empty()) {
         let updated: Vec<(i64, i64, Option<NaiveDateTime>)> = sqlx::query_as(
-            "SELECT s.id, s.assignment_id, s.cached_due_date FROM public.submissions s \
+            "SELECT s.id, s.assignment_id, s.cached_due_date FROM submissions s \
              JOIN UNNEST($1::int8[], $2::int8[]) AS v(a, u) ON s.assignment_id = v.a AND s.user_id = v.u",
         )
         .bind(&pair_asgs)

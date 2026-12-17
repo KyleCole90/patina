@@ -31,7 +31,7 @@ pub async fn course(pool: &PgPool, id: i64) -> Result<Option<NavCourse>, sqlx::E
         "SELECT c.id, c.name, c.course_code, c.account_id, c.root_account_id, c.tab_configuration,
                 c.time_zone, c.horizon_course, c.homeroom_course, c.template, c.workflow_state,
                 t.name AS term_name, c.settings
-         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         FROM courses c LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
          WHERE c.id = $1",
     )
     .bind(id)
@@ -55,7 +55,7 @@ pub async fn account(pool: &PgPool, id: i64) -> Result<Option<NavAccount>, sqlx:
     sqlx::query_as(
         "SELECT id, name, parent_account_id, root_account_id, workflow_state, allow_sis_import,
                 default_time_zone
-         FROM public.accounts WHERE id = $1",
+         FROM accounts WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -84,8 +84,8 @@ pub async fn active_tools(pool: &PgPool) -> Result<Vec<NavTool>, sqlx::Error> {
         "SELECT t.id, t.context_type, t.context_id, t.name, t.settings, t.lti_version,
                 t.developer_key_id, t.tool_id, t.domain,
                 COALESCE(array_agg(p.placement_type::text) FILTER (WHERE p.placement_type IS NOT NULL), '{}') AS placements
-         FROM public.context_external_tools t
-         LEFT JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+         FROM context_external_tools t
+         LEFT JOIN context_external_tool_placements p ON p.context_external_tool_id = t.id
          WHERE t.workflow_state NOT IN ('deleted', 'disabled')
          GROUP BY t.id ORDER BY t.id",
     )
@@ -140,33 +140,33 @@ impl CourseContent {
 pub async fn course_content(pool: &PgPool, course: i64) -> Result<CourseContent, sqlx::Error> {
     sqlx::query_as(
         "SELECT
-           EXISTS (SELECT 1 FROM public.attachments WHERE context_type = 'Course' AND context_id = $1 AND file_state = 'available') AS files,
-           EXISTS (SELECT 1 FROM public.context_modules WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active') AS modules,
-           (EXISTS (SELECT 1 FROM public.quizzes WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')
-            OR EXISTS (SELECT 1 FROM public.assignments a JOIN public.content_tags ct ON ct.context_type = 'Assignment' AND ct.context_id = a.id
-                       JOIN public.context_external_tools t ON ct.content_type = 'ContextExternalTool' AND t.id = ct.content_id
+           EXISTS (SELECT 1 FROM attachments WHERE context_type = 'Course' AND context_id = $1 AND file_state = 'available') AS files,
+           EXISTS (SELECT 1 FROM context_modules WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active') AS modules,
+           (EXISTS (SELECT 1 FROM quizzes WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')
+            OR EXISTS (SELECT 1 FROM assignments a JOIN content_tags ct ON ct.context_type = 'Assignment' AND ct.context_id = a.id
+                       JOIN context_external_tools t ON ct.content_type = 'ContextExternalTool' AND t.id = ct.content_id
                        WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
                          AND a.submission_types = 'external_tool' AND t.tool_id = 'Quizzes 2')) AS quizzes,
-           EXISTS (SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted') AS assignments,
-           EXISTS (SELECT 1 FROM public.wiki_pages WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active') AS pages,
-           COALESCE((SELECT allow_student_wiki_edits FROM public.courses WHERE id = $1), false) AS student_wiki_edits,
-           EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type = 'Announcement' AND workflow_state <> 'deleted') AS announcements,
-           EXISTS (SELECT 1 FROM public.content_tags ct JOIN public.learning_outcomes o ON o.id = ct.content_id WHERE ct.context_type = 'Course' AND ct.context_id = $1 AND ct.tag_type = 'learning_outcome_association' AND ct.workflow_state <> 'deleted' AND ct.content_type = 'LearningOutcome') AS outcomes,
-           EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type IS NULL AND workflow_state <> 'deleted') AS discussions,
-           (EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name IN ('etherpad', 'google_drive'))
-            OR EXISTS (SELECT 1 FROM public.context_external_tools t
-                       JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+           EXISTS (SELECT 1 FROM assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted') AS assignments,
+           EXISTS (SELECT 1 FROM wiki_pages WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active') AS pages,
+           COALESCE((SELECT allow_student_wiki_edits FROM courses WHERE id = $1), false) AS student_wiki_edits,
+           EXISTS (SELECT 1 FROM discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type = 'Announcement' AND workflow_state <> 'deleted') AS announcements,
+           EXISTS (SELECT 1 FROM content_tags ct JOIN learning_outcomes o ON o.id = ct.content_id WHERE ct.context_type = 'Course' AND ct.context_id = $1 AND ct.tag_type = 'learning_outcome_association' AND ct.workflow_state <> 'deleted' AND ct.content_type = 'LearningOutcome') AS outcomes,
+           EXISTS (SELECT 1 FROM discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type IS NULL AND workflow_state <> 'deleted') AS discussions,
+           (EXISTS (SELECT 1 FROM plugin_settings WHERE disabled IS NOT TRUE AND name IN ('etherpad', 'google_drive'))
+            OR EXISTS (SELECT 1 FROM context_external_tools t
+                       JOIN context_external_tool_placements p ON p.context_external_tool_id = t.id
                        WHERE p.placement_type = 'collaboration' AND t.workflow_state NOT IN ('deleted', 'disabled')
                          AND ((t.context_type = 'Course' AND t.context_id = $1)
                               OR (t.context_type = 'Account' AND t.context_id IN (
                                   WITH RECURSIVE chain AS (
-                                    SELECT account_id AS id FROM public.courses WHERE id = $1
+                                    SELECT account_id AS id FROM courses WHERE id = $1
                                     UNION ALL
-                                    SELECT a.parent_account_id FROM public.accounts a JOIN chain ch ON a.id = ch.id WHERE a.parent_account_id IS NOT NULL
+                                    SELECT a.parent_account_id FROM accounts a JOIN chain ch ON a.id = ch.id WHERE a.parent_account_id IS NOT NULL
                                   ) SELECT id FROM chain
                               ))))) AS has_collaborations,
-           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'wimba') AS wimba_plugin,
-           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'big_blue_button') AS bbb_plugin",
+           EXISTS (SELECT 1 FROM plugin_settings WHERE disabled IS NOT TRUE AND name = 'wimba') AS wimba_plugin,
+           EXISTS (SELECT 1 FROM plugin_settings WHERE disabled IS NOT TRUE AND name = 'big_blue_button') AS bbb_plugin",
     )
     .bind(course)
     .fetch_one(pool)
@@ -176,10 +176,10 @@ pub async fn course_content(pool: &PgPool, course: i64) -> Result<CourseContent,
 /// `associated_courses.not_deleted.any?` for an account.
 pub async fn account_has_courses(pool: &PgPool, account: i64, root: bool) -> Result<bool, sqlx::Error> {
     let sql = if root {
-        "SELECT EXISTS (SELECT 1 FROM public.courses WHERE root_account_id = $1 AND workflow_state <> 'deleted')"
+        "SELECT EXISTS (SELECT 1 FROM courses WHERE root_account_id = $1 AND workflow_state <> 'deleted')"
     } else {
-        "SELECT EXISTS (SELECT 1 FROM public.courses c WHERE c.workflow_state <> 'deleted' AND EXISTS
-           (SELECT 1 FROM public.course_account_associations a
+        "SELECT EXISTS (SELECT 1 FROM courses c WHERE c.workflow_state <> 'deleted' AND EXISTS
+           (SELECT 1 FROM course_account_associations a
             WHERE a.course_id = c.id AND a.account_id = $1 AND a.course_section_id IS NULL))"
     };
     sqlx::query_scalar(sql).bind(account).fetch_one(pool).await
@@ -194,7 +194,7 @@ pub struct BadgeCount {
 
 pub async fn badge_count(pool: &PgPool, course: i64, user: i64) -> Result<Option<BadgeCount>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT unread_count, updated_at FROM public.content_participation_counts
+        "SELECT unread_count, updated_at FROM content_participation_counts
          WHERE context_type = 'Course' AND context_id = $1 AND user_id = $2 AND content_type = 'Submission'
          ORDER BY id LIMIT 1",
     )
@@ -226,9 +226,9 @@ pub async fn unread_submission_count(
     sqlx::query_scalar(
         "WITH potential AS (
            SELECT s.id
-           FROM public.submissions s
-           JOIN public.assignments a ON a.id = s.assignment_id
-           JOIN public.post_policies pp ON pp.assignment_id = a.id
+           FROM submissions s
+           JOIN assignments a ON a.id = s.assignment_id
+           JOIN post_policies pp ON pp.assignment_id = a.id
            WHERE s.workflow_state <> 'deleted'
              AND (s.workflow_state = 'graded' OR s.excused = true)
              AND s.score IS NOT NULL
@@ -240,10 +240,10 @@ pub async fn unread_submission_count(
              AND (s.posted_at IS NOT NULL OR pp.post_manually IS FALSE)
            UNION
            SELECT s.id
-           FROM public.submissions s
-           JOIN public.assignments a ON a.id = s.assignment_id
-           JOIN public.post_policies pp ON pp.assignment_id = a.id
-           JOIN public.submission_comments sc ON sc.submission_id = s.id
+           FROM submissions s
+           JOIN assignments a ON a.id = s.assignment_id
+           JOIN post_policies pp ON pp.assignment_id = a.id
+           JOIN submission_comments sc ON sc.submission_id = s.id
            WHERE s.workflow_state <> 'deleted'
              AND s.user_id = $2
              AND a.context_type = 'Course'
@@ -257,10 +257,10 @@ pub async fn unread_submission_count(
              AND sc.author_id <> $2
            UNION
            SELECT s.id
-           FROM public.submissions s
-           JOIN public.assignments a ON a.id = s.assignment_id
-           JOIN public.post_policies pp ON pp.assignment_id = a.id
-           JOIN public.rubric_assessments ra
+           FROM submissions s
+           JOIN assignments a ON a.id = s.assignment_id
+           JOIN post_policies pp ON pp.assignment_id = a.id
+           JOIN rubric_assessments ra
              ON ra.artifact_type = 'Submission' AND ra.artifact_id = s.id
            WHERE s.workflow_state <> 'deleted'
              AND s.user_id = $2
@@ -273,7 +273,7 @@ pub async fn unread_submission_count(
          ),
          already_read AS (
            SELECT cp.content_id
-           FROM public.content_participations cp
+           FROM content_participations cp
            JOIN potential p ON p.id = cp.content_id
            WHERE cp.content_type = 'Submission'
              AND cp.user_id = $2
@@ -361,7 +361,7 @@ pub async fn has_canvas_auth_provider(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.authentication_providers
+           SELECT 1 FROM authentication_providers
            WHERE account_id = $1 AND workflow_state <> 'deleted' AND auth_type = 'canvas'
          )",
     )
@@ -380,8 +380,8 @@ pub async fn user_has_account_users_in_root(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.account_users au
-           JOIN public.accounts a ON a.id = au.account_id
+           SELECT 1 FROM account_users au
+           JOIN accounts a ON a.id = au.account_id
            WHERE au.user_id = $1 AND au.workflow_state = 'active'
              AND (au.account_id = $2 OR a.root_account_id = $2
                   OR ($3::bigint IS NOT NULL AND (au.account_id = $3 OR a.root_account_id = $3)))
@@ -407,13 +407,13 @@ const HANDLED_TAB_PLUGINS: &[&str] = &[
 pub async fn unported_tab_sources(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-                  SELECT 1 FROM public.lti_message_handlers mh
-                  JOIN public.lti_resource_placements rp ON rp.message_handler_id = mh.id
+                  SELECT 1 FROM lti_message_handlers mh
+                  JOIN lti_resource_placements rp ON rp.message_handler_id = mh.id
                   WHERE rp.placement IN ('course_navigation', 'account_navigation')
                 )
-             OR EXISTS (SELECT 1 FROM public.context_external_tool_placements
+             OR EXISTS (SELECT 1 FROM context_external_tool_placements
                         WHERE placement_type = 'conference_selection')
-             OR EXISTS (SELECT 1 FROM public.plugin_settings
+             OR EXISTS (SELECT 1 FROM plugin_settings
                         WHERE disabled IS NOT TRUE
                           AND name <> ALL($1::text[]))",
     )
@@ -464,7 +464,7 @@ pub async fn global_navigation_tools(
 pub async fn admin_role(pool: &PgPool, user: i64, root: i64, site_admin: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.account_users au JOIN public.accounts a ON a.id = au.account_id
+           SELECT 1 FROM account_users au JOIN accounts a ON a.id = au.account_id
            WHERE au.user_id = $1 AND au.workflow_state <> 'deleted' AND a.workflow_state = 'active'
              AND (a.root_account_id IN ($2, $3) OR au.account_id IN ($2, $3))
          )",
@@ -507,17 +507,17 @@ pub async fn lti2_launch_apps(
            UNION ALL SELECT 'Account', a, i::int - 1 FROM unnest($3::bigint[]) WITH ORDINALITY AS u(a, i)
          ), bindings AS (
            SELECT DISTINCT ON (b.tool_proxy_id) b.tool_proxy_id, b.enabled
-           FROM public.lti_tool_proxy_bindings b
+           FROM lti_tool_proxy_bindings b
            JOIN ctx ON ctx.context_type = b.context_type AND ctx.context_id = b.context_id
            ORDER BY b.tool_proxy_id, ctx.ordering
          )
-         SELECT mh.id, rh.name FROM public.lti_message_handlers mh
-         JOIN public.lti_resource_handlers rh ON rh.id = mh.resource_handler_id
-         JOIN public.lti_tool_proxies tp ON tp.id = rh.tool_proxy_id AND tp.workflow_state = 'active'
+         SELECT mh.id, rh.name FROM lti_message_handlers mh
+         JOIN lti_resource_handlers rh ON rh.id = mh.resource_handler_id
+         JOIN lti_tool_proxies tp ON tp.id = rh.tool_proxy_id AND tp.workflow_state = 'active'
          JOIN bindings ON bindings.tool_proxy_id = tp.id AND bindings.enabled
          WHERE mh.message_type = 'basic-lti-launch-request'
            AND (NOT $5 OR tp.migrated_to_context_external_tool_id IS NULL)
-           AND EXISTS (SELECT 1 FROM public.lti_resource_placements rp
+           AND EXISTS (SELECT 1 FROM lti_resource_placements rp
                        WHERE rp.message_handler_id = mh.id AND rp.placement = $4)
          ORDER BY mh.id",
     )
@@ -547,13 +547,13 @@ pub async fn unported_tab_sources_for(
            UNION ALL SELECT 'Account', a FROM unnest($3::bigint[]) AS u(a)
          )
          SELECT ($4 AND EXISTS (
-                  SELECT 1 FROM public.context_external_tools t
-                  JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+                  SELECT 1 FROM context_external_tools t
+                  JOIN context_external_tool_placements p ON p.context_external_tool_id = t.id
                   JOIN ctx ON ctx.context_type = t.context_type AND ctx.context_id = t.context_id
                   WHERE p.placement_type = 'conference_selection'
                     AND t.workflow_state NOT IN ('deleted', 'disabled')
                 ))
-             OR EXISTS (SELECT 1 FROM public.plugin_settings
+             OR EXISTS (SELECT 1 FROM plugin_settings
                         WHERE disabled IS NOT TRUE
                           AND name <> ALL($5::text[]))",
     )
@@ -571,15 +571,15 @@ pub async fn unported_tab_sources_for(
 pub async fn accessibility_resource_count(pool: &PgPool, course: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT
-           (SELECT count(*) FROM public.wiki_pages WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')
-         + (SELECT count(*) FROM public.assignments a WHERE a.context_type = 'Course' AND a.context_id = $1
+           (SELECT count(*) FROM wiki_pages WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')
+         + (SELECT count(*) FROM assignments a WHERE a.context_type = 'Course' AND a.context_id = $1
               AND a.workflow_state <> 'deleted' AND a.submission_types <> 'online_quiz'
-              AND NOT EXISTS (SELECT 1 FROM public.content_tags ct JOIN public.context_external_tools t
+              AND NOT EXISTS (SELECT 1 FROM content_tags ct JOIN context_external_tools t
                                 ON ct.content_type = 'ContextExternalTool' AND t.id = ct.content_id
                               WHERE ct.context_type = 'Assignment' AND ct.context_id = a.id AND t.tool_id = 'Quizzes 2'))
-         + (SELECT count(*) FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1
+         + (SELECT count(*) FROM discussion_topics WHERE context_type = 'Course' AND context_id = $1
               AND workflow_state <> 'deleted' AND type IS NULL AND assignment_id IS NULL)
-         + (SELECT count(*) FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1
+         + (SELECT count(*) FROM discussion_topics WHERE context_type = 'Course' AND context_id = $1
               AND workflow_state <> 'deleted' AND type = 'Announcement')",
     )
     .bind(course)
@@ -621,7 +621,7 @@ pub async fn group(pool: &PgPool, id: i64) -> Result<Option<NavGroup>, sqlx::Err
                 group_category_id, workflow_state, join_level, is_public, non_collaborative,
                 leader_id, max_membership, wiki_id, storage_quota, uuid, created_at, updated_at,
                 default_view, sis_source_id, sis_batch_id, avatar_attachment_id
-         FROM public.groups WHERE id = $1",
+         FROM groups WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -666,15 +666,15 @@ pub async fn group_content(
 ) -> Result<GroupContent, sqlx::Error> {
     sqlx::query_as(
         "SELECT
-           (EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name IN ('etherpad', 'google_drive'))
-            OR EXISTS (SELECT 1 FROM public.context_external_tools t
-                       JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+           (EXISTS (SELECT 1 FROM plugin_settings WHERE disabled IS NOT TRUE AND name IN ('etherpad', 'google_drive'))
+            OR EXISTS (SELECT 1 FROM context_external_tools t
+                       JOIN context_external_tool_placements p ON p.context_external_tool_id = t.id
                        WHERE p.placement_type = 'collaboration' AND t.workflow_state NOT IN ('deleted', 'disabled')
                          AND ((t.context_type = 'Group' AND t.context_id = $1)
                               OR (t.context_type = 'Course' AND $2 = 'Course' AND t.context_id = $3)
                               OR (t.context_type = 'Account' AND t.context_id = ANY($4))))) AS has_collaborations,
-           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'wimba') AS wimba_plugin,
-           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'big_blue_button') AS bbb_plugin",
+           EXISTS (SELECT 1 FROM plugin_settings WHERE disabled IS NOT TRUE AND name = 'wimba') AS wimba_plugin,
+           EXISTS (SELECT 1 FROM plugin_settings WHERE disabled IS NOT TRUE AND name = 'big_blue_button') AS bbb_plugin",
     )
     .bind(group_id)
     .bind(context_type)
@@ -690,7 +690,7 @@ pub async fn group_category_active_groups(
     group_category_id: i64,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, COALESCE(name, '') FROM public.groups
+        "SELECT id, COALESCE(name, '') FROM groups
          WHERE group_category_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(group_category_id)
@@ -706,7 +706,7 @@ pub async fn user_has_group_membership_row(
     user_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.group_memberships WHERE group_id = $1 AND user_id = $2)",
+        "SELECT EXISTS (SELECT 1 FROM group_memberships WHERE group_id = $1 AND user_id = $2)",
     )
     .bind(group_id)
     .bind(user_id)
@@ -718,8 +718,8 @@ pub async fn user_has_group_membership_row(
 /// `user_account_associations` accounts in `root`, as `(id, parent_account_id)`.
 pub async fn brand_associated_accounts(pool: &PgPool, user_id: i64, root: i64) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT a.id, a.parent_account_id FROM public.user_account_associations ua
-         JOIN public.accounts a ON a.id = ua.account_id
+        "SELECT a.id, a.parent_account_id FROM user_account_associations ua
+         JOIN accounts a ON a.id = ua.account_id
          WHERE ua.user_id = $1 AND (a.id = $2 OR a.root_account_id = $2)
          ORDER BY ua.depth, a.id",
     )
@@ -733,8 +733,8 @@ pub async fn brand_associated_accounts(pool: &PgPool, user_id: i64, root: i64) -
 /// `root.all_enrollments.current.where(user_id:)` course accounts.
 pub async fn brand_enrollment_account_ids(pool: &PgPool, user_id: i64, root: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT c.account_id FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
+        "SELECT DISTINCT c.account_id FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
          WHERE e.root_account_id = $2 AND e.user_id = $1
            AND e.workflow_state = 'active'
            AND (c.workflow_state = 'available'
@@ -754,7 +754,7 @@ pub async fn available_deployment_ids(pool: &PgPool, paths: &[String]) -> Result
     sqlx::query_scalar(
         "SELECT deployment_id FROM (
              SELECT DISTINCT ON (deployment_id) deployment_id, available
-             FROM public.lti_context_controls
+             FROM lti_context_controls
              WHERE workflow_state NOT IN ('deleted', 'deleted_with_context') AND path = ANY($1)
              ORDER BY deployment_id, LENGTH(path) DESC
          ) nearest WHERE available",
@@ -769,7 +769,7 @@ pub async fn available_deployment_ids(pool: &PgPool, paths: &[String]) -> Result
 /// adds `LTI_TOOL_SCOPES` to the page's `js_env`).
 pub async fn developer_key_has_postmessage_scope(pool: &PgPool, developer_key_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.developer_keys
+        "SELECT EXISTS (SELECT 1 FROM developer_keys
           WHERE id = $1 AND scopes LIKE '%https://canvas.instructure.com/lti/page_content/show%')",
     )
     .bind(developer_key_id)
@@ -779,7 +779,7 @@ pub async fn developer_key_has_postmessage_scope(pool: &PgPool, developer_key_id
 
 /// `Csp::Domain.domains_for_account`: the account's active CSP domains.
 pub async fn csp_domains(pool: &PgPool, account_id: i64) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT domain FROM public.csp_domains WHERE account_id = $1 AND workflow_state = 'active' ORDER BY domain")
+    sqlx::query_scalar("SELECT domain FROM csp_domains WHERE account_id = $1 AND workflow_state = 'active' ORDER BY domain")
         .bind(account_id)
         .fetch_all(pool)
         .await
@@ -789,7 +789,7 @@ pub async fn csp_domains(pool: &PgPool, account_id: i64) -> Result<Vec<String>, 
 /// `Csp::Domain.domains_for_tool`.
 pub async fn csp_tools(pool: &PgPool, context_type: &str, context_ids: &[i64]) -> Result<Vec<(i64, String, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, lti_version, domain, url FROM public.context_external_tools
+        "SELECT id, lti_version, domain, url FROM context_external_tools
          WHERE context_type = $1 AND context_id = ANY($2) AND workflow_state NOT IN ('deleted', 'disabled')",
     )
     .bind(context_type)
@@ -801,8 +801,8 @@ pub async fn csp_tools(pool: &PgPool, context_type: &str, context_ids: &[i64]) -
 /// `accounts.settings` and `courses.settings` YAML for the CSP checks.
 pub async fn settings_yaml(pool: &PgPool, table: &str, id: i64) -> Result<Option<String>, sqlx::Error> {
     let sql = match table {
-        "courses" => "SELECT settings FROM public.courses WHERE id = $1",
-        _ => "SELECT settings FROM public.accounts WHERE id = $1",
+        "courses" => "SELECT settings FROM courses WHERE id = $1",
+        _ => "SELECT settings FROM accounts WHERE id = $1",
     };
     let v: Option<Option<String>> = sqlx::query_scalar(sql).bind(id).fetch_optional(pool).await?;
     Ok(v.flatten())
@@ -810,7 +810,7 @@ pub async fn settings_yaml(pool: &PgPool, table: &str, id: i64) -> Result<Option
 
 /// `courses.account_id`.
 pub async fn course_account_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT account_id FROM public.courses WHERE id = $1").bind(course_id).fetch_optional(pool).await
+    sqlx::query_scalar("SELECT account_id FROM courses WHERE id = $1").bind(course_id).fetch_optional(pool).await
 }
 
 /// NavMenuLinkTabs.account_tabs / user_tabs. An account link is
@@ -819,7 +819,7 @@ pub async fn account_menu_links(
     pool: &PgPool, account_ids: &[i64], user_nav: bool,
 ) -> Result<Vec<(i64, String, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, label, url FROM public.nav_menu_links
+        "SELECT id, label, url FROM nav_menu_links
           WHERE workflow_state = 'active' AND account_id = ANY($1)
             AND CASE WHEN $2 THEN user_nav ELSE account_nav END
           ORDER BY account_id, id",

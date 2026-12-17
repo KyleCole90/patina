@@ -93,7 +93,7 @@ pub async fn rubrics_by_import_id(
                 points_possible, title, description, reusable, public, read_only, \
                 free_form_criterion_comments, hide_score_total, workflow_state, \
                 rating_order, button_display, rubric_imports_id \
-         FROM public.rubrics \
+         FROM rubrics \
          WHERE context_type = $1 AND context_id = $2 AND rubric_imports_id = $3 \
          ORDER BY id ASC",
     )
@@ -111,7 +111,7 @@ pub async fn find_question_bank_in_context(
     bank_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.assessment_question_banks \
+        "SELECT id FROM assessment_question_banks \
          WHERE context_type = $1 AND context_id = $2 AND id = $3",
     )
     .bind(ctx_type)
@@ -127,7 +127,7 @@ pub async fn question_bank_has_active_question(
     bank_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let exists: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.assessment_questions \
+        "SELECT id FROM assessment_questions \
          WHERE assessment_question_bank_id = $1 AND workflow_state = 'active' \
          LIMIT 1",
     )
@@ -209,7 +209,7 @@ pub async fn sub_accounts_without_grading_standard(
     parent_account_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.accounts \
+        "SELECT id FROM accounts \
          WHERE parent_account_id = $1 AND grading_standard_id IS NULL \
            AND workflow_state <> 'deleted' \
          ORDER BY id ASC",
@@ -224,7 +224,7 @@ pub async fn courses_using_account_default_grading(
     account_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.courses \
+        "SELECT id FROM courses \
          WHERE account_id = $1 AND grading_standard_id IS NULL \
            AND workflow_state NOT IN ('completed', 'deleted') \
          ORDER BY id ASC",
@@ -248,7 +248,7 @@ pub async fn affected_assignment_ids_for_course(
     course_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.assignments \
+        "SELECT id FROM assignments \
          WHERE context_type = 'Course' AND context_id = $1 \
            AND grading_type IN ('letter_grade', 'gpa_scale') \
            AND grading_standard_id IS NULL \
@@ -268,8 +268,8 @@ pub async fn graded_submissions_for_assignments(
     }
     sqlx::query_as::<_, RegradeSubRow>(
         "SELECT s.id, s.score, s.grade, s.published_grade, a.points_possible \
-         FROM public.submissions s \
-         JOIN public.assignments a ON a.id = s.assignment_id \
+         FROM submissions s \
+         JOIN assignments a ON a.id = s.assignment_id \
          WHERE s.assignment_id = ANY($1) AND s.grade IS NOT NULL \
          ORDER BY s.id ASC",
     )
@@ -321,9 +321,9 @@ pub async fn latest_submission_versions_for_assignments(
     sqlx::query_as::<_, RegradeVersionRow>(
         "SELECT DISTINCT ON (v.versionable_id) \
                 v.id, v.versionable_id, v.yaml, a.points_possible \
-         FROM public.versions v \
-         JOIN public.submissions s ON s.id = v.versionable_id \
-         JOIN public.assignments a ON a.id = s.assignment_id \
+         FROM versions v \
+         JOIN submissions s ON s.id = v.versionable_id \
+         JOIN assignments a ON a.id = s.assignment_id \
          WHERE v.versionable_type = 'Submission' AND s.assignment_id = ANY($1) \
          ORDER BY v.versionable_id ASC, v.number DESC",
     )
@@ -334,7 +334,7 @@ pub async fn latest_submission_versions_for_assignments(
 
 pub async fn submission_attribute_names(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT attname::text FROM pg_attribute WHERE attrelid = 'public.submissions'::regclass
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = 'submissions'::regclass
          AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
     ).fetch_all(pool).await
 }
@@ -374,7 +374,7 @@ const RAI_COLS: &str = "id, root_account_id, workflow_state, user_id, assignment
 
 /// `RubricAssessmentImport.find(id)`.
 pub async fn rubric_assessment_import(pool: &PgPool, id: i64) -> Result<Option<RubricAssessmentImportRow>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {RAI_COLS} FROM public.rubric_assessment_imports WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {RAI_COLS} FROM rubric_assessment_imports WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -453,7 +453,7 @@ pub async fn assignment_grading_rubric_association(
     assignment_id: i64,
 ) -> Result<Option<(i64, String, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, context_type, context_id FROM public.rubric_associations \
+        "SELECT id, context_type, context_id FROM rubric_associations \
          WHERE association_type = 'Assignment' AND association_id = $1 AND purpose = 'grading' \
          ORDER BY created_at, id LIMIT 1",
     )
@@ -464,7 +464,7 @@ pub async fn assignment_grading_rubric_association(
 
 /// An attachment's `id`, `filename` and `size`.
 pub async fn attachment_slice(pool: &PgPool, id: i64) -> Result<Option<(i64, Option<String>, Option<i64>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, filename, size FROM public.attachments WHERE id = $1")
+    sqlx::query_as("SELECT id, filename, size FROM attachments WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await

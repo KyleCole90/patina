@@ -139,7 +139,7 @@ pub async fn delete_submission_and_group_rows(
 /// `@profile.links.exists?`
 pub async fn user_profile_has_links(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.user_profile_links l JOIN public.user_profiles p ON p.id = l.user_profile_id WHERE p.user_id = $1)",
+        "SELECT EXISTS (SELECT 1 FROM user_profile_links l JOIN user_profiles p ON p.id = l.user_profile_id WHERE p.user_id = $1)",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -154,7 +154,7 @@ pub async fn replace_user_profile_links(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let profile_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.user_profiles WHERE user_id = $1 ORDER BY id ASC LIMIT 1",
+        "SELECT id FROM user_profiles WHERE user_id = $1 ORDER BY id ASC LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -216,8 +216,8 @@ pub async fn user_pronunciation_roles(
 ) -> Result<(Vec<String>, bool), sqlx::Error> {
     let types: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT e.type
-         FROM public.enrollments e
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = $1
            AND e.root_account_id = $2
            AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment', 'StudentEnrollment')
@@ -228,7 +228,7 @@ pub async fn user_pronunciation_roles(
     .fetch_all(pool)
     .await?;
     let is_admin: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')",
+        "SELECT EXISTS (SELECT 1 FROM account_users WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')",
     )
     .bind(user_id)
     .bind(root_account_id)
@@ -306,7 +306,7 @@ pub async fn bump_course_enrollment_state_locks(conn: &mut sqlx::PgConnection, c
 
 /// A `discussion_entries` row as `row_to_json` text (column order, for `as_json`).
 pub async fn discussion_entry_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT row_to_json(e)::text FROM public.discussion_entries e WHERE e.id = $1")
+    sqlx::query_scalar("SELECT row_to_json(e)::text FROM discussion_entries e WHERE e.id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -317,9 +317,9 @@ pub async fn discussion_entry_row_json(pool: &PgPool, id: i64) -> Result<Option<
 pub async fn entry_user_name_and_read_state(pool: &PgPool, entry_id: i64, user_id: i64) -> Result<(String, String), sqlx::Error> {
     sqlx::query_as(
         "SELECT COALESCE(u.name, 'User Name'),
-                COALESCE((SELECT p.workflow_state FROM public.discussion_entry_participants p
+                COALESCE((SELECT p.workflow_state FROM discussion_entry_participants p
                           WHERE p.discussion_entry_id = e.id AND p.user_id = $2 LIMIT 1), 'unread')
-         FROM public.discussion_entries e LEFT JOIN public.users u ON u.id = e.user_id
+         FROM discussion_entries e LEFT JOIN users u ON u.id = e.user_id
          WHERE e.id = $1",
     )
     .bind(entry_id)
@@ -332,9 +332,9 @@ pub async fn entry_user_name_and_read_state(pool: &PgPool, entry_id: i64, user_i
 /// topic or its child topics.
 pub async fn topic_has_threaded_replies(pool: &PgPool, topic_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.discussion_entries
+        "SELECT EXISTS (SELECT 1 FROM discussion_entries
            WHERE parent_id IS NOT NULL AND workflow_state <> 'deleted'
-             AND discussion_topic_id IN (SELECT $1 UNION SELECT id FROM public.discussion_topics WHERE root_topic_id = $1))",
+             AND discussion_topic_id IN (SELECT $1 UNION SELECT id FROM discussion_topics WHERE root_topic_id = $1))",
     )
     .bind(topic_id)
     .fetch_one(pool)

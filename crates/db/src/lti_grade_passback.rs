@@ -19,8 +19,8 @@ pub struct Assignment {
 pub async fn active_assignment(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<Assignment>, sqlx::Error> {
     sqlx::query_as(
         "SELECT a.id, a.grading_type, a.points_possible, a.title, a.assignment_group_id,
-           (SELECT pp.post_manually FROM public.post_policies pp WHERE pp.assignment_id = a.id LIMIT 1) AS post_manually
-         FROM public.assignments a
+           (SELECT pp.post_manually FROM post_policies pp WHERE pp.assignment_id = a.id LIMIT 1) AS post_manually
+         FROM assignments a
          WHERE a.id = $1 AND a.context_type = 'Course' AND a.context_id = $2
            AND a.type = 'Assignment' AND a.workflow_state <> 'deleted'",
     )
@@ -47,7 +47,7 @@ pub async fn submission(pool: &PgPool, assignment_id: i64, user_id: i64, all: bo
     let active = if all { "" } else { "AND workflow_state <> 'deleted'" };
     sqlx::query_as(&format!(
         "SELECT id, score, workflow_state, excused, submission_type, grader_id, cached_due_date
-         FROM public.submissions WHERE assignment_id = $1 AND user_id = $2 {active} ORDER BY id LIMIT 1"
+         FROM submissions WHERE assignment_id = $1 AND user_id = $2 {active} ORDER BY id LIMIT 1"
     ))
     .bind(assignment_id)
     .bind(user_id)
@@ -89,16 +89,16 @@ pub async fn tool_comment(pool: &PgPool, assignment_id: i64, submission_id: i64)
            COALESCE(a.anonymous_peer_reviews, false) AS anonymous,
            (COALESCE(a.anonymous_grading, false) OR COALESCE(a.moderated_grading, false)) AS auditable,
            (NOT COALESCE(
-              (SELECT pp.post_manually FROM public.post_policies pp WHERE pp.assignment_id = a.id LIMIT 1),
-              (SELECT pp.post_manually FROM public.post_policies pp
+              (SELECT pp.post_manually FROM post_policies pp WHERE pp.assignment_id = a.id LIMIT 1),
+              (SELECT pp.post_manually FROM post_policies pp
                 WHERE pp.course_id = c.id AND pp.assignment_id IS NULL LIMIT 1),
               false)
             OR s.posted_at IS NOT NULL) AS content_posted,
            EXISTS(SELECT 1 FROM public.notifications WHERE name = 'Submission Comment') AS notifies
-         FROM public.assignments a
-         JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
-         JOIN public.submissions s ON s.id = $2 AND s.assignment_id = a.id
-         JOIN public.users u ON u.id = s.user_id
+         FROM assignments a
+         JOIN courses c ON c.id = a.context_id AND a.context_type = 'Course'
+         JOIN submissions s ON s.id = $2 AND s.assignment_id = a.id
+         JOIN users u ON u.id = s.user_id
          WHERE a.id = $1",
     )
     .bind(assignment_id)
@@ -148,7 +148,7 @@ pub async fn insert_tool_comment(
 /// of the user's items is.
 pub async fn participation_unread(pool: &PgPool, submission_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COALESCE(bool_or(workflow_state = 'unread'), false) FROM public.content_participations
+        "SELECT COALESCE(bool_or(workflow_state = 'unread'), false) FROM content_participations
          WHERE content_type = 'Submission' AND content_id = $1 AND user_id = $2",
     )
     .bind(submission_id)

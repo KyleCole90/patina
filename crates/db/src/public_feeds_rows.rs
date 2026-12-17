@@ -16,7 +16,7 @@ pub struct FeedEnrollment {
 pub async fn enrollment_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<FeedEnrollment>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.user_id, e.course_id, c.name AS course_name, c.workflow_state AS course_workflow_state
-         FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e JOIN courses c ON c.id = e.course_id
          WHERE e.uuid = $1 LIMIT 1",
     )
     .bind(uuid)
@@ -44,7 +44,7 @@ pub async fn latest_announcements(pool: &PgPool, kind: &str, id: i64) -> Result<
     sqlx::query_as(
         "SELECT t.id, t.title, t.message, t.user_id, u.name AS author_name, (u.id IS NOT NULL) AS author_exists,
                 t.is_section_specific, t.unlock_at, t.lock_at, t.created_at, t.updated_at
-         FROM public.discussion_topics t LEFT JOIN public.users u ON u.id = t.user_id
+         FROM discussion_topics t LEFT JOIN users u ON u.id = t.user_id
          WHERE t.context_type = $2 AND t.context_id = $1 AND t.type = 'Announcement'
            AND t.workflow_state = 'active'
          ORDER BY COALESCE(t.unlock_at, t.delayed_post_at, t.posted_at, t.created_at) DESC, t.created_at DESC, t.id DESC
@@ -61,7 +61,7 @@ pub async fn plugin_setting_row(
     pool: &PgPool,
     name: &str,
 ) -> Result<Option<(i64, Option<String>, Option<bool>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, settings, disabled FROM public.plugin_settings WHERE name = $1 LIMIT 1")
+    sqlx::query_as("SELECT id, settings, disabled FROM plugin_settings WHERE name = $1 LIMIT 1")
         .bind(name)
         .fetch_optional(pool)
         .await
@@ -83,7 +83,7 @@ pub async fn plugin_setting_full(
 ) -> Result<Option<PluginSettingFullRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, settings, disabled, created_at, updated_at
-         FROM public.plugin_settings WHERE name = $1 LIMIT 1",
+         FROM plugin_settings WHERE name = $1 LIMIT 1",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -131,13 +131,13 @@ pub async fn upsert_plugin_setting(
 /// or the user's media folder holds attachments (`handle_duplicates`, positions).
 pub async fn media_object_blocked(pool: &PgPool, user_id: i64, media_id: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.media_objects WHERE media_id = $2)
-             OR EXISTS (SELECT 1 FROM public.attachments WHERE media_entry_id = $2)
-             OR EXISTS (SELECT 1 FROM public.attachments a JOIN public.folders f ON f.id = a.folder_id
+        "SELECT EXISTS (SELECT 1 FROM media_objects WHERE media_id = $2)
+             OR EXISTS (SELECT 1 FROM attachments WHERE media_entry_id = $2)
+             OR EXISTS (SELECT 1 FROM attachments a JOIN folders f ON f.id = a.folder_id
                         WHERE f.context_type = 'User' AND f.context_id = $1 AND f.unique_type = 'media')
-             OR EXISTS (SELECT 1 FROM public.folders WHERE context_type = 'User' AND context_id = $1
+             OR EXISTS (SELECT 1 FROM folders WHERE context_type = 'User' AND context_id = $1
                         AND parent_folder_id IS NULL AND (name <> 'my files' OR workflow_state = 'deleted'))
-             OR EXISTS (SELECT 1 FROM public.folders f JOIN public.folders p ON p.id = f.parent_folder_id
+             OR EXISTS (SELECT 1 FROM folders f JOIN folders p ON p.id = f.parent_folder_id
                         WHERE f.context_type = 'User' AND f.context_id = $1 AND p.parent_folder_id IS NULL
                           AND f.name = 'Uploaded Media' AND f.unique_type IS DISTINCT FROM 'media')",
     )
@@ -272,9 +272,9 @@ pub async fn group_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<FeedGroup
                     WHEN g.context_type = 'Account' THEN a.name
                     ELSE NULL
                 END AS parent_label
-         FROM public.groups g
-         LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id
-         LEFT JOIN public.accounts a ON g.context_type = 'Account' AND a.id = g.context_id
+         FROM groups g
+         LEFT JOIN courses c ON g.context_type = 'Course' AND c.id = g.context_id
+         LEFT JOIN accounts a ON g.context_type = 'Account' AND a.id = g.context_id
          WHERE g.uuid = $1 LIMIT 1",
     )
     .bind(uuid)
@@ -296,10 +296,10 @@ pub async fn group_by_membership_uuid(
                         ELSE NULL
                     END AS parent_label,
                     gm.user_id
-             FROM public.group_memberships gm
-             JOIN public.groups g ON g.id = gm.group_id
-             LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id
-             LEFT JOIN public.accounts a ON g.context_type = 'Account' AND a.id = g.context_id
+             FROM group_memberships gm
+             JOIN groups g ON g.id = gm.group_id
+             LEFT JOIN courses c ON g.context_type = 'Course' AND c.id = g.context_id
+             LEFT JOIN accounts a ON g.context_type = 'Account' AND a.id = g.context_id
              WHERE gm.uuid = $1 AND gm.workflow_state <> 'deleted' LIMIT 1",
         )
         .bind(uuid)
@@ -340,7 +340,7 @@ pub async fn feed_calendar_events(
 ) -> Result<Vec<FeedCalEvent>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, description, start_at, end_at, created_at, updated_at
-         FROM public.calendar_events
+         FROM calendar_events
          WHERE context_type = $2 AND context_id = $1 AND workflow_state = 'active'
          ORDER BY id ASC",
     )
@@ -375,8 +375,8 @@ pub async fn group_feed_discussion_topics(
         "SELECT t.id, t.title, t.message, t.type AS kind, u.name AS author_name,
                 (u.id IS NOT NULL) AS author_exists, t.root_topic_id, t.locked,
                 t.lock_at, t.unlock_at, t.delayed_post_at, t.created_at, t.updated_at
-         FROM public.discussion_topics t
-         LEFT JOIN public.users u ON u.id = t.user_id
+         FROM discussion_topics t
+         LEFT JOIN users u ON u.id = t.user_id
          WHERE t.context_type = 'Group' AND t.context_id = $1 AND t.workflow_state = 'active'
          ORDER BY t.id ASC",
     )
@@ -403,7 +403,7 @@ pub async fn feed_wiki_pages(
 ) -> Result<Vec<FeedWikiPage>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, body, url, created_at, updated_at, assignment_id, COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides
-         FROM public.wiki_pages
+         FROM wiki_pages
          WHERE wiki_id = $1 AND workflow_state = 'active'
          ORDER BY id ASC",
     )
@@ -420,7 +420,7 @@ pub struct FeedUser {
 
 pub async fn user_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<FeedUser>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, time_zone FROM public.users
+        "SELECT id, time_zone FROM users
          WHERE uuid = $1 AND workflow_state <> 'deleted' LIMIT 1",
     )
     .bind(uuid)
@@ -440,7 +440,7 @@ pub async fn user_feed_conversations(
 ) -> Result<Vec<FeedConvParticipant>, sqlx::Error> {
     sqlx::query_as(
         "SELECT conversation_id, tags
-         FROM public.conversation_participants
+         FROM conversation_participants
          WHERE user_id = $1
          ORDER BY id ASC",
     )
@@ -470,10 +470,10 @@ pub async fn user_feed_conversation_messages(
     sqlx::query_as(
         "SELECT cm.id, cm.conversation_id, cm.body, u.name AS author_name,
                 COALESCE(cm.has_attachments, false) AS has_attachments, cm.created_at
-         FROM public.conversation_messages cm
-         JOIN public.conversation_message_participants cmp
+         FROM conversation_messages cm
+         JOIN conversation_message_participants cmp
            ON cmp.conversation_message_id = cm.id AND cmp.user_id = $1
-         LEFT JOIN public.users u ON u.id = cm.author_id
+         LEFT JOIN users u ON u.id = cm.author_id
          WHERE cm.conversation_id = ANY($2)
            AND NOT COALESCE(cm.generated, false)
            AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL)
@@ -496,8 +496,8 @@ pub async fn conversation_other_participant_names(
     }
     sqlx::query_as(
         "SELECT cp.conversation_id, u.name
-         FROM public.conversation_participants cp
-         JOIN public.users u ON u.id = cp.user_id
+         FROM conversation_participants cp
+         JOIN users u ON u.id = cp.user_id
          WHERE cp.conversation_id = ANY($2) AND cp.user_id <> $1
          ORDER BY cp.conversation_id ASC, cp.id ASC",
     )
@@ -519,8 +519,8 @@ pub async fn user_feed_context_names(
     } else {
         sqlx::query_as(
             "SELECT DISTINCT c.id, COALESCE(c.name, '')
-             FROM public.courses c
-             JOIN public.enrollments e ON e.course_id = c.id
+             FROM courses c
+             JOIN enrollments e ON e.course_id = c.id
              WHERE e.user_id = $1 AND c.id = ANY($2)
                AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
                AND c.workflow_state <> 'deleted'",
@@ -535,8 +535,8 @@ pub async fn user_feed_context_names(
     } else {
         sqlx::query_as(
             "SELECT DISTINCT g.id, COALESCE(g.name, '')
-             FROM public.groups g
-             JOIN public.group_memberships gm ON gm.group_id = g.id
+             FROM groups g
+             JOIN group_memberships gm ON gm.group_id = g.id
              WHERE gm.user_id = $1 AND g.id = ANY($2)
                AND gm.workflow_state = 'accepted'
                AND g.workflow_state = 'available'",
@@ -565,8 +565,8 @@ pub async fn group_membership_by_uuid(
 ) -> Result<Option<FeedGroupMembership>, sqlx::Error> {
     sqlx::query_as(
         "SELECT gm.user_id, gm.group_id, g.name AS group_name, g.workflow_state AS group_workflow_state
-         FROM public.group_memberships gm
-         JOIN public.groups g ON g.id = gm.group_id
+         FROM group_memberships gm
+         JOIN groups g ON g.id = gm.group_id
          WHERE gm.uuid = $1 AND gm.workflow_state = 'accepted' LIMIT 1",
     )
     .bind(uuid)
@@ -581,7 +581,7 @@ pub struct FeedUserRow {
 }
 
 pub async fn user_by_feed_uuid(pool: &PgPool, uuid: &str) -> Result<Option<FeedUserRow>, sqlx::Error> {
-    sqlx::query_as("SELECT u.id, u.name FROM public.users u WHERE u.uuid = $1 LIMIT 1")
+    sqlx::query_as("SELECT u.id, u.name FROM users u WHERE u.uuid = $1 LIMIT 1")
         .bind(uuid)
         .fetch_optional(pool)
         .await
@@ -614,10 +614,10 @@ pub struct FeedTopicRow {
 /// that relation directly, so rows come in the outer scan's order.
 pub async fn student_topic_order(pool: &PgPool, visible_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT discussion_topics.id FROM public.discussion_topics WHERE discussion_topics.id IN (
-           (SELECT id FROM public.discussion_topics WHERE id = ANY($1) AND assignment_id IS NOT NULL)
+        "SELECT discussion_topics.id FROM discussion_topics WHERE discussion_topics.id IN (
+           (SELECT id FROM discussion_topics WHERE id = ANY($1) AND assignment_id IS NOT NULL)
            UNION ALL
-           (SELECT id FROM public.discussion_topics WHERE id = ANY($1) AND assignment_id IS NULL))"
+           (SELECT id FROM discussion_topics WHERE id = ANY($1) AND assignment_id IS NULL))"
     )
     .bind(visible_ids)
     .fetch_all(pool)
@@ -635,7 +635,7 @@ pub async fn context_feed_topics(
         "SELECT t.id, t.title, t.message, u.name AS author_name, (u.id IS NOT NULL) AS author_exists,
                 COALESCE(t.type = 'Announcement', false) AS is_announcement, t.is_section_specific,
                 t.assignment_id, t.require_initial_post, t.podcast_enabled, t.podcast_has_student_posts, t.unlock_at, t.lock_at, t.created_at, t.updated_at, t.position
-         FROM public.discussion_topics t LEFT JOIN public.users u ON u.id = t.user_id
+         FROM discussion_topics t LEFT JOIN users u ON u.id = t.user_id
          WHERE t.context_type = $1 AND t.context_id = $2 AND {ws}
          ORDER BY t.updated_at ASC, t.id ASC"
     ))
@@ -669,12 +669,12 @@ pub async fn context_feed_entries(
     if let Some(tid) = topic_id {
         sqlx::query_as(
             "SELECT de.id, de.discussion_topic_id, de.user_id,
-                    EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = de.user_id AND e.course_id = dt.context_id
+                    EXISTS (SELECT 1 FROM enrollments e WHERE e.user_id = de.user_id AND e.course_id = dt.context_id
                             AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')) AS course_admin, dt.title AS topic_title, de.parent_id, de.message,
                     u.name AS author_name, (u.id IS NOT NULL) AS author_exists, de.created_at, de.updated_at
-             FROM public.discussion_entries de
-             JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
-             LEFT JOIN public.users u ON u.id = de.user_id
+             FROM discussion_entries de
+             JOIN discussion_topics dt ON dt.id = de.discussion_topic_id
+             LEFT JOIN users u ON u.id = de.user_id
              WHERE dt.context_type = $1 AND dt.context_id = $2 AND de.discussion_topic_id = $3
                AND de.workflow_state = 'active'
              ORDER BY de.updated_at ASC, de.id ASC",
@@ -687,12 +687,12 @@ pub async fn context_feed_entries(
     } else {
         sqlx::query_as(
             "SELECT de.id, de.discussion_topic_id, de.user_id,
-                    EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = de.user_id AND e.course_id = dt.context_id
+                    EXISTS (SELECT 1 FROM enrollments e WHERE e.user_id = de.user_id AND e.course_id = dt.context_id
                             AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')) AS course_admin, dt.title AS topic_title, de.parent_id, de.message,
                     u.name AS author_name, (u.id IS NOT NULL) AS author_exists, de.created_at, de.updated_at
-             FROM public.discussion_entries de
-             JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
-             LEFT JOIN public.users u ON u.id = de.user_id
+             FROM discussion_entries de
+             JOIN discussion_topics dt ON dt.id = de.discussion_topic_id
+             LEFT JOIN users u ON u.id = de.user_id
              WHERE dt.context_type = $1 AND dt.context_id = $2
                AND de.workflow_state = 'active'
              ORDER BY de.updated_at ASC, de.id ASC",
@@ -716,7 +716,7 @@ pub struct FeedAssignment {
 
 pub async fn feed_assignments(pool: &PgPool, course_id: i64) -> Result<Vec<FeedAssignment>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, title, description, due_at, created_at, updated_at FROM public.assignments
+        "SELECT id, title, description, due_at, created_at, updated_at FROM assignments
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'published'
          ORDER BY created_at, id",
     ).bind(course_id).fetch_all(pool).await
@@ -725,8 +725,8 @@ pub async fn feed_assignments(pool: &PgPool, course_id: i64) -> Result<Vec<FeedA
 pub async fn user_feed_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT c.id, COALESCE(c.name, '')
-         FROM public.courses c
-         JOIN public.enrollments e ON e.course_id = c.id
+         FROM courses c
+         JOIN enrollments e ON e.course_id = c.id
          WHERE e.user_id = $1 AND e.workflow_state = 'active' AND c.workflow_state = 'available'
          ORDER BY c.id",
     )
@@ -737,8 +737,8 @@ pub async fn user_feed_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, 
 
 pub async fn feed_context_by_uuid(pool: &PgPool, course: bool, uuid: &str) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(if course {
-        "SELECT id, name FROM public.courses WHERE uuid = $1 ORDER BY id LIMIT 1"
+        "SELECT id, name FROM courses WHERE uuid = $1 ORDER BY id LIMIT 1"
     } else {
-        "SELECT id, name FROM public.accounts WHERE uuid = $1 ORDER BY id LIMIT 1"
+        "SELECT id, name FROM accounts WHERE uuid = $1 ORDER BY id LIMIT 1"
     }).bind(uuid).fetch_optional(pool).await
 }

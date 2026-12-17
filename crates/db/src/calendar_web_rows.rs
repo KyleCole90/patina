@@ -10,7 +10,7 @@ pub async fn calendar_event_extra_cols(
     id: i64,
 ) -> Result<(Option<i64>, Option<String>), sqlx::Error> {
     let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT cloned_item_id, migration_id FROM public.calendar_events WHERE id = $1",
+        "SELECT cloned_item_id, migration_id FROM calendar_events WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -44,13 +44,14 @@ pub async fn log_asset_access_participate(
     crate::asset_access::after_answer(async move {
         let pool = &pool;
         let context_type = context_type.as_str();
+        let asset_code = crate::asset_access::local_asset_code(&asset_code);
         let asset_code = asset_code.as_str();
         let asset_category = asset_category.as_str();
         let asset_group_code = asset_group_code.as_str();
         let membership_type = membership_type.as_deref();
         let display_name = display_name.as_deref();
         let existing: Option<(i64, Option<f64>, Option<f64>)> = sqlx::query_as(
-            "SELECT id, view_score, participate_score FROM public.asset_user_accesses
+            "SELECT id, view_score, participate_score FROM asset_user_accesses
              WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4
              ORDER BY id ASC LIMIT 1",
         )
@@ -62,7 +63,7 @@ pub async fn log_asset_access_participate(
         .await?;
 
         if let Some((id, view_score, part_score)) = existing {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query(
                 "UPDATE asset_user_accesses
                  SET view_score = $2, participate_score = $3, action_level = 'participate',
                      last_access = $4, updated_at = $4,
@@ -80,7 +81,7 @@ pub async fn log_asset_access_participate(
             .await?; scope.tx.commit().await?; __r };
             crate::asset_access::record(id, true);
         } else {
-            let id: i64 = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_scalar(
+            let id: i64 = { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __raw = sqlx::query_scalar(
                 "INSERT INTO asset_user_accesses (
                     asset_code, asset_group_code, user_id, context_id, context_type,
                     last_access, created_at, updated_at, asset_category, view_score,
@@ -136,13 +137,14 @@ pub async fn log_asset_access_view(
     crate::asset_access::after_answer(async move {
         let pool = &pool;
         let context_type = context_type.as_str();
+        let asset_code = crate::asset_access::local_asset_code(&asset_code);
         let asset_code = asset_code.as_str();
         let asset_category = asset_category.as_str();
         let asset_group_code = asset_group_code.as_str();
         let membership_type = membership_type.as_deref();
         let display_name = display_name.as_deref();
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.asset_user_accesses
+            "SELECT id FROM asset_user_accesses
              WHERE user_id = $1 AND asset_code = $2 AND context_id = $3 AND context_type = $4
              LIMIT 1",
         )
@@ -154,7 +156,7 @@ pub async fn log_asset_access_view(
         .await?;
 
         if let Some(id) = existing {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query(
                 "UPDATE asset_user_accesses
                  SET last_access = $2,
                      updated_at = $2,
@@ -170,7 +172,7 @@ pub async fn log_asset_access_view(
             .execute(&mut *scope.tx)
             .await?; scope.tx.commit().await?; __r };
         } else {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query(
                 "INSERT INTO asset_user_accesses (
                     asset_code, asset_group_code, user_id, context_id, context_type,
                     last_access, created_at, updated_at, asset_category, view_score,
@@ -209,7 +211,7 @@ pub async fn context_membership_type(
     match context_type {
         "Course" => {
             sqlx::query_scalar(
-                "SELECT type FROM public.enrollments
+                "SELECT type FROM enrollments
                  WHERE course_id = $1 AND user_id = $2
                    AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
                  ORDER BY id ASC LIMIT 1",
@@ -221,7 +223,7 @@ pub async fn context_membership_type(
         }
         "Group" => {
             let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.group_memberships
+                "SELECT EXISTS(SELECT 1 FROM group_memberships
                  WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted')",
             )
             .bind(context_id)
@@ -232,7 +234,7 @@ pub async fn context_membership_type(
         }
         "Account" => {
             let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.account_users
+                "SELECT EXISTS(SELECT 1 FROM account_users
                  WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active')",
             )
             .bind(context_id)
@@ -251,12 +253,12 @@ pub async fn context_membership_type(
 pub async fn has_reservation(pool: &PgPool, ag_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.calendar_events ce
-           JOIN public.calendar_events a ON a.id = ce.parent_calendar_event_id
+           SELECT 1 FROM calendar_events ce
+           JOIN calendar_events a ON a.id = ce.parent_calendar_event_id
            WHERE a.context_type = 'AppointmentGroup' AND a.context_id = $1
              AND a.workflow_state <> 'deleted' AND ce.workflow_state <> 'deleted'
              AND (ce.user_id = $2 OR (ce.context_type = 'Group' AND EXISTS (
-               SELECT 1 FROM public.group_memberships gm
+               SELECT 1 FROM group_memberships gm
                WHERE gm.group_id = ce.context_id AND gm.workflow_state <> 'deleted' AND gm.user_id = $2))))",
     )
     .bind(ag_id)

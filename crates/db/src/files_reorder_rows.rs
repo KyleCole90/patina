@@ -5,7 +5,7 @@ use sqlx::PgPool;
 
 /// `folder.active_sub_folders.exists?`
 pub async fn has_active_sub_folders(pool: &PgPool, folder_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.folders WHERE parent_folder_id = $1 AND workflow_state <> 'deleted')")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM folders WHERE parent_folder_id = $1 AND workflow_state <> 'deleted')")
         .bind(folder_id)
         .fetch_one(pool)
         .await
@@ -13,7 +13,7 @@ pub async fn has_active_sub_folders(pool: &PgPool, folder_id: i64) -> Result<boo
 
 /// `folder.file_attachments.first` exists.
 pub async fn has_file_attachments(pool: &PgPool, folder_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.attachments WHERE folder_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attachments WHERE folder_id = $1)")
         .bind(folder_id)
         .fetch_one(pool)
         .await

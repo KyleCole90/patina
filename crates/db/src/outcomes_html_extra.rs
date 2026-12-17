@@ -146,7 +146,7 @@ const CT_COLS: &str = "id, content_id, content_type, context_id, context_type, t
     link_settings::text AS link_settings, root_account_id, external_data::text AS external_data";
 
 pub async fn find_og_full(pool: &PgPool, id: i64) -> Result<Option<OgFullRow>, sqlx::Error> {
-    let sql = format!("SELECT {OG_COLS} FROM public.learning_outcome_groups WHERE id = $1");
+    let sql = format!("SELECT {OG_COLS} FROM learning_outcome_groups WHERE id = $1");
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
@@ -157,7 +157,7 @@ pub async fn find_active_og_in_context(
     id: i64,
 ) -> Result<Option<OgFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {OG_COLS} FROM public.learning_outcome_groups
+        "SELECT {OG_COLS} FROM learning_outcome_groups
          WHERE id = $1 AND context_type = $2 AND context_id = $3 AND workflow_state = 'active'"
     );
     sqlx::query_as(&sql)
@@ -175,7 +175,7 @@ pub async fn find_og_in_context_any_state(
     id: i64,
 ) -> Result<Option<OgFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {OG_COLS} FROM public.learning_outcome_groups
+        "SELECT {OG_COLS} FROM learning_outcome_groups
          WHERE id = $1 AND context_type = $2 AND context_id = $3 AND workflow_state <> 'deleted'"
     );
     sqlx::query_as(&sql)
@@ -212,7 +212,7 @@ pub async fn touch_context(
 }
 
 pub async fn find_lo_full(pool: &PgPool, id: i64) -> Result<Option<LoFullRow>, sqlx::Error> {
-    let sql = format!("SELECT {LO_COLS} FROM public.learning_outcomes WHERE id = $1");
+    let sql = format!("SELECT {LO_COLS} FROM learning_outcomes WHERE id = $1");
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
@@ -223,7 +223,7 @@ pub async fn find_created_lo_in_context(
     id: i64,
 ) -> Result<Option<LoFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {LO_COLS} FROM public.learning_outcomes
+        "SELECT {LO_COLS} FROM learning_outcomes
          WHERE id = $1 AND context_type = $2 AND context_id = $3 AND workflow_state <> 'deleted'"
     );
     sqlx::query_as(&sql)
@@ -246,8 +246,8 @@ pub async fn find_linked_lo_in_context(
          lo.vendor_guid, lo.low_grade, lo.high_grade, lo.display_name, lo.calculation_method, \
          lo.calculation_int, lo.vendor_guid_2, lo.migration_id_2, lo.outcome_import_id, \
          lo.root_account_ids, lo.copied_from_outcome_id, lo.archived_at \
-         FROM public.learning_outcomes lo \
-         INNER JOIN public.content_tags ct \
+         FROM learning_outcomes lo \
+         INNER JOIN content_tags ct \
            ON ct.content_id = lo.id AND ct.content_type = 'LearningOutcome' \
          WHERE lo.id = $1 AND lo.workflow_state <> 'deleted' \
            AND ct.context_type = $2 AND ct.context_id = $3 \
@@ -302,7 +302,7 @@ pub async fn find_outcome_link_in_context(
     link_id: i64,
 ) -> Result<Option<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, content_id FROM public.content_tags
+        "SELECT id, content_id FROM content_tags
          WHERE id = $1 AND context_type = $2 AND context_id = $3
            AND content_type = 'LearningOutcome'
            AND tag_type = 'learning_outcome_association'
@@ -321,7 +321,7 @@ pub async fn find_child_outcome_link(
     outcome_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.content_tags
+        "SELECT id FROM content_tags
          WHERE associated_asset_type = 'LearningOutcomeGroup' AND associated_asset_id = $1
            AND content_type = 'LearningOutcome' AND content_id = $2
            AND tag_type = 'learning_outcome_association'
@@ -337,12 +337,12 @@ pub async fn find_child_outcome_link(
 pub async fn account_all_course_ids(pool: &PgPool, account_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE tree AS (
-             SELECT id FROM public.accounts WHERE id = $1
+             SELECT id FROM accounts WHERE id = $1
              UNION ALL
-             SELECT a.id FROM public.accounts a INNER JOIN tree t ON a.parent_account_id = t.id
+             SELECT a.id FROM accounts a INNER JOIN tree t ON a.parent_account_id = t.id
              WHERE a.workflow_state <> 'deleted'
          )
-         SELECT c.id FROM public.courses c WHERE c.account_id IN (SELECT id FROM tree)
+         SELECT c.id FROM courses c WHERE c.account_id IN (SELECT id FROM tree)
            AND c.workflow_state <> 'deleted'",
     )
     .bind(account_id)
@@ -358,7 +358,7 @@ pub async fn count_outcome_results_for_codes(
     match codes {
         None => {
             sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.learning_outcome_results
+                "SELECT COUNT(*) FROM learning_outcome_results
                  WHERE learning_outcome_id = $1 AND workflow_state = 'active'",
             )
             .bind(outcome_id)
@@ -367,7 +367,7 @@ pub async fn count_outcome_results_for_codes(
         }
         Some(list) => {
             sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.learning_outcome_results
+                "SELECT COUNT(*) FROM learning_outcome_results
                  WHERE learning_outcome_id = $1 AND workflow_state = 'active'
                    AND context_code = ANY($2)",
             )
@@ -395,7 +395,7 @@ pub async fn list_outcome_results_for_codes(
     match codes {
         None => {
             let sql = format!(
-                "SELECT {LOR_COLS} FROM public.learning_outcome_results
+                "SELECT {LOR_COLS} FROM learning_outcome_results
                  WHERE learning_outcome_id = $1 AND workflow_state = 'active'
                  ORDER BY {order} LIMIT $2 OFFSET $3"
             );
@@ -408,7 +408,7 @@ pub async fn list_outcome_results_for_codes(
         }
         Some(list) => {
             let sql = format!(
-                "SELECT {LOR_COLS} FROM public.learning_outcome_results
+                "SELECT {LOR_COLS} FROM learning_outcome_results
                  WHERE learning_outcome_id = $1 AND workflow_state = 'active'
                    AND context_code = ANY($2)
                  ORDER BY {order} LIMIT $3 OFFSET $4"
@@ -430,7 +430,7 @@ pub async fn find_active_lor_for_outcome(
     lor_id: i64,
 ) -> Result<Option<LorFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {LOR_COLS} FROM public.learning_outcome_results
+        "SELECT {LOR_COLS} FROM learning_outcome_results
          WHERE id = $1 AND learning_outcome_id = $2 AND workflow_state = 'active'"
     );
     sqlx::query_as(&sql)
@@ -444,7 +444,7 @@ pub async fn submission_assignment_and_user(
     pool: &PgPool,
     submission_id: i64,
 ) -> Result<Option<(i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT assignment_id, user_id FROM public.submissions WHERE id = $1")
+    sqlx::query_as("SELECT assignment_id, user_id FROM submissions WHERE id = $1")
         .bind(submission_id)
         .fetch_optional(pool)
         .await
@@ -454,7 +454,7 @@ pub async fn rubric_assessment_artifact(
     pool: &PgPool,
     ra_id: i64,
 ) -> Result<Option<(String, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT artifact_type, artifact_id FROM public.rubric_assessments WHERE id = $1")
+    sqlx::query_as("SELECT artifact_type, artifact_id FROM rubric_assessments WHERE id = $1")
         .bind(ra_id)
         .fetch_optional(pool)
         .await
@@ -463,10 +463,10 @@ pub async fn rubric_assessment_artifact(
 pub async fn account_ancestor_ids(pool: &PgPool, account_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE chain AS (
-             SELECT id, parent_account_id, 0 AS depth FROM public.accounts WHERE id = $1
+             SELECT id, parent_account_id, 0 AS depth FROM accounts WHERE id = $1
              UNION ALL
              SELECT a.id, a.parent_account_id, c.depth + 1
-             FROM public.accounts a INNER JOIN chain c ON a.id = c.parent_account_id
+             FROM accounts a INNER JOIN chain c ON a.id = c.parent_account_id
              WHERE c.depth < 32
          )
          SELECT id FROM chain ORDER BY depth ASC",
@@ -481,7 +481,7 @@ pub async fn list_outcomes_for_context_codes(
     codes: &[String],
 ) -> Result<Vec<LoFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {LO_COLS} FROM public.learning_outcomes
+        "SELECT {LO_COLS} FROM learning_outcomes
          WHERE context_code = ANY($1) AND workflow_state <> 'deleted'
          ORDER BY id ASC"
     );
@@ -494,12 +494,12 @@ pub async fn list_associated_outcomes_for_course(
     course_id: i64,
 ) -> Result<Vec<LoFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT DISTINCT {LO_COLS} FROM public.learning_outcomes
+        "SELECT DISTINCT {LO_COLS} FROM learning_outcomes
          WHERE workflow_state <> 'deleted'
            AND (
              (context_type = 'Course' AND context_id = $1)
              OR id IN (
-               SELECT content_id FROM public.content_tags
+               SELECT content_id FROM content_tags
                WHERE context_type = 'Course' AND context_id = $1
                  AND content_type = 'LearningOutcome'
                  AND tag_type = 'learning_outcome_association'
@@ -517,7 +517,7 @@ pub async fn find_outcome_in_context_codes(
     outcome_id: i64,
 ) -> Result<Option<LoFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {LO_COLS} FROM public.learning_outcomes
+        "SELECT {LO_COLS} FROM learning_outcomes
          WHERE id = $1 AND context_code = ANY($2) AND workflow_state <> 'deleted'"
     );
     sqlx::query_as(&sql)
@@ -533,7 +533,7 @@ pub async fn linked_outcome_ids_for_context(
     context_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT content_id FROM public.content_tags
+        "SELECT DISTINCT content_id FROM content_tags
          WHERE context_type = $1 AND context_id = $2
            AND content_type = 'LearningOutcome'
            AND tag_type = 'learning_outcome_association'
@@ -552,13 +552,13 @@ pub async fn context_short_name(
 ) -> Result<Option<String>, sqlx::Error> {
     match context_type {
         "Course" => {
-            sqlx::query_scalar("SELECT COALESCE(NULLIF(course_code, ''), name) FROM public.courses WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(NULLIF(course_code, ''), name) FROM courses WHERE id = $1")
                 .bind(context_id)
                 .fetch_optional(pool)
                 .await
         }
         "Account" => {
-            sqlx::query_scalar("SELECT name FROM public.accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT name FROM accounts WHERE id = $1")
                 .bind(context_id)
                 .fetch_optional(pool)
                 .await
@@ -612,7 +612,7 @@ pub async fn alignment_asset(
         "eportfolio" => ("Eportfolio", "eportfolios", "name", false, true),
         _ => return Ok(None),
     };
-    let mut sql = format!("SELECT COALESCE({title}, 'No title')::text FROM public.{table} WHERE id = $1");
+    let mut sql = format!("SELECT COALESCE({title}, 'No title')::text FROM {table} WHERE id = $1");
     if scoped {
         sql.push_str(" AND context_type = $2 AND context_id = $3");
     }
@@ -721,7 +721,7 @@ pub async fn find_outcome_alignment_by_id(
     alignment_id: i64,
 ) -> Result<Option<CtFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {CT_COLS} FROM public.content_tags
+        "SELECT {CT_COLS} FROM content_tags
          WHERE id = $1 AND learning_outcome_id = $2 AND tag_type = 'learning_outcome'"
     );
     sqlx::query_as(&sql)
@@ -766,8 +766,8 @@ pub async fn find_course_student_by_uuid(
     student_uuid: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT u.id FROM public.users u
-         INNER JOIN public.enrollments e ON e.user_id = u.id
+        "SELECT u.id FROM users u
+         INNER JOIN enrollments e ON e.user_id = u.id
          WHERE e.course_id = $1 AND u.uuid = $2
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
@@ -785,21 +785,21 @@ pub async fn find_account_user_for_outcome_results(
     user_id: i64,
 ) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT u.id, u.name FROM public.users u
+        "SELECT u.id, u.name FROM users u
          WHERE u.id = $2 AND u.workflow_state <> 'deleted'
            AND (
              EXISTS(
-               SELECT 1 FROM public.enrollments e
-               INNER JOIN public.courses c ON c.id = e.course_id
+               SELECT 1 FROM enrollments e
+               INNER JOIN courses c ON c.id = e.course_id
                WHERE e.user_id = u.id AND (c.account_id = $1 OR c.root_account_id = $1)
                  AND e.workflow_state <> 'deleted'
              )
              OR EXISTS(
-               SELECT 1 FROM public.pseudonyms p
+               SELECT 1 FROM pseudonyms p
                WHERE p.user_id = u.id AND p.account_id = $1 AND p.workflow_state <> 'deleted'
              )
              OR EXISTS(
-               SELECT 1 FROM public.account_users au
+               SELECT 1 FROM account_users au
                WHERE au.user_id = u.id AND au.account_id = $1 AND au.workflow_state <> 'deleted'
              )
            )
@@ -819,8 +819,8 @@ pub async fn first_question_in_aligned_bank(
     bank_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT qq.id FROM public.quiz_questions qq
-         JOIN public.assessment_questions aq ON aq.id = qq.assessment_question_id
+        "SELECT qq.id FROM quiz_questions qq
+         JOIN assessment_questions aq ON aq.id = qq.assessment_question_id
          WHERE qq.quiz_id = $1 AND aq.assessment_question_bank_id = $2
          ORDER BY qq.position, qq.id LIMIT 1",
     )

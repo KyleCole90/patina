@@ -7,6 +7,31 @@ use sqlx::{FromRow, PgPool};
 
 use crate::serializer_assignment_rows::{AssignmentGroup, AssignmentOverride};
 
+fn returned_group(
+    scope: &crate::shards::WriteScope,
+    mut g: AssignmentGroup,
+) -> Result<AssignmentGroup, sqlx::Error> {
+    g.id = scope.returned(g.id)?;
+    g.context_id = scope.returned(g.context_id)?;
+    Ok(g)
+}
+
+fn returned_override(
+    scope: &crate::shards::WriteScope,
+    mut ov: AssignmentOverride,
+) -> Result<AssignmentOverride, sqlx::Error> {
+    ov.id = scope.returned(ov.id)?;
+    ov.assignment_id = scope.returned_opt(ov.assignment_id)?;
+    ov.quiz_id = scope.returned_opt(ov.quiz_id)?;
+    ov.context_module_id = scope.returned_opt(ov.context_module_id)?;
+    ov.discussion_topic_id = scope.returned_opt(ov.discussion_topic_id)?;
+    ov.wiki_page_id = scope.returned_opt(ov.wiki_page_id)?;
+    ov.attachment_id = scope.returned_opt(ov.attachment_id)?;
+    ov.parent_override_id = scope.returned_opt(ov.parent_override_id)?;
+    ov.set_id = scope.returned_opt(ov.set_id)?;
+    Ok(ov)
+}
+
 /// Extra course columns (`time_zone`, `enrollment_term_id`) not on `serializer_rows::Course`.
 #[derive(Debug, Clone, FromRow)]
 pub struct CourseWriteMeta {
@@ -213,8 +238,9 @@ pub async fn create_assignment_group(
     pool: &PgPool,
     input: &NewAssignmentGroup<'_>,
 ) -> Result<AssignmentGroup, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let context_code = format!("course_{}", input.course_id);
+    let mut scope = crate::shards::WriteScope::for_parent(pool, input.course_id).await?;
+    let local_course = scope.stored(input.course_id)?;
+    let context_code = format!("course_{local_course}");
     let group: AssignmentGroup = sqlx::query_as(
         "INSERT INTO assignment_groups ( \
            name, default_assignment_name, position, group_weight, rules, \
@@ -231,20 +257,21 @@ pub async fn create_assignment_group(
     .bind(input.rules)
     .bind(input.sis_source_id)
     .bind(input.integration_data)
-    .bind(input.course_id)
+    .bind(local_course)
     .bind(&context_code)
-    .bind(input.root_account_id)
+    .bind(scope.stored_opt(input.root_account_id)?)
     .bind(input.now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(input.now)
-        .bind(input.course_id)
-        .execute(&mut *tx)
+        .bind(local_course)
+        .execute(&mut *scope.tx)
         .await?;
 
-    tx.commit().await?;
+    let group = returned_group(&scope, group)?;
+    scope.tx.commit().await?;
     Ok(group)
 }
 
@@ -266,7 +293,7 @@ pub async fn update_assignment_group(
     pool: &PgPool,
     input: &UpdateAssignmentGroup<'_>,
 ) -> Result<AssignmentGroup, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, input.course_id).await?;
     let group: AssignmentGroup = sqlx::query_as(
         "UPDATE assignment_groups SET \
            name = $1, default_assignment_name = $2, position = $3, group_weight = $4, \
@@ -283,17 +310,18 @@ pub async fn update_assignment_group(
     .bind(input.sis_source_id)
     .bind(input.integration_data)
     .bind(input.now)
-    .bind(input.id)
-    .fetch_one(&mut *tx)
+    .bind(scope.stored(input.id)?)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(input.now)
-        .bind(input.course_id)
-        .execute(&mut *tx)
+        .bind(scope.stored(input.course_id)?)
+        .execute(&mut *scope.tx)
         .await?;
 
-    tx.commit().await?;
+    let group = returned_group(&scope, group)?;
+    scope.tx.commit().await?;
     Ok(group)
 }
 
@@ -306,16 +334,19 @@ pub async fn move_group_assignments(
     target_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let local_course = scope.stored(course_id)?;
+    let local_from = scope.stored(from_group_id)?;
+    let local_target = scope.stored(target_id)?;
     let mut order: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM assignments \
          WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
            AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
          ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
     )
-    .bind(course_id)
-    .bind(target_id)
-    .fetch_all(&mut *tx)
+    .bind(local_course)
+    .bind(local_target)
+    .fetch_all(&mut *scope.tx)
     .await?;
 
     let moved: Vec<i64> = sqlx::query_scalar(
@@ -324,9 +355,9 @@ pub async fn move_group_assignments(
            AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
          ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
     )
-    .bind(course_id)
-    .bind(from_group_id)
-    .fetch_all(&mut *tx)
+    .bind(local_course)
+    .bind(local_from)
+    .fetch_all(&mut *scope.tx)
     .await?;
 
     if !moved.is_empty() {
@@ -334,10 +365,10 @@ pub async fn move_group_assignments(
             "UPDATE assignments SET assignment_group_id = $1, updated_at = $2 \
              WHERE id = ANY($3)",
         )
-        .bind(target_id)
+        .bind(local_target)
         .bind(now)
         .bind(&moved)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
         order.extend(moved);
     }
@@ -346,16 +377,16 @@ pub async fn move_group_assignments(
         sqlx::query("UPDATE assignments SET position = $1 WHERE id = $2")
             .bind((idx + 1) as i32)
             .bind(*aid)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
     sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(target_id)
-        .execute(&mut *tx)
+        .bind(local_target)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -425,11 +456,15 @@ pub async fn reorder_assignment_groups(
     order: &[i64],
     _now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let local_course = scope.stored(course_id)?;
     let mut done_ids: Vec<i64> = Vec::new();
     for &id in order {
-        if id > 0 && !done_ids.contains(&id) {
-            done_ids.push(id);
+        if id > 0 {
+            let lid = scope.stored(id)?;
+            if !done_ids.contains(&lid) {
+                done_ids.push(lid);
+            }
         }
     }
     if !done_ids.is_empty() {
@@ -438,8 +473,8 @@ pub async fn reorder_assignment_groups(
              WHERE context_id = $1 AND context_type = 'Course' AND workflow_state = 'available' \
              ORDER BY position NULLS LAST, id",
         )
-        .bind(course_id)
-        .fetch_all(&mut *tx)
+        .bind(local_course)
+        .fetch_all(&mut *scope.tx)
         .await?;
 
         let moving_positions: Vec<Option<i32>> = rows
@@ -469,7 +504,7 @@ pub async fn reorder_assignment_groups(
                 sqlx::query("UPDATE assignment_groups SET position = $1 WHERE id = $2")
                     .bind(new_pos)
                     .bind(*id)
-                    .execute(&mut *tx)
+                    .execute(&mut *scope.tx)
                     .await?;
             }
         }
@@ -479,10 +514,11 @@ pub async fn reorder_assignment_groups(
          WHERE context_id = $1 AND context_type = 'Course' \
          ORDER BY position",
     )
-    .bind(course_id)
-    .fetch_all(&mut *tx)
+    .bind(local_course)
+    .fetch_all(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    let ids = scope.returned_slice(ids)?;
+    scope.tx.commit().await?;
     Ok(ids)
 }
 
@@ -630,29 +666,29 @@ pub async fn assignment_in_any_context_module(
 /// one) without an active override, or no module at all.
 pub async fn assignment_visible_to_everyone(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "WITH a AS (SELECT id, only_visible_to_overrides FROM public.assignments WHERE id = $1), \
+        "WITH a AS (SELECT id, only_visible_to_overrides FROM assignments WHERE id = $1), \
          owner AS ( \
            SELECT ctype, cid FROM ( \
-             (SELECT 1 AS pri, 'Quizzes::Quiz'::text AS ctype, q.id AS cid FROM public.quizzes q WHERE q.assignment_id = $1 ORDER BY q.id LIMIT 1) \
-             UNION ALL (SELECT 2, 'DiscussionTopic', t.id FROM public.discussion_topics t \
+             (SELECT 1 AS pri, 'Quizzes::Quiz'::text AS ctype, q.id AS cid FROM quizzes q WHERE q.assignment_id = $1 ORDER BY q.id LIMIT 1) \
+             UNION ALL (SELECT 2, 'DiscussionTopic', t.id FROM discussion_topics t \
                WHERE t.assignment_id = $1 AND t.root_topic_id IS NULL ORDER BY t.created_at, t.id LIMIT 1) \
-             UNION ALL (SELECT 3, 'WikiPage', w.id FROM public.wiki_pages w WHERE w.assignment_id = $1 ORDER BY w.id LIMIT 1) \
+             UNION ALL (SELECT 3, 'WikiPage', w.id FROM wiki_pages w WHERE w.assignment_id = $1 ORDER BY w.id LIMIT 1) \
              UNION ALL SELECT 4, 'Assignment', $1::bigint \
            ) o ORDER BY pri LIMIT 1 \
          ), \
          mods AS ( \
-           SELECT DISTINCT cm.id FROM public.content_tags ct \
-           JOIN public.context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted' \
+           SELECT DISTINCT cm.id FROM content_tags ct \
+           JOIN context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted' \
            CROSS JOIN owner \
            WHERE ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
              AND ct.content_type = owner.ctype AND ct.content_id = owner.cid \
          ) \
-         SELECT EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+         SELECT EXISTS (SELECT 1 FROM assignment_overrides ao \
                         WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active' AND ao.set_type = 'Course') \
            OR (NOT (SELECT only_visible_to_overrides FROM a) \
                AND (NOT EXISTS (SELECT 1 FROM mods) \
                     OR EXISTS (SELECT 1 FROM mods WHERE NOT EXISTS ( \
-                      SELECT 1 FROM public.assignment_overrides ao \
+                      SELECT 1 FROM assignment_overrides ao \
                       WHERE ao.context_module_id = mods.id AND ao.workflow_state = 'active'))))",
     )
     .bind(assignment_id)
@@ -680,7 +716,7 @@ pub async fn assignment_has_graded_submissions(
 /// `submissions.graded` (`submissions` is the active ones), in `find_each`'s id order.
 pub async fn assignment_graded_submission_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.submissions \
+        "SELECT id FROM submissions \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
            AND ((score IS NOT NULL AND workflow_state = 'graded') OR excused = true) \
          ORDER BY id",
@@ -914,9 +950,50 @@ pub async fn create_assignment<G: Into<Option<i64>> + Copy, P: Into<Option<i32>>
     pool: &PgPool,
     input: &NewAssignmentRow<'_, G, P>,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let id = create_assignment_in(&mut tx, input).await?;
-    tx.commit().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, input.course_id).await?;
+    let local_input = NewAssignmentRow {
+        course_id: scope.stored(input.course_id)?,
+        root_account_id: scope.stored_opt(input.root_account_id)?,
+        assignment_group_id: scope.stored_opt(Into::<Option<i64>>::into(input.assignment_group_id))?,
+        title: input.title,
+        description: input.description,
+        position: Into::<Option<i32>>::into(input.position),
+        points_possible: input.points_possible,
+        grading_type: input.grading_type,
+        grading_standard_id: scope.stored_opt(input.grading_standard_id)?,
+        submission_types: input.submission_types,
+        workflow_state: input.workflow_state,
+        due_at: input.due_at,
+        unlock_at: input.unlock_at,
+        lock_at: input.lock_at,
+        all_day: input.all_day,
+        all_day_date: input.all_day_date,
+        only_visible_to_overrides: input.only_visible_to_overrides,
+        omit_from_final_grade: input.omit_from_final_grade,
+        hide_in_gradebook: input.hide_in_gradebook,
+        post_to_sis: input.post_to_sis,
+        peer_reviews: input.peer_reviews,
+        automatic_peer_reviews: input.automatic_peer_reviews,
+        peer_review_count: input.peer_review_count,
+        peer_reviews_due_at: input.peer_reviews_due_at,
+        intra_group_peer_reviews: input.intra_group_peer_reviews,
+        anonymous_peer_reviews: input.anonymous_peer_reviews,
+        group_category_id: scope.stored_opt(input.group_category_id)?,
+        grade_group_students_individually: input.grade_group_students_individually,
+        allowed_attempts: input.allowed_attempts,
+        allowed_extensions: input.allowed_extensions,
+        important_dates: input.important_dates,
+        sis_source_id: input.sis_source_id,
+        integration_id: input.integration_id,
+        integration_data: input.integration_data,
+        lti_context_id: input.lti_context_id,
+        time_zone_edited: input.time_zone_edited,
+        muted: input.muted,
+        now: input.now,
+    };
+    let raw_id = create_assignment_in(&mut scope.tx, &local_input).await?;
+    let id = scope.returned(raw_id)?;
+    scope.tx.commit().await?;
     Ok(id)
 }
 
@@ -1046,7 +1123,9 @@ pub async fn update_assignment(
     pool: &PgPool,
     input: &UpdateAssignmentRow<'_>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, input.id).await?;
+    let local_group_id = scope.stored_opt(input.assignment_group_id)?;
+    let local_old_group_id = scope.stored_opt(input.old_assignment_group_id)?;
     sqlx::query(
         "UPDATE assignments SET \
            assignment_group_id = $1, title = $2, description = $3, position = $4, \
@@ -1074,13 +1153,13 @@ pub async fn update_assignment(
              THEN $34 ELSE updated_at END \
          WHERE id = $35",
     )
-    .bind(input.assignment_group_id)
+    .bind(local_group_id)
     .bind(input.title)
     .bind(input.description)
     .bind(input.position)
     .bind(input.points_possible)
     .bind(input.grading_type)
-    .bind(input.grading_standard_id)
+    .bind(scope.stored_opt(input.grading_standard_id)?)
     .bind(input.submission_types)
     .bind(input.workflow_state)
     .bind(input.due_at)
@@ -1098,7 +1177,7 @@ pub async fn update_assignment(
     .bind(input.peer_reviews_due_at)
     .bind(input.intra_group_peer_reviews)
     .bind(input.anonymous_peer_reviews)
-    .bind(input.group_category_id)
+    .bind(scope.stored_opt(input.group_category_id)?)
     .bind(input.grade_group_students_individually)
     .bind(input.allowed_attempts)
     .bind(input.allowed_extensions)
@@ -1108,29 +1187,29 @@ pub async fn update_assignment(
     .bind(input.integration_data)
     .bind(input.time_zone_edited)
     .bind(input.now)
-    .bind(input.id)
-    .bind(input.annotatable_attachment_id)
-    .execute(&mut *tx)
+    .bind(scope.stored(input.id)?)
+    .bind(scope.stored_opt(input.annotatable_attachment_id)?)
+    .execute(&mut *scope.tx)
     .await?;
 
-    if let Some(old_gid) = input.old_assignment_group_id {
-        if input.assignment_group_id != Some(old_gid) {
+    if let Some(old_gid) = local_old_group_id {
+        if local_group_id != Some(old_gid) {
             sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
                 .bind(input.now)
                 .bind(old_gid)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
         }
     }
-    if let Some(new_gid) = input.assignment_group_id {
+    if let Some(new_gid) = local_group_id {
         sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
             .bind(input.now)
             .bind(new_gid)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1141,14 +1220,15 @@ pub async fn soft_delete_assignment(
     assignment_group_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    let local_asg = scope.stored(assignment_id)?;
     sqlx::query(
         "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $1 \
          WHERE assignment_id = $2 AND workflow_state = 'active'",
     )
     .bind(now)
-    .bind(assignment_id)
-    .execute(&mut *tx)
+    .bind(local_asg)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query(
@@ -1156,26 +1236,26 @@ pub async fn soft_delete_assignment(
          WHERE assignment_id = $2 AND workflow_state = 'active'",
     )
     .bind(now)
-    .bind(assignment_id)
-    .execute(&mut *tx)
+    .bind(local_asg)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query(
         "UPDATE assignments SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2",
     )
     .bind(now)
-    .bind(assignment_id)
-    .execute(&mut *tx)
+    .bind(local_asg)
+    .execute(&mut *scope.tx)
     .await?;
 
-    if let Some(gid) = assignment_group_id {
+    if let Some(gid) = scope.stored_opt(assignment_group_id)? {
         sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
             .bind(now)
             .bind(gid)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1234,16 +1314,19 @@ pub async fn update_submissions_extra_attempts(
     updates: &[(i64, Option<i32>)],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut scope = crate::shards::WriteScope::for_parent(pool, updates[0].0).await?;
     for &(sub_id, extra) in updates {
         sqlx::query("UPDATE submissions SET extra_attempts = $1, updated_at = $2 WHERE id = $3")
             .bind(extra)
             .bind(now)
-            .bind(sub_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(sub_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1567,7 +1650,10 @@ pub async fn create_assignment_override(
     pool: &PgPool,
     input: &OverrideWrite<'_>,
 ) -> Result<AssignmentOverride, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, input.assignment_id).await?;
+    let local_asg = scope.stored(input.assignment_id)?;
+    let local_quiz = scope.stored_opt(input.quiz_id)?;
+    let local_root = scope.stored_opt(input.root_account_id)?;
     let ov: AssignmentOverride = sqlx::query_as(
         "INSERT INTO assignment_overrides ( \
            assignment_id, assignment_version, quiz_id, quiz_version, root_account_id, \
@@ -1586,13 +1672,13 @@ pub async fn create_assignment_override(
            workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
            unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item",
     )
-    .bind(input.assignment_id)
+    .bind(local_asg)
     .bind(input.assignment_version)
-    .bind(input.quiz_id)
+    .bind(local_quiz)
     .bind(input.quiz_version)
-    .bind(input.root_account_id)
+    .bind(local_root)
     .bind(input.set_type)
-    .bind(input.set_id)
+    .bind(scope.stored_opt(input.set_id)?)
     .bind(input.title)
     .bind(input.due_at_overridden)
     .bind(input.due_at)
@@ -1604,7 +1690,7 @@ pub async fn create_assignment_override(
     .bind(input.lock_at)
     .bind(input.unassign_item)
     .bind(input.now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if let Some(sids) = input.student_ids {
@@ -1615,24 +1701,25 @@ pub async fn create_assignment_override(
                    workflow_state, root_account_id, created_at, updated_at \
                  ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)",
             )
-            .bind(input.assignment_id)
+            .bind(local_asg)
             .bind(ov.id)
-            .bind(uid)
-            .bind(input.quiz_id)
-            .bind(input.root_account_id)
+            .bind(scope.stored(uid)?)
+            .bind(local_quiz)
+            .bind(local_root)
             .bind(input.now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
 
     sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
         .bind(input.now)
-        .bind(input.assignment_id)
-        .execute(&mut *tx)
+        .bind(local_asg)
+        .execute(&mut *scope.tx)
         .await?;
 
-    tx.commit().await?;
+    let ov = returned_override(&scope, ov)?;
+    scope.tx.commit().await?;
     Ok(ov)
 }
 
@@ -1642,7 +1729,11 @@ pub async fn update_assignment_override(
     override_id: i64,
     input: &OverrideWrite<'_>,
 ) -> Result<AssignmentOverride, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_id).await?;
+    let local_ov = scope.stored(override_id)?;
+    let local_asg = scope.stored(input.assignment_id)?;
+    let local_quiz = scope.stored_opt(input.quiz_id)?;
+    let local_root = scope.stored_opt(input.root_account_id)?;
     let ov: AssignmentOverride = sqlx::query_as(
         "UPDATE assignment_overrides SET \
            title = $1, due_at_overridden = $2, due_at = $3, all_day = $4, all_day_date = $5, \
@@ -1665,35 +1756,36 @@ pub async fn update_assignment_override(
     .bind(input.lock_at)
     .bind(input.unassign_item)
     .bind(input.now)
-    .bind(override_id)
-    .fetch_one(&mut *tx)
+    .bind(local_ov)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if let Some(sids) = input.student_ids {
+        let local_sids = scope.stored_slice(sids)?;
         let existing: Vec<i64> = sqlx::query_scalar(
             "SELECT user_id FROM assignment_override_students \
              WHERE assignment_override_id = $1 AND workflow_state = 'active'",
         )
-        .bind(override_id)
-        .fetch_all(&mut *tx)
+        .bind(local_ov)
+        .fetch_all(&mut *scope.tx)
         .await?;
 
         let to_delete: Vec<i64> = existing
             .iter()
             .copied()
-            .filter(|uid| !sids.contains(uid))
+            .filter(|uid| !local_sids.contains(uid))
             .collect();
         if !to_delete.is_empty() {
             sqlx::query(
                 "DELETE FROM assignment_override_students \
                  WHERE assignment_override_id = $1 AND user_id = ANY($2)",
             )
-            .bind(override_id)
+            .bind(local_ov)
             .bind(&to_delete)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
-        for &uid in sids {
+        for &uid in &local_sids {
             if !existing.contains(&uid) {
                 sqlx::query(
                     "INSERT INTO assignment_override_students ( \
@@ -1701,13 +1793,13 @@ pub async fn update_assignment_override(
                        workflow_state, root_account_id, created_at, updated_at \
                      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)",
                 )
-                .bind(input.assignment_id)
-                .bind(override_id)
+                .bind(local_asg)
+                .bind(local_ov)
                 .bind(uid)
-                .bind(input.quiz_id)
-                .bind(input.root_account_id)
+                .bind(local_quiz)
+                .bind(local_root)
                 .bind(input.now)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
             }
         }
@@ -1715,11 +1807,12 @@ pub async fn update_assignment_override(
 
     sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
         .bind(input.now)
-        .bind(input.assignment_id)
-        .execute(&mut *tx)
+        .bind(local_asg)
+        .execute(&mut *scope.tx)
         .await?;
 
-    tx.commit().await?;
+    let ov = returned_override(&scope, ov)?;
+    scope.tx.commit().await?;
     Ok(ov)
 }
 
@@ -1730,31 +1823,33 @@ pub async fn destroy_assignment_override(
     assignment_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_id).await?;
+    let local_ov = scope.stored(override_id)?;
+    let local_asg = scope.stored(assignment_id)?;
     sqlx::query(
         "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $1 \
          WHERE assignment_override_id = $2 AND workflow_state = 'active'",
     )
     .bind(now)
-    .bind(override_id)
-    .execute(&mut *tx)
+    .bind(local_ov)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query(
         "UPDATE assignment_overrides SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2",
     )
     .bind(now)
-    .bind(override_id)
-    .execute(&mut *tx)
+    .bind(local_ov)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(assignment_id)
-        .execute(&mut *tx)
+        .bind(local_asg)
+        .execute(&mut *scope.tx)
         .await?;
 
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1866,7 +1961,14 @@ pub async fn create_object_override(
 ) -> Result<AssignmentOverride, sqlx::Error> {
     let (asg_id, asg_ver, quiz_id, quiz_ver, wp_id, dt_id) = input.target.fk_cols();
     let att_id = input.target.attachment_id();
-    let mut tx = pool.begin().await?;
+    let parent = asg_id
+        .or(quiz_id)
+        .or(wp_id)
+        .or(dt_id)
+        .or(att_id)
+        .or(input.root_account_id)
+        .unwrap_or(0);
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent).await?;
     let ov: AssignmentOverride = sqlx::query_as(
         "INSERT INTO assignment_overrides ( \
            assignment_id, assignment_version, quiz_id, quiz_version, \
@@ -1887,16 +1989,16 @@ pub async fn create_object_override(
            workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
            unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item",
     )
-    .bind(asg_id)
+    .bind(scope.stored_opt(asg_id)?)
     .bind(asg_ver)
-    .bind(quiz_id)
+    .bind(scope.stored_opt(quiz_id)?)
     .bind(quiz_ver)
-    .bind(wp_id)
-    .bind(dt_id)
-    .bind(att_id)
-    .bind(input.root_account_id)
+    .bind(scope.stored_opt(wp_id)?)
+    .bind(scope.stored_opt(dt_id)?)
+    .bind(scope.stored_opt(att_id)?)
+    .bind(scope.stored_opt(input.root_account_id)?)
     .bind(input.set_type)
-    .bind(input.set_id)
+    .bind(scope.stored_opt(input.set_id)?)
     .bind(input.title)
     .bind(input.due_at_overridden)
     .bind(input.due_at)
@@ -1908,7 +2010,7 @@ pub async fn create_object_override(
     .bind(input.lock_at)
     .bind(input.unassign_item)
     .bind(input.now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if let Some(sids) = input.student_ids {
@@ -1920,21 +2022,22 @@ pub async fn create_object_override(
                    workflow_state, root_account_id, created_at, updated_at \
                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, $9)",
             )
-            .bind(asg_id)
+            .bind(scope.stored_opt(asg_id)?)
             .bind(ov.id)
-            .bind(uid)
-            .bind(quiz_id)
-            .bind(wp_id)
-            .bind(dt_id)
-            .bind(att_id)
-            .bind(input.root_account_id)
+            .bind(scope.stored(uid)?)
+            .bind(scope.stored_opt(quiz_id)?)
+            .bind(scope.stored_opt(wp_id)?)
+            .bind(scope.stored_opt(dt_id)?)
+            .bind(scope.stored_opt(att_id)?)
+            .bind(scope.stored_opt(input.root_account_id)?)
             .bind(input.now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
 
-    tx.commit().await?;
+    let ov = returned_override(&scope, ov)?;
+    scope.tx.commit().await?;
     Ok(ov)
 }
 
@@ -1946,7 +2049,8 @@ pub async fn update_object_override(
 ) -> Result<AssignmentOverride, sqlx::Error> {
     let (asg_id, _, quiz_id, _, wp_id, dt_id) = input.target.fk_cols();
     let att_id = input.target.attachment_id();
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_id).await?;
+    let stored_ov = scope.stored(override_id)?;
     let ov: AssignmentOverride = sqlx::query_as(
         "UPDATE assignment_overrides SET \
            title = $1, due_at_overridden = $2, due_at = $3, all_day = $4, all_day_date = $5, \
@@ -1969,8 +2073,8 @@ pub async fn update_object_override(
     .bind(input.lock_at)
     .bind(input.unassign_item)
     .bind(input.now)
-    .bind(override_id)
-    .fetch_one(&mut *tx)
+    .bind(stored_ov)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if let Some(sids) = input.student_ids {
@@ -1978,9 +2082,10 @@ pub async fn update_object_override(
             "SELECT user_id FROM assignment_override_students \
              WHERE assignment_override_id = $1 AND workflow_state = 'active'",
         )
-        .bind(override_id)
-        .fetch_all(&mut *tx)
+        .bind(stored_ov)
+        .fetch_all(&mut *scope.tx)
         .await?;
+        let existing = scope.returned_slice(existing)?;
 
         let to_delete: Vec<i64> = existing
             .iter()
@@ -1992,9 +2097,9 @@ pub async fn update_object_override(
                 "DELETE FROM assignment_override_students \
                  WHERE assignment_override_id = $1 AND user_id = ANY($2)",
             )
-            .bind(override_id)
-            .bind(&to_delete)
-            .execute(&mut *tx)
+            .bind(stored_ov)
+            .bind(scope.stored_slice(&to_delete)?)
+            .execute(&mut *scope.tx)
             .await?;
         }
         for &uid in sids {
@@ -2006,22 +2111,23 @@ pub async fn update_object_override(
                        workflow_state, root_account_id, created_at, updated_at \
                      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, $9)",
                 )
-                .bind(asg_id)
-                .bind(override_id)
-                .bind(uid)
-                .bind(quiz_id)
-                .bind(wp_id)
-                .bind(dt_id)
-                .bind(att_id)
-                .bind(input.root_account_id)
+                .bind(scope.stored_opt(asg_id)?)
+                .bind(stored_ov)
+                .bind(scope.stored(uid)?)
+                .bind(scope.stored_opt(quiz_id)?)
+                .bind(scope.stored_opt(wp_id)?)
+                .bind(scope.stored_opt(dt_id)?)
+                .bind(scope.stored_opt(att_id)?)
+                .bind(scope.stored_opt(input.root_account_id)?)
                 .bind(input.now)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
             }
         }
     }
 
-    tx.commit().await?;
+    let ov = returned_override(&scope, ov)?;
+    scope.tx.commit().await?;
     Ok(ov)
 }
 
@@ -2031,25 +2137,26 @@ pub async fn destroy_object_override(
     override_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_id).await?;
+    let stored_ov = scope.stored(override_id)?;
     sqlx::query(
         "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $1 \
          WHERE assignment_override_id = $2 AND workflow_state = 'active'",
     )
     .bind(now)
-    .bind(override_id)
-    .execute(&mut *tx)
+    .bind(stored_ov)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query(
         "UPDATE assignment_overrides SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2",
     )
     .bind(now)
-    .bind(override_id)
-    .execute(&mut *tx)
+    .bind(stored_ov)
+    .execute(&mut *scope.tx)
     .await?;
 
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2061,46 +2168,56 @@ pub async fn touch_override_object(
 ) -> Result<(), sqlx::Error> {
     match target {
         OverrideObjectTarget::Assignment { id, .. } => {
+            let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
             sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
                 .bind(now)
-                .bind(id)
-                .execute(pool)
+                .bind(scope.stored(id)?)
+                .execute(&mut *scope.tx)
                 .await?;
+            scope.tx.commit().await?;
         }
         OverrideObjectTarget::Quiz { id, assignment_id, .. } => {
+            let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
             sqlx::query("UPDATE quizzes SET updated_at = $1 WHERE id = $2")
                 .bind(now)
-                .bind(id)
-                .execute(pool)
+                .bind(scope.stored(id)?)
+                .execute(&mut *scope.tx)
                 .await?;
             if let Some(aid) = assignment_id {
                 sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
                     .bind(now)
-                    .bind(aid)
-                    .execute(pool)
+                    .bind(scope.stored(aid)?)
+                    .execute(&mut *scope.tx)
                     .await?;
             }
+            scope.tx.commit().await?;
         }
         OverrideObjectTarget::WikiPage { id } => {
+            let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
             sqlx::query("UPDATE wiki_pages SET updated_at = $1 WHERE id = $2")
                 .bind(now)
-                .bind(id)
-                .execute(pool)
+                .bind(scope.stored(id)?)
+                .execute(&mut *scope.tx)
                 .await?;
+            scope.tx.commit().await?;
         }
         OverrideObjectTarget::DiscussionTopic { id } => {
+            let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
             sqlx::query("UPDATE discussion_topics SET updated_at = $1 WHERE id = $2")
                 .bind(now)
-                .bind(id)
-                .execute(pool)
+                .bind(scope.stored(id)?)
+                .execute(&mut *scope.tx)
                 .await?;
+            scope.tx.commit().await?;
         }
         OverrideObjectTarget::Attachment { id } => {
+            let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
             sqlx::query("UPDATE attachments SET updated_at = $1 WHERE id = $2")
                 .bind(now)
-                .bind(id)
-                .execute(pool)
+                .bind(scope.stored(id)?)
+                .execute(&mut *scope.tx)
                 .await?;
+            scope.tx.commit().await?;
         }
     }
     Ok(())
@@ -2112,23 +2229,24 @@ pub async fn clear_discussion_section_visibilities(
     topic_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    let stored_topic = scope.stored(topic_id)?;
     sqlx::query(
         "UPDATE discussion_topic_section_visibilities SET workflow_state = 'deleted', updated_at = $1 \
          WHERE discussion_topic_id = $2 AND workflow_state = 'active'",
     )
     .bind(now)
-    .bind(topic_id)
-    .execute(&mut *tx)
+    .bind(stored_topic)
+    .execute(&mut *scope.tx)
     .await?;
     sqlx::query(
         "UPDATE discussion_topics SET is_section_specific = false, updated_at = $1 WHERE id = $2",
     )
     .bind(now)
-    .bind(topic_id)
-    .execute(&mut *tx)
+    .bind(stored_topic)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2143,14 +2261,16 @@ pub async fn prefer_assignment_availability_dates_on_discussion(
     if !clear_unlock && !clear_lock {
         return Ok(());
     }
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    let stored_topic = scope.stored(topic_id)?;
     if clear_unlock && clear_lock {
         sqlx::query(
             "UPDATE discussion_topics SET delayed_post_at = NULL, unlock_at = NULL, lock_at = NULL, \
                updated_at = $1 WHERE id = $2 AND (delayed_post_at IS NOT NULL OR unlock_at IS NOT NULL OR lock_at IS NOT NULL)",
         )
         .bind(now)
-        .bind(topic_id)
-        .execute(pool)
+        .bind(stored_topic)
+        .execute(&mut *scope.tx)
         .await?;
     } else if clear_unlock {
         sqlx::query(
@@ -2158,8 +2278,8 @@ pub async fn prefer_assignment_availability_dates_on_discussion(
                updated_at = $1 WHERE id = $2 AND (delayed_post_at IS NOT NULL OR unlock_at IS NOT NULL)",
         )
         .bind(now)
-        .bind(topic_id)
-        .execute(pool)
+        .bind(stored_topic)
+        .execute(&mut *scope.tx)
         .await?;
     } else {
         sqlx::query(
@@ -2167,10 +2287,11 @@ pub async fn prefer_assignment_availability_dates_on_discussion(
                updated_at = $1 WHERE id = $2 AND lock_at IS NOT NULL",
         )
         .bind(now)
-        .bind(topic_id)
-        .execute(pool)
+        .bind(stored_topic)
+        .execute(&mut *scope.tx)
         .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2819,7 +2940,7 @@ pub async fn observer_info(
 ) -> Result<(bool, Vec<i64>), sqlx::Error> {
     let has_been: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
-           SELECT 1 FROM public.enrollments \
+           SELECT 1 FROM enrollments \
            WHERE course_id = $1 AND user_id = $2 \
              AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted' \
          )",
@@ -2829,7 +2950,7 @@ pub async fn observer_info(
     .fetch_one(pool)
     .await?;
     let observed: Vec<i64> = sqlx::query_scalar(
-        "SELECT associated_user_id FROM public.enrollments \
+        "SELECT associated_user_id FROM enrollments \
          WHERE course_id = $1 AND user_id = $2 \
            AND type = 'ObserverEnrollment' \
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
@@ -2911,7 +3032,7 @@ pub async fn account_chain_has_default_grading_standard(
 pub async fn course_is_blueprint_child(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.master_courses_child_subscriptions \
+           SELECT 1 FROM master_courses_child_subscriptions \
            WHERE child_course_id = $1 AND workflow_state <> 'deleted' \
          )",
     )
@@ -2926,8 +3047,8 @@ pub async fn course_is_blueprint_child(pool: &PgPool, course_id: i64) -> Result<
 pub async fn course_has_graded_submissions(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.submissions s \
-           JOIN public.assignments a ON a.id = s.assignment_id \
+           SELECT 1 FROM submissions s \
+           JOIN assignments a ON a.id = s.assignment_id \
            WHERE a.context_id = $1 AND a.context_type = 'Course' \
              AND a.workflow_state <> 'deleted' \
              AND s.workflow_state <> 'deleted' \
@@ -2971,8 +3092,8 @@ pub async fn find_assignment_for_page(
 ) -> Result<Option<AssignmentPageRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT a.id, a.title, a.workflow_state, a.submission_types, \
-                (SELECT q.id FROM public.quizzes q WHERE q.assignment_id = a.id AND q.workflow_state <> 'deleted' LIMIT 1) AS quiz_id, \
-                (SELECT dt.id FROM public.discussion_topics dt WHERE dt.assignment_id = a.id AND dt.workflow_state <> 'deleted' LIMIT 1) AS discussion_topic_id, \
+                (SELECT q.id FROM quizzes q WHERE q.assignment_id = a.id AND q.workflow_state <> 'deleted' LIMIT 1) AS quiz_id, \
+                (SELECT dt.id FROM discussion_topics dt WHERE dt.assignment_id = a.id AND dt.workflow_state <> 'deleted' LIMIT 1) AS discussion_topic_id, \
                 COALESCE(a.moderated_grading, false) AS moderated_grading, \
                 COALESCE(a.anonymous_grading, false) AS anonymous_grading, \
                 a.grades_published_at, a.final_grader_id, \
@@ -2982,7 +3103,7 @@ pub async fn find_assignment_for_page(
                 COALESCE(a.muted, false) AS muted, \
                 COALESCE(a.peer_reviews, false) AS peer_reviews, \
                 a.root_account_id \
-         FROM public.assignments a \
+         FROM assignments a \
          WHERE a.id = $1 AND a.context_id = $2 AND a.context_type = 'Course' \
            AND a.type = 'Assignment'",
     )
@@ -3008,8 +3129,8 @@ pub async fn moderation_graders_for_assignment(
     sqlx::query_as(
         "SELECT mg.id, mg.user_id, mg.anonymous_id, mg.slot_taken, \
                 COALESCE(u.short_name, u.name) AS user_short_name \
-         FROM public.moderation_graders mg \
-         JOIN public.users u ON u.id = mg.user_id \
+         FROM moderation_graders mg \
+         JOIN users u ON u.id = mg.user_id \
          WHERE mg.assignment_id = $1 \
          ORDER BY mg.id ASC",
     )
@@ -3023,7 +3144,7 @@ pub async fn active_instructor_user_ids(
     course_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
+        "SELECT DISTINCT user_id FROM enrollments \
          WHERE course_id = $1 \
            AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
            AND workflow_state NOT IN ('inactive', 'completed', 'deleted', 'invited')",
@@ -3040,7 +3161,7 @@ pub async fn user_has_active_student_enrollment(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments \
+           SELECT 1 FROM enrollments \
            WHERE course_id = $1 AND user_id = $2 \
              AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
              AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
@@ -3060,7 +3181,7 @@ pub async fn user_is_active_observer(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments \
+           SELECT 1 FROM enrollments \
            WHERE course_id = $1 AND user_id = $2 \
              AND type = 'ObserverEnrollment' \
              AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
@@ -3079,7 +3200,7 @@ pub async fn course_restrict_quantitative_data(
     _account_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let settings: Option<Option<String>> =
-        sqlx::query_scalar("SELECT settings FROM public.courses WHERE id = $1")
+        sqlx::query_scalar("SELECT settings FROM courses WHERE id = $1")
             .bind(course_id)
             .fetch_optional(pool)
             .await?;
@@ -3102,8 +3223,8 @@ pub async fn find_assessment_request_for_assignment(
 ) -> Result<Option<AssessmentRequestBasic>, sqlx::Error> {
     sqlx::query_as(
         "SELECT ar.id, ar.workflow_state, ar.peer_review_sub_assignment_id, ar.assessor_id \
-         FROM public.assessment_requests ar \
-         JOIN public.submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
+         FROM assessment_requests ar \
+         JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
          WHERE ar.id = $1 AND s.assignment_id = $2",
     )
     .bind(request_id)
@@ -3261,8 +3382,8 @@ pub async fn find_tag_overrides_for_object(
                 ao.discussion_topic_id, ao.attachment_id, ao.context_module_id, \
                 ao.due_at, ao.unlock_at, ao.lock_at, ao.parent_override_id, \
                 COALESCE(ao.unassign_item, false) AS unassign_item \
-         FROM public.assignment_overrides ao \
-         JOIN public.groups g ON g.id = ao.set_id \
+         FROM assignment_overrides ao \
+         JOIN groups g ON g.id = ao.set_id \
          WHERE ao.{col} = $1 AND ao.workflow_state = 'active' \
            AND ao.set_type = 'Group' AND g.non_collaborative = true \
          ORDER BY ao.id ASC"
@@ -3278,8 +3399,8 @@ pub async fn adhoc_overridden_student_ids(
     let col = valid_override_col(col_name);
     let sql = format!(
         "SELECT DISTINCT aos.user_id \
-         FROM public.assignment_override_students aos \
-         JOIN public.assignment_overrides ao ON ao.id = aos.assignment_override_id \
+         FROM assignment_override_students aos \
+         JOIN assignment_overrides ao ON ao.id = aos.assignment_override_id \
          WHERE ao.{col} = $1 AND ao.workflow_state = 'active' \
            AND ao.set_type = 'ADHOC' AND aos.workflow_state = 'active'"
     );
@@ -3291,7 +3412,7 @@ pub async fn accepted_group_member_ids(
     group_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_id FROM public.group_memberships \
+        "SELECT user_id FROM group_memberships \
          WHERE group_id = $1 AND workflow_state = 'accepted' \
          ORDER BY id ASC",
     )
@@ -3385,10 +3506,10 @@ pub async fn convert_tag_overrides_tx(
     }
 
     let touch_table = match col_name {
-        "assignment_id" => Some("public.assignments"),
-        "quiz_id" => Some("public.quizzes"),
-        "wiki_page_id" => Some("public.wiki_pages"),
-        "discussion_topic_id" => Some("public.discussion_topics"),
+        "assignment_id" => Some("assignments"),
+        "quiz_id" => Some("quizzes"),
+        "wiki_page_id" => Some("wiki_pages"),
+        "discussion_topic_id" => Some("discussion_topics"),
         _ => None,
     };
     if let Some(tbl) = touch_table {
@@ -3417,8 +3538,8 @@ pub async fn course_participating_instructors(
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, COALESCE(name, '') FROM ( \
-           SELECT DISTINCT users.* FROM public.users \
-           INNER JOIN public.enrollments ON users.id = enrollments.user_id \
+           SELECT DISTINCT users.* FROM users \
+           INNER JOIN enrollments ON users.id = enrollments.user_id \
            WHERE enrollments.course_id = $1 \
              AND enrollments.type IN ('TaEnrollment', 'TeacherEnrollment') \
              AND enrollments.workflow_state = 'active' \
@@ -3435,7 +3556,7 @@ pub async fn course_collaborative_group_categories(
     course_id: i64,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, COALESCE(name, '') FROM public.group_categories \
+        "SELECT id, COALESCE(name, '') FROM group_categories \
          WHERE context_type = 'Course' AND context_id = $1 \
            AND deleted_at IS NULL \
            AND COALESCE(role, '') <> 'student_organized' \
@@ -3454,7 +3575,7 @@ pub async fn assignment_has_submitted_submissions(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.submissions \
+           SELECT 1 FROM submissions \
            WHERE assignment_id = $1 AND workflow_state <> 'deleted' AND submission_type IS NOT NULL \
          )",
     )
@@ -3472,7 +3593,7 @@ pub async fn accounts_have_turnitin_credentials(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.accounts \
+           SELECT 1 FROM accounts \
            WHERE id = ANY($1) AND COALESCE(turnitin_account_id, '') <> '' \
              AND turnitin_crypted_secret IS NOT NULL \
          )",
@@ -3490,7 +3611,7 @@ pub async fn assignment_has_active_rubric_association(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.rubric_associations \
+           SELECT 1 FROM rubric_associations \
            WHERE association_type = 'Assignment' AND association_id = $1 \
              AND workflow_state <> 'deleted' \
          )",
@@ -3522,7 +3643,7 @@ pub async fn assignment_active_asset_processors(
 ) -> Result<Vec<AssetProcessorDisplayRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, text, icon::text, \"window\"::text AS window, iframe::text, context_external_tool_id \
-         FROM public.lti_asset_processors WHERE assignment_id = $1 AND workflow_state = 'active'",
+         FROM lti_asset_processors WHERE assignment_id = $1 AND workflow_state = 'active'",
     )
     .bind(assignment_id)
     .fetch_all(pool)
@@ -3535,7 +3656,7 @@ pub async fn assignment_has_active_asset_processors(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.lti_asset_processors \
+           SELECT 1 FROM lti_asset_processors \
            WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
          )",
     )
@@ -3552,7 +3673,7 @@ pub async fn assignment_has_config_tool_lookup(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.assignment_configuration_tool_lookups \
+           SELECT 1 FROM assignment_configuration_tool_lookups \
            WHERE assignment_id = $1 \
          )",
     )
@@ -3570,7 +3691,7 @@ pub async fn course_has_active_lti2_tool_proxy(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.lti_tool_proxies \
+           SELECT 1 FROM lti_tool_proxies \
            WHERE workflow_state = 'active' \
              AND ((context_type = 'Course' AND context_id = $1) \
                   OR (context_type = 'Account' AND context_id = ANY($2))) \
@@ -3590,7 +3711,7 @@ pub async fn course_is_blueprint_master(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.master_courses_master_templates \
+           SELECT 1 FROM master_courses_master_templates \
            WHERE course_id = $1 AND workflow_state <> 'deleted' \
          )",
     )
@@ -3607,7 +3728,7 @@ pub async fn find_peer_review_sub_parent(
     id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT parent_assignment_id FROM public.assignments \
+        "SELECT parent_assignment_id FROM assignments \
          WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
            AND type = 'PeerReviewSubAssignment' AND workflow_state <> 'deleted' \
          LIMIT 1",
@@ -3625,7 +3746,7 @@ pub async fn find_assignment_by_lti_context_id(
     lti_context_id: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.assignments WHERE lti_context_id = $1 LIMIT 1",
+        "SELECT id FROM assignments WHERE lti_context_id = $1 LIMIT 1",
     )
     .bind(lti_context_id)
     .fetch_optional(pool)
@@ -3654,7 +3775,7 @@ pub async fn find_user_submission_page(
     sqlx::query_as(
         "SELECT id, submission_type, workflow_state, grade, score, excused, \
                 submitted_at, graded_at, grade_matches_current_submission \
-         FROM public.submissions \
+         FROM submissions \
          WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
          ORDER BY id ASC LIMIT 1",
     )
@@ -3676,7 +3797,7 @@ pub async fn assignment_sidebar_submissions(
     sqlx::query_as(
         "SELECT id, submission_type, workflow_state, grade, score, excused, \
                 submitted_at, graded_at, grade_matches_current_submission \
-         FROM public.submissions \
+         FROM submissions \
          WHERE assignment_id = $1 AND user_id = ANY($2) \
            AND workflow_state <> 'deleted' AND submission_type IS NOT NULL \
          ORDER BY id ASC",
@@ -3693,7 +3814,7 @@ pub async fn course_all_student_user_ids(
     course_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
+        "SELECT DISTINCT user_id FROM enrollments \
          WHERE course_id = $1 \
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
            AND workflow_state NOT IN ('deleted', 'rejected')",
@@ -3713,7 +3834,7 @@ pub async fn weighted_term_grading_periods(
     enrollment_term_id: Option<i64>,
 ) -> Result<Option<Vec<(Option<String>, Option<f64>)>>, sqlx::Error> {
     let course_group: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.grading_period_groups WHERE course_id = $1 AND workflow_state = 'active')",
+        "SELECT EXISTS(SELECT 1 FROM grading_period_groups WHERE course_id = $1 AND workflow_state = 'active')",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -3722,8 +3843,8 @@ pub async fn weighted_term_grading_periods(
         return Ok(None);
     }
     let group: Option<(i64, Option<bool>)> = sqlx::query_as(
-        "SELECT g.id, g.weighted FROM public.enrollment_terms t \
-         JOIN public.grading_period_groups g ON g.id = t.grading_period_group_id \
+        "SELECT g.id, g.weighted FROM enrollment_terms t \
+         JOIN grading_period_groups g ON g.id = t.grading_period_group_id \
          WHERE t.id = $1 AND g.workflow_state = 'active'",
     )
     .bind(enrollment_term_id)
@@ -3733,8 +3854,8 @@ pub async fn weighted_term_grading_periods(
         return Ok(None);
     };
     let periods = sqlx::query_as(
-        "SELECT grading_periods.title, grading_periods.weight FROM public.grading_periods \
-         INNER JOIN public.grading_period_groups ON grading_periods.grading_period_group_id = grading_period_groups.id \
+        "SELECT grading_periods.title, grading_periods.weight FROM grading_periods \
+         INNER JOIN grading_period_groups ON grading_periods.grading_period_group_id = grading_period_groups.id \
          WHERE grading_period_groups.id = $1 AND grading_periods.workflow_state = 'active'",
     )
     .bind(group_id)
@@ -3755,7 +3876,7 @@ pub async fn visible_all_student_user_ids(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
+        "SELECT DISTINCT user_id FROM enrollments \
          WHERE course_id = $1 \
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
            AND workflow_state <> 'deleted' \
@@ -3782,7 +3903,7 @@ pub async fn visible_active_student_user_ids(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
+        "SELECT DISTINCT user_id FROM enrollments \
          WHERE course_id = $1 \
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
@@ -3806,7 +3927,7 @@ pub async fn user_has_limited_section_visibility(
 ) -> Result<bool, sqlx::Error> {
     let flags: Vec<bool> = sqlx::query_scalar(
         "SELECT COALESCE(limit_privileges_to_course_section, false) \
-         FROM public.enrollments \
+         FROM enrollments \
          WHERE course_id = $1 AND user_id = $2 \
            AND workflow_state NOT IN ('deleted', 'rejected', 'inactive', 'completed')",
     )
@@ -3824,7 +3945,7 @@ pub async fn assignment_has_reupload_progress(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.progresses \
+           SELECT 1 FROM progresses \
            WHERE context_type = 'Assignment' AND context_id = $1 \
              AND tag = 'submission_reupload' \
          )",
@@ -3841,7 +3962,7 @@ pub async fn assignment_submissions_downloads(
     assignment_id: i64,
 ) -> Result<i32, sqlx::Error> {
     let count: Option<i32> = sqlx::query_scalar(
-        "SELECT COALESCE(submissions_downloads, 0) FROM public.assignments WHERE id = $1",
+        "SELECT COALESCE(submissions_downloads, 0) FROM assignments WHERE id = $1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -3855,7 +3976,7 @@ pub async fn assignment_wiki_page_id(
     assignment_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.wiki_pages \
+        "SELECT id FROM wiki_pages \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' LIMIT 1",
     )
     .bind(assignment_id)
@@ -3869,7 +3990,7 @@ pub async fn course_active_section_count(
     course_id: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.course_sections \
+        "SELECT COUNT(*) FROM course_sections \
          WHERE course_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
@@ -3886,12 +4007,12 @@ pub async fn adhoc_current_override_counts(
 ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT aos.assignment_override_id, COUNT(*) \
-         FROM public.assignment_override_students aos \
-         JOIN public.assignment_overrides ao ON ao.id = aos.assignment_override_id \
+         FROM assignment_override_students aos \
+         JOIN assignment_overrides ao ON ao.id = aos.assignment_override_id \
          WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active' \
            AND aos.workflow_state = 'active' \
            AND aos.user_id IN ( \
-             SELECT DISTINCT user_id FROM public.enrollments \
+             SELECT DISTINCT user_id FROM enrollments \
              WHERE course_id = $2 \
                AND workflow_state IN ('active', 'invited', 'creation_pending') \
            ) \
@@ -4000,7 +4121,7 @@ pub async fn find_student_submission_for_page(
                 late_policy_status, seconds_late_override, cached_due_date, \
                 custom_grade_status_id, graded_anonymously, proxy_submitter_id, \
                 attachment_id, attachment_ids \
-         FROM public.submissions \
+         FROM submissions \
          WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
          ORDER BY id ASC LIMIT 1",
     )
@@ -4013,7 +4134,7 @@ pub async fn find_student_submission_for_page(
 pub async fn user_short_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COALESCE(NULLIF(short_name, ''), NULLIF(name, ''), '') \
-         FROM public.users WHERE id = $1",
+         FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -4027,7 +4148,7 @@ pub async fn assignment_post_manually(
     assignment_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let asg_pm: Option<bool> = sqlx::query_scalar(
-        "SELECT post_manually FROM public.post_policies \
+        "SELECT post_manually FROM post_policies \
          WHERE course_id = $1 AND assignment_id = $2 LIMIT 1",
     )
     .bind(course_id)
@@ -4038,7 +4159,7 @@ pub async fn assignment_post_manually(
         return Ok(pm);
     }
     let course_pm: Option<bool> = sqlx::query_scalar(
-        "SELECT post_manually FROM public.post_policies \
+        "SELECT post_manually FROM post_policies \
          WHERE course_id = $1 AND assignment_id IS NULL LIMIT 1",
     )
     .bind(course_id)
@@ -4053,8 +4174,8 @@ pub async fn submission_has_active_rubric_assessment(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.rubric_assessments ra \
-           JOIN public.rubric_associations ras ON ras.id = ra.rubric_association_id \
+           SELECT 1 FROM rubric_assessments ra \
+           JOIN rubric_associations ras ON ras.id = ra.rubric_association_id \
            WHERE ra.artifact_type = 'Submission' AND ra.artifact_id = $1 \
              AND ra.assessment_type = 'grading' AND ras.workflow_state = 'active' \
          )",
@@ -4082,7 +4203,7 @@ pub async fn submission_visible_comments_page(
 ) -> Result<Vec<SubmissionCommentPageRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, author_id, author_name, comment, created_at, attachment_ids, anonymous \
-         FROM public.submission_comments \
+         FROM submission_comments \
          WHERE submission_id = $1 \
            AND COALESCE(draft, false) = false \
            AND COALESCE(hidden, false) = false \
@@ -4112,9 +4233,9 @@ pub async fn submission_attachments_page(
     }
     sqlx::query_as(
         "SELECT a.id, a.display_name, a.content_type, \
-                EXISTS(SELECT 1 FROM public.attachment_upload_statuses aus \
+                EXISTS(SELECT 1 FROM attachment_upload_statuses aus \
                        WHERE aus.attachment_id = a.id) AS has_failed_status \
-         FROM public.attachments a \
+         FROM attachments a \
          WHERE a.id = ANY($1) AND a.file_state <> 'deleted'",
     )
     .bind(attachment_ids)
@@ -4128,7 +4249,7 @@ pub async fn user_has_active_attachments(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.attachments \
+           SELECT 1 FROM attachments \
            WHERE context_type = 'User' AND context_id = $1 AND file_state = 'available' \
          )",
     )
@@ -4143,7 +4264,7 @@ pub async fn active_group_category_name(
     group_category_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COALESCE(name, '') FROM public.group_categories \
+        "SELECT COALESCE(name, '') FROM group_categories \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(group_category_id)
@@ -4157,8 +4278,8 @@ pub async fn user_group_id_for_category(
     user_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT g.id FROM public.groups g \
-         JOIN public.group_memberships gm ON gm.group_id = g.id \
+        "SELECT g.id FROM groups g \
+         JOIN group_memberships gm ON gm.group_id = g.id \
          WHERE g.group_category_id = $1 AND g.workflow_state <> 'deleted' \
            AND gm.user_id = $2 AND gm.workflow_state = 'accepted' \
          ORDER BY g.id ASC LIMIT 1",
@@ -4175,7 +4296,7 @@ pub async fn submission_has_assigned_assessments(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.assessment_requests \
+           SELECT 1 FROM assessment_requests \
            WHERE assessor_asset_type = 'Submission' AND assessor_asset_id = $1 \
          )",
     )
@@ -4192,8 +4313,8 @@ pub async fn user_has_active_student_enrollment_in_account(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments e \
-           JOIN public.courses c ON c.id = e.course_id \
+           SELECT 1 FROM enrollments e \
+           JOIN courses c ON c.id = e.course_id \
            WHERE e.user_id = $1 \
              AND e.type = 'StudentEnrollment' \
              AND e.workflow_state = 'active' \
@@ -4213,7 +4334,7 @@ pub async fn observer_observed_student_count(
     user_id: i64,
 ) -> Result<i64, sqlx::Error> {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT associated_user_id) FROM public.enrollments \
+        "SELECT COUNT(DISTINCT associated_user_id) FROM enrollments \
          WHERE course_id = $1 AND user_id = $2 AND type = 'ObserverEnrollment' \
            AND workflow_state = 'active' AND associated_user_id IS NOT NULL",
     )
@@ -4229,7 +4350,7 @@ pub async fn course_allows_student_organized_groups(
     course_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let val: Option<bool> = sqlx::query_scalar(
-        "SELECT allow_student_organized_groups FROM public.courses WHERE id = $1",
+        "SELECT allow_student_organized_groups FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -4949,10 +5070,10 @@ pub async fn course_name_by_id(pool: &PgPool, course_id: i64) -> Result<Option<S
 pub async fn rubric_is_unassessed(pool: &PgPool, rubric_id: i64) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.rubrics r \
-           LEFT JOIN public.rubric_associations ra \
+           SELECT 1 FROM rubrics r \
+           LEFT JOIN rubric_associations ra \
              ON r.id = ra.rubric_id AND ra.purpose = 'grading' AND ra.workflow_state = 'active' \
-           LEFT JOIN public.rubric_assessments ras \
+           LEFT JOIN rubric_assessments ras \
              ON ra.id = ras.rubric_association_id \
            WHERE r.id = $1 AND r.workflow_state <> 'deleted' AND ras.id IS NULL \
          )",
@@ -4966,7 +5087,7 @@ pub async fn rubric_is_unassessed(pool: &PgPool, rubric_id: i64) -> Result<bool,
 /// `RubricAssociation.active.where(rubric_id: rubric_id).count`.
 pub async fn rubric_active_association_count(pool: &PgPool, rubric_id: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.rubric_associations \
+        "SELECT COUNT(*) FROM rubric_associations \
          WHERE rubric_id = $1 AND workflow_state = 'active'",
     )
     .bind(rubric_id)
@@ -4980,7 +5101,7 @@ pub async fn rubric_for_grading_association_count(
     rubric_id: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.rubric_associations \
+        "SELECT COUNT(*) FROM rubric_associations \
          WHERE rubric_id = $1 AND workflow_state = 'active' AND purpose = 'grading'",
     )
     .bind(rubric_id)
@@ -4995,7 +5116,7 @@ pub async fn rubric_association_has_self_assessment(
 ) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.rubric_assessments \
+           SELECT 1 FROM rubric_assessments \
            WHERE rubric_association_id = $1 AND assessment_type = 'self_assessment' \
          )",
     )
@@ -5011,7 +5132,7 @@ pub async fn assignment_earliest_submission_due_date(
     assignment_id: i64,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT MIN(cached_due_date) FROM public.submissions \
+        "SELECT MIN(cached_due_date) FROM submissions \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(assignment_id)
@@ -5025,7 +5146,7 @@ pub async fn assignment_rubric_self_assessment_enabled(
     assignment_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let val: Option<bool> = sqlx::query_scalar(
-        "SELECT rubric_self_assessment_enabled FROM public.assignments WHERE id = $1",
+        "SELECT rubric_self_assessment_enabled FROM assignments WHERE id = $1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -5043,7 +5164,7 @@ pub async fn rubric_has_outcome_friendly_descriptions(
     }
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.outcome_friendly_descriptions \
+           SELECT 1 FROM outcome_friendly_descriptions \
            WHERE learning_outcome_id = ANY($1) AND workflow_state <> 'deleted' \
          )",
     )
@@ -5060,8 +5181,8 @@ pub async fn rubric_learning_outcome_ids_from_results(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT lor.learning_outcome_id \
-         FROM public.learning_outcome_results lor \
-         INNER JOIN public.rubric_assessments ras ON ras.id = lor.associated_asset_id \
+         FROM learning_outcome_results lor \
+         INNER JOIN rubric_assessments ras ON ras.id = lor.associated_asset_id \
            AND lor.associated_asset_type = 'RubricAssessment' \
          WHERE ras.rubric_id = $1 AND lor.learning_outcome_id IS NOT NULL",
     )
@@ -5083,7 +5204,7 @@ pub async fn override_student_ids_for_overrides(
     }
     sqlx::query_as(
         "SELECT assignment_override_id, user_id \
-         FROM public.assignment_override_students \
+         FROM assignment_override_students \
          WHERE assignment_override_id = ANY($1) AND workflow_state = 'active' \
          ORDER BY id",
     )
@@ -5109,7 +5230,7 @@ pub async fn group_override_rows_by_ids(
     }
     sqlx::query_as(
         "SELECT id, name, group_category_id, COALESCE(non_collaborative, false) AS non_collaborative \
-         FROM public.groups WHERE id = ANY($1)",
+         FROM groups WHERE id = ANY($1)",
     )
     .bind(group_ids)
     .fetch_all(pool)
@@ -5135,7 +5256,7 @@ pub async fn find_a2_submission_by_user(
 ) -> Result<Option<A2SubmissionRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, submission_type, workflow_state \
-         FROM public.submissions \
+         FROM submissions \
          WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
          ORDER BY id ASC LIMIT 1",
     )
@@ -5152,7 +5273,7 @@ pub async fn find_a2_submission_by_anonymous_id(
 ) -> Result<Option<A2SubmissionRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, submission_type, workflow_state \
-         FROM public.submissions \
+         FROM submissions \
          WHERE assignment_id = $1 AND anonymous_id = $2 AND workflow_state <> 'deleted' \
          ORDER BY id ASC LIMIT 1",
     )
@@ -5163,7 +5284,7 @@ pub async fn find_a2_submission_by_anonymous_id(
 }
 
 pub async fn user_name_by_id(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -5177,8 +5298,8 @@ pub async fn module_item_completion_info(
 ) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT cm.id, cm.completion_requirements \
-         FROM public.content_tags ct \
-         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         FROM content_tags ct \
+         INNER JOIN context_modules cm ON cm.id = ct.context_module_id \
          WHERE ct.id = $1 AND cm.context_id = $2 AND cm.context_type = 'Course' \
            AND ct.workflow_state <> 'deleted' AND cm.workflow_state <> 'deleted' \
          LIMIT 1",
@@ -5195,7 +5316,7 @@ pub async fn module_progression_requirements_met(
     user_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT requirements_met FROM public.context_module_progressions \
+        "SELECT requirements_met FROM context_module_progressions \
          WHERE context_module_id = $1 AND user_id = $2 \
          ORDER BY id ASC LIMIT 1",
     )
@@ -5234,12 +5355,12 @@ pub async fn peer_reviews_page_meta(
 ) -> Result<Option<PeerReviewsPageMeta>, sqlx::Error> {
     sqlx::query_as(
         "SELECT peer_review_count, \
-                (SELECT gc.id FROM public.group_categories gc WHERE gc.id = a.group_category_id) AS group_category_id, \
+                (SELECT gc.id FROM group_categories gc WHERE gc.id = a.group_category_id) AS group_category_id, \
                 COALESCE(intra_group_peer_reviews, false) AS intra_group_peer_reviews, \
                 COALESCE(automatic_peer_reviews, false) AS automatic_peer_reviews, \
                 peer_reviews_due_at AS peer_reviews_assign_at, \
                 COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides \
-         FROM public.assignments a WHERE a.id = $1",
+         FROM assignments a WHERE a.id = $1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -5252,7 +5373,7 @@ pub async fn assignment_grading_rubric_association_active(
     assignment_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let state: Option<String> = sqlx::query_scalar(
-        "SELECT workflow_state FROM public.rubric_associations \
+        "SELECT workflow_state FROM rubric_associations \
          WHERE association_type = 'Assignment' AND association_id = $1 AND purpose = 'grading' \
          ORDER BY created_at, id LIMIT 1",
     )
@@ -5281,10 +5402,10 @@ pub async fn peer_review_students(
     user_ids: Option<&[i64]>,
 ) -> Result<Vec<PeerReviewStudentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT u.id, u.name, u.sortable_name, u.pronouns FROM public.users u \
+        "SELECT u.id, u.name, u.sortable_name, u.pronouns FROM users u \
          WHERE u.id IN ( \
-           SELECT e.user_id FROM public.enrollments e \
-           JOIN public.submissions s ON s.user_id = e.user_id AND s.assignment_id = $2 AND s.workflow_state <> 'deleted' \
+           SELECT e.user_id FROM enrollments e \
+           JOIN submissions s ON s.user_id = e.user_id AND s.assignment_id = $2 AND s.workflow_state <> 'deleted' \
            WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' \
              AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
              AND ($3::int8[] IS NULL OR e.course_section_id = ANY($3)) \
@@ -5313,7 +5434,7 @@ pub async fn peer_review_submissions(
     assignment_id: i64,
 ) -> Result<Vec<PeerReviewSubmissionRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, user_id, submission_type, cached_due_date FROM public.submissions \
+        "SELECT id, user_id, submission_type, cached_due_date FROM submissions \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(assignment_id)
@@ -5344,12 +5465,12 @@ pub async fn assigned_assessments_for_active_users(
         "SELECT ar.id, ar.assessor_asset_id, ar.workflow_state, ar.updated_at, \
                 s.user_id AS asset_user_id, au.sortable_name AS asset_user_sortable_name, \
                 au.pronouns AS asset_user_pronouns, ru.name AS assessor_name \
-         FROM public.assessment_requests ar \
-         LEFT JOIN public.submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id \
-         LEFT JOIN public.users au ON au.id = s.user_id \
-         LEFT JOIN public.users ru ON ru.id = ar.assessor_id \
+         FROM assessment_requests ar \
+         LEFT JOIN submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id \
+         LEFT JOIN users au ON au.id = s.user_id \
+         LEFT JOIN users ru ON ru.id = ar.assessor_id \
          WHERE ar.assessor_asset_type = 'Submission' AND ar.assessor_asset_id = ANY($2) \
-           AND ar.user_id IN (SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $1 \
+           AND ar.user_id IN (SELECT e.user_id FROM enrollments e WHERE e.course_id = $1 \
                 AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
          ORDER BY ar.id",
     )
@@ -5362,7 +5483,7 @@ pub async fn assigned_assessments_for_active_users(
 /// `context.students.not_fake_student` user ids.
 pub async fn course_student_user_ids_not_fake(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
+        "SELECT DISTINCT user_id FROM enrollments \
          WHERE course_id = $1 AND type = 'StudentEnrollment' \
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
     )
@@ -5379,7 +5500,7 @@ pub async fn user_has_account_membership(
     account_ids: &[i64],
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.account_users \
+        "SELECT EXISTS(SELECT 1 FROM account_users \
          WHERE user_id = $1 AND account_id = ANY($2) AND workflow_state = 'active')",
     )
     .bind(user_id)
@@ -5411,7 +5532,7 @@ pub async fn sync_content_tags(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let tags: Vec<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT id, tag_type, context_module_id FROM public.content_tags \
+        "SELECT id, tag_type, context_module_id FROM content_tags \
          WHERE content_id = $1 AND content_type = $2 AND workflow_state <> 'deleted'",
     )
     .bind(content_id)
@@ -5541,7 +5662,7 @@ pub async fn assignment_has_submittables_besides(
 /// `AbstractAssignment#has_student_submissions?`: `submissions.having_submission.where.not(user_id: nil)`.
 pub async fn assignment_has_student_submissions(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.submissions \
+        "SELECT EXISTS(SELECT 1 FROM submissions \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
            AND submission_type IS NOT NULL AND user_id IS NOT NULL)",
     )
@@ -5578,7 +5699,7 @@ pub async fn available_quiz_lti_tool(
     deployments: Option<&[i64]>,
 ) -> Result<Option<QuizLtiToolRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT t.id, t.name, t.url, t.lti_version FROM public.context_external_tools t \
+        "SELECT t.id, t.name, t.url, t.lti_version FROM context_external_tools t \
          WHERE t.tool_id = 'Quizzes 2' AND t.workflow_state NOT IN ('deleted', 'disabled') \
            AND ($3::bigint[] IS NULL OR t.lti_version = '1.1' OR t.id = ANY($3)) \
            AND ((t.context_type = 'Course' AND t.context_id = $1) \
@@ -5636,7 +5757,7 @@ pub async fn assignment_tool_tag(
     assignment_id: i64,
 ) -> Result<Option<(i64, Option<String>, Option<i64>, Option<String>, Option<bool>, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, content_type, content_id, url, new_tab, workflow_state FROM public.content_tags \
+        "SELECT id, content_type, content_id, url, new_tab, workflow_state FROM content_tags \
          WHERE context_type = 'Assignment' AND context_id = $1 ORDER BY id LIMIT 1",
     )
     .bind(assignment_id)
@@ -5712,7 +5833,7 @@ pub async fn update_assignment_tool_tag(
 
 /// Whether an assignment has any `Lti::LineItem` (`update_line_items` keeps them in sync).
 pub async fn assignment_has_line_items(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.lti_line_items WHERE assignment_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lti_line_items WHERE assignment_id = $1)")
         .bind(assignment_id)
         .fetch_one(pool)
         .await
@@ -5720,7 +5841,7 @@ pub async fn assignment_has_line_items(pool: &PgPool, assignment_id: i64) -> Res
 
 /// `(name, deleted_at IS NOT NULL)` of a group category.
 pub async fn group_category_name_deleted(pool: &PgPool, id: i64) -> Result<Option<(Option<String>, bool)>, sqlx::Error> {
-    sqlx::query_as("SELECT name, deleted_at IS NOT NULL FROM public.group_categories WHERE id = $1")
+    sqlx::query_as("SELECT name, deleted_at IS NOT NULL FROM group_categories WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -5731,7 +5852,7 @@ pub async fn attachment_display_context(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<(Option<String>, Option<String>, Option<i64>)>, sqlx::Error> {
-    sqlx::query_as("SELECT display_name, context_type, context_id FROM public.attachments WHERE id = $1")
+    sqlx::query_as("SELECT display_name, context_type, context_id FROM attachments WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -5741,8 +5862,8 @@ pub async fn attachment_display_context(
 /// (`conditional_release_rules`, `conditional_release_associations`).
 pub async fn assignment_has_conditional_release_rows(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.conditional_release_rules WHERE trigger_assignment_id = $1 AND deleted_at IS NULL) \
-             OR EXISTS(SELECT 1 FROM public.conditional_release_assignment_set_associations WHERE assignment_id = $1 AND deleted_at IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM conditional_release_rules WHERE trigger_assignment_id = $1 AND deleted_at IS NULL) \
+             OR EXISTS(SELECT 1 FROM conditional_release_assignment_set_associations WHERE assignment_id = $1 AND deleted_at IS NULL)",
     )
     .bind(assignment_id)
     .fetch_one(pool)
@@ -5766,8 +5887,8 @@ pub async fn group_active_assignment_ids(pool: &PgPool, course_id: i64, group_id
 /// overrides with `due_at_overridden` (any workflow state).
 pub async fn latest_due_dates(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT a.id, GREATEST(a.due_at, MAX(ao.due_at)) FROM public.assignments a \
-         LEFT JOIN public.assignment_overrides ao ON ao.assignment_id = a.id AND ao.due_at_overridden \
+        "SELECT a.id, GREATEST(a.due_at, MAX(ao.due_at)) FROM assignments a \
+         LEFT JOIN assignment_overrides ao ON ao.assignment_id = a.id AND ao.due_at_overridden \
          WHERE a.id = ANY($1) GROUP BY a.id",
     )
     .bind(ids)
@@ -5782,7 +5903,7 @@ pub async fn user_cached_due_dates(
     user_id: i64,
 ) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT assignment_id, cached_due_date FROM public.submissions \
+        "SELECT assignment_id, cached_due_date FROM submissions \
          WHERE assignment_id = ANY($1) AND user_id = $2 AND workflow_state <> 'deleted'",
     )
     .bind(ids)
@@ -5800,7 +5921,7 @@ pub async fn course_grading_standard_state(
     standard_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT workflow_state FROM public.grading_standards \
+        "SELECT workflow_state FROM grading_standards \
          WHERE id = $1 AND workflow_state <> 'deleted' \
            AND context_code = ANY(array_append(ARRAY(SELECT 'account_' || x FROM unnest($3::bigint[]) x), 'course_' || $2))",
     )
@@ -5871,14 +5992,14 @@ pub async fn move_new_assignment_group_to_top(
 
 /// The `assignment_groups` row as `row_to_json` text, for `ActiveRecord#as_json`.
 pub async fn assignment_group_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT row_to_json(g)::text FROM public.assignment_groups g WHERE g.id = $1")
+    sqlx::query_scalar("SELECT row_to_json(g)::text FROM assignment_groups g WHERE g.id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
 }
 
 pub async fn course_group_weighting_scheme(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT group_weighting_scheme FROM public.courses WHERE id = $1")
+    sqlx::query_scalar("SELECT group_weighting_scheme FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_one(pool)
         .await
@@ -5897,7 +6018,7 @@ pub struct EditGradingStandardRow {
 /// `belongs_to :grading_standard`: the row whatever its workflow state.
 pub async fn edit_grading_standard(pool: &PgPool, id: i64) -> Result<Option<EditGradingStandardRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, title, data, context_type, context_id, version FROM public.grading_standards WHERE id = $1",
+        "SELECT id, title, data, context_type, context_id, version FROM grading_standards WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -5911,7 +6032,7 @@ pub async fn account_chain_default_grading_standard_id(
     nearest_first: &[i64],
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT grading_standard_id FROM public.accounts \
+        "SELECT grading_standard_id FROM accounts \
          WHERE id = ANY($1) AND grading_standard_id IS NOT NULL \
          ORDER BY array_position($1, id) LIMIT 1",
     )
@@ -5924,10 +6045,10 @@ pub async fn account_chain_default_grading_standard_id(
 /// submission, or (with `archived_grading_schemes`) an active account uses it.
 pub async fn grading_standard_assessed(pool: &PgPool, id: i64, archived_flag: bool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.assignments a JOIN public.submissions s ON s.assignment_id = a.id \
+        "SELECT EXISTS(SELECT 1 FROM assignments a JOIN submissions s ON s.assignment_id = a.id \
                         WHERE a.grading_standard_id = $1 AND a.type = 'Assignment' AND a.workflow_state <> 'deleted' \
                           AND s.workflow_state = 'graded') \
-             OR ($2 AND EXISTS(SELECT 1 FROM public.accounts WHERE grading_standard_id = $1 AND workflow_state <> 'deleted'))",
+             OR ($2 AND EXISTS(SELECT 1 FROM accounts WHERE grading_standard_id = $1 AND workflow_state <> 'deleted'))",
     )
     .bind(id)
     .bind(archived_flag)
@@ -5939,7 +6060,7 @@ pub async fn grading_standard_assessed(pool: &PgPool, id: i64, archived_flag: bo
 pub async fn course_may_be_concluded(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT c.workflow_state = 'completed' OR c.conclude_at IS NOT NULL OR t.end_at IS NOT NULL \
-         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id WHERE c.id = $1",
+         FROM courses c LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id WHERE c.id = $1",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -5948,14 +6069,14 @@ pub async fn course_may_be_concluded(pool: &PgPool, course_id: i64) -> Result<bo
 
 /// The `assessment_requests` row as `row_to_json` text, for `ActiveRecord#as_json`.
 pub async fn assessment_request_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT row_to_json(r)::text FROM public.assessment_requests r WHERE r.id = $1")
+    sqlx::query_scalar("SELECT row_to_json(r)::text FROM assessment_requests r WHERE r.id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
 }
 
 pub async fn assessment_request_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.assessment_requests WHERE id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assessment_requests WHERE id = $1)")
         .bind(id)
         .fetch_one(pool)
         .await
@@ -5965,8 +6086,8 @@ pub async fn assessment_request_exists(pool: &PgPool, id: i64) -> Result<bool, s
 /// enrollment ordered by `state_by_date_rank_sql`, then `type_rank_sql`.
 pub async fn context_enrollment_type(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT e.type FROM public.enrollments e \
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT e.type FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted' \
          ORDER BY CASE WHEN es.restricted_access THEN 3 WHEN es.state = 'active' THEN 0 \
                        WHEN es.state IN ('invited', 'creation_pending', 'pending_active', 'pending_invited') THEN 1 \
@@ -5994,12 +6115,13 @@ pub async fn assignment_submission_ids(pool: &PgPool, assignment_id: i64) -> Res
 
 /// An override's save records the assignment's current version.
 pub async fn set_override_assignment_version(pool: &PgPool, override_id: i64, version: i32) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_id).await?;
     sqlx::query("UPDATE assignment_overrides SET assignment_version = $2 WHERE id = $1")
-        .bind(override_id)
+        .bind(scope.stored(override_id)?)
         .bind(version)
-        .execute(pool)
-        .await
-        .map(drop)
+        .execute(&mut *scope.tx)
+        .await?;
+    scope.tx.commit().await
 }
 
 /// `AbstractAssignment#create_default_post_policy`: the course default's
@@ -6113,18 +6235,19 @@ pub async fn create_default_post_policy(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     sqlx::query(
         "INSERT INTO post_policies (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at) \
          SELECT $1, $2, COALESCE((SELECT post_manually FROM post_policies WHERE course_id = $1 AND assignment_id IS NULL LIMIT 1), FALSE), $3, $4, $4 \
          WHERE NOT EXISTS (SELECT 1 FROM post_policies WHERE assignment_id = $2)",
     )
-    .bind(course_id)
-    .bind(assignment_id)
-    .bind(root_account_id)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored(assignment_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
-    .await
-    .map(drop)
+    .execute(&mut *scope.tx)
+    .await?;
+    scope.tx.commit().await
 }
 
 /// `has_many :embeddings, dependent: :delete_all`-style cleanup on destroy.
@@ -6144,21 +6267,23 @@ pub async fn delete_assignment_embeddings(pool: &PgPool, assignment_id: i64) -> 
 
 /// A checkpointed parent: `has_sub_assignments = true`.
 pub async fn set_has_sub_assignments(pool: &PgPool, assignment_id: i64) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
     sqlx::query("UPDATE assignments SET has_sub_assignments = TRUE WHERE id = $1")
-        .bind(assignment_id)
-        .execute(pool)
-        .await
-        .map(drop)
+        .bind(scope.stored(assignment_id)?)
+        .execute(&mut *scope.tx)
+        .await?;
+    scope.tx.commit().await
 }
 
 /// The assignment group's `touch` after one of its assignments saves.
 pub async fn touch_assignment_group_of(pool: &PgPool, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
     sqlx::query("UPDATE assignment_groups SET updated_at = $2 WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)")
-        .bind(assignment_id)
+        .bind(scope.stored(assignment_id)?)
         .bind(now)
-        .execute(pool)
-        .await
-        .map(drop)
+        .execute(&mut *scope.tx)
+        .await?;
+    scope.tx.commit().await
 }
 
 /// `AssignmentOverride#default_values` on saved overrides: the quiz's and the
@@ -6172,16 +6297,17 @@ pub async fn stamp_override_versions(
     if override_ids.is_empty() {
         return Ok(());
     }
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_ids[0]).await?;
     sqlx::query(
         "UPDATE assignment_overrides SET quiz_version = $2, assignment_version = COALESCE($3, assignment_version) \
          WHERE id = ANY($1)",
     )
-    .bind(override_ids)
+    .bind(scope.stored_slice(override_ids)?)
     .bind(quiz_version)
     .bind(assignment_version)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// An override of the assignment, outside `except_ids` and not deleted, that
@@ -6257,16 +6383,17 @@ pub async fn set_quizzes2_migration_fields(
     migrate_from_id: i64,
     duplication_started_at: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
     sqlx::query(
         "UPDATE assignments SET settings = $2::jsonb, migrate_from_id = $3, duplication_started_at = $4 WHERE id = $1",
     )
-    .bind(assignment_id)
+    .bind(scope.stored(assignment_id)?)
     .bind(settings_json)
-    .bind(migrate_from_id)
+    .bind(scope.stored(migrate_from_id)?)
     .bind(duplication_started_at)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// `Assignment.active.where(assignment_group_id:).pluck(:id, :position)`.
@@ -6365,14 +6492,14 @@ pub async fn assignment_destroy_submittable(
     deleting_quiz: Option<i64>,
 ) -> Result<DestroySubmittable, sqlx::Error> {
     let topic: Option<(i64, String, Option<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT id, workflow_state, type, attachment_id FROM public.discussion_topics \
+        "SELECT id, workflow_state, type, attachment_id FROM discussion_topics \
          WHERE assignment_id = $1 AND root_topic_id IS NULL ORDER BY created_at LIMIT 1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
     .await?;
     let quizzes: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, workflow_state FROM public.quizzes WHERE assignment_id = $1 AND id IS DISTINCT FROM $2")
+        sqlx::query_as("SELECT id, workflow_state FROM quizzes WHERE assignment_id = $1 AND id IS DISTINCT FROM $2")
             .bind(assignment_id)
             .bind(deleting_quiz)
             .fetch_all(pool)
@@ -6380,9 +6507,9 @@ pub async fn assignment_destroy_submittable(
     let topic = topic.filter(|t| t.1 != "deleted");
     let others: bool = sqlx::query_scalar(
         "SELECT ( \
-           EXISTS(SELECT 1 FROM public.wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.discussion_topics c JOIN public.discussion_topics r ON c.root_topic_id = r.id \
+           EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics c JOIN discussion_topics r ON c.root_topic_id = r.id \
                      WHERE r.assignment_id = $1 AND c.workflow_state <> 'deleted') \
          )",
     )
@@ -6411,7 +6538,7 @@ pub async fn assignment_destroy_submittable(
 /// tag on the assignment or the quiz, no other submittable).
 pub async fn assignment_sole_quiz(pool: &PgPool, course_id: i64, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
     let quizzes: Vec<(i64,)> = sqlx::query_as(
-        "SELECT id FROM public.quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+        "SELECT id FROM quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(assignment_id)
     .fetch_all(pool)
@@ -6420,7 +6547,7 @@ pub async fn assignment_sole_quiz(pool: &PgPool, course_id: i64, assignment_id: 
         return Ok(None);
     };
     let (linked,): (bool,) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM public.content_tags \
+        "SELECT EXISTS(SELECT 1 FROM content_tags \
            WHERE content_type IN ('Quizzes::Quiz', 'Quiz') AND content_id = $1 AND context_type = 'Course' \
              AND context_id = $2 AND workflow_state <> 'deleted')",
     )
@@ -6436,7 +6563,7 @@ pub async fn assignment_sole_quiz(pool: &PgPool, course_id: i64, assignment_id: 
 
 pub async fn assignment_sole_graded_topic(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
     let topics: Vec<(i64, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT id, type, root_topic_id, attachment_id FROM public.discussion_topics \
+        "SELECT id, type, root_topic_id, attachment_id FROM discussion_topics \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(assignment_id)
@@ -6470,7 +6597,7 @@ pub async fn assignment_sole_graded_topic(pool: &PgPool, assignment_id: i64) -> 
 /// enrollments in a course.
 pub async fn user_course_enrollment_types(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT type FROM public.enrollments WHERE course_id = $1 AND user_id = $2 \
+        "SELECT DISTINCT type FROM enrollments WHERE course_id = $1 AND user_id = $2 \
          AND workflow_state NOT IN ('deleted', 'rejected', 'completed', 'inactive') ORDER BY type",
     )
     .bind(course_id)
@@ -6482,7 +6609,7 @@ pub async fn user_course_enrollment_types(pool: &PgPool, course_id: i64, user_id
 /// `assignment_overrides.active.where(due_at_overridden: true).where.not(due_at: nil).distinct.pluck(:due_at)`.
 pub async fn active_overridden_due_dates(pool: &PgPool, assignment_id: i64) -> Result<Vec<NaiveDateTime>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT due_at FROM public.assignment_overrides WHERE assignment_id = $1 \
+        "SELECT DISTINCT due_at FROM assignment_overrides WHERE assignment_id = $1 \
          AND workflow_state = 'active' AND due_at_overridden = TRUE AND due_at IS NOT NULL",
     )
     .bind(assignment_id)
@@ -6494,8 +6621,8 @@ pub async fn active_overridden_due_dates(pool: &PgPool, assignment_id: i64) -> R
 /// differentiated-visibility filter: active tags in active modules.
 pub async fn assignment_visible_module_item_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT ct.id FROM public.content_tags ct \
-         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+        "SELECT ct.id FROM content_tags ct \
+         INNER JOIN context_modules cm ON cm.id = ct.context_module_id \
          WHERE ct.tag_type = 'context_module' AND ct.content_type = 'Assignment' AND ct.content_id = $1 \
            AND ct.workflow_state = 'active' AND cm.workflow_state = 'active' ORDER BY ct.id",
     )
@@ -6542,7 +6669,7 @@ pub async fn copy_attachment_to_folder(
     uuid: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    let cloned: Option<i64> = sqlx::query_scalar("SELECT cloned_item_id FROM public.attachments WHERE id = $1")
+    let cloned: Option<i64> = sqlx::query_scalar("SELECT cloned_item_id FROM attachments WHERE id = $1")
         .bind(source_id)
         .fetch_one(pool)
         .await?;
@@ -6714,8 +6841,8 @@ pub async fn override_list_adhoc_students(
     course_id: i64,
 ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT aos.assignment_override_id, aos.user_id FROM public.assignment_override_students aos \
-         INNER JOIN public.enrollments ON aos.user_id = enrollments.user_id \
+        "SELECT DISTINCT aos.assignment_override_id, aos.user_id FROM assignment_override_students aos \
+         INNER JOIN enrollments ON aos.user_id = enrollments.user_id \
          WHERE aos.assignment_override_id = ANY($1) AND aos.workflow_state = 'active' \
          AND enrollments.course_id = $2 \
          AND enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
@@ -6734,14 +6861,14 @@ pub async fn override_list_everyone_facts(
     module_ids: &[i64],
 ) -> Result<(Vec<i64>, bool), sqlx::Error> {
     let with_overrides: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT context_module_id FROM public.assignment_overrides \
+        "SELECT DISTINCT context_module_id FROM assignment_overrides \
          WHERE workflow_state = 'active' AND context_module_id = ANY($1)",
     )
     .bind(module_ids)
     .fetch_all(pool)
     .await?;
     let course: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.assignment_overrides \
+        "SELECT EXISTS (SELECT 1 FROM assignment_overrides \
          WHERE assignment_id = $1 AND workflow_state = 'active' AND set_type = 'Course')",
     )
     .bind(assignment_id)
@@ -6754,7 +6881,7 @@ pub async fn override_list_everyone_facts(
 /// (`visibility_limited_to_course_sections?`), so enrollment visibility isn't full.
 pub async fn viewer_limited_to_sections(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COALESCE(bool_or(limit_privileges_to_course_section), false) FROM public.enrollments \
+        "SELECT COALESCE(bool_or(limit_privileges_to_course_section), false) FROM enrollments \
          WHERE course_id = $1 AND user_id = $2 AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
     )
     .bind(course_id)
@@ -6765,7 +6892,7 @@ pub async fn viewer_limited_to_sections(pool: &PgPool, course_id: i64, user_id: 
 
 /// `course.active_course_sections.map(&:id)`.
 pub async fn course_active_section_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.course_sections WHERE course_id = $1 AND workflow_state <> 'deleted'")
+    sqlx::query_scalar("SELECT id FROM course_sections WHERE course_id = $1 AND workflow_state <> 'deleted'")
         .bind(course_id)
         .fetch_all(pool)
         .await
@@ -6788,8 +6915,8 @@ pub async fn find_course_student_basic(
 ) -> Result<Option<BasicUserRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT u.id, u.name \
-         FROM public.users u \
-         INNER JOIN public.enrollments e ON e.user_id = u.id \
+         FROM users u \
+         INNER JOIN enrollments e ON e.user_id = u.id \
          WHERE e.course_id = $1 AND u.id = $2 \
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
@@ -6812,8 +6939,8 @@ pub async fn assignment_group_members_basic(
 ) -> Result<Option<Vec<BasicUserRow>>, sqlx::Error> {
     let group_id: Option<i64> = sqlx::query_scalar(
         "SELECT g.id \
-         FROM public.groups g \
-         INNER JOIN public.group_memberships gm ON gm.group_id = g.id \
+         FROM groups g \
+         INNER JOIN group_memberships gm ON gm.group_id = g.id \
          WHERE g.group_category_id = $1 \
            AND g.workflow_state <> 'deleted' \
            AND gm.user_id = $2 \
@@ -6829,9 +6956,9 @@ pub async fn assignment_group_members_basic(
     };
     let rows = sqlx::query_as(
         "SELECT DISTINCT u.id, u.name \
-         FROM public.users u \
-         INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
-         INNER JOIN public.enrollments e ON e.user_id = u.id \
+         FROM users u \
+         INNER JOIN group_memberships gm ON gm.user_id = u.id \
+         INNER JOIN enrollments e ON e.user_id = u.id \
          WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
            AND e.course_id = $2 \
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted') \
@@ -6854,8 +6981,8 @@ pub async fn find_active_course_student(
 ) -> Result<Option<BasicUserRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT u.id, u.name \
-         FROM public.users u \
-         INNER JOIN public.enrollments e ON e.user_id = u.id \
+         FROM users u \
+         INNER JOIN enrollments e ON e.user_id = u.id \
          WHERE e.course_id = $1 AND u.id = $2 \
            AND u.workflow_state <> 'deleted' \
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
@@ -6992,7 +7119,7 @@ pub async fn active_group_positions(
     assignment_group_id: i64,
 ) -> Result<Vec<(i64, Option<i32>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, position FROM public.assignments \
+        "SELECT id, position FROM assignments \
          WHERE assignment_group_id = $1 AND type = 'Assignment' AND workflow_state <> 'deleted' \
          ORDER BY id ASC",
     )
@@ -7030,7 +7157,7 @@ pub async fn account_settings_raw(
     pool: &PgPool,
     account_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT settings FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
         .await
@@ -7039,7 +7166,7 @@ pub async fn account_settings_raw(
 
 /// `old_assignment.quiz.present?` (for `assignments_api#duplicate` & `publish_quizzes`).
 pub async fn assignment_has_quiz(pool: &PgPool, asg_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.quizzes WHERE assignment_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1)")
         .bind(asg_id)
         .fetch_one(pool)
         .await
@@ -7050,7 +7177,7 @@ pub async fn assignment_updated_at(
     pool: &PgPool,
     asg_id: i64,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
-    sqlx::query_scalar("SELECT updated_at FROM public.assignments WHERE id = $1")
+    sqlx::query_scalar("SELECT updated_at FROM assignments WHERE id = $1")
         .bind(asg_id)
         .fetch_optional(pool)
         .await
@@ -7121,7 +7248,7 @@ pub async fn find_pending_assignment_a11y_scan(
     sqlx::query_as(
         "SELECT id, course_id, assignment_id, resource_name, resource_workflow_state, \
                 resource_updated_at, workflow_state, error_message, issue_count \
-         FROM public.accessibility_resource_scans \
+         FROM accessibility_resource_scans \
          WHERE assignment_id = $1 AND workflow_state IN ('queued', 'in_progress') \
          ORDER BY id ASC LIMIT 1",
     )
@@ -7276,7 +7403,7 @@ pub async fn assignment_sis_source_id_taken(
     exclude_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.assignments \
+        "SELECT EXISTS(SELECT 1 FROM assignments \
          WHERE root_account_id = $1 AND sis_source_id = $2 AND id <> $3)",
     )
     .bind(root_account_id)
@@ -7325,8 +7452,8 @@ pub async fn context_enrollment_info(
     sqlx::query_as(
         "SELECT e.type AS enrollment_type, e.workflow_state, \
                 es.state AS es_state, COALESCE(es.restricted_access, false) AS restricted_access \
-         FROM public.enrollments e \
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted' \
          ORDER BY CASE WHEN es.restricted_access THEN 3 WHEN es.state = 'active' THEN 0 \
                        WHEN es.state IN ('invited', 'creation_pending', 'pending_active', 'pending_invited') THEN 1 \
@@ -7353,8 +7480,8 @@ pub async fn active_or_pending_observer_enrollment_for(
     sqlx::query_as(
         "SELECT e.type AS enrollment_type, e.workflow_state, \
                 es.state AS es_state, COALESCE(es.restricted_access, false) AS restricted_access \
-         FROM public.enrollments e \
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND e.user_id = $2 AND e.associated_user_id = $3 \
            AND e.type = 'ObserverEnrollment' \
            AND e.workflow_state IN ('active', 'invited', 'creation_pending') \
@@ -7386,7 +7513,7 @@ pub async fn observed_user_rows(
     }
     sqlx::query_as(
         "SELECT id, name, created_at, sortable_name, short_name \
-         FROM public.users WHERE id = ANY($1)",
+         FROM users WHERE id = ANY($1)",
     )
     .bind(user_ids)
     .fetch_all(pool)
@@ -7400,7 +7527,7 @@ pub async fn user_active_student_section_ids(
     user_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT course_section_id FROM public.enrollments \
+        "SELECT course_section_id FROM enrollments \
          WHERE user_id = $1 AND course_id = $2 \
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
            AND workflow_state = 'active'",
@@ -7427,8 +7554,8 @@ pub async fn assignment_group_representative_ids(
     // `context.students_visible_to(user, include: [:inactive])`: active, invited, creation_pending, inactive
     let students: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT DISTINCT ON (u.id) u.id, COALESCE(u.sortable_name, ''), e.workflow_state \
-         FROM public.users u \
-         JOIN public.enrollments e ON e.user_id = u.id \
+         FROM users u \
+         JOIN enrollments e ON e.user_id = u.id \
          WHERE e.course_id = $1 \
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted') \
@@ -7466,8 +7593,8 @@ pub async fn assignment_group_representative_ids(
     // Active groups in `group_category_id` and their accepted members
     let memberships: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT g.id, gm.user_id \
-         FROM public.groups g \
-         JOIN public.group_memberships gm ON gm.group_id = g.id \
+         FROM groups g \
+         JOIN group_memberships gm ON gm.group_id = g.id \
          WHERE g.group_category_id = $1 \
            AND g.workflow_state <> 'deleted' \
            AND gm.workflow_state = 'accepted'",
@@ -7479,7 +7606,7 @@ pub async fn assignment_group_representative_ids(
     // Submissions for this assignment: (user_id, has_submission, excused)
     let sub_rows: Vec<(i64, bool, bool)> = sqlx::query_as(
         "SELECT user_id, submission_type IS NOT NULL, COALESCE(excused, false) \
-         FROM public.submissions \
+         FROM submissions \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(assignment_id)
@@ -7552,7 +7679,7 @@ pub async fn grading_standard_env_by_id(
     sqlx::query_as(
         "SELECT data, version, COALESCE(points_based, false) AS points_based, \
                 COALESCE(scaling_factor::float8, 1.0) AS scaling_factor \
-         FROM public.grading_standards WHERE id = $1",
+         FROM grading_standards WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -7564,7 +7691,7 @@ pub async fn observer_has_active_observation_link(
     observer_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.user_observers \
+        "SELECT EXISTS(SELECT 1 FROM user_observers \
          WHERE observer_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(observer_id)
@@ -7581,7 +7708,7 @@ pub async fn user_in_any_group(
         return Ok(false);
     }
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.group_memberships \
+        "SELECT EXISTS(SELECT 1 FROM group_memberships \
          WHERE group_id = ANY($1) AND user_id = $2 AND workflow_state = 'accepted')",
     )
     .bind(group_ids)
@@ -7664,7 +7791,7 @@ pub async fn find_active_section_by_sis(
     };
     if let Some(cid) = course_id {
         let q = format!(
-            "SELECT id, course_id, name, nonxlist_course_id FROM public.course_sections \
+            "SELECT id, course_id, name, nonxlist_course_id FROM course_sections \
              WHERE root_account_id = $1 AND course_id = $2 AND {col_sql} = $3 \
                AND workflow_state <> 'deleted' ORDER BY id LIMIT 1"
         );
@@ -7676,7 +7803,7 @@ pub async fn find_active_section_by_sis(
             .await
     } else {
         let q = format!(
-            "SELECT id, course_id, name, nonxlist_course_id FROM public.course_sections \
+            "SELECT id, course_id, name, nonxlist_course_id FROM course_sections \
              WHERE root_account_id = $1 AND {col_sql} = $2 \
                AND workflow_state <> 'deleted' ORDER BY id LIMIT 1"
         );
@@ -7695,8 +7822,8 @@ pub async fn user_is_course_student_incl_future(
     user_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments e \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT EXISTS(SELECT 1 FROM enrollments e \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND e.user_id = $2 \
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
            AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active'))",
@@ -7715,9 +7842,9 @@ pub async fn grading_period_assignments_for_student(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT s.assignment_id \
-         FROM public.submissions s \
-         INNER JOIN public.assignments a ON a.id = s.assignment_id \
-         INNER JOIN public.enrollments e ON e.user_id = s.user_id \
+         FROM submissions s \
+         INNER JOIN assignments a ON a.id = s.assignment_id \
+         INNER JOIN enrollments e ON e.user_id = s.user_id \
          WHERE s.workflow_state <> 'deleted' \
            AND s.grading_period_id = $2 \
            AND s.user_id = $3 \
@@ -7740,12 +7867,12 @@ pub async fn course_new_quizzes_assignment_ids(
     course_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT a.id FROM public.assignments a \
+        "SELECT a.id FROM assignments a \
          WHERE a.context_id = $1 AND a.context_type = 'Course' \
            AND a.workflow_state <> 'deleted' \
            AND EXISTS ( \
-             SELECT 1 FROM public.content_tags ct \
-             INNER JOIN public.context_external_tools cet ON cet.id = ct.content_id \
+             SELECT 1 FROM content_tags ct \
+             INNER JOIN context_external_tools cet ON cet.id = ct.content_id \
              WHERE ct.context_type = 'Assignment' AND ct.context_id = a.id \
                AND ct.content_type = 'ContextExternalTool' AND cet.tool_id = 'Quizzes 2' \
            )",
@@ -7785,8 +7912,8 @@ pub async fn bucket_student_submissions(
             "SELECT s.assignment_id, a.parent_assignment_id, s.user_id, s.cached_due_date, \
                     a.submission_types, s.submission_type, s.workflow_state, \
                     s.score::float8 AS score, s.excused, s.grade_matches_current_submission \
-             FROM public.submissions s \
-             INNER JOIN public.assignments a ON a.id = s.assignment_id \
+             FROM submissions s \
+             INNER JOIN assignments a ON a.id = s.assignment_id \
              WHERE a.context_id = $1 AND a.context_type = 'Course' \
                AND a.workflow_state <> 'deleted' \
                AND (a.id = ANY($2) OR (a.type = 'SubAssignment' AND a.parent_assignment_id = ANY($2))) \
@@ -7803,8 +7930,8 @@ pub async fn bucket_student_submissions(
             "SELECT s.assignment_id, a.parent_assignment_id, s.user_id, s.cached_due_date, \
                     a.submission_types, s.submission_type, s.workflow_state, \
                     s.score::float8 AS score, s.excused, s.grade_matches_current_submission \
-             FROM public.submissions s \
-             INNER JOIN public.assignments a ON a.id = s.assignment_id \
+             FROM submissions s \
+             INNER JOIN assignments a ON a.id = s.assignment_id \
              WHERE a.context_id = $1 AND a.context_type = 'Course' \
                AND a.workflow_state <> 'deleted' \
                AND a.id = ANY($2) \
@@ -7827,7 +7954,7 @@ pub async fn hide_submissions_for_mute(
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let subs: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id, user_id FROM public.submissions \
+        "SELECT id, user_id FROM submissions \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(asg_id)
@@ -7918,7 +8045,7 @@ pub async fn invisible_adhoc_override_students(
     visible_user_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_id FROM public.assignment_override_students \
+        "SELECT user_id FROM assignment_override_students \
          WHERE assignment_override_id = $1 AND workflow_state = 'active' \
            AND NOT (user_id = ANY($2)) ORDER BY id",
     )
@@ -8022,7 +8149,6 @@ pub async fn destroy_assignment_extra_cascades(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, asg_id).await?;
-    let __res = {
     sqlx::query(
         "UPDATE lti_resource_links SET workflow_state = 'deleted', updated_at = $2 \
          WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted'",
@@ -8051,20 +8177,8 @@ pub async fn destroy_assignment_extra_cascades(
         .bind(scope.stored(asg_id)?)
         .execute(&mut *scope.tx)
         .await?;
-    sqlx::query(
-        "DELETE FROM scheduled_smart_alerts \
-         WHERE (context_type = 'Assignment' AND context_id = $1) \
-            OR (context_type = 'AssignmentOverride' AND context_id IN ( \
-              SELECT id FROM assignment_overrides WHERE assignment_id = $1))",
-    )
-    .bind(scope.stored(asg_id)?)
-    .execute(&mut *scope.tx)
-    .await
-    .map(drop)
-
-    }?;
     scope.tx.commit().await?;
-    Ok(__res)
+    crate::assignments_submittable::delete_destroyed_assignment_alerts(pool, asg_id).await
 }
 
 /// 10. Set `ab_guid` array on an assignment.
@@ -8114,8 +8228,8 @@ pub async fn assignment_subs_have_student_submissions(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.submissions s \
-           INNER JOIN public.assignments a ON a.id = s.assignment_id \
+           SELECT 1 FROM submissions s \
+           INNER JOIN assignments a ON a.id = s.assignment_id \
            WHERE a.parent_assignment_id = $1 AND a.workflow_state <> 'deleted' \
              AND s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL \
              AND s.user_id IS NOT NULL \
@@ -8292,7 +8406,7 @@ pub async fn find_active_attachment_for_lod(
     sqlx::query_as(
         "SELECT id, display_name, workflow_state, file_state, unlock_at, lock_at, \
                 COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides, root_account_id \
-         FROM public.attachments \
+         FROM attachments \
          WHERE id = $1 AND context_type = 'Course' AND context_id = $2 \
            AND file_state <> 'deleted' AND deleted_at IS NULL LIMIT 1",
     )
@@ -8337,7 +8451,7 @@ pub async fn find_wiki_page_for_assignment(
     asg_id: i64,
 ) -> Result<Option<(i64, String, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, COALESCE(url, ''), workflow_state FROM public.wiki_pages \
+        "SELECT id, COALESCE(url, ''), workflow_state FROM wiki_pages \
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
     )
     .bind(asg_id)
@@ -8360,7 +8474,7 @@ pub async fn active_assignment_titles_starting_with_escaped(
     }
     pat.push('%');
     sqlx::query_scalar(
-        "SELECT title FROM public.assignments \
+        "SELECT title FROM assignments \
          WHERE context_id = $1 AND context_type = 'Course' \
            AND workflow_state <> 'deleted' AND title LIKE $2 ESCAPE '\\'",
     )
@@ -8379,7 +8493,7 @@ pub async fn rubric_outcome_friendly_descriptions(
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT learning_outcome_id, description FROM public.outcome_friendly_descriptions \
+        "SELECT learning_outcome_id, description FROM outcome_friendly_descriptions \
          WHERE learning_outcome_id = ANY($1) AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(outcome_ids)
@@ -8802,7 +8916,7 @@ pub async fn update_peer_review_submission_after_ar_destroy(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let active_assessor: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(assessor_id)
     .fetch_one(pool)
@@ -8811,7 +8925,7 @@ pub async fn update_peer_review_submission_after_ar_destroy(
         return Ok(());
     }
     let sub_row: Option<(i64, String, Option<NaiveDateTime>)> = sqlx::query_as(
-        "SELECT id, workflow_state, submitted_at FROM public.submissions \
+        "SELECT id, workflow_state, submitted_at FROM submissions \
          WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' LIMIT 1",
     )
     .bind(sub_asg_id)
@@ -8825,7 +8939,7 @@ pub async fn update_peer_review_submission_after_ar_destroy(
         return Ok(());
     }
     let req_count: i64 = sqlx::query_scalar::<_, Option<i32>>(
-        "SELECT peer_review_count FROM public.assignments WHERE id = $1",
+        "SELECT peer_review_count FROM assignments WHERE id = $1",
     )
     .bind(sub_asg_id)
     .fetch_optional(pool)
@@ -8833,8 +8947,8 @@ pub async fn update_peer_review_submission_after_ar_destroy(
     .flatten()
     .unwrap_or(0) as i64;
     let completed_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.assessment_requests ar \
-         INNER JOIN public.submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
+        "SELECT COUNT(*) FROM assessment_requests ar \
+         INNER JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
          WHERE ar.workflow_state = 'completed' AND ar.assessor_id = $1 AND s.assignment_id = $2",
     )
     .bind(assessor_id)
@@ -8854,7 +8968,7 @@ pub async fn update_peer_review_submission_after_ar_destroy(
         return Ok(());
     }
     let has_rubric: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.rubric_associations \
+        "SELECT EXISTS(SELECT 1 FROM rubric_associations \
          WHERE association_type = 'Assignment' AND association_id = $1 AND workflow_state = 'active')",
     )
     .bind(parent_asg_id)
@@ -8862,9 +8976,9 @@ pub async fn update_peer_review_submission_after_ar_destroy(
     .await?;
     let times: Vec<Option<NaiveDateTime>> = if has_rubric {
         sqlx::query_scalar(
-            "SELECT ra.created_at FROM public.assessment_requests ar \
-             INNER JOIN public.submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
-             INNER JOIN public.rubric_assessments ra ON ra.id = ar.rubric_assessment_id \
+            "SELECT ra.created_at FROM assessment_requests ar \
+             INNER JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
+             INNER JOIN rubric_assessments ra ON ra.id = ar.rubric_assessment_id \
              WHERE ar.workflow_state = 'completed' AND ar.assessor_id = $1 AND s.assignment_id = $2 \
              ORDER BY ra.created_at ASC LIMIT $3",
         )
@@ -8875,9 +8989,9 @@ pub async fn update_peer_review_submission_after_ar_destroy(
         .await?
     } else {
         sqlx::query_scalar(
-            "SELECT MIN(sc.created_at) FROM public.assessment_requests ar \
-             INNER JOIN public.submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
-             INNER JOIN public.submission_comments sc ON sc.assessment_request_id = ar.id AND sc.draft = FALSE \
+            "SELECT MIN(sc.created_at) FROM assessment_requests ar \
+             INNER JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
+             INNER JOIN submission_comments sc ON sc.assessment_request_id = ar.id AND sc.draft = FALSE \
              WHERE ar.workflow_state = 'completed' AND ar.assessor_id = $1 AND s.assignment_id = $2 \
              GROUP BY ar.id ORDER BY MIN(sc.created_at) ASC LIMIT $3",
         )
@@ -8920,11 +9034,11 @@ pub async fn student_sidebar_peer_reviews(
         "SELECT ar.id, ar.workflow_state, s.user_id AS asset_user_id, \
                 s.anonymous_id AS asset_anonymous_id, au.name AS asset_user_name, \
                 au.pronouns AS asset_user_pronouns \
-         FROM public.assessment_requests ar \
-         INNER JOIN public.submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id \
-         LEFT JOIN public.users au ON au.id = s.user_id \
+         FROM assessment_requests ar \
+         INNER JOIN submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id \
+         LEFT JOIN users au ON au.id = s.user_id \
          WHERE ar.assessor_asset_type = 'Submission' AND ar.assessor_asset_id = $2 \
-           AND ar.user_id IN (SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $1 \
+           AND ar.user_id IN (SELECT e.user_id FROM enrollments e WHERE e.course_id = $1 \
                 AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
          ORDER BY ar.id",
     )
@@ -8952,8 +9066,8 @@ pub async fn find_course_student_by_sis(
         _ => return Ok(None),
     };
     let q = format!(
-        "SELECT e.user_id FROM public.enrollments e \
-         JOIN public.pseudonyms p ON p.user_id = e.user_id \
+        "SELECT e.user_id FROM enrollments e \
+         JOIN pseudonyms p ON p.user_id = e.user_id \
            AND p.account_id = $2 \
            AND p.workflow_state <> 'deleted' \
          WHERE e.course_id = $1 \
@@ -9009,8 +9123,8 @@ pub async fn user_shares_active_section_with(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments ev \
-           INNER JOIN public.enrollments et \
+           SELECT 1 FROM enrollments ev \
+           INNER JOIN enrollments et \
              ON et.course_id = ev.course_id AND et.course_section_id = ev.course_section_id \
            WHERE ev.course_id = $1 AND ev.user_id = $2 \
              AND ev.workflow_state NOT IN ('deleted', 'rejected', 'inactive', 'completed') \
@@ -9035,7 +9149,7 @@ pub async fn user_enrolled_in_section(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments \
+           SELECT 1 FROM enrollments \
            WHERE course_id = $1 AND course_section_id = $2 AND user_id = $3 \
              AND type IN ('TeacherEnrollment', 'TaEnrollment') \
              AND workflow_state = 'active' \
@@ -9054,7 +9168,7 @@ pub async fn user_enrolled_in_section(
 /// 42. `PluginSetting.settings_for_plugin(:assignment_freezer)` raw YAML settings (None if disabled or missing).
 pub async fn assignment_freezer_settings(pool: &PgPool) -> Result<Option<String>, sqlx::Error> {
     let row: Option<(Option<String>, Option<bool>)> = sqlx::query_as(
-        "SELECT settings, disabled FROM public.plugin_settings WHERE name = 'assignment_freezer' LIMIT 1",
+        "SELECT settings, disabled FROM plugin_settings WHERE name = 'assignment_freezer' LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
@@ -9072,7 +9186,7 @@ pub async fn group_has_frozen_assignment(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.assignments \
+           SELECT 1 FROM assignments \
            WHERE context_id = $1 AND context_type = 'Course' \
              AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
              AND freeze_on_copy = TRUE AND copied = TRUE \
@@ -9091,7 +9205,7 @@ pub async fn assignment_is_frozen_copy(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COALESCE(freeze_on_copy, FALSE) AND COALESCE(copied, FALSE) \
-         FROM public.assignments WHERE id = $1",
+         FROM assignments WHERE id = $1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -9118,11 +9232,11 @@ pub async fn similarity_text(
     sqlx::query_as(
         "WITH chain AS (
            SELECT turnitin_pledge, turnitin_comments, array_position($2::bigint[], id) AS rank
-           FROM public.accounts WHERE id = ANY($2)
+           FROM accounts WHERE id = ANY($2)
          )
          SELECT (SELECT turnitin_pledge FROM chain WHERE turnitin_pledge ~ '[^[:space:]]' ORDER BY rank LIMIT 1),
                 (SELECT turnitin_comments FROM chain WHERE turnitin_comments ~ '[^[:space:]]' ORDER BY rank LIMIT 1),
-                turnitin_comments FROM public.courses WHERE id = $1",
+                turnitin_comments FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .bind(nearest_first)
@@ -9135,7 +9249,7 @@ pub async fn message_capabilities(
     proxy_ids: &[i64],
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT capabilities FROM public.lti_message_handlers
+        "SELECT capabilities FROM lti_message_handlers
          WHERE tool_proxy_id = ANY($1) AND capabilities IS NOT NULL",
     )
     .bind(proxy_ids)
@@ -9154,25 +9268,25 @@ pub async fn similarity_tool(
 ) -> Result<Option<(i64, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "WITH lookup AS (
-           SELECT l.* FROM public.assignment_configuration_tool_lookups l
-           LEFT JOIN public.context_external_tools t ON t.id = l.tool_id
+           SELECT l.* FROM assignment_configuration_tool_lookups l
+           LEFT JOIN context_external_tools t ON t.id = l.tool_id
            WHERE l.assignment_id = $1 AND (l.tool_type = 'Lti::MessageHandler'
               OR (l.tool_type = 'ContextExternalTool' AND t.id IS NOT NULL))
            ORDER BY l.tool_type, l.id LIMIT 1
          ), bindings AS (
            SELECT DISTINCT ON (tool_proxy_id) tool_proxy_id, enabled,
               CASE WHEN context_type = 'Course' THEN 0 ELSE array_position($3::bigint[], context_id) END AS rank
-           FROM public.lti_tool_proxy_bindings
+           FROM lti_tool_proxy_bindings
            WHERE (context_type = 'Course' AND context_id = $2)
               OR (context_type = 'Account' AND context_id = ANY($3))
            ORDER BY tool_proxy_id, rank
          ), matches AS (
            SELECT p.*, r.id AS resource_id, b.rank, b.enabled
-           FROM lookup l JOIN public.lti_product_families f
+           FROM lookup l JOIN lti_product_families f
              ON f.product_code = l.tool_product_code AND f.vendor_code = l.tool_vendor_code
-           JOIN public.lti_tool_proxies p ON p.product_family_id = f.id AND p.workflow_state = 'active'
+           JOIN lti_tool_proxies p ON p.product_family_id = f.id AND p.workflow_state = 'active'
            JOIN bindings b ON b.tool_proxy_id = p.id
-           JOIN public.lti_resource_handlers r
+           JOIN lti_resource_handlers r
              ON r.tool_proxy_id = p.id AND r.resource_type_code = l.tool_resource_type_code
          ), resource AS (
            SELECT resource_id FROM matches WHERE enabled
@@ -9183,10 +9297,10 @@ pub async fn similarity_tool(
          SELECT tool_id, tool_type, NULL::text FROM lookup WHERE tool_type = 'ContextExternalTool'
          UNION ALL
          SELECT m.id, l.tool_type, p.raw_data FROM lookup l
-         JOIN public.lti_message_handlers m ON m.id = COALESCE(l.tool_id, (
-             SELECT id FROM public.lti_message_handlers WHERE resource_handler_id = (SELECT resource_id FROM resource)
+         JOIN lti_message_handlers m ON m.id = COALESCE(l.tool_id, (
+             SELECT id FROM lti_message_handlers WHERE resource_handler_id = (SELECT resource_id FROM resource)
              AND message_type = 'basic-lti-launch-request' ORDER BY id LIMIT 1))
-         JOIN public.lti_tool_proxies p ON p.id = m.tool_proxy_id
+         JOIN lti_tool_proxies p ON p.id = m.tool_proxy_id
          WHERE l.tool_type = 'Lti::MessageHandler' AND NOT COALESCE((
              SELECT enabled AND migrated_to_context_external_tool_id IS NOT NULL
              FROM matches ORDER BY rank, id DESC LIMIT 1), false)",
@@ -9273,7 +9387,7 @@ pub async fn create_coupled_line_item(
 
 pub async fn quiz_posts_to_sis(pool: &PgPool, quiz: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.quizzes q JOIN public.assignments a ON a.id = q.assignment_id
+        "SELECT EXISTS(SELECT 1 FROM quizzes q JOIN assignments a ON a.id = q.assignment_id
                         WHERE q.id = $1 AND a.post_to_sis)",
     )
     .bind(quiz)
@@ -9387,9 +9501,9 @@ pub async fn set_annotation_copy_defaults(pool: &PgPool, id: i64) -> Result<(), 
 pub async fn assignment_quiz_tool(pool: &PgPool, id: i64) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT tool.id, tool.lti_version
-         FROM public.assignments a JOIN public.content_tags t
+         FROM assignments a JOIN content_tags t
             ON t.context_type='Assignment' AND t.context_id=a.id AND t.content_type='ContextExternalTool'
-         JOIN public.context_external_tools tool ON tool.id=t.content_id
+         JOIN context_external_tools tool ON tool.id=t.content_id
          WHERE a.id=$1 AND a.submission_types='external_tool' AND tool.tool_id='Quizzes 2'
          ORDER BY t.id LIMIT 1",
     ).bind(id).fetch_optional(pool).await

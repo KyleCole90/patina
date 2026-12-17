@@ -108,7 +108,7 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
         })
         .unwrap_or_default();
     f.enabled_plugins = sqlx::query_scalar(
-        "SELECT name FROM public.plugin_settings WHERE NOT COALESCE(disabled, false)",
+        "SELECT name FROM plugin_settings WHERE NOT COALESCE(disabled, false)",
     )
     .fetch_all(pool)
     .await?;

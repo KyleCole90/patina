@@ -362,7 +362,7 @@ pub async fn list_content_migrations(
 /// ContentMigration.find for the global academic benchmarks controller.
 pub async fn content_migration_by_id(pool: &PgPool, id: i64) -> Result<Option<ContentMigrationRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {CM_COLS} FROM public.content_migrations WHERE id = $1"
+        "SELECT {CM_COLS} FROM content_migrations WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -4865,10 +4865,10 @@ pub async fn web_export_page_rows(
     let rows: Vec<WebExportPageRow> = sqlx::query_as(&format!(
         "SELECT ce.id, ce.export_type, ce.workflow_state, ce.created_at, \
                 a.id AS attachment_id, a.uuid AS attachment_uuid, \
-                EXISTS(SELECT 1 FROM public.content_shares cs WHERE cs.user_id = ce.user_id AND cs.content_export_id = ce.id) AS has_content_share \
-         FROM public.content_exports ce \
-         LEFT JOIN public.epub_exports ee ON ee.content_export_id = ce.id \
-         LEFT JOIN public.attachments a ON a.id = ce.attachment_id \
+                EXISTS(SELECT 1 FROM content_shares cs WHERE cs.user_id = ce.user_id AND cs.content_export_id = ce.id) AS has_content_share \
+         FROM content_exports ce \
+         LEFT JOIN epub_exports ee ON ee.content_export_id = ce.id \
+         LEFT JOIN attachments a ON a.id = ce.attachment_id \
          WHERE ce.context_type = $1 AND ce.context_id = $2 \
            AND ({vis_clause}) \
            AND ee.id IS NULL \
@@ -4884,8 +4884,8 @@ pub async fn web_export_page_rows(
 
     let running_id: Option<i64> = sqlx::query_scalar(&format!(
         "SELECT ce.id \
-         FROM public.content_exports ce \
-         LEFT JOIN public.epub_exports ee ON ee.content_export_id = ce.id \
+         FROM content_exports ce \
+         LEFT JOIN epub_exports ee ON ee.content_export_id = ce.id \
          WHERE ce.context_type = $1 AND ce.context_id = $2 \
            AND ({vis_clause}) \
            AND ee.id IS NULL \
@@ -4904,7 +4904,7 @@ pub async fn web_export_page_rows(
 /// Whether `Course#can_use_global_identifiers?` is false (a prior CC export used local ids).
 pub async fn course_has_local_id_cc_export(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.content_exports \
+        "SELECT EXISTS (SELECT 1 FROM content_exports \
          WHERE context_type = 'Course' AND context_id = $1 \
            AND export_type IN ('common_cartridge', 'course_copy', 'master_course_copy') \
            AND global_identifiers = false)",
@@ -4922,7 +4922,7 @@ pub async fn find_question_bank_title_by_migration_id(
     migration_id: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     let row: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT title FROM public.assessment_question_banks \
+        "SELECT title FROM assessment_question_banks \
          WHERE context_type = $1 AND context_id = $2 AND migration_id = $3 \
          ORDER BY id ASC LIMIT 1",
     )
@@ -4942,7 +4942,7 @@ pub async fn find_question_bank_title_by_id(
     bank_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     let row: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT title FROM public.assessment_question_banks \
+        "SELECT title FROM assessment_question_banks \
          WHERE context_type = $1 AND context_id = $2 AND id = $3 LIMIT 1",
     )
     .bind(context_type)
@@ -4956,7 +4956,7 @@ pub async fn find_question_bank_title_by_id(
 /// Whether a course has any `content_exports` row.
 pub async fn course_has_content_exports(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.content_exports WHERE context_type = 'Course' AND context_id = $1)",
+        "SELECT EXISTS (SELECT 1 FROM content_exports WHERE context_type = 'Course' AND context_id = $1)",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -4968,9 +4968,9 @@ pub async fn course_has_content_exports(pool: &PgPool, course_id: i64) -> Result
 pub async fn course_export_warning_flags(pool: &PgPool, course_id: i64) -> Result<(bool, bool), sqlx::Error> {
     sqlx::query_as(
         "SELECT
-           EXISTS (SELECT 1 FROM public.courses c JOIN public.grading_standards g ON g.id = c.grading_standard_id
+           EXISTS (SELECT 1 FROM courses c JOIN grading_standards g ON g.id = c.grading_standard_id
                    WHERE c.id = $1 AND g.workflow_state <> 'active'),
-           EXISTS (SELECT 1 FROM public.assignments a JOIN public.grading_standards g ON g.id = a.grading_standard_id
+           EXISTS (SELECT 1 FROM assignments a JOIN grading_standards g ON g.id = a.grading_standard_id
                    WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
                      AND g.workflow_state <> 'active')",
     )
@@ -4982,7 +4982,7 @@ pub async fn course_export_warning_flags(pool: &PgPool, course_id: i64) -> Resul
 /// `course.quizzes.active` (`order(:lock_at, :title, :id)`): (id, title).
 pub async fn course_active_quiz_titles(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, title FROM public.quizzes
+        "SELECT id, title FROM quizzes
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY lock_at, title, id",
     )
@@ -4994,7 +4994,7 @@ pub async fn course_active_quiz_titles(pool: &PgPool, course_id: i64) -> Result<
 /// Whether a user has any `content_exports` row (`context_type = 'User'`).
 pub async fn user_has_content_exports(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.content_exports WHERE context_type = 'User' AND context_id = $1)",
+        "SELECT EXISTS (SELECT 1 FROM content_exports WHERE context_type = 'User' AND context_id = $1)",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -5004,7 +5004,7 @@ pub async fn user_has_content_exports(pool: &PgPool, user_id: i64) -> Result<boo
 /// Whether a user has any non-deleted `submissions` row (`@current_user.submissions.exists?`).
 pub async fn user_has_submissions(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.submissions WHERE user_id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM submissions WHERE user_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -5055,8 +5055,8 @@ pub async fn migration_selection_tools(
            SELECT DISTINCT t.id, t.context_type, t.context_id, t.name, t.url, t.description,
                   t.settings, t.workflow_state, t.tool_id, t.developer_key_id,
                   t.is_rce_favorite, t.lti_version
-           FROM public.context_external_tools t
-           JOIN public.context_external_tool_placements p
+           FROM context_external_tools t
+           JOIN context_external_tool_placements p
              ON p.context_external_tool_id = t.id
            WHERE t.workflow_state NOT IN ('deleted', 'disabled')
              AND p.placement_type::text = 'migration_selection'
@@ -5078,8 +5078,8 @@ pub async fn failed_quizzes2_assignment(
     assignment_id: i64,
 ) -> Result<Option<(Option<i64>, Option<i32>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT g.id, a.position FROM public.assignments a
-         LEFT JOIN public.assignment_groups g ON g.id = a.assignment_group_id
+        "SELECT g.id, a.position FROM assignments a
+         LEFT JOIN assignment_groups g ON g.id = a.assignment_group_id
          WHERE a.id = $1",
     )
     .bind(assignment_id)

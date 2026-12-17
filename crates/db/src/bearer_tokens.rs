@@ -4,7 +4,7 @@
 use sqlx::PgPool;
 
 pub async fn any_with_crypted_token(pool: &PgPool, hashes: &[String]) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.access_tokens WHERE crypted_token = ANY($1))")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM access_tokens WHERE crypted_token = ANY($1))")
         .bind(hashes)
         .fetch_one(pool)
         .await

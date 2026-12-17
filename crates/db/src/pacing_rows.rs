@@ -262,7 +262,7 @@ pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sq
         "SELECT id, name, course_code, account_id, root_account_id, workflow_state, settings,
                 time_zone, locale, start_at, conclude_at, restrict_enrollments_to_course_dates,
                 enrollment_term_id, group_weighting_scheme, created_at
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -272,7 +272,7 @@ pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sq
 pub async fn find_term(pool: &PgPool, id: i64) -> Result<Option<TermRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, start_at, end_at, grading_period_group_id
-         FROM public.enrollment_terms WHERE id = $1",
+         FROM enrollment_terms WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -284,10 +284,10 @@ pub async fn account_chain(pool: &PgPool, account_id: i64) -> Result<Vec<Account
     sqlx::query_as(
         "WITH RECURSIVE chain AS (
            SELECT id, parent_account_id, root_account_id, default_time_zone, default_locale, 0 AS depth
-           FROM public.accounts WHERE id = $1
+           FROM accounts WHERE id = $1
            UNION ALL
            SELECT a.id, a.parent_account_id, a.root_account_id, a.default_time_zone, a.default_locale, c.depth + 1
-           FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id
+           FROM accounts a JOIN chain c ON a.id = c.parent_account_id
            WHERE c.depth < 32
          )
          SELECT id, parent_account_id, root_account_id, default_time_zone, default_locale
@@ -302,7 +302,7 @@ pub async fn find_section(pool: &PgPool, id: i64) -> Result<Option<SectionRow>, 
     sqlx::query_as(
         "SELECT id, course_id, name, workflow_state, start_at, end_at,
                 restrict_enrollments_to_section_dates, created_at
-         FROM public.course_sections WHERE id = $1",
+         FROM course_sections WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -316,7 +316,7 @@ pub async fn find_sections(pool: &PgPool, ids: &[i64]) -> Result<Vec<SectionRow>
     sqlx::query_as(
         "SELECT id, course_id, name, workflow_state, start_at, end_at,
                 restrict_enrollments_to_section_dates, created_at
-         FROM public.course_sections WHERE id = ANY($1)",
+         FROM course_sections WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -327,7 +327,7 @@ pub async fn active_course_sections(pool: &PgPool, course_id: i64) -> Result<Vec
     sqlx::query_as(
         "SELECT id, course_id, name, workflow_state, start_at, end_at,
                 restrict_enrollments_to_section_dates, created_at
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_id = $1 AND workflow_state = 'active'",
     )
     .bind(course_id)
@@ -347,7 +347,7 @@ pub async fn pace_context_sections(
     let mut q = QueryBuilder::<Postgres>::new(
         "SELECT id, course_id, name, workflow_state, start_at, end_at,
                 restrict_enrollments_to_section_dates, created_at
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_id = ",
     );
     q.push_bind(course_id);
@@ -371,7 +371,7 @@ pub async fn pace_context_sections(
 
 /// `course.course_sections.count` (all sections regardless of state).
 pub async fn all_sections_count(pool: &PgPool, course_id: i64) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM public.course_sections WHERE course_id = $1")
+    sqlx::query_scalar("SELECT COUNT(*) FROM course_sections WHERE course_id = $1")
         .bind(course_id)
         .fetch_one(pool)
         .await
@@ -380,7 +380,7 @@ pub async fn all_sections_count(pool: &PgPool, course_id: i64) -> Result<i64, sq
 pub async fn find_enrollment(pool: &PgPool, id: i64) -> Result<Option<EnrollmentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, course_id, course_section_id, type, workflow_state, start_at, created_at
-         FROM public.enrollments WHERE id = $1",
+         FROM enrollments WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -404,8 +404,8 @@ pub async fn pace_context_student_enrollments(
                 enrollments.start_at, enrollments.created_at,
                 users.name AS user_name, users.sortable_name AS user_sortable_name,
                 users.avatar_image_url
-         FROM public.enrollments
-         INNER JOIN public.users ON users.id = enrollments.user_id
+         FROM enrollments
+         INNER JOIN users ON users.id = enrollments.user_id
          WHERE enrollments.course_id = ",
     );
     q.push_bind(course_id);
@@ -441,8 +441,8 @@ pub async fn index_student_enrollments(pool: &PgPool, course_id: i64) -> Result<
                 enrollments.start_at, enrollments.created_at,
                 users.name AS user_name, users.sortable_name AS user_sortable_name,
                 users.avatar_image_url
-         FROM public.enrollments
-         INNER JOIN public.users ON users.id = enrollments.user_id
+         FROM enrollments
+         INNER JOIN users ON users.id = enrollments.user_id
          WHERE enrollments.course_id = $1
            AND enrollments.type = 'StudentEnrollment'
            AND enrollments.workflow_state <> 'deleted'
@@ -456,7 +456,7 @@ pub async fn index_student_enrollments(pool: &PgPool, course_id: i64) -> Result<
 /// `course.student_enrollments.count`.
 pub async fn course_student_enrollments_count(pool: &PgPool, course_id: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.enrollments
+        "SELECT COUNT(*) FROM enrollments
          WHERE course_id = $1
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')",
@@ -473,7 +473,7 @@ pub async fn section_student_enrollments_counts(pool: &PgPool, section_ids: &[i6
     }
     sqlx::query_as(
         "SELECT course_section_id, COUNT(*)
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_section_id = ANY($1)
            AND type = 'StudentEnrollment'
            AND workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')
@@ -496,7 +496,7 @@ pub async fn latest_student_enrollments(
     sqlx::query_as(
         "SELECT DISTINCT ON (user_id)
                 id, user_id, course_id, course_section_id, type, workflow_state, start_at, created_at
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_id = $1
            AND user_id = ANY($2)
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
@@ -517,7 +517,7 @@ pub async fn latest_active_student_enrollment(
 ) -> Result<Option<EnrollmentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, course_id, course_section_id, type, workflow_state, start_at, created_at
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_id = $1
            AND user_id = $2
            AND workflow_state = 'active'
@@ -535,7 +535,7 @@ pub async fn latest_active_student_enrollment(
 pub async fn active_student_enrollments_in_course(pool: &PgPool, course_id: i64) -> Result<Vec<EnrollmentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, course_id, course_section_id, type, workflow_state, start_at, created_at
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_id = $1
            AND workflow_state = 'active'
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')",
@@ -550,7 +550,7 @@ pub async fn user_names(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, Opt
     if user_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, name FROM public.users WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1)")
         .bind(user_ids)
         .fetch_all(pool)
         .await
@@ -559,7 +559,7 @@ pub async fn user_names(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, Opt
 /// Whether `enrollment_dates` has term date overrides or section date restrictions for this course.
 pub async fn has_term_enrollment_overrides(pool: &PgPool, term_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollment_dates_overrides WHERE context_type = 'EnrollmentTerm' AND context_id = $1)",
+        "SELECT EXISTS (SELECT 1 FROM enrollment_dates_overrides WHERE context_type = 'EnrollmentTerm' AND context_id = $1)",
     )
     .bind(term_id)
     .fetch_one(pool)
@@ -573,7 +573,7 @@ pub async fn term_enrollment_override_start_at(
     enrollment_type: &str,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
     let row: Option<(Option<NaiveDateTime>,)> = sqlx::query_as(
-        "SELECT start_at FROM public.enrollment_dates_overrides
+        "SELECT start_at FROM enrollment_dates_overrides
          WHERE context_type = 'EnrollmentTerm'
            AND context_id = $1
            AND enrollment_type = $2
@@ -594,7 +594,7 @@ pub async fn course_paces_not_deleted(pool: &PgPool, course_id: i64) -> Result<V
                 exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                 root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                 time_to_complete_calendar_days
-         FROM public.course_paces
+         FROM course_paces
          WHERE course_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -617,7 +617,7 @@ pub async fn find_pace_in_context(
                     exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                     root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                     time_to_complete_calendar_days
-             FROM public.course_paces
+             FROM course_paces
              WHERE course_id = $1 AND workflow_state <> 'deleted' AND course_section_id = $2
              LIMIT 1",
         )
@@ -631,7 +631,7 @@ pub async fn find_pace_in_context(
                     exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                     root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                     time_to_complete_calendar_days
-             FROM public.course_paces
+             FROM course_paces
              WHERE course_id = $1 AND workflow_state <> 'deleted' AND user_id = $2
              LIMIT 1",
         )
@@ -655,7 +655,7 @@ pub async fn find_primary_pace(
                 exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                 root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                 time_to_complete_calendar_days
-         FROM public.course_paces
+         FROM course_paces
          WHERE course_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
            AND course_section_id IS NULL AND user_id IS NULL
          LIMIT 1"
@@ -664,7 +664,7 @@ pub async fn find_primary_pace(
                 exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                 root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                 time_to_complete_calendar_days
-         FROM public.course_paces
+         FROM course_paces
          WHERE course_id = $1 AND workflow_state <> 'deleted'
            AND course_section_id IS NULL AND user_id IS NULL
          LIMIT 1"
@@ -685,7 +685,7 @@ pub async fn find_context_pace_not_deleted(
                     exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                     root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                     time_to_complete_calendar_days
-             FROM public.course_paces
+             FROM course_paces
              WHERE course_section_id = $1 AND workflow_state <> 'deleted'
              LIMIT 1",
         )
@@ -698,7 +698,7 @@ pub async fn find_context_pace_not_deleted(
                     exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                     root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                     time_to_complete_calendar_days
-             FROM public.course_paces
+             FROM course_paces
              WHERE user_id = $1 AND workflow_state <> 'deleted'
              LIMIT 1",
         )
@@ -722,9 +722,8 @@ pub async fn context_paces_not_deleted(
                 exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                 root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                 time_to_complete_calendar_days
-         FROM public.course_paces
-         WHERE (course_section_id = $1 OR user_id = $2) AND workflow_state <> 'deleted'
-         ORDER BY ctid",
+         FROM course_paces
+         WHERE (course_section_id = $1 OR user_id = $2) AND workflow_state <> 'deleted'",
     )
     .bind(section_id)
     .bind(user_id)
@@ -736,9 +735,8 @@ pub async fn context_paces_not_deleted(
 pub async fn pace_module_items_stored_order(pool: &PgPool, pace_id: i64) -> Result<Vec<CoursePaceModuleItemRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, course_pace_id, duration, module_item_id, root_account_id, created_at, updated_at
-         FROM public.course_pace_module_items
-         WHERE course_pace_id = $1
-         ORDER BY ctid",
+         FROM course_pace_module_items
+         WHERE course_pace_id = $1",
     )
     .bind(pace_id)
     .fetch_all(pool)
@@ -747,7 +745,7 @@ pub async fn pace_module_items_stored_order(pool: &PgPool, pace_id: i64) -> Resu
 
 /// `@pace.user.enrollments.find_by(course_id: @pace.course)` (no `ORDER BY`, `LIMIT 1`).
 pub async fn find_user_enrollment_in_course(pool: &PgPool, user_id: i64, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.enrollments WHERE user_id = $1 AND course_id = $2 LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM enrollments WHERE user_id = $1 AND course_id = $2 LIMIT 1")
         .bind(user_id)
         .bind(course_id)
         .fetch_optional(pool)
@@ -756,7 +754,7 @@ pub async fn find_user_enrollment_in_course(pool: &PgPool, user_id: i64, course_
 
 /// The ids of `user.enrollments.where(course_id:)` (every state and type).
 pub async fn user_enrollment_ids_in_course(pool: &PgPool, user_id: i64, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.enrollments WHERE user_id = $1 AND course_id = $2 ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM enrollments WHERE user_id = $1 AND course_id = $2 ORDER BY id")
         .bind(user_id)
         .bind(course_id)
         .fetch_all(pool)
@@ -768,7 +766,7 @@ pub async fn section_student_counts_by_type(pool: &PgPool, section_id: i64) -> R
     sqlx::query_as(
         "SELECT COUNT(*) FILTER (WHERE type = 'StudentEnrollment'),
                 COUNT(*) FILTER (WHERE type = 'StudentViewEnrollment')
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_section_id = $1
            AND workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')",
     )
@@ -783,7 +781,7 @@ pub async fn find_course_pace(pool: &PgPool, course_id: i64, id: i64) -> Result<
                 exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                 root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                 time_to_complete_calendar_days
-         FROM public.course_paces
+         FROM course_paces
          WHERE course_id = $1 AND id = $2",
     )
     .bind(course_id)
@@ -799,7 +797,7 @@ pub async fn find_section_pace(pool: &PgPool, section_id: i64, id: i64) -> Resul
                 exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                 root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                 time_to_complete_calendar_days
-         FROM public.course_paces
+         FROM course_paces
          WHERE course_section_id = $1 AND id = $2",
     )
     .bind(section_id)
@@ -815,7 +813,7 @@ pub async fn find_user_pace(pool: &PgPool, user_id: i64, id: i64) -> Result<Opti
                 exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
                 root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                 time_to_complete_calendar_days
-         FROM public.course_paces
+         FROM course_paces
          WHERE user_id = $1 AND id = $2",
     )
     .bind(user_id)
@@ -830,7 +828,7 @@ pub async fn pace_duration_sums(pool: &PgPool, pace_ids: &[i64]) -> Result<Vec<(
     }
     sqlx::query_as(
         "SELECT course_pace_id, COALESCE(SUM(duration), 0)::bigint
-         FROM public.course_pace_module_items
+         FROM course_pace_module_items
          WHERE course_pace_id = ANY($1)
          GROUP BY course_pace_id",
     )
@@ -844,8 +842,8 @@ pub async fn pace_module_items(pool: &PgPool, pace_id: i64) -> Result<Vec<Course
     sqlx::query_as(
         "SELECT i.id, i.course_pace_id, i.duration, i.module_item_id, i.root_account_id,
                 i.created_at, i.updated_at
-         FROM public.course_pace_module_items i
-         INNER JOIN public.content_tags t ON t.id = i.module_item_id
+         FROM course_pace_module_items i
+         INNER JOIN content_tags t ON t.id = i.module_item_id
          WHERE i.course_pace_id = $1
          ORDER BY t.position ASC",
     )
@@ -859,7 +857,7 @@ pub async fn course_context_module_tags(pool: &PgPool, course_id: i64) -> Result
     sqlx::query_as(
         "SELECT id, content_id, content_type, context_id, context_type, title, tag_type,
                 context_module_id, position, workflow_state
-         FROM public.content_tags
+         FROM content_tags
          WHERE context_id = $1
            AND context_type = 'Course'
            AND tag_type = 'context_module'
@@ -879,7 +877,7 @@ pub async fn content_tags_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Conte
     sqlx::query_as(
         "SELECT id, content_id, content_type, context_id, context_type, title, tag_type,
                 context_module_id, position, workflow_state
-         FROM public.content_tags
+         FROM content_tags
          WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -893,7 +891,7 @@ pub async fn context_modules_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Co
     }
     sqlx::query_as(
         "SELECT id, name, position, workflow_state
-         FROM public.context_modules
+         FROM context_modules
          WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -905,7 +903,7 @@ pub async fn assignments_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Assign
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, points_possible FROM public.assignments WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, points_possible FROM assignments WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -915,7 +913,7 @@ pub async fn quizzes_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<QuizPoints
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, assignment_id, points_possible FROM public.quizzes WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, assignment_id, points_possible FROM quizzes WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -925,7 +923,7 @@ pub async fn wiki_pages_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<LinkedC
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, assignment_id FROM public.wiki_pages WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, assignment_id FROM wiki_pages WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -935,7 +933,7 @@ pub async fn discussion_topics_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, assignment_id FROM public.discussion_topics WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, assignment_id FROM discussion_topics WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -952,8 +950,8 @@ pub async fn off_pace_counts_by_user(
     }
     sqlx::query_as(
         "SELECT submissions.user_id, COUNT(*)
-         FROM public.submissions
-         INNER JOIN public.assignments ON assignments.id = submissions.assignment_id
+         FROM submissions
+         INNER JOIN assignments ON assignments.id = submissions.assignment_id
          WHERE submissions.course_id = $1
            AND submissions.user_id = ANY($2)
            AND submissions.workflow_state <> 'deleted'
@@ -993,8 +991,8 @@ pub async fn missing_submission_assignment_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT submissions.assignment_id
-         FROM public.submissions
-         INNER JOIN public.assignments ON assignments.id = submissions.assignment_id
+         FROM submissions
+         INNER JOIN assignments ON assignments.id = submissions.assignment_id
          WHERE submissions.course_id = $1
            AND submissions.user_id = $2
            AND submissions.workflow_state <> 'deleted'
@@ -1033,8 +1031,8 @@ pub async fn late_submission_assignment_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT submissions.assignment_id
-         FROM public.submissions
-         LEFT OUTER JOIN public.quiz_submissions ON quiz_submissions.id = submissions.quiz_submission_id
+         FROM submissions
+         LEFT OUTER JOIN quiz_submissions ON quiz_submissions.id = submissions.quiz_submission_id
          WHERE submissions.course_id = $1
            AND submissions.user_id = $2
            AND submissions.workflow_state <> 'deleted'
@@ -1058,7 +1056,7 @@ pub async fn course_blackout_dates(pool: &PgPool, course_id: i64) -> Result<Vec<
     sqlx::query_as(
         "SELECT id, context_type, context_id, start_date, end_date, event_title,
                 created_at, updated_at, root_account_id
-         FROM public.blackout_dates
+         FROM blackout_dates
          WHERE context_type = 'Course' AND context_id = $1
          ORDER BY id ASC",
     )
@@ -1083,7 +1081,7 @@ pub async fn calendar_event_blackout_dates(
                 participants_per_appointment, override_participants_per_appointment, comments,
                 timetable_code, web_conference_id, root_account_id, important_dates, rrule,
                 series_uuid::text AS series_uuid, series_head, blackout_date
-         FROM public.calendar_events
+         FROM calendar_events
          WHERE blackout_date = true
            AND workflow_state <> 'deleted'
            AND start_at IS NOT NULL
@@ -1180,7 +1178,7 @@ pub async fn latest_publish_progress(pool: &PgPool, pace_id: i64) -> Result<Opti
     sqlx::query_as(
         "SELECT id, context_id, context_type, user_id, tag, completion, delayed_job_id,
                 workflow_state, created_at, updated_at, message, results
-         FROM public.progresses
+         FROM progresses
          WHERE context_type = 'CoursePace' AND context_id = $1 AND tag = 'course_pace_publish'
          ORDER BY created_at DESC
          LIMIT 1",
@@ -1199,7 +1197,7 @@ pub async fn pending_publish_progresses(pool: &PgPool, pace_ids: &[i64]) -> Resu
         "SELECT DISTINCT ON (context_id)
                 id, context_id, context_type, user_id, tag, completion, delayed_job_id,
                 workflow_state, created_at, updated_at, message, results
-         FROM public.progresses
+         FROM progresses
          WHERE tag = 'course_pace_publish'
            AND context_type = 'CoursePace'
            AND context_id = ANY($1)
@@ -1468,8 +1466,8 @@ pub async fn soft_delete_course_pace(
 pub async fn is_blueprint_or_child_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT
-           EXISTS (SELECT 1 FROM public.master_courses_master_templates WHERE course_id = $1 AND workflow_state = 'active')
-           OR EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state = 'active')",
+           EXISTS (SELECT 1 FROM master_courses_master_templates WHERE course_id = $1 AND workflow_state = 'active')
+           OR EXISTS (SELECT 1 FROM master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state = 'active')",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -1480,8 +1478,8 @@ pub async fn is_blueprint_or_child_course(pool: &PgPool, course_id: i64) -> Resu
 pub async fn blueprint_status(pool: &PgPool, course_id: i64) -> Result<(bool, bool), sqlx::Error> {
     sqlx::query_as(
         "SELECT
-           EXISTS (SELECT 1 FROM public.master_courses_master_templates WHERE course_id = $1 AND workflow_state = 'active'),
-           EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state = 'active')",
+           EXISTS (SELECT 1 FROM master_courses_master_templates WHERE course_id = $1 AND workflow_state = 'active'),
+           EXISTS (SELECT 1 FROM master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state = 'active')",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -1491,7 +1489,7 @@ pub async fn blueprint_status(pool: &PgPool, course_id: i64) -> Result<(bool, bo
 /// `course.assignments.order("assignments.created_at").pluck(:id)`.
 pub async fn course_assignment_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.assignments
+        "SELECT id FROM assignments
          WHERE context_type = 'Course' AND context_id = $1
          ORDER BY created_at ASC",
     )
@@ -1508,7 +1506,7 @@ pub async fn course_has_grading_periods(
 ) -> Result<bool, sqlx::Error> {
     if let Some(gid) = term_group_id {
         let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.grading_period_groups WHERE id = $1 AND workflow_state <> 'deleted')",
+            "SELECT EXISTS (SELECT 1 FROM grading_period_groups WHERE id = $1 AND workflow_state <> 'deleted')",
         )
         .bind(gid)
         .fetch_one(pool)
@@ -1518,7 +1516,7 @@ pub async fn course_has_grading_periods(
         }
     }
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.grading_period_groups WHERE course_id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM grading_period_groups WHERE course_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -1529,7 +1527,7 @@ pub async fn course_has_grading_periods(
 pub async fn observer_info(pool: &PgPool, course_id: i64, user_id: i64) -> Result<(bool, Vec<i64>), sqlx::Error> {
     let has_been: bool = sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.enrollments
+           SELECT 1 FROM enrollments
            WHERE course_id = $1 AND user_id = $2
              AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted'
          )",
@@ -1539,7 +1537,7 @@ pub async fn observer_info(pool: &PgPool, course_id: i64, user_id: i64) -> Resul
     .fetch_one(pool)
     .await?;
     let observed: Vec<i64> = sqlx::query_scalar(
-        "SELECT associated_user_id FROM public.enrollments
+        "SELECT associated_user_id FROM enrollments
          WHERE course_id = $1 AND user_id = $2
            AND type = 'ObserverEnrollment'
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
@@ -1560,8 +1558,8 @@ pub async fn has_assignment_menu_or_post_grades_tools(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.context_external_tools t
-           JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+           SELECT 1 FROM context_external_tools t
+           JOIN context_external_tool_placements p ON p.context_external_tool_id = t.id
            WHERE t.workflow_state NOT IN ('deleted', 'disabled')
              AND ((t.context_type = 'Course' AND t.context_id = $1)
                   OR (t.context_type = 'Account' AND t.context_id = ANY($2)))
@@ -1580,7 +1578,7 @@ pub async fn has_assignment_menu_or_post_grades_tools(
 /// `course.course_paces.published.find_each`: (id, root_account_id).
 pub async fn published_pace_ids(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, root_account_id FROM public.course_paces
+        "SELECT id, root_account_id FROM course_paces
          WHERE course_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
          ORDER BY id",
     )
@@ -1592,7 +1590,7 @@ pub async fn published_pace_ids(pool: &PgPool, course_id: i64) -> Result<Vec<(i6
 /// `course_pace.course_pace_module_items.find_by(module_item_id:)`.
 pub async fn pace_module_item_id(pool: &PgPool, pace_id: i64, tag_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.course_pace_module_items
+        "SELECT id FROM course_pace_module_items
          WHERE course_pace_id = $1 AND module_item_id = $2 LIMIT 1",
     )
     .bind(pace_id)
@@ -1606,12 +1604,12 @@ pub async fn pace_module_item_id(pool: &PgPool, pace_id: i64, tag_id: i64) -> Re
 pub async fn tag_has_assignment(pool: &PgPool, tag_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.content_tags t
-           JOIN public.assignments a ON a.id = CASE t.content_type
+           SELECT 1 FROM content_tags t
+           JOIN assignments a ON a.id = CASE t.content_type
                WHEN 'Assignment' THEN t.content_id
-               WHEN 'DiscussionTopic' THEN (SELECT assignment_id FROM public.discussion_topics WHERE id = t.content_id)
-               WHEN 'Quizzes::Quiz' THEN (SELECT assignment_id FROM public.quizzes WHERE id = t.content_id)
-               WHEN 'WikiPage' THEN (SELECT assignment_id FROM public.wiki_pages WHERE id = t.content_id)
+               WHEN 'DiscussionTopic' THEN (SELECT assignment_id FROM discussion_topics WHERE id = t.content_id)
+               WHEN 'Quizzes::Quiz' THEN (SELECT assignment_id FROM quizzes WHERE id = t.content_id)
+               WHEN 'WikiPage' THEN (SELECT assignment_id FROM wiki_pages WHERE id = t.content_id)
              END
            WHERE t.id = $1 AND t.tag_type = 'context_module')",
     )
@@ -1683,9 +1681,9 @@ pub struct BulkStudentRow {
 
 impl BulkStudentsQuery {
     fn build<'a>(&'a self, select: &str) -> QueryBuilder<'a, Postgres> {
-        let mut qb = QueryBuilder::new(format!("SELECT {select} FROM public.enrollments"));
+        let mut qb = QueryBuilder::new(format!("SELECT {select} FROM enrollments"));
         if self.search.is_some() || self.sort_desc.is_some() {
-            qb.push(" INNER JOIN public.users ON users.id = enrollments.user_id");
+            qb.push(" INNER JOIN users ON users.id = enrollments.user_id");
         }
         qb.push(" WHERE enrollments.type = 'StudentEnrollment' AND (enrollments.workflow_state<>'deleted') AND enrollments.course_id = ");
         qb.push_bind(self.course_id);
@@ -1734,7 +1732,7 @@ impl BulkStudentsQuery {
 /// `CoursePace.where(course_id:, workflow_state: "active").where.not(user_id: nil).pluck(:user_id)`
 pub async fn active_individual_pace_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT course_paces.user_id FROM public.course_paces
+        "SELECT course_paces.user_id FROM course_paces
          WHERE course_paces.course_id = $1 AND course_paces.workflow_state = 'active'
            AND course_paces.user_id IS NOT NULL",
     )
@@ -1748,7 +1746,7 @@ pub async fn active_sections_unordered(pool: &PgPool, course_id: i64) -> Result<
     sqlx::query_as(
         "SELECT id, course_id, name, workflow_state, start_at, end_at,
                 restrict_enrollments_to_section_dates, created_at
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_sections.course_id = $1 AND course_sections.workflow_state = 'active'",
     )
     .bind(course_id)
@@ -1760,11 +1758,11 @@ pub async fn active_sections_unordered(pool: &PgPool, course_id: i64) -> Result<
 /// it is published. A tag's own workflow state cannot answer that.
 pub async fn published_pace_tags(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT t.id FROM public.content_tags t WHERE t.id = ANY($1) AND CASE t.content_type
-           WHEN 'Assignment' THEN EXISTS (SELECT FROM public.assignments a WHERE a.id=t.content_id AND a.workflow_state='published')
-           WHEN 'Quizzes::Quiz' THEN EXISTS (SELECT FROM public.quizzes q WHERE q.id=t.content_id AND q.workflow_state='available')
-           WHEN 'WikiPage' THEN EXISTS (SELECT FROM public.wiki_pages w WHERE w.id=t.content_id AND w.workflow_state='active')
-           WHEN 'DiscussionTopic' THEN EXISTS (SELECT FROM public.discussion_topics d WHERE d.id=t.content_id AND d.workflow_state='active')
+        "SELECT t.id FROM content_tags t WHERE t.id = ANY($1) AND CASE t.content_type
+           WHEN 'Assignment' THEN EXISTS (SELECT FROM assignments a WHERE a.id=t.content_id AND a.workflow_state='published')
+           WHEN 'Quizzes::Quiz' THEN EXISTS (SELECT FROM quizzes q WHERE q.id=t.content_id AND q.workflow_state='available')
+           WHEN 'WikiPage' THEN EXISTS (SELECT FROM wiki_pages w WHERE w.id=t.content_id AND w.workflow_state='active')
+           WHEN 'DiscussionTopic' THEN EXISTS (SELECT FROM discussion_topics d WHERE d.id=t.content_id AND d.workflow_state='active')
            ELSE false END",
     )
     .bind(ids)

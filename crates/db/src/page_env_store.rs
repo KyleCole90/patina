@@ -32,8 +32,8 @@ pub async fn course_env(pool: &PgPool, course_id: i64) -> Result<Option<CourseEn
                 c.is_public, c.default_wiki_editing_roles, c.start_at, c.conclude_at,
                 c.restrict_enrollments_to_course_dates, c.settings,
                 t.start_at AS term_start_at, t.end_at AS term_end_at
-         FROM public.courses c
-         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         FROM courses c
+         LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
          WHERE c.id = $1",
     )
     .bind(course_id)
@@ -66,7 +66,7 @@ pub async fn account_chain_settings(
         depth += 1;
         let row: Option<AccountSettingRow> = sqlx::query_as(
             "SELECT id, parent_account_id, root_account_id, settings
-             FROM public.accounts WHERE id = $1",
+             FROM accounts WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -95,7 +95,7 @@ pub async fn active_course_sections(
 ) -> Result<Vec<SectionRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, start_at, end_at, restrict_enrollments_to_section_dates
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id",
     )
@@ -135,8 +135,8 @@ pub async fn active_tools_with_placement(
         "SELECT DISTINCT t.id, t.context_type, t.context_id, t.name, t.url, t.description,
                 t.settings, t.workflow_state, t.tool_id, t.developer_key_id,
                 t.is_rce_favorite, t.lti_version
-         FROM public.context_external_tools t
-         JOIN public.context_external_tool_placements p
+         FROM context_external_tools t
+         JOIN context_external_tool_placements p
            ON p.context_external_tool_id = t.id
          WHERE t.workflow_state NOT IN ('deleted', 'disabled')
            AND p.placement_type::text = $1
@@ -160,7 +160,7 @@ pub async fn wiki_page_max_version(
     page_id: i64,
 ) -> Result<Option<i32>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT MAX(number) FROM public.versions
+        "SELECT MAX(number) FROM versions
          WHERE versionable_type = 'WikiPage' AND versionable_id = $1",
     )
     .bind(page_id)
@@ -173,7 +173,7 @@ pub async fn user_created_at(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
-    sqlx::query_scalar("SELECT created_at FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT created_at FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -189,8 +189,8 @@ pub async fn student_has_course_submissions(
     sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1
-           FROM public.submissions s
-           JOIN public.assignments a ON a.id = s.assignment_id
+           FROM submissions s
+           JOIN assignments a ON a.id = s.assignment_id
            WHERE s.user_id = $1
              AND a.context_type = 'Course'
              AND a.context_id = $2
@@ -216,7 +216,7 @@ pub async fn course_blueprint_status(
 ) -> Result<BlueprintStatus, sqlx::Error> {
     let is_master: bool = sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.master_courses_master_templates
+           SELECT 1 FROM master_courses_master_templates
            WHERE course_id = $1 AND full_course = true
              AND (workflow_state IS NULL OR workflow_state <> 'deleted')
          )",
@@ -229,7 +229,7 @@ pub async fn course_blueprint_status(
     }
     let is_child: bool = sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.master_courses_child_subscriptions
+           SELECT 1 FROM master_courses_child_subscriptions
            WHERE child_course_id = $1 AND workflow_state = 'active'
          )",
     )
@@ -294,14 +294,14 @@ pub struct CrTriggerAssignmentRow {
 pub async fn active_cr_rules(pool: &PgPool, course_id: i64) -> Result<Vec<CrRuleRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT r.id, r.course_id, r.trigger_assignment_id, r.created_at, r.updated_at
-         FROM public.conditional_release_rules r
+         FROM conditional_release_rules r
          WHERE r.course_id = $1 AND r.deleted_at IS NULL
            AND EXISTS (
              SELECT 1
-             FROM public.conditional_release_scoring_ranges sr
-             JOIN public.conditional_release_assignment_sets s
+             FROM conditional_release_scoring_ranges sr
+             JOIN conditional_release_assignment_sets s
                ON s.scoring_range_id = sr.id AND s.deleted_at IS NULL
-             JOIN public.conditional_release_assignment_set_associations a
+             JOIN conditional_release_assignment_set_associations a
                ON a.assignment_set_id = s.id AND a.deleted_at IS NULL
              WHERE sr.rule_id = r.id AND sr.deleted_at IS NULL
            )
@@ -322,7 +322,7 @@ pub async fn active_cr_scoring_ranges(
     sqlx::query_as(
         "SELECT id, rule_id, lower_bound::double precision AS lower_bound,
                 upper_bound::double precision AS upper_bound, position, created_at, updated_at
-         FROM public.conditional_release_scoring_ranges
+         FROM conditional_release_scoring_ranges
          WHERE rule_id = ANY($1) AND deleted_at IS NULL
          ORDER BY position ASC NULLS LAST, id ASC",
     )
@@ -340,7 +340,7 @@ pub async fn active_cr_assignment_sets(
     }
     sqlx::query_as(
         "SELECT id, scoring_range_id, position, created_at, updated_at
-         FROM public.conditional_release_assignment_sets
+         FROM conditional_release_assignment_sets
          WHERE scoring_range_id = ANY($1) AND deleted_at IS NULL
          ORDER BY id ASC",
     )
@@ -358,7 +358,7 @@ pub async fn active_cr_assocs(
     }
     sqlx::query_as(
         "SELECT id, assignment_set_id, assignment_id, position, created_at, updated_at
-         FROM public.conditional_release_assignment_set_associations
+         FROM conditional_release_assignment_set_associations
          WHERE assignment_set_id = ANY($1) AND deleted_at IS NULL
          ORDER BY position ASC NULLS LAST, id ASC",
     )
@@ -377,7 +377,7 @@ pub async fn cr_trigger_assignments(
     }
     sqlx::query_as(
         "SELECT id, points_possible, grading_type, grading_standard_id
-         FROM public.assignments
+         FROM assignments
          WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
     )
     .bind(course_id)
@@ -401,8 +401,8 @@ pub async fn find_mark_done_item_by_id(
 ) -> Result<Option<MarkDoneModuleItem>, sqlx::Error> {
     sqlx::query_as(
         "SELECT ct.id AS content_tag_id, cm.id AS context_module_id, cm.completion_requirements
-         FROM public.content_tags ct
-         JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         FROM content_tags ct
+         JOIN context_modules cm ON cm.id = ct.context_module_id
          WHERE ct.id = $1",
     )
     .bind(tag_id)
@@ -421,8 +421,8 @@ pub async fn find_mark_done_items_for_asset(
 ) -> Result<Vec<MarkDoneModuleItem>, sqlx::Error> {
     let sql = if view_unpublished {
         "SELECT ct.id AS content_tag_id, cm.id AS context_module_id, cm.completion_requirements
-         FROM public.content_tags ct
-         JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         FROM content_tags ct
+         JOIN context_modules cm ON cm.id = ct.context_module_id
          WHERE ct.context_type = 'Course' AND ct.context_id = $1
            AND ct.tag_type = 'context_module'
            AND ct.content_type = $2 AND ct.content_id = $3
@@ -430,8 +430,8 @@ pub async fn find_mark_done_items_for_asset(
            AND cm.workflow_state <> 'deleted'"
     } else {
         "SELECT ct.id AS content_tag_id, cm.id AS context_module_id, cm.completion_requirements
-         FROM public.content_tags ct
-         JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         FROM content_tags ct
+         JOIN context_modules cm ON cm.id = ct.context_module_id
          WHERE ct.context_type = 'Course' AND ct.context_id = $1
            AND ct.tag_type = 'context_module'
            AND ct.content_type = $2 AND ct.content_id = $3
@@ -454,7 +454,7 @@ pub async fn module_progression_requirements_met(
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT requirements_met
-         FROM public.context_module_progressions
+         FROM context_module_progressions
          WHERE context_module_id = $1 AND user_id = $2
          ORDER BY id LIMIT 1",
     )
@@ -482,7 +482,7 @@ pub async fn group_context_wiki(
     pool: &PgPool,
     group_id: i64,
 ) -> Result<Option<(Option<String>, Option<i64>, Option<i64>)>, sqlx::Error> {
-    sqlx::query_as("SELECT context_type, context_id, wiki_id FROM public.groups WHERE id = $1")
+    sqlx::query_as("SELECT context_type, context_id, wiki_id FROM groups WHERE id = $1")
         .bind(group_id)
         .fetch_optional(pool)
         .await
@@ -497,21 +497,21 @@ pub async fn has_manageable_course(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.courses
+           SELECT 1 FROM courses
            INNER JOIN (
-             SELECT caa.course_id FROM public.course_account_associations AS caa
-             INNER JOIN public.accounts AS a ON a.id = caa.account_id AND a.workflow_state = 'active'
-             INNER JOIN public.account_users AS au ON au.account_id = a.id AND au.user_id = $1 AND au.workflow_state = 'active'
-             INNER JOIN public.courses AS courses ON courses.id = caa.course_id
-             INNER JOIN public.enrollment_terms AS et ON et.id = courses.enrollment_term_id
+             SELECT caa.course_id FROM course_account_associations AS caa
+             INNER JOIN accounts AS a ON a.id = caa.account_id AND a.workflow_state = 'active'
+             INNER JOIN account_users AS au ON au.account_id = a.id AND au.user_id = $1 AND au.workflow_state = 'active'
+             INNER JOIN courses AS courses ON courses.id = caa.course_id
+             INNER JOIN enrollment_terms AS et ON et.id = courses.enrollment_term_id
              WHERE courses.workflow_state <> 'completed' AND
                ((et.end_at IS NULL OR et.end_at >= $3) OR
                (courses.restrict_enrollments_to_course_dates = true AND courses.conclude_at >= $3))
-             UNION SELECT courses.id AS course_id FROM public.courses
-             INNER JOIN public.enrollments AS e ON e.course_id = courses.id AND e.user_id = $1
+             UNION SELECT courses.id AS course_id FROM courses
+             INNER JOIN enrollments AS e ON e.course_id = courses.id AND e.user_id = $1
                AND e.workflow_state IN ('active') AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
-             INNER JOIN public.enrollment_states AS es ON es.enrollment_id = e.id AND es.state IN ('active')
-             INNER JOIN public.enrollment_terms AS et ON et.id = courses.enrollment_term_id
+             INNER JOIN enrollment_states AS es ON es.enrollment_id = e.id AND es.state IN ('active')
+             INNER JOIN enrollment_terms AS et ON et.id = courses.enrollment_term_id
              WHERE courses.workflow_state <> 'completed' AND
                ((et.end_at IS NULL OR et.end_at >= $3) OR
                (courses.restrict_enrollments_to_course_dates = true AND courses.conclude_at >= $3))

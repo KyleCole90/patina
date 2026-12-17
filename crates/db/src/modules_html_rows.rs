@@ -10,7 +10,7 @@ pub async fn active_module_batch_progress_id(
     course_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.progresses
+        "SELECT id FROM progresses
          WHERE context_type = 'Course'
            AND context_id = $1
            AND tag = 'context_module_batch_update'
@@ -28,7 +28,7 @@ pub async fn course_enrollment_term_id(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT enrollment_term_id FROM public.courses WHERE id = $1")
+    sqlx::query_scalar("SELECT enrollment_term_id FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await
@@ -44,7 +44,7 @@ pub async fn course_has_quiz_lti_tool(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.context_external_tools
+           SELECT 1 FROM context_external_tools
            WHERE workflow_state <> 'deleted'
              AND tool_id = 'Quizzes 2'
              AND (
@@ -70,8 +70,8 @@ pub async fn observed_user_ids_for_course(
     let has_own: bool = sqlx::query_scalar(
         "SELECT EXISTS(
            SELECT 1
-           FROM public.enrollments e
-           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           FROM enrollments e
+           JOIN enrollment_states es ON es.enrollment_id = e.id
            WHERE e.user_id = $1
              AND e.course_id = $2
              AND es.restricted_access = false
@@ -86,11 +86,11 @@ pub async fn observed_user_ids_for_course(
 
     let observed: Vec<(i64, String)> = sqlx::query_as(
         "SELECT u.id, COALESCE(u.sortable_name, u.name, '')
-         FROM public.users u
+         FROM users u
          WHERE u.id IN (
            SELECT DISTINCT e.associated_user_id
-           FROM public.enrollments e
-           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           FROM enrollments e
+           JOIN enrollment_states es ON es.enrollment_id = e.id
            WHERE e.user_id = $1
              AND e.course_id = $2
              AND e.type = 'ObserverEnrollment'
@@ -127,7 +127,7 @@ pub async fn observer_module_students(
 ) -> Result<(bool, Vec<(i64, String)>), sqlx::Error> {
     let obs_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, associated_user_id
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_id = $1
            AND user_id = $2
            AND type = 'ObserverEnrollment'
@@ -148,10 +148,10 @@ pub async fn observer_module_students(
     }
     let valid_students: Vec<(i64, String)> = sqlx::query_as(
         "SELECT u.id, COALESCE(u.name, '')
-         FROM public.users u
+         FROM users u
          WHERE u.id = ANY($1)
            AND EXISTS (
-             SELECT 1 FROM public.enrollments e
+             SELECT 1 FROM enrollments e
              WHERE e.course_id = $2
                AND e.user_id = u.id
                AND e.workflow_state IN ('active', 'completed')
@@ -183,7 +183,7 @@ pub async fn progressions_visible_student_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     let mut candidate_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT associated_user_id
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_id = $1
            AND user_id = $2
            AND type = 'ObserverEnrollment'
@@ -197,7 +197,7 @@ pub async fn progressions_visible_student_ids(
     // `user_is_student?` leaves out the test student (no `include_fake_student`)
     let is_student: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.enrollments
+           SELECT 1 FROM enrollments
            WHERE course_id = $1
              AND user_id = $2
              AND type = 'StudentEnrollment'
@@ -217,8 +217,8 @@ pub async fn progressions_visible_student_ids(
 
     sqlx::query_scalar(
         "SELECT DISTINCT u.id
-         FROM public.users u
-         JOIN public.enrollments e ON e.user_id = u.id
+         FROM users u
+         JOIN enrollments e ON e.user_id = u.id
          WHERE e.course_id = $1
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND e.workflow_state IN ('active', 'invited', 'completed')
@@ -240,7 +240,7 @@ pub async fn user_has_been_teacher(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.enrollments
+           SELECT 1 FROM enrollments
            WHERE course_id = $1
              AND user_id = $2
              AND type = 'TeacherEnrollment'
@@ -260,7 +260,7 @@ pub async fn last_web_zip_export_created_at(
     user_id: i64,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT created_at FROM public.epub_exports
+        "SELECT created_at FROM epub_exports
          WHERE course_id = $1
            AND user_id = $2
            AND type = 'WebZipExport'
@@ -280,8 +280,8 @@ pub async fn dialog_wiki_pages(
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT wp.id, COALESCE(wp.title, '')
-         FROM public.wiki_pages wp
-         JOIN public.courses c ON c.wiki_id = wp.wiki_id
+         FROM wiki_pages wp
+         JOIN courses c ON c.wiki_id = wp.wiki_id
          WHERE c.id = $1 AND wp.workflow_state <> 'deleted'
          ORDER BY LOWER(COALESCE(wp.title, '')), wp.id",
     )
@@ -297,7 +297,7 @@ pub async fn dialog_folders(
 ) -> Result<Vec<(i64, String, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, COALESCE(name, ''), parent_folder_id
-         FROM public.folders
+         FROM folders
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
          ORDER BY name, id",
     )
@@ -313,7 +313,7 @@ pub async fn dialog_combined_active_quizzes(
 ) -> Result<(Vec<(i64, String, &'static str)>, bool), sqlx::Error> {
     let classic: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, COALESCE(title, '')
-         FROM public.quizzes
+         FROM quizzes
          WHERE context_type = 'Course'
            AND context_id = $1
            AND workflow_state <> 'deleted'
@@ -326,14 +326,14 @@ pub async fn dialog_combined_active_quizzes(
 
     let lti: Vec<(i64, String)> = sqlx::query_as(
         "SELECT a.id, COALESCE(a.title, '')
-         FROM public.assignments a
+         FROM assignments a
          WHERE a.context_type = 'Course'
            AND a.context_id = $1
            AND a.workflow_state NOT IN ('deleted', 'deleting', 'duplicating', 'failed_to_duplicate', 'migrating', 'failed_to_migrate')
            AND a.submission_types = 'external_tool'
            AND EXISTS (
-             SELECT 1 FROM public.content_tags ct
-             JOIN public.context_external_tools cet ON cet.id = ct.content_id
+             SELECT 1 FROM content_tags ct
+             JOIN context_external_tools cet ON cet.id = ct.content_id
              WHERE ct.context_type = 'Assignment'
                AND ct.context_id = a.id
                AND ct.content_type = 'ContextExternalTool'
@@ -367,7 +367,7 @@ pub async fn dialog_assignment_groups(
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, COALESCE(name, '')
-         FROM public.assignment_groups
+         FROM assignment_groups
          WHERE context_type = 'Course'
            AND context_id = $1
            AND workflow_state = 'available'
@@ -385,7 +385,7 @@ pub async fn dialog_assignments(
 ) -> Result<Vec<(i64, String, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT a.id, COALESCE(a.title, ''), a.assignment_group_id
-         FROM public.assignments a
+         FROM assignments a
          WHERE a.context_type = 'Course'
            AND a.context_id = $1
            AND a.workflow_state NOT IN ('deleted', 'deleting', 'duplicating', 'failed_to_duplicate', 'migrating', 'failed_to_migrate')
@@ -395,8 +395,8 @@ pub async fn dialog_assignments(
            AND NOT (
              a.submission_types = 'external_tool'
              AND EXISTS (
-               SELECT 1 FROM public.content_tags ct
-               JOIN public.context_external_tools cet ON cet.id = ct.content_id
+               SELECT 1 FROM content_tags ct
+               JOIN context_external_tools cet ON cet.id = ct.content_id
                WHERE ct.context_type = 'Assignment'
                  AND ct.context_id = a.id
                  AND ct.content_type = 'ContextExternalTool'
@@ -418,7 +418,7 @@ pub async fn dialog_discussions(
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, COALESCE(title, '')
-         FROM public.discussion_topics
+         FROM discussion_topics
          WHERE context_type = 'Course'
            AND context_id = $1
            AND workflow_state <> 'deleted'
@@ -441,7 +441,7 @@ pub async fn assignment_ids_with_external_tool_tag(
     }
     sqlx::query_scalar(
         "SELECT DISTINCT context_id
-         FROM public.content_tags
+         FROM content_tags
          WHERE context_type = 'Assignment'
            AND context_id = ANY($1)
            AND workflow_state <> 'deleted'",
@@ -474,7 +474,7 @@ pub async fn sub_assignments_for_parents(
         "SELECT id, parent_assignment_id, \"type\" AS kind, sub_assignment_tag, due_at,
                 COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides,
                 workflow_state
-         FROM public.assignments
+         FROM assignments
          WHERE parent_assignment_id = ANY($1)
            AND workflow_state <> 'deleted'
          ORDER BY id ASC",
@@ -495,7 +495,7 @@ pub async fn student_submissions_for_assignments(
     }
     sqlx::query_as(
         "SELECT assignment_id, workflow_state, submission_type
-         FROM public.submissions
+         FROM submissions
          WHERE user_id = $1
            AND assignment_id = ANY($2)",
     )
@@ -515,7 +515,7 @@ pub async fn assignment_ids_with_active_overrides(
     }
     sqlx::query_scalar(
         "SELECT DISTINCT assignment_id
-         FROM public.assignment_overrides
+         FROM assignment_overrides
          WHERE assignment_id = ANY($1)
            AND workflow_state = 'active'",
     )
@@ -544,12 +544,12 @@ pub async fn folders_by_ids(
     sqlx::query_as(
         "WITH RECURSIVE tree AS (
            SELECT id AS leaf_id, id, parent_folder_id, locked, workflow_state, unlock_at, lock_at
-           FROM public.folders
+           FROM folders
            WHERE id = ANY($1)
            UNION ALL
            SELECT t.leaf_id, f.id, f.parent_folder_id, f.locked, f.workflow_state, f.unlock_at, f.lock_at
            FROM tree t
-           JOIN public.folders f ON f.id = t.parent_folder_id
+           JOIN folders f ON f.id = t.parent_folder_id
          )
          SELECT
            leaf_id AS id,
@@ -572,7 +572,7 @@ pub async fn user_pref_bool(
     key: &str,
 ) -> Result<bool, sqlx::Error> {
     let raw: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT preferences FROM public.users WHERE id = $1",
+        "SELECT preferences FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -589,7 +589,7 @@ pub async fn user_pref_bool(
     // `get_preference` reads the `user_preference_values` row for `:external`
     if matches!(entry, canvas_core::yaml::Value::Symbol(s) if s == "external") {
         let row: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT value FROM public.user_preference_values \
+            "SELECT value FROM user_preference_values \
              WHERE user_id = $1 AND key = $2 AND sub_key IS NULL LIMIT 1",
         )
         .bind(user_id)
@@ -617,7 +617,7 @@ pub async fn student_assignment_set_action_set_ids(
     }
     sqlx::query_scalar(
         "SELECT DISTINCT assignment_set_id
-         FROM public.conditional_release_assignment_set_actions
+         FROM conditional_release_assignment_set_actions
          WHERE student_id = $1
            AND assignment_set_id = ANY($2)",
     )

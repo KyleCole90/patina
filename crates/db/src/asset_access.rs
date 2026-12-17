@@ -64,6 +64,35 @@ pub fn record(id: i64, participated: bool) {
     let _ = ACCESSED.try_with(|c| c.set(Some(Accessed { id, participated })));
 }
 
+/// Localize the trailing Switchman global ID in an `asset_code` (e.g.
+/// `"quizzes:course_20000000000001"` -> `"quizzes:course_1"`), matching
+/// `ApplicationController#log_asset_access`'s `asset.shard.activate`.
+pub fn local_asset_code(code: &str) -> String {
+    let Some((head, tail)) = code.rsplit_once('_') else {
+        return code.to_owned();
+    };
+    let Ok(id) = tail.parse::<i64>() else {
+        return code.to_owned();
+    };
+    let gid = canvas_core::id::GlobalId(id);
+    if gid.shard() == 0 {
+        code.to_owned()
+    } else {
+        format!("{head}_{}", gid.local())
+    }
+}
+
+/// Match `AssetUserAccess#infer_defaults`: `AssetUserAccess.log` runs on
+/// `Shard.current` (the default shard), where looking up an asset on another
+/// shard returns `nil` so `display_name` is `NULL`.
+pub fn default_shard_display_name<'a>(context_id: i64, name: Option<&'a str>) -> Option<&'a str> {
+    if canvas_core::id::GlobalId(context_id).shard() == 0 {
+        name
+    } else {
+        None
+    }
+}
+
 /// `AssetUserAccess#log` for `log_asset_access(asset, category, group, "submit")`:
 /// participate_score bumps, view_score doesn't, action_level becomes participate.
 #[allow(clippy::too_many_arguments)]
@@ -80,10 +109,10 @@ pub async fn log_submit(
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let pool = pool.clone();
-    let asset_code = asset_code.to_owned();
+    let asset_code = local_asset_code(asset_code);
     let asset_category = asset_category.to_owned();
     let asset_group_code = asset_group_code.to_owned();
-    let title = title.map(str::to_owned);
+    let title = default_shard_display_name(course_id, title).map(str::to_owned);
     crate::asset_access::after_answer(async move {
         let pool = &pool;
         let asset_code = asset_code.as_str();
@@ -91,7 +120,7 @@ pub async fn log_submit(
         let asset_group_code = asset_group_code.as_str();
         let title = title.as_deref();
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.asset_user_accesses
+            "SELECT id FROM asset_user_accesses
              WHERE user_id = $1 AND asset_code = $2 AND context_type = 'Course' AND context_id = $3
              ORDER BY id ASC LIMIT 1",
         )
@@ -104,7 +133,7 @@ pub async fn log_submit(
         let membership_type = crate::courses_rows::first_course_enrollment_type(pool, course_id, user_id).await?;
         let id: i64 = match existing {
             Some(id) => {
-                { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query(
                     "UPDATE asset_user_accesses
                      SET participate_score = COALESCE(participate_score, 0) + 1, action_level = 'participate',
                          last_access = $2, updated_at = $2,
@@ -122,7 +151,7 @@ pub async fn log_submit(
                 id
             }
             None => {
-                { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_scalar(
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __raw = sqlx::query_scalar(
                     "INSERT INTO asset_user_accesses
                        (asset_code, asset_group_code, user_id, context_id, context_type, last_access,
                         created_at, updated_at, asset_category, participate_score, action_level,
@@ -158,7 +187,7 @@ pub async fn log_submit_assignment(
     assignment_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let title: Option<String> = sqlx::query_scalar("SELECT title FROM public.assignments WHERE id = $1")
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM assignments WHERE id = $1")
         .bind(assignment_id)
         .fetch_one(pool)
         .await?;

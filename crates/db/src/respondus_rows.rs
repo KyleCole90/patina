@@ -29,8 +29,8 @@ pub async fn token_by_crypted(pool: &PgPool, hashes: &[String]) -> Result<Option
                 k.workflow_state AS key_workflow_state,
                 k.auto_expire_tokens AS key_auto_expire_tokens,
                 k.test_cluster_only AS key_test_cluster_only
-         FROM public.access_tokens t
-         LEFT JOIN public.developer_keys k ON k.id = t.developer_key_id
+         FROM access_tokens t
+         LEFT JOIN developer_keys k ON k.id = t.developer_key_id
          WHERE t.workflow_state <> 'deleted' AND t.crypted_token = ANY($1)
          ORDER BY t.workflow_state = 'active' DESC, t.workflow_state LIMIT 1",
     )
@@ -83,7 +83,7 @@ pub async fn set_pseudonym_persistence_token(
 
 /// `token.user`: any workflow state.
 pub async fn user_state(pool: &PgPool, id: i64) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT workflow_state, time_zone FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT workflow_state, time_zone FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -93,7 +93,7 @@ pub async fn user_state(pool: &PgPool, id: i64) -> Result<Option<(String, Option
 /// association's `ordered` scope) is neither Canvas nor LDAP.
 pub async fn first_active_auth_type(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT auth_type FROM public.authentication_providers
+        "SELECT auth_type FROM authentication_providers
          WHERE account_id = $1 AND workflow_state <> 'deleted'
          ORDER BY position ASC NULLS LAST, id ASC LIMIT 1",
     )
@@ -137,7 +137,7 @@ pub async fn currentish_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<C
     sqlx::query_as(
         "SELECT enrollments.id, enrollments.user_id, enrollments.course_section_id, enrollments.start_at, enrollments.end_at,
                 enrollments.type AS kind, enrollments.course_id, enrollments.workflow_state
-         FROM public.enrollments INNER JOIN public.courses ON courses.id = enrollments.course_id
+         FROM enrollments INNER JOIN courses ON courses.id = enrollments.course_id
          WHERE enrollments.user_id = $1 AND (enrollments.workflow_state='active' AND (courses.workflow_state='available' OR courses.workflow_state IN ('created', 'claimed') AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')) OR enrollments.workflow_state='invited' AND (courses.workflow_state='available' OR courses.workflow_state<>'deleted' AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')))",
     )
     .bind(user_id)
@@ -150,11 +150,11 @@ pub async fn currentish_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<C
 pub async fn temporary_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<CurrentishEnrollment>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id, e.user_id, e.course_section_id, e.start_at, e.end_at, e.type AS kind, e.course_id, e.workflow_state
-           FROM public.communication_channels mine
-           JOIN public.communication_channels cc
+           FROM communication_channels mine
+           JOIN communication_channels cc
              ON cc.workflow_state = 'unconfirmed' AND cc.path_type = 'email' AND LOWER(cc.path) = LOWER(mine.path)
-           JOIN public.users u ON u.id = cc.user_id AND u.workflow_state = 'creation_pending'
-           JOIN public.enrollments e ON e.user_id = u.id AND e.workflow_state = 'invited'
+           JOIN users u ON u.id = cc.user_id AND u.workflow_state = 'creation_pending'
+           JOIN enrollments e ON e.user_id = u.id AND e.workflow_state = 'invited'
            WHERE mine.user_id = $1 AND mine.workflow_state = 'active'
              AND mine.path_type IN ('email', 'personal_email') AND e.user_id <> $1",
     )
@@ -179,7 +179,7 @@ pub async fn enrollment_states(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enrollm
         "SELECT enrollment_id, state, COALESCE(state_is_current, false) AS state_is_current,
                 COALESCE(access_is_current, false) AS access_is_current,
                 COALESCE(restricted_access, false) AS restricted_access, state_started_at, state_valid_until
-         FROM public.enrollment_states WHERE enrollment_id = ANY($1)",
+         FROM enrollment_states WHERE enrollment_id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -187,14 +187,14 @@ pub async fn enrollment_states(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enrollm
 }
 
 pub async fn course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name FROM public.courses WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM courses WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
 }
 
 pub async fn course_id_and_root(pool: &PgPool, id: i64) -> Result<Option<(i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, root_account_id FROM public.courses WHERE id = $1")
+    sqlx::query_as("SELECT id, root_account_id FROM courses WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -229,7 +229,7 @@ pub async fn ensure_user_account_association_with_root(
 }
 
 pub async fn quiz_assignment_and_type(pool: &PgPool, quiz_id: i64) -> Result<Option<(Option<i64>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT assignment_id, quiz_type FROM public.quizzes WHERE id = $1")
+    sqlx::query_as("SELECT assignment_id, quiz_type FROM quizzes WHERE id = $1")
         .bind(quiz_id)
         .fetch_optional(pool)
         .await
@@ -240,7 +240,7 @@ pub async fn quiz_assignment_and_type(pool: &PgPool, quiz_id: i64) -> Result<Opt
 pub async fn quiz_has_student_submissions(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.quiz_submissions
+           SELECT 1 FROM quiz_submissions
            WHERE quiz_id = $1 AND workflow_state <> 'settings_only' AND user_id IS NOT NULL
          )",
     )
@@ -261,7 +261,7 @@ pub async fn clear_quiz_for_replacement(
     let row: Option<(Option<i32>, bool, Option<i64>, Option<i64>, Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT question_count, quiz_data IS NULL, assignment_id, last_assignment_id, quiz_type,
                 CASE WHEN context_type = 'Course' THEN context_id ELSE NULL END
-         FROM public.quizzes WHERE id = $1",
+         FROM quizzes WHERE id = $1",
     )
     .bind(quiz_id)
     .fetch_optional(pool)
@@ -442,7 +442,7 @@ pub async fn clear_bank_for_replacement(pool: &PgPool, bank_id: i64, now: NaiveD
 /// `course.quizzes.active` (the association orders by lock_at, title, id).
 pub async fn active_quizzes(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT quizzes.id, quizzes.title FROM public.quizzes
+        "SELECT quizzes.id, quizzes.title FROM quizzes
          WHERE quizzes.context_id = $1 AND quizzes.context_type = 'Course' AND (quizzes.workflow_state<>'deleted')
          ORDER BY quizzes.lock_at ASC, quizzes.title ASC, quizzes.id ASC",
     )
@@ -454,7 +454,7 @@ pub async fn active_quizzes(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, O
 /// `course.assessment_question_banks.active`: no ORDER BY in Rails either.
 pub async fn active_banks(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT assessment_question_banks.id, assessment_question_banks.title FROM public.assessment_question_banks
+        "SELECT assessment_question_banks.id, assessment_question_banks.title FROM assessment_question_banks
          WHERE assessment_question_banks.context_id = $1 AND assessment_question_banks.context_type = 'Course'
            AND (assessment_question_banks.workflow_state<>'deleted')",
     )
@@ -465,7 +465,7 @@ pub async fn active_banks(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Opt
 
 /// `ContentMigration.find(id)`: its workflow state and YAML settings.
 pub async fn content_migration(pool: &PgPool, id: i64) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT workflow_state, migration_settings FROM public.content_migrations WHERE id = $1")
+    sqlx::query_as("SELECT workflow_state, migration_settings FROM content_migrations WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await

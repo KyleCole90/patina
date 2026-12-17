@@ -104,7 +104,7 @@ pub async fn user_id_by(pool: &PgPool, column: UserColumn, value: &str, root_acc
         UserColumn::LtiId => unscoped("lti_id"),
         UserColumn::Uuid => unscoped("uuid"),
         UserColumn::LtiUserId => "SELECT DISTINCT u.id FROM users u
-             LEFT JOIN public.user_past_lti_ids p ON p.user_id = u.id
+             LEFT JOIN user_past_lti_ids p ON p.user_id = u.id
              WHERE (u.lti_context_id = $1 OR p.user_lti_context_id = $1) AND $2::bigint IS NOT NULL
              ORDER BY u.id LIMIT 2"
             .to_string(),

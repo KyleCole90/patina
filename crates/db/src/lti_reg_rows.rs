@@ -5,9 +5,9 @@ use sqlx::PgPool;
 
 /// `registrations_with_domain`'s joins and condition, after a scope's own
 /// `WHERE` (the domain is bound as `$1`).
-const DOMAIN_JOINS: &str = "LEFT OUTER JOIN public.lti_tool_configurations ON lti_tool_configurations.lti_registration_id = lti_registrations.id \
-     LEFT OUTER JOIN public.lti_ims_registrations ON lti_ims_registrations.lti_registration_id = lti_registrations.id";
-const DOMAIN_COND: &str = "(LOWER(public.lti_tool_configurations.domain) = $1 OR LOWER(public.lti_ims_registrations.lti_tool_configuration->>'domain') = $1) LIMIT 3";
+const DOMAIN_JOINS: &str = "LEFT OUTER JOIN lti_tool_configurations ON lti_tool_configurations.lti_registration_id = lti_registrations.id \
+     LEFT OUTER JOIN lti_ims_registrations ON lti_ims_registrations.lti_registration_id = lti_registrations.id";
+const DOMAIN_COND: &str = "(LOWER(lti_tool_configurations.domain) = $1 OR LOWER(lti_ims_registrations.lti_tool_configuration->>'domain') = $1) LIMIT 3";
 
 pub type DomainHit = (i64, String, Option<String>);
 
@@ -16,13 +16,13 @@ pub type DomainHit = (i64, String, Option<String>);
 pub async fn account_domain_hits(pool: &PgPool, account_id: i64, templates: bool, domain: &str) -> Result<Vec<DomainHit>, sqlx::Error> {
     let copies = if templates { "" } else { " AND lti_registrations.template_registration_id IS NULL" };
     let sql = format!(
-        "SELECT lti_registrations.id, lti_registrations.name, lti_registrations.admin_nickname FROM public.lti_registrations {DOMAIN_JOINS} \
+        "SELECT lti_registrations.id, lti_registrations.name, lti_registrations.admin_nickname FROM lti_registrations {DOMAIN_JOINS} \
          WHERE lti_registrations.workflow_state != 'deleted' AND lti_registrations.account_id = $2{copies} AND {DOMAIN_COND}"
     );
     sqlx::query_as(&sql).bind(domain).bind(account_id).fetch_all(pool).await
 }
 
-const FORCED_ON: &str = "FROM public.lti_registrations INNER JOIN public.lti_registration_account_bindings \
+const FORCED_ON: &str = "FROM lti_registrations INNER JOIN lti_registration_account_bindings \
      ON lti_registration_account_bindings.registration_id = lti_registrations.id";
 const FORCED_ON_WHERE: &str = "lti_registrations.workflow_state != 'deleted' AND lti_registrations.account_id = $2 \
      AND lti_registration_account_bindings.workflow_state = 'on' AND lti_registration_account_bindings.account_id = $2";
@@ -46,8 +46,8 @@ pub async fn forced_on_ids(pool: &PgPool, site_admin: i64) -> Result<Vec<i64>, s
 /// account's `on` bindings to Site Admin or cross-shard registrations.
 pub async fn inherited_on_ids(pool: &PgPool, account_id: i64, site_admin: i64, ids_per_shard: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT lti_registration_account_bindings.registration_id FROM public.lti_registration_account_bindings \
-         LEFT OUTER JOIN public.lti_registrations registration ON registration.id = lti_registration_account_bindings.registration_id \
+        "SELECT lti_registration_account_bindings.registration_id FROM lti_registration_account_bindings \
+         LEFT OUTER JOIN lti_registrations registration ON registration.id = lti_registration_account_bindings.registration_id \
          WHERE lti_registration_account_bindings.workflow_state = 'on' AND lti_registration_account_bindings.account_id = $1 \
          AND (registration.account_id = $2 OR (registration_id > $3))",
     )
@@ -61,7 +61,7 @@ pub async fn inherited_on_ids(pool: &PgPool, account_id: i64, site_admin: i64, i
 /// `Lti::Registration.where(id: ids)` with the domain (any state).
 pub async fn ids_domain_hits(pool: &PgPool, ids: &[i64], domain: &str) -> Result<Vec<DomainHit>, sqlx::Error> {
     let sql = format!(
-        "SELECT lti_registrations.id, lti_registrations.name, lti_registrations.admin_nickname FROM public.lti_registrations {DOMAIN_JOINS} \
+        "SELECT lti_registrations.id, lti_registrations.name, lti_registrations.admin_nickname FROM lti_registrations {DOMAIN_JOINS} \
          WHERE lti_registrations.id = ANY($2) AND {DOMAIN_COND}"
     );
     sqlx::query_as(&sql).bind(domain).bind(ids).fetch_all(pool).await
@@ -69,19 +69,19 @@ pub async fn ids_domain_hits(pool: &PgPool, ids: &[i64], domain: &str) -> Result
 
 /// `[id, root_account_id]` of accounts (any state).
 pub async fn accounts_roots(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, root_account_id FROM public.accounts WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
+    sqlx::query_as("SELECT id, root_account_id FROM accounts WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
 }
 
 /// `[id, account_id, root_account_id]` of courses (any state).
 pub async fn courses_accounts(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, account_id, root_account_id FROM public.courses WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
+    sqlx::query_as("SELECT id, account_id, root_account_id FROM courses WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
 }
 
 /// `ContextExternalTool.active.for_lti_registration(reg, root).find_by(context: root)`.
 pub async fn root_account_deployment(pool: &PgPool, registration_id: i64, templates: bool, account_id: i64) -> Result<Option<i64>, sqlx::Error> {
     let col = if templates { "app_id" } else { "lti_registration_id" };
     let sql = format!(
-        "SELECT id FROM public.context_external_tools WHERE workflow_state NOT IN ('deleted', 'disabled') AND {col} = $1 \
+        "SELECT id FROM context_external_tools WHERE workflow_state NOT IN ('deleted', 'disabled') AND {col} = $1 \
          AND context_type = 'Account' AND context_id = $2 LIMIT 1"
     );
     sqlx::query_scalar(&sql).bind(registration_id).bind(account_id).fetch_optional(pool).await
@@ -90,10 +90,10 @@ pub async fn root_account_deployment(pool: &PgPool, registration_id: i64, templa
 /// `Lti::ContextControl.primary_controls_for(deployments:).pluck(:deployment_id, :available)`.
 pub async fn primary_availabilities(pool: &PgPool, deployment_ids: &[i64]) -> Result<Vec<(i64, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT lti_context_controls.deployment_id, lti_context_controls.available FROM public.lti_context_controls \
-         INNER JOIN public.context_external_tools cet ON cet.id = public.lti_context_controls.deployment_id AND ( \
-           (cet.context_id = public.lti_context_controls.account_id AND cet.context_type = 'Account') OR \
-           (cet.context_id = public.lti_context_controls.course_id AND cet.context_type = 'Course') ) \
+        "SELECT lti_context_controls.deployment_id, lti_context_controls.available FROM lti_context_controls \
+         INNER JOIN context_external_tools cet ON cet.id = lti_context_controls.deployment_id AND ( \
+           (cet.context_id = lti_context_controls.account_id AND cet.context_type = 'Account') OR \
+           (cet.context_id = lti_context_controls.course_id AND cet.context_type = 'Course') ) \
          WHERE lti_context_controls.deployment_id = ANY($1) AND lti_context_controls.workflow_state NOT IN ('deleted', 'deleted_with_context')",
     )
     .bind(deployment_ids)
@@ -105,7 +105,7 @@ pub async fn primary_availabilities(pool: &PgPool, deployment_ids: &[i64]) -> Re
 pub async fn active_account_controls(pool: &PgPool, pairs: &[(i64, i64)]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     let (a, d): (Vec<i64>, Vec<i64>) = pairs.iter().copied().unzip();
     sqlx::query_as(
-        "SELECT account_id, deployment_id FROM public.lti_context_controls \
+        "SELECT account_id, deployment_id FROM lti_context_controls \
          WHERE workflow_state NOT IN ('deleted', 'deleted_with_context') \
          AND ((account_id, deployment_id) IN (SELECT unnest($1::bigint[]), unnest($2::bigint[])))",
     )
@@ -136,8 +136,8 @@ pub async fn tracked_controls(
     let values = |pairs: &[(i64, i64)]| pairs.iter().map(|(c, d)| format!("({c}, {d})")).collect::<Vec<_>>().join(", ");
     let join = |kind: &str, pairs: &[(i64, i64)]| {
         format!(
-            "SELECT lti_context_controls.* FROM public.lti_context_controls INNER JOIN (VALUES {}) AS {kind}_pairs({kind}_id, deployment_id) \
-             ON public.lti_context_controls.{kind}_id = {kind}_pairs.{kind}_id::bigint AND public.lti_context_controls.deployment_id = {kind}_pairs.deployment_id::bigint",
+            "SELECT lti_context_controls.* FROM lti_context_controls INNER JOIN (VALUES {}) AS {kind}_pairs({kind}_id, deployment_id) \
+             ON lti_context_controls.{kind}_id = {kind}_pairs.{kind}_id::bigint AND lti_context_controls.deployment_id = {kind}_pairs.deployment_id::bigint",
             values(pairs)
         )
     };
@@ -182,7 +182,7 @@ pub async fn upsert_controls(db: impl sqlx::PgExecutor<'_>, kind: &str, rows: &[
         .iter()
         .map(|c| {
             let c = if *c == other { format!("{other}_id") } else { (*c).to_string() };
-            format!("public.lti_context_controls.{c} IS NOT DISTINCT FROM excluded.{c}")
+            format!("lti_context_controls.{c} IS NOT DISTINCT FROM excluded.{c}")
         })
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -215,7 +215,7 @@ pub async fn upsert_controls(db: impl sqlx::PgExecutor<'_>, kind: &str, rows: &[
     });
     qb.push(format!(
         " ON CONFLICT ({kind}_id, deployment_id) WHERE ({kind}_id IS NOT NULL) DO UPDATE SET \
-         updated_at = (CASE WHEN ({same}) THEN public.lti_context_controls.updated_at ELSE CURRENT_TIMESTAMP END), {sets} RETURNING id"
+         updated_at = (CASE WHEN ({same}) THEN lti_context_controls.updated_at ELSE CURRENT_TIMESTAMP END), {sets} RETURNING id"
     ));
     qb.build_query_scalar().fetch_all(db).await
 }
@@ -265,7 +265,7 @@ pub async fn active_control_exists(
 ) -> Result<bool, sqlx::Error> {
     let col = if templates { "app_id" } else { "registration_id" };
     sqlx::query_scalar(&format!(
-        "SELECT EXISTS(SELECT 1 FROM public.lti_context_controls WHERE {col} = $1 \
+        "SELECT EXISTS(SELECT 1 FROM lti_context_controls WHERE {col} = $1 \
          AND workflow_state NOT IN ('deleted', 'deleted_with_context') \
          AND ($2::bigint IS NULL OR account_id = $2) AND ($3::bigint IS NULL OR course_id = $3) \
          AND deployment_id = $4 AND registration_id = $1)"
@@ -288,7 +288,7 @@ pub async fn find_control(
     registration_id: i64,
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state FROM public.lti_context_controls WHERE account_id IS NOT DISTINCT FROM $1 \
+        "SELECT id, workflow_state FROM lti_context_controls WHERE account_id IS NOT DISTINCT FROM $1 \
          AND course_id IS NOT DISTINCT FROM $2 AND deployment_id = $3 AND registration_id = $4 LIMIT 1",
     )
     .bind(account_id)
@@ -309,7 +309,7 @@ pub async fn control_taken(
     except: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.lti_context_controls WHERE deployment_id = $3 \
+        "SELECT EXISTS(SELECT 1 FROM lti_context_controls WHERE deployment_id = $3 \
          AND account_id IS NOT DISTINCT FROM $1 AND course_id IS NOT DISTINCT FROM $2 AND ($4::bigint IS NULL OR id <> $4))",
     )
     .bind(account_id)
@@ -450,7 +450,7 @@ pub async fn overlay_versions(pool: &PgPool, overlay_id: i64, newest_first: bool
     let order = if newest_first { " ORDER BY created_at DESC" } else { "" };
     sqlx::query_as(&format!(
         "SELECT id, account_id, lti_overlay_id, created_by_id, diff::text AS diff, created_at, updated_at, root_account_id, caused_by_reset \
-         FROM public.lti_overlay_versions WHERE lti_overlay_id = $1{order} LIMIT $2"
+         FROM lti_overlay_versions WHERE lti_overlay_id = $1{order} LIMIT $2"
     ))
     .bind(overlay_id)
     .bind(limit)
@@ -524,7 +524,7 @@ pub async fn history_entries(pool: &PgPool, registration_id: i64, templates: boo
         "SELECT id, root_account_id, lti_registration_id, created_by_id, diff::text AS diff, update_type, comment, created_at, updated_at, \
          old_configuration::text AS old_configuration, new_configuration::text AS new_configuration, \
          old_context_controls::text AS old_context_controls, new_context_controls::text AS new_context_controls \
-         FROM public.lti_registration_history_entries WHERE {col} = $1 AND root_account_id = $2 \
+         FROM lti_registration_history_entries WHERE {col} = $1 AND root_account_id = $2 \
          ORDER BY created_at DESC, id DESC, created_at, id LIMIT $3"
     ))
     .bind(registration_id)
@@ -562,7 +562,7 @@ const UPDATE_REQUEST_COLS: &str = "id, root_account_id, lti_registration_id, uui
 pub async fn update_request(pool: &PgPool, id: i64, registration_id: Option<i64>, active: bool) -> Result<Option<UpdateRequestRow>, sqlx::Error> {
     let pending = if active { " AND accepted_at IS NULL AND rejected_at IS NULL" } else { "" };
     sqlx::query_as(&format!(
-        "SELECT {UPDATE_REQUEST_COLS} FROM public.lti_registration_update_requests WHERE id = $1 AND ($2::bigint IS NULL OR lti_registration_id = $2){pending} LIMIT 1"
+        "SELECT {UPDATE_REQUEST_COLS} FROM lti_registration_update_requests WHERE id = $1 AND ($2::bigint IS NULL OR lti_registration_id = $2){pending} LIMIT 1"
     ))
     .bind(id)
     .bind(registration_id)
@@ -574,7 +574,7 @@ pub async fn update_request(pool: &PgPool, id: i64, registration_id: Option<i64>
 /// (to see a tie).
 pub async fn newest_update_requests(pool: &PgPool, registration_id: i64) -> Result<Vec<UpdateRequestRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {UPDATE_REQUEST_COLS} FROM public.lti_registration_update_requests WHERE lti_registration_id = $1 ORDER BY created_at DESC LIMIT 2"
+        "SELECT {UPDATE_REQUEST_COLS} FROM lti_registration_update_requests WHERE lti_registration_id = $1 ORDER BY created_at DESC LIMIT 2"
     ))
     .bind(registration_id)
     .fetch_all(pool)
@@ -586,7 +586,7 @@ pub async fn newest_update_requests(pool: &PgPool, registration_id: i64) -> Resu
 /// SQL so Postgres breaks a `created_at` tie the same way.
 pub async fn most_recent_update_request(pool: &PgPool, registration_id: i64) -> Result<Option<UpdateRequestRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {UPDATE_REQUEST_COLS} FROM public.lti_registration_update_requests WHERE lti_registration_id = $1 ORDER BY created_at DESC LIMIT 1"
+        "SELECT {UPDATE_REQUEST_COLS} FROM lti_registration_update_requests WHERE lti_registration_id = $1 ORDER BY created_at DESC LIMIT 1"
     ))
     .bind(registration_id)
     .fetch_optional(pool)
@@ -596,7 +596,7 @@ pub async fn most_recent_update_request(pool: &PgPool, registration_id: i64) -> 
 /// `Lti::RegistrationAccountBinding.active.find_by(account:, registration:)` exists.
 pub async fn active_binding_exists(pool: &PgPool, registration_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.lti_registration_account_bindings WHERE account_id = $1 AND registration_id = $2 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM lti_registration_account_bindings WHERE account_id = $1 AND registration_id = $2 AND workflow_state <> 'deleted')",
     )
     .bind(account_id)
     .bind(registration_id)
@@ -623,7 +623,7 @@ pub async fn reject_update_request(pool: &PgPool, id: i64, today: chrono::NaiveD
 
 /// `rab.developer_key_account_binding_id`.
 pub async fn binding_dkab_id(pool: &PgPool, binding_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT developer_key_account_binding_id FROM public.lti_registration_account_bindings WHERE id = $1")
+    sqlx::query_scalar("SELECT developer_key_account_binding_id FROM lti_registration_account_bindings WHERE id = $1")
         .bind(binding_id)
         .fetch_one(pool)
         .await
@@ -666,8 +666,8 @@ pub async fn delete_dkab_with_root(
 pub async fn dkab(pool: &PgPool, id: i64) -> Result<Option<DkabRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT b.id, b.account_id, b.workflow_state, b.root_account_id, b.developer_key_id, k.name AS key_name, k.account_id AS key_account_id, \
-         EXISTS (SELECT 1 FROM public.lti_tool_configurations c WHERE c.developer_key_id = k.id) AS has_tool_configuration \
-         FROM public.developer_key_account_bindings b JOIN public.developer_keys k ON k.id = b.developer_key_id WHERE b.id = $1",
+         EXISTS (SELECT 1 FROM lti_tool_configurations c WHERE c.developer_key_id = k.id) AS has_tool_configuration \
+         FROM developer_key_account_bindings b JOIN developer_keys k ON k.id = b.developer_key_id WHERE b.id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -678,7 +678,7 @@ pub async fn dkab(pool: &PgPool, id: i64) -> Result<Option<DkabRow>, sqlx::Error
 /// (any state): its id and state.
 pub async fn local_copy(pool: &PgPool, template_id: i64, account_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state FROM public.lti_registrations WHERE template_registration_id = $1 AND account_id = $2 LIMIT 1",
+        "SELECT id, workflow_state FROM lti_registrations WHERE template_registration_id = $1 AND account_id = $2 LIMIT 1",
     )
     .bind(template_id)
     .bind(account_id)
@@ -718,22 +718,22 @@ pub struct Associations {
 }
 
 pub async fn associations(pool: &PgPool, registration_id: i64, templates: bool) -> Result<Associations, sqlx::Error> {
-    let tool_configuration = sqlx::query_as("SELECT id, workflow_state FROM public.lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1")
+    let tool_configuration = sqlx::query_as("SELECT id, workflow_state FROM lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1")
         .bind(registration_id)
         .fetch_optional(pool)
         .await?;
-    let has_ims_registration = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.lti_ims_registrations WHERE lti_registration_id = $1)")
+    let has_ims_registration = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM lti_ims_registrations WHERE lti_registration_id = $1)")
         .bind(registration_id)
         .fetch_one(pool)
         .await?;
     let has_live_binding = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.lti_registration_account_bindings WHERE registration_id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM lti_registration_account_bindings WHERE registration_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(registration_id)
     .fetch_one(pool)
     .await?;
     let column = if templates { "app_id" } else { "lti_registration_id" };
-    let deployment_ids = sqlx::query_scalar(&format!("SELECT id FROM public.context_external_tools WHERE {column} = $1 ORDER BY id"))
+    let deployment_ids = sqlx::query_scalar(&format!("SELECT id FROM context_external_tools WHERE {column} = $1 ORDER BY id"))
         .bind(registration_id)
         .fetch_all(pool)
         .await?;
@@ -899,7 +899,7 @@ pub async fn active_local_copy_id(
     account_id: i64,
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state FROM public.lti_registrations
+        "SELECT id, workflow_state FROM lti_registrations
          WHERE template_registration_id = $1 AND account_id = $2 AND workflow_state <> 'deleted' LIMIT 1",
     )
     .bind(template_id)
@@ -998,9 +998,9 @@ pub async fn developer_key_full(db: impl sqlx::PgExecutor<'_>, id: i64) -> Resul
                 k.redirect_uris::text[] AS redirect_uris, k.icon_url, k.vendor_code,
                 k.public_jwk::text AS public_jwk, k.oidc_initiation_url, k.public_jwk_url, k.scopes,
                 k.require_scopes, k.is_lti_key, k.unified_tool_id, k.workflow_state,
-                (EXISTS (SELECT 1 FROM public.lti_tool_configurations c WHERE c.developer_key_id = k.id)
-                 OR EXISTS (SELECT 1 FROM public.lti_ims_registrations r WHERE r.developer_key_id = k.id)) AS has_tool_configuration
-         FROM public.developer_keys k WHERE k.id = $1",
+                (EXISTS (SELECT 1 FROM lti_tool_configurations c WHERE c.developer_key_id = k.id)
+                 OR EXISTS (SELECT 1 FROM lti_ims_registrations r WHERE r.developer_key_id = k.id)) AS has_tool_configuration
+         FROM developer_keys k WHERE k.id = $1",
     )
     .bind(id)
     .fetch_optional(db)
@@ -1109,7 +1109,7 @@ pub async fn tool_config_for_registration(
     registration_id: i64,
 ) -> Result<Option<ToolConfigFull>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TOOL_CONFIG_FULL_COLS} FROM public.lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1"
+        "SELECT {TOOL_CONFIG_FULL_COLS} FROM lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1"
     ))
     .bind(registration_id)
     .fetch_optional(db)
@@ -1264,7 +1264,7 @@ pub async fn update_ims_registration(
 }
 
 pub async fn ims_unified_tool_id(db: impl sqlx::PgExecutor<'_>, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT unified_tool_id FROM public.lti_ims_registrations WHERE id = $1")
+    sqlx::query_scalar("SELECT unified_tool_id FROM lti_ims_registrations WHERE id = $1")
         .bind(id)
         .fetch_optional(db)
         .await
@@ -1302,7 +1302,7 @@ pub async fn find_reg_binding(
 ) -> Result<Option<RegBindingState>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, workflow_state, created_by_id, updated_by_id, developer_key_account_binding_id
-         FROM public.lti_registration_account_bindings
+         FROM lti_registration_account_bindings
          WHERE registration_id = $1 AND account_id = $2 LIMIT 1",
     )
     .bind(registration_id)
@@ -1391,10 +1391,10 @@ pub async fn find_dkab_for(
     sqlx::query_as(
         "SELECT b.id, b.account_id, b.workflow_state, b.root_account_id, b.developer_key_id,
                 k.name AS key_name, k.account_id AS key_account_id,
-                (EXISTS (SELECT 1 FROM public.lti_tool_configurations c WHERE c.developer_key_id = k.id)
-                 OR EXISTS (SELECT 1 FROM public.lti_ims_registrations r WHERE r.developer_key_id = k.id)) AS has_tool_configuration
-         FROM public.developer_key_account_bindings b
-         JOIN public.developer_keys k ON k.id = b.developer_key_id
+                (EXISTS (SELECT 1 FROM lti_tool_configurations c WHERE c.developer_key_id = k.id)
+                 OR EXISTS (SELECT 1 FROM lti_ims_registrations r WHERE r.developer_key_id = k.id)) AS has_tool_configuration
+         FROM developer_key_account_bindings b
+         JOIN developer_keys k ON k.id = b.developer_key_id
          WHERE b.developer_key_id = $1 AND b.account_id = $2 LIMIT 1",
     )
     .bind(developer_key_id)
@@ -1461,7 +1461,7 @@ pub async fn find_overlay(
 ) -> Result<Option<OverlayState>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, updated_by_id, data::text AS data
-         FROM public.lti_overlays
+         FROM lti_overlays
          WHERE registration_id = $1 AND account_id = $2 LIMIT 1",
     )
     .bind(registration_id)
@@ -1735,7 +1735,7 @@ pub async fn tool_config_for_dk(
     developer_key_id: i64,
 ) -> Result<Option<ToolConfigFull>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TOOL_CONFIG_FULL_COLS} FROM public.lti_tool_configurations WHERE developer_key_id = $1 LIMIT 1"
+        "SELECT {TOOL_CONFIG_FULL_COLS} FROM lti_tool_configurations WHERE developer_key_id = $1 LIMIT 1"
     ))
     .bind(developer_key_id)
     .fetch_optional(db)
@@ -1747,7 +1747,7 @@ pub async fn ims_for_dk(
     developer_key_id: i64,
 ) -> Result<Option<(crate::dev_keys_lti::ImsRegistration, String)>, sqlx::Error> {
     let row: Option<ImsWithMeta> = sqlx::query_as(&format!(
-        "SELECT {IMS_META_COLS} FROM public.lti_ims_registrations WHERE developer_key_id = $1 LIMIT 1"
+        "SELECT {IMS_META_COLS} FROM lti_ims_registrations WHERE developer_key_id = $1 LIMIT 1"
     ))
     .bind(developer_key_id)
     .fetch_optional(db)
@@ -1763,7 +1763,7 @@ pub async fn ims_by_id(
     id: i64,
 ) -> Result<Option<(crate::dev_keys_lti::ImsRegistration, String, i64)>, sqlx::Error> {
     let row: Option<ImsWithMeta> = sqlx::query_as(&format!(
-        "SELECT {IMS_META_COLS} FROM public.lti_ims_registrations WHERE id = $1 LIMIT 1"
+        "SELECT {IMS_META_COLS} FROM lti_ims_registrations WHERE id = $1 LIMIT 1"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -1776,7 +1776,7 @@ pub async fn ims_by_guid(
     guid: &str,
 ) -> Result<Option<(crate::dev_keys_lti::ImsRegistration, String, i64)>, sqlx::Error> {
     let row: Option<ImsWithMeta> = sqlx::query_as(&format!(
-        "SELECT {IMS_META_COLS} FROM public.lti_ims_registrations WHERE guid = $1 LIMIT 1"
+        "SELECT {IMS_META_COLS} FROM lti_ims_registrations WHERE guid = $1 LIMIT 1"
     ))
     .bind(guid)
     .fetch_optional(db)
@@ -1792,9 +1792,9 @@ pub async fn registration_full_any_state(
         "SELECT r.id, r.internal_service, r.account_id, r.root_account_id, r.created_by_id, r.updated_by_id,
                 r.name, r.admin_nickname, r.vendor, r.workflow_state, r.created_at, r.updated_at, r.description,
                 r.template_registration_id, r.lock_deploying,
-                (SELECT u.name FROM public.users u WHERE u.id = r.created_by_id) AS created_by_name,
-                (SELECT u.name FROM public.users u WHERE u.id = r.updated_by_id) AS updated_by_name
-         FROM public.lti_registrations r WHERE r.id = $1 LIMIT 1",
+                (SELECT u.name FROM users u WHERE u.id = r.created_by_id) AS created_by_name,
+                (SELECT u.name FROM users u WHERE u.id = r.updated_by_id) AS updated_by_name
+         FROM lti_registrations r WHERE r.id = $1 LIMIT 1",
     )
     .bind(id)
     .fetch_optional(db)
@@ -1806,7 +1806,7 @@ pub async fn update_request_by_uuid(
     uuid: &str,
 ) -> Result<Option<UpdateRequestRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {UPDATE_REQUEST_COLS} FROM public.lti_registration_update_requests WHERE uuid::text = $1 LIMIT 1"
+        "SELECT {UPDATE_REQUEST_COLS} FROM lti_registration_update_requests WHERE uuid::text = $1 LIMIT 1"
     ))
     .bind(uuid)
     .fetch_optional(db)
@@ -1945,13 +1945,13 @@ pub async fn root_deployment_any_state(
     account_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     let sql = if templates {
-        "SELECT id FROM public.context_external_tools
+        "SELECT id FROM context_external_tools
          WHERE workflow_state <> 'deleted' AND context_type = 'Account' AND context_id = $2
            AND lti_registration_id = $1
          LIMIT 1"
     } else {
-        "SELECT t.id FROM public.context_external_tools t
-         INNER JOIN public.developer_keys k ON k.id = t.developer_key_id
+        "SELECT t.id FROM context_external_tools t
+         INNER JOIN developer_keys k ON k.id = t.developer_key_id
          WHERE t.workflow_state <> 'deleted' AND t.context_type = 'Account' AND t.context_id = $2
            AND k.lti_registration_id = $1
          LIMIT 1"
@@ -1969,7 +1969,7 @@ pub async fn deployment_for_account_and_dk(
     developer_key_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.context_external_tools
+        "SELECT id FROM context_external_tools
          WHERE context_type = 'Account' AND context_id = $1 AND developer_key_id = $2
          LIMIT 1",
     )
@@ -2042,7 +2042,7 @@ pub async fn active_dkabs_for_key(
     dk_id: i64,
 ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id FROM public.developer_key_account_bindings
+        "SELECT id, account_id FROM developer_key_account_bindings
          WHERE developer_key_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(dk_id)
@@ -2111,11 +2111,11 @@ pub async fn deployment_ids_for_reg(
     templates: bool,
 ) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
     let sql = if templates {
-        "SELECT id, context_id, context_type FROM public.context_external_tools
+        "SELECT id, context_id, context_type FROM context_external_tools
          WHERE lti_registration_id = $1 AND workflow_state <> 'deleted'"
     } else {
-        "SELECT t.id, t.context_id, t.context_type FROM public.context_external_tools t
-         INNER JOIN public.developer_keys k ON k.id = t.developer_key_id
+        "SELECT t.id, t.context_id, t.context_type FROM context_external_tools t
+         INNER JOIN developer_keys k ON k.id = t.developer_key_id
          WHERE k.lti_registration_id = $1 AND t.workflow_state <> 'deleted'"
     };
     sqlx::query_as(sql).bind(reg_id).fetch_all(db).await
@@ -2129,7 +2129,7 @@ pub async fn bindings_for_any_state(
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, registration_id, workflow_state, created_at, updated_at,
                 created_by_id, updated_by_id, developer_key_account_binding_id
-         FROM public.lti_registration_account_bindings
+         FROM lti_registration_account_bindings
          WHERE registration_id = $1 AND account_id = $2",
     )
     .bind(reg_id)
@@ -2142,7 +2142,7 @@ pub async fn account_updated_at(
     db: impl sqlx::PgExecutor<'_>,
     account_id: i64,
 ) -> Result<Option<chrono::NaiveDateTime>, sqlx::Error> {
-    sqlx::query_scalar("SELECT updated_at FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT updated_at FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(db)
         .await
@@ -2161,7 +2161,7 @@ pub async fn history_entries_after(
                 update_type, comment, created_at, updated_at, old_configuration::text AS old_configuration,
                 new_configuration::text AS new_configuration, old_context_controls::text AS old_context_controls,
                 new_context_controls::text AS new_context_controls, app_id
-         FROM public.lti_registration_history_entries
+         FROM lti_registration_history_entries
          WHERE lti_registration_id = $1 AND root_account_id = $2 AND id < $3
          ORDER BY id DESC LIMIT $4"
     } else {
@@ -2169,7 +2169,7 @@ pub async fn history_entries_after(
                 update_type, comment, created_at, updated_at, old_configuration::text AS old_configuration,
                 new_configuration::text AS new_configuration, old_context_controls::text AS old_context_controls,
                 new_context_controls::text AS new_context_controls, app_id
-         FROM public.lti_registration_history_entries
+         FROM lti_registration_history_entries
          WHERE lti_registration_id = $1 AND ($2 = $2) AND id < $3
          ORDER BY id DESC LIMIT $4"
     };

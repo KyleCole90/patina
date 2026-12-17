@@ -22,7 +22,7 @@ const COLUMNS: &str =
 
 pub async fn find(pool: &PgPool, id: i64) -> Result<Option<Pseudonym>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM public.pseudonyms WHERE id = $1"
+        "SELECT {COLUMNS} FROM pseudonyms WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -36,7 +36,7 @@ pub async fn find_by_persistence_token(
     persistence_token: &str,
 ) -> Result<Option<Pseudonym>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM public.pseudonyms WHERE persistence_token = $1 LIMIT 1"
+        "SELECT {COLUMNS} FROM pseudonyms WHERE persistence_token = $1 LIMIT 1"
     ))
     .bind(persistence_token)
     .fetch_optional(pool)

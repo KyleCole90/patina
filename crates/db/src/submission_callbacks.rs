@@ -117,7 +117,7 @@ pub async fn generate_for_recipients(
 
     // `generate_or_update`: regenerate the submission's item, or insert one
     let existing: Option<(i64, Option<String>, Option<String>, Option<i64>)> =
-        sqlx::query_as("SELECT id, data, context_type, context_id FROM public.stream_items WHERE asset_type = 'Submission' AND asset_id = $1")
+        sqlx::query_as("SELECT id, data, context_type, context_id FROM stream_items WHERE asset_type = 'Submission' AND asset_id = $1")
             .bind(sub.id)
             .fetch_optional(pool)
             .await?;
@@ -127,27 +127,33 @@ pub async fn generate_for_recipients(
                 || old_ct.as_deref() != Some("Course")
                 || old_cid != Some(course_id)
             {
-                { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query("UPDATE stream_items SET data = $2, context_type = 'Course', context_id = $3, updated_at = $4 WHERE id = $1")
-                    .bind(id)
+                let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+                sqlx::query("UPDATE stream_items SET data = $2, context_type = 'Course', context_id = $3, updated_at = $4 WHERE id = $1")
+                    .bind(scope.stored(id)?)
                     .bind(&data)
-                    .bind(course_id)
+                    .bind(scope.stored(course_id)?)
                     .bind(now)
                     .execute(&mut *scope.tx)
-                    .await?; scope.tx.commit().await?; __r };
+                    .await?;
+                scope.tx.commit().await?;
             }
             id
         }
         None => {
-            { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __raw = sqlx::query_scalar(
+            let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+            let raw: i64 = sqlx::query_scalar(
                 "INSERT INTO stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id)
                  VALUES ($1, $2, $2, 'Course', $3, 'Submission', $4) RETURNING id",
             )
             .bind(&data)
             .bind(now)
-            .bind(course_id)
+            .bind(scope.stored(course_id)?)
             .bind(scope.stored(sub.id)?)
             .fetch_one(&mut *scope.tx)
-            .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r }
+            .await?;
+            let id = scope.returned(raw)?;
+            scope.tx.commit().await?;
+            id
         }
     };
 
@@ -156,44 +162,51 @@ pub async fn generate_for_recipients(
     } else {
         None
     };
-    { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query("DELETE FROM stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
-        .bind(item_id)
-        .bind(scope.stored_slice(recipients)?)
-        .execute(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; __r };
-    for &uid in recipients {
-        let hidden = if uid == sub.user_id {
-            sub.posted_at.is_none() || suppress_assignment
-        } else {
-            suppress_assignment
-        };
-        let state = if uid == sub.user_id {
-            owner_state.unwrap_or("read")
-        } else {
-            instructor_state
-        };
-        { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query(
-            "INSERT INTO stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
-             VALUES ($1, $2, $3, $4, 'Course', $5)",
+    for (_, group) in crate::shards::group_by_shard(recipients) {
+        let mut scope = crate::shards::WriteScope::for_parent(pool, group[0]).await?;
+        let local_item_id = scope.stored(item_id)?;
+        let local_course_id = scope.stored(course_id)?;
+        let local_group = scope.stored_slice(&group)?;
+        sqlx::query("DELETE FROM stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
+            .bind(local_item_id)
+            .bind(&local_group)
+            .execute(&mut *scope.tx)
+            .await?;
+        for &uid in &group {
+            let hidden = if uid == sub.user_id {
+                sub.posted_at.is_none() || suppress_assignment
+            } else {
+                suppress_assignment
+            };
+            let state = if uid == sub.user_id {
+                owner_state.unwrap_or("read")
+            } else {
+                instructor_state
+            };
+            sqlx::query(
+                "INSERT INTO stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
+                 VALUES ($1, $2, $3, $4, 'Course', $5)",
+            )
+            .bind(local_item_id)
+            .bind(scope.stored(uid)?)
+            .bind(hidden)
+            .bind(state)
+            .bind(local_course_id)
+            .execute(&mut *scope.tx)
+            .await?;
+        }
+        // `touch_all_skip_locked`
+        sqlx::query(
+            "UPDATE users SET updated_at = $2 WHERE id IN (
+               SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
         )
-        .bind(item_id)
-        .bind(uid)
-        .bind(hidden)
-        .bind(state)
-        .bind(course_id)
+        .bind(&local_group)
+        .bind(now)
         .execute(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; __r };
+        .await?;
+        scope.tx.commit().await?;
     }
-    // `touch_all_skip_locked`
-    { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query(
-        "UPDATE users SET updated_at = $2 WHERE id IN (
-           SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
-    )
-    .bind(scope.stored_slice(recipients)?)
-    .bind(now)
-    .execute(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
-    .map(drop)
+    Ok(())
 }
 
 /// `StreamItem#generate_data` for a `Submission`.
@@ -210,17 +223,17 @@ pub async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str
     let asg: Asg = sqlx::query_as(
         "SELECT title, due_at, points_possible, submission_types, group_category_id,
                 COALESCE(suppress_assignment, FALSE) AS suppress_assignment
-         FROM public.assignments WHERE id = $1",
+         FROM assignments WHERE id = $1",
     )
     .bind(sub.assignment_id)
     .fetch_one(pool)
     .await?;
-    let course_short: Option<String> = sqlx::query_scalar("SELECT course_code FROM public.courses WHERE id = $1")
+    let course_short: Option<String> = sqlx::query_scalar("SELECT course_code FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await?
         .flatten();
-    let user_short: Option<String> = sqlx::query_scalar("SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1")
+    let user_short: Option<String> = sqlx::query_scalar("SELECT COALESCE(short_name, name) FROM users WHERE id = $1")
         .bind(sub.user_id)
         .fetch_optional(pool)
         .await?
@@ -258,6 +271,13 @@ pub async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str
     res.push((R::Symbol("course_id".into()), R::Int(course_id)));
     res.push((R::Str("context_short_name".into()), R::Str(course_short.unwrap_or_default())));
     res.push((R::Str("type".into()), R::Str("Submission".into())));
+    let target_shard = canvas_core::id::GlobalId(course_id).shard();
+    if target_shard != 0 {
+        let login = crate::shards::default_shard_id(pool).await?;
+        if login != 0 {
+            localize_ruby_ids(&mut res, login, target_shard)?;
+        }
+    }
     res.push((R::Str("user_short_name".into()), opt_str(user_short)));
     Ok((yaml::encode_ruby(&R::Hash(res)), asg.suppress_assignment))
 }
@@ -284,7 +304,7 @@ pub(crate) async fn update_stream_read_state(pool: &PgPool, sub: &SubmissionFull
 /// `Submission#read_state(user)` for the submission's own student.
 async fn read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<&'static str, sqlx::Error> {
     let states: Vec<String> = sqlx::query_scalar(
-        "SELECT workflow_state FROM public.content_participations
+        "SELECT workflow_state FROM content_participations
          WHERE content_type = 'Submission' AND content_id = $1 AND user_id = $2",
     )
     .bind(sub.id)
@@ -295,7 +315,7 @@ async fn read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<&'static s
         return Ok(if states.iter().any(|s| s == "unread") { "unread" } else { "read" });
     }
     let asg_deleted: bool =
-        sqlx::query_scalar("SELECT workflow_state = 'deleted' FROM public.assignments WHERE id = $1")
+        sqlx::query_scalar("SELECT workflow_state = 'deleted' FROM assignments WHERE id = $1")
             .bind(sub.assignment_id)
             .fetch_one(pool)
             .await?;
@@ -306,7 +326,7 @@ async fn read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<&'static s
         return Ok("unread");
     }
     let comments: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.submission_comments
+        "SELECT EXISTS(SELECT 1 FROM submission_comments
          WHERE submission_id = $1 AND draft = FALSE AND hidden = FALSE AND provisional_grade_id IS NULL
            AND author_id <> $2)",
     )
@@ -381,10 +401,13 @@ pub async fn enqueue_after_save_jobs_with_graders(
     touch: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let default_shard = crate::default_shard_id(pool).await?;
     let get_word_count_from_body =
         sub.body.is_some() && !matches!(sub.submission_type.as_deref(), Some("online_quiz" | "online_upload"));
     if changes.body_changed && get_word_count_from_body && site_admin_flag_on(pool, "use_body_word_count").await? {
-        let strand = format!("Submission#update_body_word_count/{root_account_id}");
+        let ra_gid = crate::shards::global_id(default_shard, root_account_id);
+        let sub_gid = crate::shards::global_id(default_shard, sub.id);
+        let strand = format!("Submission#update_body_word_count/{ra_gid}");
         enqueue(
             pool,
             Job {
@@ -396,22 +419,24 @@ pub async fn enqueue_after_save_jobs_with_graders(
                 priority: 10,
                 run_at: now,
                 strand: Some(&strand),
-                singleton: format!("update_body_word_count{}", sub.id),
+                singleton: format!("update_body_word_count{sub_gid}"),
             },
+            default_shard,
             now,
         )
         .await?;
     }
     if changes.suspend_assignment_callbacks {
-        return queue_websnap(pool, sub, changes, now).await;
+        return queue_websnap(pool, sub, changes, default_shard, now).await;
     }
     if touch {
         touch_graders(pool, course_id, now).await?;
     }
     if changes.skip_update_assignment {
-        return queue_websnap(pool, sub, changes, now).await;
+        return queue_websnap(pool, sub, changes, default_shard, now).await;
     }
     // `update_assignment`
+    let sub_gid = crate::shards::global_id(default_shard, sub.id);
     enqueue(
         pool,
         Job {
@@ -423,16 +448,19 @@ pub async fn enqueue_after_save_jobs_with_graders(
             priority: 10,
             run_at: now,
             strand: None,
-            singleton: format!("submission_context_module_action_{}", sub.id),
+            singleton: format!("submission_context_module_action_{sub_gid}"),
         },
+        default_shard,
         now,
     )
     .await?;
-    queue_websnap(pool, sub, changes, now).await
+    queue_websnap(pool, sub, changes, default_shard, now).await
 }
 
 /// Bulk grading suspends this callback until all submissions have been saved.
 pub async fn touch_graders(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let default_shard = crate::default_shard_id(pool).await?;
+    let course_gid = crate::shards::global_id(default_shard, course_id);
     // `touch_graders`: `course.clear_todo_list_cache_later(:admins)`
     enqueue(
         pool,
@@ -445,8 +473,9 @@ pub async fn touch_graders(pool: &PgPool, course_id: i64, now: NaiveDateTime) ->
             priority: 10,
             run_at: now + Duration::seconds(15),
             strand: None,
-            singleton: format!("course_clear_cache_{course_id}_admins"),
+            singleton: format!("course_clear_cache_{course_gid}_admins"),
         },
+        default_shard,
         now,
     )
     .await
@@ -457,6 +486,7 @@ async fn queue_websnap(
     pool: &PgPool,
     sub: &SubmissionFullRow,
     changes: &SavedChanges,
+    default_shard: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     if sub.attachment_id.is_none()
@@ -464,8 +494,19 @@ async fn queue_websnap(
         && sub.url.is_some()
         && sub.submission_type.as_deref() == Some("online_url")
     {
-        insert_job(pool, &handler("Submission", sub.id, "get_web_snapshot", None, None), "Submission#get_web_snapshot", 20, now, None, None, now)
-            .await?;
+        let (local_id, shard_id) = record_shard_target(sub.id, default_shard);
+        insert_job(
+            pool,
+            &handler("Submission", local_id, "get_web_snapshot", None, None),
+            "Submission#get_web_snapshot",
+            20,
+            now,
+            None,
+            None,
+            shard_id,
+            now,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -476,7 +517,7 @@ async fn site_admin_flag_on(pool: &PgPool, feature: &str) -> Result<bool, sqlx::
         return Ok(true);
     };
     let off: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.feature_flags
+        "SELECT EXISTS(SELECT 1 FROM feature_flags
          WHERE context_type = 'Account' AND context_id = $1 AND feature = $2 AND state = 'off')",
     )
     .bind(site_admin.id)
@@ -499,12 +540,24 @@ struct Job<'a> {
     singleton: String,
 }
 
+fn record_shard_target(id: i64, default_shard: i64) -> (i64, Option<i64>) {
+    let g = canvas_core::id::GlobalId(id);
+    if g.shard() != 0 {
+        (g.local(), Some(g.shard()))
+    } else if default_shard != 0 {
+        (id, Some(default_shard))
+    } else {
+        (id, None)
+    }
+}
+
 /// `delay(singleton:, on_conflict: :loose)` (and `:use_earliest`, which
 /// keeps the queued job's earlier `run_at`): a queued singleton wins.
-async fn enqueue(pool: &PgPool, job: Job<'_>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+async fn enqueue(pool: &PgPool, job: Job<'_>, default_shard: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let tag = format!("{}#{}", job.class, job.method);
-    let h = handler(job.class, job.id, job.method, job.args, job.permanent_fail_cb);
-    insert_job(pool, &h, &tag, job.priority, job.run_at, job.strand, Some(&job.singleton), now).await
+    let (local_id, shard_id) = record_shard_target(job.id, default_shard);
+    let h = handler(job.class, local_id, job.method, job.args, job.permanent_fail_cb);
+    insert_job(pool, &h, &tag, job.priority, job.run_at, job.strand, Some(&job.singleton), shard_id, now).await
 }
 
 /// A `Delayed::PerformableMethod` on a record, as Psych dumps it.
@@ -528,6 +581,7 @@ async fn insert_job(
     run_at: NaiveDateTime,
     strand: Option<&str>,
     singleton: Option<&str>,
+    shard_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let conflict = if singleton.is_some() {
@@ -538,8 +592,8 @@ async fn insert_job(
     let mut tx = crate::shards::job_transaction(pool).await?;
     sqlx::query(&format!(
         "INSERT INTO delayed_jobs
-           (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts, strand, singleton, max_concurrent)
-         VALUES ($1, $2, 'canvas_queue', $3, $4, $4, $5, 1, $6, $7, 1){conflict}"
+           (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts, strand, singleton, max_concurrent, shard_id)
+         VALUES ($1, $2, 'canvas_queue', $3, $4, $4, $5, 1, $6, $7, 1, $8){conflict}"
     ))
     .bind(priority)
     .bind(handler)
@@ -548,9 +602,30 @@ async fn insert_job(
     .bind(tag)
     .bind(strand)
     .bind(singleton)
+    .bind(shard_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await
+}
+
+fn localize_ruby_ids(entries: &mut [(R, R)], login: i64, target: i64) -> Result<(), sqlx::Error> {
+    for (k, v) in entries.iter_mut() {
+        let name = match k {
+            R::Str(s) | R::Symbol(s) => s.as_str(),
+            _ => "",
+        };
+        match v {
+            R::Int(n)
+                if (name == "id" || name.ends_with("_id"))
+                    && !matches!(name, "turnitin_id" | "shard_id" | "delayed_jobs_shard_id" | "media_comment_id" | "media_object_id" | "lti_user_id" | "anonymous_id") =>
+            {
+                *n = crate::shards::relative_to(*n, login, target)?;
+            }
+            R::Hash(inner) => localize_ruby_ids(inner, login, target)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

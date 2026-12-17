@@ -20,7 +20,7 @@ pub struct Progress {
 /// `Progress.where(tag:, context: course).last`.
 pub async fn last_course_scan(pool: &PgPool, course_id: i64) -> Result<Option<Progress>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state, created_at FROM public.progresses
+        "SELECT id, workflow_state, created_at FROM progresses
          WHERE tag = $1 AND context_type = 'Course' AND context_id = $2
          ORDER BY id DESC LIMIT 1",
     )
@@ -90,7 +90,7 @@ fn scans_where(q: &mut QueryBuilder<'_, Postgres>, course_id: i64, f: &Filters) 
         // `joins(:accessibility_issues).where(rule_type:).distinct` keeps the
         // same rows as this, in the same order
         q.push(
-            " AND EXISTS (SELECT 1 FROM public.accessibility_issues
+            " AND EXISTS (SELECT 1 FROM accessibility_issues
               WHERE accessibility_issues.accessibility_resource_scan_id = accessibility_resource_scans.id
               AND accessibility_issues.rule_type = ANY(",
         )
@@ -147,7 +147,7 @@ const SCAN_COLUMNS: &str = "accessibility_resource_scans.id, accessibility_resou
 
 /// How many scans the filters keep (`total_entries`).
 pub async fn count_scans(pool: &PgPool, course_id: i64, f: &Filters) -> Result<i64, sqlx::Error> {
-    let mut q = QueryBuilder::new("SELECT COUNT(*) FROM public.accessibility_resource_scans");
+    let mut q = QueryBuilder::new("SELECT COUNT(*) FROM accessibility_resource_scans");
     scans_where(&mut q, course_id, f);
     q.build_query_scalar().fetch_one(pool).await
 }
@@ -162,7 +162,7 @@ pub async fn scans_page(
     offset: i64,
 ) -> Result<Vec<Scan>, sqlx::Error> {
     let dir = if sort.desc { "DESC" } else { "ASC" };
-    let mut q = QueryBuilder::new(format!("SELECT {SCAN_COLUMNS} FROM public.accessibility_resource_scans"));
+    let mut q = QueryBuilder::new(format!("SELECT {SCAN_COLUMNS} FROM accessibility_resource_scans"));
     scans_where(&mut q, course_id, f);
     let order = match sort.key {
         SortKey::ResourceName => format!("accessibility_resource_scans.resource_name {dir}"),
@@ -181,7 +181,7 @@ pub async fn scans_page(
         SortKey::IssueCount { closed_tiebreak: false } => format!("accessibility_resource_scans.issue_count {dir}"),
         SortKey::IssueCount { closed_tiebreak: true } => format!(
             "accessibility_resource_scans.issue_count {dir},
-             (SELECT COUNT(*) FROM public.accessibility_issues
+             (SELECT COUNT(*) FROM accessibility_issues
               WHERE accessibility_issues.accessibility_resource_scan_id = accessibility_resource_scans.id
               AND accessibility_issues.workflow_state = 'closed') {dir}"
         ),
@@ -197,7 +197,7 @@ pub async fn scans_page(
 /// (`ResourceScanController#poll` has no `ORDER BY`).
 pub async fn scans_by_ids(pool: &PgPool, course_id: i64, ids: &[i64]) -> Result<Vec<Scan>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {SCAN_COLUMNS} FROM public.accessibility_resource_scans WHERE id = ANY($1) AND course_id = $2"
+        "SELECT {SCAN_COLUMNS} FROM accessibility_resource_scans WHERE id = ANY($1) AND course_id = $2"
     ))
     .bind(ids)
     .bind(course_id)
@@ -207,7 +207,7 @@ pub async fn scans_by_ids(pool: &PgPool, course_id: i64, ids: &[i64]) -> Result<
 
 /// `AccessibilityResourceScan.find(id)`.
 pub async fn scan_by_id(pool: &PgPool, id: i64) -> Result<Option<Scan>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {SCAN_COLUMNS} FROM public.accessibility_resource_scans WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {SCAN_COLUMNS} FROM accessibility_resource_scans WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -253,7 +253,7 @@ pub async fn issues_for_scans(pool: &PgPool, scan_ids: &[i64]) -> Result<Vec<Iss
     sqlx::query_as(
         "SELECT id, accessibility_resource_scan_id, rule_type, node_path, workflow_state,
                 (metadata -> 'element')::text AS element, (metadata -> 'form')::text AS form
-         FROM public.accessibility_issues WHERE accessibility_resource_scan_id = ANY($1)",
+         FROM accessibility_issues WHERE accessibility_resource_scan_id = ANY($1)",
     )
     .bind(scan_ids)
     .persistent(false)
@@ -264,8 +264,8 @@ pub async fn issues_for_scans(pool: &PgPool, scan_ids: &[i64]) -> Result<Vec<Iss
 /// The STI `type` of an assignment or discussion topic row.
 pub async fn resource_type(pool: &PgPool, table: ResourceTable, id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
     let sql = match table {
-        ResourceTable::Assignments => "SELECT type FROM public.assignments WHERE id = $1",
-        ResourceTable::DiscussionTopics => "SELECT type FROM public.discussion_topics WHERE id = $1",
+        ResourceTable::Assignments => "SELECT type FROM assignments WHERE id = $1",
+        ResourceTable::DiscussionTopics => "SELECT type FROM discussion_topics WHERE id = $1",
     };
     sqlx::query_scalar(sql).bind(id).fetch_optional(pool).await
 }
@@ -289,10 +289,10 @@ pub struct Summary {
 pub async fn summary(pool: &PgPool, course_id: i64, f: &Filters) -> Result<Summary, sqlx::Error> {
     let issues = |select: &str, state: &str, tail: &str| {
         let mut q = QueryBuilder::new(format!(
-            "SELECT {select} FROM public.accessibility_issues
-             INNER JOIN public.accessibility_resource_scans
+            "SELECT {select} FROM accessibility_issues
+             INNER JOIN accessibility_resource_scans
                ON accessibility_resource_scans.id = accessibility_issues.accessibility_resource_scan_id
-             WHERE accessibility_resource_scans.id IN (SELECT accessibility_resource_scans.id FROM public.accessibility_resource_scans"
+             WHERE accessibility_resource_scans.id IN (SELECT accessibility_resource_scans.id FROM accessibility_resource_scans"
         ));
         scans_where(&mut q, course_id, f);
         q.push(format!(") AND accessibility_issues.workflow_state = '{state}'{tail}"));
@@ -340,7 +340,7 @@ const ISSUE_DETAIL_COLS: &str = "id, course_id, accessibility_resource_scan_id, 
 
 /// `AccessibilityIssue.find(issue_id)` (`Accessibility::ContentLoader`).
 pub async fn find_issue_by_id(pool: &PgPool, id: i64) -> Result<Option<IssueDetail>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {ISSUE_DETAIL_COLS} FROM public.accessibility_issues WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {ISSUE_DETAIL_COLS} FROM accessibility_issues WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -349,7 +349,7 @@ pub async fn find_issue_by_id(pool: &PgPool, id: i64) -> Result<Option<IssueDeta
 /// `@context.accessibility_issues.find(params[:id])`.
 pub async fn find_course_issue(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<IssueDetail>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {ISSUE_DETAIL_COLS} FROM public.accessibility_issues WHERE course_id = $1 AND id = $2"
+        "SELECT {ISSUE_DETAIL_COLS} FROM accessibility_issues WHERE course_id = $1 AND id = $2"
     ))
     .bind(course_id)
     .bind(id)
@@ -374,8 +374,8 @@ pub async fn load_wiki_page(
         Some(cid) => {
             sqlx::query_as(
                 "SELECT wp.body AS html, wp.updated_at, wp.wiki_id AS extra_id
-                 FROM public.wiki_pages wp
-                 INNER JOIN public.courses c ON c.wiki_id = wp.wiki_id
+                 FROM wiki_pages wp
+                 INNER JOIN courses c ON c.wiki_id = wp.wiki_id
                  WHERE c.id = $1 AND wp.id = $2",
             )
             .bind(cid)
@@ -384,7 +384,7 @@ pub async fn load_wiki_page(
             .await
         }
         None => {
-            sqlx::query_as("SELECT body AS html, updated_at, wiki_id AS extra_id FROM public.wiki_pages WHERE id = $1")
+            sqlx::query_as("SELECT body AS html, updated_at, wiki_id AS extra_id FROM wiki_pages WHERE id = $1")
                 .bind(id)
                 .fetch_optional(pool)
                 .await
@@ -401,7 +401,7 @@ pub async fn load_assignment(
         Some(cid) => {
             sqlx::query_as(
                 "SELECT description AS html, updated_at, NULL::bigint AS extra_id
-                 FROM public.assignments
+                 FROM assignments
                  WHERE context_type = 'Course' AND context_id = $1 AND id = $2 AND type = 'Assignment'",
             )
             .bind(cid)
@@ -412,7 +412,7 @@ pub async fn load_assignment(
         None => {
             sqlx::query_as(
                 "SELECT description AS html, updated_at, NULL::bigint AS extra_id
-                 FROM public.assignments
+                 FROM assignments
                  WHERE id = $1 AND type = 'Assignment'",
             )
             .bind(id)
@@ -431,7 +431,7 @@ pub async fn load_discussion_topic(
         Some(cid) => {
             sqlx::query_as(
                 "SELECT message AS html, updated_at, assignment_id AS extra_id
-                 FROM public.discussion_topics
+                 FROM discussion_topics
                  WHERE context_type = 'Course' AND context_id = $1 AND id = $2",
             )
             .bind(cid)
@@ -442,7 +442,7 @@ pub async fn load_discussion_topic(
         None => {
             sqlx::query_as(
                 "SELECT message AS html, updated_at, assignment_id AS extra_id
-                 FROM public.discussion_topics
+                 FROM discussion_topics
                  WHERE id = $1",
             )
             .bind(id)
@@ -455,7 +455,7 @@ pub async fn load_discussion_topic(
 pub async fn load_syllabus(pool: &PgPool, course_id: i64) -> Result<Option<ResourceContent>, sqlx::Error> {
     sqlx::query_as(
         "SELECT syllabus_body AS html, updated_at, NULL::bigint AS extra_id
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -598,7 +598,7 @@ pub struct AccountBasic {
 pub async fn find_account(pool: &PgPool, id: i64) -> Result<Option<AccountBasic>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, root_account_id, workflow_state
-         FROM public.accounts
+         FROM accounts
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
@@ -612,7 +612,7 @@ pub async fn find_enrollment_term_id(
     term_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.enrollment_terms WHERE root_account_id = $1 AND id = $2",
+        "SELECT id FROM enrollment_terms WHERE root_account_id = $1 AND id = $2",
     )
     .bind(root_account_id)
     .bind(term_id)
@@ -633,8 +633,8 @@ pub async fn account_issue_summary(
         "SELECT
             COALESCE(SUM(s.active_issue_count), 0)::bigint,
             COALESCE(SUM(s.resolved_issue_count), 0)::bigint
-         FROM public.courses c
-         LEFT OUTER JOIN public.accessibility_course_statistics s ON s.course_id = c.id
+         FROM courses c
+         LEFT OUTER JOIN accessibility_course_statistics s ON s.course_id = c.id
          WHERE c.workflow_state <> 'deleted'
            AND (s.workflow_state = 'active' OR s.id IS NULL)",
     );
@@ -643,7 +643,7 @@ pub async fn account_issue_summary(
     } else {
         q.push(
             " AND EXISTS (
-                SELECT 1 FROM public.course_account_associations caa
+                SELECT 1 FROM course_account_associations caa
                 WHERE caa.account_id = ",
         )
         .push_bind(account_id)
@@ -674,7 +674,7 @@ pub async fn load_scan_resource_meta(
 ) -> Result<Option<ScanResourceMeta>, sqlx::Error> {
     if scan.is_syllabus {
         let row: Option<(String, Option<NaiveDateTime>)> = sqlx::query_as(
-            "SELECT workflow_state, updated_at FROM public.courses WHERE id = $1",
+            "SELECT workflow_state, updated_at FROM courses WHERE id = $1",
         )
         .bind(scan.course_id)
         .fetch_optional(pool)
@@ -694,7 +694,7 @@ pub async fn load_scan_resource_meta(
     }
     if let Some(id) = scan.wiki_page_id {
         let row: Option<(Option<String>, String, Option<NaiveDateTime>)> = sqlx::query_as(
-            "SELECT title, workflow_state, updated_at FROM public.wiki_pages WHERE id = $1",
+            "SELECT title, workflow_state, updated_at FROM wiki_pages WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -714,7 +714,7 @@ pub async fn load_scan_resource_meta(
     }
     if let Some(id) = scan.assignment_id {
         let row: Option<(Option<String>, String, Option<NaiveDateTime>)> = sqlx::query_as(
-            "SELECT title, workflow_state, updated_at FROM public.assignments WHERE id = $1 AND type = 'Assignment'",
+            "SELECT title, workflow_state, updated_at FROM assignments WHERE id = $1 AND type = 'Assignment'",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -735,7 +735,7 @@ pub async fn load_scan_resource_meta(
     if let Some(id) = scan.discussion_topic_id.or(scan.announcement_id) {
         let is_ann = scan.announcement_id.is_some();
         let row: Option<(Option<String>, String, Option<NaiveDateTime>, Option<String>)> = sqlx::query_as(
-            "SELECT title, workflow_state, updated_at, type FROM public.discussion_topics WHERE id = $1",
+            "SELECT title, workflow_state, updated_at, type FROM discussion_topics WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -791,8 +791,8 @@ pub async fn reopen_scan_to_queued(
 pub async fn user_educator_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT c.id, c.account_id
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
          WHERE e.user_id = $1
            AND e.workflow_state = 'active'
            AND e.type IN ('TeacherEnrollment', 'DesignerEnrollment')
@@ -823,7 +823,7 @@ pub async fn count_educator_course_statistics(pool: &PgPool, course_ids: &[i64])
         return Ok(0);
     }
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.accessibility_course_statistics
+        "SELECT COUNT(*) FROM accessibility_course_statistics
          WHERE course_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(course_ids)
@@ -844,8 +844,8 @@ pub async fn list_educator_course_statistics(
         "SELECT s.id, s.course_id, s.active_issue_count, s.resolved_issue_count, s.closed_issue_count,
                 s.workflow_state, s.created_at, s.updated_at,
                 c.name AS course_name, c.course_code, c.workflow_state AS course_workflow_state
-         FROM public.accessibility_course_statistics s
-         INNER JOIN public.courses c ON c.id = s.course_id
+         FROM accessibility_course_statistics s
+         INNER JOIN courses c ON c.id = s.course_id
          WHERE s.course_id = ANY($1) AND s.workflow_state = 'active'
          LIMIT $2 OFFSET $3",
     )
@@ -873,8 +873,8 @@ pub async fn list_course_wiki_pages_for_issues(
 ) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT wp.id, wp.title, wp.url AS url_slug, wp.body, wp.workflow_state, wp.updated_at
-         FROM public.wiki_pages wp
-         INNER JOIN public.courses c ON c.wiki_id = wp.wiki_id
+         FROM wiki_pages wp
+         INNER JOIN courses c ON c.wiki_id = wp.wiki_id
          WHERE c.id = $1 AND wp.workflow_state <> 'deleted'
          ORDER BY wp.updated_at DESC",
     )
@@ -889,7 +889,7 @@ pub async fn list_course_assignments_for_issues(
 ) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, NULL::text AS url_slug, description AS body, workflow_state, updated_at
-         FROM public.assignments
+         FROM assignments
          WHERE context_type = 'Course' AND context_id = $1
            AND workflow_state <> 'deleted'
            AND type = 'Assignment'
@@ -908,7 +908,7 @@ pub async fn list_course_announcements_for_issues(
 ) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, NULL::text AS url_slug, message AS body, workflow_state, updated_at
-         FROM public.discussion_topics
+         FROM discussion_topics
          WHERE context_type = 'Course' AND context_id = $1
            AND type = 'Announcement' AND workflow_state <> 'deleted'",
     )
@@ -923,7 +923,7 @@ pub async fn list_course_discussion_topics_for_issues(
 ) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, NULL::text AS url_slug, message AS body, workflow_state, updated_at
-         FROM public.discussion_topics
+         FROM discussion_topics
          WHERE context_type = 'Course' AND context_id = $1
            AND type IS NULL AND workflow_state <> 'deleted'",
     )
@@ -944,7 +944,7 @@ pub async fn load_course_syllabus_info(
     course_id: i64,
 ) -> Result<Option<CourseSyllabusInfo>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT syllabus_body, workflow_state, updated_at FROM public.courses WHERE id = $1",
+        "SELECT syllabus_body, workflow_state, updated_at FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -965,7 +965,7 @@ pub async fn find_attachment_basic(
     id: i64,
 ) -> Result<Option<AltTextAttachmentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, size, content_type, context_type, context_id FROM public.attachments WHERE id = $1",
+        "SELECT id, size, content_type, context_type, context_id FROM attachments WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)

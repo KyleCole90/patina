@@ -138,7 +138,7 @@ pub struct ActionAssignment {
 pub async fn action_assignment(pool: &sqlx::PgPool, id: i64) -> Result<Option<ActionAssignment>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, context_id, submission_types, muted, points_possible::float8 AS points_possible
-         FROM public.assignments WHERE id = $1 AND context_type = 'Course'",
+         FROM assignments WHERE id = $1 AND context_type = 'Course'",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -158,11 +158,11 @@ pub async fn all_context_module_tags(
     let submittable: Option<(&str, &str)> = match asg.submission_types.as_deref() {
         Some("discussion_topic") => Some((
             "DiscussionTopic",
-            "SELECT id FROM public.discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL ORDER BY created_at ASC LIMIT 1",
+            "SELECT id FROM discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL ORDER BY created_at ASC LIMIT 1",
         )),
-        Some("online_quiz") => Some(("Quizzes::Quiz", "SELECT id FROM public.quizzes WHERE assignment_id = $1 LIMIT 1")),
+        Some("online_quiz") => Some(("Quizzes::Quiz", "SELECT id FROM quizzes WHERE assignment_id = $1 LIMIT 1")),
         Some("wiki_page") if wiki_pages_count => {
-            Some(("WikiPage", "SELECT id FROM public.wiki_pages WHERE assignment_id = $1 LIMIT 1"))
+            Some(("WikiPage", "SELECT id FROM wiki_pages WHERE assignment_id = $1 LIMIT 1"))
         }
         _ => None,
     };
@@ -182,7 +182,7 @@ async fn context_module_tags(
     content_id: i64,
 ) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT content_tags.id, content_tags.context_module_id FROM public.content_tags
+        "SELECT content_tags.id, content_tags.context_module_id FROM content_tags
          WHERE content_tags.content_id = $1 AND content_tags.content_type = $2
            AND (content_tags.tag_type='context_module' AND content_tags.workflow_state<>'deleted')",
     )
@@ -195,7 +195,7 @@ async fn context_module_tags(
 /// `context.students.where(id: user_id).exists?`: an active student enrollment.
 pub async fn is_current_student(pool: &sqlx::PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments
+        "SELECT EXISTS(SELECT 1 FROM enrollments
          WHERE course_id = $1 AND user_id = $2
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment'))",
@@ -213,7 +213,7 @@ pub async fn submitted_or_graded_user_ids(
     submission_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_id FROM public.submissions
+        "SELECT user_id FROM submissions
          WHERE assignment_id = $1 AND workflow_state <> 'deleted' AND id = ANY($2)
            AND (submission_type IS NOT NULL
                 OR ((score IS NOT NULL AND workflow_state = 'graded') OR excused = true))",
@@ -250,7 +250,7 @@ pub async fn outdate_current_progressions(
 /// (`find_in_batches`).
 pub async fn outdated_progression_ids(pool: &sqlx::PgPool, module_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, user_id FROM public.context_module_progressions
+        "SELECT id, user_id FROM context_module_progressions
          WHERE context_module_id = $1
            AND (context_module_progressions.current IS NULL OR context_module_progressions.current = FALSE)
          ORDER BY id",
@@ -264,8 +264,8 @@ pub async fn outdated_progression_ids(pool: &sqlx::PgPool, module_id: i64) -> Re
 /// course has a completed enrollment state.
 pub async fn concluded_user_ids(pool: &sqlx::PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT e.user_id FROM public.enrollments e
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+        "SELECT e.user_id FROM enrollments e
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND e.user_id = ANY($2)
          GROUP BY e.user_id
          HAVING COUNT(CASE WHEN es.state != 'completed' THEN 1 END) = 0",
@@ -291,7 +291,7 @@ pub async fn mark_progression_current(pool: &sqlx::PgPool, id: i64) -> Result<()
 /// `ConditionalRelease::Rule.is_trigger_assignment?(assignment)`.
 pub async fn is_trigger_assignment(pool: &sqlx::PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.conditional_release_rules
+        "SELECT EXISTS(SELECT 1 FROM conditional_release_rules
          WHERE trigger_assignment_id = $1 AND deleted_at IS NULL)",
     )
     .bind(assignment_id)
@@ -300,7 +300,7 @@ pub async fn is_trigger_assignment(pool: &sqlx::PgPool, assignment_id: i64) -> R
 }
 
 pub async fn course_settings_yaml(pool: &sqlx::PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT settings FROM public.courses WHERE id = $1")
+    sqlx::query_scalar::<_, Option<String>>("SELECT settings FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await
@@ -308,7 +308,7 @@ pub async fn course_settings_yaml(pool: &sqlx::PgPool, course_id: i64) -> Result
 }
 
 pub async fn user_preferences_yaml(pool: &sqlx::PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT preferences FROM public.users WHERE id = $1")
+    sqlx::query_scalar::<_, Option<String>>("SELECT preferences FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -322,7 +322,7 @@ pub async fn user_pref_value_yaml(
     sub_key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<String>>(
-        "SELECT value FROM public.user_preference_values
+        "SELECT value FROM user_preference_values
          WHERE user_id = $1 AND key = $2 AND sub_key = $3
          LIMIT 1",
     )

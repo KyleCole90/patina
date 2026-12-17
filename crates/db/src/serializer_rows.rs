@@ -41,7 +41,7 @@ pub async fn users(pool: &PgPool, ids: &[i64]) -> Result<Vec<User>, sqlx::Error>
     sqlx::query_as(
         "SELECT id, name, sortable_name, short_name, created_at, workflow_state, merged_into_user_id,
                 pronouns, avatar_image_url, avatar_image_source, avatar_state, locale, preferences, uuid,
-                EXISTS (SELECT 1 FROM public.user_past_lti_ids x WHERE x.user_id = users.id) AS has_past_lti_ids
+                EXISTS (SELECT 1 FROM user_past_lti_ids x WHERE x.user_id = users.id) AS has_past_lti_ids
          FROM users WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -373,7 +373,7 @@ pub async fn course_scores(pool: &PgPool, enrollment_ids: &[i64]) -> Result<Vec<
         "SELECT enrollment_id, current_score::float8, final_score::float8, unposted_current_score::float8,
                 unposted_final_score::float8, override_score::float8, current_points::float8,
                 unposted_current_points::float8
-         FROM public.scores
+         FROM scores
          WHERE enrollment_id = ANY($1) AND course_score AND workflow_state <> 'deleted'",
     )
     .bind(enrollment_ids)
@@ -534,7 +534,7 @@ pub async fn confirmed_user_ids(pool: &PgPool, course_id: i64, user_ids: &[i64])
 /// (`CustomSidebarLinksHelper::TOOL_IDS`).
 pub async fn any_admin_analytics_tool(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.context_external_tools
+        "SELECT EXISTS (SELECT 1 FROM context_external_tools
                         WHERE tool_id = 'admin-analytics' AND workflow_state <> 'deleted')",
     )
     .fetch_one(pool)
@@ -553,7 +553,7 @@ pub async fn grading_period_scores(
             "SELECT grading_period_id, enrollment_id, current_score::float8, final_score::float8,
                     unposted_current_score::float8, unposted_final_score::float8, override_score::float8,
                     current_points::float8, unposted_current_points::float8
-             FROM public.scores
+             FROM scores
              WHERE enrollment_id = ANY($1) AND grading_period_id = ANY($2) AND workflow_state <> 'deleted'",
         )
         .bind(enrollment_ids)

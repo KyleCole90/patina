@@ -6,7 +6,7 @@ use sqlx::PgPool;
 /// `None` means `User#account` falls back to `Account.default`.
 pub async fn user_pseudonym_account(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT account_id FROM public.pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted' \
+        "SELECT account_id FROM pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted' \
          ORDER BY position, id LIMIT 1",
     )
     .bind(user_id)
@@ -21,7 +21,7 @@ pub async fn course_module(
     id: i64,
 ) -> Result<Option<(i64, Option<chrono::NaiveDateTime>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, unlock_at, migration_id FROM public.context_modules \
+        "SELECT id, unlock_at, migration_id FROM context_modules \
          WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted' AND id = $2",
     )
     .bind(course_id)
@@ -33,7 +33,7 @@ pub async fn course_module(
 /// `@context.attachments.not_deleted.find(id)` found a row.
 pub async fn course_attachment_exists(pool: &PgPool, course_id: i64, id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.attachments \
+        "SELECT EXISTS (SELECT 1 FROM attachments \
          WHERE context_id = $1 AND context_type = 'Course' AND file_state <> 'deleted' AND id = $2)",
     )
     .bind(course_id)

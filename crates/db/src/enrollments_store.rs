@@ -2310,7 +2310,8 @@ pub async fn query_user_enrollments(
     qb.push(" WHERE e.user_id = ");
     qb.push_bind(user_id);
     // `user.enrollments` association always excludes deleted enrollments.
-    qb.push(" AND e.workflow_state <> 'deleted'");
+    // OSS `User#associated_shards` is `[Shard.default]`.
+    qb.push(" AND e.workflow_state <> 'deleted' AND e.id < 10000000000000");
 
     if let Some(cid) = course_id {
         qb.push(" AND e.course_id = ");

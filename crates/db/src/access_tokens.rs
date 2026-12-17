@@ -26,8 +26,8 @@ pub async fn find_by_crypted(
         "SELECT id, developer_key_id, user_id, real_user_id, workflow_state, expires_at,
                 permanent_expires_at, last_used_at, scopes,
                 COALESCE((SELECT require_scopes AND NOT COALESCE(allow_includes, false)
-                          FROM public.developer_keys WHERE id = access_tokens.developer_key_id), false) AS filter_includes
-         FROM public.access_tokens WHERE crypted_token = ANY($1)
+                          FROM developer_keys WHERE id = access_tokens.developer_key_id), false) AS filter_includes
+         FROM access_tokens WHERE crypted_token = ANY($1)
          ORDER BY workflow_state = 'active' DESC, workflow_state LIMIT 1",
     )
     .bind(hashes)

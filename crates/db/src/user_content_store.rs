@@ -22,7 +22,7 @@ const COLS: &str = "id, uuid, context_type, context_id, file_state, content_type
 
 /// `Attachment.find_by(id:)`.
 pub async fn find(pool: &PgPool, id: i64) -> Result<Option<FileRow>, sqlx::Error> {
-    sqlx::query_as::<_, FileRow>(&format!("SELECT {COLS} FROM public.attachments WHERE id = $1"))
+    sqlx::query_as::<_, FileRow>(&format!("SELECT {COLS} FROM attachments WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -36,7 +36,7 @@ pub async fn find_live_in_context(
     id: i64,
 ) -> Result<Option<FileRow>, sqlx::Error> {
     sqlx::query_as::<_, FileRow>(&format!(
-        "SELECT {COLS} FROM public.attachments
+        "SELECT {COLS} FROM attachments
          WHERE id = $1 AND context_type = $2 AND context_id = $3
            AND file_state IN ('available', 'hidden')"
     ))
@@ -49,7 +49,7 @@ pub async fn find_live_in_context(
 
 /// `folder.full_name` for an attachment's folder.
 pub async fn folder_full_name(pool: &PgPool, folder_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT full_name FROM public.folders WHERE id = $1")
+    sqlx::query_scalar::<_, Option<String>>("SELECT full_name FROM folders WHERE id = $1")
         .bind(folder_id)
         .fetch_optional(pool)
         .await
@@ -59,7 +59,7 @@ pub async fn folder_full_name(pool: &PgPool, folder_id: i64) -> Result<Option<St
 /// `Course#is_public_to_auth_users?` (a boolean `add_setting`, stored in the
 /// YAML `settings` column as `:is_public_to_auth_users: true`).
 pub async fn course_public_to_auth_users(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT settings FROM public.courses WHERE id = $1")
+    sqlx::query_scalar::<_, Option<String>>("SELECT settings FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await
@@ -73,10 +73,10 @@ pub async fn course_public_to_auth_users(pool: &PgPool, course_id: i64) -> Resul
 /// `Account` or `User`.
 pub async fn context_exists(pool: &PgPool, class: &str, id: i64) -> Result<bool, sqlx::Error> {
     let sql = match class {
-        "Course" => "SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = $1)",
-        "Group" => "SELECT EXISTS (SELECT 1 FROM public.groups WHERE id = $1)",
-        "Account" => "SELECT EXISTS (SELECT 1 FROM public.accounts WHERE id = $1)",
-        _ => "SELECT EXISTS (SELECT 1 FROM public.users WHERE id = $1)",
+        "Course" => "SELECT EXISTS (SELECT 1 FROM courses WHERE id = $1)",
+        "Group" => "SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1)",
+        "Account" => "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = $1)",
+        _ => "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)",
     };
     sqlx::query_scalar::<_, bool>(sql).bind(id).fetch_one(pool).await
 }
@@ -89,7 +89,7 @@ pub async fn associated_attachment_ids(
     concern: Option<&str>,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT attachment_id FROM public.attachment_associations
+        "SELECT attachment_id FROM attachment_associations
          WHERE context_type = $1 AND context_id = $2 AND context_concern IS NOT DISTINCT FROM $3",
     )
     .bind(ctx_type)
@@ -173,7 +173,7 @@ pub async fn find_active_media_object(
 ) -> Result<Option<MediaObjectInfo>, sqlx::Error> {
     sqlx::query_as::<_, MediaObjectInfo>(
         "SELECT id, media_id, media_type, attachment_id
-         FROM public.media_objects
+         FROM media_objects
          WHERE workflow_state <> 'deleted'
            AND (media_id = $1 OR (old_media_id = $1 AND old_media_id IS NOT NULL))
          ORDER BY id ASC
@@ -201,7 +201,7 @@ pub async fn media_tracks_for_object(
 ) -> Result<Vec<MediaTrackInfo>, sqlx::Error> {
     sqlx::query_as::<_, MediaTrackInfo>(
         "SELECT id, media_object_id, kind, locale
-         FROM public.media_tracks
+         FROM media_tracks
          WHERE media_object_id = $1
            AND (attachment_id IS NULL OR ($2::bigint IS NOT NULL AND attachment_id = $2))
          ORDER BY locale ASC, id ASC",

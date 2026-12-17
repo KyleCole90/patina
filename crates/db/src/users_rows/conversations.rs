@@ -19,8 +19,8 @@ pub async fn duplicate_threads(pool: &sqlx::PgPool, moves: &[ParticipantMove], t
     }
     let ids: Vec<_> = moves.iter().map(|m| m.id).collect();
     sqlx::query_scalar(
-        "SELECT DISTINCT p.conversation_id FROM public.conversation_participants p
-         JOIN public.conversation_participants other ON other.conversation_id = p.conversation_id AND other.user_id = $2
+        "SELECT DISTINCT p.conversation_id FROM conversation_participants p
+         JOIN conversation_participants other ON other.conversation_id = p.conversation_id AND other.user_id = $2
          WHERE p.id = ANY($1) AND p.user_id <> $2",
     )
     .bind(&ids)

@@ -29,7 +29,7 @@ pub async fn course_deleted_items(
     let topics: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime, Option<i64>)> =
         sqlx::query_as(
             "SELECT id, title, message, created_at, updated_at, root_topic_id
-             FROM public.discussion_topics
+             FROM discussion_topics
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -55,7 +55,7 @@ pub async fn course_deleted_items(
 
     // AssignmentGroup
     let ags: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
-        "SELECT id, name, created_at, updated_at FROM public.assignment_groups
+        "SELECT id, name, created_at, updated_at FROM assignment_groups
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
          ORDER BY updated_at DESC LIMIT 50",
     )
@@ -79,7 +79,7 @@ pub async fn course_deleted_items(
     // Assignment
     let asgns: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime)> =
         sqlx::query_as(
-            "SELECT id, title, description, created_at, updated_at FROM public.assignments
+            "SELECT id, title, description, created_at, updated_at FROM assignments
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -103,7 +103,7 @@ pub async fn course_deleted_items(
     // Collaboration
     let collabs: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime)> =
         sqlx::query_as(
-            "SELECT id, title, description, created_at, updated_at FROM public.collaborations
+            "SELECT id, title, description, created_at, updated_at FROM collaborations
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -126,7 +126,7 @@ pub async fn course_deleted_items(
 
     // ContextModule
     let mods: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
-        "SELECT id, name, created_at, updated_at FROM public.context_modules
+        "SELECT id, name, created_at, updated_at FROM context_modules
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
          ORDER BY updated_at DESC LIMIT 50",
     )
@@ -153,7 +153,7 @@ pub async fn course_deleted_items(
     // Group
     let grps: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime, Option<NaiveDateTime>)> =
         sqlx::query_as(
-            "SELECT id, name, description, created_at, updated_at, deleted_at FROM public.groups
+            "SELECT id, name, description, created_at, updated_at, deleted_at FROM groups
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -177,7 +177,7 @@ pub async fn course_deleted_items(
     // Quizzes
     let quizzes: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime)> =
         sqlx::query_as(
-            "SELECT id, title, description, created_at, updated_at FROM public.quizzes
+            "SELECT id, title, description, created_at, updated_at FROM quizzes
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -201,7 +201,7 @@ pub async fn course_deleted_items(
     // Rubrics
     let rubrics: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime)> =
         sqlx::query_as(
-            "SELECT id, title, description, created_at, updated_at FROM public.rubrics
+            "SELECT id, title, description, created_at, updated_at FROM rubrics
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -225,8 +225,8 @@ pub async fn course_deleted_items(
     // WikiPages
     let pages: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
         "SELECT wp.id, wp.title, wp.created_at, wp.updated_at
-         FROM public.wiki_pages wp
-         INNER JOIN public.courses c ON c.wiki_id = wp.wiki_id
+         FROM wiki_pages wp
+         INNER JOIN courses c ON c.wiki_id = wp.wiki_id
          WHERE c.id = $1 AND wp.workflow_state = 'deleted'
          ORDER BY wp.updated_at DESC LIMIT 50",
     )
@@ -249,7 +249,7 @@ pub async fn course_deleted_items(
 
     // RubricAssociations
     let ras: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
-        "SELECT id, title, created_at, updated_at FROM public.rubric_associations
+        "SELECT id, title, created_at, updated_at FROM rubric_associations
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'deleted'
          ORDER BY updated_at DESC LIMIT 50",
     )
@@ -273,7 +273,7 @@ pub async fn course_deleted_items(
     // Attachments
     let atts: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime, Option<NaiveDateTime>)> =
         sqlx::query_as(
-            "SELECT id, display_name, created_at, updated_at, deleted_at FROM public.attachments
+            "SELECT id, display_name, created_at, updated_at, deleted_at FROM attachments
              WHERE context_type = 'Course' AND context_id = $1 AND file_state = 'deleted'
              ORDER BY deleted_at DESC LIMIT 50",
         )
@@ -299,7 +299,7 @@ pub async fn course_deleted_items(
         let gcs: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime, Option<NaiveDateTime>, bool)> =
             sqlx::query_as(
                 "SELECT id, name, created_at, updated_at, deleted_at, non_collaborative
-                 FROM public.group_categories
+                 FROM group_categories
                  WHERE context_type = 'Course' AND context_id = $1 AND deleted_at IS NOT NULL
                  ORDER BY deleted_at DESC LIMIT 50",
             )
@@ -338,7 +338,7 @@ pub async fn group_deleted_items(
     let topics: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime, Option<i64>)> =
         sqlx::query_as(
             "SELECT id, title, message, created_at, updated_at, root_topic_id
-             FROM public.discussion_topics
+             FROM discussion_topics
              WHERE context_type = 'Group' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -364,7 +364,7 @@ pub async fn group_deleted_items(
 
     let collabs: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime)> =
         sqlx::query_as(
-            "SELECT id, title, description, created_at, updated_at FROM public.collaborations
+            "SELECT id, title, description, created_at, updated_at FROM collaborations
              WHERE context_type = 'Group' AND context_id = $1 AND workflow_state = 'deleted'
              ORDER BY updated_at DESC LIMIT 50",
         )
@@ -387,8 +387,8 @@ pub async fn group_deleted_items(
 
     let pages: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
         "SELECT wp.id, wp.title, wp.created_at, wp.updated_at
-         FROM public.wiki_pages wp
-         INNER JOIN public.groups g ON g.wiki_id = wp.wiki_id
+         FROM wiki_pages wp
+         INNER JOIN groups g ON g.wiki_id = wp.wiki_id
          WHERE g.id = $1 AND wp.workflow_state = 'deleted'
          ORDER BY wp.updated_at DESC LIMIT 50",
     )
@@ -411,7 +411,7 @@ pub async fn group_deleted_items(
 
     let atts: Vec<(i64, Option<String>, NaiveDateTime, NaiveDateTime, Option<NaiveDateTime>)> =
         sqlx::query_as(
-            "SELECT id, display_name, created_at, updated_at, deleted_at FROM public.attachments
+            "SELECT id, display_name, created_at, updated_at, deleted_at FROM attachments
              WHERE context_type = 'Group' AND context_id = $1 AND file_state = 'deleted'
              ORDER BY deleted_at DESC LIMIT 50",
         )
@@ -466,7 +466,7 @@ pub async fn find_group_category_any_state(
         "SELECT id, context_id, context_type, name, role, deleted_at, self_signup,
                 group_limit, auto_leader, created_at, updated_at, sis_source_id,
                 root_account_id, sis_batch_id, non_collaborative, self_signup_end_at
-         FROM public.group_categories
+         FROM group_categories
          WHERE context_type = $1 AND context_id = $2 AND id = $3",
     )
     .bind(context_type)
@@ -543,7 +543,7 @@ pub async fn find_assignment_group_any_state(
                 created_at, updated_at, workflow_state, group_weight, cloned_item_id,
                 context_code, sis_source_id, rules, migration_id, default_assignment_name,
                 integration_data, root_account_id
-         FROM public.assignment_groups
+         FROM assignment_groups
          WHERE context_type = 'Course' AND context_id = $1 AND id = $2",
     )
     .bind(course_id)
@@ -562,7 +562,7 @@ pub async fn restore_assignment_group(
     sqlx::query_as(
         "WITH restored_scores AS (
             UPDATE scores s SET workflow_state = 'active', updated_at = $2
-            FROM enrollments e, public.assignment_groups ag
+            FROM enrollments e, assignment_groups ag
             WHERE s.assignment_group_id = ag.id AND ag.id = $1 AND s.workflow_state = 'deleted'
               AND s.enrollment_id = e.id AND e.course_id = ag.context_id
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -597,7 +597,7 @@ pub async fn group_active_membership_id(
     user_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.group_memberships
+        "SELECT id FROM group_memberships
          WHERE group_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
          ORDER BY id ASC LIMIT 1",
     )
@@ -625,20 +625,20 @@ pub async fn group_roster_user_facts(
 ) -> Result<GroupRosterUserFacts, sqlx::Error> {
     sqlx::query_as(
         "SELECT
-            EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $2 AND workflow_state = 'active') AS viewer_is_account_user,
-            EXISTS (SELECT 1 FROM public.user_services WHERE user_id IN ($2, $3) AND workflow_state <> 'deleted') AS any_user_services,
+            EXISTS (SELECT 1 FROM account_users WHERE user_id = $2 AND workflow_state = 'active') AS viewer_is_account_user,
+            EXISTS (SELECT 1 FROM user_services WHERE user_id IN ($2, $3) AND workflow_state <> 'deleted') AS any_user_services,
             EXISTS (
-                SELECT 1 FROM public.discussion_entries de
-                JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+                SELECT 1 FROM discussion_entries de
+                JOIN discussion_topics dt ON dt.id = de.discussion_topic_id
                 WHERE dt.context_type = 'Group' AND dt.context_id = $1
                   AND dt.workflow_state <> 'deleted' AND de.user_id = $3 AND de.workflow_state <> 'deleted'
             ) AS target_has_entries,
             EXISTS (
-                SELECT 1 FROM public.enrollments
+                SELECT 1 FROM enrollments
                 WHERE user_id = $3 AND type = 'StudentEnrollment' AND workflow_state IN ('active', 'invited', 'creation_pending')
             ) AS target_has_student_enrollment,
             COALESCE((
-                SELECT jit_provisioning FROM public.authentication_providers
+                SELECT jit_provisioning FROM authentication_providers
                 WHERE account_id = $4 AND auth_type = 'canvas' AND workflow_state = 'active'
                 ORDER BY id LIMIT 1
             ), FALSE) AS root_self_registration",
@@ -667,8 +667,8 @@ pub async fn find_course_user(
 ) -> Result<Option<CourseMemberRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT u.id, u.name, u.short_name
-         FROM public.users u
-         JOIN public.enrollments e ON e.user_id = u.id
+         FROM users u
+         JOIN enrollments e ON e.user_id = u.id
          WHERE e.course_id = $1 AND u.id = $2
            AND e.workflow_state <> 'deleted'
          LIMIT 1",
@@ -709,12 +709,12 @@ pub async fn course_user_usage_rows(
         "SELECT id, asset_code, asset_group_code, user_id, context_id, context_type,
                 last_access, created_at, updated_at, asset_category, view_score,
                 participate_score, action_level, display_name, membership_type, root_account_id
-         FROM public.asset_user_accesses
+         FROM asset_user_accesses
          WHERE user_id = $2 AND (
              (context_type = 'Course' AND context_id = $1)
              OR (context_type = 'Group' AND context_id IN (
-                 SELECT g.id FROM public.groups g
-                 JOIN public.group_memberships gm ON gm.group_id = g.id
+                 SELECT g.id FROM groups g
+                 JOIN group_memberships gm ON gm.group_id = g.id
                  WHERE g.context_type = 'Course' AND g.context_id = $1
                    AND g.workflow_state <> 'deleted'
                    AND gm.user_id = $2 AND gm.workflow_state = 'accepted'
@@ -734,7 +734,7 @@ pub async fn course_user_last_activity_at(
     user_id: i64,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT MAX(last_activity_at) FROM public.enrollments
+        "SELECT MAX(last_activity_at) FROM enrollments
          WHERE course_id = $1 AND user_id = $2",
     )
     .bind(course_id)
@@ -744,7 +744,7 @@ pub async fn course_user_last_activity_at(
 }
 
 pub async fn group_name_by_id(pool: &PgPool, group_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM public.groups WHERE id = $1 LIMIT 1")
+    sqlx::query_scalar("SELECT name FROM groups WHERE id = $1 LIMIT 1")
         .bind(group_id)
         .fetch_optional(pool)
         .await
@@ -754,7 +754,7 @@ pub async fn group_name_by_id(pool: &PgPool, group_id: i64) -> Result<Option<Str
 /// user who isn't.
 pub async fn group_has_user(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.group_memberships gm JOIN public.users u ON u.id = gm.user_id
+        "SELECT EXISTS(SELECT 1 FROM group_memberships gm JOIN users u ON u.id = gm.user_id
          WHERE gm.group_id = $1 AND gm.user_id = $2
            AND gm.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted')",
     )
@@ -774,7 +774,7 @@ pub async fn group_user_usage_rows(
         "SELECT id, asset_code, asset_group_code, user_id, context_id, context_type,
                 last_access, created_at, updated_at, asset_category, view_score,
                 participate_score, action_level, display_name, membership_type, root_account_id
-         FROM public.asset_user_accesses
+         FROM asset_user_accesses
          WHERE user_id = $2 AND context_type = 'Group' AND context_id = $1
          ORDER BY updated_at DESC",
     )
@@ -826,7 +826,7 @@ pub async fn usage_asset_class(pool: &PgPool, row: &AssetUserAccessRow) -> Resul
         _ => return Ok(None),
     };
     if table == "enrollments" {
-        let ty: Option<String> = sqlx::query_scalar("SELECT type FROM public.enrollments WHERE id = $1 AND course_id = $2")
+        let ty: Option<String> = sqlx::query_scalar("SELECT type FROM enrollments WHERE id = $1 AND course_id = $2")
             .bind(id).bind(row.context_id).fetch_optional(pool).await?;
         return Ok(match ty.as_deref() {
             Some("StudentEnrollment") => Some("student_enrollment"),
@@ -841,7 +841,7 @@ pub async fn usage_asset_class(pool: &PgPool, row: &AssetUserAccessRow) -> Resul
     }
     if table == "discussion_topics" {
         let ty: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT type FROM public.discussion_topics WHERE id = $1 AND context_id = $2 AND context_type = $3",
+            "SELECT type FROM discussion_topics WHERE id = $1 AND context_id = $2 AND context_type = $3",
         )
         .bind(id).bind(row.context_id).bind(&row.context_type).fetch_optional(pool).await?;
         return Ok(match ty {
@@ -851,7 +851,7 @@ pub async fn usage_asset_class(pool: &PgPool, row: &AssetUserAccessRow) -> Resul
         });
     }
     let filter = if scoped { " AND context_id = $2 AND context_type = $3" } else { "" };
-    let sql = format!("SELECT EXISTS(SELECT 1 FROM public.{table} WHERE id = $1{filter})");
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = $1{filter})");
     let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
     if scoped {
         q = q.bind(row.context_id).bind(&row.context_type);
@@ -894,11 +894,11 @@ pub async fn model_records(
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     let sql = match kind {
         RecordKind::Group => "SELECT g.id, (to_jsonb(g) - 'uuid' || jsonb_build_object('group_category', gc.name))::text
-            FROM public.groups g LEFT JOIN public.group_categories gc ON gc.id = g.group_category_id
+            FROM groups g LEFT JOIN group_categories gc ON gc.id = g.group_category_id
             WHERE g.id = ANY($1) AND g.context_id = $2 AND g.context_type = $3".to_owned(),
-        RecordKind::Enrollment => "SELECT id, row_to_json(e)::text FROM public.enrollments e
+        RecordKind::Enrollment => "SELECT id, row_to_json(e)::text FROM enrollments e
             WHERE id = ANY($1) AND course_id = $2 AND $3 = 'Course' AND workflow_state <> 'deleted'".to_owned(),
-        _ => format!("SELECT id, row_to_json(t)::text FROM public.{} t
+        _ => format!("SELECT id, row_to_json(t)::text FROM {} t
             WHERE id = ANY($1) AND context_id = $2 AND context_type = $3", kind.table()),
     };
     sqlx::query_as(&sql).bind(ids).bind(cid).bind(context).fetch_all(pool).await
@@ -934,7 +934,7 @@ pub async fn submittables(pool: &PgPool, id: i64, include_pages: bool) -> Result
     let mut items = Vec::new();
     for kind in [RecordKind::DiscussionTopic, RecordKind::Quiz, RecordKind::WikiPage] {
         if !include_pages && kind == RecordKind::WikiPage { continue; }
-        let sql = format!("SELECT id FROM public.{} WHERE assignment_id = $1 ORDER BY id LIMIT 1", kind.table());
+        let sql = format!("SELECT id FROM {} WHERE assignment_id = $1 ORDER BY id LIMIT 1", kind.table());
         if let Some(child) = sqlx::query_scalar(&sql).bind(id).fetch_optional(pool).await? {
             items.push((kind, child));
         }
@@ -943,22 +943,22 @@ pub async fn submittables(pool: &PgPool, id: i64, include_pages: bool) -> Result
 }
 
 pub async fn child_topics(pool: &PgPool, id: i64) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT context_type, context_id, id FROM public.discussion_topics WHERE root_topic_id = $1 ORDER BY id")
+    sqlx::query_as("SELECT context_type, context_id, id FROM discussion_topics WHERE root_topic_id = $1 ORDER BY id")
         .bind(id).fetch_all(pool).await
 }
 
 pub async fn deleted_course_topic(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.discussion_topics
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM discussion_topics
         WHERE id = $1 AND context_type = 'Course' AND workflow_state = 'deleted')")
         .bind(id).fetch_one(pool).await
 }
 
 pub async fn student_topic_entries(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.discussion_topics root
-        JOIN public.discussion_topics t ON (CASE WHEN root.group_category_id IS NULL
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM discussion_topics root
+        JOIN discussion_topics t ON (CASE WHEN root.group_category_id IS NULL
           THEN t.id = root.id ELSE t.root_topic_id = root.id END)
-        JOIN public.discussion_entries e ON e.discussion_topic_id = t.id AND e.workflow_state = 'active'
-        JOIN public.enrollments en ON en.user_id = e.user_id AND en.type = 'StudentEnrollment'
+        JOIN discussion_entries e ON e.discussion_topic_id = t.id AND e.workflow_state = 'active'
+        JOIN enrollments en ON en.user_id = e.user_id AND en.type = 'StudentEnrollment'
           AND en.course_id = root.context_id AND root.context_type = 'Course'
         WHERE root.id = $1)").bind(id).fetch_one(pool).await
 }
@@ -1026,7 +1026,7 @@ pub async fn restore_assignment_links(conn: &mut sqlx::PgConnection, id: i64, no
 
 /// AssignmentGroup#restore leaves earlier deletions alone.
 pub async fn assignments_to_restore(pool: &PgPool, group: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT a.id FROM public.assignments a JOIN public.assignment_groups ag ON ag.id = a.assignment_group_id
+    sqlx::query_scalar("SELECT a.id FROM assignments a JOIN assignment_groups ag ON ag.id = a.assignment_group_id
                         WHERE ag.id = $1 AND a.updated_at >= ag.updated_at ORDER BY a.position, a.id")
         .bind(group).fetch_all(pool).await
 }
@@ -1055,11 +1055,11 @@ pub async fn profile_messages(
     sqlx::query_as("SELECT e.id, e.discussion_topic_id, t.title, e.parent_id, e.message, e.created_at,
         COALESCE(p.workflow_state, 'unread') AS read_state, e.editor_id, u.short_name AS editor_name,
         a.id AS attachment_id, a.uuid, a.display_name
-        FROM public.discussion_entries e
-        JOIN public.discussion_topics t ON t.id = e.discussion_topic_id
-        LEFT JOIN public.discussion_entry_participants p ON p.discussion_entry_id = e.id AND p.user_id = $3
-        LEFT JOIN public.users u ON u.id = e.editor_id
-        LEFT JOIN public.attachments a ON a.id = e.attachment_id
+        FROM discussion_entries e
+        JOIN discussion_topics t ON t.id = e.discussion_topic_id
+        LEFT JOIN discussion_entry_participants p ON p.discussion_entry_id = e.id AND p.user_id = $3
+        LEFT JOIN users u ON u.id = e.editor_id
+        LEFT JOIN attachments a ON a.id = e.attachment_id
         WHERE t.context_type = $5 AND t.context_id = $1 AND t.workflow_state <> 'deleted'
           AND (t.anonymous_state IS NULL OR t.anonymous_state = 'partial_anonymity')
           AND e.workflow_state = 'active' AND e.user_id = $2 AND NOT e.is_anonymous_author

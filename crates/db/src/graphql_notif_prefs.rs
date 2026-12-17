@@ -49,7 +49,7 @@ pub async fn notifications_in_category(pool: &PgPool, category: &str) -> Result<
 /// `user.communication_channels.supported.unretired`.
 pub async fn channels(pool: &PgPool, user_id: i64) -> Result<Vec<Channel>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, path, path_type FROM public.communication_channels
+        "SELECT id, path, path_type FROM communication_channels
          WHERE user_id = $1 AND path_type <> 'sms' AND workflow_state <> 'retired'
          ORDER BY communication_channels.position ASC",
     )
@@ -60,7 +60,7 @@ pub async fn channels(pool: &PgPool, user_id: i64) -> Result<Vec<Channel>, sqlx:
 
 /// `CommunicationChannel.find(id)`: its owner.
 pub async fn channel_owner(pool: &PgPool, cc_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT user_id FROM public.communication_channels WHERE id = $1")
+    sqlx::query_scalar("SELECT user_id FROM communication_channels WHERE id = $1")
         .bind(cc_id)
         .fetch_optional(pool)
         .await
@@ -70,7 +70,7 @@ pub async fn channel_owner(pool: &PgPool, cc_id: i64) -> Result<Option<i64>, sql
 pub async fn policies(pool: &PgPool, cc_id: i64) -> Result<Vec<Policy>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, notification_id, communication_channel_id, frequency
-         FROM public.notification_policies WHERE communication_channel_id = $1",
+         FROM notification_policies WHERE communication_channel_id = $1",
     )
     .bind(cc_id)
     .fetch_all(pool)
@@ -81,7 +81,7 @@ pub async fn policies(pool: &PgPool, cc_id: i64) -> Result<Vec<Policy>, sqlx::Er
 pub async fn policy_for(pool: &PgPool, cc_id: i64, notification_id: i64) -> Result<Option<Policy>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, notification_id, communication_channel_id, frequency
-         FROM public.notification_policies
+         FROM notification_policies
          WHERE communication_channel_id = $1 AND notification_id = $2
          ORDER BY id ASC LIMIT 1",
     )
@@ -144,7 +144,7 @@ pub async fn update_policy_frequency(
 pub async fn account_overrides(pool: &PgPool, cc_id: i64, account_id: i64) -> Result<Vec<Policy>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, notification_id, communication_channel_id, frequency
-         FROM public.notification_policy_overrides
+         FROM notification_policy_overrides
          WHERE communication_channel_id = $1 AND context_id = $2 AND context_type = 'Account'",
     )
     .bind(cc_id)
@@ -155,7 +155,7 @@ pub async fn account_overrides(pool: &PgPool, cc_id: i64, account_id: i64) -> Re
 
 /// `Account.find(id)`: `Some(root_account_id)` (None for a root account).
 pub async fn account_root(pool: &PgPool, id: i64) -> Result<Option<Option<i64>>, sqlx::Error> {
-    sqlx::query_scalar("SELECT root_account_id FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT root_account_id FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -165,7 +165,7 @@ pub async fn account_settings_and_locale(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT settings, default_locale FROM public.accounts WHERE id = $1")
+    sqlx::query_as("SELECT settings, default_locale FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -173,7 +173,7 @@ pub async fn account_settings_and_locale(
 
 /// `User.find(id)` for `legacyNode` (any workflow state).
 pub async fn user_facts(pool: &PgPool, id: i64) -> Result<Option<UserFacts>, sqlx::Error> {
-    sqlx::query_as("SELECT preferences, locale FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT preferences, locale FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -182,8 +182,8 @@ pub async fn user_facts(pool: &PgPool, id: i64) -> Result<Option<UserFacts>, sql
 /// `observer_enrollments.any? || as_observer_observation_links.any?`.
 pub async fn is_observer(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE user_id = $1 AND type = 'ObserverEnrollment')
-             OR EXISTS (SELECT 1 FROM public.user_observers WHERE observer_id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM enrollments WHERE user_id = $1 AND type = 'ObserverEnrollment')
+             OR EXISTS (SELECT 1 FROM user_observers WHERE observer_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -215,12 +215,12 @@ pub async fn update_user_preferences(
 /// that no longer exists (`NotificationPreloader` raises RecordNotFound).
 pub async fn has_dangling_notification(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.notification_policies np
-                          JOIN public.communication_channels cc ON cc.id = np.communication_channel_id
+        "SELECT EXISTS (SELECT 1 FROM notification_policies np
+                          JOIN communication_channels cc ON cc.id = np.communication_channel_id
                          WHERE cc.user_id = $1 AND np.notification_id IS NOT NULL
                            AND NOT EXISTS (SELECT 1 FROM public.notifications n WHERE n.id = np.notification_id))
-             OR EXISTS (SELECT 1 FROM public.notification_policy_overrides o
-                          JOIN public.communication_channels cc ON cc.id = o.communication_channel_id
+             OR EXISTS (SELECT 1 FROM notification_policy_overrides o
+                          JOIN communication_channels cc ON cc.id = o.communication_channel_id
                          WHERE cc.user_id = $1 AND o.notification_id IS NOT NULL
                            AND NOT EXISTS (SELECT 1 FROM public.notifications n WHERE n.id = o.notification_id))",
     )

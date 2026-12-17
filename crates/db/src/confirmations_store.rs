@@ -19,7 +19,7 @@ pub struct ConfirmUser {
 }
 
 pub async fn user(pool: &PgPool, id: i64) -> Result<Option<ConfirmUser>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, short_name, otp_communication_channel_id, workflow_state, locale, root_account_ids FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT id, name, short_name, otp_communication_channel_id, workflow_state, locale, root_account_ids FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -41,7 +41,7 @@ const COLS: &str = "id, path, path_type, workflow_state, bounce_count, confirmat
 
 /// `user.communication_channels.find(id)` (retired ones included).
 pub async fn channel(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<ConfirmChannel>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {COLS} FROM public.communication_channels WHERE user_id = $1 AND id = $2"))
+    sqlx::query_as(&format!("SELECT {COLS} FROM communication_channels WHERE user_id = $1 AND id = $2"))
         .bind(user_id)
         .bind(id)
         .fetch_optional(pool)
@@ -51,7 +51,7 @@ pub async fn channel(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<Conf
 /// `user.communication_channel`: the first unretired channel by position.
 pub async fn default_channel(pool: &PgPool, user_id: i64) -> Result<Option<ConfirmChannel>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLS} FROM public.communication_channels WHERE user_id = $1 AND workflow_state <> 'retired' \
+        "SELECT {COLS} FROM communication_channels WHERE user_id = $1 AND workflow_state <> 'retired' \
          ORDER BY position, id LIMIT 1"
     ))
     .bind(user_id)
@@ -62,7 +62,7 @@ pub async fn default_channel(pool: &PgPool, user_id: i64) -> Result<Option<Confi
 /// `uniqueness_of_path`: another unretired channel of the user with the same path and type.
 pub async fn path_taken(pool: &PgPool, cc: &ConfirmChannel, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.communication_channels WHERE lower(path) = lower($1) AND user_id = $2 \
+        "SELECT EXISTS (SELECT 1 FROM communication_channels WHERE lower(path) = lower($1) AND user_id = $2 \
          AND path_type = $3 AND workflow_state IN ('unconfirmed', 'active') AND id <> $4)",
     )
     .bind(&cc.path)
@@ -76,7 +76,7 @@ pub async fn path_taken(pool: &PgPool, cc: &ConfirmChannel, user_id: i64) -> Res
 /// `asset.pseudonym || asset.user.pseudonym` in confirm_registration.
 pub async fn registration_settings(pool: &PgPool, user: i64, path: &str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<String>>(
-        "SELECT a.settings FROM public.pseudonyms p JOIN public.accounts a ON p.account_id = a.id
+        "SELECT a.settings FROM pseudonyms p JOIN accounts a ON p.account_id = a.id
           WHERE p.user_id = $1 AND (LOWER(p.unique_id) = LOWER($2) OR p.workflow_state <> 'deleted')
           ORDER BY (LOWER(p.unique_id) = LOWER($2)) DESC NULLS LAST, p.position, p.id LIMIT 1",
     )
@@ -203,11 +203,11 @@ pub async fn invitation(pool: &PgPool, id: i64, user: i64) -> Result<Option<Invi
         "SELECT e.id, e.type AS kind, e.workflow_state AS state, e.self_enrolled,
                 e.course_id, c.name AS course, a.name AS account, c.template, c.root_account_id AS root,
                 CASE WHEN r.workflow_state <> 'built_in' THEN r.name END AS role, e.uuid,
-                (SELECT p.unique_id FROM public.pseudonyms p WHERE p.user_id = e.user_id
+                (SELECT p.unique_id FROM pseudonyms p WHERE p.user_id = e.user_id
                     AND p.workflow_state <> 'deleted' ORDER BY p.position, p.id LIMIT 1) AS login
-           FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
-           JOIN public.accounts a ON c.root_account_id = a.id
-           LEFT JOIN public.roles r ON r.id = e.role_id
+           FROM enrollments e JOIN courses c ON c.id = e.course_id
+           JOIN accounts a ON c.root_account_id = a.id
+           LEFT JOIN roles r ON r.id = e.role_id
           WHERE e.id = $1 AND e.user_id = $2",
     )
     .bind(id)

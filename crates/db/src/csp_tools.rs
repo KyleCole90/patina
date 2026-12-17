@@ -18,7 +18,7 @@ pub struct CspTool {
 /// Rails' unordered scope returns them.
 pub async fn tools_for(pool: &PgPool, context_type: &str, context_ids: &[i64]) -> Result<Vec<CspTool>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, context_id, domain, url, lti_version FROM public.context_external_tools
+        "SELECT id, name, context_id, domain, url, lti_version FROM context_external_tools
          WHERE context_type = $1 AND context_id = ANY($2) AND workflow_state NOT IN ('deleted', 'disabled')",
     )
     .bind(context_type)

@@ -98,7 +98,7 @@ pub async fn auth_events(
 ) -> Result<Vec<AuthEventRow>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT id, uuid, account_id, event_type, pseudonym_id, request_id, user_id, created_at
-         FROM public.auditor_authentication_records WHERE ",
+         FROM auditor_authentication_records WHERE ",
     );
     match filter {
         AuthFilter::Pseudonym(id) => {
@@ -148,7 +148,7 @@ pub async fn course_events(
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT id, uuid, account_id, course_id, data, event_source, event_type,
                 request_id, sis_batch_id, user_id, created_at
-         FROM public.auditor_course_records WHERE ",
+         FROM auditor_course_records WHERE ",
     );
     match filter {
         CourseAuditFilter::Course(id) => {
@@ -222,7 +222,7 @@ pub async fn grade_change_events(
                 graded_anonymously, grader_id, points_possible_after, points_possible_before,
                 request_id, score_after, score_before, student_id, submission_id,
                 submission_version_number, created_at, grading_period_id
-         FROM public.auditor_grade_change_records WHERE 1=1",
+         FROM auditor_grade_change_records WHERE 1=1",
     );
     if let Some(cid) = filter.course_id {
         qb.push(" AND context_id = ")
@@ -266,7 +266,7 @@ pub async fn find_active_pseudonym(
     id: i64,
 ) -> Result<Option<ActivePseudonym>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id, user_id FROM public.pseudonyms
+        "SELECT id, account_id, user_id FROM pseudonyms
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
@@ -280,7 +280,7 @@ pub async fn find_account_by_id(
     root_only: bool,
     active_only: bool,
 ) -> Result<Option<i64>, sqlx::Error> {
-    let mut qb = QueryBuilder::<Postgres>::new("SELECT id FROM public.accounts WHERE id = ");
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT id FROM accounts WHERE id = ");
     qb.push_bind(id);
     if root_only {
         qb.push(" AND root_account_id = 0 AND id != 0");
@@ -304,7 +304,7 @@ pub async fn find_account_by_sis(
         "sis_source_id" | "integration_id" | "lti_context_id" | "uuid" => col,
         _ => return Ok(None),
     };
-    let mut qb = QueryBuilder::<Postgres>::new("SELECT id FROM public.accounts WHERE ");
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT id FROM accounts WHERE ");
     qb.push(col).push(" = ").push_bind(val);
     if let Some(root) = scoped_root_id {
         qb.push(" AND root_account_id = ").push_bind(root);
@@ -320,7 +320,7 @@ pub async fn find_account_by_sis(
 }
 
 pub async fn find_active_user_by_id(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.users WHERE id = $1 AND workflow_state <> 'deleted'")
+    sqlx::query_scalar("SELECT id FROM users WHERE id = $1 AND workflow_state <> 'deleted'")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -332,8 +332,8 @@ pub async fn user_pseudonym_account_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT a.id
-         FROM public.accounts a
-         INNER JOIN public.pseudonyms p ON p.account_id = a.id
+         FROM accounts a
+         INNER JOIN pseudonyms p ON p.account_id = a.id
          WHERE p.user_id = $1 AND p.workflow_state <> 'deleted'",
     )
     .bind(user_id)
@@ -350,7 +350,7 @@ pub async fn user_active_pseudonym_ids_in_accounts(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.pseudonyms
+        "SELECT id FROM pseudonyms
          WHERE user_id = $1 AND account_id = ANY($2) AND workflow_state <> 'deleted'
          ORDER BY id",
     )
@@ -377,7 +377,7 @@ pub async fn find_course_by_id(
 ) -> Result<Option<AuditCourse>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT id, account_id, root_account_id, locale, settings, grading_standard_id
-         FROM public.courses WHERE id = ",
+         FROM courses WHERE id = ",
     );
     qb.push_bind(id);
     if let Some(root) = root_account_id {
@@ -399,7 +399,7 @@ pub async fn find_course_by_sis(
     };
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT id, account_id, root_account_id, locale, settings, grading_standard_id
-         FROM public.courses WHERE ",
+         FROM courses WHERE ",
     );
     qb.push(col).push(" = ").push_bind(val);
     if let Some(root) = scoped_root_id {
@@ -429,7 +429,7 @@ pub async fn find_assignment_by_id(
         "SELECT id, context_id, context_type, has_sub_assignments,
                 COALESCE(anonymous_grading, false) AS anonymous_grading,
                 COALESCE(muted, false) AS muted
-         FROM public.assignments WHERE type = 'Assignment' AND id = ",
+         FROM assignments WHERE type = 'Assignment' AND id = ",
     );
     qb.push_bind(id);
     if let Some(cid) = course_id {
@@ -447,7 +447,7 @@ pub async fn sub_assignment_ids(
     parent_assignment_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.assignments
+        "SELECT id FROM assignments
          WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(parent_assignment_id)
@@ -462,8 +462,8 @@ pub async fn course_has_user(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-            SELECT 1 FROM public.users u
-            INNER JOIN public.enrollments e ON e.user_id = u.id
+            SELECT 1 FROM users u
+            INNER JOIN enrollments e ON e.user_id = u.id
             WHERE e.course_id = $1 AND u.id = $2
         )",
     )
@@ -480,7 +480,7 @@ pub async fn account_has_associated_user(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-            SELECT 1 FROM public.user_account_associations
+            SELECT 1 FROM user_account_associations
             WHERE account_id = $1 AND user_id = $2
         )",
     )
@@ -498,7 +498,7 @@ pub async fn visible_student_ids(
     can_see_student_view: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e
+        "SELECT DISTINCT e.user_id FROM enrollments e
          WHERE e.course_id = ",
     );
     qb.push_bind(course_id);
@@ -534,7 +534,7 @@ pub async fn assignments_anon_muted(
     }
     sqlx::query_as(
         "SELECT id, COALESCE(anonymous_grading, false), COALESCE(muted, false)
-         FROM public.assignments
+         FROM assignments
          WHERE type = 'Assignment' AND id = ANY($1)",
     )
     .bind(ids)
@@ -549,7 +549,7 @@ pub async fn submission_grades(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, grade FROM public.submissions WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, grade FROM submissions WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -572,8 +572,8 @@ pub async fn override_scores(
     if !course_user_pairs.is_empty() {
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.course_id, e.user_id, s.grading_period_id, s.override_score
-             FROM public.scores s
-             INNER JOIN public.enrollments e ON e.id = s.enrollment_id
+             FROM scores s
+             INNER JOIN enrollments e ON e.id = s.enrollment_id
              WHERE s.workflow_state = 'active' AND s.course_score = true AND (",
         );
         for (i, (c, u)) in course_user_pairs.iter().enumerate() {
@@ -588,8 +588,8 @@ pub async fn override_scores(
     if !gp_triples.is_empty() {
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.course_id, e.user_id, s.grading_period_id, s.override_score
-             FROM public.scores s
-             INNER JOIN public.enrollments e ON e.id = s.enrollment_id
+             FROM scores s
+             INNER JOIN enrollments e ON e.id = s.enrollment_id
              WHERE s.workflow_state = 'active' AND (",
         );
         for (i, (c, u, gp)) in gp_triples.iter().enumerate() {
@@ -638,8 +638,8 @@ pub async fn pseudonyms_by_ids(
         "SELECT p.id, p.user_id, p.account_id, p.unique_id, p.sis_user_id, p.integration_id,
                 p.authentication_provider_id, ap.auth_type AS authentication_provider_type,
                 p.created_at, p.workflow_state, p.declared_user_type
-         FROM public.pseudonyms p
-         LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+         FROM pseudonyms p
+         LEFT JOIN authentication_providers ap ON ap.id = p.authentication_provider_id
          WHERE p.id = ANY($1)
          ORDER BY p.id",
     )
@@ -691,8 +691,8 @@ pub async fn page_views_by_request_ids(
                 pv.user_agent, pv.asset_user_access_id, pv.participated, pv.summarized,
                 pv.account_id, pv.real_user_id, pv.http_method, pv.remote_ip,
                 dk.name AS developer_key_name
-         FROM public.page_views pv
-         LEFT JOIN public.developer_keys dk ON dk.id = pv.developer_key_id
+         FROM page_views pv
+         LEFT JOIN developer_keys dk ON dk.id = pv.developer_key_id
          WHERE pv.request_id = ANY($1)
          ORDER BY pv.request_id",
     )
@@ -706,7 +706,7 @@ pub async fn existing_course_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>,
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM courses WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -716,7 +716,7 @@ pub async fn existing_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, s
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.users WHERE id = ANY($1) ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1) ORDER BY id")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -726,7 +726,7 @@ pub async fn existing_account_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.accounts WHERE id = ANY($1) ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM accounts WHERE id = ANY($1) ORDER BY id")
         .bind(ids)
         .fetch_all(pool)
         .await

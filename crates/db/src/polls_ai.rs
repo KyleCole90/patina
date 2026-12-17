@@ -850,9 +850,9 @@ pub async fn course_students_for_ai(pool: &PgPool, course_id: i64) -> Result<Vec
         "SELECT DISTINCT ON (u.id) \
            u.id, u.name, u.sortable_name, u.short_name, u.created_at, \
            p.sis_user_id, p.integration_id, p.unique_id AS login_id \
-         FROM public.users u \
-         INNER JOIN public.enrollments e ON e.user_id = u.id \
-         LEFT JOIN public.pseudonyms p ON p.user_id = u.id AND p.workflow_state <> 'deleted' \
+         FROM users u \
+         INNER JOIN enrollments e ON e.user_id = u.id \
+         LEFT JOIN pseudonyms p ON p.user_id = u.id AND p.workflow_state <> 'deleted' \
          WHERE e.course_id = $1 \
            AND e.type = 'StudentEnrollment' \
            AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed') \
@@ -874,7 +874,7 @@ pub async fn latest_ai_conversations_for_students(
     }
     sqlx::query_as(&format!(
         "SELECT DISTINCT ON (user_id) {AI_CONV_COLS} \
-         FROM public.ai_conversations \
+         FROM ai_conversations \
          WHERE ai_experience_id = $1 \
            AND user_id = ANY($2) \
            AND workflow_state <> 'deleted' \
@@ -960,19 +960,19 @@ async fn apply_context_sync(
 pub async fn embedding_counts(pool: &PgPool, course: i64) -> Result<(i64, i64), Error> {
     sqlx::query_as(
         "SELECT count(*), count(*) FILTER (WHERE indexed) FROM (
-           SELECT EXISTS (SELECT 1 FROM public.assignment_embeddings e
+           SELECT EXISTS (SELECT 1 FROM assignment_embeddings e
                           WHERE e.assignment_id=a.id AND e.version=2) AS indexed
-           FROM public.assignments a
+           FROM assignments a
            WHERE a.context_type='Course' AND a.context_id=$1 AND a.workflow_state<>'deleted'
            UNION ALL
-           SELECT EXISTS (SELECT 1 FROM public.discussion_topic_embeddings e
+           SELECT EXISTS (SELECT 1 FROM discussion_topic_embeddings e
                           WHERE e.discussion_topic_id=d.id AND e.version=2)
-           FROM public.discussion_topics d
+           FROM discussion_topics d
            WHERE d.context_type='Course' AND d.context_id=$1 AND d.workflow_state<>'deleted'
            UNION ALL
-           SELECT EXISTS (SELECT 1 FROM public.wiki_page_embeddings e
+           SELECT EXISTS (SELECT 1 FROM wiki_page_embeddings e
                           WHERE e.wiki_page_id=w.id AND e.version=2)
-           FROM public.wiki_pages w
+           FROM wiki_pages w
            WHERE w.context_type='Course' AND w.context_id=$1 AND w.workflow_state<>'deleted'
          ) AS items"
     ).bind(course).fetch_one(pool).await
@@ -1000,7 +1000,7 @@ pub async fn embedding_matches(
            SELECT a.id, 'Assignment' AS kind, a.title, a.description AS body, NULL::text AS slug,
                   a.workflow_state AS state, a.id AS assignment,
                   MIN(e.embedding OPERATOR(public.<=>) $3::text::public.vector) AS distance
-           FROM public.assignments a JOIN public.assignment_embeddings e ON e.assignment_id=a.id
+           FROM assignments a JOIN assignment_embeddings e ON e.assignment_id=a.id
            WHERE a.context_type='Course' AND a.context_id=$1 AND a.workflow_state<>'deleted'
              AND e.version=$2 AND 'assignments'=ANY($4)
            GROUP BY a.id
@@ -1008,7 +1008,7 @@ pub async fn embedding_matches(
            SELECT d.id, COALESCE(d.type,'DiscussionTopic'), d.title, d.message, NULL,
                   d.workflow_state, d.assignment_id,
                   MIN(e.embedding OPERATOR(public.<=>) $3::text::public.vector)
-           FROM public.discussion_topics d JOIN public.discussion_topic_embeddings e ON e.discussion_topic_id=d.id
+           FROM discussion_topics d JOIN discussion_topic_embeddings e ON e.discussion_topic_id=d.id
            WHERE d.context_type='Course' AND d.context_id=$1 AND d.workflow_state<>'deleted'
              AND e.version=$2 AND ((d.type IS NULL AND 'discussion_topics'=ANY($4))
                OR (d.type='Announcement' AND 'announcements'=ANY($4)))
@@ -1016,7 +1016,7 @@ pub async fn embedding_matches(
            UNION ALL
            SELECT w.id, 'WikiPage', w.title, w.body, w.url, w.workflow_state, w.assignment_id,
                   MIN(e.embedding OPERATOR(public.<=>) $3::text::public.vector)
-           FROM public.wiki_pages w JOIN public.wiki_page_embeddings e ON e.wiki_page_id=w.id
+           FROM wiki_pages w JOIN wiki_page_embeddings e ON e.wiki_page_id=w.id
            WHERE w.context_type='Course' AND w.context_id=$1 AND w.workflow_state<>'deleted'
              AND e.version=$2 AND 'pages'=ANY($4)
            GROUP BY w.id

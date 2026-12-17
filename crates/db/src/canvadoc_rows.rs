@@ -5,7 +5,7 @@ use sqlx::{FromRow, PgPool};
 /// The `canvadocs` plugin setting's `settings` YAML, when it is enabled
 /// (`PluginSetting.settings_for_plugin(:canvadocs)`).
 pub async fn canvadocs_settings(pool: &PgPool) -> Result<Option<Option<String>>, sqlx::Error> {
-    sqlx::query_scalar("SELECT settings FROM public.plugin_settings WHERE name = 'canvadocs' AND disabled IS NOT TRUE LIMIT 1")
+    sqlx::query_scalar("SELECT settings FROM plugin_settings WHERE name = 'canvadocs' AND disabled IS NOT TRUE LIMIT 1")
         .fetch_optional(pool)
         .await
 }
@@ -30,9 +30,9 @@ pub async fn canvadoc_attachments(pool: &PgPool, ids: &[i64]) -> Result<Vec<Canv
         "SELECT a.id, a.filename, a.content_type, a.context_type, a.context_id, a.workflow_state, \
                 COALESCE(f.submission_context_code IS NOT NULL OR f.unique_type = 'student_annotation_documents', false) AS submission_folder, \
                 cd.id IS NOT NULL AS has_canvadoc, COALESCE(cd.has_annotations, false) AS canvadoc_annotations \
-         FROM public.attachments a \
-         LEFT JOIN public.folders f ON f.id = a.folder_id \
-         LEFT JOIN public.canvadocs cd ON cd.attachment_id = a.id \
+         FROM attachments a \
+         LEFT JOIN folders f ON f.id = a.folder_id \
+         LEFT JOIN canvadocs cd ON cd.attachment_id = a.id \
          WHERE a.id = ANY($1)",
     )
     .bind(ids)
@@ -42,7 +42,7 @@ pub async fn canvadoc_attachments(pool: &PgPool, ids: &[i64]) -> Result<Vec<Canv
 
 /// `course.enrollments.find_by(user:)`'s type (no ORDER BY, as Rails).
 pub async fn first_enrollment_type(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT type FROM public.enrollments WHERE course_id = $1 AND user_id = $2 LIMIT 1")
+    sqlx::query_scalar("SELECT type FROM enrollments WHERE course_id = $1 AND user_id = $2 LIMIT 1")
         .bind(course_id)
         .bind(user_id)
         .fetch_optional(pool)
@@ -51,7 +51,7 @@ pub async fn first_enrollment_type(pool: &PgPool, course_id: i64, user_id: i64) 
 
 /// `assignment.anonymous_instructor_annotations`.
 pub async fn anonymous_instructor_annotations(pool: &PgPool, assignment_id: i64) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar("SELECT anonymous_instructor_annotations FROM public.assignments WHERE id = $1")
+    sqlx::query_scalar("SELECT anonymous_instructor_annotations FROM assignments WHERE id = $1")
         .bind(assignment_id)
         .fetch_optional(pool)
         .await
@@ -66,7 +66,7 @@ pub struct Document {
 }
 
 pub async fn document(pool: &PgPool, attachment: i64) -> Result<Option<Document>, sqlx::Error> {
-    sqlx::query_as("SELECT id, document_id, process_state FROM public.canvadocs WHERE attachment_id = $1 LIMIT 1")
+    sqlx::query_as("SELECT id, document_id, process_state FROM canvadocs WHERE attachment_id = $1 LIMIT 1")
         .bind(attachment).fetch_optional(pool).await
 }
 

@@ -381,7 +381,7 @@ pub async fn find_topic(
     pool: &PgPool,
     topic_id: i64,
 ) -> Result<Option<DiscussionTopicFullRow>, sqlx::Error> {
-    let sql = format!("SELECT {TOPIC_SELECT} FROM public.discussion_topics WHERE id = $1");
+    let sql = format!("SELECT {TOPIC_SELECT} FROM discussion_topics WHERE id = $1");
     sqlx::query_as(&sql).bind(topic_id).fetch_optional(pool).await
 }
 
@@ -392,7 +392,7 @@ pub async fn find_course_meta(
     sqlx::query_as(
         "SELECT id, name, workflow_state, time_zone, settings, account_id, root_account_id, \
                 conclude_at, enrollment_term_id \
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -405,7 +405,7 @@ pub async fn find_group_context(
 ) -> Result<Option<GroupContextRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, context_id, context_type, workflow_state, root_account_id \
-         FROM public.groups WHERE id = $1",
+         FROM groups WHERE id = $1",
     )
     .bind(group_id)
     .fetch_optional(pool)
@@ -418,7 +418,7 @@ pub async fn topic_has_master_course_restrictions(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.master_courses_child_content_tags \
+           SELECT 1 FROM master_courses_child_content_tags \
            WHERE content_type = 'DiscussionTopic' AND content_id = $1 \
          )",
     )
@@ -431,8 +431,8 @@ pub async fn topic_has_master_course_restrictions(
 pub async fn course_user_count(pool: &PgPool, course_id: i64) -> Result<i64, sqlx::Error> {
     let row: (i64,) = sqlx::query_as(
         "SELECT COUNT(DISTINCT e.user_id) \
-         FROM public.enrollments e \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         FROM enrollments e \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 \
            AND e.type <> 'StudentViewEnrollment' \
            AND es.state IN ('active', 'invited', 'creation_pending')",
@@ -452,8 +452,8 @@ pub async fn section_user_counts(
     }
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT e.course_section_id, COUNT(DISTINCT e.user_id) \
-         FROM public.enrollments e \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         FROM enrollments e \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_section_id = ANY($1) \
            AND e.type <> 'StudentViewEnrollment' \
            AND es.state IN ('active', 'invited', 'creation_pending') \
@@ -473,10 +473,10 @@ pub async fn topic_course_sections(
     if let Some(uid) = filter_student_user_id {
         sqlx::query_as(
             "SELECT DISTINCT cs.id, cs.name, cs.created_at, cs.updated_at \
-             FROM public.course_sections cs \
-             INNER JOIN public.discussion_topic_section_visibilities v \
+             FROM course_sections cs \
+             INNER JOIN discussion_topic_section_visibilities v \
                ON v.course_section_id = cs.id \
-             INNER JOIN public.enrollments e \
+             INNER JOIN enrollments e \
                ON e.course_section_id = cs.id \
               AND e.user_id = $2 \
               AND e.type = 'StudentEnrollment' \
@@ -493,8 +493,8 @@ pub async fn topic_course_sections(
     } else {
         sqlx::query_as(
             "SELECT cs.id, cs.name, cs.created_at, cs.updated_at \
-             FROM public.course_sections cs \
-             INNER JOIN public.discussion_topic_section_visibilities v \
+             FROM course_sections cs \
+             INNER JOIN discussion_topic_section_visibilities v \
                ON v.course_section_id = cs.id \
              WHERE v.discussion_topic_id = $1 \
                AND v.workflow_state = 'active' \
@@ -513,8 +513,8 @@ pub async fn child_topics_for_root(
 ) -> Result<Vec<ChildTopicRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT dt.id, dt.context_id, dt.context_type, g.name AS context_name \
-         FROM public.discussion_topics dt \
-         INNER JOIN public.groups g ON dt.context_type = 'Group' AND g.id = dt.context_id \
+         FROM discussion_topics dt \
+         INNER JOIN groups g ON dt.context_type = 'Group' AND g.id = dt.context_id \
          WHERE dt.root_topic_id = $1 \
            AND dt.workflow_state <> 'deleted' \
            AND g.workflow_state <> 'deleted' \
@@ -531,7 +531,7 @@ pub async fn find_group_category(
 ) -> Result<Option<GroupCategoryInfoRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, context_id, context_type \
-         FROM public.group_categories \
+         FROM group_categories \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(category_id)
@@ -545,9 +545,9 @@ pub async fn active_groups_in_category(
 ) -> Result<Vec<GroupWithCountRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT g.id, g.name, g.non_collaborative, \
-                (SELECT COUNT(*) FROM public.group_memberships gm \
+                (SELECT COUNT(*) FROM group_memberships gm \
                  WHERE gm.group_id = g.id AND gm.workflow_state = 'accepted') AS members_count \
-         FROM public.groups g \
+         FROM groups g \
          WHERE g.group_category_id = $1 \
            AND g.workflow_state <> 'deleted' \
          ORDER BY LOWER(COALESCE(g.name, '')) ASC, g.id ASC",
@@ -564,8 +564,8 @@ pub async fn user_accepted_group_ids_in_category(
 ) -> Result<Vec<i64>, sqlx::Error> {
     let rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT g.id \
-         FROM public.groups g \
-         INNER JOIN public.group_memberships gm ON gm.group_id = g.id \
+         FROM groups g \
+         INNER JOIN group_memberships gm ON gm.group_id = g.id \
          WHERE g.group_category_id = $1 \
            AND g.workflow_state <> 'deleted' \
            AND gm.user_id = $2 \
@@ -586,7 +586,7 @@ pub async fn user_is_group_member(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.group_memberships \
+           SELECT 1 FROM group_memberships \
            WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted' \
          )",
     )
@@ -604,9 +604,9 @@ pub async fn child_topic_for_user(
 ) -> Result<Option<i64>, sqlx::Error> {
     let row: Option<(i64,)> = sqlx::query_as(
         "SELECT dt.id \
-         FROM public.discussion_topics dt \
-         INNER JOIN public.groups g ON dt.context_type = 'Group' AND g.id = dt.context_id \
-         INNER JOIN public.group_memberships gm ON gm.group_id = g.id \
+         FROM discussion_topics dt \
+         INNER JOIN groups g ON dt.context_type = 'Group' AND g.id = dt.context_id \
+         INNER JOIN group_memberships gm ON gm.group_id = g.id \
          WHERE dt.root_topic_id = $1 \
            AND dt.workflow_state <> 'deleted' \
            AND g.workflow_state <> 'deleted' \
@@ -634,7 +634,7 @@ pub async fn find_topic_participant(
         "SELECT id, discussion_topic_id, user_id, unread_entry_count, workflow_state, \
                 subscribed, root_account_id, sort_order, expanded, summary_enabled, \
                 preferred_language, show_pinned_entries, has_unread_pinned_entry \
-         FROM public.discussion_topic_participants \
+         FROM discussion_topic_participants \
          WHERE discussion_topic_id = $1 AND user_id = $2 \
          LIMIT 1",
     )
@@ -656,7 +656,7 @@ pub async fn find_child_topic_participant(
         "SELECT id, discussion_topic_id, user_id, unread_entry_count, workflow_state, \
                 subscribed, root_account_id, sort_order, expanded, summary_enabled, \
                 preferred_language, show_pinned_entries, has_unread_pinned_entry \
-         FROM public.discussion_topic_participants \
+         FROM discussion_topic_participants \
          WHERE discussion_topic_id = ANY($1) AND user_id = $2 \
          LIMIT 1",
     )
@@ -676,7 +676,7 @@ pub async fn find_topic_participants_by_users(
     }
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT user_id, id \
-         FROM public.discussion_topic_participants \
+         FROM discussion_topic_participants \
          WHERE discussion_topic_id = $1 AND user_id = ANY($2)",
     )
     .bind(topic_id)
@@ -737,7 +737,7 @@ pub async fn user_has_active_entry_in_topic(
     }
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.discussion_entries \
+           SELECT 1 FROM discussion_entries \
            WHERE discussion_topic_id = $1 \
              AND workflow_state <> 'deleted' \
              AND user_id = ANY($2) \
@@ -757,7 +757,7 @@ pub async fn user_has_top_level_entry_in_topic(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.discussion_entries \
+           SELECT 1 FROM discussion_entries \
            WHERE discussion_topic_id = $1 \
              AND workflow_state <> 'deleted' \
              AND root_entry_id IS NULL \
@@ -778,7 +778,7 @@ pub async fn observer_associated_user_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     let rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT associated_user_id \
-         FROM public.enrollments \
+         FROM enrollments \
          WHERE course_id = $1 \
            AND user_id = $2 \
            AND type = 'ObserverEnrollment' \
@@ -802,7 +802,7 @@ pub async fn course_admin_enrollment_user_ids(
     }
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments \
+           SELECT 1 FROM enrollments \
            WHERE course_id = $1 \
              AND user_id = ANY($2) \
              AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
@@ -828,8 +828,8 @@ pub async fn topic_has_student_entries(
     if let Some(cid) = course_id {
         let row: (bool,) = sqlx::query_as(
             "SELECT EXISTS( \
-               SELECT 1 FROM public.discussion_entries de \
-               INNER JOIN public.enrollments e \
+               SELECT 1 FROM discussion_entries de \
+               INNER JOIN enrollments e \
                  ON e.user_id = de.user_id \
                 AND e.course_id = $2 \
                 AND e.type = 'StudentEnrollment' \
@@ -846,8 +846,8 @@ pub async fn topic_has_student_entries(
     } else if let Some(gid) = group_id {
         let row: (bool,) = sqlx::query_as(
             "SELECT EXISTS( \
-               SELECT 1 FROM public.discussion_entries de \
-               INNER JOIN public.group_memberships gm \
+               SELECT 1 FROM discussion_entries de \
+               INNER JOIN group_memberships gm \
                  ON gm.user_id = de.user_id \
                 AND gm.group_id = $2 \
                 AND gm.workflow_state = 'accepted' \
@@ -871,12 +871,12 @@ pub async fn assignment_has_any_submissions(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.submissions s \
-           INNER JOIN public.enrollments e \
+           SELECT 1 FROM submissions s \
+           INNER JOIN enrollments e \
              ON e.user_id = s.user_id AND e.course_id = s.course_id \
             AND e.type = 'StudentEnrollment' AND e.workflow_state <> 'deleted' \
            WHERE (s.assignment_id = $1 \
-                  OR s.assignment_id IN (SELECT id FROM public.assignments WHERE parent_assignment_id = $1)) \
+                  OR s.assignment_id IN (SELECT id FROM assignments WHERE parent_assignment_id = $1)) \
              AND s.workflow_state NOT IN ('deleted', 'unsubmitted') \
          )",
     )
@@ -892,7 +892,7 @@ pub async fn assignment_has_rubric(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.rubric_associations \
+           SELECT 1 FROM rubric_associations \
            WHERE association_type = 'Assignment' \
              AND association_id = $1 \
              AND workflow_state <> 'deleted' \
@@ -912,7 +912,7 @@ pub async fn find_entry(
     pool: &PgPool,
     entry_id: i64,
 ) -> Result<Option<DiscussionEntryFullRow>, sqlx::Error> {
-    let sql = format!("SELECT {ENTRY_SELECT} FROM public.discussion_entries WHERE id = $1");
+    let sql = format!("SELECT {ENTRY_SELECT} FROM discussion_entries WHERE id = $1");
     sqlx::query_as(&sql).bind(entry_id).fetch_optional(pool).await
 }
 
@@ -923,7 +923,7 @@ pub async fn entries_by_ids(
     if entry_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let sql = format!("SELECT {ENTRY_SELECT} FROM public.discussion_entries WHERE id = ANY($1)");
+    let sql = format!("SELECT {ENTRY_SELECT} FROM discussion_entries WHERE id = ANY($1)");
     let rows: Vec<DiscussionEntryFullRow> = sqlx::query_as(&sql)
         .bind(entry_ids)
         .fetch_all(pool)
@@ -938,7 +938,7 @@ pub async fn all_entries_for_topic(
 ) -> Result<Vec<DiscussionEntryFullRow>, sqlx::Error> {
     let dir = if sort_asc { "ASC" } else { "DESC" };
     let sql = format!(
-        "SELECT {ENTRY_SELECT} FROM public.discussion_entries \
+        "SELECT {ENTRY_SELECT} FROM discussion_entries \
          WHERE discussion_topic_id = $1 \
          ORDER BY created_at {dir}, id {dir}"
     );
@@ -950,7 +950,7 @@ pub async fn pinned_entries_for_topic(
     topic_id: i64,
 ) -> Result<Vec<DiscussionEntryFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {ENTRY_SELECT} FROM public.discussion_entries \
+        "SELECT {ENTRY_SELECT} FROM discussion_entries \
          WHERE discussion_topic_id = $1 AND pin_type IS NOT NULL \
          ORDER BY id ASC"
     );
@@ -964,7 +964,7 @@ pub async fn root_discussion_replies(
 ) -> Result<Vec<DiscussionEntryFullRow>, sqlx::Error> {
     let dir = if sort_asc { "ASC" } else { "DESC" };
     let sql = format!(
-        "SELECT {ENTRY_SELECT} FROM public.discussion_entries \
+        "SELECT {ENTRY_SELECT} FROM discussion_entries \
          WHERE root_entry_id = $1 AND parent_id = root_entry_id \
          ORDER BY created_at {dir}, id {dir}"
     );
@@ -981,7 +981,7 @@ pub async fn child_discussion_subentries(
 ) -> Result<Vec<DiscussionEntryFullRow>, sqlx::Error> {
     let dir = if sort_asc { "ASC" } else { "DESC" };
     let sql = format!(
-        "SELECT {ENTRY_SELECT} FROM public.discussion_entries \
+        "SELECT {ENTRY_SELECT} FROM discussion_entries \
          WHERE parent_id = $1 \
          ORDER BY created_at {dir}, id {dir}"
     );
@@ -996,7 +996,7 @@ pub async fn flattened_subentries_for_root(
     root_entry_id: i64,
 ) -> Result<Vec<DiscussionEntryFullRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {ENTRY_SELECT} FROM public.discussion_entries \
+        "SELECT {ENTRY_SELECT} FROM discussion_entries \
          WHERE root_entry_id = $1 \
          ORDER BY id ASC"
     );
@@ -1015,7 +1015,7 @@ pub async fn subentries_counts_by_parent(
     }
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT parent_id, COUNT(*) \
-         FROM public.discussion_entries \
+         FROM discussion_entries \
          WHERE parent_id = ANY($1) \
          GROUP BY parent_id",
     )
@@ -1034,7 +1034,7 @@ pub async fn last_reply_created_at_by_root(
     }
     let rows: Vec<(i64, NaiveDateTime)> = sqlx::query_as(
         "SELECT root_entry_id, MAX(created_at) \
-         FROM public.discussion_entries \
+         FROM discussion_entries \
          WHERE root_entry_id = ANY($1) \
          GROUP BY root_entry_id",
     )
@@ -1057,8 +1057,8 @@ pub async fn entry_counts_for_topics(
                 COALESCE(SUM(CASE WHEN de.workflow_state <> 'deleted' THEN 1 ELSE 0 END), 0)::bigint AS replies_count, \
                 COALESCE(SUM(CASE WHEN de.workflow_state = 'deleted' THEN 1 ELSE 0 END), 0)::bigint AS deleted_count, \
                 COALESCE(SUM(CASE WHEN dep.workflow_state = 'read' AND de.workflow_state <> 'deleted' THEN 1 ELSE 0 END), 0)::bigint AS read_count \
-         FROM public.discussion_entries de \
-         LEFT OUTER JOIN public.discussion_entry_participants dep \
+         FROM discussion_entries de \
+         LEFT OUTER JOIN discussion_entry_participants dep \
            ON dep.discussion_entry_id = de.id AND dep.user_id = $2 \
          WHERE de.discussion_topic_id = ANY($1) \
          GROUP BY de.discussion_topic_id",
@@ -1086,8 +1086,8 @@ pub async fn entry_counts_for_roots(
                 COALESCE(SUM(CASE WHEN de.workflow_state <> 'deleted' THEN 1 ELSE 0 END), 0)::bigint AS replies_count, \
                 COALESCE(SUM(CASE WHEN de.workflow_state = 'deleted' THEN 1 ELSE 0 END), 0)::bigint AS deleted_count, \
                 COALESCE(SUM(CASE WHEN dep.workflow_state = 'read' AND de.workflow_state <> 'deleted' THEN 1 ELSE 0 END), 0)::bigint AS read_count \
-         FROM public.discussion_entries de \
-         LEFT OUTER JOIN public.discussion_entry_participants dep \
+         FROM discussion_entries de \
+         LEFT OUTER JOIN discussion_entry_participants dep \
            ON dep.discussion_entry_id = de.id AND dep.user_id = $2 \
          WHERE de.root_entry_id = ANY($1) \
          GROUP BY de.root_entry_id",
@@ -1113,7 +1113,7 @@ pub async fn entry_participants_for_user(
     let rows: Vec<EntryParticipantFullRow> = sqlx::query_as(
         "SELECT id, discussion_entry_id, user_id, workflow_state, forced_read_state, \
                 rating, report_type, read_at \
-         FROM public.discussion_entry_participants \
+         FROM discussion_entry_participants \
          WHERE discussion_entry_id = ANY($1) AND user_id = $2",
     )
     .bind(entry_ids)
@@ -1132,7 +1132,7 @@ pub async fn entry_versions_for_entries(
     }
     let rows: Vec<EntryVersionRow> = sqlx::query_as(
         "SELECT id, discussion_entry_id, version, message, created_at, updated_at \
-         FROM public.discussion_entry_versions \
+         FROM discussion_entry_versions \
          WHERE discussion_entry_id = ANY($1) \
          ORDER BY discussion_entry_id ASC, version ASC, id ASC",
     )
@@ -1155,7 +1155,7 @@ pub async fn entry_report_type_counts(
     }
     let rows: Vec<(i64, String, i64)> = sqlx::query_as(
         "SELECT discussion_entry_id, report_type, COUNT(*) \
-         FROM public.discussion_entry_participants \
+         FROM discussion_entry_participants \
          WHERE discussion_entry_id = ANY($1) AND report_type IS NOT NULL \
          GROUP BY discussion_entry_id, report_type",
     )
@@ -1189,7 +1189,7 @@ pub async fn users_by_ids(
     let rows: Vec<DiscussionUserRow> = sqlx::query_as(
         "SELECT id, name, short_name, pronouns, avatar_image_url, avatar_image_source, \
                 avatar_state, time_zone \
-         FROM public.users WHERE id = ANY($1)",
+         FROM users WHERE id = ANY($1)",
     )
     .bind(user_ids)
     .fetch_all(pool)
@@ -1210,9 +1210,9 @@ pub async fn course_roles_for_users(
     let rows: Vec<(i64, String)> = if built_in_only {
         sqlx::query_as(
             "SELECT DISTINCT e.user_id, e.type \
-             FROM public.enrollments e \
-             INNER JOIN public.courses c ON c.id = e.course_id \
-             INNER JOIN public.roles r ON r.id = e.role_id \
+             FROM enrollments e \
+             INNER JOIN courses c ON c.id = e.course_id \
+             INNER JOIN roles r ON r.id = e.role_id \
              WHERE e.course_id = $1 \
                AND e.user_id = ANY($2) \
                AND e.workflow_state <> 'deleted' \
@@ -1227,8 +1227,8 @@ pub async fn course_roles_for_users(
     } else {
         sqlx::query_as(
             "SELECT DISTINCT e.user_id, e.type \
-             FROM public.enrollments e \
-             INNER JOIN public.courses c ON c.id = e.course_id \
+             FROM enrollments e \
+             INNER JOIN courses c ON c.id = e.course_id \
              WHERE e.course_id = $1 \
                AND e.user_id = ANY($2) \
                AND e.workflow_state <> 'deleted' \
@@ -1265,7 +1265,7 @@ pub async fn attachments_by_ids(
                 file_state, \
                 COALESCE(workflow_state, '') AS workflow_state, \
                 usage_rights_id \
-         FROM public.attachments WHERE id = ANY($1)",
+         FROM attachments WHERE id = ANY($1)",
     )
     .bind(attachment_ids)
     .fetch_all(pool)
@@ -1282,7 +1282,7 @@ pub async fn usage_rights_by_ids(
     }
     let rows: Vec<UsageRightsRow> = sqlx::query_as(
         "SELECT id, legal_copyright, license, use_justification \
-         FROM public.usage_rights WHERE id = ANY($1)",
+         FROM usage_rights WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1307,7 +1307,7 @@ pub async fn find_assignment_for_discussion(
                 important_dates, has_sub_assignments, suppress_assignment, \
                 group_category_id, sis_source_id, could_be_locked, \
                 sub_assignment_tag, parent_assignment_id \
-         FROM public.assignments WHERE id = $1",
+         FROM assignments WHERE id = $1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -1327,7 +1327,7 @@ pub async fn sub_assignments_for_parent(
                 important_dates, has_sub_assignments, suppress_assignment, \
                 group_category_id, sis_source_id, could_be_locked, \
                 sub_assignment_tag, parent_assignment_id \
-         FROM public.assignments \
+         FROM assignments \
          WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' \
          ORDER BY CASE sub_assignment_tag \
                     WHEN 'reply_to_topic' THEN 0 \
@@ -1362,7 +1362,7 @@ pub async fn active_overrides_for_assignments(
                 unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
                 lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
                 unassign_item, context_module_id \
-         FROM public.assignment_overrides \
+         FROM assignment_overrides \
          WHERE assignment_id = ANY($1) AND workflow_state = 'active' \
          ORDER BY id ASC",
     )
@@ -1384,7 +1384,7 @@ pub async fn overrides_by_priority(
                 unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
                 lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
                 unassign_item, context_module_id \
-         FROM public.assignment_overrides \
+         FROM assignment_overrides \
          WHERE id = ANY($1) AND workflow_state = 'active' \
          ORDER BY array_position($1::bigint[], id)",
     )
@@ -1403,7 +1403,7 @@ pub async fn active_overrides_for_topic(
                 unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
                 lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
                 unassign_item, context_module_id \
-         FROM public.assignment_overrides \
+         FROM assignment_overrides \
          WHERE discussion_topic_id = $1 AND workflow_state = 'active' \
          ORDER BY id ASC",
     )
@@ -1425,7 +1425,7 @@ pub async fn active_overrides_for_modules(
                 unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
                 lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
                 unassign_item, context_module_id \
-         FROM public.assignment_overrides \
+         FROM assignment_overrides \
          WHERE context_module_id = ANY($1) AND workflow_state = 'active' \
          ORDER BY id ASC",
     )
@@ -1442,10 +1442,10 @@ pub async fn folder_is_locked(
     let row: (bool,) = sqlx::query_as(
         "WITH RECURSIVE anc AS ( \
            SELECT id, parent_folder_id, locked, lock_at, unlock_at \
-           FROM public.folders WHERE id = $1 \
+           FROM folders WHERE id = $1 \
            UNION ALL \
            SELECT f.id, f.parent_folder_id, f.locked, f.lock_at, f.unlock_at \
-           FROM public.folders f \
+           FROM folders f \
            INNER JOIN anc a ON f.id = a.parent_folder_id \
          ) \
          SELECT EXISTS( \
@@ -1468,8 +1468,8 @@ pub async fn attachment_has_active_module_tags(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.content_tags ct \
-           INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+           SELECT 1 FROM content_tags ct \
+           INNER JOIN context_modules cm ON cm.id = ct.context_module_id \
            WHERE ct.content_type = 'Attachment' \
              AND ct.content_id = $1 \
              AND ct.tag_type = 'context_module' \
@@ -1491,8 +1491,8 @@ pub async fn topic_module_tags_for_lock(
         "SELECT ct.id AS tag_id, ct.position, cm.id AS module_id, cm.name AS module_name, \
                 cm.context_type, cm.context_id, cm.workflow_state, \
                 cm.unlock_at, cm.prerequisites, cm.require_sequential_progress \
-         FROM public.content_tags ct \
-         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         FROM content_tags ct \
+         INNER JOIN context_modules cm ON cm.id = ct.context_module_id \
          WHERE ct.content_type = 'DiscussionTopic' \
            AND ct.content_id = $1 \
            AND ct.tag_type = 'context_module' \
@@ -1514,7 +1514,7 @@ pub async fn override_student_ids(
     }
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT assignment_override_id, user_id \
-         FROM public.assignment_override_students \
+         FROM assignment_override_students \
          WHERE assignment_override_id = ANY($1) AND workflow_state = 'active' \
          ORDER BY id ASC",
     )
@@ -1537,8 +1537,8 @@ pub async fn sub_assignment_submissions_for_user(
         "SELECT s.id, s.assignment_id, s.user_id, s.workflow_state, s.submission_type, \
                 s.submitted_at, s.cached_due_date, s.cached_tardiness, s.late_policy_status, \
                 s.excused, a.sub_assignment_tag \
-         FROM public.submissions s \
-         INNER JOIN public.assignments a ON a.id = s.assignment_id \
+         FROM submissions s \
+         INNER JOIN assignments a ON a.id = s.assignment_id \
          WHERE a.parent_assignment_id = $1 \
            AND a.workflow_state <> 'deleted' \
            AND s.user_id = $2 \
@@ -1560,16 +1560,16 @@ pub async fn assessment_requests_for_assignment_and_user(
     sqlx::query_as(
         "SELECT ar.id, ar.user_id, COALESCE(NULLIF(u.short_name, ''), u.name) AS user_short_name, ar.workflow_state, \
                 ar.created_at, ar.updated_at \
-         FROM public.assessment_requests ar \
-         INNER JOIN public.submissions s \
+         FROM assessment_requests ar \
+         INNER JOIN submissions s \
            ON ar.asset_type = 'Submission' AND s.id = ar.asset_id \
-         INNER JOIN public.users u ON u.id = ar.user_id \
+         INNER JOIN users u ON u.id = ar.user_id \
          WHERE s.assignment_id = $1 \
            AND ar.assessor_id = $2 \
            AND ar.workflow_state <> 'deleted' \
            AND EXISTS( \
-             SELECT 1 FROM public.enrollments e \
-             INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+             SELECT 1 FROM enrollments e \
+             INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
              WHERE e.course_id = $3 \
                AND e.user_id = ar.user_id \
                AND e.type = 'StudentEnrollment' \
@@ -1588,7 +1588,7 @@ pub async fn find_assignment_group_simple(
     pool: &PgPool,
     ag_id: i64,
 ) -> Result<Option<AssignmentGroupSimpleRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name FROM public.assignment_groups WHERE id = $1")
+    sqlx::query_as("SELECT id, name FROM assignment_groups WHERE id = $1")
         .bind(ag_id)
         .fetch_optional(pool)
         .await
@@ -1600,7 +1600,7 @@ pub async fn assignment_has_lti_asset_processors(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.lti_asset_processors \
+           SELECT 1 FROM lti_asset_processors \
            WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
          )",
     )
@@ -1619,7 +1619,7 @@ pub async fn course_sections_by_ids(
     }
     let rows: Vec<CourseSectionFullRow> = sqlx::query_as(
         "SELECT id, name, created_at, updated_at \
-         FROM public.course_sections WHERE id = ANY($1)",
+         FROM course_sections WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1636,9 +1636,9 @@ pub async fn groups_by_ids_with_counts(
     }
     let rows: Vec<GroupWithCountRow> = sqlx::query_as(
         "SELECT g.id, g.name, g.non_collaborative, \
-                (SELECT COUNT(*) FROM public.group_memberships gm \
+                (SELECT COUNT(*) FROM group_memberships gm \
                  WHERE gm.group_id = g.id AND gm.workflow_state = 'accepted') AS members_count \
-         FROM public.groups g \
+         FROM groups g \
          WHERE g.id = ANY($1)",
     )
     .bind(ids)
@@ -1655,7 +1655,7 @@ pub async fn context_modules_by_ids(
         return Ok(HashMap::new());
     }
     let rows: Vec<ContextModuleSimpleRow> = sqlx::query_as(
-        "SELECT id, name FROM public.context_modules WHERE id = ANY($1)",
+        "SELECT id, name FROM context_modules WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1669,8 +1669,8 @@ pub async fn topic_module_ids_without_overrides(
 ) -> Result<(Vec<i64>, bool, bool), sqlx::Error> {
     let mod_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT cm.id \
-         FROM public.content_tags ct \
-         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         FROM content_tags ct \
+         INNER JOIN context_modules cm ON cm.id = ct.context_module_id \
          WHERE ct.content_type = 'DiscussionTopic' \
            AND ct.content_id = $1 \
            AND ct.workflow_state <> 'deleted' \
@@ -1685,7 +1685,7 @@ pub async fn topic_module_ids_without_overrides(
     }
     let ov_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT context_module_id \
-         FROM public.assignment_overrides \
+         FROM assignment_overrides \
          WHERE context_module_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(&mod_ids)
@@ -1703,8 +1703,8 @@ pub async fn assignment_module_ids_without_overrides(
 ) -> Result<(Vec<i64>, bool, bool), sqlx::Error> {
     let mod_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT cm.id \
-         FROM public.content_tags ct \
-         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         FROM content_tags ct \
+         INNER JOIN context_modules cm ON cm.id = ct.context_module_id \
          WHERE ((ct.content_type = 'DiscussionTopic' AND ct.content_id = $2) \
              OR (ct.content_type = 'Assignment' AND ct.content_id = $1)) \
            AND ct.workflow_state <> 'deleted' \
@@ -1720,7 +1720,7 @@ pub async fn assignment_module_ids_without_overrides(
     }
     let ov_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT context_module_id \
-         FROM public.assignment_overrides \
+         FROM assignment_overrides \
          WHERE context_module_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(&mod_ids)
@@ -1737,10 +1737,10 @@ pub async fn course_has_grading_periods(
 ) -> Result<bool, sqlx::Error> {
     let row: (bool,) = sqlx::query_as(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.courses c \
-           INNER JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id \
-           INNER JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id \
-           INNER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id \
+           SELECT 1 FROM courses c \
+           INNER JOIN enrollment_terms et ON et.id = c.enrollment_term_id \
+           INNER JOIN grading_period_groups gpg ON gpg.id = et.grading_period_group_id \
+           INNER JOIN grading_periods gp ON gp.grading_period_group_id = gpg.id \
            WHERE c.id = $1 \
              AND gpg.workflow_state <> 'deleted' \
              AND gp.workflow_state <> 'deleted' \
@@ -1757,7 +1757,7 @@ pub async fn root_account_default_time_zone(
     root_account_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT default_time_zone FROM public.accounts WHERE id = $1")
+        sqlx::query_as("SELECT default_time_zone FROM accounts WHERE id = $1")
             .bind(root_account_id)
             .fetch_optional(pool)
             .await?;
@@ -1769,7 +1769,7 @@ pub async fn account_settings_by_id(
     account_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT settings FROM public.accounts WHERE id = $1")
+        sqlx::query_as("SELECT settings FROM accounts WHERE id = $1")
             .bind(account_id)
             .fetch_optional(pool)
             .await?;
@@ -1782,7 +1782,7 @@ pub async fn topic_has_non_deleted_threaded_replies(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS( \
-           SELECT 1 FROM public.discussion_entries \
+           SELECT 1 FROM discussion_entries \
            WHERE discussion_topic_id = $1 AND parent_id IS NOT NULL AND workflow_state <> 'deleted' \
          )",
     )

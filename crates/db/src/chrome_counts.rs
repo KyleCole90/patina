@@ -6,7 +6,7 @@ use sqlx::PgPool;
 
 /// `users.unread_conversations_count`; `None` for a NULL column.
 pub async fn unread_conversations(pool: &PgPool, user_id: i64) -> Result<Option<i32>, sqlx::Error> {
-    sqlx::query_scalar("SELECT unread_conversations_count FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT unread_conversations_count FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -15,7 +15,7 @@ pub async fn unread_conversations(pool: &PgPool, user_id: i64) -> Result<Option<
 /// `user.received_content_shares.where(read_state: "unread").count`.
 pub async fn unread_received_shares(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.content_shares
+        "SELECT COUNT(*) FROM content_shares
          WHERE type = 'ReceivedContentShare' AND user_id = $1 AND read_state = 'unread'",
     )
     .bind(user_id)
@@ -44,7 +44,7 @@ pub async fn fake_student_facts(
 /// view enrollment in the root account.
 pub async fn student_in_root(pool: &PgPool, user_id: i64, root_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments
+        "SELECT EXISTS (SELECT 1 FROM enrollments
            WHERE user_id = $1 AND root_account_id = $2 AND workflow_state = 'active'
              AND type IN ('StudentEnrollment', 'StudentViewEnrollment'))",
     )
@@ -64,7 +64,7 @@ pub async fn user_roles_facts(
     site_admin_id: Option<i64>,
 ) -> Result<(Vec<String>, bool, bool), sqlx::Error> {
     let types: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT type FROM public.enrollments
+        "SELECT DISTINCT type FROM enrollments
          WHERE user_id = $1 AND root_account_id = $2 AND workflow_state = 'active'",
     )
     .bind(user_id)
@@ -72,8 +72,8 @@ pub async fn user_roles_facts(
     .fetch_all(pool)
     .await?;
     let account_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT au.account_id FROM public.account_users au
-           JOIN public.accounts a ON a.id = au.account_id
+        "SELECT au.account_id FROM account_users au
+           JOIN accounts a ON a.id = au.account_id
          WHERE au.user_id = $1 AND au.workflow_state = 'active'
            AND (au.account_id = $2 OR a.root_account_id = $2 OR ($3::bigint IS NOT NULL AND au.account_id = $3))",
     )
@@ -90,7 +90,7 @@ pub async fn user_roles_facts(
 /// Primary email of a user (`user.email`), for `ErrorReport#guess_email`.
 pub async fn user_email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT path FROM public.communication_channels
+        "SELECT path FROM communication_channels
          WHERE user_id = $1 AND path_type = 'email' AND workflow_state IN ('active', 'unconfirmed')
          ORDER BY position ASC, id ASC LIMIT 1",
     )
@@ -161,7 +161,7 @@ pub async fn insert_error_report(
 
 /// True if any enabled `plugin_settings` row exists (e.g. ticketing plugins).
 pub async fn any_enabled_plugin(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.plugin_settings WHERE NOT disabled)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plugin_settings WHERE NOT disabled)")
         .fetch_one(pool)
         .await
 }
@@ -169,7 +169,7 @@ pub async fn any_enabled_plugin(pool: &PgPool) -> Result<bool, sqlx::Error> {
 /// Active course existence check for `HorizonController#validate_course`.
 pub async fn course_active(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = $1 AND workflow_state != 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM courses WHERE id = $1 AND workflow_state != 'deleted')",
     )
     .bind(course_id)
     .fetch_one(pool)

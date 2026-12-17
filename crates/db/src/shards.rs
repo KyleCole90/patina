@@ -104,8 +104,9 @@ impl Shards {
                     // the matching projections, never on public shadow rows.
                     sqlx::query("SELECT set_config('canvas.read_shards', $1::bigint[]::text, false)")
                         .bind(&selected).execute(&mut *conn).await?;
-                    for view in views {
-                        sqlx::query(&view).persistent(false).execute(&mut *conn).await?;
+                    if !views.is_empty() {
+                        let batch = views.join("\n");
+                        sqlx::Executor::execute(&mut *conn, batch.as_str()).await?;
                     }
                     Ok(())
                 })
@@ -374,10 +375,39 @@ pub async fn pin_search_path(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::
 }
 
 /// Begin a transaction with the active schema ahead of `pg_temp`.
+/// Only swaps to `BASE_WRITE_POOL` when `pool` is a request projection-view pool
+/// (`canvas.read_shards` set); explicit shard pools (`ActiveShard::pool`, `shard_pool`)
+/// stay on their own server and schema.
 pub async fn begin_write(pool: &PgPool) -> Result<Transaction, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    pin_search_path(&mut tx).await?;
+    let (has_views, _): (bool, String) = sqlx::query_as(
+        "SELECT COALESCE(current_setting('canvas.read_shards', true), '') <> '',
+                set_config('search_path', quote_ident(COALESCE((current_schemas(false))[1], 'public')) || ', pg_temp', true)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_views {
+        if let Ok(base) = BASE_WRITE_POOL.try_with(Clone::clone) {
+            tx.rollback().await?;
+            let mut base_tx = base.begin().await?;
+            pin_search_path(&mut base_tx).await?;
+            return Ok(base_tx);
+        }
+    }
     Ok(tx)
+}
+
+tokio::task_local! {
+    /// Clean base login-server pool (without `pg_temp.*` projection views)
+    /// bound around sharded HTTP requests so default-shard `WriteScope`
+    /// transactions never trip Postgres triggers whose `SET search_path TO public`
+    /// implicitly resolves `pg_temp` ahead of `public`.
+    static BASE_WRITE_POOL: PgPool;
+}
+
+/// Bind `base` as the clean default-shard write pool for `f`.
+pub async fn with_base_write_pool<F: std::future::Future>(base: PgPool, f: F) -> F::Output {
+    BASE_WRITE_POOL.scope(base, f).await
 }
 
 /// Resolve the registry on the login server *before* starting a transaction.
@@ -385,7 +415,12 @@ pub async fn begin_write(pool: &PgPool) -> Result<Transaction, sqlx::Error> {
 /// writable tables, and never fall through to public for a missing schema.
 async fn transaction(pool: &PgPool, id: Option<i64>, read_only: bool) -> Result<Transaction, sqlx::Error> {
     if id.is_none() {
-        let mut tx = pool.begin().await?;
+        let write_pool = if read_only {
+            pool.clone()
+        } else {
+            BASE_WRITE_POOL.try_with(Clone::clone).unwrap_or_else(|_| pool.clone())
+        };
+        let mut tx = write_pool.begin().await?;
         if read_only {
             sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
         }
@@ -481,6 +516,48 @@ impl WriteScope {
     pub fn returned_slice(&self, ids: Vec<i64>) -> Result<Vec<i64>, sqlx::Error> {
         ids.into_iter().map(|v| self.returned(v)).collect()
     }
+
+    /// Rewrite integer `id:` and `*_id:` values inside Ruby YAML (e.g.
+    /// `stream_items.data`) from login-shard coordinates to `self.active`.
+    pub fn localize_yaml_ids(&self, yaml: &str) -> String {
+        if self.active == self.login {
+            return yaml.to_owned();
+        }
+        let mut out = String::with_capacity(yaml.len());
+        for line in yaml.split_inclusive('\n') {
+            let (body, nl) = match line.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (line, ""),
+            };
+            if let Some((key_part, val_part)) = body.split_once(": ") {
+                let key = key_part.trim_start().trim_start_matches("- ");
+                let is_id_key = key == "id" || key.ends_with("_id");
+                if is_id_key {
+                    if let Ok(raw) = val_part.trim().parse::<i64>() {
+                        if let Ok(stored) = self.stored(raw) {
+                            out.push_str(key_part);
+                            out.push_str(": ");
+                            out.push_str(&stored.to_string());
+                            out.push_str(nl);
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+/// Convert a default-shard-relative `id` to the active shard owning `parent`.
+pub async fn relative_id_for_parent(pool: &PgPool, id: i64, parent: i64) -> Result<i64, sqlx::Error> {
+    let login = crate::default_shard_id(pool).await?;
+    let active = match GlobalId(parent).shard() {
+        0 => login,
+        s => s,
+    };
+    relative_to(id, login, active)
 }
 
 /// Translate a Switchman key between two active shards. Already-global
@@ -497,6 +574,30 @@ pub fn relative_to(id: i64, source: i64, target: i64) -> Result<i64, sqlx::Error
         .and_then(|base| base.checked_add(id.abs()))
         .map(|value| value * id.signum())
         .ok_or_else(|| sqlx::Error::Protocol("Switchman ID out of range".into()))
+}
+
+/// Convert an active-shard-relative ID to its global Switchman ID without
+/// double-shifting IDs that are already global (belonging to another shard).
+pub fn global_id(shard_id: i64, id: i64) -> i64 {
+    if shard_id == 0 || id == 0 || id / IDS_PER_SHARD != 0 {
+        id
+    } else {
+        id.signum() * (shard_id * IDS_PER_SHARD + id.abs())
+    }
+}
+
+/// Group IDs by their Switchman shard while preserving order within each shard.
+pub fn group_by_shard(ids: &[i64]) -> Vec<(i64, Vec<i64>)> {
+    let mut groups: Vec<(i64, Vec<i64>)> = Vec::new();
+    for &id in ids {
+        let shard = GlobalId(id).shard();
+        if let Some((_, list)) = groups.iter_mut().find(|(s, _)| *s == shard) {
+            list.push(id);
+        } else {
+            groups.push((shard, vec![id]));
+        }
+    }
+    groups
 }
 
 /// SwitchmanInstJobs resolves the default shard's explicit destination

@@ -63,7 +63,7 @@ pub async fn set_setting(pool: &PgPool, name: &str, value: Option<&str>) -> Resu
 async fn inferred_user(pool: &PgPool, site: Option<i64>) -> Result<Option<i64>> {
     Ok(
         if let (Some(site), Ok(login)) = (site, std::env::var("SUDO_USER").or_else(|_| std::env::var("USER"))) {
-            sqlx::query_scalar::<_,i64>("SELECT user_id FROM public.pseudonyms WHERE account_id=$1 AND workflow_state='active' AND lower(unique_id)=lower($2) ORDER BY id LIMIT 1")
+            sqlx::query_scalar::<_,i64>("SELECT user_id FROM pseudonyms WHERE account_id=$1 AND workflow_state='active' AND lower(unique_id)=lower($2) ORDER BY id LIMIT 1")
             .bind(site).bind(login).fetch_optional(pool).await?
         } else {
             None
@@ -168,7 +168,7 @@ pub async fn set_flag(env: &Env<'_>, target: &Target, name: &str, state: &str) -
     let mut tx = pool.begin().await?;
     let mut cache = redis()?;
     let old: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id,state FROM public.feature_flags WHERE context_type=$1 AND context_id=$2 AND feature=$3 FOR UPDATE",
+        "SELECT id,state FROM feature_flags WHERE context_type=$1 AND context_id=$2 AND feature=$3 FOR UPDATE",
     )
     .bind(context.type_name())
     .bind(context.id())

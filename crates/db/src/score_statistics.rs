@@ -10,7 +10,7 @@ use crate::grade_calculator::f64_to_dec;
 
 // write-safety: a recomputation from the same rows; Rails' rerun writes the same statistics
 pub async fn update(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    let root_account_id: Option<i64> = sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
+    let root_account_id: Option<i64> = sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await?
@@ -84,11 +84,11 @@ async fn update_course_score_statistic(pool: &PgPool, course_id: i64, now: Naive
     // one enrollment per user (the first by id), then its course score
     let scores: Vec<Option<f64>> = sqlx::query_scalar(
         "SELECT sc.current_score FROM (
-           SELECT DISTINCT ON (user_id) id FROM public.enrollments
+           SELECT DISTINCT ON (user_id) id FROM enrollments
            WHERE type = 'StudentEnrollment' AND type <> 'StudentViewEnrollment'
              AND course_id = $1 AND workflow_state IN ('active', 'invited')
            ORDER BY user_id, id
-         ) e JOIN public.scores sc ON sc.enrollment_id = e.id AND sc.course_score",
+         ) e JOIN scores sc ON sc.enrollment_id = e.id AND sc.course_score",
     )
     .bind(course_id)
     .fetch_all(pool)

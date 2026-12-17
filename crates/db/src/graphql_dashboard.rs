@@ -21,7 +21,7 @@ pub async fn account_names_by_ids(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as("SELECT id, name FROM public.accounts WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM accounts WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -56,9 +56,9 @@ pub async fn invited_enrollments_for_user(
                 COALESCE(r.account_id, r.root_account_id) AS role_context_id
          FROM (
              SELECT e.id, 0 AS source, 0 AS channel
-             FROM public.enrollments e
-             JOIN public.enrollment_states es ON es.enrollment_id = e.id
-             JOIN public.courses c ON c.id = e.course_id
+             FROM enrollments e
+             JOIN enrollment_states es ON es.enrollment_id = e.id
+             JOIN courses c ON c.id = e.course_id
              WHERE e.user_id = $1 AND es.restricted_access = FALSE
                AND es.state IN ('invited', 'pending_invited')
                AND c.workflow_state <> 'deleted'
@@ -66,9 +66,9 @@ pub async fn invited_enrollments_for_user(
              -- User#temporary_invitations / Enrollment.invited.for_email
              SELECT id, 1, channel FROM ({temporary}) pending
          ) invitations
-         JOIN public.enrollments e ON e.id = invitations.id
-         JOIN public.courses c ON c.id = e.course_id
-         JOIN public.roles r ON r.id = e.role_id
+         JOIN enrollments e ON e.id = invitations.id
+         JOIN courses c ON c.id = e.course_id
+         JOIN roles r ON r.id = e.role_id
          ORDER BY invitations.source, invitations.channel, e.id",
     ))
     .bind(user_id)
@@ -86,7 +86,7 @@ pub async fn is_educator_dashboard_user(pool: &PgPool, user_id: i64) -> Result<b
     sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1
-            FROM public.enrollments
+            FROM enrollments
             WHERE user_id = $1
               AND type IN ('TeacherEnrollment', 'DesignerEnrollment')
               AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
@@ -102,7 +102,7 @@ pub async fn is_educator_dashboard_user(pool: &PgPool, user_id: i64) -> Result<b
 // ============================================================================
 
 pub async fn user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -120,21 +120,21 @@ pub async fn user_has_non_student_role_in_root(
     sqlx::query_scalar(
         "SELECT (
             EXISTS(
-                SELECT 1 FROM public.enrollments e
+                SELECT 1 FROM enrollments e
                 WHERE e.user_id = $1
                   AND e.root_account_id = $2
                   AND e.workflow_state = 'active'
                   AND e.type IN ('ObserverEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
             )
             OR EXISTS(
-                SELECT 1 FROM public.enrollments e
+                SELECT 1 FROM enrollments e
                 WHERE e.user_id = $1
                   AND e.type = 'StudentViewEnrollment'
                   AND e.workflow_state <> 'deleted'
             )
             OR EXISTS(
-                SELECT 1 FROM public.account_users au
-                JOIN public.accounts a ON a.id = au.account_id
+                SELECT 1 FROM account_users au
+                JOIN accounts a ON a.id = au.account_id
                 WHERE au.user_id = $1
                   AND au.workflow_state <> 'deleted'
                   AND (a.id = $2 OR a.root_account_id = $2)
@@ -191,11 +191,11 @@ pub async fn dashboard_enrollments_for_user(
                 es.state_is_current AS es_state_is_current,
                 es.access_is_current AS es_access_is_current,
                 es.state_valid_until AS es_state_valid_until
-         FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
+         LEFT JOIN enrollment_terms et ON et.id = c.enrollment_term_id
+         LEFT JOIN course_sections cs ON cs.id = e.course_section_id
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = $1
            AND e.workflow_state <> 'deleted'",
     )
@@ -213,8 +213,8 @@ pub async fn observer_course_ids_for_student(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.course_id
-         FROM public.enrollments e
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = $1
            AND e.type = 'ObserverEnrollment'
            AND e.associated_user_id = $2
@@ -231,9 +231,9 @@ pub async fn observer_course_ids_for_student(
 pub async fn participating_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.course_id
-         FROM public.enrollments e
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e
+         JOIN enrollment_states es ON es.enrollment_id = e.id
+         JOIN courses c ON c.id = e.course_id
          WHERE e.user_id = $1
            AND e.workflow_state = 'active'
            AND es.state = 'active'
@@ -263,20 +263,20 @@ pub async fn current_grading_periods_for_courses(
     sqlx::query_as(
         "WITH course_gp AS (
             SELECT c.id AS course_id, gp.id AS gp_id, 1 AS prio
-            FROM public.courses c
-            JOIN public.grading_period_groups gpg ON gpg.course_id = c.id AND gpg.workflow_state = 'active'
-            JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id AND gp.workflow_state = 'active'
+            FROM courses c
+            JOIN grading_period_groups gpg ON gpg.course_id = c.id AND gpg.workflow_state = 'active'
+            JOIN grading_periods gp ON gp.grading_period_group_id = gpg.id AND gp.workflow_state = 'active'
             WHERE c.id = ANY($1)
               AND gp.start_date < $2 AND $2 <= gp.end_date
             UNION ALL
             SELECT c.id AS course_id, gp.id AS gp_id, 2 AS prio
-            FROM public.courses c
-            JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-            JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id AND gpg.workflow_state = 'active'
-            JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id AND gp.workflow_state = 'active'
+            FROM courses c
+            JOIN enrollment_terms et ON et.id = c.enrollment_term_id
+            JOIN grading_period_groups gpg ON gpg.id = et.grading_period_group_id AND gpg.workflow_state = 'active'
+            JOIN grading_periods gp ON gp.grading_period_group_id = gpg.id AND gp.workflow_state = 'active'
             WHERE c.id = ANY($1)
               AND NOT EXISTS (
-                SELECT 1 FROM public.grading_period_groups cg
+                SELECT 1 FROM grading_period_groups cg
                 WHERE cg.course_id = c.id AND cg.workflow_state = 'active'
               )
               AND gp.start_date < $2 AND $2 <= gp.end_date
@@ -369,31 +369,31 @@ pub async fn course_work_submissions(
                 dt.title AS discussion_title,
                 c.name AS course_name,
                 EXISTS(
-                    SELECT 1 FROM public.assignment_overrides ao
+                    SELECT 1 FROM assignment_overrides ao
                     WHERE ao.assignment_id = a.id AND ao.workflow_state = 'active'
                 ) AS has_active_overrides,
                 EXISTS(
-                    SELECT 1 FROM public.content_tags ct
-                    JOIN public.context_external_tools cet ON cet.id = ct.content_id
+                    SELECT 1 FROM content_tags ct
+                    JOIN context_external_tools cet ON cet.id = ct.content_id
                     WHERE ct.context_id = a.id
                       AND ct.context_type = 'Assignment'
                       AND ct.tag_type = 'context_external_tool'
                       AND ct.workflow_state <> 'deleted'
                       AND cet.tool_id = 'Quizzes 2'
                 ) AS is_quiz_lti_tag
-         FROM public.submissions s
-         JOIN public.assignments a ON a.id = s.assignment_id
-         JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+         FROM submissions s
+         JOIN assignments a ON a.id = s.assignment_id
+         JOIN courses c ON c.id = a.context_id AND a.context_type = 'Course'
          LEFT JOIN LATERAL (
              SELECT qz.id, qz.title
-             FROM public.quizzes qz
+             FROM quizzes qz
              WHERE qz.assignment_id = a.id
              ORDER BY qz.id ASC
              LIMIT 1
          ) q ON TRUE
          LEFT JOIN LATERAL (
              SELECT d.id, d.title
-             FROM public.discussion_topics d
+             FROM discussion_topics d
              WHERE d.assignment_id = COALESCE(a.parent_assignment_id, a.id) AND d.root_topic_id IS NULL
              ORDER BY d.created_at ASC
              LIMIT 1
@@ -434,7 +434,7 @@ pub async fn active_overrides_for_assignments(
         "SELECT assignment_id, set_type, set_id, due_at, due_at_overridden,
                 COALESCE(unassign_item, FALSE) AS unassign_item,
                 context_module_id
-         FROM public.assignment_overrides
+         FROM assignment_overrides
          WHERE assignment_id = ANY($1)
            AND workflow_state = 'active'
          ORDER BY id ASC",
@@ -455,7 +455,7 @@ pub async fn user_course_sections(
     }
     sqlx::query_as(
         "SELECT course_id, course_section_id, workflow_state, type
-         FROM public.enrollments
+         FROM enrollments
          WHERE user_id = $1
            AND course_id = ANY($2)
            AND workflow_state <> 'deleted'
@@ -479,8 +479,8 @@ pub async fn user_adhoc_override_ids(
     }
     sqlx::query_scalar(
         "SELECT aos.assignment_override_id
-         FROM public.assignment_override_students aos
-         JOIN public.assignment_overrides ao ON ao.id = aos.assignment_override_id
+         FROM assignment_override_students aos
+         JOIN assignment_overrides ao ON ao.id = aos.assignment_override_id
          WHERE aos.user_id = $1
            AND aos.workflow_state = 'active'
            AND ao.assignment_id = ANY($2)
@@ -511,9 +511,9 @@ pub async fn current_course_enrollments(
 ) -> Result<Vec<CurrentCourseEnrollmentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id AS enrollment_id, e.course_id, c.name AS course_name
-         FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
+         JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = $1
            AND e.workflow_state = 'active'
            AND es.state = 'active'
@@ -523,8 +523,7 @@ pub async fn current_course_enrollments(
                c.workflow_state IN ('created', 'claimed')
                AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')
              )
-           )
-         ORDER BY e.ctid",
+           )",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -543,14 +542,14 @@ pub async fn observed_students_in_courses(
     }
     sqlx::query_as(
         "SELECT se.course_id, se.user_id
-         FROM public.enrollments se
-         JOIN public.enrollment_states ses ON ses.enrollment_id = se.id
+         FROM enrollments se
+         JOIN enrollment_states ses ON ses.enrollment_id = se.id
          WHERE se.course_id = ANY($2)
            AND se.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
            AND se.type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND ses.restricted_access = FALSE
            AND EXISTS (
-             SELECT 1 FROM public.enrollments oe
+             SELECT 1 FROM enrollments oe
              WHERE oe.course_id = se.course_id
                AND oe.type = 'ObserverEnrollment'
                AND oe.user_id = $1
@@ -615,16 +614,16 @@ pub async fn stat_submissions_for_user_courses(
                 a.type AS assignment_kind,
                 a.sub_assignment_tag,
                 EXISTS(
-                    SELECT 1 FROM public.content_tags ct
-                    JOIN public.context_external_tools cet ON cet.id = ct.content_id
+                    SELECT 1 FROM content_tags ct
+                    JOIN context_external_tools cet ON cet.id = ct.content_id
                     WHERE ct.context_id = a.id
                       AND ct.context_type = 'Assignment'
                       AND ct.tag_type = 'context_external_tool'
                       AND ct.workflow_state <> 'deleted'
                       AND cet.tool_id = 'Quizzes 2'
                 ) AS is_quiz_lti_tag
-         FROM public.submissions s
-         JOIN public.assignments a ON a.id = s.assignment_id
+         FROM submissions s
+         JOIN assignments a ON a.id = s.assignment_id
          WHERE s.user_id = $1
            AND s.workflow_state <> 'deleted'
            AND a.context_id = ANY($2)
@@ -646,7 +645,7 @@ pub async fn stat_submissions_for_user_courses(
 pub async fn user_default_email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT path
-         FROM public.communication_channels
+         FROM communication_channels
          WHERE user_id = $1
            AND path_type = 'email'
            AND workflow_state <> 'retired'
@@ -673,8 +672,8 @@ pub async fn user_active_collaborative_groups(
 ) -> Result<Vec<UserGroupRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT g.id, g.name, g.context_type, g.context_id
-         FROM public.groups g
-         JOIN public.group_memberships gm ON gm.group_id = g.id
+         FROM groups g
+         JOIN group_memberships gm ON gm.group_id = g.id
          WHERE gm.user_id = $1
            AND gm.workflow_state <> 'deleted'
            AND g.workflow_state <> 'deleted'
@@ -726,16 +725,15 @@ pub async fn inbox_user_enrollments(
                 es.state_is_current AS es_state_is_current,
                 es.access_is_current AS es_access_is_current,
                 es.state_valid_until AS es_state_valid_until
-         FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
+         FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
+         JOIN enrollment_states es ON es.enrollment_id = e.id
+         LEFT JOIN course_sections cs ON cs.id = e.course_section_id
          WHERE e.user_id = $1
            AND e.workflow_state <> 'deleted'
            AND c.workflow_state <> 'deleted'
            AND es.state NOT IN ('pending_active', 'pending_invited', 'creation_pending')
-           AND ($2::boolean IS NULL OR c.horizon_course = $2)
-         ORDER BY e.ctid",
+           AND ($2::boolean IS NULL OR c.horizon_course = $2)",
     )
     .bind(user_id)
     .bind(horizon_courses)
@@ -798,10 +796,10 @@ pub async fn user_announcements(
                 u.avatar_image_url AS author_avatar_image_url,
                 u.avatar_image_source AS author_avatar_image_source,
                 u.avatar_state AS author_avatar_state
-         FROM public.discussion_topic_participants dtp
-         JOIN public.discussion_topics dt ON dt.id = dtp.discussion_topic_id
-         JOIN public.courses c ON c.id = dt.context_id AND dt.context_type = 'Course'
-         LEFT JOIN public.users u ON u.id = dt.user_id
+         FROM discussion_topic_participants dtp
+         JOIN discussion_topics dt ON dt.id = dtp.discussion_topic_id
+         JOIN courses c ON c.id = dt.context_id AND dt.context_type = 'Course'
+         LEFT JOIN users u ON u.id = dt.user_id
          WHERE dtp.user_id = $1
            AND dt.type = 'Announcement'
            AND dt.workflow_state IN ('active', 'unpublished')
@@ -857,9 +855,9 @@ pub async fn course_instructors(
         "WITH dedup AS (
             SELECT DISTINCT ON (e.course_id, e.user_id)
                    e.id, e.user_id, e.course_id, e.type, e.role_id, e.workflow_state
-            FROM public.enrollments e
-            JOIN public.enrollment_states es ON es.enrollment_id = e.id
-            JOIN public.courses c ON c.id = e.course_id
+            FROM enrollments e
+            JOIN enrollment_states es ON es.enrollment_id = e.id
+            JOIN courses c ON c.id = e.course_id
             WHERE e.workflow_state = 'active'
               AND e.course_id = ANY($1)
               AND e.type = ANY($2)
@@ -896,9 +894,9 @@ pub async fn course_instructors(
                 r.name AS role_name,
                 d.workflow_state AS enrollment_state
          FROM dedup d
-         JOIN public.users u ON u.id = d.user_id
-         JOIN public.courses c ON c.id = d.course_id
-         JOIN public.roles r ON r.id = d.role_id
+         JOIN users u ON u.id = d.user_id
+         JOIN courses c ON c.id = d.course_id
+         JOIN roles r ON r.id = d.role_id
          ORDER BY u.sortable_name ASC, u.id ASC, c.name ASC, c.id ASC",
     )
     .bind(course_ids)

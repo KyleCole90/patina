@@ -14,24 +14,24 @@ pub struct DestroyScope {
 
 pub async fn destroy_scope(pool: &PgPool, user_id: i64) -> Result<DestroyScope, sqlx::Error> {
     let pseudonyms = sqlx::query_as(
-        "SELECT id, account_id FROM public.pseudonyms
+        "SELECT id, account_id FROM pseudonyms
          WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position NULLS LAST, id",
     )
     .bind(user_id)
     .fetch_all(pool)
     .await?;
     let account_users = sqlx::query_as(
-        "SELECT id, root_account_id FROM public.account_users
+        "SELECT id, root_account_id FROM account_users
          WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(user_id)
     .fetch_all(pool)
     .await?;
     let cascades = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE user_id = $1)
-             OR EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted')
-             OR EXISTS (SELECT 1 FROM public.user_observers WHERE (user_id = $1 OR observer_id = $1) AND workflow_state <> 'deleted')
-             OR EXISTS (SELECT 1 FROM public.eportfolios WHERE user_id = $1 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM enrollments WHERE user_id = $1)
+             OR EXISTS (SELECT 1 FROM group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted')
+             OR EXISTS (SELECT 1 FROM user_observers WHERE (user_id = $1 OR observer_id = $1) AND workflow_state <> 'deleted')
+             OR EXISTS (SELECT 1 FROM eportfolios WHERE user_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -104,12 +104,12 @@ pub async fn soft_delete_account_user_unattributed(
 }
 
 pub async fn active_enrollments(pool: &PgPool, user: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, course_id FROM public.enrollments WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id")
+    sqlx::query_as("SELECT id, course_id FROM enrollments WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id")
         .bind(user).fetch_all(pool).await
 }
 
 pub async fn active_memberships(pool: &PgPool, user: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, group_id FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id")
+    sqlx::query_as("SELECT id, group_id FROM group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id")
         .bind(user).fetch_all(pool).await
 }
 

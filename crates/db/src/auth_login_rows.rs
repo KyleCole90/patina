@@ -8,7 +8,7 @@ use sqlx::PgPool;
 /// (`ordered`: by position).
 pub async fn first_active_auth_provider_type(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT auth_type FROM public.authentication_providers
+        "SELECT auth_type FROM authentication_providers
          WHERE account_id = $1 AND workflow_state <> 'deleted'
          ORDER BY position, id LIMIT 1",
     )
@@ -33,10 +33,10 @@ pub async fn pseudonym_hint(pool: &PgPool, pseudonym_id: i64) -> Result<Option<P
     sqlx::query_as(
         "SELECT p.account_id, a.settings AS account_settings, p.unique_id,
                 ap.id AS provider_id, ap.settings::text AS provider_settings, apa.settings AS provider_account_settings
-         FROM public.pseudonyms p
-         JOIN public.accounts a ON a.id = p.account_id
-         LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
-         LEFT JOIN public.accounts apa ON apa.id = ap.account_id
+         FROM pseudonyms p
+         JOIN accounts a ON a.id = p.account_id
+         LEFT JOIN authentication_providers ap ON ap.id = p.authentication_provider_id
+         LEFT JOIN accounts apa ON apa.id = ap.account_id
          WHERE p.id = $1",
     )
     .bind(pseudonym_id)
@@ -48,7 +48,7 @@ pub async fn pseudonym_hint(pool: &PgPool, pseudonym_id: i64) -> Result<Option<P
 /// has an active canvas provider.
 pub async fn canvas_provider_settings(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT settings::text FROM public.authentication_providers
+        "SELECT settings::text FROM authentication_providers
          WHERE account_id = $1 AND auth_type = 'canvas' AND workflow_state <> 'deleted'
          ORDER BY position, id LIMIT 1",
     )
@@ -66,7 +66,7 @@ pub struct Channel {
     pub workflow_state: String,
 }
 
-const CC: &str = "SELECT id, path, path_type, workflow_state FROM public.communication_channels";
+const CC: &str = "SELECT id, path, path_type, workflow_state FROM communication_channels";
 
 /// `user.communication_channels.find(id)` (any state).
 pub async fn user_channel(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<Channel>, sqlx::Error> {
@@ -135,7 +135,7 @@ pub async fn unretire_channel(pool: &PgPool, cc_id: i64, user_id: i64, now: Naiv
 /// code used, atomically.
 pub async fn use_one_time_password(pool: &PgPool, user_id: i64, code: &str, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
     let id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.one_time_passwords WHERE user_id = $1 AND code = $2 AND NOT used LIMIT 1",
+        "SELECT id FROM one_time_passwords WHERE user_id = $1 AND code = $2 AND NOT used LIMIT 1",
     )
     .bind(user_id)
     .bind(code)

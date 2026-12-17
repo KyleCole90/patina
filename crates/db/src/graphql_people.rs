@@ -67,7 +67,7 @@ pub async fn existing_role_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, s
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_scalar("SELECT id FROM public.roles WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM roles WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -327,7 +327,7 @@ pub async fn implicit_pseudonyms_for_users(
     }
     let rows: Vec<UserPseudonymInfo> = sqlx::query_as(
         r#"SELECT DISTINCT ON (p.user_id) p.user_id, p.unique_id, p.sis_user_id
-           FROM public.pseudonyms p
+           FROM pseudonyms p
            WHERE p.user_id = ANY($1)
              AND p.account_id = $2
              AND p.workflow_state <> 'deleted'
@@ -354,7 +354,7 @@ pub async fn primary_emails_for_users(
     }
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT DISTINCT ON (cc.user_id) cc.user_id, cc.path
-         FROM public.communication_channels cc
+         FROM communication_channels cc
          WHERE cc.user_id = ANY($1)
            AND cc.path_type = 'email'
            AND cc.workflow_state <> 'retired'
@@ -378,13 +378,13 @@ pub async fn associated_root_accounts_for_users(
         "SELECT DISTINCT user_id, root_account_id
          FROM (
            SELECT uaa.user_id, COALESCE(NULLIF(a.root_account_id, 0), a.id) AS root_account_id
-             FROM public.user_account_associations uaa
-             INNER JOIN public.accounts a ON a.id = uaa.account_id
+             FROM user_account_associations uaa
+             INNER JOIN accounts a ON a.id = uaa.account_id
             WHERE uaa.user_id = ANY($1) AND a.workflow_state <> 'deleted'
            UNION
            SELECT p.user_id, COALESCE(NULLIF(a.root_account_id, 0), a.id) AS root_account_id
-             FROM public.pseudonyms p
-             INNER JOIN public.accounts a ON a.id = p.account_id
+             FROM pseudonyms p
+             INNER JOIN accounts a ON a.id = p.account_id
             WHERE p.user_id = ANY($1) AND p.workflow_state <> 'deleted' AND a.workflow_state <> 'deleted'
          ) t",
     )
@@ -449,12 +449,12 @@ pub async fn course_people_enrollments(
                 e.workflow_state, e.last_activity_at, e.total_activity_time, e.sis_batch_id, \
                 e.associated_user_id, au.name AS associated_user_name, \
                 cs.name AS section_name, r.name AS role_name, r.workflow_state AS role_workflow_state \
-         FROM public.enrollments e \
-         INNER JOIN public.courses c ON c.id = e.course_id \
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
-         INNER JOIN public.course_sections cs ON cs.id = e.course_section_id \
-         LEFT JOIN public.roles r ON r.id = e.role_id \
-         LEFT JOIN public.users au ON au.id = e.associated_user_id \
+         FROM enrollments e \
+         INNER JOIN courses c ON c.id = e.course_id \
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id \
+         INNER JOIN course_sections cs ON cs.id = e.course_section_id \
+         LEFT JOIN roles r ON r.id = e.role_id \
+         LEFT JOIN users au ON au.id = e.associated_user_id \
          WHERE e.course_id = $1 \
            AND e.user_id = ANY($2) \
            AND e.workflow_state NOT IN ('deleted', 'completed') \

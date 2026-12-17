@@ -7,7 +7,7 @@ use sqlx::PgPool;
 /// `course.course_paces.published.find_each`: `(id, root_account_id)` by id.
 pub async fn published_paces(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, root_account_id FROM public.course_paces
+        "SELECT id, root_account_id FROM course_paces
          WHERE course_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
          ORDER BY id",
     )
@@ -20,11 +20,11 @@ pub async fn published_paces(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, 
 /// `assignment_id` of a discussion, quiz or page tag, when that row exists.
 pub async fn tag_assignment_id(pool: &PgPool, tag_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT a.id FROM public.content_tags t
-         LEFT JOIN public.discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
-         LEFT JOIN public.quizzes q ON t.content_type = 'Quizzes::Quiz' AND q.id = t.content_id
-         LEFT JOIN public.wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
-         JOIN public.assignments a ON a.id = CASE t.content_type
+        "SELECT a.id FROM content_tags t
+         LEFT JOIN discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
+         LEFT JOIN quizzes q ON t.content_type = 'Quizzes::Quiz' AND q.id = t.content_id
+         LEFT JOIN wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
+         JOIN assignments a ON a.id = CASE t.content_type
              WHEN 'Assignment' THEN t.content_id
              WHEN 'DiscussionTopic' THEN d.assignment_id
              WHEN 'Quizzes::Quiz' THEN q.assignment_id
@@ -41,11 +41,11 @@ pub async fn tag_assignment_id(pool: &PgPool, tag_id: i64) -> Result<Option<i64>
 pub async fn any_tag_assignment_overrides(pool: &PgPool, tag_ids: &[i64]) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.content_tags t
-           LEFT JOIN public.discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
-           LEFT JOIN public.quizzes q ON t.content_type = 'Quizzes::Quiz' AND q.id = t.content_id
-           LEFT JOIN public.wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
-           JOIN public.assignment_overrides o ON o.assignment_id = CASE t.content_type
+           SELECT 1 FROM content_tags t
+           LEFT JOIN discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
+           LEFT JOIN quizzes q ON t.content_type = 'Quizzes::Quiz' AND q.id = t.content_id
+           LEFT JOIN wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
+           JOIN assignment_overrides o ON o.assignment_id = CASE t.content_type
                WHEN 'Assignment' THEN t.content_id
                WHEN 'DiscussionTopic' THEN d.assignment_id
                WHEN 'Quizzes::Quiz' THEN q.assignment_id
@@ -60,7 +60,7 @@ pub async fn any_tag_assignment_overrides(pool: &PgPool, tag_ids: &[i64]) -> Res
 /// `course_pace.course_pace_module_items.find_by(module_item_id:)`.
 pub async fn find_pace_item(pool: &PgPool, pace_id: i64, tag_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.course_pace_module_items
+        "SELECT id FROM course_pace_module_items
          WHERE course_pace_id = $1 AND module_item_id = $2 LIMIT 1",
     )
     .bind(pace_id)
@@ -114,7 +114,7 @@ pub async fn delete_pace_item(pool: &PgPool, id: i64) -> Result<(), sqlx::Error>
 /// in the order Rails loads them (no `ORDER BY`).
 pub async fn module_live_tag_ids(pool: &PgPool, module_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.content_tags
+        "SELECT id FROM content_tags
          WHERE context_module_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(module_id)

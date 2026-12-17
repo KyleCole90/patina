@@ -1,40 +1,53 @@
 -- Switchman returns primary and foreign keys relative to the default
 -- shard. The actor, site admin, and local rows keep their public IDs.
--- Project only the actual records, not a second copy of shadow users.
+-- Project only the actual records, not a second copy of shadow rows.
 WITH columns AS (
   SELECT c.relname AS tbl, a.attnum, a.attname AS col,
          a.atttypid = 'bigint'::regtype AND
-         (a.attname = 'id' OR (right(a.attname, 3) = '_id' AND a.attname <> 'turnitin_id')) AS sharded
+         (a.attname = 'id' OR (right(a.attname, 3) = '_id'
+           AND a.attname NOT IN ('turnitin_id', 'shard_id', 'delayed_jobs_shard_id'))) AS sharded
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-   WHERE c.relnamespace = 'public'::regnamespace AND a.attnum > 0 AND NOT a.attisdropped
-     AND c.relname IN (
-       'accounts', 'account_users', 'roles', 'role_overrides', 'feature_flags',
-       'users', 'pseudonyms', 'user_observers', 'user_account_associations',
-       'courses', 'course_sections', 'course_account_associations', 'enrollments',
-       'enrollment_states', 'enrollment_terms', 'groups', 'group_memberships', 'group_categories',
-       'grading_period_groups', 'grading_periods', 'enrollment_dates_overrides',
-       'master_courses_master_templates', 'master_courses_child_subscriptions',
-       'accessibility_course_statistics', 'post_policies', 'grading_standards',
-       'assessment_requests', 'assignment_configuration_tool_lookups', 'assignment_override_students',
-       'assignment_overrides', 'assignments', 'assignment_groups', 'attachment_associations',
-       'attachments', 'content_tags', 'context_module_progressions', 'context_modules',
-       'discussion_entries', 'discussion_topic_section_visibilities', 'discussion_topics',
-       'folders', 'submissions', 'wiki_pages', 'communication_channels', 'user_profiles'
+   WHERE c.relnamespace = 'public'::regnamespace
+     AND c.relkind = 'r'
+     AND a.attnum > 0 AND NOT a.attisdropped
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid)
+     AND c.relname NOT IN (
+       'switchman_shards', 'schema_migrations', 'ar_internal_metadata',
+       'settings', 'notifications', 'delayed_jobs', 'failed_jobs'
      )
-), projections AS (
-  SELECT tbl, s.id, format('SELECT %s FROM %I.%I WHERE %I > 0 AND %I < %s',
-         string_agg(CASE WHEN sharded THEN
-           format('CASE WHEN %1$I BETWEEN 1 AND %2$s - 1 THEN %1$I + %3$s
-                        WHEN %1$I / %2$s = %4$s THEN %1$I %% %2$s ELSE %1$I END',
-                   col, $2::bigint, s.id * $2, $3::bigint)
-           ELSE quote_ident(col) END, ', ' ORDER BY attnum),
-         s.name, tbl, key, key, $2) AS projection, key
+), keys AS (
+  SELECT tbl,
+         CASE
+           WHEN bool_or(col = 'id' AND sharded) THEN 'id'
+           WHEN tbl = 'enrollment_states' THEN 'enrollment_id'
+           WHEN tbl = 'discussion_topic_materialized_views' THEN 'discussion_topic_id'
+           ELSE NULL
+         END AS key
     FROM columns
+   GROUP BY tbl
+), projections AS (
+  SELECT c.tbl, s.id,
+         format('SELECT %s FROM %I.%I%s',
+           string_agg(CASE WHEN c.sharded THEN
+             format('CASE WHEN %1$I BETWEEN 1 AND %2$s - 1 THEN %1$I + %3$s
+                          WHEN %1$I / %2$s = %4$s THEN %1$I %% %2$s ELSE %1$I END',
+                    c.col, $2::bigint, s.id * $2, $3::bigint)
+             ELSE quote_ident(c.col) END, ', ' ORDER BY c.attnum),
+           s.name, c.tbl,
+           CASE WHEN k.key IS NOT NULL
+                THEN format(' WHERE %I > 0 AND %I < %s', k.key, k.key, $2)
+                ELSE '' END) AS projection,
+         k.key
+    FROM columns c
+    JOIN keys k ON k.tbl = c.tbl
     CROSS JOIN unnest($1::bigint[], $4::text[]) AS s(id, name)
-    CROSS JOIN LATERAL (SELECT CASE WHEN tbl = 'enrollment_states' THEN 'enrollment_id' ELSE 'id' END AS key) k
-   GROUP BY tbl, s.id, s.name, key
+    JOIN pg_catalog.pg_namespace rn ON rn.nspname = s.name
+    JOIN pg_catalog.pg_class rc ON rc.relnamespace = rn.oid AND rc.relname = c.tbl
+   GROUP BY c.tbl, s.id, s.name, k.key
 )
-SELECT format('CREATE TEMP VIEW %I AS SELECT * FROM public.%I WHERE %I < %s UNION ALL %s;',
-                tbl, tbl, key, $2, string_agg(projection, ' UNION ALL ' ORDER BY id)) AS ddl
+SELECT format('CREATE TEMP VIEW %I AS SELECT * FROM public.%I%s UNION ALL %s;',
+              tbl, tbl,
+              CASE WHEN key IS NOT NULL THEN format(' WHERE %I < %s', key, $2) ELSE '' END,
+              string_agg(projection, ' UNION ALL ' ORDER BY id)) AS ddl
     FROM projections GROUP BY tbl, key

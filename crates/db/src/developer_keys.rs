@@ -12,7 +12,7 @@ pub struct DeveloperKey {
 
 pub async fn find(pool: &PgPool, id: i64) -> Result<Option<DeveloperKey>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id, workflow_state, auto_expire_tokens, require_scopes FROM public.developer_keys WHERE id = $1",
+        "SELECT id, account_id, workflow_state, auto_expire_tokens, require_scopes FROM developer_keys WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -21,7 +21,7 @@ pub async fn find(pool: &PgPool, id: i64) -> Result<Option<DeveloperKey>, sqlx::
 
 pub async fn allowed_audiences(pool: &PgPool, id: i64) -> Result<Vec<String>, sqlx::Error> {
     let row: Option<Vec<String>> = sqlx::query_scalar(
-        "SELECT allowed_audiences FROM public.developer_keys WHERE id = $1",
+        "SELECT allowed_audiences FROM developer_keys WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -35,9 +35,9 @@ pub async fn find_context_id_by_uuid(
     uuid: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
     let sql = match context_type {
-        "Course" => "SELECT id FROM public.courses WHERE uuid = $1 ORDER BY id LIMIT 1",
-        "User" => "SELECT id FROM public.users WHERE uuid = $1 ORDER BY id LIMIT 1",
-        "Account" => "SELECT id FROM public.accounts WHERE uuid = $1 ORDER BY id LIMIT 1",
+        "Course" => "SELECT id FROM courses WHERE uuid = $1 ORDER BY id LIMIT 1",
+        "User" => "SELECT id FROM users WHERE uuid = $1 ORDER BY id LIMIT 1",
+        "Account" => "SELECT id FROM accounts WHERE uuid = $1 ORDER BY id LIMIT 1",
         _ => return Ok(None),
     };
     sqlx::query_scalar(sql).bind(uuid).fetch_optional(pool).await
@@ -60,7 +60,7 @@ pub async fn find_for_inst_access(
     sqlx::query_as(
         "SELECT id, account_id, workflow_state, COALESCE(test_cluster_only, false) AS test_cluster_only,
                 COALESCE(is_lti_key, false) AS is_lti_key, lti_registration_id
-         FROM public.developer_keys WHERE id = $1",
+         FROM developer_keys WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -79,7 +79,7 @@ pub async fn binding_state(
 ) -> Result<Option<String>, sqlx::Error> {
     let explicit = |accounts: Vec<i64>, explicit_only: bool| async move {
         sqlx::query_scalar::<_, String>(
-            "SELECT b.workflow_state FROM public.developer_key_account_bindings b
+            "SELECT b.workflow_state FROM developer_key_account_bindings b
              JOIN unnest($2::int8[]) WITH ORDINALITY AS i (id, ord) ON i.id = b.account_id
              WHERE b.developer_key_id = $1 AND (NOT $3 OR b.workflow_state <> 'allow')
              ORDER BY i.ord LIMIT 1",

@@ -45,7 +45,7 @@ pub async fn find_unretired_push_channel(
     user_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.communication_channels
+        "SELECT id FROM communication_channels
          WHERE user_id = $1 AND workflow_state <> 'retired' AND path_type = 'push'
          LIMIT 1",
     )
@@ -72,9 +72,9 @@ pub async fn find_user_notification_endpoints(
 ) -> Result<Vec<UserNotificationEndpointRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT ne.id, ne.access_token_id, ne.arn, dk.sns_arn
-         FROM public.notification_endpoints ne
-         INNER JOIN public.access_tokens at ON at.id = ne.access_token_id
-         LEFT JOIN public.developer_keys dk ON dk.id = at.developer_key_id
+         FROM notification_endpoints ne
+         INNER JOIN access_tokens at ON at.id = ne.access_token_id
+         LEFT JOIN developer_keys dk ON dk.id = at.developer_key_id
          WHERE at.user_id = $1
            AND at.workflow_state IN ('active', 'pending')
            AND ne.workflow_state = 'active'
@@ -138,8 +138,8 @@ fn push_bulk_where<'a>(qb: &mut QueryBuilder<'a, Postgres>, f: &'a BulkFilter<'a
     qb.push(
         " WHERE cc.workflow_state <> 'retired'
           AND cc.user_id IN (
-              SELECT u.id FROM public.users u
-              INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+              SELECT u.id FROM users u
+              INNER JOIN user_account_associations uaa ON uaa.user_id = u.id
               WHERE uaa.account_id = ",
     );
     qb.push_bind(f.account_id);
@@ -191,8 +191,8 @@ pub async fn query_bulk_channels(
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         "SELECT cc.id, cc.user_id, u.name AS user_name, cc.path, cc.path_type,
                 cc.created_at, cc.last_bounce_at, cc.last_bounce_details
-         FROM public.communication_channels cc
-         INNER JOIN public.users u ON u.id = cc.user_id",
+         FROM communication_channels cc
+         INNER JOIN users u ON u.id = cc.user_id",
     );
     push_bulk_where(&mut qb, f);
     match (f.kind, f.desc) {
@@ -208,7 +208,7 @@ pub async fn query_bulk_channels(
 
 pub async fn count_bulk_channels(pool: &PgPool, f: &BulkFilter<'_>) -> Result<i64, sqlx::Error> {
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
-        "SELECT COUNT(*) FROM (SELECT cc.id FROM public.communication_channels cc",
+        "SELECT COUNT(*) FROM (SELECT cc.id FROM communication_channels cc",
     );
     push_bulk_where(&mut qb, f);
     match (f.kind, f.desc) {

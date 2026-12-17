@@ -75,7 +75,7 @@ pub async fn find_account(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<A
     sqlx::query_as(
         "SELECT id, COALESCE(name, '') AS name, parent_account_id, root_account_id,
                 workflow_state, settings, lti_guid, lti_context_id, default_locale
-         FROM public.accounts WHERE id = $1",
+         FROM accounts WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -87,7 +87,7 @@ pub async fn find_course(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<Co
         "SELECT id, COALESCE(name, '') AS name, account_id, root_account_id,
                 workflow_state, settings, tab_configuration, lti_context_id,
                 locale, is_public, template, allow_student_forum_attachments, course_code
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -102,7 +102,7 @@ pub async fn find_courses_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Cours
         "SELECT id, COALESCE(name, '') AS name, account_id, root_account_id,
                 workflow_state, settings, tab_configuration, lti_context_id,
                 locale, is_public, template, allow_student_forum_attachments, course_code
-         FROM public.courses WHERE id = ANY($1) AND workflow_state <> 'deleted'",
+         FROM courses WHERE id = ANY($1) AND workflow_state <> 'deleted'",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -112,7 +112,7 @@ pub async fn find_courses_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Cours
 pub async fn find_group(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<GroupRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, context_type, context_id, account_id, root_account_id, workflow_state
-         FROM public.groups WHERE id = $1",
+         FROM groups WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -121,7 +121,7 @@ pub async fn find_group(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<Gro
 
 pub async fn is_group_member(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.group_memberships
+        "SELECT 1 FROM group_memberships
          WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted' LIMIT 1",
     )
     .bind(group_id)
@@ -135,17 +135,17 @@ pub async fn is_group_member(pool: &PgPool, group_id: i64, user_id: i64) -> Resu
 pub async fn account_chain(pool: &PgPool, account_id: i64) -> Result<Vec<AccountRow>, sqlx::Error> {
     sqlx::query_as(
         "WITH RECURSIVE chain(id, depth) AS (
-            SELECT id, 0 FROM public.accounts WHERE id = $1
+            SELECT id, 0 FROM accounts WHERE id = $1
             UNION ALL
             SELECT a.parent_account_id, c.depth + 1
-            FROM public.accounts a
+            FROM accounts a
             JOIN chain c ON c.id = a.id
             WHERE a.parent_account_id IS NOT NULL AND c.depth < 32
          )
          SELECT a.id, COALESCE(a.name, '') AS name, a.parent_account_id, a.root_account_id,
                 a.workflow_state, a.settings, a.lti_guid, a.lti_context_id, a.default_locale
          FROM chain c
-         JOIN public.accounts a ON a.id = c.id
+         JOIN accounts a ON a.id = c.id
          ORDER BY c.depth ASC",
     )
     .bind(account_id)
@@ -162,12 +162,12 @@ pub async fn user_in_account(pool: &PgPool, user_id: i64, account_id: i64) -> Re
     // 4. courses the user is enrolled in (whose account_id or root_account_id matches)
     let found: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 WHERE
-            EXISTS (SELECT 1 FROM public.user_account_associations WHERE user_id = $1 AND account_id = $2)
-         OR EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')
-         OR EXISTS (SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted')
+            EXISTS (SELECT 1 FROM user_account_associations WHERE user_id = $1 AND account_id = $2)
+         OR EXISTS (SELECT 1 FROM account_users WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')
+         OR EXISTS (SELECT 1 FROM pseudonyms WHERE user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted')
          OR EXISTS (
-                SELECT 1 FROM public.enrollments e
-                JOIN public.courses c ON c.id = e.course_id
+                SELECT 1 FROM enrollments e
+                JOIN courses c ON c.id = e.course_id
                 WHERE e.user_id = $1 AND e.workflow_state NOT IN ('deleted', 'rejected')
                   AND (c.account_id = $2 OR c.root_account_id = $2)
             )",
@@ -233,7 +233,7 @@ const TOOL_COLUMNS: &str = "id, context_id, context_type, domain, url, shared_se
     is_rce_favorite, identity_hash, lti_version, unified_tool_id, lti_registration_id, app_id";
 
 pub async fn find_external_tool(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<ExternalToolRow>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {TOOL_COLUMNS} FROM public.context_external_tools WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {TOOL_COLUMNS} FROM context_external_tools WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -244,7 +244,7 @@ pub async fn find_external_tools_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Ve
         return Ok(vec![]);
     }
     sqlx::query_as(&format!(
-        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools WHERE id = ANY($1)"
+        "SELECT {TOOL_COLUMNS} FROM context_external_tools WHERE id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(pool)
@@ -258,7 +258,7 @@ pub async fn find_active_tool_in_context(
     tool_id: i64,
 ) -> Result<Option<ExternalToolRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+        "SELECT {TOOL_COLUMNS} FROM context_external_tools
          WHERE id = $1 AND context_type = $2 AND context_id = $3
            AND workflow_state NOT IN ('deleted', 'disabled')"
     ))
@@ -276,7 +276,7 @@ pub async fn list_active_tools_only_for(
     context_id: i64,
 ) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+        "SELECT {TOOL_COLUMNS} FROM context_external_tools
          WHERE context_type = $1 AND context_id = $2
            AND workflow_state NOT IN ('deleted', 'disabled')
          ORDER BY name, id"
@@ -295,7 +295,7 @@ pub async fn list_active_tools_for_contexts(
     group_ids: &[i64],
 ) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+        "SELECT {TOOL_COLUMNS} FROM context_external_tools
          WHERE workflow_state NOT IN ('deleted', 'disabled')
            AND (
                 (context_type = 'Course' AND context_id = ANY($1))
@@ -321,7 +321,7 @@ pub async fn placements_for_tools(
     }
     sqlx::query_as(
         "SELECT context_external_tool_id, placement_type
-         FROM public.context_external_tool_placements
+         FROM context_external_tool_placements
          WHERE context_external_tool_id = ANY($1) AND placement_type IS NOT NULL",
     )
     .bind(tool_ids)
@@ -335,7 +335,7 @@ pub async fn has_context_controls(pool: &PgPool, tool_ids: &[i64]) -> Result<boo
         return Ok(false);
     }
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.lti_context_controls
+        "SELECT 1 FROM lti_context_controls
          WHERE deployment_id = ANY($1) AND workflow_state <> 'deleted' LIMIT 1",
     )
     .bind(tool_ids)
@@ -356,7 +356,7 @@ pub async fn context_control_available_deployment_ids(
     sqlx::query_scalar(
         "SELECT deployment_id FROM (
              SELECT DISTINCT ON (deployment_id) deployment_id, available
-             FROM public.lti_context_controls
+             FROM lti_context_controls
              WHERE workflow_state NOT IN ('deleted', 'deleted_with_context')
                AND path = ANY($1)
              ORDER BY deployment_id, LENGTH(path) DESC
@@ -374,7 +374,7 @@ pub async fn migrating_tool_ids(pool: &PgPool, tool_ids: &[i64]) -> Result<Vec<i
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT context_id FROM public.progresses
+        "SELECT DISTINCT context_id FROM progresses
          WHERE context_type = 'ContextExternalTool' AND context_id = ANY($1)
            AND workflow_state <> 'completed'",
     )
@@ -389,7 +389,7 @@ pub async fn identity_hash_exists(
     hash: &str,
 ) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.context_external_tools WHERE identity_hash = $1 LIMIT 1",
+        "SELECT 1 FROM context_external_tools WHERE identity_hash = $1 LIMIT 1",
     )
     .bind(hash)
     .fetch_optional(pool)
@@ -404,7 +404,7 @@ pub async fn tool_durations(
 ) -> Result<Vec<(i64, i64, Option<i64>, NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT external_tool_id, id, EXTRACT(EPOCH FROM duration)::bigint, created_at, updated_at
-         FROM public.estimated_durations WHERE external_tool_id = ANY($1)",
+         FROM estimated_durations WHERE external_tool_id = ANY($1)",
     )
     .bind(tool_ids)
     .fetch_all(pool)
@@ -412,7 +412,7 @@ pub async fn tool_durations(
 }
 
 pub async fn tool_duration_id(pool: &PgPool, tool_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.estimated_durations WHERE external_tool_id = $1 LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM estimated_durations WHERE external_tool_id = $1 LIMIT 1")
         .bind(tool_id)
         .fetch_optional(pool)
         .await
@@ -451,7 +451,7 @@ pub async fn has_quiz_lti_tool(
     account_ids: &[i64],
 ) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.context_external_tools
+        "SELECT 1 FROM context_external_tools
          WHERE tool_id = 'Quizzes 2'
            AND workflow_state NOT IN ('deleted', 'disabled')
            AND ((context_type = 'Course' AND context_id = $1)
@@ -469,8 +469,8 @@ pub async fn has_quiz_lti_tool(
 pub async fn is_master_course_or_child(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 WHERE
-            EXISTS (SELECT 1 FROM public.master_courses_master_templates WHERE course_id = $1 AND workflow_state <> 'deleted')
-         OR EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state <> 'deleted')",
+            EXISTS (SELECT 1 FROM master_courses_master_templates WHERE course_id = $1 AND workflow_state <> 'deleted')
+         OR EXISTS (SELECT 1 FROM master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state <> 'deleted')",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -610,8 +610,8 @@ pub async fn touch_context(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let table = match context_type {
-        "Course" => "public.courses",
-        "Account" => "public.accounts",
+        "Course" => "courses",
+        "Account" => "accounts",
         _ => return Ok(()),
     };
     sqlx::query(&format!("UPDATE {table} SET updated_at = $2 WHERE id = $1"))
@@ -627,7 +627,7 @@ pub async fn account_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Optio
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, name FROM public.accounts WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM accounts WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -637,7 +637,7 @@ pub async fn course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, name FROM public.courses WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM courses WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -675,8 +675,8 @@ const TOOL_PROXY_SELECT: &str = "SELECT tp.id, tp.shared_secret, tp.guid, tp.pro
     tp.raw_data, tp.name, tp.description, tp.update_payload, tp.registration_url,
     tp.subscription_id, tp.migrated_to_context_external_tool_id,
     pf.vendor_code, pf.product_code, pf.developer_key_id
-    FROM public.lti_tool_proxies tp
-    JOIN public.lti_product_families pf ON pf.id = tp.product_family_id";
+    FROM lti_tool_proxies tp
+    JOIN lti_product_families pf ON pf.id = tp.product_family_id";
 
 pub async fn find_tool_proxy_by_id(pool: &PgPool, id: i64) -> Result<Option<ToolProxyRow>, sqlx::Error> {
     sqlx::query_as(&format!("{TOOL_PROXY_SELECT} WHERE tp.id = $1"))
@@ -687,7 +687,7 @@ pub async fn find_tool_proxy_by_id(pool: &PgPool, id: i64) -> Result<Option<Tool
 
 /// Lti::MessageController#resource looks up links across contexts.
 pub async fn has_resource_link(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.lti_links WHERE resource_link_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM lti_links WHERE resource_link_id = $1)")
         .bind(id)
         .fetch_one(pool)
         .await
@@ -719,7 +719,7 @@ pub async fn find_proxies_for_context(
     }
     let bindings: Vec<BindingRow> = sqlx::query_as(
         "SELECT tool_proxy_id, context_type, context_id, enabled
-         FROM public.lti_tool_proxy_bindings
+         FROM lti_tool_proxy_bindings
          WHERE (context_type = $1 AND context_id = $2)
             OR (context_type = 'Account' AND context_id = ANY($3))",
     )
@@ -798,14 +798,14 @@ pub async fn find_message_handlers_for_proxies(
         "SELECT mh.id, mh.message_type, mh.launch_path, mh.resource_handler_id,
                 rh.name AS resource_name, rh.description AS resource_description,
                 rh.tool_proxy_id, tp.migrated_to_context_external_tool_id
-         FROM public.lti_message_handlers mh
-         JOIN public.lti_resource_handlers rh ON rh.id = mh.resource_handler_id
-         JOIN public.lti_tool_proxies tp ON tp.id = rh.tool_proxy_id
+         FROM lti_message_handlers mh
+         JOIN lti_resource_handlers rh ON rh.id = mh.resource_handler_id
+         JOIN lti_tool_proxies tp ON tp.id = rh.tool_proxy_id
          WHERE rh.tool_proxy_id = ANY($1)
            AND mh.message_type = 'basic-lti-launch-request'
            AND (NOT $3 OR tp.migrated_to_context_external_tool_id IS NULL)
            AND EXISTS (
-               SELECT 1 FROM public.lti_resource_placements rp
+               SELECT 1 FROM lti_resource_placements rp
                WHERE rp.message_handler_id = mh.id AND rp.placement = ANY($2)
            )
          ORDER BY lower(rh.name) ASC, mh.id ASC",
@@ -826,7 +826,7 @@ pub async fn placements_for_message_handlers(
     }
     sqlx::query_as(
         "SELECT message_handler_id, placement
-         FROM public.lti_resource_placements
+         FROM lti_resource_placements
          WHERE message_handler_id = ANY($1)",
     )
     .bind(mh_ids)
@@ -839,7 +839,7 @@ pub async fn resource_type_codes_for_tool_proxy(
     tool_proxy_id: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT resource_type_code FROM public.lti_resource_handlers WHERE tool_proxy_id = $1",
+        "SELECT resource_type_code FROM lti_resource_handlers WHERE tool_proxy_id = $1",
     )
     .bind(tool_proxy_id)
     .fetch_all(pool)
@@ -851,8 +851,8 @@ pub async fn tool_proxy_has_reregistration_handler(
     tool_proxy_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.lti_resource_handlers rh
-         JOIN public.lti_message_handlers mh ON mh.resource_handler_id = rh.id
+        "SELECT 1 FROM lti_resource_handlers rh
+         JOIN lti_message_handlers mh ON mh.resource_handler_id = rh.id
          WHERE rh.tool_proxy_id = $1
            AND rh.resource_type_code = 'instructure.com:default'
            AND mh.message_type = 'ToolProxyUpdateRequest'
@@ -869,9 +869,9 @@ pub async fn tool_proxy_has_nav_placements(
     tool_proxy_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.lti_resource_handlers rh
-         JOIN public.lti_message_handlers mh ON mh.resource_handler_id = rh.id
-         JOIN public.lti_resource_placements rp ON rp.message_handler_id = mh.id
+        "SELECT 1 FROM lti_resource_handlers rh
+         JOIN lti_message_handlers mh ON mh.resource_handler_id = rh.id
+         JOIN lti_resource_placements rp ON rp.message_handler_id = mh.id
          WHERE rh.tool_proxy_id = $1
            AND rp.placement IN ('course_navigation', 'account_navigation')
          LIMIT 1",
@@ -924,8 +924,8 @@ pub async fn tool_proxy_has_message_handler_for_type_code(
     resource_type_code: &str,
 ) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.lti_resource_handlers rh
-         JOIN public.lti_message_handlers mh ON mh.resource_handler_id = rh.id
+        "SELECT 1 FROM lti_resource_handlers rh
+         JOIN lti_message_handlers mh ON mh.resource_handler_id = rh.id
          WHERE rh.tool_proxy_id = $1 AND rh.resource_type_code = $2
          LIMIT 1",
     )
@@ -951,7 +951,7 @@ pub async fn find_tcp_by_developer_key(
 ) -> Result<Option<ToolConsumerProfileRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, services, capabilities, uuid, developer_key_id
-         FROM public.lti_tool_consumer_profiles
+         FROM lti_tool_consumer_profiles
          WHERE developer_key_id = $1 LIMIT 1",
     )
     .bind(developer_key_id)
@@ -980,7 +980,7 @@ pub async fn find_developer_key(pool: &PgPool, id: i64) -> Result<Option<DevKeyR
     sqlx::query_as(
         "SELECT id, account_id, workflow_state, api_key, test_cluster_only, is_lti_key,
                 oidc_initiation_url, redirect_uris::text[] AS redirect_uris, lti_registration_id
-         FROM public.developer_keys WHERE id = $1",
+         FROM developer_keys WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1075,7 +1075,7 @@ pub async fn find_assignment_by_id(pool: &PgPool, id: i64) -> Result<Option<Assi
     sqlx::query_as(
         "SELECT id, title, description, points_possible, due_at, context_id, context_type,
                 lti_context_id, submission_types, workflow_state, root_account_id, turnitin_enabled
-         FROM public.assignments WHERE id = $1",
+         FROM assignments WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1089,7 +1089,7 @@ pub async fn find_assignment_by_lti_context_id(
     sqlx::query_as(
         "SELECT id, title, description, points_possible, due_at, context_id, context_type,
                 lti_context_id, submission_types, workflow_state, root_account_id, turnitin_enabled
-         FROM public.assignments WHERE lti_context_id = $1 LIMIT 1",
+         FROM assignments WHERE lti_context_id = $1 LIMIT 1",
     )
     .bind(lti_id)
     .fetch_optional(pool)
@@ -1103,7 +1103,7 @@ pub async fn find_assignment_tool_lookup(
     sqlx::query_as(
         "SELECT id, assignment_id, tool_id, tool_type, tool_product_code,
                 tool_vendor_code, tool_resource_type_code
-         FROM public.assignment_configuration_tool_lookups
+         FROM assignment_configuration_tool_lookups
          WHERE assignment_id = $1 LIMIT 1",
     )
     .bind(assignment_id)
@@ -1120,7 +1120,7 @@ pub async fn find_active_submission(
                 CASE WHEN submission_type IS NOT NULL THEN COALESCE(submitted_at, updated_at) END AS submitted_at,
                 attachment_ids, attachment_id, body, url, submission_type, turnitin_data,
                 workflow_state, root_account_id, attempt
-         FROM public.submissions WHERE id = $1 AND workflow_state <> 'deleted'",
+         FROM submissions WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1136,8 +1136,8 @@ pub async fn find_submission_by_attachment_association(
                 CASE WHEN s.submission_type IS NOT NULL THEN COALESCE(s.submitted_at, s.updated_at) END AS submitted_at,
                 s.attachment_ids, s.attachment_id, s.body, s.url, s.submission_type, s.turnitin_data,
                 s.workflow_state, s.root_account_id, s.attempt
-         FROM public.attachment_associations aa
-         JOIN public.submissions s ON s.id = aa.context_id AND aa.context_type = 'Submission'
+         FROM attachment_associations aa
+         JOIN submissions s ON s.id = aa.context_id AND aa.context_type = 'Submission'
          WHERE aa.attachment_id = $1
          LIMIT 1",
     )
@@ -1148,7 +1148,7 @@ pub async fn find_submission_by_attachment_association(
 
 pub async fn attachment_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM public.attachments WHERE id = $1")
+        sqlx::query_as("SELECT 1 FROM attachments WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?;
@@ -1161,7 +1161,7 @@ pub async fn submission_versions_yaml(
     submission_id: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT yaml FROM public.versions
+        "SELECT yaml FROM versions
          WHERE versionable_type = 'Submission' AND versionable_id = $1 AND yaml IS NOT NULL
          ORDER BY number ASC",
     )
@@ -1174,7 +1174,7 @@ pub async fn find_originality_report_by_id(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<OriginalityReportRow>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {OR_COLUMNS} FROM public.originality_reports WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {OR_COLUMNS} FROM originality_reports WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -1188,7 +1188,7 @@ pub async fn find_originality_report_by_attachment(
     match submission_id {
         Some(sid) => {
             sqlx::query_as(&format!(
-                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                "SELECT {OR_COLUMNS} FROM originality_reports
                  WHERE attachment_id = $1 AND submission_id = $2 LIMIT 1"
             ))
             .bind(attachment_id)
@@ -1198,7 +1198,7 @@ pub async fn find_originality_report_by_attachment(
         }
         None => {
             sqlx::query_as(&format!(
-                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                "SELECT {OR_COLUMNS} FROM originality_reports
                  WHERE attachment_id = $1 LIMIT 1"
             ))
             .bind(attachment_id)
@@ -1216,7 +1216,7 @@ pub async fn find_originality_report_by_submission_time(
     match submission_time {
         Some(ts) => {
             sqlx::query_as(&format!(
-                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                "SELECT {OR_COLUMNS} FROM originality_reports
                  WHERE submission_id = $1 AND submission_time = $2 LIMIT 1"
             ))
             .bind(submission_id)
@@ -1226,7 +1226,7 @@ pub async fn find_originality_report_by_submission_time(
         }
         None => {
             sqlx::query_as(&format!(
-                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                "SELECT {OR_COLUMNS} FROM originality_reports
                  WHERE submission_id = $1 AND submission_time IS NULL LIMIT 1"
             ))
             .bind(submission_id)
@@ -1241,7 +1241,7 @@ pub async fn find_originality_report_without_attachment(
     submission_id: i64,
 ) -> Result<Option<OriginalityReportRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {OR_COLUMNS} FROM public.originality_reports
+        "SELECT {OR_COLUMNS} FROM originality_reports
          WHERE submission_id = $1 AND attachment_id IS NULL LIMIT 1"
     ))
     .bind(submission_id)
@@ -1256,7 +1256,7 @@ pub async fn find_lti_link_for_report(
     sqlx::query_as(
         "SELECT id, resource_link_id, vendor_code, product_code, resource_type_code,
                 linkable_id, linkable_type, resource_url
-         FROM public.lti_links
+         FROM lti_links
          WHERE linkable_type = 'OriginalityReport' AND linkable_id = $1 LIMIT 1",
     )
     .bind(report_id)
@@ -1415,7 +1415,7 @@ pub async fn peer_group_submissions(
                 CASE WHEN submission_type IS NOT NULL THEN COALESCE(submitted_at, updated_at) END AS submitted_at,
                 attachment_ids, attachment_id, body, url, submission_type, turnitin_data,
                 workflow_state, root_account_id, attempt
-         FROM public.submissions
+         FROM submissions
          WHERE assignment_id = $1 AND group_id = $2 AND id <> $3",
     )
     .bind(assignment_id)
@@ -1434,7 +1434,7 @@ pub async fn has_newer_report(
     let row: Option<(i32,)> = match attachment_id {
         Some(aid) => {
             sqlx::query_as(
-                "SELECT 1 FROM public.originality_reports
+                "SELECT 1 FROM originality_reports
                  WHERE submission_id = $1 AND attachment_id = $2 AND updated_at >= $3 LIMIT 1",
             )
             .bind(submission_id)
@@ -1445,7 +1445,7 @@ pub async fn has_newer_report(
         }
         None => {
             sqlx::query_as(
-                "SELECT 1 FROM public.originality_reports
+                "SELECT 1 FROM originality_reports
                  WHERE submission_id = $1 AND attachment_id IS NULL AND updated_at >= $2 LIMIT 1",
             )
             .bind(submission_id)
@@ -1519,15 +1519,15 @@ pub struct LtiUserRow {
 
 const LTI_USER_SELECT: &str = "SELECT u.id, u.name, u.sortable_name, u.short_name,
     u.created_at, u.lti_context_id, u.workflow_state,
-    (SELECT cc.path FROM public.communication_channels cc
+    (SELECT cc.path FROM communication_channels cc
      WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'deleted'
      ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email
-    FROM public.users u";
+    FROM users u";
 
 pub async fn find_user_by_past_lti_id(pool: &PgPool, lti_id: &str) -> Result<Option<LtiUserRow>, sqlx::Error> {
     sqlx::query_as(&format!(
         "{LTI_USER_SELECT}
-         JOIN public.user_past_lti_ids p ON p.user_id = u.id
+         JOIN user_past_lti_ids p ON p.user_id = u.id
          WHERE p.user_lti_context_id = $1 LIMIT 1"
     ))
     .bind(lti_id)
@@ -1565,7 +1565,7 @@ pub async fn find_past_lti_id(
     context_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_lti_context_id FROM public.user_past_lti_ids
+        "SELECT user_lti_context_id FROM user_past_lti_ids
          WHERE user_id = $1 AND context_type = $2 AND context_id = $3 LIMIT 1",
     )
     .bind(user_id)
@@ -1634,7 +1634,7 @@ pub async fn user_is_student_in_course(
     user_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.enrollments
+        "SELECT 1 FROM enrollments
          WHERE course_id = $1 AND user_id = $2
            AND type = 'StudentEnrollment'
            AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
@@ -1659,10 +1659,10 @@ pub async fn user_visible_to_tool_proxy(
         return Ok(false);
     }
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
-         JOIN public.assignments a ON a.context_id = c.id AND a.context_type = 'Course'
-         JOIN public.assignment_configuration_tool_lookups actl ON actl.assignment_id = a.id
+        "SELECT 1 FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
+         JOIN assignments a ON a.context_id = c.id AND a.context_type = 'Course'
+         JOIN assignment_configuration_tool_lookups actl ON actl.assignment_id = a.id
          WHERE e.user_id = $1
            AND c.workflow_state NOT IN ('deleted')
            AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
@@ -1687,7 +1687,7 @@ pub async fn group_participating_users(
 ) -> Result<Vec<LtiUserRow>, sqlx::Error> {
     sqlx::query_as(&format!(
         "{LTI_USER_SELECT}
-         JOIN public.group_memberships gm ON gm.user_id = u.id
+         JOIN group_memberships gm ON gm.user_id = u.id
          WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted'
            AND u.workflow_state NOT IN ('deleted', 'rejected')
          ORDER BY u.id ASC"
@@ -1700,7 +1700,7 @@ pub async fn group_participating_users(
 /// Check if an assignment has any active assignment_overrides.
 pub async fn assignment_has_overrides(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.assignment_overrides
+        "SELECT 1 FROM assignment_overrides
          WHERE assignment_id = $1 AND workflow_state = 'active' LIMIT 1",
     )
     .bind(assignment_id)
@@ -1793,6 +1793,7 @@ pub async fn log_asset_access_with_context(
     let display_name = display_name.map(str::to_owned);
     crate::asset_access::after_answer(async move {
         let pool = &pool;
+        let asset_code = crate::asset_access::local_asset_code(&asset_code);
         let asset_code = asset_code.as_str();
         let asset_group_code = asset_group_code.as_str();
         let asset_category = asset_category.as_str();
@@ -1804,7 +1805,7 @@ pub async fn log_asset_access_with_context(
             None
         };
         let existing: Option<(i64,)> = sqlx::query_as(
-            "SELECT id FROM public.asset_user_accesses
+            "SELECT id FROM asset_user_accesses
              WHERE user_id = $1 AND context_type = $4 AND context_id = $2
                AND asset_code = $3 LIMIT 1",
         )
@@ -1816,7 +1817,7 @@ pub async fn log_asset_access_with_context(
         .await?;
 
         if let Some((id,)) = existing {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query(
                 "UPDATE asset_user_accesses
                  SET view_score = COALESCE(view_score, 0) + 1, updated_at = $2, last_access = $2,
                      action_level = COALESCE(action_level, 'view'),
@@ -1831,7 +1832,7 @@ pub async fn log_asset_access_with_context(
             .await?; scope.tx.commit().await?; __r };
             crate::asset_access::record(id, false);
         } else {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query_scalar::<_, i64>(
                 "INSERT INTO asset_user_accesses
                  (user_id, context_type, context_id, root_account_id, asset_code,
                   asset_group_code, asset_category, view_score, participate_score,
@@ -1911,7 +1912,7 @@ pub async fn insert_error_report(
 
 pub async fn pseudonym_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
     let row: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM public.pseudonyms WHERE id = $1")
+        sqlx::query_as("SELECT 1 FROM pseudonyms WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?;
@@ -1953,7 +1954,7 @@ pub async fn find_content_tag(pool: &PgPool, id: i64) -> Result<Option<ContentTa
     sqlx::query_as(
         "SELECT id, context_id, context_type, content_id, content_type,
                 context_module_id, tag_type, title, url, workflow_state
-         FROM public.content_tags WHERE id = $1",
+         FROM content_tags WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1962,7 +1963,7 @@ pub async fn find_content_tag(pool: &PgPool, id: i64) -> Result<Option<ContentTa
 
 /// `content_tags.new_tab` (nil reads as false).
 pub async fn content_tag_new_tab(pool: &PgPool, tag_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT COALESCE(new_tab, false) FROM public.content_tags WHERE id = $1")
+    sqlx::query_scalar("SELECT COALESCE(new_tab, false) FROM content_tags WHERE id = $1")
         .bind(tag_id)
         .fetch_one(pool)
         .await
@@ -1975,7 +1976,7 @@ pub async fn find_assignment_external_tool_tag(
     sqlx::query_as(
         "SELECT id, context_id, context_type, content_id, content_type,
                 context_module_id, tag_type, title, url, workflow_state
-         FROM public.content_tags
+         FROM content_tags
          WHERE context_type = 'Assignment' AND context_id = $1
            AND tag_type = 'learning_outcomes' IS FALSE
            AND workflow_state <> 'deleted'
@@ -2012,7 +2013,7 @@ pub async fn find_resource_link_by_lookup_uuid(
         "SELECT id, context_external_tool_id, workflow_state, root_account_id,
                 context_id, context_type, lookup_uuid::text, resource_link_uuid::text,
                 url, lti_1_1_id, title
-         FROM public.lti_resource_links
+         FROM lti_resource_links
          WHERE lookup_uuid::text = $1 AND context_type = $2 AND context_id = $3
            AND workflow_state = 'active'
          LIMIT 1",
@@ -2052,7 +2053,7 @@ pub async fn user_lti_role_facts(
     let course_enrollment_types: Vec<String> = if let Some(cid) = course_id {
         sqlx::query_scalar(
             "SELECT type
-             FROM public.enrollments
+             FROM enrollments
              WHERE course_id = $1 AND user_id = $2
                AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
              ORDER BY id",
@@ -2070,7 +2071,7 @@ pub async fn user_lti_role_facts(
     } else {
         sqlx::query_scalar(
             "SELECT EXISTS(
-                SELECT 1 FROM public.account_users
+                SELECT 1 FROM account_users
                 WHERE user_id = $1 AND account_id = ANY($2) AND workflow_state = 'active'
             )",
         )
@@ -2083,8 +2084,8 @@ pub async fn user_lti_role_facts(
     let is_site_admin: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1
-            FROM public.account_users au
-            INNER JOIN public.accounts a ON a.id = au.account_id
+            FROM account_users au
+            INNER JOIN accounts a ON a.id = au.account_id
             WHERE au.user_id = $1 AND au.workflow_state = 'active'
               AND a.name = 'Site Admin' AND a.workflow_state = 'active'
               AND a.parent_account_id IS NULL AND (a.root_account_id IS NULL OR a.root_account_id = 0)
@@ -2096,7 +2097,7 @@ pub async fn user_lti_role_facts(
 
     let root_active_enrollment_types: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT type
-         FROM public.enrollments
+         FROM enrollments
          WHERE root_account_id = $1 AND user_id = $2 AND workflow_state = 'active'",
     )
     .bind(root_account_id)
@@ -2107,8 +2108,8 @@ pub async fn user_lti_role_facts(
     let has_root_account_admin: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1
-            FROM public.account_users au
-            INNER JOIN public.accounts a ON a.id = au.account_id
+            FROM account_users au
+            INNER JOIN accounts a ON a.id = au.account_id
             WHERE au.user_id = $1 AND au.workflow_state = 'active'
               AND a.workflow_state = 'active'
               AND (a.id = $2 OR a.root_account_id = $2)
@@ -2150,7 +2151,7 @@ pub async fn find_tool_setting_by_id(
     sqlx::query_as(
         "SELECT id, COALESCE(tool_proxy_id, 0) AS tool_proxy_id,
                 context_type, context_id, resource_link_id, custom
-         FROM public.lti_tool_settings
+         FROM lti_tool_settings
          WHERE tool_proxy_id = $1 AND id = $2
          LIMIT 1",
     )
@@ -2170,7 +2171,7 @@ pub async fn find_tool_setting_by_scope(
     sqlx::query_as(
         "SELECT id, COALESCE(tool_proxy_id, 0) AS tool_proxy_id,
                 context_type, context_id, resource_link_id, custom
-         FROM public.lti_tool_settings
+         FROM lti_tool_settings
          WHERE tool_proxy_id = $1
            AND context_type IS NOT DISTINCT FROM $2
            AND context_id IS NOT DISTINCT FROM $3
@@ -2212,7 +2213,7 @@ pub async fn tool_migration_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, 
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, migration_id FROM public.context_external_tools WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, migration_id FROM context_external_tools WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -2220,7 +2221,7 @@ pub async fn tool_migration_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, 
 
 /// `DeveloperKey.last.id`.
 pub async fn last_developer_key_id(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.developer_keys ORDER BY id DESC LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM developer_keys ORDER BY id DESC LIMIT 1")
         .fetch_optional(pool)
         .await
 }
@@ -2235,7 +2236,7 @@ pub async fn adhoc_overridden_due_at(
 ) -> Result<Result<Option<Option<NaiveDateTime>>, ()>, sqlx::Error> {
     let rows: Vec<(i64, Option<String>, Option<NaiveDateTime>, bool, bool)> = sqlx::query_as(
         "SELECT id, set_type, due_at, COALESCE(due_at_overridden, false), COALESCE(unassign_item, false)
-         FROM public.assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active'",
+         FROM assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active'",
     )
     .bind(assignment_id)
     .fetch_all(pool)
@@ -2244,8 +2245,8 @@ pub async fn adhoc_overridden_due_at(
         return Ok(Err(()));
     }
     let module_overrides: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.assignment_overrides ao
-           JOIN public.content_tags ct ON ct.context_module_id = ao.context_module_id
+        "SELECT EXISTS(SELECT 1 FROM assignment_overrides ao
+           JOIN content_tags ct ON ct.context_module_id = ao.context_module_id
           WHERE ct.content_type = 'Assignment' AND ct.content_id = $1 AND ct.workflow_state <> 'deleted'
             AND ao.workflow_state = 'active')",
     )
@@ -2256,7 +2257,7 @@ pub async fn adhoc_overridden_due_at(
         return Ok(Err(()));
     }
     let mine: Vec<i64> = sqlx::query_scalar(
-        "SELECT assignment_override_id FROM public.assignment_override_students
+        "SELECT assignment_override_id FROM assignment_override_students
          WHERE assignment_id = $1 AND user_id = $2 AND workflow_state = 'active'",
     )
     .bind(assignment_id)
@@ -2278,7 +2279,7 @@ pub async fn adhoc_overridden_due_at(
 /// `users.lti_id` and `users.lti_context_id`.
 pub async fn user_lti_ids(pool: &PgPool, user_id: i64) -> Result<(Option<String>, Option<String>), sqlx::Error> {
     let row: Option<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT lti_id, lti_context_id FROM public.users WHERE id = $1")
+        sqlx::query_as("SELECT lti_id, lti_context_id FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(pool)
             .await?;
@@ -2293,7 +2294,7 @@ pub async fn find_past_lti_user_id(
     context_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_lti_id FROM public.user_past_lti_ids
+        "SELECT user_lti_id FROM user_past_lti_ids
          WHERE user_id = $1 AND context_type = $2 AND context_id = $3 LIMIT 1",
     )
     .bind(user_id)
@@ -2428,7 +2429,7 @@ pub async fn tools_in_contexts_any_state(
     account_ids: &[i64],
 ) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+        "SELECT {TOOL_COLUMNS} FROM context_external_tools
          WHERE (context_type = 'Course' AND context_id = ANY($1))
             OR (context_type = 'Account' AND context_id = ANY($2))
          ORDER BY id"
@@ -2457,7 +2458,7 @@ pub async fn find_active_course_assignment(
 ) -> Result<Option<HomeworkAssignmentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, points_possible, submission_types, allowed_extensions
-         FROM public.assignments
+         FROM assignments
          WHERE id = $1 AND context_type = 'Course' AND context_id = $2
            AND type = 'Assignment' AND workflow_state <> 'deleted'",
     )
@@ -2470,7 +2471,7 @@ pub async fn find_active_course_assignment(
 /// `tool.progresses.where.not(workflow_state: "completed").first`: its `results` YAML.
 pub async fn tool_running_progress_results(pool: &PgPool, tool_id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT results FROM public.progresses WHERE context_type = 'ContextExternalTool' AND context_id = $1
+        "SELECT results FROM progresses WHERE context_type = 'ContextExternalTool' AND context_id = $1
            AND workflow_state <> 'completed' ORDER BY id ASC LIMIT 1",
     )
     .bind(tool_id)
@@ -2528,7 +2529,7 @@ pub async fn tool_model_row(pool: &PgPool, id: i64) -> Result<Option<ToolModelRo
            allow_membership_service_access, developer_key_id, root_account_id, is_rce_favorite, identity_hash,
            lti_version, unified_tool_id, unified_tool_id_needs_update, unified_tool_id_last_updated_at,
            lti_registration_id, asset_processor_eula_required, app_id
-         FROM public.context_external_tools WHERE id = $1",
+         FROM context_external_tools WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -2545,8 +2546,8 @@ pub async fn user_public_launch_facts(
 ) -> Result<(Option<String>, Option<String>, Option<String>), sqlx::Error> {
     let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT u.avatar_image_url, u.avatar_image_source,
-                (SELECT p.sis_user_id FROM public.pseudonyms p WHERE p.id = $2)
-         FROM public.users u WHERE u.id = $1",
+                (SELECT p.sis_user_id FROM pseudonyms p WHERE p.id = $2)
+         FROM users u WHERE u.id = $1",
     )
     .bind(user_id)
     .bind(pseudonym_id)
@@ -2557,7 +2558,7 @@ pub async fn user_public_launch_facts(
 
 /// `account.sis_source_id` for `$Canvas.account.sisSourceId`.
 pub async fn account_sis_source_id(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT sis_source_id FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT sis_source_id FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
         .await
@@ -2566,7 +2567,7 @@ pub async fn account_sis_source_id(pool: &PgPool, account_id: i64) -> Result<Opt
 
 /// `Lti::Registration#lock_deploying?`.
 pub async fn registration_locks_deploying(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query_scalar("SELECT lock_deploying FROM public.lti_registrations WHERE id = $1")
+    Ok(sqlx::query_scalar("SELECT lock_deploying FROM lti_registrations WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -2580,7 +2581,7 @@ pub async fn find_active_tool_secret_by_consumer_key(
     consumer_key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT shared_secret FROM public.context_external_tools
+        "SELECT shared_secret FROM context_external_tools
          WHERE workflow_state <> 'deleted' AND root_account_id = $1 AND consumer_key = $2
          LIMIT 1",
     )
@@ -2593,7 +2594,7 @@ pub async fn find_active_tool_secret_by_consumer_key(
 /// `Account#uuid` for `SiteAdminClientCredentialsProvider`.
 pub async fn account_uuid(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
     Ok(sqlx::query_scalar::<_, Option<String>>(
-        "SELECT uuid FROM public.accounts WHERE id = $1",
+        "SELECT uuid FROM accounts WHERE id = $1",
     )
     .bind(account_id)
     .fetch_optional(pool)
@@ -2604,7 +2605,7 @@ pub async fn account_uuid(pool: &PgPool, account_id: i64) -> Result<Option<Strin
 /// `DeveloperKey#internal_service` for `Lti::Concerns::ParentFrame`.
 pub async fn developer_key_is_internal_service(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT internal_service FROM public.developer_keys WHERE id = $1",
+        "SELECT internal_service FROM developer_keys WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -2618,8 +2619,8 @@ pub async fn tool_proxy_guid_by_message_handler(
     handler_id: i64,
 ) -> Result<Option<Option<String>>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<String>>(
-        "SELECT tp.guid FROM public.lti_message_handlers mh
-         LEFT JOIN public.lti_tool_proxies tp ON tp.id = mh.tool_proxy_id
+        "SELECT tp.guid FROM lti_message_handlers mh
+         LEFT JOIN lti_tool_proxies tp ON tp.id = mh.tool_proxy_id
          WHERE mh.id = $1",
     )
     .bind(handler_id)
@@ -2629,7 +2630,7 @@ pub async fn tool_proxy_guid_by_message_handler(
 
 /// `Lti::ToolProxy.find(id).guid`.
 pub async fn tool_proxy_guid_by_id(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT guid FROM public.lti_tool_proxies WHERE id = $1")
+    sqlx::query_scalar("SELECT guid FROM lti_tool_proxies WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -2683,7 +2684,7 @@ pub async fn quizzes_next_has_allowed_enrollment(
     if allow_completed {
         sqlx::query_scalar(
             "SELECT EXISTS(
-                SELECT 1 FROM public.enrollments e
+                SELECT 1 FROM enrollments e
                 WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
                   AND (
                     e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
@@ -2701,8 +2702,8 @@ pub async fn quizzes_next_has_allowed_enrollment(
     } else {
         sqlx::query_scalar(
             "SELECT EXISTS(
-                SELECT 1 FROM public.enrollments e
-                LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                SELECT 1 FROM enrollments e
+                LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
                 WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
                   AND (
                     e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
@@ -2729,8 +2730,8 @@ pub async fn has_account_admin_role(
     sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1
-            FROM public.account_users au
-            INNER JOIN public.accounts a ON a.id = au.account_id
+            FROM account_users au
+            INNER JOIN accounts a ON a.id = au.account_id
             WHERE au.user_id = $1 AND au.workflow_state = 'active'
               AND (
                 a.id = $2 OR a.root_account_id = $2
@@ -2791,7 +2792,7 @@ pub async fn upgrade_candidates(
 
 /// `migrate_to_1_3_if_needed!` reads `external_tool?` off the assignment.
 pub async fn assignment_submission_types(pool: &PgPool, assignment: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT submission_types FROM public.assignments WHERE id = $1")
+    sqlx::query_scalar("SELECT submission_types FROM assignments WHERE id = $1")
         .bind(assignment)
         .fetch_optional(pool)
         .await
@@ -2812,9 +2813,9 @@ pub struct ModuleTagMigration {
 pub async fn module_tag_migration(pool: &PgPool, tag: i64) -> Result<Option<ModuleTagMigration>, sqlx::Error> {
     sqlx::query_as(
         "SELECT t.url, t.content_type, t.context_module_id, t.migration_id,
-                (SELECT l.lti_1_1_id FROM public.lti_resource_links l
+                (SELECT l.lti_1_1_id FROM lti_resource_links l
                   WHERE t.associated_asset_type = 'Lti::ResourceLink' AND l.id = t.associated_asset_id) AS link_lti_1_1_id
-         FROM public.content_tags t WHERE t.id = $1",
+         FROM content_tags t WHERE t.id = $1",
     )
     .bind(tag)
     .fetch_optional(pool)
@@ -2895,12 +2896,12 @@ pub async fn destroy_tool_dependents(
 
 /// `Account.find_by(uuid:)`, any account.
 pub async fn account_id_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.accounts WHERE uuid = $1 LIMIT 1").bind(uuid).fetch_optional(pool).await
+    sqlx::query_scalar("SELECT id FROM accounts WHERE uuid = $1 LIMIT 1").bind(uuid).fetch_optional(pool).await
 }
 
 /// The course of `Assignment.find(id)`.
 pub async fn assignment_course_id(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT context_id FROM public.assignments WHERE id = $1 AND context_type = 'Course'")
+    sqlx::query_scalar("SELECT context_id FROM assignments WHERE id = $1 AND context_type = 'Course'")
         .bind(id)
         .fetch_optional(pool)
         .await

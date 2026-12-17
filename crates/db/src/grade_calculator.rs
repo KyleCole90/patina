@@ -1234,6 +1234,9 @@ fn compute_and_save_branch<'a>(
                     .await?;
             }
             // Soft-delete any stale grading period scores
+            let mut scope = crate::shards::WriteScope::for_parent(pool, shared.course.id).await?;
+            let local_users = scope.stored_slice(batch.user_ids)?;
+            let local_course = scope.stored(shared.course.id)?;
             if shared.periods.is_empty() {
                 sqlx::query(
                     "UPDATE scores SET workflow_state = 'deleted'
@@ -1244,12 +1247,13 @@ fn compute_and_save_branch<'a>(
                          WHERE user_id = ANY($1) AND course_id = $2
                        )",
                 )
-                .bind(batch.user_ids)
-                .bind(shared.course.id)
-                .execute(pool)
+                .bind(&local_users)
+                .bind(local_course)
+                .execute(&mut *scope.tx)
                 .await?;
             } else {
                 let gp_ids: Vec<i64> = shared.periods.iter().map(|p| p.id).collect();
+                let local_gps = scope.stored_slice(&gp_ids)?;
                 sqlx::query(
                     "UPDATE scores SET workflow_state = 'deleted'
                      WHERE workflow_state = 'active'
@@ -1260,12 +1264,13 @@ fn compute_and_save_branch<'a>(
                          WHERE user_id = ANY($1) AND course_id = $2
                        )",
                 )
-                .bind(batch.user_ids)
-                .bind(shared.course.id)
-                .bind(&gp_ids)
-                .execute(pool)
+                .bind(&local_users)
+                .bind(local_course)
+                .bind(&local_gps)
+                .execute(&mut *scope.tx)
                 .await?;
             }
+            scope.tx.commit().await?;
         }
 
         // Index enrollments & submissions by user_id
@@ -1361,12 +1366,22 @@ fn compute_and_save_branch<'a>(
 
         if !current_updates.is_empty() || !final_updates.is_empty() {
             let mut owned = None;
-            let tx = match conn.as_deref_mut() {
-                Some(c) => c,
-                None => &mut **owned.insert(pool.begin().await?),
+            let (tx, login_shard, active_shard) = match conn.as_deref_mut() {
+                Some(c) => {
+                    let active = canvas_core::id::GlobalId(shared.course.id).shard();
+                    let login = if active == 0 { 0 } else { crate::shards::default_shard_id(pool).await? };
+                    (c, login, active)
+                }
+                None => {
+                    let scope = owned.insert(crate::shards::WriteScope::for_parent(pool, shared.course.id).await?);
+                    let (login, active) = (scope.login_shard(), scope.active_shard());
+                    (&mut *scope.tx, login, active)
+                }
             };
             save_scores_in_tx(
                 tx,
+                login_shard,
+                active_shard,
                 shared,
                 &enrollments_by_user,
                 grading_period.map(|g| g.id),
@@ -1377,8 +1392,8 @@ fn compute_and_save_branch<'a>(
                 &final_groups,
             )
             .await?;
-            if let Some(tx) = owned {
-                tx.commit().await?;
+            if let Some(scope) = owned {
+                scope.tx.commit().await?;
             }
         }
 
@@ -1680,6 +1695,8 @@ fn dropped_json(curr: Option<&[i64]>, fin: Option<&[i64]>) -> String {
 #[allow(clippy::too_many_arguments)]
 async fn save_scores_in_tx(
     tx: &mut sqlx::PgConnection,
+    login_shard: i64,
+    active_shard: i64,
     shared: &SharedData,
     enrollments_by_user: &HashMap<i64, Vec<&EnrollmentCalcRow>>,
     grading_period_id: Option<i64>,
@@ -1689,6 +1706,13 @@ async fn save_scores_in_tx(
     current_groups: &HashMap<i64, Vec<GroupSum>>,
     final_groups: &HashMap<i64, Vec<GroupSum>>,
 ) -> Result<(), sqlx::Error> {
+    let loc = |id: i64| crate::shards::relative_to(id, login_shard, active_shard);
+    let loc_opt = |id: Option<i64>| id.map(loc).transpose();
+    let loc_slice = |xs: Option<&[i64]>| -> Result<Option<Vec<i64>>, sqlx::Error> {
+        xs.map(|s| s.iter().map(|&v| loc(v)).collect()).transpose()
+    };
+    let local_gp_id = loc_opt(grading_period_id)?;
+    let local_root_account_id = loc(shared.course.root_account_id)?;
     let prefix = if ignore_muted { "" } else { "unposted_" };
     let cs_col = format!("{prefix}current_score");
     let fs_col = format!("{prefix}final_score");
@@ -1707,14 +1731,15 @@ async fn save_scores_in_tx(
         let fin = &final_updates[uid];
         if let Some(enrolls) = enrollments_by_user.get(uid) {
             for e in enrolls {
-                enrollment_ids.push(e.id);
+                let le_id = loc(e.id)?;
+                enrollment_ids.push(le_id);
                 if !first {
                     rows_json.push(',');
                 }
                 first = false;
                 rows_json.push_str(&format!(
                     "[{},{},{},{},{}]",
-                    e.id,
+                    le_id,
                     opt_f64_json(curr.grade),
                     opt_f64_json(fin.grade),
                     opt_f64_json(curr.total),
@@ -1729,12 +1754,12 @@ async fn save_scores_in_tx(
         return Ok(());
     }
 
-    let conflict_target = if grading_period_id.is_some() {
+    let conflict_target = if local_gp_id.is_some() {
         "(enrollment_id, grading_period_id) WHERE grading_period_id IS NOT NULL"
     } else {
         "(enrollment_id) WHERE course_score"
     };
-    let is_course_score = grading_period_id.is_none();
+    let is_course_score = local_gp_id.is_none();
 
     let sql = format!(
         "INSERT INTO scores (
@@ -1778,9 +1803,9 @@ async fn save_scores_in_tx(
             OR scores.workflow_state IS DISTINCT FROM COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')"
     );
     sqlx::query(&sql)
-        .bind(grading_period_id)
+        .bind(local_gp_id)
         .bind(is_course_score)
-        .bind(shared.course.root_account_id)
+        .bind(local_root_account_id)
         .bind(shared.now)
         .bind(&rows_json)
         .execute(&mut *tx)
@@ -1792,15 +1817,17 @@ async fn save_scores_in_tx(
         for uid in &uids {
             let curr = &current_updates[uid];
             let fin = &final_updates[uid];
-            let details = dropped_json(curr.dropped.as_deref(), fin.dropped.as_deref());
+            let c_drop = loc_slice(curr.dropped.as_deref())?;
+            let f_drop = loc_slice(fin.dropped.as_deref())?;
+            let details = dropped_json(c_drop.as_deref(), f_drop.as_deref());
             if let Some(enrolls) = enrollments_by_user.get(uid) {
                 for e in enrolls {
-                    meta_entries.push((e.id, details.clone()));
+                    meta_entries.push((loc(e.id)?, details.clone()));
                 }
             }
         }
         for (eid, details) in meta_entries {
-            let meta_sql = if grading_period_id.is_some() {
+            let meta_sql = if local_gp_id.is_some() {
                 "INSERT INTO score_metadata (score_id, calculation_details, created_at, updated_at)
                  SELECT s.id, CAST($3 AS json), $4, $4
                  FROM scores s
@@ -1823,7 +1850,7 @@ async fn save_scores_in_tx(
             };
             sqlx::query(meta_sql)
                 .bind(eid)
-                .bind(grading_period_id)
+                .bind(local_gp_id)
                 .bind(&details)
                 .bind(shared.now)
                 .execute(&mut *tx)
@@ -1832,7 +1859,7 @@ async fn save_scores_in_tx(
     }
 
     // 3. Assignment group scores + metadata (only when grading_period_id is None)
-    if grading_period_id.is_none() && !shared.groups.is_empty() {
+    if local_gp_id.is_none() && !shared.groups.is_empty() {
         let mut ag_rows_json = String::from("[");
         let mut ag_first = true;
         let mut ag_meta: Vec<(i64, i64, String)> = Vec::new();
@@ -1850,22 +1877,26 @@ async fn save_scores_in_tx(
                 for g in &shared.groups {
                     let Some(c) = cg_map.get(&g.id) else { continue };
                     let Some(f) = fg_map.get(&g.id) else { continue };
+                    let lg_id = loc(g.id)?;
+                    let c_drop = loc_slice(Some(&c.dropped))?;
+                    let f_drop = loc_slice(Some(&f.dropped))?;
                     for e in enrolls {
+                        let le_id = loc(e.id)?;
                         if !ag_first {
                             ag_rows_json.push(',');
                         }
                         ag_first = false;
                         ag_rows_json.push_str(&format!(
                             "[{},{},{},{},{},{}]",
-                            e.id,
-                            g.id,
+                            le_id,
+                            lg_id,
                             opt_f64_json(c.grade),
                             opt_f64_json(f.grade),
                             opt_f64_json(Some(c.score)),
                             opt_f64_json(Some(f.score)),
                         ));
                         if ignore_muted {
-                            ag_meta.push((e.id, g.id, dropped_json(Some(&c.dropped), Some(&f.dropped))));
+                            ag_meta.push((le_id, lg_id, dropped_json(c_drop.as_deref(), f_drop.as_deref())));
                         }
                     }
                 }
@@ -1915,7 +1946,7 @@ async fn save_scores_in_tx(
                     OR scores.workflow_state IS DISTINCT FROM COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')"
             );
             sqlx::query(&ag_sql)
-                .bind(shared.course.root_account_id)
+                .bind(local_root_account_id)
                 .bind(shared.now)
                 .bind(&ag_rows_json)
                 .execute(&mut *tx)
@@ -1956,8 +1987,8 @@ pub async fn what_if_submission_lookup(
 ) -> Result<Option<(i64, i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.id, a.context_id, a.workflow_state
-         FROM public.submissions s
-         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         FROM submissions s
+         INNER JOIN assignments a ON a.id = s.assignment_id
          WHERE s.id = $1 AND s.user_id = $2 AND s.workflow_state <> 'deleted'",
     )
     .bind(submission_id)
@@ -1970,7 +2001,7 @@ pub async fn course_root_account_id(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
+    sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await

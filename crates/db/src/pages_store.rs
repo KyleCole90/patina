@@ -157,7 +157,7 @@ pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sq
         "SELECT id, account_id, root_account_id, name, workflow_state, wiki_id, default_view,
                 default_wiki_editing_roles, allow_student_wiki_edits,
                 horizon_course, homeroom_course, locale, time_zone, settings, tab_configuration, uuid
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -167,7 +167,7 @@ pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sq
 /// `wiki_pages.active.exists?` (`Context#active_record_types`' `pages`).
 pub async fn course_has_active_pages(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.wiki_pages
+        "SELECT EXISTS (SELECT 1 FROM wiki_pages
                         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active')",
     )
     .bind(course_id)
@@ -179,7 +179,7 @@ pub async fn find_group(pool: &PgPool, id: i64) -> Result<Option<GroupRow>, sqlx
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, context_type, context_id, name, workflow_state,
                 wiki_id, non_collaborative, group_category_id
-         FROM public.groups WHERE id = $1",
+         FROM groups WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -189,7 +189,7 @@ pub async fn find_group(pool: &PgPool, id: i64) -> Result<Option<GroupRow>, sqlx
 pub async fn find_wiki(pool: &PgPool, id: i64) -> Result<Option<WikiRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, title, front_page_url, has_no_front_page, root_account_id, created_at, updated_at
-         FROM public.wikis WHERE id = $1",
+         FROM wikis WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -303,12 +303,12 @@ pub async fn find_page_by_id(
 ) -> Result<Option<WikiPageRow>, sqlx::Error> {
     let sql = if include_deleted {
         format!(
-            "SELECT {WIKI_PAGE_COLS} FROM public.wiki_pages WHERE wiki_id = $1 AND id = $2
+            "SELECT {WIKI_PAGE_COLS} FROM wiki_pages WHERE wiki_id = $1 AND id = $2
              ORDER BY CASE WHEN workflow_state <> 'deleted' THEN 0 ELSE 1 END LIMIT 1"
         )
     } else {
         format!(
-            "SELECT {WIKI_PAGE_COLS} FROM public.wiki_pages
+            "SELECT {WIKI_PAGE_COLS} FROM wiki_pages
              WHERE wiki_id = $1 AND id = $2 AND workflow_state <> 'deleted' LIMIT 1"
         )
     };
@@ -326,7 +326,7 @@ pub async fn find_page_by_explicit_id(
     page_id: i64,
 ) -> Result<Option<WikiPageRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {WIKI_PAGE_COLS} FROM public.wiki_pages WHERE wiki_id = $1 AND id = $2 LIMIT 1"
+        "SELECT {WIKI_PAGE_COLS} FROM wiki_pages WHERE wiki_id = $1 AND id = $2 LIMIT 1"
     );
     sqlx::query_as(&sql)
         .bind(wiki_id)
@@ -343,13 +343,13 @@ pub async fn find_page_by_urls(
 ) -> Result<Option<WikiPageRow>, sqlx::Error> {
     let sql = if include_deleted {
         format!(
-            "SELECT {WIKI_PAGE_COLS} FROM public.wiki_pages
+            "SELECT {WIKI_PAGE_COLS} FROM wiki_pages
              WHERE wiki_id = $1 AND url = ANY($2)
              ORDER BY CASE WHEN workflow_state <> 'deleted' THEN 0 ELSE 1 END, id ASC LIMIT 1"
         )
     } else {
         format!(
-            "SELECT {WIKI_PAGE_COLS} FROM public.wiki_pages
+            "SELECT {WIKI_PAGE_COLS} FROM wiki_pages
              WHERE wiki_id = $1 AND workflow_state <> 'deleted' AND url = ANY($2)
              ORDER BY id ASC LIMIT 1"
         )
@@ -370,8 +370,8 @@ pub async fn find_page_by_lookup_slug(
 ) -> Result<Option<WikiPageRow>, sqlx::Error> {
     let page_id: Option<i64> = sqlx::query_scalar(
         "SELECT l.wiki_page_id
-         FROM public.wiki_page_lookups l
-         JOIN public.wiki_pages p ON p.id = l.wiki_page_id
+         FROM wiki_page_lookups l
+         JOIN wiki_pages p ON p.id = l.wiki_page_id
          WHERE p.wiki_id = $1 AND l.slug = $2
          LIMIT 1",
     )
@@ -393,7 +393,7 @@ pub async fn lookup_slugs(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, slug FROM public.wiki_page_lookups WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, slug FROM wiki_page_lookups WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -444,7 +444,7 @@ fn push_list_where(q: &mut QueryBuilder<'_, Postgres>, lq: &ListQuery<'_>) {
 }
 
 pub async fn count_pages(pool: &PgPool, lq: &ListQuery<'_>) -> Result<i64, sqlx::Error> {
-    let mut q = QueryBuilder::new("SELECT COUNT(*) FROM public.wiki_pages");
+    let mut q = QueryBuilder::new("SELECT COUNT(*) FROM wiki_pages");
     push_list_where(&mut q, lq);
     q.build_query_scalar().fetch_one(pool).await
 }
@@ -455,7 +455,7 @@ pub async fn list_pages(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<WikiPageRow>, sqlx::Error> {
-    let mut q = QueryBuilder::new(format!("SELECT {WIKI_PAGE_COLS} FROM public.wiki_pages"));
+    let mut q = QueryBuilder::new(format!("SELECT {WIKI_PAGE_COLS} FROM wiki_pages"));
     push_list_where(&mut q, lq);
     let dir = if lq.desc { "DESC" } else { "ASC" };
     match lq.sort {
@@ -496,7 +496,7 @@ pub async fn check_title_conflict(
     match exclude_id {
         Some(eid) => {
             sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.wiki_pages
+                "SELECT EXISTS(SELECT 1 FROM wiki_pages
                  WHERE wiki_id = $1 AND workflow_state <> 'deleted' AND title = $2 AND id <> $3)",
             )
             .bind(wiki_id)
@@ -507,7 +507,7 @@ pub async fn check_title_conflict(
         }
         None => {
             sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.wiki_pages
+                "SELECT EXISTS(SELECT 1 FROM wiki_pages
                  WHERE wiki_id = $1 AND workflow_state <> 'deleted' AND title = $2)",
             )
             .bind(wiki_id)
@@ -528,7 +528,7 @@ pub async fn find_block_editors(
     sqlx::query_as(
         "SELECT id, root_account_id, context_type, context_id, time, blocks::text AS blocks,
                 editor_version, created_at, updated_at
-         FROM public.block_editors
+         FROM block_editors
          WHERE context_type = 'WikiPage' AND context_id = ANY($1)",
     )
     .bind(page_ids)
@@ -545,7 +545,7 @@ pub async fn pages_with_module_tags(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT content_id FROM public.content_tags
+        "SELECT DISTINCT content_id FROM content_tags
          WHERE content_type = 'WikiPage' AND content_id = ANY($1)
            AND tag_type = 'context_module' AND workflow_state <> 'deleted'",
     )
@@ -562,8 +562,8 @@ pub async fn page_in_progression_locked_module(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.content_tags ct
-           JOIN public.context_modules cm ON cm.id = ct.context_module_id
+           SELECT 1 FROM content_tags ct
+           JOIN context_modules cm ON cm.id = ct.context_module_id
            WHERE ct.content_type = 'WikiPage' AND ct.content_id = $1
              AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
              AND cm.workflow_state <> 'deleted'
@@ -585,13 +585,13 @@ pub async fn course_has_differentiated_pages(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.wiki_pages wp
+           SELECT 1 FROM wiki_pages wp
            WHERE wp.wiki_id = $1 AND wp.workflow_state <> 'deleted'
              AND (
                wp.only_visible_to_overrides = true
                OR wp.assignment_id IS NOT NULL
                OR EXISTS (
-                 SELECT 1 FROM public.assignment_overrides ao
+                 SELECT 1 FROM assignment_overrides ao
                  WHERE ao.wiki_page_id = wp.id AND ao.workflow_state = 'active'
                )
              )
@@ -605,7 +605,7 @@ pub async fn course_has_differentiated_pages(
 pub async fn page_has_active_overrides(pool: &PgPool, page_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.assignment_overrides
+           SELECT 1 FROM assignment_overrides
            WHERE wiki_page_id = $1 AND workflow_state = 'active'
          )",
     )
@@ -622,7 +622,7 @@ pub async fn user_has_been_observer(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.enrollments
+           SELECT 1 FROM enrollments
            WHERE course_id = $1 AND user_id = $2
              AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted'
          )",
@@ -640,7 +640,7 @@ pub async fn observed_student_ids(
     user_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT associated_user_id FROM public.enrollments
+        "SELECT DISTINCT associated_user_id FROM enrollments
          WHERE course_id = $1 AND user_id = $2
            AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted'
            AND associated_user_id IS NOT NULL",
@@ -663,10 +663,10 @@ pub async fn wiki_page_visible_to_everyone(
             "SELECT
                COALESCE(a.only_visible_to_overrides, false),
                EXISTS(
-                 SELECT 1 FROM public.assignment_overrides ao
+                 SELECT 1 FROM assignment_overrides ao
                  WHERE ao.assignment_id = a.id AND ao.set_type = 'Course' AND ao.workflow_state = 'active'
                )
-             FROM public.assignments a WHERE a.id = $1",
+             FROM assignments a WHERE a.id = $1",
         )
         .bind(aid)
         .fetch_optional(pool)
@@ -683,8 +683,8 @@ pub async fn wiki_page_visible_to_everyone(
         let mod_ok: bool = sqlx::query_scalar(
             "WITH mods AS (
                SELECT DISTINCT m.id
-               FROM public.content_tags t
-               JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+               FROM content_tags t
+               JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
                WHERE t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
                  AND ((t.content_type = 'WikiPage' AND t.content_id = $1)
                    OR (t.content_type = 'Assignment' AND t.content_id = $2))
@@ -693,7 +693,7 @@ pub async fn wiki_page_visible_to_everyone(
                  OR EXISTS (
                    SELECT 1 FROM mods m
                    WHERE NOT EXISTS (
-                     SELECT 1 FROM public.assignment_overrides ao
+                     SELECT 1 FROM assignment_overrides ao
                      WHERE ao.context_module_id = m.id AND ao.workflow_state = 'active'
                    )
                  )",
@@ -707,7 +707,7 @@ pub async fn wiki_page_visible_to_everyone(
 
     let has_course_ov: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.assignment_overrides
+           SELECT 1 FROM assignment_overrides
            WHERE wiki_page_id = $1 AND set_type = 'Course' AND workflow_state = 'active'
          )",
     )
@@ -723,8 +723,8 @@ pub async fn wiki_page_visible_to_everyone(
     sqlx::query_scalar(
         "WITH mods AS (
            SELECT DISTINCT m.id
-           FROM public.content_tags t
-           JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           FROM content_tags t
+           JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
            WHERE t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
              AND t.content_type = 'WikiPage' AND t.content_id = $1
          )
@@ -732,7 +732,7 @@ pub async fn wiki_page_visible_to_everyone(
              OR EXISTS (
                SELECT 1 FROM mods m
                WHERE NOT EXISTS (
-                 SELECT 1 FROM public.assignment_overrides ao
+                 SELECT 1 FROM assignment_overrides ao
                  WHERE ao.context_module_id = m.id AND ao.workflow_state = 'active'
                )
              )",
@@ -757,7 +757,7 @@ pub async fn visible_wiki_page_ids_for_students(
     let mut ids: Vec<i64> = sqlx::query_scalar(
         "WITH user_enr AS (
            SELECT e.user_id, e.course_id, e.course_section_id
-           FROM public.enrollments e
+           FROM enrollments e
            WHERE e.course_id = $2 AND e.user_id = ANY($1)
              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
              AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
@@ -765,14 +765,14 @@ pub async fn visible_wiki_page_ids_for_students(
          vis_pairs AS (
            -- 1. Everyone
            SELECT DISTINCT o.id AS wiki_page_id, e.user_id
-           FROM public.wiki_pages o
+           FROM wiki_pages o
            JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
-           LEFT JOIN public.content_tags t
+           LEFT JOIN content_tags t
              ON t.content_id = o.id AND t.content_type = 'WikiPage'
              AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
-           LEFT JOIN public.context_modules m
+           LEFT JOIN context_modules m
              ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
-           LEFT JOIN public.assignment_overrides ao
+           LEFT JOIN assignment_overrides ao
              ON m.id = ao.context_module_id AND ao.workflow_state = 'active'
            WHERE o.assignment_id IS NULL
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
@@ -783,14 +783,14 @@ pub async fn visible_wiki_page_ids_for_students(
 
            -- 2. Section overrides (page or module)
            SELECT DISTINCT o.id AS wiki_page_id, e.user_id
-           FROM public.wiki_pages o
+           FROM wiki_pages o
            JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
-           LEFT JOIN public.content_tags t
+           LEFT JOIN content_tags t
              ON t.content_id = o.id AND t.content_type = 'WikiPage'
              AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
-           LEFT JOIN public.context_modules m
+           LEFT JOIN context_modules m
              ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
-           JOIN public.assignment_overrides ao
+           JOIN assignment_overrides ao
              ON e.course_section_id = ao.set_id
              AND ao.set_type = 'CourseSection'
              AND (ao.wiki_page_id = o.id OR m.id = ao.context_module_id)
@@ -804,9 +804,9 @@ pub async fn visible_wiki_page_ids_for_students(
 
            -- 3. Remove students with unassigned section overrides
            SELECT DISTINCT o.id AS wiki_page_id, e.user_id
-           FROM public.wiki_pages o
+           FROM wiki_pages o
            JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
-           JOIN public.assignment_overrides ao
+           JOIN assignment_overrides ao
              ON e.course_section_id = ao.set_id
              AND ao.set_type = 'CourseSection'
              AND ao.wiki_page_id = o.id
@@ -819,18 +819,18 @@ pub async fn visible_wiki_page_ids_for_students(
 
            -- 4. Adhoc student overrides (page or module)
            SELECT DISTINCT o.id AS wiki_page_id, e.user_id
-           FROM public.wiki_pages o
+           FROM wiki_pages o
            JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
-           LEFT JOIN public.content_tags t
+           LEFT JOIN content_tags t
              ON t.content_id = o.id AND t.content_type = 'WikiPage'
              AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
-           LEFT JOIN public.context_modules m
+           LEFT JOIN context_modules m
              ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
-           JOIN public.assignment_overrides ao
+           JOIN assignment_overrides ao
              ON (ao.wiki_page_id = o.id OR m.id = ao.context_module_id)
              AND ao.set_type = 'ADHOC'
              AND ao.workflow_state = 'active'
-           JOIN public.assignment_override_students aos
+           JOIN assignment_override_students aos
              ON ao.id = aos.assignment_override_id
              AND aos.user_id = e.user_id
              AND aos.workflow_state <> 'deleted'
@@ -843,13 +843,13 @@ pub async fn visible_wiki_page_ids_for_students(
 
            -- 5. Remove students with unassigned adhoc overrides
            SELECT DISTINCT o.id AS wiki_page_id, e.user_id
-           FROM public.wiki_pages o
+           FROM wiki_pages o
            JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
-           JOIN public.assignment_overrides ao
+           JOIN assignment_overrides ao
              ON o.id = ao.wiki_page_id
              AND ao.set_type = 'ADHOC'
              AND ao.workflow_state = 'active'
-           JOIN public.assignment_override_students aos
+           JOIN assignment_override_students aos
              ON ao.id = aos.assignment_override_id
              AND aos.user_id = e.user_id
              AND aos.workflow_state <> 'deleted'
@@ -861,19 +861,19 @@ pub async fn visible_wiki_page_ids_for_students(
 
            -- 6. Non-collaborative groups
            SELECT DISTINCT o.id AS wiki_page_id, e.user_id
-           FROM public.wiki_pages o
+           FROM wiki_pages o
            JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
-           LEFT JOIN public.content_tags t
+           LEFT JOIN content_tags t
              ON t.content_id = o.id AND t.content_type = 'WikiPage'
              AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
-           LEFT JOIN public.context_modules m
+           LEFT JOIN context_modules m
              ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
-           JOIN public.assignment_overrides ao
+           JOIN assignment_overrides ao
              ON (ao.wiki_page_id = o.id OR m.id = ao.context_module_id)
              AND ao.set_type = 'Group'
              AND ao.workflow_state = 'active'
-           JOIN public.groups g ON g.id = ao.set_id AND g.non_collaborative = TRUE
-           JOIN public.group_memberships gm
+           JOIN groups g ON g.id = ao.set_id AND g.non_collaborative = TRUE
+           JOIN group_memberships gm
              ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
            WHERE o.assignment_id IS NULL
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
@@ -884,9 +884,9 @@ pub async fn visible_wiki_page_ids_for_students(
 
            -- 7. Course overrides
            SELECT DISTINCT o.id AS wiki_page_id, e.user_id
-           FROM public.wiki_pages o
+           FROM wiki_pages o
            JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
-           JOIN public.assignment_overrides ao
+           JOIN assignment_overrides ao
              ON e.course_id = ao.set_id
              AND ao.set_type = 'Course'
              AND o.id = ao.wiki_page_id
@@ -904,7 +904,7 @@ pub async fn visible_wiki_page_ids_for_students(
     // Also include pages linked to an assignment whose assignment is visible to the student(s).
     let has_asg_pages: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.wiki_pages
+           SELECT 1 FROM wiki_pages
            WHERE context_type = 'Course' AND context_id = $1
              AND assignment_id IS NOT NULL AND workflow_state <> 'deleted'
          )",
@@ -920,7 +920,7 @@ pub async fn visible_wiki_page_ids_for_students(
         if !vis_asgs.is_empty() {
             let asg_vec: Vec<i64> = vis_asgs.into_iter().collect();
             let linked_page_ids: Vec<i64> = sqlx::query_scalar(
-                "SELECT id FROM public.wiki_pages
+                "SELECT id FROM wiki_pages
                  WHERE context_type = 'Course' AND context_id = $1
                    AND assignment_id = ANY($2)
                    AND workflow_state NOT IN ('deleted', 'unpublished')",
@@ -959,10 +959,10 @@ pub async fn is_wiki_page_visible_to_students(
 pub async fn course_has_master_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.master_courses_master_templates
+           SELECT 1 FROM master_courses_master_templates
            WHERE course_id = $1 AND workflow_state <> 'deleted'
          ) OR EXISTS(
-           SELECT 1 FROM public.master_courses_child_subscriptions
+           SELECT 1 FROM master_courses_child_subscriptions
            WHERE child_course_id = $1 AND workflow_state <> 'deleted'
          )",
     )
@@ -982,7 +982,7 @@ pub async fn existing_title_match(
     match exclude_id {
         Some(eid) => {
             sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.wiki_pages
+                "SELECT EXISTS(SELECT 1 FROM wiki_pages
                  WHERE context_type = $1 AND context_id = $2
                    AND workflow_state <> 'deleted' AND title = $3 AND id <> $4)",
             )
@@ -995,7 +995,7 @@ pub async fn existing_title_match(
         }
         None => {
             sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.wiki_pages
+                "SELECT EXISTS(SELECT 1 FROM wiki_pages
                  WHERE context_type = $1 AND context_id = $2
                    AND workflow_state <> 'deleted' AND title = $3)",
             )
@@ -1015,7 +1015,7 @@ pub async fn find_front_page_baddies(
     context_id: i64,
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, url FROM public.wiki_pages
+        "SELECT id, url FROM wiki_pages
          WHERE context_type = $1 AND context_id = $2
            AND workflow_state <> 'deleted' AND title = 'Front Page'
            AND COALESCE(url, '') <> 'front-page'
@@ -1061,7 +1061,7 @@ pub async fn existing_urls_with_prefix(
     let mut urls: Vec<String> = match exclude_id {
         Some(eid) => {
             sqlx::query_scalar(
-                "SELECT url FROM public.wiki_pages
+                "SELECT url FROM wiki_pages
                  WHERE context_type = $1 AND context_id = $2
                    AND workflow_state <> 'deleted'
                    AND url ILIKE $3 AND id <> $4",
@@ -1075,7 +1075,7 @@ pub async fn existing_urls_with_prefix(
         }
         None => {
             sqlx::query_scalar(
-                "SELECT url FROM public.wiki_pages
+                "SELECT url FROM wiki_pages
                  WHERE context_type = $1 AND context_id = $2
                    AND workflow_state <> 'deleted'
                    AND url ILIKE $3",
@@ -1090,7 +1090,7 @@ pub async fn existing_urls_with_prefix(
     let lookup_urls: Vec<String> = match exclude_id {
         Some(eid) => {
             sqlx::query_scalar(
-                "SELECT slug FROM public.wiki_page_lookups
+                "SELECT slug FROM wiki_page_lookups
                  WHERE context_type = $1 AND context_id = $2
                    AND slug ILIKE $3 AND wiki_page_id <> $4",
             )
@@ -1103,7 +1103,7 @@ pub async fn existing_urls_with_prefix(
         }
         None => {
             sqlx::query_scalar(
-                "SELECT slug FROM public.wiki_page_lookups
+                "SELECT slug FROM wiki_page_lookups
                  WHERE context_type = $1 AND context_id = $2
                    AND slug ILIKE $3",
             )
@@ -1126,7 +1126,7 @@ pub async fn titles_starting_with(
 ) -> Result<Vec<String>, sqlx::Error> {
     let pattern = format!("{prefix}%");
     sqlx::query_scalar(
-        "SELECT title FROM public.wiki_pages
+        "SELECT title FROM wiki_pages
          WHERE wiki_id = $1 AND workflow_state <> 'deleted' AND title ILIKE $2 AND title IS NOT NULL",
     )
     .bind(wiki_id)
@@ -1160,7 +1160,7 @@ pub async fn wiki_page_estimated_duration(
 ) -> Result<Option<(i64, Option<i64>, NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, TRUNC(EXTRACT(EPOCH FROM duration))::bigint, created_at, updated_at \
-         FROM public.estimated_durations WHERE wiki_page_id = $1",
+         FROM estimated_durations WHERE wiki_page_id = $1",
     )
     .bind(wiki_page_id)
     .fetch_optional(pool)
@@ -1180,7 +1180,7 @@ pub async fn set_wiki_page_assignment(conn: &mut PgConnection, page_id: i64, ass
 
 /// A page's `estimated_durations` row id, in the page save's transaction.
 pub async fn wiki_page_estimated_duration_id(conn: &mut PgConnection, wiki_page_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.estimated_durations WHERE wiki_page_id = $1")
+    sqlx::query_scalar("SELECT id FROM estimated_durations WHERE wiki_page_id = $1")
         .bind(wiki_page_id)
         .fetch_optional(conn)
         .await
@@ -1516,7 +1516,7 @@ pub async fn upsert_block_editor(
 
 pub async fn count_versions(pool: &PgPool, page_id: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.versions
+        "SELECT COUNT(*) FROM versions
          WHERE versionable_type = 'WikiPage' AND versionable_id = $1",
     )
     .bind(page_id)
@@ -1532,7 +1532,7 @@ pub async fn list_versions(
 ) -> Result<Vec<VersionRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, versionable_id, versionable_type, number, yaml, created_at
-         FROM public.versions
+         FROM versions
          WHERE versionable_type = 'WikiPage' AND versionable_id = $1
          ORDER BY number DESC LIMIT $2 OFFSET $3",
     )
@@ -1550,7 +1550,7 @@ pub async fn find_version(
 ) -> Result<Option<VersionRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, versionable_id, versionable_type, number, yaml, created_at
-         FROM public.versions
+         FROM versions
          WHERE versionable_type = 'WikiPage' AND versionable_id = $1 AND number = $2
          LIMIT 1",
     )
@@ -1566,7 +1566,7 @@ pub async fn latest_version(
 ) -> Result<Option<VersionRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, versionable_id, versionable_type, number, yaml, created_at
-         FROM public.versions
+         FROM versions
          WHERE versionable_type = 'WikiPage' AND versionable_id = $1
          ORDER BY number DESC LIMIT 1",
     )
@@ -1638,7 +1638,7 @@ pub async fn find_queued_or_in_progress_a11y_scan(
     sqlx::query_as(
         "SELECT id, course_id, wiki_page_id, resource_name, resource_workflow_state,
                 resource_updated_at, workflow_state, error_message, issue_count
-         FROM public.accessibility_resource_scans
+         FROM accessibility_resource_scans
          WHERE wiki_page_id = $1 AND workflow_state IN ('queued', 'in_progress')
          ORDER BY id ASC LIMIT 1",
     )
@@ -1784,7 +1784,7 @@ pub async fn count_active_course_a11y_issues(
     course_id: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.accessibility_issues
+        "SELECT COUNT(*) FROM accessibility_issues
          WHERE course_id = $1 AND workflow_state = 'active'",
     )
     .bind(course_id)
@@ -1853,7 +1853,7 @@ pub async fn list_active_scan_issues(
 ) -> Result<Vec<A11yIssueRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, rule_type, node_path, workflow_state, metadata::text AS metadata
-         FROM public.accessibility_issues
+         FROM accessibility_issues
          WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active'
          ORDER BY id",
     )
@@ -1872,7 +1872,7 @@ pub async fn find_active_eportfolio(
 ) -> Result<Option<EportfolioRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, workflow_state, public, spam_status
-         FROM public.eportfolios
+         FROM eportfolios
          WHERE id = $1 AND workflow_state = 'active'",
     )
     .bind(id)
@@ -1900,8 +1900,8 @@ pub async fn find_eportfolio_entry(
 ) -> Result<Option<EportfolioEntryRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id, e.eportfolio_id, e.eportfolio_category_id, e.allow_comments, e.slug, c.slug AS category_slug
-         FROM public.eportfolio_entries e
-         JOIN public.eportfolio_categories c ON c.id = e.eportfolio_category_id
+         FROM eportfolio_entries e
+         JOIN eportfolio_categories c ON c.id = e.eportfolio_category_id
          WHERE e.eportfolio_id = $1 AND e.id = $2",
     )
     .bind(eportfolio_id)
@@ -1946,7 +1946,7 @@ pub async fn find_page_comment(
 ) -> Result<Option<PageCommentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, message, page_id, page_type, user_id, created_at, updated_at
-         FROM public.page_comments
+         FROM page_comments
          WHERE page_type = 'EportfolioEntry' AND page_id = $1 AND id = $2",
     )
     .bind(entry_id)
@@ -1981,7 +1981,7 @@ pub async fn active_course_sections(
 ) -> Result<Vec<SectionRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, start_at, end_at, restrict_enrollments_to_section_dates
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id",
     )
@@ -1992,7 +1992,7 @@ pub async fn active_course_sections(
 
 pub async fn account_has_brand_config(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
     let md5: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT brand_config_md5 FROM public.accounts WHERE id = $1",
+        "SELECT brand_config_md5 FROM accounts WHERE id = $1",
     )
     .bind(account_id)
     .fetch_optional(pool)
@@ -2020,7 +2020,7 @@ pub async fn find_attachment_for_rewrite(
     let Some(mut row) = sqlx::query_as::<_, AttachmentRewriteRow>(
         "SELECT id, uuid, context_type, context_id, file_state, content_type,
                 replacement_attachment_id, root_account_id
-         FROM public.attachments WHERE id = $1 LIMIT 1",
+         FROM attachments WHERE id = $1 LIMIT 1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -2037,7 +2037,7 @@ pub async fn find_attachment_for_rewrite(
         let Some(next) = sqlx::query_as::<_, AttachmentRewriteRow>(
             "SELECT id, uuid, context_type, context_id, file_state, content_type,
                     replacement_attachment_id, root_account_id
-             FROM public.attachments WHERE id = $1 LIMIT 1",
+             FROM attachments WHERE id = $1 LIMIT 1",
         )
         .bind(rep_id)
         .fetch_optional(pool)
@@ -2054,7 +2054,7 @@ pub async fn find_attachment_for_rewrite(
 /// association: alignment tags not deleted).
 pub async fn course_has_outcome_links(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.content_tags
+        "SELECT EXISTS(SELECT 1 FROM content_tags
            WHERE context_type = 'Course' AND context_id = $1
              AND tag_type = 'learning_outcome_association' AND workflow_state <> 'deleted')",
     )
@@ -2083,7 +2083,7 @@ pub async fn block_templates(
             sql.push_str(field);
         }
     }
-    sql.push_str(" FROM public.block_editor_templates WHERE context_type = 'Course' AND context_id = $1
+    sql.push_str(" FROM block_editor_templates WHERE context_type = 'Course' AND context_id = $1
         AND (workflow_state = 'active' OR ($2 AND workflow_state = 'unpublished'))
         AND ($3::text[] IS NULL OR template_type = ANY($3)) ORDER BY ");
     let direction = if desc { " DESC" } else { " ASC" };
@@ -2104,7 +2104,7 @@ pub async fn block_template(
     course: i64,
     id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.block_editor_templates t
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM block_editor_templates t
                          WHERE context_type = 'Course' AND context_id = $1 AND id = $2")
         .bind(course).bind(id).fetch_optional(pool).await
 }
@@ -2164,9 +2164,9 @@ pub async fn update_block_template(
 /// Active Record inspect lists the context attributes in table order.
 pub async fn wiki_redirect_context(pool: &PgPool, group: bool, id: i64) -> Result<String, sqlx::Error> {
     sqlx::query_scalar(if group {
-        "SELECT row_to_json(g)::text FROM public.groups g WHERE id = $1"
+        "SELECT row_to_json(g)::text FROM groups g WHERE id = $1"
     } else {
-        "SELECT row_to_json(c)::text FROM public.courses c WHERE id = $1"
+        "SELECT row_to_json(c)::text FROM courses c WHERE id = $1"
     })
     .bind(id)
     .fetch_one(pool)

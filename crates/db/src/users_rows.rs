@@ -47,7 +47,7 @@ pub async fn find_user(pool: &PgPool, id: i64) -> Result<Option<UserRow>, sqlx::
                 avatar_image_source, avatar_image_updated_at, avatar_state, preferences,
                 features_used, stuck_sis_fields, merged_into_user_id, created_at, updated_at,
                 reminder_time_for_due_dates, reminder_time_for_grading, initial_enrollment_type
-         FROM public.users WHERE id = $1",
+         FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -61,7 +61,7 @@ pub async fn find_active_user(pool: &PgPool, id: i64) -> Result<Option<UserRow>,
                 avatar_image_source, avatar_image_updated_at, avatar_state, preferences,
                 features_used, stuck_sis_fields, merged_into_user_id, created_at, updated_at,
                 reminder_time_for_due_dates, reminder_time_for_grading, initial_enrollment_type
-         FROM public.users WHERE id = $1 AND workflow_state <> 'deleted'",
+         FROM users WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -150,7 +150,7 @@ pub async fn save_user_avatar_state(
 
 /// `users.name`, for `User#infer_defaults`.
 pub async fn user_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM public.users WHERE id = $1")
+    sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -278,7 +278,7 @@ pub async fn get_pref_value(
     key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT value FROM public.user_preference_values
+        "SELECT value FROM user_preference_values
          WHERE user_id = $1 AND key = $2 AND sub_key IS NULL LIMIT 1",
     )
     .bind(user_id)
@@ -317,8 +317,8 @@ pub async fn upsert_pref_value(
 pub async fn student_course_account_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT c.account_id
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
          WHERE e.user_id = $1
            AND e.type = 'StudentEnrollment'
            AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
@@ -337,10 +337,10 @@ pub async fn context_exists_by_asset_string(
     id: i64,
 ) -> Result<bool, sqlx::Error> {
     let sql = match prefix {
-        "course" => "SELECT EXISTS(SELECT 1 FROM public.courses WHERE id = $1)",
-        "group" => "SELECT EXISTS(SELECT 1 FROM public.groups WHERE id = $1)",
-        "user" => "SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)",
-        "account" => "SELECT EXISTS(SELECT 1 FROM public.accounts WHERE id = $1)",
+        "course" => "SELECT EXISTS(SELECT 1 FROM courses WHERE id = $1)",
+        "group" => "SELECT EXISTS(SELECT 1 FROM groups WHERE id = $1)",
+        "user" => "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)",
+        "account" => "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1)",
         _ => return Ok(false),
     };
     sqlx::query_scalar(sql).bind(id).fetch_one(pool).await
@@ -365,7 +365,7 @@ pub async fn find_user_profile(
 ) -> Result<Option<UserProfileRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, title, bio, pronunciation
-         FROM public.user_profiles WHERE user_id = $1 LIMIT 1",
+         FROM user_profiles WHERE user_id = $1 LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -422,7 +422,7 @@ pub async fn user_profile_links(
     user_profile_id: i64,
 ) -> Result<Vec<UserProfileLinkRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT url, title FROM public.user_profile_links
+        "SELECT url, title FROM user_profile_links
          WHERE user_profile_id = $1 ORDER BY id ASC",
     )
     .bind(user_profile_id)
@@ -451,7 +451,7 @@ pub async fn list_user_services(
         (Some(types), false) => {
             sqlx::query_as(
                 "SELECT id, service, type, service_user_id, service_user_url, service_user_name, visible
-                 FROM public.user_services
+                 FROM user_services
                  WHERE user_id = $1 AND type = ANY($2)
                  ORDER BY id ASC",
             )
@@ -463,7 +463,7 @@ pub async fn list_user_services(
         (None, false) => {
             sqlx::query_as(
                 "SELECT id, service, type, service_user_id, service_user_url, service_user_name, visible
-                 FROM public.user_services
+                 FROM user_services
                  WHERE user_id = $1
                  ORDER BY id ASC",
             )
@@ -474,7 +474,7 @@ pub async fn list_user_services(
         (None, true) => {
             sqlx::query_as(
                 "SELECT id, service, type, service_user_id, service_user_url, service_user_name, visible
-                 FROM public.user_services
+                 FROM user_services
                  WHERE user_id = $1 AND visible = true
                  ORDER BY id ASC",
             )
@@ -485,7 +485,7 @@ pub async fn list_user_services(
         (Some(types), true) => {
             sqlx::query_as(
                 "SELECT id, service, type, service_user_id, service_user_url, service_user_name, visible
-                 FROM public.user_services
+                 FROM user_services
                  WHERE user_id = $1 AND visible = true AND type = ANY($2)
                  ORDER BY id ASC",
             )
@@ -504,7 +504,7 @@ pub async fn user_past_lti_uuid(
     context_type: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_uuid FROM public.user_past_lti_ids
+        "SELECT user_uuid FROM user_past_lti_ids
          WHERE user_id = $1 AND context_id = $2 AND context_type = $3
          LIMIT 1",
     )
@@ -520,13 +520,13 @@ pub async fn user_past_lti_uuid(
 /// with a thumbnail. The serializer checks the image content type.
 pub async fn profile_picture_candidates(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT a.id, a.content_type FROM public.attachments a
+        "SELECT a.id, a.content_type FROM attachments a
           WHERE a.folder_id = (
-              SELECT id FROM public.folders WHERE context_type = 'User' AND context_id = $1
+              SELECT id FROM folders WHERE context_type = 'User' AND context_id = $1
                 AND name = 'profile pictures' AND workflow_state <> 'deleted' ORDER BY id LIMIT 1
           ) AND a.file_state <> 'deleted'
             AND (a.instfs_uuid IS NOT NULL OR EXISTS (
-                SELECT 1 FROM public.thumbnails t WHERE t.parent_id = a.id AND t.thumbnail = 'thumb'
+                SELECT 1 FROM thumbnails t WHERE t.parent_id = a.id AND t.thumbnail = 'thumb'
             ))
           ORDER BY a.id DESC",
     )
@@ -541,7 +541,7 @@ pub async fn user_first_email_channel(
 ) -> Result<Option<(i64, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, workflow_state, confirmation_code
-         FROM public.communication_channels
+         FROM communication_channels
          WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
          ORDER BY position ASC, id ASC LIMIT 1",
     )
@@ -556,7 +556,7 @@ pub async fn user_last_login_for_account(
     root_account_id: i64,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT MAX(current_login_at) FROM public.pseudonyms
+        "SELECT MAX(current_login_at) FROM pseudonyms
          WHERE user_id = $1 AND workflow_state <> 'deleted' AND account_id = $2",
     )
     .bind(user_id)
@@ -576,7 +576,7 @@ pub async fn batch_user_last_login(
     }
     sqlx::query_as(
         "SELECT user_id, MAX(current_login_at)
-         FROM public.pseudonyms
+         FROM pseudonyms
          WHERE user_id = ANY($1) AND workflow_state <> 'deleted' AND account_id = $2
          GROUP BY user_id",
     )
@@ -622,7 +622,7 @@ fn login_priority(collation: &'static str) -> String {
 /// `SisPseudonym.for` with no account context considers all live logins.
 pub async fn profile_login_id(pool: &PgPool, user: i64, collation: &'static str) -> Result<Option<i64>, sqlx::Error> {
     let sql = format!(
-        "SELECT p.id FROM public.pseudonyms p WHERE p.user_id = $1 AND p.workflow_state <> 'deleted' ORDER BY {} LIMIT 1",
+        "SELECT p.id FROM pseudonyms p WHERE p.user_id = $1 AND p.workflow_state <> 'deleted' ORDER BY {} LIMIT 1",
         login_priority(collation),
     );
     sqlx::query_scalar(&sql).bind(user).fetch_optional(pool).await
@@ -631,7 +631,7 @@ pub async fn profile_login_id(pool: &PgPool, user: i64, collation: &'static str)
 /// SisPseudonym.for after merging two sets of logins.
 pub async fn merged_login(pool: &PgPool, user: i64, root: i64, collation: &'static str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(&format!(
-        "SELECT p.unique_id FROM public.pseudonyms p WHERE p.user_id = $1 AND p.account_id = $2
+        "SELECT p.unique_id FROM pseudonyms p WHERE p.user_id = $1 AND p.account_id = $2
          AND p.workflow_state <> 'deleted' ORDER BY {} LIMIT 1", login_priority(collation)
     )).bind(user).bind(root).fetch_optional(pool).await
 }
@@ -645,7 +645,7 @@ impl LoginOrder {
         };
         let order = if self.desc { " DESC NULLS LAST, u.id DESC" } else { "" };
         format!(
-            r#" ORDER BY (SELECT p.{column} FROM public.pseudonyms p
+            r#" ORDER BY (SELECT p.{column} FROM pseudonyms p
                          WHERE p.user_id = u.id {filter} AND p.account_id = {}
                          ORDER BY {} LIMIT 1){order}"#,
             self.root_id, login_priority(self.collation),
@@ -663,20 +663,20 @@ pub async fn account_users_base(
 ) -> Result<Vec<AccountUserListRow>, sqlx::Error> {
     let mut sql = String::from(
         "WITH user_scope AS (WITH inner_user_scope AS MATERIALIZED (
-           SELECT user_id FROM public.user_account_associations WHERE account_id = $1",
+           SELECT user_id FROM user_account_associations WHERE account_id = $1",
     );
     if include_deleted_users {
-        sql.push_str(" UNION SELECT user_id FROM public.pseudonyms WHERE account_id = $1");
+        sql.push_str(" UNION SELECT user_id FROM pseudonyms WHERE account_id = $1");
     }
     sql.push_str(
         ") SELECT user_id FROM inner_user_scope)
          SELECT u.id, u.name, u.sortable_name,
-                (SELECT cc.path FROM public.communication_channels cc
+                (SELECT cc.path FROM communication_channels cc
                  WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
                  ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email,
-                (SELECT MAX(p.current_login_at) FROM public.pseudonyms p
+                (SELECT MAX(p.current_login_at) FROM pseudonyms p
                  WHERE p.user_id = u.id AND p.workflow_state <> 'deleted') AS last_login
-         FROM public.users u
+         FROM users u
          INNER JOIN user_scope us ON us.user_id = u.id
          WHERE ",
     );
@@ -692,8 +692,8 @@ pub async fn account_users_base(
         let idx = if uuids.is_some() { "$3" } else { "$2" };
         sql.push_str(&format!(
             " AND EXISTS (
-                SELECT 1 FROM public.enrollments e
-                INNER JOIN public.course_account_associations caa ON caa.course_id = e.course_id
+                SELECT 1 FROM enrollments e
+                INNER JOIN course_account_associations caa ON caa.course_id = e.course_id
                 WHERE e.user_id = u.id AND caa.account_id = $1
                   AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
                   AND e.type = ANY({idx})
@@ -775,18 +775,18 @@ pub async fn manageable_courses(
                 et.sis_source_id AS term_sis_source_id,
                 a.name AS account_name,
                 (et.name = 'Default Term') AS is_default_term
-         FROM public.courses c
-         INNER JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-         INNER JOIN public.accounts a ON a.id = et.root_account_id
+         FROM courses c
+         INNER JOIN enrollment_terms et ON et.id = c.enrollment_term_id
+         INNER JOIN accounts a ON a.id = et.root_account_id
          INNER JOIN (
            SELECT caa.course_id
-           FROM public.course_account_associations caa
-           INNER JOIN public.accounts acc ON acc.id = caa.account_id AND acc.workflow_state = 'active'
-           INNER JOIN public.account_users au ON au.account_id = acc.id AND au.user_id = $1 AND au.workflow_state = 'active'
+           FROM course_account_associations caa
+           INNER JOIN accounts acc ON acc.id = caa.account_id AND acc.workflow_state = 'active'
+           INNER JOIN account_users au ON au.account_id = acc.id AND au.user_id = $1 AND au.workflow_state = 'active'
            UNION
            SELECT e.course_id
-           FROM public.enrollments e
-           INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id AND es.state = ANY($2)
+           FROM enrollments e
+           INNER JOIN enrollment_states es ON es.enrollment_id = e.id AND es.state = ANY($2)
            WHERE e.user_id = $1 AND e.workflow_state = ANY($2)
              AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
          ) cu ON cu.course_id = c.id
@@ -808,7 +808,7 @@ pub async fn course_nickname_values(
     user_id: i64,
 ) -> Result<Vec<(Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT sub_key, value FROM public.user_preference_values
+        "SELECT sub_key, value FROM user_preference_values
          WHERE user_id = $1 AND key = 'course_nicknames'",
     )
     .bind(user_id)
@@ -821,7 +821,7 @@ pub async fn master_course_ids(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT course_id FROM public.master_courses_master_templates
+        "SELECT course_id FROM master_courses_master_templates
          WHERE course_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(course_ids)
@@ -830,7 +830,7 @@ pub async fn master_course_ids(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<
 }
 
 pub async fn course_locale(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT locale FROM public.courses WHERE id = $1")
+    sqlx::query_scalar("SELECT locale FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_optional(pool)
         .await
@@ -854,9 +854,9 @@ pub async fn current_enrollments_for_merge(
 ) -> Result<Vec<MergeEnrollmentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.name AS course_name, e.type, r.name AS role_name
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.roles r ON r.id = e.role_id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
+         LEFT JOIN roles r ON r.id = e.role_id
          WHERE e.user_id = $1
            AND e.workflow_state = 'active'
            AND (c.workflow_state = 'available'
@@ -875,8 +875,8 @@ pub async fn active_pseudonyms_for_merge(
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT p.unique_id, COALESCE(a.name, '')
-         FROM public.pseudonyms p
-         INNER JOIN public.accounts a ON a.id = p.account_id
+         FROM pseudonyms p
+         INNER JOIN accounts a ON a.id = p.account_id
          WHERE p.user_id = $1 AND p.workflow_state = 'active'
          ORDER BY p.position ASC, p.id ASC",
     )
@@ -887,7 +887,7 @@ pub async fn active_pseudonyms_for_merge(
 
 pub async fn unretired_email_paths(pool: &PgPool, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT path FROM public.communication_channels
+        "SELECT path FROM communication_channels
          WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
          ORDER BY position ASC, id ASC",
     )
@@ -921,8 +921,8 @@ pub async fn find_active_enrollment_for_grades(
         "SELECT e.id, e.course_id, e.user_id, e.type, e.associated_user_id,
                 c.settings AS course_settings, c.grading_standard_id AS course_grading_standard_id,
                 c.account_id AS course_account_id, c.root_account_id AS course_root_account_id
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
          WHERE e.id = $1 AND e.workflow_state = 'active'",
     )
     .bind(enrollment_id)
@@ -946,7 +946,7 @@ pub async fn find_score_for_enrollment(
         Some(gpid) => {
             sqlx::query_as(
                 "SELECT current_score, unposted_current_score, override_score
-                 FROM public.scores
+                 FROM scores
                  WHERE enrollment_id = $1 AND grading_period_id = $2 AND workflow_state = 'active'
                  LIMIT 1",
             )
@@ -958,7 +958,7 @@ pub async fn find_score_for_enrollment(
         None => {
             sqlx::query_as(
                 "SELECT current_score, unposted_current_score, override_score
-                 FROM public.scores
+                 FROM scores
                  WHERE enrollment_id = $1 AND course_score = true AND workflow_state = 'active'
                  LIMIT 1",
             )
@@ -982,7 +982,7 @@ pub async fn find_grading_standard(
 ) -> Result<Option<GradingStandardRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT data, points_based, scaling_factor::double precision AS scaling_factor
-         FROM public.grading_standards WHERE id = $1",
+         FROM grading_standards WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1005,7 +1005,7 @@ pub async fn find_custom_data(
     namespace: &str,
 ) -> Result<Option<CustomDataRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, data_json::text AS data_json FROM public.custom_data
+        "SELECT id, data_json::text AS data_json FROM custom_data
          WHERE user_id = $1 AND namespace = $2 LIMIT 1",
     )
     .bind(user_id)
@@ -1103,7 +1103,7 @@ pub async fn list_comm_messages(
     let mut sql = String::from(
         "SELECT id, created_at, sent_at, workflow_state, \"from\", from_name, \"to\",
                 subject, body, html_body
-         FROM public.messages WHERE user_id = $1",
+         FROM messages WHERE user_id = $1",
     );
     let mut idx = 2;
     if root_account_id.is_some() {
@@ -1138,7 +1138,7 @@ pub async fn find_user_message_html(
     message_id: i64,
 ) -> Result<Option<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT html_body FROM public.messages WHERE user_id = $1 AND id = $2 LIMIT 1",
+        "SELECT html_body FROM messages WHERE user_id = $1 AND id = $2 LIMIT 1",
     )
     .bind(user_id)
     .bind(message_id)
@@ -1192,7 +1192,7 @@ pub async fn list_page_views(
                 controller, action, interaction_seconds, created_at, updated_at, user_request, render_time,
                 user_agent, asset_user_access_id, participated, summarized, account_id, real_user_id,
                 http_method, remote_ip, developer_key_id
-         FROM public.page_views WHERE user_id = $1",
+         FROM page_views WHERE user_id = $1",
     );
     let mut idx = 2;
     if oldest.is_some() {
@@ -1229,7 +1229,7 @@ pub async fn developer_key_names(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, name FROM public.developer_keys WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM developer_keys WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -1248,10 +1248,10 @@ pub async fn common_root_account_ids(
     match filter_account_id {
         Some(ra) => {
             sqlx::query_scalar(
-                "SELECT a.id FROM public.accounts a
+                "SELECT a.id FROM accounts a
                  WHERE a.id = $3 AND a.parent_account_id IS NULL
                    AND (SELECT COUNT(DISTINCT uaa.user_id)
-                        FROM public.user_account_associations uaa
+                        FROM user_account_associations uaa
                         WHERE uaa.account_id = a.id AND uaa.user_id = ANY($1)) = $2",
             )
             .bind(user_ids)
@@ -1263,8 +1263,8 @@ pub async fn common_root_account_ids(
         None => {
             sqlx::query_scalar(
                 "SELECT uaa.account_id
-                 FROM public.user_account_associations uaa
-                 INNER JOIN public.accounts a ON a.id = uaa.account_id
+                 FROM user_account_associations uaa
+                 INNER JOIN accounts a ON a.id = uaa.account_id
                  WHERE a.parent_account_id IS NULL AND uaa.user_id = ANY($1)
                  GROUP BY uaa.account_id
                  HAVING COUNT(DISTINCT uaa.user_id) = $2
@@ -1281,8 +1281,8 @@ pub async fn common_root_account_ids(
 pub async fn linked_student_ids(pool: &PgPool, observer_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT u.id
-         FROM public.users u
-         INNER JOIN public.user_observers uo ON uo.user_id = u.id
+         FROM users u
+         INNER JOIN user_observers uo ON uo.user_id = u.id
          WHERE uo.observer_id = $1 AND uo.workflow_state <> 'deleted'
            AND u.workflow_state <> 'deleted'",
     )
@@ -1294,8 +1294,8 @@ pub async fn linked_student_ids(pool: &PgPool, observer_id: i64) -> Result<Vec<i
 pub async fn linked_observer_ids(pool: &PgPool, student_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT u.id
-         FROM public.users u
-         INNER JOIN public.user_observers uo ON uo.observer_id = u.id
+         FROM users u
+         INNER JOIN user_observers uo ON uo.observer_id = u.id
          WHERE uo.user_id = $1 AND uo.workflow_state <> 'deleted'
            AND u.workflow_state <> 'deleted'",
     )
@@ -1316,7 +1316,7 @@ pub async fn observation_links_for_observer(
     match root_account_ids {
         Some(ras) => {
             sqlx::query_as(
-                "SELECT user_id, root_account_id FROM public.user_observers
+                "SELECT user_id, root_account_id FROM user_observers
                  WHERE observer_id = $1 AND user_id = ANY($2)
                    AND workflow_state <> 'deleted' AND root_account_id = ANY($3)
                  ORDER BY id ASC",
@@ -1329,7 +1329,7 @@ pub async fn observation_links_for_observer(
         }
         None => {
             sqlx::query_as(
-                "SELECT user_id, root_account_id FROM public.user_observers
+                "SELECT user_id, root_account_id FROM user_observers
                  WHERE observer_id = $1 AND user_id = ANY($2)
                    AND workflow_state <> 'deleted'
                  ORDER BY id ASC",
@@ -1354,7 +1354,7 @@ pub async fn observation_links_for_student(
     match root_account_ids {
         Some(ras) => {
             sqlx::query_as(
-                "SELECT observer_id, root_account_id FROM public.user_observers
+                "SELECT observer_id, root_account_id FROM user_observers
                  WHERE user_id = $1 AND observer_id = ANY($2)
                    AND workflow_state <> 'deleted' AND root_account_id = ANY($3)
                  ORDER BY id ASC",
@@ -1367,7 +1367,7 @@ pub async fn observation_links_for_student(
         }
         None => {
             sqlx::query_as(
-                "SELECT observer_id, root_account_id FROM public.user_observers
+                "SELECT observer_id, root_account_id FROM user_observers
                  WHERE user_id = $1 AND observer_id = ANY($2)
                    AND workflow_state <> 'deleted'
                  ORDER BY id ASC",
@@ -1390,7 +1390,7 @@ pub async fn has_observation_link(
         Some(ra) => {
             sqlx::query_scalar(
                 "SELECT EXISTS(
-                   SELECT 1 FROM public.user_observers
+                   SELECT 1 FROM user_observers
                    WHERE observer_id = $1 AND user_id = $2 AND root_account_id = $3
                      AND workflow_state <> 'deleted'
                  )",
@@ -1404,7 +1404,7 @@ pub async fn has_observation_link(
         None => {
             sqlx::query_scalar(
                 "SELECT EXISTS(
-                   SELECT 1 FROM public.user_observers
+                   SELECT 1 FROM user_observers
                    WHERE observer_id = $1 AND user_id = $2
                      AND workflow_state <> 'deleted'
                  )",
@@ -1424,10 +1424,10 @@ pub async fn users_are_still_linked(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.user_observers
+           SELECT 1 FROM user_observers
            WHERE observer_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
          ) OR EXISTS(
-           SELECT 1 FROM public.enrollments
+           SELECT 1 FROM enrollments
            WHERE user_id = $1 AND associated_user_id = $2 AND workflow_state = 'active'
          )",
     )
@@ -1447,7 +1447,7 @@ pub async fn observer_has_linked_enrollments(
         Some(ras) => {
             sqlx::query_scalar(
                 "SELECT EXISTS(
-                   SELECT 1 FROM public.enrollments
+                   SELECT 1 FROM enrollments
                    WHERE user_id = $1 AND type = 'ObserverEnrollment'
                      AND associated_user_id = $2 AND workflow_state <> 'deleted'
                      AND root_account_id = ANY($3)
@@ -1462,7 +1462,7 @@ pub async fn observer_has_linked_enrollments(
         None => {
             sqlx::query_scalar(
                 "SELECT EXISTS(
-                   SELECT 1 FROM public.enrollments
+                   SELECT 1 FROM enrollments
                    WHERE user_id = $1 AND type = 'ObserverEnrollment'
                      AND associated_user_id = $2 AND workflow_state <> 'deleted'
                  )",
@@ -1569,7 +1569,7 @@ pub async fn account_has_self_registration(
     account_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let jit: Option<bool> = sqlx::query_scalar(
-        "SELECT jit_provisioning FROM public.authentication_providers
+        "SELECT jit_provisioning FROM authentication_providers
          WHERE account_id = $1 AND workflow_state = 'active' AND auth_type = 'canvas'
          ORDER BY position ASC NULLS LAST, id ASC LIMIT 1",
     )
@@ -1585,8 +1585,8 @@ pub async fn user_has_student_enrollment(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-           SELECT 1 FROM public.enrollments e
-           INNER JOIN public.courses c ON c.id = e.course_id
+           SELECT 1 FROM enrollments e
+           INNER JOIN courses c ON c.id = e.course_id
            WHERE e.user_id = $1 AND e.type = 'StudentEnrollment'
              AND e.workflow_state IN ('active', 'invited', 'creation_pending')
              AND c.workflow_state <> 'deleted'
@@ -1613,7 +1613,7 @@ pub async fn find_active_pairing_code(
 ) -> Result<Option<PairingCodeRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, code, expires_at, workflow_state
-         FROM public.observer_pairing_codes
+         FROM observer_pairing_codes
          WHERE code = $1 AND workflow_state <> 'deleted' AND expires_at > $2
          LIMIT 1",
     )
@@ -1695,7 +1695,7 @@ pub async fn list_active_observer_alerts_by_student(
     sqlx::query_as(
         "SELECT id, title, user_id, observer_id, observer_alert_threshold_id, alert_type,
                 context_type, context_id, workflow_state, action_date
-         FROM public.observer_alerts
+         FROM observer_alerts
          WHERE observer_id = $1 AND user_id = $2
            AND workflow_state NOT IN ('dismissed', 'deleted')
          ORDER BY id DESC",
@@ -1714,7 +1714,7 @@ pub async fn list_unread_observer_alert_students(
     match student_id {
         Some(sid) => {
             sqlx::query_scalar(
-                "SELECT user_id FROM public.observer_alerts
+                "SELECT user_id FROM observer_alerts
                  WHERE observer_id = $1 AND user_id = $2 AND workflow_state = 'unread'",
             )
             .bind(observer_id)
@@ -1724,7 +1724,7 @@ pub async fn list_unread_observer_alert_students(
         }
         None => {
             sqlx::query_scalar(
-                "SELECT user_id FROM public.observer_alerts
+                "SELECT user_id FROM observer_alerts
                  WHERE observer_id = $1 AND workflow_state = 'unread'",
             )
             .bind(observer_id)
@@ -1741,7 +1741,7 @@ pub async fn find_observer_alert(
     sqlx::query_as(
         "SELECT id, title, user_id, observer_id, observer_alert_threshold_id, alert_type,
                 context_type, context_id, workflow_state, action_date
-         FROM public.observer_alerts WHERE id = $1",
+         FROM observer_alerts WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1780,7 +1780,7 @@ pub async fn deleted_or_expired_account_notifications(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.account_notifications
+        "SELECT id FROM account_notifications
          WHERE id = ANY($1) AND (workflow_state = 'deleted' OR end_at < $2)",
     )
     .bind(ids)
@@ -1795,8 +1795,8 @@ pub async fn student_active_or_pending_course_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.course_id
-         FROM public.enrollments e
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = $1 AND es.state IN ('active', 'invited', 'creation_pending')",
     )
     .bind(student_id)
@@ -1813,7 +1813,7 @@ pub async fn resolve_alert_context_course(
     match context_type {
         "Course" => {
             let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.courses WHERE id = $1)")
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM courses WHERE id = $1)")
                     .bind(context_id)
                     .fetch_one(pool)
                     .await?;
@@ -1821,7 +1821,7 @@ pub async fn resolve_alert_context_course(
         }
         "DiscussionTopic" => {
             let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
-                "SELECT context_id, context_type FROM public.discussion_topics WHERE id = $1",
+                "SELECT context_id, context_type FROM discussion_topics WHERE id = $1",
             )
             .bind(context_id)
             .fetch_optional(pool)
@@ -1836,7 +1836,7 @@ pub async fn resolve_alert_context_course(
         }
         "Assignment" => {
             let row: Option<(i64, Option<i64>)> = sqlx::query_as(
-                "SELECT context_id, parent_assignment_id FROM public.assignments WHERE id = $1",
+                "SELECT context_id, parent_assignment_id FROM assignments WHERE id = $1",
             )
             .bind(context_id)
             .fetch_optional(pool)
@@ -1846,8 +1846,8 @@ pub async fn resolve_alert_context_course(
         "Submission" => {
             let row: Option<(i64, i64)> = sqlx::query_as(
                 "SELECT a.context_id, a.id
-                 FROM public.submissions s
-                 INNER JOIN public.assignments a ON a.id = s.assignment_id
+                 FROM submissions s
+                 INNER JOIN assignments a ON a.id = s.assignment_id
                  WHERE s.id = $1",
             )
             .bind(context_id)
@@ -1878,7 +1878,7 @@ pub async fn list_active_thresholds(
         Some(sid) => {
             sqlx::query_as(
                 "SELECT id, user_id, observer_id, alert_type, threshold, workflow_state
-                 FROM public.observer_alert_thresholds
+                 FROM observer_alert_thresholds
                  WHERE observer_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
                  ORDER BY id ASC",
             )
@@ -1890,7 +1890,7 @@ pub async fn list_active_thresholds(
         None => {
             sqlx::query_as(
                 "SELECT id, user_id, observer_id, alert_type, threshold, workflow_state
-                 FROM public.observer_alert_thresholds
+                 FROM observer_alert_thresholds
                  WHERE observer_id = $1 AND workflow_state <> 'deleted'
                  ORDER BY id ASC",
             )
@@ -1907,7 +1907,7 @@ pub async fn find_active_threshold(
 ) -> Result<Option<ObserverAlertThresholdRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, observer_id, alert_type, threshold, workflow_state
-         FROM public.observer_alert_thresholds
+         FROM observer_alert_thresholds
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
@@ -1923,7 +1923,7 @@ pub async fn find_threshold_by_key(
 ) -> Result<Option<ObserverAlertThresholdRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, observer_id, alert_type, threshold, workflow_state
-         FROM public.observer_alert_thresholds
+         FROM observer_alert_thresholds
          WHERE observer_id = $1 AND user_id = $2 AND alert_type = $3
          LIMIT 1",
     )
@@ -1940,7 +1940,7 @@ pub async fn find_opposite_threshold(
     opposite_alert_type: &str,
 ) -> Result<Option<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT threshold FROM public.observer_alert_thresholds
+        "SELECT threshold FROM observer_alert_thresholds
          WHERE observer_id = $1 AND alert_type = $2
          ORDER BY id ASC LIMIT 1",
     )
@@ -2032,7 +2032,7 @@ pub async fn find_unretired_cc_by_id(
 ) -> Result<Option<CommChannelRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, path, path_type, workflow_state
-         FROM public.communication_channels
+         FROM communication_channels
          WHERE user_id = $1 AND id = $2 AND workflow_state <> 'retired'",
     )
     .bind(user_id)
@@ -2049,7 +2049,7 @@ pub async fn find_unretired_cc_by_address(
 ) -> Result<Option<CommChannelRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, path, path_type, workflow_state
-         FROM public.communication_channels
+         FROM communication_channels
          WHERE user_id = $1 AND path_type = $2 AND LOWER(path) = LOWER($3)
            AND workflow_state <> 'retired'
          ORDER BY position ASC, id ASC LIMIT 1",
@@ -2088,7 +2088,7 @@ pub async fn list_notification_policies(
 ) -> Result<Vec<NotificationPolicyRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, notification_id, communication_channel_id, frequency
-         FROM public.notification_policies
+         FROM notification_policies
          WHERE communication_channel_id = $1
          ORDER BY id ASC",
     )
@@ -2167,8 +2167,8 @@ pub async fn user_associated_accounts(
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT a.id, a.name
-         FROM public.accounts a
-         INNER JOIN public.user_account_associations uaa ON uaa.account_id = a.id
+         FROM accounts a
+         INNER JOIN user_account_associations uaa ON uaa.account_id = a.id
          WHERE uaa.user_id = $1 AND a.workflow_state = 'active'",
     )
     .bind(user_id)
@@ -2180,7 +2180,7 @@ pub async fn account_tz_and_settings(
     pool: &PgPool,
     account_id: i64,
 ) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT default_time_zone, settings FROM public.accounts WHERE id = $1")
+    sqlx::query_as("SELECT default_time_zone, settings FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
         .await
@@ -2190,7 +2190,7 @@ pub async fn account_uuid(
     pool: &PgPool,
     account_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT uuid FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT uuid FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
         .await
@@ -2258,10 +2258,10 @@ pub async fn user_current_enrollments_for_grades(
                 c.enrollment_term_id AS term_id,
                 et.start_at AS term_start_at, et.end_at AS term_end_at,
                 s.current_score, s.override_score
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-         LEFT JOIN public.scores s
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
+         LEFT JOIN enrollment_terms et ON et.id = c.enrollment_term_id
+         LEFT JOIN scores s
            ON s.enrollment_id = e.id AND s.course_score = true AND s.workflow_state = 'active'
          WHERE e.id = ANY($1)",
     )
@@ -2284,13 +2284,13 @@ pub async fn courses_with_active_grading_periods(
     }
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.grading_period_groups gpg
-            INNER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+            SELECT 1 FROM grading_period_groups gpg
+            INNER JOIN grading_periods gp ON gp.grading_period_group_id = gpg.id
             WHERE gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
               AND (
                 gpg.course_id = ANY($1)
                 OR EXISTS (
-                  SELECT 1 FROM public.enrollment_terms et
+                  SELECT 1 FROM enrollment_terms et
                   WHERE et.id = ANY($2) AND et.grading_period_group_id = gpg.id
                 )
               )
@@ -2318,7 +2318,7 @@ pub async fn course_score_statistics_for_courses(
     }
     sqlx::query_as(
         "SELECT course_id, average::double precision AS average, score_count AS count
-         FROM public.course_score_statistics
+         FROM course_score_statistics
          WHERE course_id = ANY($1)",
     )
     .bind(course_ids)
@@ -2327,7 +2327,7 @@ pub async fn course_score_statistics_for_courses(
 }
 
 pub async fn user_messages_count(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM public.messages WHERE user_id = $1")
+    sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE user_id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -2355,7 +2355,7 @@ pub struct UserMessageRow {
 }
 
 pub async fn user_message_count(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM public.messages WHERE user_id = $1")
+    sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE user_id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -2365,7 +2365,7 @@ pub async fn user_message_count(pool: &PgPool, user_id: i64) -> Result<i64, sqlx
 /// planner and top-N sort decide which equal timestamps cross a page.
 pub async fn user_messages_page(pool: &PgPool, user_id: i64, offset: i64) -> Result<Vec<UserMessageRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT messages.* FROM public.messages WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20 OFFSET $2",
+        "SELECT messages.* FROM messages WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20 OFFSET $2",
     )
     .bind(user_id)
     .bind(offset)
@@ -2385,9 +2385,9 @@ pub async fn temporary_enrollment_filter(
     sqlx::query_scalar(
         "WITH e AS (
             SELECT e.user_id, e.temporary_enrollment_source_user_id AS source_id
-            FROM public.enrollments e
-            JOIN public.enrollment_states es ON es.enrollment_id = e.id
-            JOIN public.courses c ON c.id = e.course_id
+            FROM enrollments e
+            JOIN enrollment_states es ON es.enrollment_id = e.id
+            JOIN courses c ON c.id = e.course_id
             WHERE es.restricted_access = false
               AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
               AND e.workflow_state <> 'deleted'
@@ -2409,7 +2409,7 @@ pub async fn user_live_pseudonyms(
     user_id: i64,
 ) -> Result<Vec<(i64, i64, Option<String>, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, account_id, sis_user_id, workflow_state FROM public.pseudonyms
+        "SELECT id, account_id, sis_user_id, workflow_state FROM pseudonyms
          WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position, id",
     )
     .bind(user_id)
@@ -2467,8 +2467,8 @@ pub async fn set_user_avatar(
 /// `User#associated_root_accounts` ids.
 pub async fn user_associated_root_account_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT a.id FROM public.user_account_associations uaa
-         JOIN public.accounts a ON a.id = uaa.account_id
+        "SELECT DISTINCT a.id FROM user_account_associations uaa
+         JOIN accounts a ON a.id = uaa.account_id
          WHERE uaa.user_id = $1 AND (a.root_account_id IS NULL OR a.root_account_id = 0)
          ORDER BY a.id",
     )
@@ -2483,8 +2483,8 @@ pub async fn user_associated_active_root_account_ids(
     user_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT a.id FROM public.user_account_associations uaa
-         JOIN public.accounts a ON a.id = uaa.account_id
+        "SELECT DISTINCT a.id FROM user_account_associations uaa
+         JOIN accounts a ON a.id = uaa.account_id
          WHERE uaa.user_id = $1 AND (a.root_account_id IS NULL OR a.root_account_id = 0)
            AND a.workflow_state = 'active'
          ORDER BY a.id",
@@ -2496,7 +2496,7 @@ pub async fn user_associated_active_root_account_ids(
 
 /// `Course.active.where(id:)` name for profile common contexts.
 pub async fn active_course_name(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted'")
+    sqlx::query_scalar("SELECT name FROM courses WHERE id = $1 AND workflow_state <> 'deleted'")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -2505,7 +2505,7 @@ pub async fn active_course_name(pool: &PgPool, id: i64) -> Result<Option<String>
 /// `ApplicationController#common_contexts` reads the two scopes separately,
 /// each in the order returned by PostgreSQL.
 pub async fn active_course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name FROM public.courses WHERE workflow_state <> 'deleted' AND id = ANY($1)")
+    sqlx::query_as("SELECT id, name FROM courses WHERE workflow_state <> 'deleted' AND id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -2513,7 +2513,7 @@ pub async fn active_course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64,
 
 pub async fn active_collaborative_group_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name FROM public.groups
+        "SELECT id, name FROM groups
          WHERE workflow_state <> 'deleted' AND id = ANY($1) AND non_collaborative IS NOT TRUE",
     )
     .bind(ids)
@@ -2608,7 +2608,7 @@ pub async fn set_user_primary_email(
 
 /// Communication channel count (`under_user_cc_limit`).
 pub async fn user_channel_count(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM public.communication_channels WHERE user_id = $1")
+    sqlx::query_scalar("SELECT COUNT(*) FROM communication_channels WHERE user_id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -2630,9 +2630,9 @@ pub async fn teacher_activity_students(pool: &PgPool, course_id: i64) -> Result<
     sqlx::query_as(
         "SELECT e.id AS enrollment_id, e.user_id, u.name, u.sortable_name,
                 sc.current_score::float8 AS current_score, sc.final_score::float8 AS final_score
-         FROM public.enrollments e
-         JOIN public.users u ON u.id = e.user_id
-         LEFT JOIN public.scores sc ON sc.enrollment_id = e.id AND sc.course_score AND sc.workflow_state <> 'deleted'
+         FROM enrollments e
+         JOIN users u ON u.id = e.user_id
+         LEFT JOIN scores sc ON sc.enrollment_id = e.id AND sc.course_score AND sc.workflow_state <> 'deleted'
          WHERE e.course_id = $1 AND e.workflow_state <> 'deleted'
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
          ORDER BY e.id",
@@ -2658,7 +2658,7 @@ pub async fn all_student_enrollment_ids_rails_order(pool: &PgPool, course_id: i6
 /// Rails' order (no `ORDER BY`, so heap order like Rails).
 pub async fn active_student_enrollment_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, course_id FROM public.enrollments
+        "SELECT id, course_id FROM enrollments
          WHERE user_id = $1 AND type = 'StudentEnrollment' AND (workflow_state<>'deleted')",
     )
     .bind(user_id)
@@ -2672,7 +2672,7 @@ pub async fn teacher_activity_enrollment(
     enrollment_id: i64,
 ) -> Result<Option<(String, TeacherActivityStudent)>, sqlx::Error> {
     let row: Option<(String,)> = sqlx::query_as(
-        "SELECT COALESCE(c.name, '') FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id WHERE e.id = $1",
+        "SELECT COALESCE(c.name, '') FROM enrollments e JOIN courses c ON c.id = e.course_id WHERE e.id = $1",
     )
     .bind(enrollment_id)
     .fetch_optional(pool)
@@ -2681,9 +2681,9 @@ pub async fn teacher_activity_enrollment(
     let st: Option<TeacherActivityStudent> = sqlx::query_as(
         "SELECT e.id AS enrollment_id, e.user_id, u.name, u.sortable_name,
                 sc.current_score::float8 AS current_score, sc.final_score::float8 AS final_score
-         FROM public.enrollments e
-         JOIN public.users u ON u.id = e.user_id
-         LEFT JOIN public.scores sc ON sc.enrollment_id = e.id AND sc.course_score AND sc.workflow_state <> 'deleted'
+         FROM enrollments e
+         JOIN users u ON u.id = e.user_id
+         LEFT JOIN scores sc ON sc.enrollment_id = e.id AND sc.course_score AND sc.workflow_state <> 'deleted'
          WHERE e.id = $1",
     )
     .bind(enrollment_id)
@@ -2696,7 +2696,7 @@ pub async fn teacher_activity_enrollment(
 /// keeps (not deleted, rejected or inactive).
 pub async fn visibility_section_ids(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT course_section_id FROM public.enrollments
+        "SELECT DISTINCT course_section_id FROM enrollments
          WHERE course_id = $1 AND user_id = $2 AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
            AND course_section_id IS NOT NULL",
     )
@@ -2708,7 +2708,7 @@ pub async fn visibility_section_ids(pool: &PgPool, course_id: i64, user_id: i64)
 
 /// `(enrollment id, course_section_id)` for the given enrollments.
 pub async fn enrollment_section_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, course_section_id FROM public.enrollments WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, course_section_id FROM enrollments WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -2722,7 +2722,7 @@ pub async fn user_course_enrollment_kinds(
 ) -> Result<Vec<(String, String, bool)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT type, workflow_state, COALESCE(limit_privileges_to_course_section, false)
-         FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+         FROM enrollments WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
     .bind(user_id)
@@ -2742,13 +2742,13 @@ pub async fn teacher_last_interactions(
     sqlx::query_as(
         "SELECT user_id, MAX(at) FROM (
            SELECT s.user_id, sc.created_at AS at
-           FROM public.submission_comments sc JOIN public.submissions s ON s.id = sc.submission_id
+           FROM submission_comments sc JOIN submissions s ON s.id = sc.submission_id
            WHERE sc.context_type = 'Course' AND sc.context_id = $1 AND sc.author_id = $2
              AND sc.draft IS NOT TRUE AND s.user_id = ANY($3)
            UNION ALL
            SELECT cmp.user_id, cm.created_at
-           FROM public.conversation_messages cm
-           JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id
+           FROM conversation_messages cm
+           JOIN conversation_message_participants cmp ON cmp.conversation_message_id = cm.id
            WHERE cm.author_id = $2 AND cmp.user_id = ANY($3) AND NOT cm.generated
          ) t GROUP BY user_id",
     )
@@ -2768,7 +2768,7 @@ pub async fn ungraded_course_submissions(
 ) -> Result<Vec<(i64, i64, Option<String>, Option<NaiveDateTime>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.user_id, s.assignment_id, a.title, s.submitted_at
-         FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+         FROM submissions s JOIN assignments a ON a.id = s.assignment_id
          WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
            AND s.user_id = ANY($2)
            AND s.submission_type IS NOT NULL
@@ -2817,21 +2817,21 @@ pub async fn account_users_search(
 
     let mut qb = sqlx::QueryBuilder::new(
         "WITH user_scope AS (WITH inner_user_scope AS MATERIALIZED (
-           SELECT user_id FROM public.user_account_associations WHERE account_id = ",
+           SELECT user_id FROM user_account_associations WHERE account_id = ",
     );
     qb.push_bind(account_id);
     if include_deleted_users {
-        qb.push(" UNION SELECT user_id FROM public.pseudonyms WHERE account_id = ").push_bind(account_id);
+        qb.push(" UNION SELECT user_id FROM pseudonyms WHERE account_id = ").push_bind(account_id);
     }
     qb.push(
         ") SELECT user_id FROM inner_user_scope)
          SELECT u.id, u.name, u.sortable_name,
-                (SELECT cc.path FROM public.communication_channels cc
+                (SELECT cc.path FROM communication_channels cc
                  WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
                  ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email,
-                (SELECT MAX(p.current_login_at) FROM public.pseudonyms p
+                (SELECT MAX(p.current_login_at) FROM pseudonyms p
                  WHERE p.user_id = u.id AND p.workflow_state <> 'deleted') AS last_login
-         FROM public.users u
+         FROM users u
          INNER JOIN user_scope us ON us.user_id = u.id
          WHERE ",
     );
@@ -2842,7 +2842,7 @@ pub async fn account_users_search(
     if let Some(rid) = role_filter_id {
         qb.push(
             " AND EXISTS (
-                SELECT 1 FROM public.enrollments e
+                SELECT 1 FROM enrollments e
                 WHERE e.user_id = u.id
                   AND e.workflow_state NOT IN ('rejected', 'inactive', 'deleted')
                   AND e.role_id = ",
@@ -2852,8 +2852,8 @@ pub async fn account_users_search(
     } else if let Some(ets) = enrollment_types {
         qb.push(
             " AND EXISTS (
-                SELECT 1 FROM public.enrollments e
-                INNER JOIN public.course_account_associations caa ON caa.course_id = e.course_id
+                SELECT 1 FROM enrollments e
+                INNER JOIN course_account_associations caa ON caa.course_id = e.course_id
                 WHERE e.user_id = u.id AND caa.account_id = ",
         )
         .push_bind(account_id)
@@ -2871,7 +2871,7 @@ pub async fn account_users_search(
     }
     if include_login {
         qb.push(
-            " OR EXISTS (SELECT 1 FROM public.pseudonyms p
+            " OR EXISTS (SELECT 1 FROM pseudonyms p
                 WHERE p.user_id = u.id AND p.account_id = ",
         )
         .push_bind(root_account_id)
@@ -2881,7 +2881,7 @@ pub async fn account_users_search(
     }
     if include_sis {
         qb.push(
-            " OR EXISTS (SELECT 1 FROM public.pseudonyms p
+            " OR EXISTS (SELECT 1 FROM pseudonyms p
                 WHERE p.user_id = u.id AND p.account_id = ",
         )
         .push_bind(root_account_id)
@@ -2893,7 +2893,7 @@ pub async fn account_users_search(
     }
     if include_email {
         qb.push(
-            " OR EXISTS (SELECT 1 FROM public.communication_channels cc
+            " OR EXISTS (SELECT 1 FROM communication_channels cc
                 WHERE cc.user_id = u.id AND cc.path_type = 'email'
                   AND cc.workflow_state IN ('active', 'unconfirmed')
                   AND LOWER(cc.path) LIKE ",
@@ -2936,9 +2936,9 @@ pub async fn user_list_v2_by_unique_id(
     let mut q = sqlx::QueryBuilder::new(
         "SELECT p.unique_id AS address, p.user_id, u.uuid AS user_uuid,
                 p.account_id, u.name AS user_name, a.name AS account_name
-         FROM public.pseudonyms p
-         INNER JOIN public.users u ON u.id = p.user_id
-         INNER JOIN public.accounts a ON a.id = p.account_id
+         FROM pseudonyms p
+         INNER JOIN users u ON u.id = p.user_id
+         INNER JOIN accounts a ON a.id = p.account_id
          WHERE p.workflow_state <> 'deleted' AND p.account_id = ",
     );
     if let [id] = account_ids {
@@ -2961,18 +2961,18 @@ pub async fn user_list_v2_by_sis_user_id(
     sqlx::query_as(
         "SELECT p.sis_user_id AS address, p.user_id, u.uuid AS user_uuid,
                 p.account_id, u.name AS user_name, a.name AS account_name
-         FROM public.pseudonyms p
-         INNER JOIN public.users u ON u.id = p.user_id
-         INNER JOIN public.accounts a ON a.id = p.account_id
+         FROM pseudonyms p
+         INNER JOIN users u ON u.id = p.user_id
+         INNER JOIN accounts a ON a.id = p.account_id
          WHERE p.workflow_state <> 'deleted'
            AND p.account_id = ANY($1)
            AND p.sis_user_id = ANY($2)
          UNION ALL
          SELECT p.integration_id AS address, p.user_id, u.uuid AS user_uuid,
                 p.account_id, u.name AS user_name, a.name AS account_name
-         FROM public.pseudonyms p
-         INNER JOIN public.users u ON u.id = p.user_id
-         INNER JOIN public.accounts a ON a.id = p.account_id
+         FROM pseudonyms p
+         INNER JOIN users u ON u.id = p.user_id
+         INNER JOIN accounts a ON a.id = p.account_id
          WHERE p.workflow_state <> 'deleted'
            AND p.account_id = ANY($1)
            AND p.integration_id = ANY($2)",
@@ -2989,7 +2989,7 @@ pub async fn account_trusted_ids(
     root_account_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT managing_account_id FROM public.account_associations
+        "SELECT managing_account_id FROM account_associations
          WHERE account_id = $1 AND workflow_state = 'active'",
     )
     .bind(root_account_id)
@@ -3051,7 +3051,7 @@ pub async fn canvas_auth_provider_self_registration(
 ) -> Result<Option<(bool, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT jit_provisioning, auth_filter
-         FROM public.authentication_providers
+         FROM authentication_providers
          WHERE account_id = $1 AND auth_type = 'canvas' AND workflow_state = 'active'
          ORDER BY id ASC
          LIMIT 1",
@@ -3068,7 +3068,7 @@ pub async fn user_has_active_account_user(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.account_users
+            SELECT 1 FROM account_users
             WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active'
          )",
     )
@@ -3086,9 +3086,9 @@ pub async fn user_active_pronunciation_enrollment_types(
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.type
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
+         LEFT JOIN enrollment_terms et ON et.id = c.enrollment_term_id
          WHERE e.user_id = $1
            AND e.root_account_id = $2
            AND e.workflow_state = 'active'
@@ -3139,7 +3139,7 @@ pub async fn accept_user_terms(
 
 pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<Option<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT account_id, root_account_id FROM public.courses
+        "SELECT account_id, root_account_id FROM courses
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
@@ -3154,7 +3154,7 @@ pub async fn account_root_and_settings(
     sqlx::query_as(
         "SELECT CASE WHEN root_account_id IS NULL OR root_account_id = 0 THEN id ELSE root_account_id END,
                 settings
-         FROM public.accounts
+         FROM accounts
          WHERE id = $1 AND COALESCE(workflow_state, '') <> 'deleted'",
     )
     .bind(account_id)
@@ -3169,7 +3169,7 @@ pub async fn active_pseudonym_exists_in_account(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.pseudonyms
+            SELECT 1 FROM pseudonyms
             WHERE account_id = $1
               AND workflow_state <> 'deleted'
               AND unique_id_normalized = $2
@@ -3188,7 +3188,7 @@ pub async fn active_sis_pseudonym_exists_in_account(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.pseudonyms
+            SELECT 1 FROM pseudonyms
             WHERE account_id = $1
               AND workflow_state <> 'deleted'
               AND sis_user_id = $2
@@ -3327,8 +3327,9 @@ pub async fn user_has_splitable_merge_data(
     let cutoff = now - chrono::Duration::days(days);
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.user_merge_data
+            SELECT 1 FROM user_merge_data
             WHERE user_id = $1
+              AND id < 10000000000000
               AND workflow_state NOT IN ('deleted', 'failed')
               AND created_at > $2
          )",
@@ -3369,7 +3370,7 @@ pub async fn find_user_for_profile_settings(
         "SELECT id, name, short_name, sortable_name, workflow_state, uuid, lti_context_id,
                 time_zone, pronouns, avatar_state, subscribe_to_emails, show_user_services,
                 otp_secret_key_enc, otp_communication_channel_id
-         FROM public.users
+         FROM users
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(user_id)
@@ -3399,15 +3400,15 @@ pub async fn list_unretired_channels_full(
                 COALESCE(cc.bounce_count, 0) AS bounce_count,
                 cc.pseudonym_id, cc.confirmation_code,
                 (cc.path_type <> 'push' AND cc.workflow_state = 'active' AND EXISTS(
-                    SELECT 1 FROM public.communication_channels cc2
-                    INNER JOIN public.pseudonyms p2
+                    SELECT 1 FROM communication_channels cc2
+                    INNER JOIN pseudonyms p2
                       ON p2.user_id = cc2.user_id AND p2.workflow_state = 'active'
                     WHERE cc2.path_type = cc.path_type
                       AND LOWER(cc2.path) = LOWER(cc.path)
                       AND cc2.workflow_state = 'active'
                       AND cc2.user_id <> cc.user_id
                 )) AS has_merge_candidates
-         FROM public.communication_channels cc
+         FROM communication_channels cc
          WHERE cc.user_id = $1 AND cc.workflow_state <> 'retired'
          ORDER BY cc.position ASC, cc.id ASC",
     )
@@ -3439,14 +3440,14 @@ pub async fn list_active_pseudonyms_for_settings(
                 a.name AS account_name, a.settings AS account_settings,
                 ap.auth_type, ap.settings::text AS auth_settings,
                 EXISTS(
-                    SELECT 1 FROM public.authentication_providers ap2
+                    SELECT 1 FROM authentication_providers ap2
                     WHERE ap2.account_id = p.account_id
                       AND ap2.workflow_state = 'active'
                       AND ap2.auth_type <> 'canvas'
                 ) AS account_has_non_canvas_auth
-         FROM public.pseudonyms p
-         INNER JOIN public.accounts a ON a.id = p.account_id
-         LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+         FROM pseudonyms p
+         INNER JOIN accounts a ON a.id = p.account_id
+         LEFT JOIN authentication_providers ap ON ap.id = p.authentication_provider_id
          WHERE p.user_id = $1 AND p.workflow_state = 'active'
          ORDER BY p.position ASC, p.id ASC",
     )
@@ -3461,8 +3462,8 @@ pub async fn list_visible_access_tokens(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT t.id
-         FROM public.access_tokens t
-         LEFT JOIN public.developer_keys dk ON dk.id = t.developer_key_id
+         FROM access_tokens t
+         LEFT JOIN developer_keys dk ON dk.id = t.developer_key_id
          WHERE t.user_id = $1
            AND t.workflow_state IN ('active', 'pending')
            AND COALESCE(dk.internal_service, false) = false
@@ -3481,14 +3482,14 @@ pub async fn user_only_student_or_observer_in_root(
     let has_other_role: bool = sqlx::query_scalar(
         "SELECT (
             EXISTS(
-                SELECT 1 FROM public.account_users au
-                INNER JOIN public.accounts a ON a.id = au.account_id
+                SELECT 1 FROM account_users au
+                INNER JOIN accounts a ON a.id = au.account_id
                 WHERE au.user_id = $1
                   AND au.workflow_state = 'active'
                   AND (a.id = $2 OR a.root_account_id = $2)
             )
             OR EXISTS(
-                SELECT 1 FROM public.enrollments e
+                SELECT 1 FROM enrollments e
                 WHERE e.user_id = $1
                   AND e.root_account_id = $2
                   AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
@@ -3520,7 +3521,7 @@ pub async fn user_has_only_student_enrollments(
 ) -> Result<bool, sqlx::Error> {
     let is_admin: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.account_users
+            SELECT 1 FROM account_users
             WHERE account_id = $1 AND user_id = $2
          )",
     )
@@ -3533,7 +3534,7 @@ pub async fn user_has_only_student_enrollments(
     }
     let has_active: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments
+            SELECT 1 FROM enrollments
             WHERE user_id = $1 AND workflow_state = 'active'
          )",
     )
@@ -3545,7 +3546,7 @@ pub async fn user_has_only_student_enrollments(
     }
     let has_non_student: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments
+            SELECT 1 FROM enrollments
             WHERE user_id = $1
               AND workflow_state = 'active'
               AND type <> 'StudentEnrollment'
@@ -3563,8 +3564,8 @@ pub async fn user_has_participating_instructor_courses(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments e
-            INNER JOIN public.courses c ON c.id = e.course_id
+            SELECT 1 FROM enrollments e
+            INNER JOIN courses c ON c.id = e.course_id
             WHERE e.user_id = $1
               AND e.type IN ('TeacherEnrollment', 'TaEnrollment')
               AND e.workflow_state = 'active'
@@ -3631,7 +3632,7 @@ pub async fn find_known_user_row(
                 public, initial_enrollment_type, crocodoc_id, last_logged_out,
                 lti_context_id, turnitin_id, lti_id, pronouns, root_account_ids,
                 merged_into_user_id, instructure_identity_id
-         FROM public.users
+         FROM users
          WHERE id = $1",
     )
     .bind(user_id)
@@ -3667,8 +3668,8 @@ pub async fn show_user(pool: &PgPool, id: i64) -> Result<Option<ShowUserRow>, sq
                 u.otp_secret_key_enc IS NOT NULL AS has_otp, u.preferences,
                 u.merged_into_user_id, mu.name AS merged_into_user_name,
                 u.avatar_image_url, u.avatar_image_source, u.avatar_state
-         FROM public.users u
-         LEFT JOIN public.users mu ON mu.id = u.merged_into_user_id
+         FROM users u
+         LEFT JOIN users mu ON mu.id = u.merged_into_user_id
          WHERE u.id = $1",
     )
     .bind(id)
@@ -3720,14 +3721,14 @@ pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnr
                 t.name AS term_name,
                 cs.name AS section_name, es.state AS date_state, es.restricted_access,
                 es.state_is_current, es.access_is_current, es.state_valid_until
-         FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
-         JOIN public.roles r ON r.id = e.role_id
-         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
-         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         LEFT JOIN public.users au ON au.id = e.associated_user_id
-         LEFT JOIN public.users tu ON tu.id = e.temporary_enrollment_source_user_id
+         FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
+         JOIN roles r ON r.id = e.role_id
+         LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
+         LEFT JOIN course_sections cs ON cs.id = e.course_section_id
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
+         LEFT JOIN users au ON au.id = e.associated_user_id
+         LEFT JOIN users tu ON tu.id = e.temporary_enrollment_source_user_id
          WHERE e.user_id = $1 AND e.workflow_state <> 'deleted' AND c.workflow_state <> 'deleted'
          ORDER BY e.id",
     )
@@ -3751,9 +3752,9 @@ pub async fn show_login_accounts(pool: &PgPool, ids: &[i64]) -> Result<Vec<ShowL
     }
     sqlx::query_as(
         "SELECT a.id, a.name, a.settings,
-                EXISTS (SELECT 1 FROM public.authentication_providers ap
+                EXISTS (SELECT 1 FROM authentication_providers ap
                         WHERE ap.account_id = a.id AND ap.workflow_state = 'active' AND ap.auth_type = 'canvas') AS canvas_auth
-         FROM public.accounts a
+         FROM accounts a
          WHERE a.id = ANY($1)",
     )
     .bind(ids)
@@ -3765,7 +3766,7 @@ pub async fn show_auth_provider_types(pool: &PgPool, ids: &[i64]) -> Result<Vec<
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as("SELECT id, auth_type FROM public.authentication_providers WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, auth_type FROM authentication_providers WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -3777,7 +3778,7 @@ pub async fn user_has_any_pseudonym_in_account(
     user_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND user_id = $2)",
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms WHERE account_id = $1 AND user_id = $2)",
     )
     .bind(account_id)
     .bind(user_id)
@@ -3791,8 +3792,8 @@ pub async fn user_has_any_pseudonym_in_account(
 pub async fn show_enrollment_order(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     use sqlx::Row;
     let rows = sqlx::query(
-        "SELECT enrollments.*, courses.* FROM public.enrollments
-         LEFT OUTER JOIN public.courses ON courses.id = enrollments.course_id
+        "SELECT enrollments.*, courses.* FROM enrollments
+         LEFT OUTER JOIN courses ON courses.id = enrollments.course_id
          WHERE enrollments.user_id = $1
            AND (enrollments.workflow_state<>'deleted' AND courses.workflow_state<>'deleted')",
     )
@@ -3821,14 +3822,14 @@ pub struct ShowObserver {
 pub async fn show_observers(pool: &PgPool, student_id: i64, root_ids: &[i64]) -> Result<Vec<ShowObserver>, sqlx::Error> {
     sqlx::query_as(
         "SELECT u.id, u.name,
-           (SELECT path FROM public.communication_channels WHERE user_id = u.id AND path_type = 'email'
+           (SELECT path FROM communication_channels WHERE user_id = u.id AND path_type = 'email'
               AND workflow_state <> 'retired' ORDER BY position, id LIMIT 1) AS email,
-           (SELECT max(last_request_at) FROM public.pseudonyms WHERE user_id = u.id) AS last_request_at,
-           (SELECT account_id FROM public.pseudonyms WHERE user_id = u.id AND workflow_state <> 'deleted'
+           (SELECT max(last_request_at) FROM pseudonyms WHERE user_id = u.id) AS last_request_at,
+           (SELECT account_id FROM pseudonyms WHERE user_id = u.id AND workflow_state <> 'deleted'
               ORDER BY position, id LIMIT 1) AS pseudonym_account_id
-         FROM public.users u
+         FROM users u
          WHERE u.workflow_state = 'registered'
-           AND EXISTS (SELECT 1 FROM public.user_observers l WHERE l.user_id = $1 AND l.observer_id = u.id
+           AND EXISTS (SELECT 1 FROM user_observers l WHERE l.user_id = $1 AND l.observer_id = u.id
                        AND l.workflow_state <> 'deleted' AND (l.root_account_id = ANY($2) OR l.root_account_id IS NULL))
          ORDER BY u.id",
     )
@@ -3854,12 +3855,12 @@ pub struct ShowExtras {
 pub async fn show_extras(pool: &PgPool, user_id: i64, root_id: i64, split_days: i64) -> Result<ShowExtras, sqlx::Error> {
     sqlx::query_as(
         "SELECT
-           EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1 AND workflow_state <> 'deleted') AS account_users,
-           EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted') AS group_memberships,
-           EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $1 AND workflow_state <> 'deleted') AS observers,
-           EXISTS (SELECT 1 FROM public.user_merge_data WHERE user_id = $1 AND workflow_state NOT IN ('deleted', 'failed')
+           EXISTS (SELECT 1 FROM account_users WHERE user_id = $1 AND workflow_state <> 'deleted') AS account_users,
+           EXISTS (SELECT 1 FROM group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted') AS group_memberships,
+           EXISTS (SELECT 1 FROM user_observers WHERE user_id = $1 AND workflow_state <> 'deleted') AS observers,
+           EXISTS (SELECT 1 FROM user_merge_data WHERE user_id = $1 AND workflow_state NOT IN ('deleted', 'failed')
                    AND created_at > now() - make_interval(days => $3::int)) AS splittable,
-           EXISTS (SELECT 1 FROM public.content_tags ct JOIN public.learning_outcomes lo ON lo.id = ct.content_id
+           EXISTS (SELECT 1 FROM content_tags ct JOIN learning_outcomes lo ON lo.id = ct.content_id
                    WHERE ct.context_type = 'Account' AND ct.context_id = $2 AND ct.content_type = 'LearningOutcome'
                    AND ct.tag_type = 'learning_outcome_association' AND ct.workflow_state <> 'deleted') AS root_outcomes",
     )
@@ -3904,9 +3905,9 @@ pub async fn show_group_memberships(
         let group_id: i64 = r.try_get("group_id")?;
         let g: ShowGroupMembership = sqlx::query_as(
             "SELECT g.id AS group_id, g.name AS group_name,
-                    CASE g.context_type WHEN 'Course' THEN (SELECT name FROM public.courses WHERE id = g.context_id)
-                                        WHEN 'Account' THEN (SELECT name FROM public.accounts WHERE id = g.context_id) END AS context_name
-             FROM public.groups g WHERE g.id = $1",
+                    CASE g.context_type WHEN 'Course' THEN (SELECT name FROM courses WHERE id = g.context_id)
+                                        WHEN 'Account' THEN (SELECT name FROM accounts WHERE id = g.context_id) END AS context_name
+             FROM groups g WHERE g.id = $1",
         )
         .bind(group_id)
         .fetch_one(pool)
@@ -3920,7 +3921,7 @@ pub async fn show_group_memberships(
 /// active non-Canvas provider.
 pub async fn has_non_canvas_auth(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.authentication_providers
+        "SELECT EXISTS (SELECT 1 FROM authentication_providers
                         WHERE account_id = $1 AND workflow_state = 'active' AND auth_type <> 'canvas')",
     )
     .bind(account_id)
@@ -3930,7 +3931,7 @@ pub async fn has_non_canvas_auth(pool: &PgPool, account_id: i64) -> Result<bool,
 
 /// `user.associated_accounts.exists?`
 pub async fn has_account_associations(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.user_account_associations WHERE user_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_account_associations WHERE user_id = $1)")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -3941,7 +3942,7 @@ pub async fn has_account_associations(pool: &PgPool, user_id: i64) -> Result<boo
 /// associations.
 pub async fn active_merged_into_accounts(pool: &PgPool, user_id: i64) -> Result<Option<Vec<i64>>, sqlx::Error> {
     let next_of = |id: i64| async move {
-        sqlx::query_scalar::<_, Option<i64>>("SELECT merged_into_user_id FROM public.users WHERE id = $1")
+        sqlx::query_scalar::<_, Option<i64>>("SELECT merged_into_user_id FROM users WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await
@@ -3958,7 +3959,7 @@ pub async fn active_merged_into_accounts(pool: &PgPool, user_id: i64) -> Result<
     }
     for id in chain {
         let accounts: Vec<i64> = sqlx::query_scalar(
-            "SELECT account_id FROM public.user_account_associations WHERE user_id = $1 ORDER BY depth, account_id",
+            "SELECT account_id FROM user_account_associations WHERE user_id = $1 ORDER BY depth, account_id",
         )
         .bind(id)
         .fetch_all(pool)
@@ -3977,7 +3978,7 @@ pub async fn deleted_sis_login(
     sis_user_id: &str,
 ) -> Result<Option<(i64, i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT user_id, id, persistence_token FROM public.pseudonyms
+        "SELECT user_id, id, persistence_token FROM pseudonyms
          WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state = 'deleted'
          ORDER BY id LIMIT 1",
     )
@@ -4035,7 +4036,7 @@ pub async fn reactivate_sis_login(
 /// `account.pseudonyms.active.where(user_id:).sis.exists?`
 pub async fn has_active_sis_login_in(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms
                         WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active' AND sis_user_id IS NOT NULL)",
     )
     .bind(user_id)
@@ -4068,9 +4069,9 @@ pub async fn user_list_v1_logins(
     raw: &[String],
 ) -> Result<Vec<UserListV1Row>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT p.unique_id AS address, (SELECT name FROM public.users WHERE users.id = p.user_id) AS name,
+        "SELECT p.unique_id AS address, (SELECT name FROM users WHERE users.id = p.user_id) AS name,
                 p.user_id, p.account_id, p.sis_user_id
-         FROM public.pseudonyms p
+         FROM pseudonyms p
          WHERE p.workflow_state = 'active' AND p.account_id = ANY($1)
            AND (p.unique_id_normalized = ANY($2) OR p.sis_user_id = ANY($3))
          ORDER BY p.id",
@@ -4103,9 +4104,9 @@ pub async fn user_list_v1_emails(
     let state = if unretired { "cc.workflow_state <> 'retired'" } else { "cc.workflow_state = 'active'" };
     sqlx::query_as(&format!(
         "SELECT cc.path AS address, u.name, cc.user_id, cc.workflow_state
-         FROM public.pseudonyms p
-         JOIN public.users u ON u.id = p.user_id
-         JOIN public.communication_channels cc ON cc.user_id = u.id
+         FROM pseudonyms p
+         JOIN users u ON u.id = p.user_id
+         JOIN communication_channels cc ON cc.user_id = u.id
          WHERE p.workflow_state = 'active' AND p.account_id = ANY($1)
            AND {state} AND LOWER(cc.path) = ANY($2)
          ORDER BY p.id, cc.id"
@@ -4133,9 +4134,9 @@ pub async fn user_list_v1_sms(
 ) -> Result<Vec<UserListV1SmsRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT cc.path AS address, u.name, cc.user_id
-         FROM public.pseudonyms p
-         JOIN public.users u ON u.id = p.user_id
-         JOIN public.communication_channels cc ON cc.user_id = u.id
+         FROM pseudonyms p
+         JOIN users u ON u.id = p.user_id
+         JOIN communication_channels cc ON cc.user_id = u.id
          WHERE ($1::bigint[] IS NULL OR p.account_id = ANY($1)) AND p.workflow_state = 'active'
            AND cc.workflow_state = 'active'
            AND EXISTS (SELECT 1 FROM unnest($2::text[]) d WHERE starts_with(cc.path, d))
@@ -4170,7 +4171,7 @@ pub async fn user_list_v2_ccs(
     if !sms_like.is_empty() {
         let mut q = sqlx::QueryBuilder::new(format!(
             "SELECT cc.path AS address, cc.path_type, cc.user_id
-             FROM public.communication_channels cc
+             FROM communication_channels cc
              WHERE {state} AND cc.path_type = 'sms' AND ("
         ));
         let mut patterns = q.separated(" OR ");
@@ -4182,7 +4183,7 @@ pub async fn user_list_v2_ccs(
     if !emails_lower.is_empty() {
         let emails: Vec<UserListV2CcRow> = sqlx::query_as(&format!(
             "SELECT cc.path AS address, cc.path_type, cc.user_id
-             FROM public.communication_channels cc
+             FROM communication_channels cc
              WHERE {state} AND cc.path_type IN ('email', 'personal_email') AND LOWER(cc.path) = ANY($1)"
         ))
         .bind(emails_lower)
@@ -4207,7 +4208,7 @@ pub struct UserListPseudonym {
 pub async fn user_list_pseudonyms(pool: &PgPool, user_id: i64) -> Result<Vec<UserListPseudonym>, sqlx::Error> {
     sqlx::query_as(
         "SELECT p.account_id, a.name AS account_name, p.unique_id, p.sis_user_id, p.workflow_state, p.position
-         FROM public.pseudonyms p JOIN public.accounts a ON a.id = p.account_id
+         FROM pseudonyms p JOIN accounts a ON a.id = p.account_id
          WHERE p.user_id = $1 ORDER BY p.position, p.id",
     )
     .bind(user_id)
@@ -4275,10 +4276,10 @@ pub async fn incomplete_registration(
     // create_user takes the first active login, then checks its user.
     sqlx::query_as(
         "SELECT u.id, p.id, p.persistence_token FROM
-           (SELECT id, user_id, persistence_token FROM public.pseudonyms
+           (SELECT id, user_id, persistence_token FROM pseudonyms
             WHERE account_id = $1 AND workflow_state = 'active' AND unique_id_normalized = $2
             ORDER BY id LIMIT 1) p
-         JOIN public.users u ON u.id = p.user_id
+         JOIN users u ON u.id = p.user_id
          WHERE u.workflow_state IN ('creation_pending', 'pending_approval')",
     )
     .bind(account_id)
@@ -4291,8 +4292,8 @@ pub async fn incomplete_registration(
 /// authentication provider.
 pub async fn unique_id_taken(pool: &PgPool, account_id: i64, unique_id: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms p
-                        LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms p
+                        LEFT JOIN authentication_providers ap ON ap.id = p.authentication_provider_id
                         WHERE p.account_id = $1 AND p.workflow_state <> 'deleted' AND LOWER(p.unique_id) = LOWER($2)
                           AND (ap.auth_type IS NULL OR ap.auth_type IN ('canvas', 'cas', 'ldap', 'saml')))",
     )
@@ -4318,15 +4319,15 @@ pub async fn self_enrollment_course(pool: &PgPool, root_id: i64, code: &str, now
         "SELECT c.id, c.self_enrollment, c.sis_source_id, c.self_enrollment_limit,
                 (c.workflow_state = 'completed' OR COALESCE(
                   CASE WHEN c.restrict_enrollments_to_course_dates THEN c.conclude_at END,
-                  (SELECT o.end_at FROM public.enrollment_dates_overrides o
+                  (SELECT o.end_at FROM enrollment_dates_overrides o
                    WHERE o.enrollment_term_id = t.id AND o.enrollment_type = 'StudentEnrollment' ORDER BY o.id LIMIT 1),
                   t.end_at, $3) < $3) AS concluded,
                 ARRAY(WITH RECURSIVE chain(id, settings, parent, depth) AS (
-                        SELECT a.id, a.settings, a.parent_account_id, 0 FROM public.accounts a WHERE a.id = c.account_id
+                        SELECT a.id, a.settings, a.parent_account_id, 0 FROM accounts a WHERE a.id = c.account_id
                         UNION ALL
-                        SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM public.accounts a JOIN chain ON a.id = chain.parent)
+                        SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM accounts a JOIN chain ON a.id = chain.parent)
                       SELECT settings FROM chain ORDER BY depth) AS account_settings
-         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         FROM courses c LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id
          WHERE c.root_account_id = $1 AND c.self_enrollment_code = $2 AND c.workflow_state <> 'deleted'
          ORDER BY c.id LIMIT 1",
     )
@@ -4340,7 +4341,7 @@ pub async fn self_enrollment_course(pool: &PgPool, root_id: i64, code: &str, now
 /// `ObserverPairingCode.active.where(code:).first`: (student, code id).
 pub async fn active_pairing_code(pool: &PgPool, code: &str, now: NaiveDateTime) -> Result<Option<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT user_id, id FROM public.observer_pairing_codes
+        "SELECT user_id, id FROM observer_pairing_codes
          WHERE code = $1 AND workflow_state <> 'deleted' AND expires_at > $2 ORDER BY id LIMIT 1",
     )
     .bind(code)
@@ -4587,7 +4588,7 @@ pub struct UserBasics {
 }
 
 pub async fn user_basics(pool: &PgPool, id: i64) -> Result<Option<UserBasics>, sqlx::Error> {
-    sqlx::query_as("SELECT name, short_name, sortable_name, created_at, uuid FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT name, short_name, sortable_name, created_at, uuid FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -4597,7 +4598,7 @@ pub async fn user_basics(pool: &PgPool, id: i64) -> Result<Option<UserBasics>, s
 pub async fn row_json(pool: &PgPool, table: &str, id: i64) -> Result<Option<String>, sqlx::Error> {
     let allowed = ["users", "pseudonyms", "communication_channels", "courses"];
     assert!(allowed.contains(&table));
-    sqlx::query_scalar(&format!("SELECT row_to_json(t)::text FROM public.{table} t WHERE id = $1"))
+    sqlx::query_scalar(&format!("SELECT row_to_json(t)::text FROM {table} t WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -4607,9 +4608,9 @@ pub async fn row_json(pool: &PgPool, table: &str, id: i64) -> Result<Option<Stri
 /// another user with an active channel of this type and path and an active login.
 pub async fn channel_has_merge_candidates(pool: &PgPool, path: &str, path_type: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.communication_channels cc
+        "SELECT EXISTS (SELECT 1 FROM communication_channels cc
                         WHERE cc.workflow_state = 'active' AND cc.path_type = $2 AND LOWER(cc.path) = LOWER($1)
-                          AND EXISTS (SELECT 1 FROM public.pseudonyms p WHERE p.user_id = cc.user_id AND p.workflow_state = 'active'))",
+                          AND EXISTS (SELECT 1 FROM pseudonyms p WHERE p.user_id = cc.user_id AND p.workflow_state = 'active'))",
     )
     .bind(path)
     .bind(path_type)
@@ -4621,7 +4622,7 @@ pub async fn channel_has_merge_candidates(pool: &PgPool, path: &str, path_type: 
 /// match (callers refuse an ambiguous auth type).
 pub async fn active_auth_providers(pool: &PgPool, account_id: i64, key: &str) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.authentication_providers
+        "SELECT id FROM authentication_providers
          WHERE account_id = $1 AND workflow_state = 'active' AND (auth_type = $2 OR id::text = $2) ORDER BY id",
     )
     .bind(account_id)
@@ -4632,7 +4633,7 @@ pub async fn active_auth_providers(pool: &PgPool, account_id: i64, key: &str) ->
 
 pub async fn unique_id_taken_for_provider(pool: &PgPool, account_id: i64, unique_id: &str, provider_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms
                         WHERE account_id = $1 AND workflow_state <> 'deleted' AND LOWER(unique_id) = LOWER($2)
                           AND authentication_provider_id = $3)",
     )
@@ -4671,7 +4672,7 @@ pub async fn set_user_time_zone_locale(
 /// `perform_sis_reactivation`'s `@context.pseudonyms.where(sis_user_id:, workflow_state: "deleted")`.
 pub async fn deleted_sis_login_exists(pool: &PgPool, account_id: i64, sis: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state = 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state = 'deleted')",
     )
     .bind(account_id)
     .bind(sis)
@@ -4705,9 +4706,9 @@ pub async fn merge_user(pool: &PgPool, id: i64) -> Result<Option<MergeUserRow>, 
     sqlx::query_as(
         "SELECT u.id, u.name, u.workflow_state, u.preferences, u.avatar_state, u.avatar_image_source, u.avatar_image_url, u.avatar_image_updated_at, u.uuid, u.lti_id, u.lti_context_id,
                 u.root_account_ids,
-                EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = u.id) AS has_enrollment,
-                EXISTS (SELECT 1 FROM public.account_users a WHERE a.user_id = u.id AND a.workflow_state <> 'deleted') AS has_account_user
-         FROM public.users u WHERE u.id = $1",
+                EXISTS (SELECT 1 FROM enrollments e WHERE e.user_id = u.id) AS has_enrollment,
+                EXISTS (SELECT 1 FROM account_users a WHERE a.user_id = u.id AND a.workflow_state <> 'deleted') AS has_account_user
+         FROM users u WHERE u.id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -4724,9 +4725,9 @@ pub async fn split_channel_conflicts(
 ) -> Result<Vec<(i64, i64, String, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.id, other.id, other.workflow_state, r.id
-           FROM public.user_merge_data_records r
-           JOIN public.communication_channels c ON c.id = r.context_id AND c.user_id = $2
-           JOIN public.communication_channels other ON other.user_id = $3
+           FROM user_merge_data_records r
+           JOIN communication_channels c ON c.id = r.context_id AND c.user_id = $2
+           JOIN communication_channels other ON other.user_id = $3
                 AND other.path_type = c.path_type AND LOWER(other.path) = LOWER(c.path)
           WHERE r.user_merge_data_id = $1 AND r.context_type = 'CommunicationChannel'
             AND r.previous_user_id = $3 ORDER BY r.id, other.position, other.id",
@@ -4845,7 +4846,7 @@ async fn merge_duplicate_channels(
 /// `sis_user_id:<value>` in a root account: the users of its non-deleted logins.
 pub async fn users_by_sis_id(pool: &PgPool, root_id: i64, sis: &str) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.pseudonyms
+        "SELECT DISTINCT user_id FROM pseudonyms
          WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state <> 'deleted' ORDER BY user_id",
     )
     .bind(root_id)
@@ -4896,7 +4897,7 @@ pub async fn merge_id_items(pool: &PgPool, user: i64) -> Result<Vec<(&'static st
     let mut items = Vec::new();
     for &(ty, table, column) in ID_ITEMS {
         let condition = if table == "conversation_messages" { " AND conversation_id IS NULL" } else { "" };
-        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM public.{table} WHERE {column} = $1{condition} ORDER BY id"))
+        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {table} WHERE {column} = $1{condition} ORDER BY id"))
             .bind(user).fetch_all(pool).await?;
         if !ids.is_empty() {
             items.push((ty, ids));
@@ -4907,7 +4908,7 @@ pub async fn merge_id_items(pool: &PgPool, user: i64) -> Result<Vec<(&'static st
 
 pub async fn split_first_login(pool: &PgPool, md: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT p.unique_id FROM public.pseudonyms p JOIN public.user_merge_data_records r ON r.context_id = p.id
+        "SELECT p.unique_id FROM pseudonyms p JOIN user_merge_data_records r ON r.context_id = p.id
          WHERE r.user_merge_data_id = $1 AND r.context_type = 'Pseudonym' ORDER BY p.id LIMIT 1",
     )
     .bind(md)
@@ -4982,6 +4983,7 @@ async fn move_observees(
 /// Returns how many root account associations the target gained.
 pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, Vec<i64>), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, w.target.id).await?;
+    let (login, active) = (scope.login_shard(), scope.active_shard());
     let (from, target, now) = (scope.stored(w.from.id)?, scope.stored(w.target.id)?, w.now);
     let tx = &mut scope.tx;
     if let Some(confirmation) = w.confirmation {
@@ -5008,7 +5010,7 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
     for (uid, ty, item) in &w.items {
         sqlx::query("INSERT INTO user_merge_data_items (user_merge_data_id, user_id, item_type, item) VALUES ($1, $2, $3, $4)")
             .bind(md)
-            .bind(uid)
+            .bind(crate::shards::relative_to(*uid, login, active)?)
             .bind(ty)
             .bind(item)
             .execute(&mut **tx)
@@ -5137,22 +5139,53 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
            FROM context_module_progressions f JOIN context_module_progressions t USING (context_module_id)
            WHERE f.user_id = $1 AND t.user_id = $2)",
     ).bind(from).bind(target).execute(&mut **tx).await?;
-    if let Some(plan) = &w.enrollments {
-        crate::users_merge_enrollments::write_move(&mut **tx, md, plan, from, target, now).await?;
+    let target_is_default = canvas_core::id::GlobalId(w.target.id).shard() == 0;
+    if target_is_default {
+        if let Some(plan) = &w.enrollments {
+            crate::users_merge_enrollments::write_move(&mut **tx, md, plan, from, target, now).await?;
+        }
+        move_observees(tx, md, from, target, now).await?;
     }
-    move_observees(tx, md, from, target, now).await?;
-    // logins: after the target's last position
-    let ps_max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(position), 0)::bigint FROM pseudonyms WHERE user_id = $1")
-        .bind(target)
-        .fetch_one(&mut **tx)
-        .await?;
-    let ps = add_records(tx, md, "Pseudonym", "pseudonyms", from, "").await?;
-    sqlx::query("UPDATE pseudonyms SET user_id = $2, position = position + $3, updated_at = NOW() WHERE id = ANY($1)")
-        .bind(&ps)
-        .bind(target)
-        .bind(ps_max as i32)
+    // logins: OSS `from_user.associated_shards` is `[Shard.default]`, so only
+    // default-shard pseudonyms (`id < 10_000_000_000_000`) are moved.
+    let all_ps: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, workflow_state FROM pseudonyms WHERE user_id = $1 AND id < 10000000000000 ORDER BY id",
+    )
+    .bind(w.from.id)
+    .fetch_all(pool)
+    .await?;
+    let mut same_shard_ps = Vec::new();
+    let mut foreign_ps = Vec::new();
+    for (p_id, p_ws) in &all_ps {
+        let stored_pid = crate::shards::relative_to(*p_id, login, active)?;
+        sqlx::query(
+            "INSERT INTO user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
+             VALUES ($1, $2, $3, 'Pseudonym', $4)",
+        )
+        .bind(md)
+        .bind(stored_pid)
+        .bind(from)
+        .bind(p_ws)
         .execute(&mut **tx)
         .await?;
+        if target_is_default {
+            same_shard_ps.push(stored_pid);
+        } else {
+            foreign_ps.push(*p_id);
+        }
+    }
+    if !same_shard_ps.is_empty() {
+        let ps_max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(position), 0)::bigint FROM pseudonyms WHERE user_id = $1")
+            .bind(target)
+            .fetch_one(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE pseudonyms SET user_id = $2, position = position + $3, updated_at = NOW() WHERE id = ANY($1)")
+            .bind(&same_shard_ps)
+            .bind(target)
+            .bind(ps_max as i32)
+            .execute(&mut **tx)
+            .await?;
+    }
     for &id in &w.override_students {
         crate::enrollments_store::soft_delete_override_student(tx, id, now).await?;
     }
@@ -5191,7 +5224,11 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
         .bind(from).bind(target).execute(&mut **tx).await?;
     sqlx::query("UPDATE calendar_events SET context_id = $2, context_code = $3 WHERE context_type = 'User' AND context_id = $1")
         .bind(from).bind(target).bind(format!("user_{target}")).execute(&mut **tx).await?;
-    let gained = crate::courses_rows::sync_user_account_associations(tx, target, false, now).await?;
+    let mut gained = if target_is_default {
+        crate::courses_rows::sync_user_account_associations(tx, target, false, now).await?
+    } else {
+        0
+    };
     sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1").bind(target).bind(now).execute(&mut **tx).await?;
     // `from_user.update!(merged_into_user:)` and `from_user.destroy`
     sqlx::query(
@@ -5211,14 +5248,57 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
         .await?;
     crate::accounts_ext_rows::remove_user_links(tx, from, now).await?;
     crate::users_destroy_rows::delete_gradebook_filters(tx, from).await?;
-    crate::courses_rows::sync_user_account_associations(tx, from, false, now).await?;
+    if target_is_default {
+        crate::courses_rows::sync_user_account_associations(tx, from, false, now).await?;
+    }
     sqlx::query("UPDATE user_merge_data SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
         .bind(md)
         .bind(now)
         .execute(&mut **tx)
         .await?;
+    let target_state: String = sqlx::query_scalar("SELECT workflow_state FROM users WHERE id = $1")
+        .bind(target)
+        .fetch_one(&mut **tx)
+        .await?;
     let changed = scope.returned_slice(changed)?;
     scope.tx.commit().await?;
+    for (ps_shard, ps_ids) in crate::shards::group_by_shard(&foreign_ps) {
+        let mut ps_scope = crate::shards::WriteScope::for_shard(pool, ps_shard).await?;
+        let ps_target = ps_scope.stored(w.target.id)?;
+        let ps_max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(position), 0)::bigint FROM pseudonyms WHERE user_id = $1")
+            .bind(ps_target)
+            .fetch_one(&mut *ps_scope.tx)
+            .await?;
+        sqlx::query("UPDATE pseudonyms SET user_id = $2, position = position + $3, updated_at = NOW() WHERE id = ANY($1)")
+            .bind(ps_scope.stored_slice(&ps_ids)?)
+            .bind(ps_target)
+            .bind(ps_max as i32)
+            .execute(&mut *ps_scope.tx)
+            .await?;
+        ps_scope.tx.commit().await?;
+    }
+    if canvas_core::id::GlobalId(w.target.id).shard() != 0 {
+        gained += crate::courses_rows::sync_user_account_associations_on_shard(
+            pool,
+            0,
+            w.target.id,
+            &target_state,
+            w.target_preferences.as_deref().or(w.target.preferences.as_deref()),
+            false,
+            now,
+        )
+        .await?;
+        crate::courses_rows::sync_user_account_associations_on_shard(
+            pool,
+            0,
+            w.from.id,
+            "deleted",
+            w.from.preferences.as_deref(),
+            false,
+            now,
+        )
+        .await?;
+    }
     Ok((gained, changed))
 }
 
@@ -5231,7 +5311,7 @@ pub struct MergeDataRow {
 /// `UserMergeData.active.splitable.where(user_id:)`, newest first.
 pub async fn splitable_merge_data(pool: &PgPool, user_id: i64, cutoff: NaiveDateTime) -> Result<Vec<MergeDataRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, from_user_id FROM public.user_merge_data
+        "SELECT id, from_user_id FROM user_merge_data
          WHERE user_id = $1 AND workflow_state NOT IN ('deleted', 'failed') AND created_at > $2
          ORDER BY created_at DESC",
     )
@@ -5242,7 +5322,7 @@ pub async fn splitable_merge_data(pool: &PgPool, user_id: i64, cutoff: NaiveDate
 }
 
 pub async fn merge_items(pool: &PgPool, md: i64) -> Result<Vec<(i64, String, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT user_id, item_type, item FROM public.user_merge_data_items WHERE user_merge_data_id = $1 ORDER BY id")
+    sqlx::query_as("SELECT user_id, item_type, item FROM user_merge_data_items WHERE user_merge_data_id = $1 ORDER BY id")
         .bind(md)
         .fetch_all(pool)
         .await
@@ -5270,6 +5350,7 @@ pub struct SplitWrite<'a> {
 /// Returns how many root account associations the restored user gained.
 pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<(usize, Vec<i64>), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, w.source).await?;
+    let (login, active) = (scope.login_shard(), scope.active_shard());
     let (source, restored, md, now) = (
         scope.stored(w.source)?,
         scope.stored(w.restored)?,
@@ -5300,18 +5381,34 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<(usize, 
     .bind(now)
     .execute(&mut **tx)
     .await?;
-    let ps: Vec<i64> = sqlx::query_scalar(
+    let ps_raw: Vec<i64> = sqlx::query_scalar(
         "SELECT context_id FROM user_merge_data_records WHERE user_merge_data_id = $1 AND context_type = 'Pseudonym' ORDER BY id",
     )
     .bind(md)
     .fetch_all(&mut **tx)
     .await?;
-    sqlx::query("UPDATE pseudonyms SET user_id = $2, updated_at = $3 WHERE id = ANY($1)")
-        .bind(&ps)
-        .bind(restored)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
+    let ps_global: Vec<i64> = ps_raw
+        .iter()
+        .map(|&v| crate::shards::relative_to(v, active, login))
+        .collect::<Result<_, _>>()?;
+    let source_shard = canvas_core::id::GlobalId(w.source).shard();
+    let mut ps = Vec::new();
+    let mut foreign_ps = Vec::new();
+    for (&raw_id, &glob_id) in ps_raw.iter().zip(ps_global.iter()) {
+        if canvas_core::id::GlobalId(glob_id).shard() == source_shard {
+            ps.push(raw_id);
+        } else {
+            foreign_ps.push(glob_id);
+        }
+    }
+    if !ps.is_empty() {
+        sqlx::query("UPDATE pseudonyms SET user_id = $2, updated_at = $3 WHERE id = ANY($1)")
+            .bind(&ps)
+            .bind(restored)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+    }
     sqlx::query(
         "DELETE FROM user_past_lti_ids WHERE user_id = $1 AND user_lti_id =
          (SELECT lti_id FROM users WHERE id = $2)",
@@ -5425,8 +5522,18 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<(usize, 
             state.started_at, state.valid_until, state.restricted, now,
         ).await?;
     }
-    let gained = crate::courses_rows::sync_user_account_associations(tx, restored, false, now).await?;
+    let mut gained = crate::courses_rows::sync_user_account_associations(tx, restored, false, now).await?;
     crate::courses_rows::sync_user_account_associations(tx, source, false, now).await?;
+    let source_state: (String, Option<String>) =
+        sqlx::query_as("SELECT workflow_state, preferences FROM users WHERE id = $1")
+            .bind(source)
+            .fetch_one(&mut **tx)
+            .await?;
+    let restored_prefs: Option<String> =
+        sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
+            .bind(restored)
+            .fetch_one(&mut **tx)
+            .await?;
     sqlx::query("UPDATE user_merge_data SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(md)
         .bind(now)
@@ -5440,6 +5547,38 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<(usize, 
         .await?;
     let changed = scope.returned_slice(changed)?;
     scope.tx.commit().await?;
+    for (ps_shard, ps_ids) in crate::shards::group_by_shard(&foreign_ps) {
+        let mut ps_scope = crate::shards::WriteScope::for_shard(pool, ps_shard).await?;
+        sqlx::query("UPDATE pseudonyms SET user_id = $2, updated_at = $3 WHERE id = ANY($1)")
+            .bind(ps_scope.stored_slice(&ps_ids)?)
+            .bind(ps_scope.stored(w.restored)?)
+            .bind(now)
+            .execute(&mut *ps_scope.tx)
+            .await?;
+        ps_scope.tx.commit().await?;
+    }
+    if source_shard != 0 {
+        gained += crate::courses_rows::sync_user_account_associations_on_shard(
+            pool,
+            0,
+            w.restored,
+            "registered",
+            restored_prefs.as_deref(),
+            false,
+            now,
+        )
+        .await?;
+        crate::courses_rows::sync_user_account_associations_on_shard(
+            pool,
+            0,
+            w.source,
+            &source_state.0,
+            source_state.1.as_deref(),
+            false,
+            now,
+        )
+        .await?;
+    }
     Ok((gained, changed))
 }
 
@@ -5460,7 +5599,7 @@ pub async fn course_grading_standard_or_default(
             e.term_end_at.is_some_and(|t| t <= now)
         };
     let course_gs: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT grading_standard_id FROM public.courses WHERE id = $1")
+        sqlx::query_scalar("SELECT grading_standard_id FROM courses WHERE id = $1")
             .bind(e.course_id)
             .fetch_optional(pool)
             .await?;
@@ -5470,10 +5609,10 @@ pub async fn course_grading_standard_or_default(
         None => {
             sqlx::query_scalar(
                 "WITH RECURSIVE chain(id, parent, gs, depth) AS (
-                   SELECT id, parent_account_id, grading_standard_id, 0 FROM public.accounts WHERE id = $1
+                   SELECT id, parent_account_id, grading_standard_id, 0 FROM accounts WHERE id = $1
                    UNION ALL
                    SELECT a.id, a.parent_account_id, a.grading_standard_id, c.depth + 1
-                   FROM public.accounts a JOIN chain c ON a.id = c.parent WHERE c.depth < 50
+                   FROM accounts a JOIN chain c ON a.id = c.parent WHERE c.depth < 50
                  )
                  SELECT gs FROM chain WHERE gs IS NOT NULL ORDER BY depth LIMIT 1",
             )
@@ -5487,7 +5626,7 @@ pub async fn course_grading_standard_or_default(
             sqlx::query_as(
                 "SELECT data, version, COALESCE(points_based, FALSE),
                         COALESCE(scaling_factor::float8, 1.0)
-                 FROM public.grading_standards WHERE id = $1",
+                 FROM grading_standards WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(pool)
@@ -5510,7 +5649,7 @@ pub async fn course_grading_standard_or_default(
 
 /// Whether a `plugin_settings` row exists for `name` (a configured plugin).
 pub async fn plugin_setting_exists(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.plugin_settings WHERE name = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plugin_settings WHERE name = $1)")
         .bind(name)
         .fetch_one(pool)
         .await
@@ -5519,7 +5658,7 @@ pub async fn plugin_setting_exists(pool: &PgPool, name: &str) -> Result<bool, sq
 /// Whether `User#email_channel` would find one: an unretired email channel.
 pub async fn has_unretired_email_channel(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.communication_channels
+        "SELECT EXISTS (SELECT 1 FROM communication_channels
                         WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired')",
     )
     .bind(user_id)
@@ -5545,7 +5684,7 @@ pub async fn observation_link_roots(
     root_account_ids: Option<&[i64]>,
 ) -> Result<Vec<Option<i64>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT root_account_id FROM public.user_observers
+        "SELECT root_account_id FROM user_observers
          WHERE observer_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
            AND ($3::bigint[] IS NULL OR root_account_id = ANY($3) OR root_account_id IS NULL)
          ORDER BY id",
@@ -5566,7 +5705,7 @@ pub async fn linked_observer_enrollments(
     root_account_ids: &[i64],
 ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, root_account_id FROM public.enrollments
+        "SELECT id, root_account_id FROM enrollments
          WHERE user_id = $1 AND type = 'ObserverEnrollment' AND associated_user_id = $2
            AND workflow_state <> 'deleted' AND root_account_id = ANY($3)
          ORDER BY id",
@@ -5582,9 +5721,9 @@ pub async fn linked_observer_enrollments(
 /// for the user, by id.
 pub async fn adminable_accounts(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT a.id, a.name FROM public.accounts a
+        "SELECT a.id, a.name FROM accounts a
          WHERE a.workflow_state = 'active'
-           AND a.id IN (SELECT account_id FROM public.account_users WHERE user_id = $1 AND workflow_state = 'active')
+           AND a.id IN (SELECT account_id FROM account_users WHERE user_id = $1 AND workflow_state = 'active')
          ORDER BY a.id",
     )
     .bind(user_id)
@@ -5595,7 +5734,7 @@ pub async fn adminable_accounts(pool: &PgPool, user_id: i64) -> Result<Vec<(i64,
 /// `Account.root_accounts.active.non_shadow`: (id, name, settings YAML), in Rails' SQL heap order.
 pub async fn active_root_accounts(pool: &PgPool) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, settings FROM public.accounts
+        "SELECT id, name, settings FROM accounts
          WHERE root_account_id = 0 AND id <> 0 AND workflow_state <> 'deleted'
            AND id >= 0 AND id < 10000000000000",
     )
@@ -5622,10 +5761,10 @@ pub async fn active_student_enrollments_in_course(
                 c.enrollment_term_id AS term_id,
                 et.start_at AS term_start_at, et.end_at AS term_end_at,
                 s.current_score, s.override_score
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-         LEFT JOIN public.scores s
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
+         LEFT JOIN enrollment_terms et ON et.id = c.enrollment_term_id
+         LEFT JOIN scores s
            ON s.enrollment_id = e.id AND s.course_score = true AND s.workflow_state = 'active'
          WHERE e.user_id = $1 AND e.course_id = $2
            AND e.type = 'StudentEnrollment' AND e.workflow_state <> 'deleted'
@@ -5641,7 +5780,7 @@ pub async fn active_student_enrollments_in_course(
 /// stored pronouns.
 pub async fn context_user_name(pool: &PgPool, user_id: i64) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
     let row: Option<(Option<String>, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT short_name, name, pronouns FROM public.users WHERE id = $1")
+        sqlx::query_as("SELECT short_name, name, pronouns FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(pool)
             .await?;
@@ -5672,7 +5811,7 @@ pub async fn linkable_student_enrollments(
     sqlx::query_as(
         "SELECT e.id, e.course_id, e.course_section_id, e.root_account_id, e.workflow_state,
                 e.start_at, e.end_at, e.sis_batch_id
-         FROM public.enrollments e
+         FROM enrollments e
          WHERE e.user_id = $1 AND e.type = 'StudentEnrollment'
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted')
            AND e.root_account_id = ANY($2)
@@ -5693,7 +5832,7 @@ pub async fn observer_enrollment_in_section(
     section_id: i64,
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state FROM public.enrollments
+        "SELECT id, workflow_state FROM enrollments
          WHERE user_id = $1 AND type = 'ObserverEnrollment' AND associated_user_id = $2
            AND course_section_id = $3
          ORDER BY id LIMIT 1",
@@ -5751,10 +5890,10 @@ pub async fn invite_existing_rows(
 ) -> Result<Vec<(String, i64, Option<String>, i64, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT cc.path, p.user_id, u.uuid, p.account_id, u.name, a.name
-         FROM public.pseudonyms p
-         JOIN public.users u ON u.id = p.user_id
-         JOIN public.communication_channels cc ON cc.user_id = u.id
-         JOIN public.accounts a ON a.id = p.account_id
+         FROM pseudonyms p
+         JOIN users u ON u.id = p.user_id
+         JOIN communication_channels cc ON cc.user_id = u.id
+         JOIN accounts a ON a.id = p.account_id
          WHERE p.workflow_state <> 'deleted' AND p.account_id = $1
            AND cc.path_type = 'email' AND LOWER(cc.path) = $2 AND cc.workflow_state <> 'retired'",
     )
@@ -5767,8 +5906,8 @@ pub async fn invite_existing_rows(
 /// The same scope with an unconfirmed matching channel (retired included).
 pub async fn invite_unconfirmed_exists(pool: &PgPool, root_id: i64, email_lower: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms p
-                        JOIN public.communication_channels cc ON cc.user_id = p.user_id
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms p
+                        JOIN communication_channels cc ON cc.user_id = p.user_id
                         WHERE p.workflow_state <> 'deleted' AND p.account_id = $1
                           AND cc.path_type = 'email' AND LOWER(cc.path) = $2
                           AND cc.workflow_state = 'unconfirmed')",
@@ -5781,13 +5920,13 @@ pub async fn invite_unconfirmed_exists(pool: &PgPool, root_id: i64, email_lower:
 
 /// A user's uuid.
 pub async fn user_uuid(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT uuid FROM public.users WHERE id = $1").bind(user_id).fetch_optional(pool).await.map(Option::flatten)
+    sqlx::query_scalar("SELECT uuid FROM users WHERE id = $1").bind(user_id).fetch_optional(pool).await.map(Option::flatten)
 }
 
 /// `@domain_root_account.pseudonym_users.find(user_id)` check (`users#expire_mobile_sessions`).
 pub async fn user_has_pseudonym_in_account(pool: &PgPool, root_account_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND user_id = $2 AND workflow_state <> 'deleted')",
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms WHERE account_id = $1 AND user_id = $2 AND workflow_state <> 'deleted')",
     )
     .bind(root_account_id)
     .bind(user_id)
@@ -5800,7 +5939,7 @@ pub async fn bookmark_credentials(
     pool: &PgPool, user_id: i64, service: &str,
 ) -> Result<Option<(Option<String>, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT service_user_name, crypted_password, password_salt FROM public.user_services
+        "SELECT service_user_name, crypted_password, password_salt FROM user_services
          WHERE user_id = $1 AND type = 'BookmarkService' AND service = $2 ORDER BY id LIMIT 1",
     )
     .bind(user_id)
@@ -5867,7 +6006,7 @@ pub async fn register_service(
 
 /// `AccountNotification.find(id)` existence check (`users#close_notification`).
 pub async fn account_notification_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.account_notifications WHERE id = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM account_notifications WHERE id = $1)")
         .bind(id)
         .fetch_one(pool)
         .await
@@ -5876,7 +6015,7 @@ pub async fn account_notification_exists(pool: &PgPool, id: i64) -> Result<bool,
 /// `@current_user.email_channel.try(:id)` (`profile#toggle_disable_inbox`).
 pub async fn user_active_email_channel_id(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.communication_channels \
+        "SELECT id FROM communication_channels \
          WHERE user_id = $1 AND path_type = 'email' AND workflow_state IN ('active', 'unconfirmed') \
          ORDER BY position ASC, id ASC LIMIT 1",
     )
@@ -5919,7 +6058,7 @@ pub async fn find_communication_channel_by_id(
     channel_id: i64,
 ) -> Result<Option<UserCommChannelIdRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id FROM public.communication_channels
+        "SELECT id FROM communication_channels
          WHERE id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
     )
     .bind(channel_id)
@@ -5933,7 +6072,7 @@ pub async fn list_splitable_merge_from_user_ids(
     user_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT from_user_id FROM public.user_merge_data
+        "SELECT from_user_id FROM user_merge_data
          WHERE user_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -5958,8 +6097,8 @@ pub async fn user_graded_submissions_page(
 ) -> Result<Vec<(i64, i64, i64, Option<NaiveDateTime>)>, sqlx::Error> {
     let mut sql = String::from(
         "SELECT DISTINCT s.id, s.assignment_id, a.context_id, s.graded_at
-         FROM public.submissions s
-         JOIN public.assignments a ON a.id = s.assignment_id
+         FROM submissions s
+         JOIN assignments a ON a.id = s.assignment_id
          WHERE s.user_id = $1
            AND ((s.score IS NOT NULL AND s.workflow_state = 'graded') OR s.excused = true)",
     );
@@ -5969,7 +6108,7 @@ pub async fn user_graded_submissions_page(
     if only_current_enrollments {
         sql.push_str(
             " AND EXISTS(
-                SELECT 1 FROM public.enrollments e
+                SELECT 1 FROM enrollments e
                 WHERE e.course_id = a.context_id AND e.user_id = $1
                   AND e.type = 'StudentEnrollment'
                   AND e.workflow_state IN ('active', 'invited', 'creation_pending')
@@ -6001,7 +6140,7 @@ pub async fn user_graded_submissions_page(
 
 /// `user.messages.find(id)`.
 pub async fn user_message(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<UserMessageRow>, sqlx::Error> {
-    sqlx::query_as("SELECT messages.* FROM public.messages WHERE user_id = $1 AND id = $2 LIMIT 1")
+    sqlx::query_as("SELECT messages.* FROM messages WHERE user_id = $1 AND id = $2 LIMIT 1")
     .bind(user_id)
     .bind(id)
     .fetch_optional(pool)
@@ -6024,7 +6163,7 @@ pub async fn career_experience_first(
     root_account_id: i64,
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state FROM public.canvas_career_user_experiences
+        "SELECT id, workflow_state FROM canvas_career_user_experiences
          WHERE user_id = $1 AND root_account_id = $2 ORDER BY id LIMIT 1",
     )
     .bind(user_id)
@@ -6040,7 +6179,7 @@ pub async fn career_experience_active(
     root_account_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.canvas_career_user_experiences
+        "SELECT id FROM canvas_career_user_experiences
          WHERE user_id = $1 AND root_account_id = $2 AND workflow_state = 'active' LIMIT 1",
     )
     .bind(user_id)
@@ -6112,7 +6251,7 @@ pub async fn find_oauth_request(
 ) -> Result<Option<OAuthRequestRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, return_url, original_host_with_port
-         FROM public.oauth_requests
+         FROM oauth_requests
          WHERE token = $1 AND service IS NOT DISTINCT FROM $2
          ORDER BY id ASC LIMIT 1",
     )
@@ -6139,12 +6278,12 @@ pub async fn career_resolver_data(
 ) -> Result<CareerResolverData, sqlx::Error> {
     let enrollment_horizon_flags: Vec<bool> = sqlx::query_scalar(
         "SELECT DISTINCT c.horizon_course
-         FROM public.courses c
+         FROM courses c
          WHERE c.workflow_state <> 'deleted'
            AND c.id IN (
              SELECT e.course_id
-             FROM public.enrollments e
-             JOIN public.enrollment_states es ON es.enrollment_id = e.id
+             FROM enrollments e
+             JOIN enrollment_states es ON es.enrollment_id = e.id
              WHERE e.user_id = $1
                AND es.restricted_access = false
                AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
@@ -6156,9 +6295,9 @@ pub async fn career_resolver_data(
 
     let career_enrollment_roles: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT e.type
-         FROM public.enrollments e
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e
+         JOIN enrollment_states es ON es.enrollment_id = e.id
+         JOIN courses c ON c.id = e.course_id
          WHERE e.user_id = $1
            AND es.restricted_access = false
            AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
@@ -6170,7 +6309,7 @@ pub async fn career_resolver_data(
     .await?;
 
     let account_user_account_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT account_id FROM public.account_users WHERE user_id = $1 AND workflow_state = 'active'",
+        "SELECT account_id FROM account_users WHERE user_id = $1 AND workflow_state = 'active'",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -6181,12 +6320,12 @@ pub async fn career_resolver_data(
         let rows: Vec<(i64, i64)> = sqlx::query_as(
             "WITH RECURSIVE chain(orig_id, id, parent_id) AS (
                SELECT a.id, a.id, a.parent_account_id
-               FROM public.accounts a
+               FROM accounts a
                WHERE a.id = ANY($1)
                UNION ALL
                SELECT c.orig_id, p.id, p.parent_account_id
                FROM chain c
-               JOIN public.accounts p ON p.id = c.parent_id
+               JOIN accounts p ON p.id = c.parent_id
                WHERE c.parent_id IS NOT NULL
              )
              SELECT orig_id, id FROM chain",

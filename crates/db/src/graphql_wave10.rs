@@ -12,7 +12,7 @@ pub async fn existing_course_section_ids(
     if section_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_scalar("SELECT id FROM public.course_sections WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM course_sections WHERE id = ANY($1)")
         .bind(section_ids)
         .fetch_all(pool)
         .await
@@ -29,7 +29,7 @@ pub async fn active_course_section_ids_in(
         return Ok(Vec::new());
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.course_sections \
+        "SELECT id FROM course_sections \
          WHERE course_id = $1 AND id = ANY($2) AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
@@ -48,11 +48,11 @@ pub async fn user_course_enrollment_sections(
 ) -> Result<Vec<(i64, bool, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT course_section_id, COALESCE(limit_privileges_to_course_section, false), type
-         FROM public.enrollments e
+         FROM enrollments e
          WHERE course_id = $1 AND user_id = $2
            AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
            AND (temporary_enrollment_source_user_id IS NULL OR EXISTS (
-               SELECT 1 FROM public.enrollment_states es WHERE es.enrollment_id = e.id AND es.state = 'active'))",
+               SELECT 1 FROM enrollment_states es WHERE es.enrollment_id = e.id AND es.state = 'active'))",
     )
     .bind(course_id)
     .bind(user_id)
@@ -75,7 +75,7 @@ pub async fn filter_users_with_section_visibility(
     // `.instructor` (teachers and TAs of a live course) whose
     // `limit_privileges_to_course_section` is false (not NULL)
     let permitted: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
+        "SELECT DISTINCT e.user_id FROM enrollments e JOIN courses c ON c.id = e.course_id \
          WHERE e.course_id = $1 \
            AND e.user_id = ANY($2) \
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
@@ -358,9 +358,9 @@ pub async fn currentish_courses_for_user(
                 c.course_code,
                 c.sis_source_id,
                 et.name AS term_name
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
+         LEFT JOIN enrollment_terms et ON et.id = c.enrollment_term_id
          WHERE e.user_id = $1
            AND e.workflow_state IN ('active', 'invited')
            AND (
@@ -388,7 +388,7 @@ pub async fn count_pinned_entries_in_topic(
     topic_id: i64,
 ) -> Result<i64, sqlx::Error> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.discussion_entries \
+        "SELECT COUNT(*) FROM discussion_entries \
          WHERE discussion_topic_id = $1 AND pin_type IS NOT NULL",
     )
     .bind(topic_id)
@@ -615,7 +615,7 @@ pub async fn checkpoint_sub_assignments(
     parent_assignment_id: i64,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, sub_assignment_tag FROM public.assignments \
+        "SELECT id, sub_assignment_tag FROM assignments \
          WHERE parent_assignment_id = $1 \
            AND workflow_state <> 'deleted' \
            AND sub_assignment_tag IS NOT NULL \
@@ -633,7 +633,7 @@ pub async fn find_submission_basic(
     user_id: i64,
 ) -> Result<Option<(i64, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workflow_state, attachment_ids FROM public.submissions \
+        "SELECT id, workflow_state, attachment_ids FROM submissions \
          WHERE assignment_id = $1 AND user_id = $2 \
            AND workflow_state <> 'deleted' \
          ORDER BY id LIMIT 1",
@@ -651,7 +651,7 @@ pub async fn active_user_entries_summary(
     user_id: i64,
 ) -> Result<Vec<(NaiveDateTime, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT created_at, (parent_id IS NOT NULL) FROM public.discussion_entries \
+        "SELECT created_at, (parent_id IS NOT NULL) FROM discussion_entries \
          WHERE discussion_topic_id = $1 AND user_id = $2 AND workflow_state = 'active' \
          ORDER BY created_at ASC",
     )
@@ -741,7 +741,7 @@ pub async fn topic_has_stream_item(
     topic_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.stream_items \
+        "SELECT EXISTS(SELECT 1 FROM stream_items \
          WHERE asset_type = 'DiscussionTopic' AND asset_id = $1)",
     )
     .bind(topic_id)

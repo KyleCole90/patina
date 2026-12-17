@@ -63,9 +63,9 @@ pub async fn plan(
     from: &crate::users_rows::MergeUserRow,
     target: i64,
 ) -> Result<Plan, sqlx::Error> {
-    // `Enrollment.where(user_id: from).distinct_on("course_id")`
+    // `Enrollment.where(user_id: from).distinct_on("course_id")` (OSS `associated_shards == [Shard.default]`)
     let past_lti_courses: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT ON (course_id) course_id FROM public.enrollments WHERE user_id = $1 ORDER BY course_id",
+        "SELECT DISTINCT ON (course_id) course_id FROM enrollments WHERE user_id = $1 AND id < 10000000000000 ORDER BY course_id",
     )
     .bind(from.id)
     .fetch_all(pool)
@@ -74,14 +74,15 @@ pub async fn plan(
     let mut conflicts = Vec::new();
     for (column, other) in [("associated_user_id", "user_id"), ("user_id", "associated_user_id")] {
         let pairs: Vec<(i64, i64)> = sqlx::query_as(&format!(
-            "SELECT a.id, b.id FROM public.enrollments a JOIN public.enrollments b
+            "SELECT a.id, b.id FROM enrollments a JOIN enrollments b
              USING (course_section_id, type, role_id)
              WHERE a.{column} = $1 AND b.{column} = $2 AND a.{other} IS NOT DISTINCT FROM b.{other}
+               AND a.id < 10000000000000 AND b.id < 10000000000000
              ORDER BY a.id"
         )).bind(from.id).bind(target).fetch_all(pool).await?;
         for (source_id, dest_id) in pairs {
             let mut rows: Vec<ConflictRow> = sqlx::query_as(&format!(
-                "SELECT id, user_id, workflow_state, course_id, root_account_id FROM public.enrollments
+                "SELECT id, user_id, workflow_state, course_id, root_account_id FROM enrollments
                  WHERE id IN ($1, $2) {}", KEEPER
             )).bind(source_id).bind(dest_id).fetch_all(pool).await?;
             if rows.len() == 2 {
@@ -243,7 +244,7 @@ pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64
 pub async fn changed_states(pool: &PgPool, md: i64) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.course_id, e.id, r.previous_workflow_state
-         FROM public.user_merge_data_records r JOIN public.enrollments e ON r.context_id = e.id
+         FROM user_merge_data_records r JOIN enrollments e ON r.context_id = e.id
          WHERE r.user_merge_data_id = $1 AND r.context_type = 'Enrollment'
            AND r.previous_workflow_state <> e.workflow_state ORDER BY r.id",
     ).bind(md).fetch_all(pool).await

@@ -18,7 +18,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 /// and `partition_size = 5_000_000` (config/initializers/simply_versioned.rb).
 /// Reads may keep using `versions`, which the partitions inherit.
 pub fn versions_table(versionable_id: i64) -> String {
-    format!("versions_{}", versionable_id / 5_000_000)
+    format!("versions_{}", canvas_core::id::GlobalId(versionable_id).local() / 5_000_000)
 }
 
 /// `simply_versioned_options[:keep]` for assignments.
@@ -369,17 +369,25 @@ fn serialized(column: &'static str, raw: Option<&str>, want_hash: bool) -> Resul
 
 /// Load an assignment and its versioned attachment associations.
 pub async fn load_attrs(pool: &PgPool, assignment_id: i64) -> Result<AssignmentAttrs, VersionError> {
-    load_row_attrs(&mut *pool.acquire().await?, "assignments", assignment_id).await
+    load_table_attrs(pool, "assignments", assignment_id).await
 }
 
 /// [`load_attrs`] for an `assignment_overrides` row.
 pub async fn load_override_attrs(pool: &PgPool, override_id: i64) -> Result<RowAttrs, VersionError> {
-    load_row_attrs(&mut *pool.acquire().await?, "assignment_overrides", override_id).await
+    load_table_attrs(pool, "assignment_overrides", override_id).await
 }
 
 /// Any table's row as Ruby would load it, for a `simply_versioned` model
-/// whose columns are all plain types.
+/// whose columns are all plain types. Reads on the owning shard so serialized
+/// YAML IDs match Switchman's active-shard representation.
 pub async fn load_table_attrs(pool: &PgPool, table: &'static str, id: i64) -> Result<RowAttrs, VersionError> {
+    let gid = canvas_core::id::GlobalId(id);
+    if gid.shard() != 0 {
+        let mut tx = crate::shards::read_on(pool, Some(gid.shard())).await?;
+        let mut row = load_row_attrs(&mut tx, table, gid.local()).await?;
+        row.id = id;
+        return Ok(row);
+    }
     load_row_attrs(&mut *pool.acquire().await?, table, id).await
 }
 
@@ -576,16 +584,29 @@ pub async fn insert_typed_version(
 
 /// [`insert_version`] outside a caller's transaction.
 pub async fn insert_version_now(pool: &PgPool, assignment_id: i64, yaml_body: &str, now: NaiveDateTime) -> Result<i32, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let n = insert_version(&mut tx, assignment_id, yaml_body, now).await?;
-    tx.commit().await?;
+    insert_typed_version_now(pool, "Assignment", assignment_id, yaml_body, KEEP, now).await
+}
+
+/// [`insert_typed_version`] outside a caller's transaction, routed to `id`'s shard.
+pub async fn insert_typed_version_now(
+    pool: &PgPool,
+    versionable_type: &str,
+    id: i64,
+    yaml_body: &str,
+    keep: i32,
+    now: NaiveDateTime,
+) -> Result<i32, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let local_id = scope.stored(id)?;
+    let n = insert_typed_version(&mut scope.tx, versionable_type, local_id, yaml_body, keep, now).await?;
+    scope.tx.commit().await?;
     Ok(n)
 }
 
 /// The current version number (`versions.maximum(:number)`), 0 for none.
 pub async fn max_version_number(pool: &PgPool, versionable_type: &str, id: i64) -> Result<i32, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COALESCE(MAX(number), 0)::int FROM public.versions WHERE versionable_type = $1 AND versionable_id = $2",
+        "SELECT COALESCE(MAX(number), 0)::int FROM versions WHERE versionable_type = $1 AND versionable_id = $2",
     )
     .bind(versionable_type)
     .bind(id)
@@ -595,7 +616,7 @@ pub async fn max_version_number(pool: &PgPool, versionable_type: &str, id: i64) 
 
 /// `(id, updated_at)` of an assignment's overrides, to tell which a save touched.
 pub async fn override_stamps(pool: &PgPool, assignment_id: i64) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, updated_at FROM public.assignment_overrides WHERE assignment_id = $1 ORDER BY id")
+    sqlx::query_as("SELECT id, updated_at FROM assignment_overrides WHERE assignment_id = $1 ORDER BY id")
         .bind(assignment_id)
         .fetch_all(pool)
         .await
@@ -603,7 +624,7 @@ pub async fn override_stamps(pool: &PgPool, assignment_id: i64) -> Result<Vec<(i
 
 /// [`override_stamps`] for a discussion topic's own (ungraded) overrides.
 pub async fn topic_override_stamps(pool: &PgPool, topic_id: i64) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, updated_at FROM public.assignment_overrides WHERE discussion_topic_id = $1 ORDER BY id")
+    sqlx::query_as("SELECT id, updated_at FROM assignment_overrides WHERE discussion_topic_id = $1 ORDER BY id")
         .bind(topic_id)
         .fetch_all(pool)
         .await

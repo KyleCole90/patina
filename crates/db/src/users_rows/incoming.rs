@@ -13,9 +13,9 @@ pub struct Original {
 pub async fn original(pool: &PgPool, id: i64) -> Result<Option<Original>, Error> {
     sqlx::query_as(
         "SELECT m.user_id, m.context_type, m.context_id,
-        COALESCE((SELECT bool_and(workflow_state = 'suspended') FROM public.pseudonyms
+        COALESCE((SELECT bool_and(workflow_state = 'suspended') FROM pseudonyms
                   WHERE user_id = m.user_id AND workflow_state <> 'deleted'), false) AS suspended
-        FROM public.messages m WHERE m.id = $1 AND notification_id IS NOT NULL LIMIT 1",
+        FROM messages m WHERE m.id = $1 AND notification_id IS NOT NULL LIMIT 1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -24,7 +24,7 @@ pub async fn original(pool: &PgPool, id: i64) -> Result<Option<Original>, Error>
 
 pub async fn channel(pool: &PgPool, user: Option<i64>, address: &str) -> Result<Option<(i64, i64, String)>, Error> {
     sqlx::query_as(
-        "SELECT id, user_id, path FROM public.communication_channels
+        "SELECT id, user_id, path FROM communication_channels
         WHERE ($1::bigint IS NULL OR user_id = $1) AND lower(path) = lower($2)
           AND workflow_state = 'active' AND path_type = 'email' ORDER BY id LIMIT 1",
     )
@@ -36,8 +36,8 @@ pub async fn channel(pool: &PgPool, user: Option<i64>, address: &str) -> Result<
 
 pub async fn entry(pool: &PgPool, id: i64, mention: bool) -> Result<Option<(i64, i64, String)>, Error> {
     sqlx::query_as(
-        "SELECT discussion_topic_id, id, workflow_state FROM public.discussion_entries
-        WHERE id = CASE WHEN $2 THEN (SELECT discussion_entry_id FROM public.mentions WHERE id = $1) ELSE $1 END",
+        "SELECT discussion_topic_id, id, workflow_state FROM discussion_entries
+        WHERE id = CASE WHEN $2 THEN (SELECT discussion_entry_id FROM mentions WHERE id = $1) ELSE $1 END",
     )
     .bind(id)
     .bind(mention)
@@ -46,7 +46,7 @@ pub async fn entry(pool: &PgPool, id: i64, mention: bool) -> Result<Option<(i64,
 }
 
 pub async fn submission(pool: &PgPool, id: i64) -> Result<Option<(i64, Option<i64>)>, Error> {
-    sqlx::query_as("SELECT submission_id, provisional_grade_id FROM public.submission_comments WHERE id = $1")
+    sqlx::query_as("SELECT submission_id, provisional_grade_id FROM submission_comments WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -55,8 +55,8 @@ pub async fn submission(pool: &PgPool, id: i64) -> Result<Option<(i64, Option<i6
 pub async fn context_member(pool: &PgPool, kind: &str, id: i64, user: i64) -> Result<bool, Error> {
     sqlx::query_scalar(
         "SELECT CASE WHEN $1 = 'Group' THEN EXISTS (
-        SELECT 1 FROM public.group_memberships WHERE group_id = $2 AND user_id = $3 AND workflow_state = 'accepted')
-        ELSE EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $2 AND user_id = $3
+        SELECT 1 FROM group_memberships WHERE group_id = $2 AND user_id = $3 AND workflow_state = 'accepted')
+        ELSE EXISTS (SELECT 1 FROM enrollments WHERE course_id = $2 AND user_id = $3
                     AND workflow_state NOT IN ('deleted','rejected')) END",
     )
     .bind(kind)
@@ -100,10 +100,10 @@ pub async fn stage_bounce(
 
 pub async fn reply_recipients(pool: &PgPool, conversation: i64, message: i64, author: i64) -> Result<Vec<i64>, Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT p.user_id FROM public.conversation_participants p
-         JOIN public.conversation_message_participants m ON m.user_id = p.user_id AND m.conversation_message_id = $2
-         JOIN public.stream_items s ON s.asset_type = 'Conversation' AND s.asset_id = p.conversation_id
-         JOIN public.stream_item_instances i ON i.stream_item_id = s.id AND i.user_id = p.user_id
+        "SELECT DISTINCT p.user_id FROM conversation_participants p
+         JOIN conversation_message_participants m ON m.user_id = p.user_id AND m.conversation_message_id = $2
+         JOIN stream_items s ON s.asset_type = 'Conversation' AND s.asset_id = p.conversation_id
+         JOIN stream_item_instances i ON i.stream_item_id = s.id AND i.user_id = p.user_id
          WHERE p.conversation_id = $1 AND p.user_id <> $3 AND p.subscribed IS NOT FALSE ORDER BY p.user_id",
     )
     .bind(conversation)

@@ -19,7 +19,7 @@ pub struct TurnitinSubmission {
 pub async fn submission(pool: &PgPool, id: i64) -> Result<Option<TurnitinSubmission>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, user_id, submission_type, excused, attempt, group_id, attachment_id, attachment_ids, turnitin_data \
-         FROM public.submissions WHERE id = $1",
+         FROM submissions WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -33,9 +33,9 @@ pub async fn submission_attachments(pool: &PgPool, submission_id: i64, ids: &[i6
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT a.id, a.content_type FROM public.attachments a \
+        "SELECT a.id, a.content_type FROM attachments a \
          WHERE a.id IN ( \
-           SELECT aa.attachment_id FROM public.attachment_associations aa \
+           SELECT aa.attachment_id FROM attachment_associations aa \
            WHERE aa.context_type = 'Submission' AND aa.context_id = $1 AND aa.attachment_id = ANY($2) \
          )",
     )
@@ -47,7 +47,7 @@ pub async fn submission_attachments(pool: &PgPool, submission_id: i64, ids: &[i6
 
 /// `assignment.vericite_enabled?`.
 pub async fn assignment_vericite_enabled(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT COALESCE(vericite_enabled, false) FROM public.assignments WHERE id = $1")
+    sqlx::query_scalar("SELECT COALESCE(vericite_enabled, false) FROM assignments WHERE id = $1")
         .bind(assignment_id)
         .fetch_optional(pool)
         .await
@@ -64,7 +64,7 @@ pub struct ExternalToolTagRow {
 /// `assignment.external_tool_tag`: active `content_tags` with `content_type = 'ContextExternalTool'`.
 pub async fn assignment_external_tool_tag(pool: &PgPool, assignment_id: i64) -> Result<Option<ExternalToolTagRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT content_id, content_type, url FROM public.content_tags \
+        "SELECT content_id, content_type, url FROM content_tags \
          WHERE context_type = 'Assignment' AND context_id = $1 \
            AND content_type = 'ContextExternalTool' AND workflow_state <> 'deleted' \
          ORDER BY id LIMIT 1",
@@ -88,7 +88,7 @@ pub struct TurnitinAccount {
 pub async fn account(pool: &PgPool, id: i64) -> Result<Option<TurnitinAccount>, sqlx::Error> {
     sqlx::query_as(
         "SELECT turnitin_account_id, COALESCE(turnitin_crypted_secret, '') <> '' AS has_secret, turnitin_host, settings, parent_account_id \
-         FROM public.accounts WHERE id = $1",
+         FROM accounts WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -97,7 +97,7 @@ pub async fn account(pool: &PgPool, id: i64) -> Result<Option<TurnitinAccount>, 
 
 /// `Canvas::Plugin.find(:vericite).enabled?`: an enabled setting.
 pub async fn vericite_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.plugin_settings WHERE name = 'vericite' AND disabled IS NOT TRUE)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM plugin_settings WHERE name = 'vericite' AND disabled IS NOT TRUE)")
         .fetch_one(pool)
         .await
 }
@@ -235,18 +235,18 @@ pub async fn webhook_info(
         .map(|a| a.id)
         .collect();
     let proxy = sqlx::query_as::<_, Webhook>(
-        "WITH lookup AS (SELECT * FROM public.assignment_configuration_tool_lookups
+        "WITH lookup AS (SELECT * FROM assignment_configuration_tool_lookups
                          WHERE assignment_id = $1 LIMIT 1),
          candidates AS (
            SELECT l.tool_product_code AS product_code, l.tool_vendor_code AS vendor_code,
                   l.tool_resource_type_code AS resource_type_code, p.id, p.created_at, p.updated_at,
                   p.name, p.context_type, p.context_id, p.subscription_id, b.enabled
-             FROM lookup l JOIN public.lti_product_families f
+             FROM lookup l JOIN lti_product_families f
                ON f.vendor_code = l.tool_vendor_code AND f.product_code = l.tool_product_code
-             JOIN public.lti_tool_proxies p ON p.product_family_id = f.id
-             JOIN public.lti_resource_handlers r ON r.tool_proxy_id = p.id
+             JOIN lti_tool_proxies p ON p.product_family_id = f.id
+             JOIN lti_resource_handlers r ON r.tool_proxy_id = p.id
                AND r.resource_type_code = l.tool_resource_type_code
-             JOIN public.lti_tool_proxy_bindings b ON b.tool_proxy_id = p.id
+             JOIN lti_tool_proxy_bindings b ON b.tool_proxy_id = p.id
             WHERE p.workflow_state = 'active' AND
               ((b.context_type = 'Course' AND b.context_id = $2)
                OR (b.context_type = 'Account' AND b.context_id = ANY($3)))
@@ -279,7 +279,7 @@ pub async fn webhook_info(
 /// SupportHelpers::Tii uses the assignment timestamp for the two
 /// settings errors, the submission timestamp for everything else.
 pub async fn broken_assignments(pool: &PgPool, pattern: &str, after: crate::civil_date::WideTime) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.assignments WHERE updated_at > $1::text::timestamp AND turnitin_settings LIKE $2")
+    sqlx::query_scalar("SELECT id FROM assignments WHERE updated_at > $1::text::timestamp AND turnitin_settings LIKE $2")
         .bind(after.pg_literal())
         .bind(pattern)
         .fetch_all(pool)
@@ -306,8 +306,8 @@ pub async fn broken_submissions(
     sqlx::query_as(
         "SELECT s.id, s.assignment_id, c.account_id, c.id AS course_id,
                 COALESCE(a.turnitin_enabled, false) AS turnitin_enabled, s.turnitin_data
-           FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
-           JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+           FROM submissions s JOIN assignments a ON a.id = s.assignment_id
+           JOIN courses c ON c.id = a.context_id AND a.context_type = 'Course'
           WHERE s.updated_at > $1::text::timestamp AND s.updated_at < $2 AND s.turnitin_data LIKE ANY($3)
             AND ($4::bigint IS NULL OR s.assignment_id = $4) ORDER BY s.id",
     )
@@ -339,7 +339,7 @@ pub async fn repair_assignment(pool: &PgPool, id: i64) -> Result<Option<Turnitin
         "SELECT a.id, c.lti_context_id, COALESCE(a.title, '') AS title, c.id AS course_id, c.account_id, c.root_account_id,
                 COALESCE(c.name, '') AS name, c.time_zone, c.turnitin_id AS course_tii_id,
                 a.turnitin_id AS assignment_tii_id, a.turnitin_settings
-         FROM public.assignments a JOIN public.courses c ON c.id = a.context_id
+         FROM assignments a JOIN courses c ON c.id = a.context_id
          WHERE a.context_type = 'Course' AND a.id = $1",
     )
     .bind(id)

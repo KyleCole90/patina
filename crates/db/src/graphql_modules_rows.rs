@@ -12,7 +12,7 @@ use sqlx::{FromRow, PgPool};
 /// Only needed when GraphQL reports a tag as an unresolved interface
 /// value. Rails includes every model attribute, in column order.
 pub async fn module_tag_attributes(pool: &PgPool, tag_id: i64) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.content_tags t WHERE id = $1")
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM content_tags t WHERE id = $1")
         .bind(tag_id)
         .fetch_one(pool)
         .await
@@ -50,10 +50,10 @@ pub async fn module_item_files(
                 a.file_state, COALESCE(a.locked, false) AS locked,
                 a.lock_at, a.unlock_at, a.visibility_level, a.migration_id,
                 a.instfs_uuid, th.id AS thumb_id, th.uuid AS thumb_uuid,
-                (SELECT mo.media_id FROM public.media_objects mo WHERE mo.attachment_id = a.id LIMIT 1) AS media_id
+                (SELECT mo.media_id FROM media_objects mo WHERE mo.attachment_id = a.id LIMIT 1) AS media_id
          FROM attachments a
          LEFT JOIN LATERAL (
-           SELECT id, uuid FROM public.thumbnails WHERE parent_id = a.id AND thumbnail = 'thumb' ORDER BY id LIMIT 1
+           SELECT id, uuid FROM thumbnails WHERE parent_id = a.id AND thumbnail = 'thumb' ORDER BY id LIMIT 1
          ) th ON true
          WHERE a.id = ANY($1)",
     )

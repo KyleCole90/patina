@@ -12,7 +12,7 @@ pub async fn course_active_topics(
     ids: &[i64],
 ) -> Result<Vec<(i64, Option<i32>, NaiveDateTime)>, sqlx::Error> {
     let rows: Vec<TopicOrderRow> = sqlx::query_as(
-        "SELECT discussion_topics.* FROM public.discussion_topics
+        "SELECT discussion_topics.* FROM discussion_topics
          WHERE discussion_topics.context_id = $1 AND discussion_topics.context_type = 'Course'
            AND (discussion_topics.workflow_state<>'deleted')
            AND (discussion_topics.workflow_state<>'deleted') AND discussion_topics.id = ANY($2)
@@ -66,18 +66,18 @@ pub async fn course_active_quizzes_opt(
 ) -> Result<Vec<QuizLockRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT q.id, q.assignment_id, q.unlock_at, q.lock_at,
-                EXISTS (SELECT 1 FROM public.assignment_overrides o
+                EXISTS (SELECT 1 FROM assignment_overrides o
                         WHERE o.workflow_state = 'active'
                           AND (o.quiz_id = q.id OR o.assignment_id = q.assignment_id)) AS has_overrides,
-                EXISTS (SELECT 1 FROM public.content_tags t
+                EXISTS (SELECT 1 FROM content_tags t
                         WHERE t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
                           AND ((t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id)
                             OR (t.content_type = 'Assignment' AND t.content_id = q.assignment_id))) AS has_module_tags,
                 CASE WHEN $3::bigint IS NULL THEN NULL
-                     ELSE (SELECT s.manually_unlocked FROM public.quiz_submissions s
+                     ELSE (SELECT s.manually_unlocked FROM quiz_submissions s
                            WHERE s.quiz_id = q.id AND s.user_id = $3 ORDER BY s.id LIMIT 1)
                 END AS manually_unlocked
-         FROM public.quizzes q
+         FROM quizzes q
          WHERE q.context_type = 'Course' AND q.context_id = $1
            AND q.workflow_state <> 'deleted' AND q.id = ANY($2)
          ORDER BY q.lock_at, q.title, q.id",

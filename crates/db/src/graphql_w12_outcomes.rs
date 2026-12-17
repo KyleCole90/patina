@@ -307,14 +307,14 @@ pub async fn outcome_linked_root_account_ids(pool: &PgPool, outcome_id: i64) -> 
     sqlx::query_scalar(
         "SELECT DISTINCT rid FROM (
            SELECT CASE WHEN a.root_account_id IS NULL OR a.root_account_id = 0 THEN a.id ELSE a.root_account_id END AS rid
-           FROM public.content_tags ct
-           JOIN public.accounts a ON a.id = ct.context_id
+           FROM content_tags ct
+           JOIN accounts a ON a.id = ct.context_id
            WHERE ct.content_id = $1 AND ct.content_type = 'LearningOutcome'
              AND ct.tag_type = 'learning_outcome_association' AND ct.context_type = 'Account'
            UNION
            SELECT c.root_account_id AS rid
-           FROM public.content_tags ct
-           JOIN public.courses c ON c.id = ct.context_id
+           FROM content_tags ct
+           JOIN courses c ON c.id = ct.context_id
            WHERE ct.content_id = $1 AND ct.content_type = 'LearningOutcome'
              AND ct.tag_type = 'learning_outcome_association' AND ct.context_type = 'Course'
          ) t WHERE rid IS NOT NULL ORDER BY rid",
@@ -394,7 +394,7 @@ pub async fn delete_friendly_description_by_id(
 /// Active students in `course_id` (`course.students` for `StudentOutcomeRollupCalculationService.calculate_for_course`).
 pub async fn active_course_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e
+        "SELECT DISTINCT e.user_id FROM enrollments e
          WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' AND e.workflow_state = 'active'
          ORDER BY e.user_id ASC",
     )
@@ -423,28 +423,28 @@ pub async fn updateable_rubrics(
 ) -> Result<Vec<UpdateableRubricRow>, Error> {
     sqlx::query_as(
         "WITH RECURSIVE sub AS (
-           SELECT id FROM public.accounts WHERE $2::text = 'Account' AND id = $3
+           SELECT id FROM accounts WHERE $2::text = 'Account' AND id = $3
            UNION ALL
-           SELECT a.id FROM public.accounts a JOIN sub ON a.parent_account_id = sub.id
+           SELECT a.id FROM accounts a JOIN sub ON a.parent_account_id = sub.id
          )
          SELECT r.id, r.data, r.context_type, r.context_id, r.root_account_id
-         FROM public.rubrics r
+         FROM rubrics r
          WHERE r.workflow_state = 'active'
            AND ($2 IS NULL OR (r.context_type = $2 AND r.context_id = $3)
              OR (r.context_type = 'Account' AND r.context_id IN (SELECT id FROM sub))
              OR (r.context_type = 'Course' AND r.context_id IN (
-               SELECT id FROM public.courses WHERE account_id IN (SELECT id FROM sub))))
+               SELECT id FROM courses WHERE account_id IN (SELECT id FROM sub))))
            AND EXISTS (
-             SELECT 1 FROM public.content_tags ct
+             SELECT 1 FROM content_tags ct
              WHERE ($1::bigint IS NULL OR ct.learning_outcome_id = $1)
                AND ct.content_type = 'Rubric' AND ct.content_id = r.id
                AND ct.workflow_state = 'active' AND ct.tag_type = 'learning_outcome'
            )
-           AND (SELECT COUNT(*) FROM public.rubric_associations ra
+           AND (SELECT COUNT(*) FROM rubric_associations ra
                 WHERE ra.rubric_id = r.id AND ra.workflow_state = 'active' AND ra.purpose = 'grading') <= 1
            AND NOT EXISTS (
-             SELECT 1 FROM public.rubric_assessments ras
-             INNER JOIN public.rubric_associations ra ON ra.id = ras.rubric_association_id
+             SELECT 1 FROM rubric_assessments ras
+             INNER JOIN rubric_associations ra ON ra.id = ras.rubric_association_id
              WHERE ra.rubric_id = r.id AND ra.workflow_state = 'active' AND ra.purpose = 'grading'
            )
          ORDER BY r.id ASC",

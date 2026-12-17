@@ -88,7 +88,7 @@ pub async fn profile(pool: &PgPool, id: i64) -> Result<Option<Profile>, sqlx::Er
 /// `User#email`: the path of the first unretired email channel by position.
 pub async fn email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT path FROM public.communication_channels
+        "SELECT path FROM communication_channels
          WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
          ORDER BY position, id LIMIT 1",
     )
@@ -100,7 +100,7 @@ pub async fn email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::
 /// `User#pseudonym`: the first active login by position.
 pub async fn first_login_account(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT account_id FROM public.pseudonyms
+        "SELECT account_id FROM pseudonyms
          WHERE user_id = $1 AND workflow_state <> 'deleted'
          ORDER BY position, id LIMIT 1",
     )
@@ -128,7 +128,7 @@ pub async fn save_row(pool: &PgPool, id: i64) -> Result<Option<SaveRow>, sqlx::E
     sqlx::query_as(
         "SELECT name, short_name, sortable_name, lti_id, uuid, reminder_time_for_due_dates,
                 reminder_time_for_grading, initial_enrollment_type, stuck_sis_fields
-         FROM public.users WHERE id = $1",
+         FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -203,7 +203,7 @@ pub struct AvatarInfo {
 
 pub async fn avatar_info(pool: &PgPool, id: i64) -> Result<Option<AvatarInfo>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT avatar_image_source, avatar_state FROM public.users WHERE id = $1",
+        "SELECT avatar_image_source, avatar_state FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)

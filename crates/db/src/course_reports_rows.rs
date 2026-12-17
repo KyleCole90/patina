@@ -22,7 +22,7 @@ const COLUMNS: &str = "id, course_id, user_id, attachment_id, workflow_state, re
 /// `@context.course_reports.active.find(id)`.
 pub async fn active_in_course(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<CourseReport>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM public.course_reports WHERE course_id = $1 AND workflow_state <> 'deleted' AND id = $2 LIMIT 1"
+        "SELECT {COLUMNS} FROM course_reports WHERE course_id = $1 AND workflow_state <> 'deleted' AND id = $2 LIMIT 1"
     ))
     .bind(course_id)
     .bind(id)
@@ -33,7 +33,7 @@ pub async fn active_in_course(pool: &PgPool, course_id: i64, id: i64) -> Result<
 /// `@context.course_reports.active.where(user:, report_type:).by_recency.take`.
 pub async fn last_for(pool: &PgPool, course_id: i64, user_id: i64, report_type: &str) -> Result<Option<CourseReport>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM public.course_reports WHERE course_id = $1 AND workflow_state <> 'deleted' \
+        "SELECT {COLUMNS} FROM course_reports WHERE course_id = $1 AND workflow_state <> 'deleted' \
          AND user_id = $2 AND report_type = $3 ORDER BY created_at DESC LIMIT 1"
     ))
     .bind(course_id)
@@ -46,7 +46,7 @@ pub async fn last_for(pool: &PgPool, course_id: i64, user_id: i64, report_type: 
 /// `report.progress` (`has_one :progress`, no order): its `completion`.
 pub async fn progress_completion(pool: &PgPool, report_id: i64) -> Result<Option<Option<f64>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT completion FROM public.progresses WHERE context_type = 'CourseReport' AND context_id = $1 LIMIT 1",
+        "SELECT completion FROM progresses WHERE context_type = 'CourseReport' AND context_id = $1 LIMIT 1",
     )
     .bind(report_id)
     .fetch_optional(pool)

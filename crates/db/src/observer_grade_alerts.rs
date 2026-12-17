@@ -95,7 +95,7 @@ fn did_pass_threshold(alert_type: &str, threshold: Option<&str>, prev: Option<f6
 /// Rails reads them (no ORDER BY), that the new score passed.
 pub async fn passed_thresholds(pool: &PgPool, alert: &GradeAlert) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
     let rows: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, observer_id, alert_type, threshold FROM public.observer_alert_thresholds
+        "SELECT id, observer_id, alert_type, threshold FROM observer_alert_thresholds
          WHERE workflow_state <> 'deleted' AND user_id = $1
            AND alert_type IN ('assignment_grade_high', 'assignment_grade_low')",
     )
@@ -113,7 +113,7 @@ pub async fn passed_thresholds(pool: &PgPool, alert: &GradeAlert) -> Result<Vec<
 pub async fn names(pool: &PgPool, assignment_id: i64) -> Result<Option<(String, String, Option<String>, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT COALESCE(a.title, ''), COALESCE(c.course_code, ''), c.locale, c.account_id
-         FROM public.assignments a JOIN public.courses c ON c.id = a.context_id
+         FROM assignments a JOIN courses c ON c.id = a.context_id
          WHERE a.id = $1",
     )
     .bind(assignment_id)
@@ -134,7 +134,7 @@ pub async fn create(
 ) -> Result<bool, sqlx::Error> {
     let (threshold_id, observer_id, alert_type) = threshold;
     let observing: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments
+        "SELECT EXISTS(SELECT 1 FROM enrollments
          WHERE user_id = $1 AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted'
            AND course_id = $2 AND associated_user_id = $3)",
     )

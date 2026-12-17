@@ -1368,7 +1368,7 @@ pub async fn rubric_assessment_version_yamls(
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT versionable_id, COALESCE(yaml, '') FROM public.versions
+        "SELECT versionable_id, COALESCE(yaml, '') FROM versions
          WHERE versionable_type = 'RubricAssessment' AND versionable_id = ANY($1)
          ORDER BY versionable_id, number DESC",
     )
@@ -1382,7 +1382,7 @@ pub async fn user_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<S
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as("SELECT id, name, COALESCE(short_name, name) FROM public.users WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name, COALESCE(short_name, name) FROM users WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -1945,7 +1945,7 @@ pub async fn course_relevant_grading_period_group(
                 COALESCE(weighted, FALSE) AS weighted,
                 COALESCE(display_totals_for_all_grading_periods, FALSE) AS display_totals_for_all_grading_periods,
                 created_at, updated_at
-         FROM public.grading_period_groups
+         FROM grading_period_groups
          WHERE course_id = $1 AND workflow_state = 'active'
          ORDER BY id ASC
          LIMIT 1",
@@ -1961,9 +1961,9 @@ pub async fn course_relevant_grading_period_group(
                 COALESCE(gpg.weighted, FALSE) AS weighted,
                 COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS display_totals_for_all_grading_periods,
                 gpg.created_at, gpg.updated_at
-         FROM public.courses c
-         INNER JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-         INNER JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id
+         FROM courses c
+         INNER JOIN enrollment_terms et ON et.id = c.enrollment_term_id
+         INNER JOIN grading_period_groups gpg ON gpg.id = et.grading_period_group_id
          WHERE c.id = $1 AND gpg.workflow_state = 'active'
          LIMIT 1",
     )
@@ -1984,8 +1984,8 @@ pub async fn course_grading_periods(
                 gp.created_at, gp.updated_at,
                 COALESCE(gpg.weighted, FALSE) AS group_weighted,
                 COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS group_display_totals
-         FROM public.grading_periods gp
-         INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         FROM grading_periods gp
+         INNER JOIN grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
          WHERE gpg.course_id = $1
            AND gpg.workflow_state = 'active'
            AND gp.workflow_state = 'active'
@@ -2004,10 +2004,10 @@ pub async fn course_grading_periods(
                 gp.created_at, gp.updated_at,
                 COALESCE(gpg.weighted, FALSE) AS group_weighted,
                 COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS group_display_totals
-         FROM public.courses c
-         INNER JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-         INNER JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id
-         INNER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+         FROM courses c
+         INNER JOIN enrollment_terms et ON et.id = c.enrollment_term_id
+         INNER JOIN grading_period_groups gpg ON gpg.id = et.grading_period_group_id
+         INNER JOIN grading_periods gp ON gp.grading_period_group_id = gpg.id
          WHERE c.id = $1
            AND gpg.workflow_state = 'active'
            AND gp.workflow_state = 'active'
@@ -2029,8 +2029,8 @@ pub async fn grading_periods_for_group(
                 gp.created_at, gp.updated_at,
                 COALESCE(gpg.weighted, FALSE) AS group_weighted,
                 COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS group_display_totals
-         FROM public.grading_periods gp
-         INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         FROM grading_periods gp
+         INNER JOIN grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
          WHERE gp.grading_period_group_id = $1
            AND gp.workflow_state = 'active'
          ORDER BY gp.id ASC",
@@ -2045,7 +2045,7 @@ pub async fn enrollment_term_ids_for_group(
     group_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.enrollment_terms
+        "SELECT id FROM enrollment_terms
          WHERE grading_period_group_id = $1
          ORDER BY id ASC",
     )
@@ -2168,7 +2168,7 @@ pub async fn checkpoints_for_assignments(
                 COALESCE(points_possible, 0.0)::double precision AS points_possible,
                 due_at, unlock_at, lock_at,
                 COALESCE(only_visible_to_overrides, FALSE) AS only_visible_to_overrides
-         FROM public.assignments
+         FROM assignments
          WHERE parent_assignment_id = ANY($1)
            AND type = 'SubAssignment'
            AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'failed_to_migrate')
@@ -2227,8 +2227,8 @@ pub async fn sub_assignment_submissions_for_parents(
                 s.submission_type,
                 s.graded_at,
                 s.grader_id
-         FROM public.assignments a
-         INNER JOIN public.submissions s
+         FROM assignments a
+         INNER JOIN submissions s
            ON s.assignment_id = a.id
           AND s.user_id = ANY($2)
          WHERE a.parent_assignment_id = ANY($1)
@@ -2269,7 +2269,7 @@ pub async fn comment_attachments_for_assignment(
     }
     sqlx::query_as(
         "SELECT id, display_name, filename, content_type, uuid, file_state, locked, lock_at, unlock_at
-         FROM public.attachments
+         FROM attachments
          WHERE id = ANY($1)
            AND context_type = 'Assignment'
            AND context_id = $2
@@ -2300,7 +2300,7 @@ pub async fn media_objects_by_media_ids(
     }
     sqlx::query_as(
         "SELECT id, media_id, title, media_type, attachment_id
-         FROM public.media_objects
+         FROM media_objects
          WHERE media_id = ANY($1)
          ORDER BY id ASC",
     )
@@ -2328,7 +2328,7 @@ pub async fn media_tracks_for_objects(
     }
     sqlx::query_as(
         "SELECT id, media_object_id, attachment_id, locale, content, kind
-         FROM public.media_tracks
+         FROM media_tracks
          WHERE media_object_id = ANY($1)
            AND COALESCE(workflow_state, 'active') <> 'deleted'
          ORDER BY locale ASC NULLS LAST, id ASC",
@@ -2351,7 +2351,7 @@ pub async fn rails_order_submission_ids(
     use sqlx::Row;
     let types = if include_peer_review_sub_assignments { "'Assignment', 'PeerReviewSubAssignment'" } else { "'Assignment'" };
     let aids: Vec<i64> = sqlx::query_scalar(&format!(
-        "SELECT id FROM public.assignments WHERE context_id = $1 AND context_type = 'Course' \
+        "SELECT id FROM assignments WHERE context_id = $1 AND context_type = 'Course' \
          AND workflow_state = 'published' AND type IN ({types})"
     ))
     .bind(course_id)
@@ -2392,8 +2392,8 @@ pub async fn find_submission_for_mark_read(
 ) -> Result<Option<SubmissionForMarkReadRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.id, s.assignment_id, a.context_id AS course_id
-         FROM public.submissions s
-         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         FROM submissions s
+         INNER JOIN assignments a ON a.id = s.assignment_id
          WHERE s.id = $1",
     )
     .bind(submission_id)
@@ -2411,7 +2411,7 @@ pub async fn submission_comment_ids_for_mark_read(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.submission_comments
+        "SELECT id FROM submission_comments
          WHERE submission_id = $1 AND provisional_grade_id IS NULL AND id = ANY($2)
          ORDER BY created_at ASC
          LIMIT 200",
@@ -2452,7 +2452,7 @@ pub async fn submission_comment_ids_where(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.submission_comments WHERE id = ANY($1)",
+        "SELECT id FROM submission_comments WHERE id = ANY($1)",
     )
     .bind(comment_ids)
     .fetch_all(pool)
@@ -2463,7 +2463,7 @@ pub async fn submission_comment_ids_where(
 /// ids, in `anonymous_id` order (their 1-based position names them).
 pub async fn slot_taking_moderation_grader_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_id FROM public.moderation_graders WHERE assignment_id = $1 AND slot_taken \
+        "SELECT user_id FROM moderation_graders WHERE assignment_id = $1 AND slot_taken \
          ORDER BY anonymous_id",
     )
     .bind(assignment_id)
@@ -2473,7 +2473,7 @@ pub async fn slot_taking_moderation_grader_ids(pool: &PgPool, assignment_id: i64
 
 /// `Assignment#grader_names_visible_to_final_grader?`.
 pub async fn grader_names_visible_to_final_grader(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
-    let v: Option<bool> = sqlx::query_scalar("SELECT grader_names_visible_to_final_grader FROM public.assignments WHERE id = $1")
+    let v: Option<bool> = sqlx::query_scalar("SELECT grader_names_visible_to_final_grader FROM assignments WHERE id = $1")
         .bind(assignment_id)
         .fetch_optional(pool)
         .await?;
@@ -2544,14 +2544,14 @@ pub async fn peer_review_submittable(
 ) -> Result<Option<(i64, bool)>, sqlx::Error> {
     let query = match kind {
         "DiscussionTopic" => "SELECT id, COALESCE(could_be_locked, false)
-            FROM public.discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL
+            FROM discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL
             ORDER BY created_at LIMIT 1",
         "WikiPage" => "SELECT id, COALESCE(could_be_locked, false)
-            FROM public.wiki_pages WHERE assignment_id = $1 LIMIT 1",
+            FROM wiki_pages WHERE assignment_id = $1 LIMIT 1",
         "Quizzes::Quiz" => return sqlx::query_as(
-            "SELECT q.id, NOT COALESCE((SELECT manually_unlocked FROM public.quiz_submissions
+            "SELECT q.id, NOT COALESCE((SELECT manually_unlocked FROM quiz_submissions
              WHERE quiz_id = q.id AND user_id = $2 ORDER BY id LIMIT 1), false)
-             FROM public.quizzes q WHERE assignment_id = $1 LIMIT 1",
+             FROM quizzes q WHERE assignment_id = $1 LIMIT 1",
         ).bind(assignment).bind(user).fetch_optional(pool).await,
         _ => return Ok(None),
     };

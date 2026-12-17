@@ -243,7 +243,7 @@ pub async fn courses_with_grading_period_groups(pool: &PgPool, course_ids: &[i64
 /// Whether the user has any course nickname (`get_preference(:course_nicknames)`).
 pub async fn has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.user_preference_values WHERE user_id = $1 AND key = 'course_nicknames')
+        "SELECT EXISTS (SELECT 1 FROM user_preference_values WHERE user_id = $1 AND key = 'course_nicknames')
              OR EXISTS (SELECT 1 FROM users WHERE id = $1 AND preferences LIKE '%course_nicknames%')",
     )
     .bind(user_id)
@@ -365,7 +365,7 @@ pub async fn storage_quota_used_bytes(
     sqlx::query_as(
         "SELECT context_id,
                 SUM(COALESCE(CASE WHEN size < 512 THEN 512 ELSE size END, 0))::bigint
-         FROM public.attachments
+         FROM attachments
          WHERE context_type = 'Course'
            AND context_id = ANY($1)
            AND file_state = 'available'
@@ -418,7 +418,7 @@ pub async fn syllabus_versions(
          FROM (
            SELECT versionable_id, number, yaml, created_at,
                   ROW_NUMBER() OVER (PARTITION BY versionable_id ORDER BY number DESC) AS rn
-           FROM public.versions
+           FROM versions
            WHERE versionable_type = 'Course' AND versionable_id = ANY($1)
          ) t
          WHERE rn <= 5
@@ -504,7 +504,7 @@ pub async fn course_nicknames(pool: &PgPool, user_id: i64, course_ids: &[i64]) -
     }
     let keys: Vec<String> = course_ids.iter().map(i64::to_string).collect();
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT sub_key, value FROM public.user_preference_values
+        "SELECT sub_key, value FROM user_preference_values
          WHERE user_id = $1 AND key = 'course_nicknames' AND sub_key = ANY($2)",
     )
     .bind(user_id)

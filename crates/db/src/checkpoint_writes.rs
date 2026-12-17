@@ -67,18 +67,19 @@ pub async fn insert_due_date_smart_alert(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
     sqlx::query(
         "INSERT INTO scheduled_smart_alerts (context_type, alert_type, context_id, due_at, root_account_id, created_at, updated_at) \
          VALUES ($1, 'due_date_reminder', $2, $3, $4, $5, $5)",
     )
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(due_at)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
-    .await
-    .map(drop)
+    .execute(&mut *scope.tx)
+    .await?;
+    scope.tx.commit().await
 }
 
 /// `Checkpoints::AssignmentAggregatorService`: the parent's points are its
@@ -236,16 +237,25 @@ pub async fn update_checkpoint(pool: &PgPool, id: i64, ch: &CheckpointChanges, n
 
 /// The due date reminder follows the due date (`update_due_date_smart_alerts`).
 pub async fn update_smart_alert(pool: &PgPool, alert_id: i64, due_at: Option<crate::civil_date::WideTime>, now: NaiveDateTime) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, alert_id).await?;
+    let local_id = scope.stored(alert_id)?;
     match due_at {
-        Some(d) => sqlx::query("UPDATE scheduled_smart_alerts SET due_at = $2, updated_at = $3 WHERE id = $1")
-            .bind(alert_id)
-            .bind(d)
-            .bind(now)
-            .execute(pool)
-            .await
-            .map(drop),
-        None => sqlx::query("DELETE FROM scheduled_smart_alerts WHERE id = $1").bind(alert_id).execute(pool).await.map(drop),
+        Some(d) => {
+            sqlx::query("UPDATE scheduled_smart_alerts SET due_at = $2, updated_at = $3 WHERE id = $1")
+                .bind(local_id)
+                .bind(d)
+                .bind(now)
+                .execute(&mut *scope.tx)
+                .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM scheduled_smart_alerts WHERE id = $1")
+                .bind(local_id)
+                .execute(&mut *scope.tx)
+                .await?;
+        }
     }
+    scope.tx.commit().await
 }
 
 /// One `assignment_overrides` row a checkpoint date writes: the checkpoint's
@@ -391,20 +401,31 @@ pub async fn upsert_override_smart_alert(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_id).await?;
+    let local_ov = scope.stored(override_id)?;
     let n = sqlx::query(
         "UPDATE scheduled_smart_alerts SET due_at = $2, updated_at = $3 \
          WHERE context_type = 'AssignmentOverride' AND context_id = $1 AND alert_type = 'due_date_reminder'",
     )
-    .bind(override_id)
+    .bind(local_ov)
     .bind(due_at)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?
     .rows_affected();
     if n == 0 {
-        insert_due_date_smart_alert(pool, "AssignmentOverride", override_id, due_at, root_account_id, now).await?;
+        sqlx::query(
+            "INSERT INTO scheduled_smart_alerts (context_type, alert_type, context_id, due_at, root_account_id, created_at, updated_at) \
+             VALUES ('AssignmentOverride', 'due_date_reminder', $1, $2, $3, $4, $4)",
+        )
+        .bind(local_ov)
+        .bind(due_at)
+        .bind(scope.stored(root_account_id)?)
+        .bind(now)
+        .execute(&mut *scope.tx)
+        .await?;
     }
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// The parent's `only_visible_to_overrides` (`update_assignment` compares it).
@@ -533,11 +554,12 @@ pub async fn update_checkpoint_parent(
 
 /// `update_due_date_smart_alerts` for an assignment that lost its due date.
 pub async fn delete_assignment_smart_alert(pool: &PgPool, assignment_id: i64) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
     sqlx::query("DELETE FROM scheduled_smart_alerts WHERE context_type = 'Assignment' AND context_id = $1 AND alert_type = 'due_date_reminder'")
-        .bind(assignment_id)
-        .execute(pool)
-        .await
-        .map(drop)
+        .bind(scope.stored(assignment_id)?)
+        .execute(&mut *scope.tx)
+        .await?;
+    scope.tx.commit().await
 }
 
 /// `assignment.sub_assignments` (active) with their groups. Rails imposes no order here,
@@ -686,11 +708,12 @@ pub async fn update_override_dates(
 
 /// `ScheduledSmartAlert.find_by(...)&.destroy` for an override.
 pub async fn delete_override_smart_alert(pool: &PgPool, override_id: i64) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, override_id).await?;
     sqlx::query("DELETE FROM scheduled_smart_alerts WHERE context_type = 'AssignmentOverride' AND context_id = $1 AND alert_type = 'due_date_reminder'")
-        .bind(override_id)
-        .execute(pool)
-        .await
-        .map(drop)
+        .bind(scope.stored(override_id)?)
+        .execute(&mut *scope.tx)
+        .await?;
+    scope.tx.commit().await
 }
 
 /// The topic's `reply_to_entry_required_count` and the parent assignment's

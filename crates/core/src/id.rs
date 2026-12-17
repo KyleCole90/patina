@@ -17,6 +17,16 @@ impl GlobalId {
         self.0 % IDS_PER_SHARD
     }
 
+    /// Switchman `Shard.short_id_for`: `"S~L"` for foreign IDs, `"L"` for local.
+    pub fn to_param(self) -> String {
+        let shard = self.shard();
+        if shard == 0 {
+            self.0.to_string()
+        } else {
+            format!("{shard}~{}", self.local())
+        }
+    }
+
     /// `"123"` or the short form `"S~L"` (`lib/api.rb` `ID`), as `api_find` takes them.
     pub fn parse(s: &str) -> Option<GlobalId> {
         let num = |p: &str| {

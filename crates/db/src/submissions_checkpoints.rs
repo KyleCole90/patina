@@ -12,7 +12,7 @@ pub async fn assignment_root_topic(
 ) -> Result<Option<(i64, Option<i64>, i32)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, group_category_id, reply_to_entry_required_count
-         FROM public.discussion_topics
+         FROM discussion_topics
          WHERE assignment_id = $1 AND root_topic_id IS NULL
          ORDER BY created_at, id LIMIT 1",
     )
@@ -29,10 +29,9 @@ pub async fn active_sub_assignments(
     parent_id: i64,
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, sub_assignment_tag FROM public.assignments
+        "SELECT id, sub_assignment_tag FROM assignments
          WHERE parent_assignment_id = $1 AND type = 'SubAssignment'
-           AND workflow_state <> 'deleted'
-         ORDER BY ctid",
+           AND workflow_state <> 'deleted'",
     )
     .bind(parent_id)
     .fetch_all(pool)
@@ -55,7 +54,7 @@ pub async fn sub_submission_for_user(
 ) -> Result<(Option<SubSubmissionRow>, bool), sqlx::Error> {
     let rows: Vec<SubSubmissionRow> = sqlx::query_as(
         "SELECT id, workflow_state, published_grade, published_score::float8 AS published_score
-         FROM public.submissions
+         FROM submissions
          WHERE assignment_id = $1 AND user_id = $2 ORDER BY id",
     )
     .bind(assignment_id)
@@ -75,7 +74,7 @@ pub async fn nth_reply_created_at(
     n: i32,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
     let row: Option<(Option<NaiveDateTime>,)> = sqlx::query_as(
-        "SELECT created_at FROM public.discussion_entries
+        "SELECT created_at FROM discussion_entries
          WHERE discussion_topic_id = $1 AND user_id = $2
            AND workflow_state <> 'deleted' AND root_entry_id IS NOT NULL
          ORDER BY created_at, created_at OFFSET $3 LIMIT 1",
@@ -95,7 +94,7 @@ pub async fn active_entry_ids_for_user(
     user_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.discussion_entries
+        "SELECT id FROM discussion_entries
          WHERE discussion_topic_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
          ORDER BY created_at, id",
     )
@@ -113,8 +112,8 @@ pub async fn active_child_topic_entry_ids_for_user(
     user_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT e.id FROM public.discussion_entries e
-         WHERE e.discussion_topic_id IN (SELECT t.id FROM public.discussion_topics t WHERE t.root_topic_id = $1)
+        "SELECT e.id FROM discussion_entries e
+         WHERE e.discussion_topic_id IN (SELECT t.id FROM discussion_topics t WHERE t.root_topic_id = $1)
            AND e.user_id = $2 AND e.workflow_state <> 'deleted'
          ORDER BY e.created_at, e.id",
     )

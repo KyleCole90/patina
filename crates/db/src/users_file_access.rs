@@ -27,7 +27,7 @@ pub async fn log_file_access(
     let pool = pool.clone();
     let kind = kind.to_owned();
     let membership = membership.map(str::to_owned);
-    let code = format!("attachment_{}", att.id);
+    let code = crate::asset_access::local_asset_code(&format!("attachment_{}", att.id));
     let display_name = att.display_name.clone();
     let root = att.root_account_id.unwrap_or(0);
     crate::asset_access::after_answer(async move {
@@ -36,7 +36,7 @@ pub async fn log_file_access(
                     AND (membership_type IS NOT NULL OR $5::text IS NULL)
                     AND root_account_id IS NOT NULL AND display_name IS NOT DISTINCT FROM $6
                     AND COALESCE(action_level IN ('view', 'participate'), false))
-             FROM public.asset_user_accesses
+             FROM asset_user_accesses
              WHERE user_id = $1 AND asset_code = $2 AND context_id = $3 AND context_type = $4
              ORDER BY id LIMIT 1",
         )
@@ -53,7 +53,7 @@ pub async fn log_file_access(
             let next = old + 1.0;
             if only_view && next - old == 1.0 && use_log(&pool).await? {
                 let day = now.weekday().num_days_from_sunday();
-                { let mut scope = crate::shards::WriteScope::for_parent(&pool, user_id).await?; let __r = sqlx::query(&format!(
+                { let mut scope = crate::shards::WriteScope::for_parent(&pool, 0).await?; let __r = sqlx::query(&format!(
                     "INSERT INTO aua_logs_{day} (asset_user_access_id, created_at) VALUES ($1, $2)"
                 ))
                 .bind(id)
@@ -61,7 +61,7 @@ pub async fn log_file_access(
                 .execute(&mut *scope.tx)
                 .await?; scope.tx.commit().await?; __r };
             } else {
-                { let mut scope = crate::shards::WriteScope::for_parent(&pool, user_id).await?; let __r = sqlx::query(
+                { let mut scope = crate::shards::WriteScope::for_parent(&pool, 0).await?; let __r = sqlx::query(
                     "UPDATE asset_user_accesses SET view_score = $2, last_access = $3, updated_at = $3,
                          action_level = CASE WHEN action_level = 'participate' THEN action_level ELSE 'view' END,
                          membership_type = COALESCE(membership_type, $4), display_name = $5,
@@ -79,7 +79,7 @@ pub async fn log_file_access(
             }
             id
         } else {
-            { let mut scope = crate::shards::WriteScope::for_parent(&pool, user_id).await?; let __raw = sqlx::query_scalar::<_, i64>(
+            { let mut scope = crate::shards::WriteScope::for_parent(&pool, 0).await?; let __raw = sqlx::query_scalar::<_, i64>(
                 "INSERT INTO asset_user_accesses
                     (asset_code, asset_group_code, user_id, context_id, context_type, last_access, created_at, updated_at,
                      asset_category, view_score, action_level, display_name, membership_type, root_account_id)

@@ -18,7 +18,7 @@ pub struct ConfirmChannel {
 /// `CommunicationChannel.unretired.where.not(path_type: "push").find_by_confirmation_code(code)`.
 pub async fn channel_by_code(pool: &PgPool, code: &str) -> Result<Option<ConfirmChannel>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, user_id, path, path_type, workflow_state, confirmation_redirect, build_pseudonym_on_confirm FROM public.communication_channels
+        "SELECT id, user_id, path, path_type, workflow_state, confirmation_redirect, build_pseudonym_on_confirm FROM communication_channels
          WHERE confirmation_code = $1 AND workflow_state <> 'retired' AND path_type <> 'push' LIMIT 1",
     )
     .bind(code)
@@ -31,9 +31,9 @@ pub async fn channel_by_code(pool: &PgPool, code: &str) -> Result<Option<Confirm
 pub async fn confirmation_root(pool: &PgPool, user_id: i64, pending: bool) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COALESCE(
-           (SELECT root_account_id FROM public.enrollments WHERE user_id = $1 AND $2 ORDER BY id LIMIT 1),
-           (SELECT COALESCE(NULLIF(a.root_account_id, 0), a.id) FROM public.accounts a
-              JOIN public.account_users au ON au.account_id = a.id
+           (SELECT root_account_id FROM enrollments WHERE user_id = $1 AND $2 ORDER BY id LIMIT 1),
+           (SELECT COALESCE(NULLIF(a.root_account_id, 0), a.id) FROM accounts a
+              JOIN account_users au ON au.account_id = a.id
              WHERE au.user_id = $1 AND au.workflow_state = 'active' AND a.workflow_state = 'active'
              ORDER BY a.id LIMIT 1))",
     )
@@ -45,7 +45,7 @@ pub async fn confirmation_root(pool: &PgPool, user_id: i64, pending: bool) -> Re
 
 /// The first login for a pre-registered user supplies the root account.
 pub async fn first_login_account(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT account_id FROM public.pseudonyms WHERE user_id = $1 ORDER BY position, id LIMIT 1")
+    sqlx::query_scalar("SELECT account_id FROM pseudonyms WHERE user_id = $1 ORDER BY position, id LIMIT 1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -53,7 +53,7 @@ pub async fn first_login_account(pool: &PgPool, user_id: i64) -> Result<Option<i
 
 pub async fn automatic_login(pool: &PgPool, account_id: i64, user_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, unique_id FROM public.pseudonyms
+        "SELECT id, unique_id FROM pseudonyms
           WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active' AND password_auto_generated
           ORDER BY id LIMIT 1",
     )
@@ -77,7 +77,7 @@ pub async fn invitation(pool: &PgPool, user_id: i64, uuid: &str) -> Result<Optio
     sqlx::query_as(
         "SELECT e.id AS enrollment_id, e.course_id, c.name AS course_name, c.root_account_id AS root_id,
                 e.type = 'StudentEnrollment' AS student, e.uuid
-           FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id
+           FROM enrollments e JOIN courses c ON c.id = e.course_id
           WHERE e.user_id = $1 AND e.workflow_state = 'invited' AND e.uuid = $2 ORDER BY e.id LIMIT 1",
     )
     .bind(user_id)
@@ -103,7 +103,7 @@ pub async fn merge_logins(
 ) -> Result<Vec<MergeLogin>, sqlx::Error> {
     sqlx::query_as(
         "WITH channels AS (
-           SELECT user_id FROM public.communication_channels
+           SELECT user_id FROM communication_channels
             WHERE workflow_state = 'active' AND lower(path) = lower($1) AND path_type = $2
               AND $2 <> 'push' AND user_id <> $3 LIMIT 11
          ), candidates AS (
@@ -112,12 +112,12 @@ pub async fn merge_logins(
          )
          SELECT DISTINCT ON (u.id, a.id) u.id AS user_id, COALESCE(u.name, '') AS name, p.unique_id,
                 a.id AS account_id, a.name AS account_name, u.id IN (SELECT user_id FROM channels) AS matches_path
-           FROM candidates ch JOIN public.users u ON u.id = ch.user_id
-           JOIN public.pseudonyms p ON p.user_id = u.id AND p.workflow_state = 'active'
-           JOIN public.accounts a ON a.id = p.account_id
+           FROM candidates ch JOIN users u ON u.id = ch.user_id
+           JOIN pseudonyms p ON p.user_id = u.id AND p.workflow_state = 'active'
+           JOIN accounts a ON a.id = p.account_id
           WHERE (p.account_id = $4 OR NOT EXISTS (
-                   SELECT 1 FROM public.pseudonyms x WHERE x.user_id = u.id AND x.account_id = $4 AND x.workflow_state = 'active'))
-            AND NOT EXISTS (SELECT 1 FROM public.user_observers l WHERE l.workflow_state = 'active'
+                   SELECT 1 FROM pseudonyms x WHERE x.user_id = u.id AND x.account_id = $4 AND x.workflow_state = 'active'))
+            AND NOT EXISTS (SELECT 1 FROM user_observers l WHERE l.workflow_state = 'active'
                             AND ((l.user_id = $3 AND l.observer_id = u.id) OR (l.user_id = u.id AND l.observer_id = $3)))
           ORDER BY u.id, a.id, (p.sis_user_id IS NOT NULL) DESC, p.position, p.id",
     )
@@ -131,14 +131,14 @@ pub async fn merge_logins(
 }
 
 pub async fn first_active_login(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT unique_id FROM public.pseudonyms WHERE user_id = $1 AND workflow_state = 'active' ORDER BY position, id LIMIT 1")
+    sqlx::query_scalar("SELECT unique_id FROM pseudonyms WHERE user_id = $1 AND workflow_state = 'active' ORDER BY position, id LIMIT 1")
         .bind(user_id).fetch_optional(pool).await
 }
 
 /// `@root_account.pseudonyms.active_only.by_unique_id(unique_id).exists?`.
 pub async fn active_unique_id_exists(pool: &PgPool, account_id: i64, unique_id: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms
                         WHERE account_id = $1 AND workflow_state = 'active' AND LOWER(unique_id) = LOWER($2))",
     )
     .bind(account_id)
@@ -155,7 +155,7 @@ pub async fn email_channel(
     sqlx::query_as(
         "SELECT id, path, path_type, workflow_state, bounce_count, confirmation_code,
                 confirmation_sent_count, build_pseudonym_on_confirm
-         FROM public.communication_channels
+         FROM communication_channels
          WHERE user_id = $1 AND path_type IN ('email', 'personal_email') AND LOWER(path) = LOWER($2)
          ORDER BY position, id LIMIT 1",
     )

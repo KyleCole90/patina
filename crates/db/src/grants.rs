@@ -12,7 +12,7 @@ pub async fn has_account_user(
     accounts: &[i64],
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.account_users
+        "SELECT EXISTS (SELECT 1 FROM account_users
          WHERE user_id = $1 AND account_id = ANY($2) AND workflow_state <> 'deleted')",
     )
     .bind(user_id)
@@ -28,8 +28,8 @@ pub async fn has_not_inactive_enrollment(
     user_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments e
-         JOIN public.enrollment_states s ON s.enrollment_id = e.id
+        "SELECT EXISTS (SELECT 1 FROM enrollments e
+         JOIN enrollment_states s ON s.enrollment_id = e.id
          WHERE e.course_id = $1 AND e.user_id = $2 AND NOT s.restricted_access
            AND s.state IN ('active', 'invited', 'completed', 'pending_invited', 'pending_active'))",
     )
@@ -48,8 +48,8 @@ pub async fn has_admin_enrollment_in_account(
     user_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
+        "SELECT EXISTS (SELECT 1 FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
          WHERE e.user_id = $2 AND c.account_id = $1 AND e.workflow_state <> 'deleted'
            AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
            AND (c.workflow_state IN ('created', 'claimed')

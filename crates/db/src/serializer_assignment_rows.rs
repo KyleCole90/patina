@@ -385,7 +385,7 @@ pub async fn submission_max_versions(
     }
     sqlx::query_as(
         "SELECT versionable_id, COALESCE(MAX(number), 0)::int
-         FROM public.versions
+         FROM versions
          WHERE versionable_type = 'Submission' AND versionable_id = ANY($1)
          GROUP BY versionable_id",
     )
@@ -402,7 +402,7 @@ pub async fn submission_ids_with_originality_reports(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT submission_id FROM public.originality_reports WHERE submission_id = ANY($1)",
+        "SELECT DISTINCT submission_id FROM originality_reports WHERE submission_id = ANY($1)",
     )
     .bind(submission_ids)
     .fetch_all(pool)
@@ -417,7 +417,7 @@ pub async fn submission_ids_with_comments(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT submission_id FROM public.submission_comments WHERE submission_id = ANY($1)",
+        "SELECT DISTINCT submission_id FROM submission_comments WHERE submission_id = ANY($1)",
     )
     .bind(submission_ids)
     .fetch_all(pool)
@@ -445,7 +445,7 @@ pub async fn rubric_associations(
     sqlx::query_as(
         "SELECT DISTINCT ON (association_id)
                 id, rubric_id, association_id, use_for_grading, hide_score_total, hide_points, workflow_state
-         FROM public.rubric_associations
+         FROM rubric_associations
          WHERE association_type = 'Assignment' AND purpose = 'grading' AND association_id = ANY($1)
          ORDER BY association_id, created_at ASC, id ASC",
     )
@@ -469,7 +469,7 @@ pub async fn rubrics(pool: &PgPool, ids: &[i64]) -> Result<Vec<Rubric>, sqlx::Er
     }
     sqlx::query_as(
         "SELECT id, title, points_possible, free_form_criterion_comments, data
-         FROM public.rubrics WHERE id = ANY($1)",
+         FROM rubrics WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -481,7 +481,7 @@ pub async fn rubrics(pool: &PgPool, ids: &[i64]) -> Result<Vec<Rubric>, sqlx::Er
 pub async fn rubric_guids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT t.content_id, o.vendor_guid
-         FROM content_tags t JOIN public.learning_outcomes o ON o.id = t.learning_outcome_id
+         FROM content_tags t JOIN learning_outcomes o ON o.id = t.learning_outcome_id
          WHERE t.content_type = 'Rubric' AND t.content_id = ANY($1)
            AND t.tag_type = 'learning_outcome' AND t.workflow_state <> 'deleted'
            AND o.vendor_guid IS NOT NULL",
@@ -503,7 +503,7 @@ pub struct AssignmentDuration {
 pub async fn assignment_durations(pool: &PgPool, ids: &[i64]) -> Result<Vec<AssignmentDuration>, sqlx::Error> {
     sqlx::query_as(
         "SELECT assignment_id, id, TRUNC(EXTRACT(EPOCH FROM duration))::bigint AS duration, created_at, updated_at
-         FROM public.estimated_durations WHERE assignment_id = ANY($1)",
+         FROM estimated_durations WHERE assignment_id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -517,7 +517,7 @@ pub async fn learning_outcome_vendor_guids(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, vendor_guid FROM public.learning_outcomes WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, vendor_guid FROM learning_outcomes WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -546,10 +546,10 @@ pub async fn quizzes_for_assignments(
     sqlx::query_as(
         "SELECT id, assignment_id, quiz_type, anonymous_submissions, workflow_state,
                 lock_at, unlock_at, could_be_locked,
-                ARRAY(SELECT qs.user_id FROM public.quiz_submissions qs
+                ARRAY(SELECT qs.user_id FROM quiz_submissions qs
                       WHERE qs.quiz_id = q.id AND qs.manually_unlocked AND qs.user_id IS NOT NULL)
                     AS manually_unlocked_user_ids
-         FROM public.quizzes q
+         FROM quizzes q
          WHERE assignment_id = ANY($1)
          ORDER BY id",
     )
@@ -644,7 +644,7 @@ pub async fn external_tool_ids_quiz_lti(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT id FROM public.context_external_tools WHERE id = ANY($1) AND tool_id = 'Quizzes 2'",
+        "SELECT id FROM context_external_tools WHERE id = ANY($1) AND tool_id = 'Quizzes 2'",
     )
     .bind(tool_ids)
     .fetch_all(pool)
@@ -668,7 +668,7 @@ pub async fn primary_resource_links(
     }
     sqlx::query_as(
         "SELECT context_id, resource_link_uuid::text AS resource_link_uuid, title, custom::text AS custom
-         FROM public.lti_resource_links
+         FROM lti_resource_links
          WHERE context_type = 'Assignment' AND context_id = ANY($1)
          ORDER BY id",
     )
@@ -765,7 +765,7 @@ pub async fn score_statistics(
     }
     sqlx::query_as(
         "SELECT assignment_id, minimum, maximum, mean, count, lower_q, median, upper_q
-         FROM public.score_statistics
+         FROM score_statistics
          WHERE assignment_id = ANY($1)",
     )
     .bind(assignment_ids)
@@ -885,7 +885,7 @@ pub async fn assignment_counts(
                       AND e.workflow_state = 'active'
                 )) AS has_unposted_anonymous,
                 (a.moderated_grading AND EXISTS(
-                    SELECT 1 FROM public.moderated_grading_provisional_grades pg
+                    SELECT 1 FROM moderated_grading_provisional_grades pg
                     JOIN submissions s ON s.id = pg.submission_id
                     WHERE s.assignment_id = a.id AND s.submission_type IS NOT NULL
                       AND pg.score IS NOT NULL
@@ -957,7 +957,7 @@ pub async fn course_extras(pool: &PgPool, ids: &[i64], now: NaiveDateTime) -> Re
 pub async fn active_plugin_names(pool: &PgPool, names: &[&str]) -> Result<Vec<String>, sqlx::Error> {
     let owned: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
     sqlx::query_scalar(
-        "SELECT name FROM public.plugin_settings
+        "SELECT name FROM plugin_settings
          WHERE name = ANY($1) AND COALESCE(disabled, false) = false",
     )
     .bind(&owned)
@@ -975,7 +975,7 @@ pub async fn accounts_have_brand_overrides(
     sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM accounts a
-            JOIN public.brand_configs bc ON bc.md5 = a.brand_config_md5
+            JOIN brand_configs bc ON bc.md5 = a.brand_config_md5
             WHERE a.id = ANY($1)
               AND (bc.variables::text LIKE '%mobile_css_overrides%'
                    OR bc.variables::text LIKE '%mobile_js_overrides%')
@@ -1135,7 +1135,7 @@ pub async fn user_profile_pic_attachments(
     }
     sqlx::query_as(
         "SELECT a.id, f.context_id, a.display_name,
-                EXISTS(SELECT 1 FROM public.thumbnails t WHERE t.parent_id = a.id) AS has_thumbnail
+                EXISTS(SELECT 1 FROM thumbnails t WHERE t.parent_id = a.id) AS has_thumbnail
          FROM folders f
          JOIN attachments a ON a.folder_id = f.id
          WHERE f.context_type = 'User' AND f.context_id = ANY($1)
@@ -1836,14 +1836,14 @@ pub async fn needs_moderated_grading_counts(
             "WITH graded_by_me AS (
                SELECT DISTINCT s.id AS sub_id
                FROM submissions s
-               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               JOIN moderated_grading_provisional_grades pg ON pg.submission_id = s.id
                WHERE s.assignment_id = ANY($1)
                  AND pg.final = false AND pg.scorer_id = $3 AND pg.score IS NOT NULL
              ),
              other_pg_counts AS (
                SELECT s.id AS sub_id, s.assignment_id, s.user_id, COUNT(*) AS cnt
                FROM submissions s
-               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               JOIN moderated_grading_provisional_grades pg ON pg.submission_id = s.id
                WHERE s.assignment_id = ANY($1)
                  AND pg.final = false AND pg.scorer_id <> $3
                GROUP BY s.id, s.assignment_id, s.user_id
@@ -1851,7 +1851,7 @@ pub async fn needs_moderated_grading_counts(
              enough_other_pg AS (
                SELECT o.sub_id
                FROM other_pg_counts o
-               LEFT JOIN public.moderated_grading_selections sel
+               LEFT JOIN moderated_grading_selections sel
                  ON sel.assignment_id = o.assignment_id AND sel.student_id = o.user_id
                WHERE o.cnt >= CASE WHEN sel.id IS NOT NULL THEN 2 ELSE 1 END
              )
@@ -1883,14 +1883,14 @@ pub async fn needs_moderated_grading_counts(
             "WITH graded_by_me AS (
                SELECT DISTINCT s.id AS sub_id
                FROM submissions s
-               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               JOIN moderated_grading_provisional_grades pg ON pg.submission_id = s.id
                WHERE s.assignment_id = ANY($1)
                  AND pg.final = false AND pg.scorer_id = $3 AND pg.score IS NOT NULL
              ),
              other_pg_counts AS (
                SELECT s.id AS sub_id, s.assignment_id, s.user_id, COUNT(*) AS cnt
                FROM submissions s
-               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               JOIN moderated_grading_provisional_grades pg ON pg.submission_id = s.id
                WHERE s.assignment_id = ANY($1)
                  AND pg.final = false AND pg.scorer_id <> $3
                GROUP BY s.id, s.assignment_id, s.user_id
@@ -1898,7 +1898,7 @@ pub async fn needs_moderated_grading_counts(
              enough_other_pg AS (
                SELECT o.sub_id
                FROM other_pg_counts o
-               LEFT JOIN public.moderated_grading_selections sel
+               LEFT JOIN moderated_grading_selections sel
                  ON sel.assignment_id = o.assignment_id AND sel.student_id = o.user_id
                WHERE o.cnt >= CASE WHEN sel.id IS NOT NULL THEN 2 ELSE 1 END
              )
@@ -1936,7 +1936,7 @@ pub async fn master_course_child_restrictions_by_mids(
     }
     sqlx::query_as(
         "SELECT migration_id, restrictions
-         FROM public.master_courses_master_content_tags
+         FROM master_courses_master_content_tags
          WHERE migration_id = ANY($1)",
     )
     .bind(migration_ids)
@@ -1951,7 +1951,7 @@ pub async fn master_course_template_restrictions(
 ) -> Result<Vec<(String, i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT mct.content_type, mct.content_id, mct.restrictions
-         FROM public.master_courses_master_content_tags mct
+         FROM master_courses_master_content_tags mct
          JOIN master_courses_master_templates mt ON mt.id = mct.master_template_id
          WHERE mt.course_id = $1
            AND mt.full_course = true

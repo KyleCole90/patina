@@ -5,7 +5,7 @@ use sqlx::{FromRow, PgPool};
 
 /// The columns the form edits that `users_rows::UserRow` doesn't carry.
 pub async fn form_preferences(pool: &PgPool, user_id: i64) -> Result<(Option<bool>, Option<bool>), sqlx::Error> {
-    sqlx::query_as("SELECT subscribe_to_emails, show_user_services FROM public.users WHERE id = $1")
+    sqlx::query_as("SELECT subscribe_to_emails, show_user_services FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -65,7 +65,7 @@ pub async fn update_user(
 /// `@user.communication_channels.email.active.where(id:).first`.
 pub async fn active_email_channel(pool: &PgPool, user_id: i64, cc_id: i64) -> Result<Option<(i64, i32)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, position FROM public.communication_channels
+        "SELECT id, position FROM communication_channels
          WHERE user_id = $1 AND id = $2 AND path_type = 'email' AND workflow_state = 'active'
          ORDER BY position, id LIMIT 1",
     )
@@ -128,8 +128,8 @@ pub async fn user_pseudonym(pool: &PgPool, user_id: i64, id: i64) -> Result<Opti
     sqlx::query_as(
         "SELECT p.id, p.account_id, p.unique_id, p.workflow_state, p.crypted_password, p.password_salt,
                 p.password_auto_generated, p.sis_ssha, p.authentication_provider_id, ap.auth_type
-         FROM public.pseudonyms p
-         LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+         FROM pseudonyms p
+         LEFT JOIN authentication_providers ap ON ap.id = p.authentication_provider_id
          WHERE p.user_id = $1 AND p.id = $2",
     )
     .bind(user_id)
@@ -141,7 +141,7 @@ pub async fn user_pseudonym(pool: &PgPool, user_id: i64, id: i64) -> Result<Opti
 /// `account.authentication_providers.active.where(auth_type:)`, in list order.
 pub async fn active_provider_ids(pool: &PgPool, account_id: i64, auth_type: &str) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.authentication_providers
+        "SELECT id FROM authentication_providers
          WHERE account_id = $1 AND auth_type = $2 AND workflow_state = 'active'
          ORDER BY position, id",
     )
@@ -202,7 +202,7 @@ pub async fn set_pseudonym_password(
 /// `user.communication_channel`: the first unretired channel.
 pub async fn primary_channel(pool: &PgPool, user_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, path FROM public.communication_channels
+        "SELECT id, path FROM communication_channels
          WHERE user_id = $1 AND workflow_state <> 'retired'
          ORDER BY position, id LIMIT 1",
     )
@@ -214,7 +214,7 @@ pub async fn primary_channel(pool: &PgPool, user_id: i64) -> Result<Option<(i64,
 /// `user.pseudonym`: the first login not deleted.
 pub async fn primary_pseudonym(pool: &PgPool, user_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, unique_id FROM public.pseudonyms
+        "SELECT id, unique_id FROM pseudonyms
          WHERE user_id = $1 AND workflow_state <> 'deleted'
          ORDER BY position, id LIMIT 1",
     )
@@ -226,7 +226,7 @@ pub async fn primary_pseudonym(pool: &PgPool, user_id: i64) -> Result<Option<(i6
 /// The settings of each active login's account (`pseudonyms.active.map(&:account)`).
 pub async fn active_login_account_settings(pool: &PgPool, user_id: i64) -> Result<Vec<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT a.settings FROM public.pseudonyms p JOIN public.accounts a ON a.id = p.account_id
+        "SELECT a.settings FROM pseudonyms p JOIN accounts a ON a.id = p.account_id
          WHERE p.user_id = $1 AND p.workflow_state = 'active'
          ORDER BY p.position, p.id",
     )
@@ -252,9 +252,9 @@ pub struct SettingsToken {
 pub async fn settings_tokens(pool: &PgPool, user_id: i64) -> Result<Vec<SettingsToken>, sqlx::Error> {
     let rows: Vec<(SettingsToken, bool)> = sqlx::query_as::<_, (i64, String, Option<String>, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<String>, Option<String>, bool)>(
         "SELECT t.id, t.workflow_state, t.purpose, t.permanent_expires_at, t.last_used_at, t.token_hint,
-                (SELECT dk.name FROM public.developer_keys dk WHERE dk.id = t.developer_key_id),
-                COALESCE((SELECT dk.internal_service FROM public.developer_keys dk WHERE dk.id = t.developer_key_id), false)
-         FROM public.access_tokens t
+                (SELECT dk.name FROM developer_keys dk WHERE dk.id = t.developer_key_id),
+                COALESCE((SELECT dk.internal_service FROM developer_keys dk WHERE dk.id = t.developer_key_id), false)
+         FROM access_tokens t
          WHERE t.user_id = $1 AND t.workflow_state IN ('active', 'pending')",
     )
     .bind(user_id)

@@ -72,7 +72,7 @@ pub async fn attributes_yaml(pool: &PgPool, ids: &[i64]) -> Result<Option<String
     let mut next_anchor = 0;
     let mut items = Vec::new();
     for id in ids {
-        let row = sqlx::query(&format!("SELECT {select} FROM public.attachments a WHERE a.id = $1"))
+        let row = sqlx::query(&format!("SELECT {select} FROM attachments a WHERE a.id = $1"))
             .bind(id)
             .fetch_one(pool)
             .await?;

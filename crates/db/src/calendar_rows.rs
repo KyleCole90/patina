@@ -254,7 +254,7 @@ pub async fn calendar_event_by_id(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<CalendarEventRow>, sqlx::Error> {
-    let sql = format!("SELECT {CE_COLS} FROM public.calendar_events WHERE id = $1");
+    let sql = format!("SELECT {CE_COLS} FROM calendar_events WHERE id = $1");
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
@@ -264,7 +264,7 @@ pub async fn calendar_event_for_conference(
     conference: i64,
 ) -> Result<Option<CalendarEventRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {CE_COLS} FROM public.calendar_events \
+        "SELECT {CE_COLS} FROM calendar_events \
          WHERE web_conference_id = $1 ORDER BY updated_at DESC LIMIT 1"
     );
     sqlx::query_as(&sql).bind(conference).fetch_optional(pool).await
@@ -277,7 +277,7 @@ pub async fn calendar_events_by_ids(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let sql = format!("SELECT {CE_COLS} FROM public.calendar_events WHERE id = ANY($1) ORDER BY id");
+    let sql = format!("SELECT {CE_COLS} FROM calendar_events WHERE id = ANY($1) ORDER BY id");
     sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
 }
 
@@ -289,7 +289,7 @@ pub async fn calendar_events_by_parent_ids(
         return Ok(vec![]);
     }
     let sql = format!(
-        "SELECT {CE_COLS} FROM public.calendar_events \
+        "SELECT {CE_COLS} FROM calendar_events \
          WHERE parent_calendar_event_id = ANY($1) AND workflow_state <> 'deleted' \
          ORDER BY id"
     );
@@ -303,7 +303,7 @@ pub async fn calendar_events_in_series(
     from_start_at: Option<crate::civil_date::WideTime>,
 ) -> Result<Vec<CalendarEventRow>, sqlx::Error> {
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "SELECT {CE_COLS} FROM public.calendar_events WHERE series_uuid = "
+        "SELECT {CE_COLS} FROM calendar_events WHERE series_uuid = "
     ));
     qb.push_bind(series_uuid).push("::uuid");
     if for_update {
@@ -344,7 +344,7 @@ pub async fn list_calendar_events(
     q: &CalendarEventQuery<'_>,
 ) -> Result<Vec<CalendarEventRow>, sqlx::Error> {
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "SELECT {CE_COLS} FROM public.calendar_events WHERE workflow_state <> 'deleted'"
+        "SELECT {CE_COLS} FROM calendar_events WHERE workflow_state <> 'deleted'"
     ));
 
     if let Some(user_asset) = q.user_asset {
@@ -459,14 +459,14 @@ pub async fn calendar_event_participant_ids(
     parent_event_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.users
+        "SELECT id FROM users
          WHERE id IN (
-             SELECT user_id FROM public.calendar_events
+             SELECT user_id FROM calendar_events
              WHERE parent_calendar_event_id = $1
                AND workflow_state <> 'deleted'
                AND user_id IS NOT NULL
              UNION
-             SELECT context_id FROM public.calendar_events
+             SELECT context_id FROM calendar_events
              WHERE parent_calendar_event_id = $1
                AND workflow_state <> 'deleted'
                AND user_id IS NULL
@@ -777,12 +777,12 @@ pub async fn touch_context(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let table = match context_type {
-        "Course" => "public.courses",
-        "User" => "public.users",
-        "Group" => "public.groups",
-        "CourseSection" => "public.course_sections",
-        "Account" => "public.accounts",
-        "AppointmentGroup" => "public.appointment_groups",
+        "Course" => "courses",
+        "User" => "users",
+        "Group" => "groups",
+        "CourseSection" => "course_sections",
+        "Account" => "accounts",
+        "AppointmentGroup" => "appointment_groups",
         _ => return Ok(()),
     };
     let sql = format!("UPDATE {table} SET updated_at = $2 WHERE id = $1");
@@ -797,7 +797,7 @@ pub async fn appointment_group_by_id(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<AppointmentGroupRow>, sqlx::Error> {
-    let sql = format!("SELECT {AG_COLS} FROM public.appointment_groups WHERE id = $1");
+    let sql = format!("SELECT {AG_COLS} FROM appointment_groups WHERE id = $1");
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
@@ -809,7 +809,7 @@ pub async fn appointment_groups_by_ids(
         return Ok(vec![]);
     }
     let sql = format!(
-        "SELECT {AG_COLS} FROM public.appointment_groups WHERE id = ANY($1) ORDER BY id ASC"
+        "SELECT {AG_COLS} FROM appointment_groups WHERE id = ANY($1) ORDER BY id ASC"
     );
     sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
 }
@@ -823,7 +823,7 @@ pub async fn appointment_group_contexts_for_groups(
     }
     sqlx::query_as(
         "SELECT id, appointment_group_id, context_code, context_id, context_type
-         FROM public.appointment_group_contexts
+         FROM appointment_group_contexts
          WHERE appointment_group_id = ANY($1)
          ORDER BY id ASC",
     )
@@ -841,7 +841,7 @@ pub async fn appointment_group_sub_contexts_for_groups(
     }
     sqlx::query_as(
         "SELECT id, appointment_group_id, sub_context_id, sub_context_type, sub_context_code
-         FROM public.appointment_group_sub_contexts
+         FROM appointment_group_sub_contexts
          WHERE appointment_group_id = ANY($1)
          ORDER BY id ASC",
     )
@@ -858,7 +858,7 @@ pub async fn appointment_group_appointments(
         return Ok(vec![]);
     }
     let sql = format!(
-        "SELECT {CE_COLS} FROM public.calendar_events \
+        "SELECT {CE_COLS} FROM calendar_events \
          WHERE context_type = 'AppointmentGroup' AND context_id = ANY($1) \
            AND workflow_state <> 'deleted' \
          ORDER BY start_at ASC, id ASC"
@@ -877,9 +877,9 @@ pub async fn reservable_appointment_group_ids(
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-        "SELECT DISTINCT ag.id FROM public.appointment_groups ag
-         JOIN public.appointment_group_contexts agc ON ag.id = agc.appointment_group_id
-         LEFT JOIN public.appointment_group_sub_contexts sc ON ag.id = sc.appointment_group_id
+        "SELECT DISTINCT ag.id FROM appointment_groups ag
+         JOIN appointment_group_contexts agc ON ag.id = agc.appointment_group_id
+         LEFT JOIN appointment_group_sub_contexts sc ON ag.id = sc.appointment_group_id
          WHERE ag.workflow_state = 'active' AND (",
     );
     qb.push("(agc.context_code = ANY(")
@@ -915,9 +915,9 @@ pub async fn manageable_appointment_group_ids(
         return Ok(vec![]);
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-        "SELECT DISTINCT ag.id FROM public.appointment_groups ag
-         JOIN public.appointment_group_contexts agc ON ag.id = agc.appointment_group_id
-         LEFT JOIN public.appointment_group_sub_contexts sc ON ag.id = sc.appointment_group_id
+        "SELECT DISTINCT ag.id FROM appointment_groups ag
+         JOIN appointment_group_contexts agc ON ag.id = agc.appointment_group_id
+         LEFT JOIN appointment_group_sub_contexts sc ON ag.id = sc.appointment_group_id
          WHERE ag.workflow_state <> 'deleted'
            AND agc.context_code = ANY(",
     );
@@ -1184,7 +1184,7 @@ pub async fn account_cal_by_id(
     pool: &PgPool,
     id: i64,
 ) -> Result<Option<AccountCalRow>, sqlx::Error> {
-    let sql = format!("SELECT {ACCT_COLS} FROM public.accounts WHERE id = $1");
+    let sql = format!("SELECT {ACCT_COLS} FROM accounts WHERE id = $1");
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
@@ -1195,7 +1195,7 @@ pub async fn account_cals_by_ids(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let sql = format!("SELECT {ACCT_COLS} FROM public.accounts WHERE id = ANY($1) ORDER BY id ASC");
+    let sql = format!("SELECT {ACCT_COLS} FROM accounts WHERE id = ANY($1) ORDER BY id ASC");
     sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
 }
 
@@ -1206,10 +1206,10 @@ pub async fn sub_account_ids_recursive(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE t AS (
-             SELECT id, parent_account_id FROM public.accounts
+             SELECT id, parent_account_id FROM accounts
              WHERE workflow_state = 'active' AND parent_account_id = $1
              UNION
-             SELECT a.id, a.parent_account_id FROM public.accounts a
+             SELECT a.id, a.parent_account_id FROM accounts a
              INNER JOIN t ON a.parent_account_id = t.id
              WHERE a.workflow_state = 'active'
          )
@@ -1226,7 +1226,7 @@ pub async fn direct_sub_accounts(
     parent_id: i64,
 ) -> Result<Vec<AccountCalRow>, sqlx::Error> {
     let sql = format!(
-        "SELECT {ACCT_COLS} FROM public.accounts \
+        "SELECT {ACCT_COLS} FROM accounts \
          WHERE parent_account_id = $1 AND workflow_state <> 'deleted' \
          ORDER BY LOWER(COALESCE(name, '')), id ASC"
     );
@@ -1244,7 +1244,7 @@ pub async fn search_active_accounts(
         return Ok(vec![]);
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "SELECT {ACCT_COLS} FROM public.accounts WHERE workflow_state = 'active' AND id = ANY("
+        "SELECT {ACCT_COLS} FROM accounts WHERE workflow_state = 'active' AND id = ANY("
     ));
     qb.push_bind(ids.to_vec()).push(")");
     if let Some(vis) = visible {
@@ -1284,7 +1284,7 @@ pub async fn sub_account_counts(
     }
     sqlx::query_as(
         "SELECT parent_account_id, COUNT(*)
-         FROM public.accounts
+         FROM accounts
          WHERE parent_account_id = ANY($1) AND workflow_state <> 'deleted'
          GROUP BY parent_account_id",
     )
@@ -1302,8 +1302,8 @@ pub async fn user_all_account_calendars(
 ) -> Result<Vec<AccountCalRow>, sqlx::Error> {
     let active_admin_vis: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT a.id
-         FROM public.accounts a
-         INNER JOIN public.account_users au ON au.account_id = a.id
+         FROM accounts a
+         INNER JOIN account_users au ON au.account_id = a.id
          WHERE au.user_id = $1 AND au.workflow_state = 'active'
            AND a.workflow_state = 'active' AND a.account_calendar_visible = true",
     )
@@ -1312,7 +1312,7 @@ pub async fn user_all_account_calendars(
     .await?;
 
     let mut ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT account_id FROM public.user_account_associations WHERE user_id = $1",
+        "SELECT DISTINCT account_id FROM user_account_associations WHERE user_id = $1",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -1329,7 +1329,7 @@ pub async fn user_all_account_calendars(
         return Ok(vec![]);
     }
     let sql = format!(
-        "SELECT {ACCT_COLS} FROM public.accounts \
+        "SELECT {ACCT_COLS} FROM accounts \
          WHERE id = ANY($1) AND workflow_state = 'active' AND account_calendar_visible = true \
          ORDER BY id ASC"
     );
@@ -1378,10 +1378,10 @@ pub async fn enabled_account_calendars(
         // `Account.sub_account_ids_recursive`: active descendants, not the account itself
         let desc: Vec<i64> = sqlx::query_scalar(
             "WITH RECURSIVE t AS ( \
-               SELECT id, parent_account_id FROM public.accounts \
+               SELECT id, parent_account_id FROM accounts \
                WHERE workflow_state <> 'deleted' AND parent_account_id = $1 \
                UNION \
-               SELECT a.id, a.parent_account_id FROM public.accounts a \
+               SELECT a.id, a.parent_account_id FROM accounts a \
                INNER JOIN t ON a.parent_account_id = t.id WHERE a.workflow_state <> 'deleted' \
              ) SELECT id FROM t",
         )
@@ -1408,8 +1408,8 @@ pub async fn user_has_visible_associated_account(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-            SELECT 1 FROM public.user_account_associations uaa
-            INNER JOIN public.accounts a ON a.id = uaa.account_id
+            SELECT 1 FROM user_account_associations uaa
+            INNER JOIN accounts a ON a.id = uaa.account_id
             WHERE uaa.user_id = $1 AND a.id = $2
               AND a.workflow_state = 'active' AND a.account_calendar_visible = true
         )",
@@ -1518,7 +1518,7 @@ pub async fn courses_by_ids(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let sql = format!("SELECT {COURSE_COLS} FROM public.courses WHERE id = ANY($1) ORDER BY id ASC");
+    let sql = format!("SELECT {COURSE_COLS} FROM courses WHERE id = ANY($1) ORDER BY id ASC");
     sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
 }
 
@@ -1531,7 +1531,7 @@ pub async fn course_ids_heap_order(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM courses WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -1545,7 +1545,7 @@ pub async fn terms_by_ids(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT id, start_at, end_at FROM public.enrollment_terms WHERE id = ANY($1)",
+        "SELECT id, start_at, end_at FROM enrollment_terms WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1561,7 +1561,7 @@ pub async fn sections_by_ids(
     }
     sqlx::query_as(
         "SELECT id, name, course_id, workflow_state, root_account_id
-         FROM public.course_sections WHERE id = ANY($1) ORDER BY id ASC",
+         FROM course_sections WHERE id = ANY($1) ORDER BY id ASC",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1587,7 +1587,7 @@ pub async fn active_sections_in_association_order(
     }
     sqlx::query_as(
         "SELECT id, name, course_id, workflow_state, root_account_id
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(course_ids)
@@ -1616,7 +1616,7 @@ pub async fn all_sections_for_courses(
     }
     sqlx::query_as(
         "SELECT id, name, course_id, workflow_state, root_account_id
-         FROM public.course_sections
+         FROM course_sections
          WHERE course_id = ANY($1)
          ORDER BY id ASC",
     )
@@ -1635,7 +1635,7 @@ pub async fn groups_by_ids(
     sqlx::query_as(
         "SELECT id, name, context_id, context_type, group_category_id, workflow_state,
                 root_account_id, non_collaborative
-         FROM public.groups WHERE id = ANY($1) ORDER BY id ASC",
+         FROM groups WHERE id = ANY($1) ORDER BY id ASC",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1651,7 +1651,7 @@ pub async fn group_categories_by_ids(
     }
     sqlx::query_as(
         "SELECT id, name, context_id, context_type, deleted_at
-         FROM public.group_categories WHERE id = ANY($1) ORDER BY id ASC",
+         FROM group_categories WHERE id = ANY($1) ORDER BY id ASC",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1674,7 +1674,7 @@ pub async fn groups_in_categories(
         let rows: Vec<GroupCalRow> = sqlx::query_as(
             "SELECT id, name, context_id, context_type, group_category_id, workflow_state,
                     root_account_id, non_collaborative
-             FROM public.groups
+             FROM groups
              WHERE groups.group_category_id = $1",
         )
         .bind(cat_id)
@@ -1700,7 +1700,7 @@ pub async fn users_by_ids(
     sqlx::query_as(
         "SELECT id, name, short_name, sortable_name, workflow_state, preferences,
                 locale, browser_locale, time_zone, uuid
-         FROM public.users WHERE id = ANY($1) ORDER BY id ASC",
+         FROM users WHERE id = ANY($1) ORDER BY id ASC",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1717,8 +1717,8 @@ pub async fn user_current_groups(
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT g.id, g.name, g.context_id, g.context_type, g.group_category_id,
                 g.workflow_state, g.root_account_id, g.non_collaborative
-         FROM public.groups g
-         INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+         FROM groups g
+         INNER JOIN group_memberships gm ON gm.group_id = g.id
          WHERE gm.user_id = ",
     );
     qb.push_bind(user_id)
@@ -1742,8 +1742,8 @@ pub async fn user_groups_categories(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT g.group_category_id
-         FROM public.groups g
-         INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+         FROM groups g
+         INNER JOIN group_memberships gm ON gm.group_id = g.id
          WHERE gm.user_id = $1
            AND gm.workflow_state <> 'deleted'
            AND g.workflow_state <> 'deleted'
@@ -1766,9 +1766,9 @@ pub async fn user_pertinent_courses(
         "SELECT DISTINCT c.id, c.name, c.account_id, c.root_account_id, c.workflow_state,
                 c.start_at, c.conclude_at, c.restrict_enrollments_to_course_dates,
                 c.enrollment_term_id, c.is_public, c.settings, c.locale, c.time_zone, c.horizon_course
-         FROM public.courses c
-         INNER JOIN public.enrollments e ON e.course_id = c.id
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM courses c
+         INNER JOIN enrollments e ON e.course_id = c.id
+         INNER JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = "
     ));
     qb.push_bind(user_id)
@@ -1801,9 +1801,9 @@ pub async fn user_currentish_enrollments(
                 e.temporary_enrollment_source_user_id,
                 e.associated_user_id, e.root_account_id,
                 c.workflow_state AS course_workflow_state
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.user_id = $1
            AND (
              (e.workflow_state = 'active' AND (
@@ -1832,7 +1832,7 @@ pub async fn observed_course_ids(
     observee_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT course_id FROM public.enrollments
+        "SELECT DISTINCT course_id FROM enrollments
          WHERE user_id = $1
            AND type = 'ObserverEnrollment'
            AND associated_user_id = $2
@@ -1850,7 +1850,7 @@ pub async fn user_favorite_course_ids(
     user_id: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT context_id FROM public.favorites
+        "SELECT context_id FROM favorites
          WHERE user_id = $1 AND context_type = 'Course'",
     )
     .bind(user_id)
@@ -1866,8 +1866,8 @@ pub async fn user_active_student_course_account_ids(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT c.account_id
-         FROM public.enrollments e
-         INNER JOIN public.courses c ON c.id = e.course_id
+         FROM enrollments e
+         INNER JOIN courses c ON c.id = e.course_id
          WHERE e.user_id = $1
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND e.workflow_state <> 'deleted'",
@@ -1884,7 +1884,7 @@ pub async fn user_preference_value(
     key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT value FROM public.user_preference_values
+        "SELECT value FROM user_preference_values
          WHERE user_id = $1 AND key = $2 AND sub_key IS NULL",
     )
     .bind(user_id)
@@ -1901,7 +1901,7 @@ pub async fn user_preference_sub_values(
     key: &str,
 ) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT sub_key, value FROM public.user_preference_values
+        "SELECT sub_key, value FROM user_preference_values
          WHERE user_id = $1 AND key = $2 AND sub_key IS NOT NULL",
     )
     .bind(user_id)
@@ -1974,7 +1974,7 @@ pub async fn any_active_assignments_in_courses(
     if sub_assignment {
         sqlx::query_scalar(
             "SELECT EXISTS (
-                SELECT 1 FROM public.assignments
+                SELECT 1 FROM assignments
                 WHERE context_type = 'Course'
                   AND context_id = ANY($1)
                   AND type = 'SubAssignment'
@@ -1987,7 +1987,7 @@ pub async fn any_active_assignments_in_courses(
     } else {
         sqlx::query_scalar(
             "SELECT EXISTS (
-                SELECT 1 FROM public.assignments
+                SELECT 1 FROM assignments
                 WHERE context_type = 'Course'
                   AND context_id = ANY($1)
                   AND (type IS NULL OR type = 'Assignment')
@@ -2013,8 +2013,8 @@ pub async fn participating_student_ids(
         }
         sqlx::query_scalar(
             "SELECT DISTINCT e.user_id
-             FROM public.enrollments e
-             INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+             FROM enrollments e
+             INNER JOIN enrollment_states es ON es.enrollment_id = e.id
              WHERE e.course_section_id = ANY($1)
                AND e.type = 'StudentEnrollment'
                AND e.workflow_state = 'active'
@@ -2029,9 +2029,9 @@ pub async fn participating_student_ids(
         }
         sqlx::query_scalar(
             "SELECT DISTINCT e.user_id
-             FROM public.enrollments e
-             INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
-             INNER JOIN public.courses c ON c.id = e.course_id
+             FROM enrollments e
+             INNER JOIN enrollment_states es ON es.enrollment_id = e.id
+             INNER JOIN courses c ON c.id = e.course_id
              WHERE e.course_id = ANY($1)
                AND c.workflow_state = 'available'
                AND e.type = 'StudentEnrollment'
@@ -2054,7 +2054,7 @@ pub async fn active_assignment_groups_for_courses(
     }
     sqlx::query_as(
         "SELECT context_id, id, COALESCE(name, '')
-         FROM public.assignment_groups
+         FROM assignment_groups
          WHERE context_type = 'Course' AND context_id = ANY($1) AND workflow_state <> 'deleted'
          ORDER BY position ASC, id ASC",
     )
@@ -2074,7 +2074,7 @@ pub async fn course_ids_with_any_assignment_group(
     }
     sqlx::query_scalar(
         "SELECT DISTINCT context_id
-         FROM public.assignment_groups
+         FROM assignment_groups
          WHERE context_type = 'Course' AND context_id = ANY($1)",
     )
     .bind(course_ids)
@@ -2091,7 +2091,8 @@ pub async fn create_default_assignment_group(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
-    let context_code = format!("course_{course_id}");
+    let local_course = scope.stored(course_id)?;
+    let context_code = format!("course_{local_course}");
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO assignment_groups (
            name, default_assignment_name, position, group_weight,
@@ -2100,7 +2101,7 @@ pub async fn create_default_assignment_group(
          ) VALUES ('Assignments', 'Assignment', 1, 0.0, $1, 'Course', $2, $3, 'available', $4, $4)
          RETURNING id",
     )
-    .bind(scope.stored(course_id)?)
+    .bind(local_course)
     .bind(&context_code)
     .bind(scope.stored(root_account_id)?)
     .bind(now)
@@ -2109,7 +2110,7 @@ pub async fn create_default_assignment_group(
 
     sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(scope.stored(course_id)?)
+        .bind(local_course)
         .execute(&mut *scope.tx)
         .await?;
 
@@ -2128,7 +2129,7 @@ pub async fn active_group_categories_for_courses(
     }
     sqlx::query_as(
         "SELECT context_id, id, COALESCE(name, '')
-         FROM public.group_categories
+         FROM group_categories
          WHERE context_type = 'Course' AND context_id = ANY($1)
            AND deleted_at IS NULL AND non_collaborative = FALSE
          ORDER BY id ASC",
@@ -2175,7 +2176,7 @@ pub async fn list_calendar_assignments(
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT a.id, a.context_id, a.due_at, a.parent_assignment_id, a.workflow_state, \
                 a.has_sub_assignments, a.time_zone_edited \
-         FROM public.assignments a \
+         FROM assignments a \
          WHERE a.context_type = 'Course' \
            AND a.workflow_state <> 'deleted' \
            AND a.suppress_assignment = FALSE",
@@ -2231,7 +2232,7 @@ pub async fn list_calendar_assignments(
                 .push_bind(start)
                 .push(" AND a.due_at <= ")
                 .push_bind(end)
-                .push(") OR EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+                .push(") OR EXISTS (SELECT 1 FROM assignment_overrides ao \
                         WHERE ao.assignment_id = a.id \
                           AND ao.due_at_overridden = TRUE \
                           AND ao.due_at >= ")
@@ -2258,7 +2259,7 @@ pub async fn calendar_assignment_by_id(
     sqlx::query_as(
         "SELECT id, context_id, due_at, parent_assignment_id, workflow_state,
                 has_sub_assignments, time_zone_edited
-         FROM public.assignments
+         FROM assignments
          WHERE id = $1",
     )
     .bind(id)
@@ -2277,7 +2278,7 @@ pub async fn user_submissions_for_assignments(
     }
     sqlx::query_as(
         "SELECT id, assignment_id, submitted_at, submission_type
-         FROM public.submissions
+         FROM submissions
          WHERE user_id = $1
            AND assignment_id = ANY($2)
            AND workflow_state <> 'deleted'",
@@ -2300,14 +2301,14 @@ pub async fn precache_user_course_enrollments(
     }
     sqlx::query_as(
         "SELECT DISTINCT e.course_id, e.type, e.associated_user_id
-         FROM public.enrollments e
+         FROM enrollments e
          WHERE e.user_id = $1
            AND e.course_id = ANY($2)
            AND e.workflow_state = 'active'
            AND (
                e.associated_user_id IS NULL
                OR EXISTS (
-                   SELECT 1 FROM public.enrollments e2
+                   SELECT 1 FROM enrollments e2
                    WHERE e2.type IN ('StudentEnrollment', 'StudentViewEnrollment')
                      AND e2.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
                      AND e2.user_id = e.associated_user_id
@@ -2329,7 +2330,7 @@ pub async fn user_all_observer_enrollments(
 ) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT course_id, associated_user_id
-         FROM public.enrollments
+         FROM enrollments
          WHERE user_id = $1
            AND type = 'ObserverEnrollment'
            AND workflow_state <> 'deleted'",
@@ -2404,7 +2405,7 @@ pub async fn user_first_enrollment_type_by_course(
     }
     sqlx::query_as(
         "SELECT DISTINCT ON (course_id) course_id, type
-         FROM public.enrollments
+         FROM enrollments
          WHERE user_id = $1 AND course_id = ANY($2)
          ORDER BY course_id, id ASC",
     )
@@ -2418,7 +2419,7 @@ pub async fn user_first_enrollment_type_by_course(
 pub async fn user_has_student_enrollment(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.enrollments
+           SELECT 1 FROM enrollments
            WHERE user_id = $1
              AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
              AND workflow_state NOT IN ('rejected', 'inactive', 'deleted')
@@ -2433,7 +2434,7 @@ pub async fn user_has_student_enrollment(pool: &PgPool, user_id: i64) -> Result<
 pub async fn any_enabled_web_conference_plugin(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.plugin_settings
+           SELECT 1 FROM plugin_settings
            WHERE disabled IS NOT TRUE
              AND name IN (
                'big_blue_button', 'wiziq', 'webex', 'zoom',
@@ -2450,7 +2451,7 @@ pub async fn any_enabled_web_conference_plugin(pool: &PgPool) -> Result<bool, sq
 pub async fn any_enabled_web_conference_plugin_except_bbb(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM public.plugin_settings
+           SELECT 1 FROM plugin_settings
            WHERE disabled IS NOT TRUE
              AND name IN (
                'wiziq', 'webex', 'zoom', 'microsoft_teams', 'google_meet',
@@ -2524,8 +2525,8 @@ pub async fn any_media_tracks_for_media_ids(
     }
     let row: Option<i32> = sqlx::query_scalar(
         "SELECT 1
-         FROM public.media_objects mo
-         JOIN public.media_tracks mt ON mt.media_object_id = mo.id
+         FROM media_objects mo
+         JOIN media_tracks mt ON mt.media_object_id = mo.id
          WHERE mo.media_id = ANY($1)
            AND mo.workflow_state <> 'deleted'
          LIMIT 1",
@@ -2543,7 +2544,7 @@ pub async fn timetable_sections(
     course_id: i64,
 ) -> Result<Vec<(i64, Option<String>, Option<NaiveDateTime>, Option<NaiveDateTime>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, sis_source_id, start_at, end_at FROM public.course_sections
+        "SELECT id, sis_source_id, start_at, end_at FROM course_sections
          WHERE course_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -2565,7 +2566,7 @@ pub async fn section_id_by_sis(
     let col = if integration { "integration_id" } else { "sis_source_id" };
     let active = if course_id.is_some() { "course_id = $3 AND workflow_state <> 'deleted'" } else { "$3::bigint IS NULL" };
     sqlx::query_scalar(&format!(
-        "SELECT id FROM public.course_sections WHERE {col} = $1 AND root_account_id = $2 AND {active} \
+        "SELECT id FROM course_sections WHERE {col} = $1 AND root_account_id = $2 AND {active} \
          ORDER BY id LIMIT 1"
     ))
     .bind(value)
@@ -2579,7 +2580,7 @@ pub async fn section_id_by_sis(
 /// pseudonym (`has_one :pseudonym`, ordered by position).
 pub async fn user_pseudonym_account_id(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT account_id FROM public.pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted' \
+        "SELECT account_id FROM pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted' \
          ORDER BY position, id LIMIT 1",
     )
     .bind(user_id)
@@ -2596,7 +2597,7 @@ pub async fn web_conferences_by_ids(
         "SELECT wc.id, wc.title, wc.conference_type, wc.conference_key, wc.context_id, wc.context_type,
                 wc.user_id, wc.started_at, wc.description, wc.duration, wc.created_at, wc.updated_at,
                 wc.ended_at, wc.start_at, wc.end_at, wc.type AS kind, wc.settings, wc.root_account_id
-         FROM public.web_conferences wc WHERE wc.id = ANY($1) ORDER BY wc.id",
+         FROM web_conferences wc WHERE wc.id = ANY($1) ORDER BY wc.id",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -2605,7 +2606,7 @@ pub async fn web_conferences_by_ids(
 
 /// `PluginSetting.find_by_name(name)&.disabled`.
 pub async fn plugin_setting_disabled(pool: &PgPool, name: &str) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar("SELECT disabled FROM public.plugin_settings WHERE name = $1 ORDER BY id LIMIT 1")
+    sqlx::query_scalar("SELECT disabled FROM plugin_settings WHERE name = $1 ORDER BY id LIMIT 1")
         .bind(name)
         .fetch_optional(pool)
         .await
@@ -2642,15 +2643,15 @@ pub async fn context_feed_code(
 ) -> Result<Option<String>, sqlx::Error> {
     let (member_sql, member_kind, own_sql, own_kind) = match context_type {
         "Course" => (
-            "SELECT uuid FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' ORDER BY workflow_state, id LIMIT 1",
+            "SELECT uuid FROM enrollments WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' ORDER BY workflow_state, id LIMIT 1",
             "enrollment",
-            "SELECT uuid FROM public.courses WHERE id = $1",
+            "SELECT uuid FROM courses WHERE id = $1",
             "course",
         ),
         _ => (
-            "SELECT uuid FROM public.group_memberships WHERE group_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
+            "SELECT uuid FROM group_memberships WHERE group_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
             "group_membership",
-            "SELECT uuid FROM public.groups WHERE id = $1",
+            "SELECT uuid FROM groups WHERE id = $1",
             "group",
         ),
     };

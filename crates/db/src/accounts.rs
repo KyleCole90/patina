@@ -199,7 +199,7 @@ pub struct Layout {
 pub async fn layout(pool: &PgPool, id: i64) -> Result<Option<Layout>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, uuid, settings, allowed_services, default_locale, default_time_zone
-         FROM public.accounts WHERE id = $1",
+         FROM accounts WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -209,7 +209,7 @@ pub async fn layout(pool: &PgPool, id: i64) -> Result<Option<Layout>, sqlx::Erro
 /// Whether any account has a theme (`brand_config_md5`). With none, every
 /// page uses the default brand variables.
 pub async fn any_brand_config(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.accounts WHERE brand_config_md5 IS NOT NULL)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM accounts WHERE brand_config_md5 IS NOT NULL)")
         .fetch_one(pool)
         .await
 }
@@ -217,7 +217,7 @@ pub async fn any_brand_config(pool: &PgPool) -> Result<bool, sqlx::Error> {
 /// Whether any account turns on the K-5 (elementary) experience.
 pub async fn any_k5(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.accounts WHERE settings LIKE '%enable_as_k5_account%')",
+        "SELECT EXISTS (SELECT 1 FROM accounts WHERE settings LIKE '%enable_as_k5_account%')",
     )
     .fetch_one(pool)
     .await

@@ -71,7 +71,7 @@ pub async fn set_pseudonym_communication_channel(pool: &PgPool, id: i64, cc_id: 
 /// active canvas provider, or `None` without one.
 pub async fn canvas_provider_settings(pool: &PgPool, account_id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT settings::text FROM public.authentication_providers
+        "SELECT settings::text FROM authentication_providers
          WHERE account_id = $1 AND workflow_state = 'active' AND auth_type = 'canvas'
          ORDER BY position ASC NULLS LAST, id ASC LIMIT 1",
     )

@@ -9,7 +9,7 @@ use crate::feature_flags::{ContextRef, FlagRow};
 
 /// `users.root_account_ids`, which a user's flag copies.
 pub async fn user_root_account_ids(pool: &PgPool, user: i64) -> Result<Vec<i64>, sqlx::Error> {
-    let ids: Option<Vec<i64>> = sqlx::query_scalar("SELECT root_account_ids FROM public.users WHERE id = $1")
+    let ids: Option<Vec<i64>> = sqlx::query_scalar("SELECT root_account_ids FROM users WHERE id = $1")
         .bind(user)
         .fetch_optional(pool)
         .await?;
@@ -70,7 +70,7 @@ pub async fn touch(conn: &mut PgConnection, context: ContextRef, now: NaiveDateT
 
 /// `accounts.settings`, the YAML `serialize :settings` stores.
 pub async fn account_settings(pool: &PgPool, account: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT settings FROM accounts WHERE id = $1")
         .bind(account)
         .fetch_one(pool)
         .await
@@ -80,7 +80,7 @@ pub async fn account_settings(pool: &PgPool, account: i64) -> Result<Option<Stri
 /// naming `provision` (outcomes service credentials live there).
 pub async fn other_roots_provisioned(pool: &PgPool, excluding: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.accounts WHERE workflow_state <> 'deleted'
+        "SELECT id FROM accounts WHERE workflow_state <> 'deleted'
            AND parent_account_id IS NULL AND id <> $1 AND settings LIKE '%provision%'",
     )
     .bind(excluding)
@@ -114,8 +114,8 @@ pub async fn any_subaccount_flag(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
-            SELECT 1 FROM public.feature_flags ff
-            JOIN public.accounts a ON a.id = ff.context_id
+            SELECT 1 FROM feature_flags ff
+            JOIN accounts a ON a.id = ff.context_id
             WHERE ff.context_type = 'Account'
               AND a.root_account_id = $1
               AND ff.feature = ANY($2)

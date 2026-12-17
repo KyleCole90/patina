@@ -35,7 +35,7 @@ const IMS_COLUMNS: &str = "id, lti_tool_configuration::text AS lti_tool_configur
 
 /// `has_one :ims_registration` reads one row with no ORDER BY.
 pub async fn ims_for_key(pool: &PgPool, developer_key_id: i64) -> Result<Vec<ImsRegistration>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {IMS_COLUMNS} FROM public.lti_ims_registrations WHERE developer_key_id = $1 LIMIT 1"))
+    sqlx::query_as(&format!("SELECT {IMS_COLUMNS} FROM lti_ims_registrations WHERE developer_key_id = $1 LIMIT 1"))
         .bind(developer_key_id)
         .fetch_all(pool)
         .await
@@ -43,7 +43,7 @@ pub async fn ims_for_key(pool: &PgPool, developer_key_id: i64) -> Result<Vec<Ims
 
 /// Every `lti_ims_registrations` row of an `Lti::Registration`.
 pub async fn ims_for_registration(pool: &PgPool, lti_registration_id: i64) -> Result<Vec<ImsRegistration>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {IMS_COLUMNS} FROM public.lti_ims_registrations WHERE lti_registration_id = $1 LIMIT 2"))
+    sqlx::query_as(&format!("SELECT {IMS_COLUMNS} FROM lti_ims_registrations WHERE lti_registration_id = $1 LIMIT 2"))
         .bind(lti_registration_id)
         .fetch_all(pool)
         .await
@@ -77,7 +77,7 @@ pub async fn manual_configuration(pool: &PgPool, lti_registration_id: i64) -> Re
            oidc_initiation_urls::text AS oidc_initiation_urls, public_jwk_url, public_jwk::text AS public_jwk,
            custom_fields::text AS custom_fields, scopes::text[] AS scopes, redirect_uris::text[] AS redirect_uris,
            launch_settings::text AS launch_settings, placements::text AS placements
-         FROM public.lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1",
+         FROM lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1",
     )
     .bind(lti_registration_id)
     .fetch_optional(pool)
@@ -94,7 +94,7 @@ pub struct Registration {
 pub async fn registration(pool: &PgPool, id: i64) -> Result<Option<Registration>, sqlx::Error> {
     sqlx::query_as(
         "SELECT r.workflow_state, r.account_id
-         FROM public.lti_registrations r WHERE r.id = $1",
+         FROM lti_registrations r WHERE r.id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -166,7 +166,7 @@ pub async fn find_tool_config_for_key(
         scopes::text[] AS scopes, redirect_uris::text[] AS redirect_uris, workflow_state";
     if let Some(reg_id) = lti_registration_id
         && let Some(row) = sqlx::query_as::<_, ToolConfigRow>(&format!(
-            "SELECT {COLS} FROM public.lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1"
+            "SELECT {COLS} FROM lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1"
         ))
         .bind(reg_id)
         .fetch_optional(pool)
@@ -175,7 +175,7 @@ pub async fn find_tool_config_for_key(
         return Ok(Some(row));
     }
     sqlx::query_as(&format!(
-        "SELECT {COLS} FROM public.lti_tool_configurations WHERE developer_key_id = $1 LIMIT 1"
+        "SELECT {COLS} FROM lti_tool_configurations WHERE developer_key_id = $1 LIMIT 1"
     ))
     .bind(developer_key_id)
     .fetch_optional(pool)
@@ -183,7 +183,7 @@ pub async fn find_tool_config_for_key(
 }
 
 pub async fn ims_workflow_state(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT workflow_state FROM public.lti_ims_registrations WHERE id = $1")
+    sqlx::query_scalar("SELECT workflow_state FROM lti_ims_registrations WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await

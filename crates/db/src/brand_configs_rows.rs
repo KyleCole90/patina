@@ -9,7 +9,7 @@ use crate::accounts_ext_rows::SharedBrandConfigRow;
 
 /// `row_to_json` of the config with this md5.
 pub async fn config_json(pool: &PgPool, md5: &str) -> Result<Option<String>, DbError> {
-    Ok(sqlx::query_scalar("SELECT row_to_json(b)::text FROM public.brand_configs b WHERE md5 = $1")
+    Ok(sqlx::query_scalar("SELECT row_to_json(b)::text FROM brand_configs b WHERE md5 = $1")
         .bind(md5)
         .fetch_optional(pool)
         .await?)
@@ -21,14 +21,14 @@ pub async fn config_json(pool: &PgPool, md5: &str) -> Result<Option<String>, DbE
 pub async fn parent_config(pool: &PgPool, account_id: i64, site_admin_id: i64) -> Result<Option<String>, DbError> {
     Ok(sqlx::query_scalar(
         "WITH RECURSIVE chain AS (
-           SELECT id, parent_account_id, brand_config_md5, 0 AS depth FROM public.accounts WHERE id = $1
-           UNION ALL SELECT a.id, a.parent_account_id, a.brand_config_md5, c.depth + 1 FROM public.accounts a
+           SELECT id, parent_account_id, brand_config_md5, 0 AS depth FROM accounts WHERE id = $1
+           UNION ALL SELECT a.id, a.parent_account_id, a.brand_config_md5, c.depth + 1 FROM accounts a
            JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50
          ), parents AS (
            SELECT brand_config_md5, depth FROM chain WHERE depth > 0
-           UNION ALL SELECT brand_config_md5, 51 FROM public.accounts WHERE id = $2 AND id <> $1
+           UNION ALL SELECT brand_config_md5, 51 FROM accounts WHERE id = $2 AND id <> $1
          )
-         SELECT row_to_json(b)::text FROM public.brand_configs b
+         SELECT row_to_json(b)::text FROM brand_configs b
          WHERE md5 = (SELECT brand_config_md5 FROM parents WHERE brand_config_md5 IS NOT NULL ORDER BY depth LIMIT 1)",
     )
     .bind(account_id)
@@ -41,7 +41,7 @@ pub async fn parent_config(pool: &PgPool, account_id: i64, site_admin_id: i64) -
 pub async fn visible_shared(pool: &PgPool, account_id: i64) -> Result<Vec<(SharedBrandConfigRow, Option<String>)>, DbError> {
     let rows: Vec<(i64, Option<i64>, String, Option<String>, NaiveDateTime, NaiveDateTime, Option<String>)> = sqlx::query_as(
         "SELECT s.id, s.account_id, s.brand_config_md5, s.name, s.created_at, s.updated_at, row_to_json(b)::text \
-         FROM public.shared_brand_configs s LEFT JOIN public.brand_configs b ON b.md5 = s.brand_config_md5 \
+         FROM shared_brand_configs s LEFT JOIN brand_configs b ON b.md5 = s.brand_config_md5 \
          WHERE s.account_id = $1 OR s.account_id IS NULL ORDER BY s.id",
     )
     .bind(account_id)

@@ -14,7 +14,7 @@ const COLS: &str = "id, context_type, context_id, start_date, end_date, event_ti
 /// `@context.blackout_dates.order(:start_date)`: ties stay in heap order, as Rails'.
 pub async fn for_context(pool: &PgPool, context_type: &str, context_id: i64) -> Result<Vec<BlackoutDateRow>, Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLS} FROM public.blackout_dates \
+        "SELECT {COLS} FROM blackout_dates \
          WHERE context_id = $1 AND context_type = $2 ORDER BY start_date ASC"
     ))
     .bind(context_id)
@@ -26,7 +26,7 @@ pub async fn for_context(pool: &PgPool, context_type: &str, context_id: i64) -> 
 /// `@context.blackout_dates.find(id)`.
 pub async fn find(pool: &PgPool, context_type: &str, context_id: i64, id: i64) -> Result<Option<BlackoutDateRow>, Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLS} FROM public.blackout_dates \
+        "SELECT {COLS} FROM blackout_dates \
          WHERE context_id = $1 AND context_type = $2 AND id = $3 LIMIT 1"
     ))
     .bind(context_id)

@@ -50,7 +50,7 @@ const ENTRY_COLS: &str = "id, eportfolio_id, eportfolio_category_id, position, n
 /// Raw YAML `settings` column of an account (`None` if the account row does not exist).
 pub async fn account_settings(pool: &PgPool, account_id: i64) -> Result<Option<Option<String>>, Error> {
     let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT settings FROM public.accounts WHERE id = $1")
+        sqlx::query_as("SELECT settings FROM accounts WHERE id = $1")
             .bind(account_id)
             .fetch_optional(pool)
             .await?;
@@ -652,7 +652,7 @@ pub async fn eportfolio_zip_attachments(
 ) -> Result<Vec<crate::submissions_rows::SubmissionZipAttachmentRow>, Error> {
     let cols = crate::submissions_rows::ZIP_ATT_COLS;
     let sql = format!(
-        "SELECT {cols} FROM public.attachments \
+        "SELECT {cols} FROM attachments \
          WHERE context_type = 'Eportfolio' AND context_id = $1 AND file_state <> 'deleted' \
            AND display_name = 'eportfolio.zip' \
            AND workflow_state IN ('to_be_zipped', 'zipping', 'zipped', 'unattached') \

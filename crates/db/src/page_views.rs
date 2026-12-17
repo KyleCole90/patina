@@ -147,7 +147,7 @@ pub async fn insert(pool: &PgPool, pv: &NewPageView<'_>) -> Result<(), sqlx::Err
 
 /// `developer_key.unified_tool_id` (the `utid` meta header).
 pub async fn unified_tool_id(pool: &PgPool, developer_key_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT unified_tool_id FROM public.developer_keys WHERE id = $1")
+    sqlx::query_scalar("SELECT unified_tool_id FROM developer_keys WHERE id = $1")
         .bind(developer_key_id)
         .fetch_optional(pool)
         .await
@@ -181,7 +181,7 @@ pub struct Found {
 pub async fn find(pool: &PgPool, request_id: &str) -> Result<Option<Found>, sqlx::Error> {
     sqlx::query_as(
         "SELECT user_id, interaction_seconds, created_at, updated_at, context_id, participated, asset_user_access_id \
-         FROM public.page_views WHERE request_id = $1 LIMIT 1",
+         FROM page_views WHERE request_id = $1 LIMIT 1",
     )
     .bind(request_id)
     .fetch_optional(pool)
@@ -190,7 +190,7 @@ pub async fn find(pool: &PgPool, request_id: &str) -> Result<Option<Found>, sqlx
 
 /// `user.profile`'s id when the row exists.
 pub async fn existing_user_profile_id(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.user_profiles WHERE user_id = $1 ORDER BY id LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM user_profiles WHERE user_id = $1 ORDER BY id LIMIT 1")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -299,8 +299,8 @@ mod tests {
 /// `user.root_account_ids` mapped to account uuids, in array order.
 pub async fn user_root_account_uuids(pool: &PgPool, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let uuids: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT a.uuid FROM public.users u CROSS JOIN LATERAL unnest(COALESCE(u.root_account_ids, '{}')) WITH ORDINALITY r(id, n) \
-         JOIN public.accounts a ON a.id = r.id WHERE u.id = $1 ORDER BY r.n",
+        "SELECT a.uuid FROM users u CROSS JOIN LATERAL unnest(COALESCE(u.root_account_ids, '{}')) WITH ORDINALITY r(id, n) \
+         JOIN accounts a ON a.id = r.id WHERE u.id = $1 ORDER BY r.n",
     )
     .bind(user_id)
     .fetch_all(pool)

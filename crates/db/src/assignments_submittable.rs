@@ -6,7 +6,7 @@ use sqlx::PgPool;
 
 /// `assignments.settings` as jsonb text.
 pub async fn assignment_settings(pool: &PgPool, assignment_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT settings::text FROM public.assignments WHERE id = $1")
+    sqlx::query_scalar("SELECT settings::text FROM assignments WHERE id = $1")
         .bind(assignment_id)
         .fetch_optional(pool)
         .await
@@ -15,7 +15,7 @@ pub async fn assignment_settings(pool: &PgPool, assignment_id: i64) -> Result<Op
 
 /// `Quizzes::Quiz.where(assignment_id: self).first`, any state.
 pub async fn quiz_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM public.quizzes WHERE assignment_id = $1 ORDER BY id LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM quizzes WHERE assignment_id = $1 ORDER BY id LIMIT 1")
         .bind(assignment_id)
         .fetch_optional(pool)
         .await
@@ -24,7 +24,7 @@ pub async fn quiz_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<Op
 /// `assignment.discussion_topic`: the root topic, oldest first, any state.
 pub async fn topic_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL \
+        "SELECT id FROM discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL \
          ORDER BY created_at LIMIT 1",
     )
     .bind(assignment_id)
@@ -37,11 +37,11 @@ pub async fn topic_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<O
 pub async fn links_besides_quiz(pool: &PgPool, assignment_id: i64, quiz_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT ( \
-           EXISTS(SELECT 1 FROM public.quizzes WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND workflow_state <> 'deleted') \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND workflow_state <> 'deleted') \
          )",
     )
     .bind(assignment_id)
@@ -174,7 +174,7 @@ pub async fn update_topic_from_assignment(
 /// `course.participating_admins`: active instructor enrollments, any date.
 pub async fn course_participating_admin_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments \
+        "SELECT DISTINCT user_id FROM enrollments \
          WHERE course_id = $1 AND workflow_state = 'active' \
            AND type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment')",
     )
@@ -304,7 +304,7 @@ pub async fn insert_quiz_for_assignment(pool: &PgPool, q: &NewQuiz<'_>) -> Resul
 /// Rails' statement, no `ORDER BY`.
 pub async fn modules_tagging_assignment(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.context_modules WHERE id IN (SELECT context_module_id FROM public.content_tags \
+        "SELECT id FROM context_modules WHERE id IN (SELECT context_module_id FROM content_tags \
            WHERE content_id = $1 AND content_type = 'Assignment' AND workflow_state <> 'deleted')",
     )
     .bind(assignment_id)
@@ -335,7 +335,7 @@ pub async fn lock_module_progressions(pool: &PgPool, module_id: i64, student_ids
 /// `acts_as_list scope: :assignment_group`'s `bottom_position` on the base class:
 /// the group's highest position over every row, any type or state.
 pub async fn acts_as_list_bottom(pool: &PgPool, assignment_group_id: i64) -> Result<i32, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<i32>>("SELECT MAX(position) FROM public.assignments WHERE assignment_group_id = $1")
+    sqlx::query_scalar::<_, Option<i32>>("SELECT MAX(position) FROM assignments WHERE assignment_group_id = $1")
         .bind(assignment_group_id)
         .fetch_one(pool)
         .await
@@ -345,7 +345,7 @@ pub async fn acts_as_list_bottom(pool: &PgPool, assignment_group_id: i64) -> Res
 /// Whether `user_id` is one of `course.participating_instructors`.
 pub async fn is_participating_instructor(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 \
+        "SELECT EXISTS(SELECT 1 FROM enrollments WHERE course_id = $1 AND user_id = $2 \
            AND type IN ('TeacherEnrollment', 'TaEnrollment') AND workflow_state = 'active')",
     )
     .bind(course_id)
@@ -357,10 +357,10 @@ pub async fn is_participating_instructor(pool: &PgPool, course_id: i64, user_id:
 /// `AbstractAssignment#graded_submissions_exist?` when changing moderation.
 pub async fn moderation_grades_exist(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.submissions s WHERE s.assignment_id = $1
+        "SELECT EXISTS (SELECT 1 FROM submissions s WHERE s.assignment_id = $1
          AND ((s.workflow_state = 'graded' AND (s.score IS NOT NULL OR s.excused))
          OR (s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL AND EXISTS (
-             SELECT 1 FROM public.moderated_grading_provisional_grades p
+             SELECT 1 FROM moderated_grading_provisional_grades p
              WHERE p.submission_id = s.id AND p.score IS NOT NULL))))",
     )
     .bind(assignment_id)
@@ -427,7 +427,7 @@ pub async fn auditable_attributes_json(pool: &PgPool, assignment_id: i64) -> Res
            'grader_comments_visible_to_graders', grader_comments_visible_to_graders, \
            'graders_anonymous_to_graders', graders_anonymous_to_graders, \
            'anonymous_instructor_annotations', anonymous_instructor_annotations)::text \
-         FROM public.assignments WHERE id = $1",
+         FROM assignments WHERE id = $1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -497,9 +497,9 @@ pub struct PeerSubmission {
 /// before the visibility and due-date filters.
 pub async fn peer_review_submissions(pool: &PgPool, assignment_id: i64, course_id: i64) -> Result<Vec<PeerSubmission>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id, s.user_id, s.group_id, s.cached_due_date FROM public.submissions s \
+        "SELECT s.id, s.user_id, s.group_id, s.cached_due_date FROM submissions s \
          WHERE s.assignment_id = $1 AND s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL \
-           AND s.user_id IN (SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $2 AND e.type = 'StudentEnrollment' \
+           AND s.user_id IN (SELECT e.user_id FROM enrollments e WHERE e.course_id = $2 AND e.type = 'StudentEnrollment' \
              AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
          ORDER BY s.id",
     )
@@ -525,7 +525,7 @@ pub async fn peer_discussion_members(pool: &PgPool, assignment: i64) -> Result<V
 /// Existing requests among `submission_ids`: `(asset_id, assessor_asset_id)`.
 pub async fn peer_review_pairs(pool: &PgPool, submission_ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT asset_id, assessor_asset_id FROM public.assessment_requests \
+        "SELECT asset_id, assessor_asset_id FROM assessment_requests \
          WHERE asset_type = 'Submission' AND assessor_asset_type = 'Submission' \
            AND (asset_id = ANY($1) OR assessor_asset_id = ANY($1)) ORDER BY id",
     )
@@ -536,7 +536,7 @@ pub async fn peer_review_pairs(pool: &PgPool, submission_ids: &[i64]) -> Result<
 
 /// `user.short_name` for each id.
 pub async fn user_short_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, short_name FROM public.users WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
+    sqlx::query_as("SELECT id, short_name FROM users WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
 }
 
 /// `AssessmentRequest`'s stream item (`on_create_send_to_streams { assessor }`):
@@ -620,7 +620,7 @@ pub async fn mark_peer_reviews_assigned(pool: &PgPool, assignment_id: i64, count
 /// `sub_assignments.destroy_all` order (no `ORDER BY`).
 pub async fn checkpointed_topic_destroy_plan(pool: &PgPool, assignment_id: i64) -> Result<Option<(i64, Vec<i64>)>, sqlx::Error> {
     let topics: Vec<(i64, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT id, type, root_topic_id, attachment_id FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+        "SELECT id, type, root_topic_id, attachment_id FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(assignment_id)
     .fetch_all(pool)
@@ -632,20 +632,20 @@ pub async fn checkpointed_topic_destroy_plan(pool: &PgPool, assignment_id: i64) 
         return Ok(None);
     }
     let subs: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' AND type = 'SubAssignment'",
+        "SELECT id FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' AND type = 'SubAssignment'",
     )
     .bind(assignment_id)
     .fetch_all(pool)
     .await?;
     let others: bool = sqlx::query_scalar(
         "SELECT ( \
-           EXISTS(SELECT 1 FROM public.quizzes WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.wiki_pages WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.content_tags WHERE content_type IN ('Assignment', 'SubAssignment') AND content_id = ANY($1) AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.content_tags WHERE context_type IN ('Assignment', 'SubAssignment') AND context_id = ANY($1) AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.content_tags WHERE content_type = 'DiscussionTopic' AND content_id = $2 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM public.assignments WHERE parent_assignment_id = $3 AND workflow_state <> 'deleted' AND type <> 'SubAssignment') \
-           OR EXISTS(SELECT 1 FROM public.discussion_topics WHERE root_topic_id = $2 AND workflow_state <> 'deleted') \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type IN ('Assignment', 'SubAssignment') AND content_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type IN ('Assignment', 'SubAssignment') AND context_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'DiscussionTopic' AND content_id = $2 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $3 AND workflow_state <> 'deleted' AND type <> 'SubAssignment') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE root_topic_id = $2 AND workflow_state <> 'deleted') \
          )",
     )
     .bind(subs.iter().copied().chain([assignment_id]).collect::<Vec<_>>())
@@ -679,20 +679,22 @@ pub async fn clear_has_sub_assignments(pool: &PgPool, assignment_id: i64, now: N
 
 /// `AbstractAssignment#destroy`'s smart alert cleanup.
 pub async fn delete_destroyed_assignment_alerts(pool: &PgPool, assignment_id: i64) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
-    let __res = {
+    // Rails `ScheduledSmartAlert.where(...)` runs on `Shard.default` without `.shard(self)`.
+    let ov_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM assignment_overrides WHERE assignment_id = $1")
+        .bind(assignment_id)
+        .fetch_all(pool)
+        .await?;
+    let mut scope = crate::shards::WriteScope::for_shard(pool, 0).await?;
     sqlx::query(
         "DELETE FROM scheduled_smart_alerts WHERE (context_type = 'Assignment' AND context_id = $1) \
-           OR (context_type = 'AssignmentOverride' AND context_id IN (SELECT id FROM assignment_overrides WHERE assignment_id = $1))",
+           OR (context_type = 'AssignmentOverride' AND context_id = ANY($2))",
     )
     .bind(scope.stored(assignment_id)?)
+    .bind(scope.stored_slice(&ov_ids)?)
     .execute(&mut *scope.tx)
-    .await
-    .map(drop)
-
-    }?;
+    .await?;
     scope.tx.commit().await?;
-    Ok(__res)
+    Ok(())
 }
 
 /// `AbstractAssignment#destroy`'s save: `workflow_state` deleted and the group

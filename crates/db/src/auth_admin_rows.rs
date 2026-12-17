@@ -571,7 +571,7 @@ pub async fn find_auth_provider_any_state(
                 requested_authn_context, login_attribute, idp_entity_id, parent_registration,
                 jit_provisioning, metadata_uri, settings::text AS settings, internal_ca,
                 verify_tls_cert_opt_in, created_at, updated_at
-         FROM public.authentication_providers
+         FROM authentication_providers
          WHERE account_id = $1 AND id = $2
          LIMIT 1",
     )
@@ -588,7 +588,7 @@ pub async fn restore_auth_provider(
     now: NaiveDateTime,
 ) -> Result<crate::auth_rows::AuthProviderRow, sqlx::Error> {
     let next_pos: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(position), 0) + 1 FROM public.authentication_providers
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM authentication_providers
          WHERE account_id = $1 AND workflow_state = 'active'",
     )
     .bind(account_id)

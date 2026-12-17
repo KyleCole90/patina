@@ -15,7 +15,7 @@ pub struct OpenidAccount {
 
 /// `Account.find_by(id:)`, any workflow state.
 pub async fn openid_account(pool: &PgPool, id: i64) -> Result<Option<OpenidAccount>, Error> {
-    sqlx::query_as("SELECT id, name, lti_guid, root_account_id FROM public.accounts WHERE id = $1")
+    sqlx::query_as("SELECT id, name, lti_guid, root_account_id FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -37,7 +37,7 @@ const BOOKMARK_COLS: &str = "id, user_id, name, url, position, json";
 /// `Bookmarks::Bookmark.where(user_id:).ordered`.
 pub async fn bookmarks(pool: &PgPool, user_id: i64) -> Result<Vec<Bookmark>, Error> {
     sqlx::query_as(&format!(
-        "SELECT {BOOKMARK_COLS} FROM public.bookmarks_bookmarks WHERE user_id = $1 ORDER BY position, id"
+        "SELECT {BOOKMARK_COLS} FROM bookmarks_bookmarks WHERE user_id = $1 ORDER BY position, id"
     ))
     .bind(user_id)
     .fetch_all(pool)
@@ -47,7 +47,7 @@ pub async fn bookmarks(pool: &PgPool, user_id: i64) -> Result<Vec<Bookmark>, Err
 /// `Bookmarks::Bookmark.find_by(id:, user_id:)`.
 pub async fn bookmark(pool: &PgPool, id: i64, user_id: i64) -> Result<Option<Bookmark>, Error> {
     sqlx::query_as(&format!(
-        "SELECT {BOOKMARK_COLS} FROM public.bookmarks_bookmarks WHERE id = $1 AND user_id = $2"
+        "SELECT {BOOKMARK_COLS} FROM bookmarks_bookmarks WHERE id = $1 AND user_id = $2"
     ))
     .bind(id)
     .bind(user_id)
@@ -173,7 +173,7 @@ async fn insert_at(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, row: &Bookmar
 }
 
 async fn reload(pool: &PgPool, id: i64) -> Result<Bookmark, Error> {
-    sqlx::query_as(&format!("SELECT {BOOKMARK_COLS} FROM public.bookmarks_bookmarks WHERE id = $1"))
+    sqlx::query_as(&format!("SELECT {BOOKMARK_COLS} FROM bookmarks_bookmarks WHERE id = $1"))
         .bind(id)
         .fetch_one(pool)
         .await
@@ -204,14 +204,14 @@ const ERROR_REPORT_SELECT: &str = "\
     SELECT e.id, e.backtrace, e.url, e.message, e.comments, e.user_id, e.created_at, \
            e.email, e.subject, e.request_context_id, e.account_id, e.data, e.category, \
            e.http_env, u.name AS user_name, a.name AS account_name \
-    FROM public.error_reports e \
-    LEFT JOIN public.users u ON u.id = e.user_id \
-    LEFT JOIN public.accounts a ON a.id = e.account_id";
+    FROM error_reports e \
+    LEFT JOIN users u ON u.id = e.user_id \
+    LEFT JOIN accounts a ON a.id = e.account_id";
 
 /// `ErrorReport.categories` (`distinct_values("category")`).
 pub async fn error_report_categories(pool: &PgPool) -> Result<Vec<String>, Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT category FROM public.error_reports \
+        "SELECT DISTINCT category FROM error_reports \
          WHERE category IS NOT NULL ORDER BY category",
     )
     .fetch_all(pool)
@@ -354,7 +354,7 @@ pub struct AuthProviderRow {
 
 pub async fn active_auth_providers(pool: &PgPool, account_id: i64) -> Result<Vec<AuthProviderRow>, Error> {
     sqlx::query_as(
-        "SELECT id, auth_type FROM public.authentication_providers \
+        "SELECT id, auth_type FROM authentication_providers \
          WHERE account_id = $1 AND workflow_state = 'active' \
          ORDER BY position ASC NULLS LAST, id ASC",
     )
@@ -364,7 +364,7 @@ pub async fn active_auth_providers(pool: &PgPool, account_id: i64) -> Result<Vec
 }
 
 pub async fn account_uuid(pool: &PgPool, account_id: i64) -> Result<Option<String>, Error> {
-    sqlx::query_scalar("SELECT uuid FROM public.accounts WHERE id = $1")
+    sqlx::query_scalar("SELECT uuid FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
         .await
@@ -404,7 +404,7 @@ pub struct BlockEditorRow {
 pub async fn find_block_editor(pool: &PgPool, id: i64) -> Result<Option<BlockEditorRow>, Error> {
     sqlx::query_as(
         "SELECT id, context_type, context_id, blocks::text AS blocks_json, editor_version \
-         FROM public.block_editors WHERE id = $1",
+         FROM block_editors WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -423,7 +423,7 @@ pub async fn find_course_public_meta(pool: &PgPool, id: i64) -> Result<Option<Co
     sqlx::query_as(
         "SELECT id, workflow_state, COALESCE(is_public, false) AS is_public, \
                 COALESCE(horizon_course, false) AS horizon_course \
-         FROM public.courses WHERE id = $1",
+         FROM courses WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -436,7 +436,7 @@ pub async fn external_integration_keys(
     context_type: &str,
 ) -> Result<Vec<(String, String)>, Error> {
     sqlx::query_as(
-        "SELECT key_type, key_value FROM public.external_integration_keys \
+        "SELECT key_type, key_value FROM external_integration_keys \
          WHERE context_id = $1 AND context_type = $2",
     )
     .bind(context_id)
@@ -495,7 +495,7 @@ pub async fn catalog_courses_raw_json(
         );
     }
     let sql = format!(
-        "SELECT row_to_json(c)::text FROM public.courses c WHERE {} ORDER BY c.created_at ASC",
+        "SELECT row_to_json(c)::text FROM courses c WHERE {} ORDER BY c.created_at ASC",
         wheres.join(" AND ")
     );
     let mut q = sqlx::query_scalar::<_, String>(&sql).bind(root_account_id);
@@ -515,7 +515,7 @@ pub async fn search_rubrics_raw_json(
     let mut out = Vec::new();
     // 1. User's own rubrics (`has_many :rubrics`, `user_id = $1`)
     let user_rows: Vec<String> = sqlx::query_scalar(
-        "SELECT row_to_json(r)::text FROM public.rubrics r WHERE r.user_id = $1",
+        "SELECT row_to_json(r)::text FROM rubrics r WHERE r.user_id = $1",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -524,8 +524,8 @@ pub async fn search_rubrics_raw_json(
 
     // 2. Course contexts (`courses` + `all_courses_for_active_enrollments`, deduped)
     let course_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT c.id FROM public.courses c \
-         JOIN public.enrollments e ON e.course_id = c.id \
+        "SELECT DISTINCT c.id FROM courses c \
+         JOIN enrollments e ON e.course_id = c.id \
          WHERE e.user_id = $1 \
            AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed') \
            AND c.workflow_state <> 'deleted' \
@@ -536,7 +536,7 @@ pub async fn search_rubrics_raw_json(
     .await?;
     if !course_ids.is_empty() {
         let course_rows: Vec<String> = sqlx::query_scalar(
-            "SELECT row_to_json(r)::text FROM public.rubrics r \
+            "SELECT row_to_json(r)::text FROM rubrics r \
              WHERE r.context_type = 'Course' AND r.context_id = ANY($1) \
              ORDER BY r.context_id ASC, r.id ASC",
         )
@@ -548,8 +548,8 @@ pub async fn search_rubrics_raw_json(
 
     // 3. Active groups (`groups.active`)
     let group_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT g.id FROM public.groups g \
-         JOIN public.group_memberships gm ON gm.group_id = g.id \
+        "SELECT DISTINCT g.id FROM groups g \
+         JOIN group_memberships gm ON gm.group_id = g.id \
          WHERE gm.user_id = $1 AND gm.workflow_state = 'accepted' \
            AND g.workflow_state = 'available' \
          ORDER BY g.id ASC",
@@ -559,7 +559,7 @@ pub async fn search_rubrics_raw_json(
     .await?;
     if !group_ids.is_empty() {
         let group_rows: Vec<String> = sqlx::query_scalar(
-            "SELECT row_to_json(r)::text FROM public.rubrics r \
+            "SELECT row_to_json(r)::text FROM rubrics r \
              WHERE r.context_type = 'Group' AND r.context_id = ANY($1) \
              ORDER BY r.context_id ASC, r.id ASC",
         )
@@ -572,7 +572,7 @@ pub async fn search_rubrics_raw_json(
     // 4. `Rubric.publicly_reusable.matching(q)`
     let pat = format!("%{}%", escape_like_pattern(&q.to_lowercase()));
     let pub_rows: Vec<String> = sqlx::query_scalar(
-        r#"SELECT row_to_json(r)::text FROM public.rubrics r
+        r#"SELECT row_to_json(r)::text FROM rubrics r
            WHERE r.reusable = TRUE AND LOWER(r.title) LIKE $1
            ORDER BY (r.title COLLATE "public"."und-u-kn-true"), r.association_count DESC"#,
     )
@@ -600,7 +600,7 @@ pub struct ApAssignmentRow {
 pub async fn find_ap_assignment(pool: &PgPool, id: i64) -> Result<Option<ApAssignmentRow>, Error> {
     sqlx::query_as(
         "SELECT id, title, submission_types, created_at, updated_at \
-         FROM public.assignments WHERE id = $1",
+         FROM assignments WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -624,7 +624,7 @@ pub async fn find_ap_submission(
 ) -> Result<Option<ApSubmissionRow>, Error> {
     sqlx::query_as(
         "SELECT id, attempt, workflow_state, submitted_at, created_at, updated_at \
-         FROM public.submissions WHERE assignment_id = $1 AND user_id = $2 \
+         FROM submissions WHERE assignment_id = $1 AND user_id = $2 \
          ORDER BY id ASC LIMIT 1",
     )
     .bind(assignment_id)
@@ -647,7 +647,7 @@ pub struct ApProcessorRow {
 pub async fn list_ap_processors(pool: &PgPool, assignment_id: i64) -> Result<Vec<ApProcessorRow>, Error> {
     sqlx::query_as(
         "SELECT id, title, url, context_external_tool_id, workflow_state, created_at, updated_at \
-         FROM public.lti_asset_processors WHERE assignment_id = $1 ORDER BY id DESC",
+         FROM lti_asset_processors WHERE assignment_id = $1 ORDER BY id DESC",
     )
     .bind(assignment_id)
     .fetch_all(pool)
@@ -673,7 +673,7 @@ pub async fn list_ap_tools(pool: &PgPool, tool_ids: &[i64]) -> Result<Vec<ApTool
     }
     sqlx::query_as(
         "SELECT id, name, description, url, domain, workflow_state, lti_version, created_at, updated_at \
-         FROM public.context_external_tools WHERE id = ANY($1)",
+         FROM context_external_tools WHERE id = ANY($1)",
     )
     .bind(tool_ids)
     .fetch_all(pool)
@@ -698,7 +698,7 @@ pub async fn list_ap_notice_handlers(pool: &PgPool, tool_ids: &[i64]) -> Result<
     }
     sqlx::query_as(
         "SELECT id, context_external_tool_id, notice_type, url, max_batch_size, workflow_state, created_at, updated_at \
-         FROM public.lti_notice_handlers WHERE context_external_tool_id = ANY($1) ORDER BY id DESC",
+         FROM lti_notice_handlers WHERE context_external_tool_id = ANY($1) ORDER BY id DESC",
     )
     .bind(tool_ids)
     .fetch_all(pool)
@@ -720,8 +720,8 @@ pub async fn list_ap_assets(pool: &PgPool, submission_id: i64) -> Result<Vec<ApA
     sqlx::query_as(
         "SELECT a.id, a.attachment_id, a.submission_attempt, a.uuid::text AS uuid, \
                 a.created_at, a.updated_at, att.display_name AS attachment_display_name \
-         FROM public.lti_assets a \
-         LEFT JOIN public.attachments att ON att.id = a.attachment_id \
+         FROM lti_assets a \
+         LEFT JOIN attachments att ON att.id = a.attachment_id \
          WHERE a.submission_id = $1 ORDER BY a.id DESC",
     )
     .bind(submission_id)
@@ -760,7 +760,7 @@ pub async fn list_ap_asset_reports(pool: &PgPool, asset_ids: &[i64]) -> Result<V
                 title, result, comment, indication_color, indication_alt, error_code, priority, \
                 created_at, updated_at, extensions::text AS extensions_json, timestamp, \
                 workflow_state, visible_to_owner \
-         FROM public.lti_asset_reports WHERE lti_asset_id = ANY($1) ORDER BY id DESC",
+         FROM lti_asset_reports WHERE lti_asset_id = ANY($1) ORDER BY id DESC",
     )
     .bind(asset_ids)
     .fetch_all(pool)
@@ -768,14 +768,14 @@ pub async fn list_ap_asset_reports(pool: &PgPool, asset_ids: &[i64]) -> Result<V
 }
 
 pub async fn ap_course_exists(pool: &PgPool, course_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.courses WHERE id = $1)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM courses WHERE id = $1)")
         .bind(course_id)
         .fetch_one(pool)
         .await
 }
 
 pub async fn ap_discussion_topic_info(pool: &PgPool, id: i64) -> Result<Option<(i64, Option<i64>)>, Error> {
-    sqlx::query_as("SELECT id, assignment_id FROM public.discussion_topics WHERE id = $1")
+    sqlx::query_as("SELECT id, assignment_id FROM discussion_topics WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await

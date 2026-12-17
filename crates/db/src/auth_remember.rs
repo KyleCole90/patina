@@ -52,8 +52,8 @@ pub async fn find_token_with_pseudonym(
         "SELECT t.id, t.pseudonym_id, t.crypted_token, t.token_salt,
                 p.persistence_token, p.workflow_state,
                 p.current_login_at, p.current_login_ip, p.last_request_at
-         FROM public.session_persistence_tokens t
-         INNER JOIN public.pseudonyms p ON p.id = t.pseudonym_id
+         FROM session_persistence_tokens t
+         INNER JOIN pseudonyms p ON p.id = t.pseudonym_id
          WHERE t.id = $1",
     )
     .bind(token_id)

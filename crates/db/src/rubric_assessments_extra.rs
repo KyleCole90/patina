@@ -66,7 +66,7 @@ pub struct ExportAssessmentRow {
 pub async fn account_by_id(pool: &PgPool, id: i64) -> Result<Option<AccountBasic>, sqlx::Error> {
     sqlx::query_as::<_, AccountBasic>(
         "SELECT id, root_account_id, workflow_state
-         FROM public.accounts
+         FROM accounts
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
@@ -75,7 +75,7 @@ pub async fn account_by_id(pool: &PgPool, id: i64) -> Result<Option<AccountBasic
 }
 
 pub async fn user_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)")
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
         .bind(id)
         .fetch_one(pool)
         .await
@@ -93,14 +93,14 @@ pub async fn find_rubric_association_in_context(
                 updated_at, title, summary_data, purpose, url, context_id, context_type,
                 hide_score_total, bookmarked, context_code, hide_points, hide_outcome_results,
                 root_account_id, workflow_state
-         FROM public.rubric_associations
+         FROM rubric_associations
          WHERE context_type = $1 AND context_id = $2 AND id = $3 AND workflow_state = 'active'"
     } else {
         "SELECT id, rubric_id, association_id, association_type, use_for_grading, created_at,
                 updated_at, title, summary_data, purpose, url, context_id, context_type,
                 hide_score_total, bookmarked, context_code, hide_points, hide_outcome_results,
                 root_account_id, workflow_state
-         FROM public.rubric_associations
+         FROM rubric_associations
          WHERE context_type = $1 AND context_id = $2 AND id = $3"
     };
     sqlx::query_as::<_, SgRubricAssociation>(sql)
@@ -120,7 +120,7 @@ pub async fn find_rubric_association_by_id(
                 updated_at, title, summary_data, purpose, url, context_id, context_type,
                 hide_score_total, bookmarked, context_code, hide_points, hide_outcome_results,
                 root_account_id, workflow_state
-         FROM public.rubric_associations
+         FROM rubric_associations
          WHERE id = $1",
     )
     .bind(assoc_id)
@@ -137,7 +137,7 @@ pub async fn find_rubric_assessment_in_association(
         "SELECT id, user_id, rubric_id, rubric_association_id, score, data, created_at,
                 updated_at, artifact_id, artifact_type, assessment_type, assessor_id,
                 artifact_attempt, hide_points, root_account_id
-         FROM public.rubric_assessments
+         FROM rubric_assessments
          WHERE rubric_association_id = $1 AND id = $2
          ORDER BY id ASC
          LIMIT 1",
@@ -157,7 +157,7 @@ pub async fn find_rubric_assessment_in_rubric(
         "SELECT id, user_id, rubric_id, rubric_association_id, score, data, created_at,
                 updated_at, artifact_id, artifact_type, assessment_type, assessor_id,
                 artifact_attempt, hide_points, root_account_id, rubric_assessment_imports_id
-         FROM public.rubric_assessments
+         FROM rubric_assessments
          WHERE rubric_id = $1 AND id = $2
          LIMIT 1",
     )
@@ -181,7 +181,7 @@ pub async fn linked_assessment_requests_for_destroy(
 ) -> Result<Vec<LinkedAssessmentRequestRow>, sqlx::Error> {
     sqlx::query_as::<_, LinkedAssessmentRequestRow>(
         "SELECT id, workflow_state, peer_review_sub_assignment_id, assessor_id
-         FROM public.assessment_requests
+         FROM assessment_requests
          WHERE rubric_assessment_id = $1
          ORDER BY id ASC",
     )
@@ -196,7 +196,7 @@ pub async fn active_outcome_result_ids_for_assessment(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "SELECT id
-         FROM public.learning_outcome_results
+         FROM learning_outcome_results
          WHERE artifact_type = 'RubricAssessment' AND artifact_id = $1
            AND workflow_state <> 'deleted'
          ORDER BY id ASC",
@@ -344,7 +344,7 @@ pub async fn find_assessment_request_in_association(
         "SELECT id, rubric_assessment_id, user_id, asset_id, asset_type, assessor_asset_id,
                 assessor_asset_type, workflow_state, created_at, updated_at, uuid,
                 rubric_association_id, assessor_id, peer_review_sub_assignment_id
-         FROM public.assessment_requests
+         FROM assessment_requests
          WHERE rubric_association_id = $1 AND id = $2
          LIMIT 1",
     )
@@ -513,9 +513,9 @@ pub async fn remind_submission_info(
                 c.course_code AS course_short_name,
                 c.workflow_state AS course_workflow_state,
                 c.root_account_id AS course_root_account_id
-         FROM public.submissions s
-         JOIN public.assignments a ON a.id = s.assignment_id
-         JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+         FROM submissions s
+         JOIN assignments a ON a.id = s.assignment_id
+         JOIN courses c ON c.id = a.context_id AND a.context_type = 'Course'
          WHERE s.id = $1",
     )
     .bind(submission_id)
@@ -533,7 +533,7 @@ pub async fn assignment_grading_rubric_association(
                 updated_at, title, summary_data, purpose, url, context_id, context_type,
                 hide_score_total, bookmarked, context_code, hide_points, hide_outcome_results,
                 root_account_id, workflow_state
-         FROM public.rubric_associations
+         FROM rubric_associations
          WHERE association_id = $1 AND association_type = 'Assignment'
            AND purpose = 'grading'
          ORDER BY created_at ASC
@@ -552,9 +552,9 @@ pub async fn export_students(
 ) -> Result<Vec<ExportUserRow>, sqlx::Error> {
     let user_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT enrollments.user_id
-         FROM public.enrollments
+         FROM enrollments
          WHERE enrollments.user_id IN (
-             SELECT submissions.user_id FROM public.submissions WHERE submissions.assignment_id = $1
+             SELECT submissions.user_id FROM submissions WHERE submissions.assignment_id = $1
          )
            AND enrollments.course_id = $2
            AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -569,7 +569,7 @@ pub async fn export_students(
     }
     let list = user_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
     sqlx::query_as::<_, ExportUserRow>(&format!(
-        "SELECT id, sortable_name FROM public.users WHERE id IN ({list})"
+        "SELECT id, sortable_name FROM users WHERE id IN ({list})"
     ))
     .fetch_all(pool)
     .await
@@ -586,7 +586,7 @@ pub async fn export_assessments(
     }
     let list = user_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
     sqlx::query_as::<_, ExportAssessmentRow>(&format!(
-        "SELECT user_id, data FROM public.rubric_assessments WHERE rubric_association_id = $1 AND user_id IN ({list})"
+        "SELECT user_id, data FROM rubric_assessments WHERE rubric_association_id = $1 AND user_id IN ({list})"
     ))
     .bind(rubric_association_id)
     .fetch_all(pool)
@@ -605,7 +605,7 @@ pub struct ExportAssignmentRow {
 
 pub async fn rubric_criteria_count(pool: &PgPool, rubric_id: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM public.rubric_criteria WHERE rubric_id = $1",
+        "SELECT COUNT(*) FROM rubric_criteria WHERE rubric_id = $1",
     )
     .bind(rubric_id)
     .fetch_one(pool)
@@ -618,7 +618,7 @@ pub async fn export_assignment_by_id(
 ) -> Result<Option<ExportAssignmentRow>, sqlx::Error> {
     sqlx::query_as::<_, ExportAssignmentRow>(
         "SELECT id, context_id, context_type, anonymous_grading, moderated_grading, grades_published_at
-         FROM public.assignments
+         FROM assignments
          WHERE id = $1",
     )
     .bind(assignment_id)
