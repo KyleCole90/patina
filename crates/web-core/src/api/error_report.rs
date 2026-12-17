@@ -79,7 +79,7 @@ pub fn ruby_str(s: &str) -> String {
     out
 }
 
-const FILTERED: &[&str] = &[
+pub const FILTERED: &[&str] = &[
     "password", "old_password", "password_confirmation", "auth_password", "access_token", "api_key",
     "client_secret", "fb_sig_friends", "refresh_token", "session_token",
 ];

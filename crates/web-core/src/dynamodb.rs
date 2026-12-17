@@ -7,6 +7,25 @@ use serde_json::{Map, Value, json};
 use crate::api::Fallback;
 use crate::aws_sigv4::{Creds, sign_post};
 
+/// `Canvas::AwsCredentialProvider.new(name, vault_path).credentials`,
+/// with the SDK's check that they're set.
+pub fn credentials(name: &str, vault_path: Option<&str>, test_mode: bool) -> Result<crate::aws_sigv4::Creds, Fallback> {
+    let (key, secret, token) = match vault_path {
+        Some(path) => crate::vault::aws_credentials(path, test_mode)?,
+        None => {
+            let Some(c) = crate::vault::credential(name, test_mode)? else {
+                return Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()));
+            };
+            let s = |k: &str| c[k].as_str().map(str::to_string);
+            (s("aws_access_key_id"), s("aws_secret_access_key"), s("aws_security_token"))
+        }
+    };
+    match (key.filter(|k| !k.is_empty()), secret.filter(|s| !s.is_empty())) {
+        (Some(access_key_id), Some(secret_access_key)) => Ok(crate::aws_sigv4::Creds { access_key_id, secret_access_key, session_token: token }),
+        _ => Err(Fallback::raised("Aws::Errors::MissingCredentialsError", "unable to sign request without credentials set".into())),
+    }
+}
+
 pub struct Client {
     pub endpoint: String,
     pub region: String,
@@ -16,6 +35,14 @@ pub struct Client {
 impl Client {
     /// One `DynamoDB_20120810.<op>` call.
     pub async fn call(&self, op: &str, body: &Value, now: chrono::DateTime<chrono::Utc>) -> Result<Value, Fallback> {
+        self.request(op, body, now).await?.map_err(|(class, message)| Fallback::raised(class, message))
+    }
+
+    /// Some callers rescue DynamoDB service errors, while transport errors
+    /// still propagate to the controller.
+    pub async fn request(
+        &self, op: &str, body: &Value, now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Result<Value, (&'static str, String)>, Fallback> {
         let body = body.to_string();
         let target = format!("DynamoDB_20120810.{op}");
         let signed = sign_post(
@@ -33,11 +60,11 @@ impl Client {
             .map_err(|e| Fallback::raised("Seahorse::Client::NetworkingError", self.networking_message(&e)))?;
         let parsed: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
         if (200..300).contains(&res.status) {
-            return Ok(parsed);
+            return Ok(Ok(parsed));
         }
         let code = parsed["__type"].as_str().and_then(|t| t.rsplit('#').next()).unwrap_or("ServiceError");
         let message = parsed["message"].as_str().or(parsed["Message"].as_str()).unwrap_or_default();
-        Err(Fallback::raised(error_class(code), message.to_string()))
+        Ok(Err((error_class(code), message.to_string())))
     }
 }
 

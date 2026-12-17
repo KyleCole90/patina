@@ -60,7 +60,7 @@ impl Table {
         let s = settings(ctx).await;
         let region = setting(&s, "ddb_region").unwrap_or_else(|| "us-east-1".into());
         let endpoint = setting(&s, "ddb_endpoint").unwrap_or_else(|| format!("https://dynamodb.{region}.amazonaws.com"));
-        let creds = credentials(setting(&s, "vault_credential_path").as_deref(), ctx.app.test_mode)?;
+        let creds = crate::dynamodb::credentials("release_notes_creds", setting(&s, "vault_credential_path").as_deref(), ctx.app.test_mode)?;
         Ok(Table {
             client: Client { endpoint, region, creds },
             name: setting(&s, "ddb_table_name").unwrap_or_default(),
@@ -92,25 +92,6 @@ impl Table {
 
     async fn batch_write(&self, payload: Vec<Value>) -> Result<(), Fallback> {
         self.call("BatchWriteItem", json!({ "RequestItems": { &self.name: payload } })).await.map(drop)
-    }
-}
-
-/// `Canvas::AwsCredentialProvider.new("release_notes_creds", vault_path).credentials`,
-/// with the SDK's check that they're set.
-fn credentials(vault_path: Option<&str>, test_mode: bool) -> Result<crate::aws_sigv4::Creds, Fallback> {
-    let (key, secret, token) = match vault_path {
-        Some(path) => crate::vault::aws_credentials(path, test_mode)?,
-        None => {
-            let Some(c) = crate::vault::credential("release_notes_creds", test_mode)? else {
-                return Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()));
-            };
-            let s = |k: &str| c[k].as_str().map(str::to_string);
-            (s("aws_access_key_id"), s("aws_secret_access_key"), s("aws_security_token"))
-        }
-    };
-    match (key.filter(|k| !k.is_empty()), secret.filter(|s| !s.is_empty())) {
-        (Some(access_key_id), Some(secret_access_key)) => Ok(crate::aws_sigv4::Creds { access_key_id, secret_access_key, session_token: token }),
-        _ => Err(Fallback::raised("Aws::Errors::MissingCredentialsError", "unable to sign request without credentials set".into())),
     }
 }
 
