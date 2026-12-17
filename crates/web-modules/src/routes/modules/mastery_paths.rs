@@ -189,12 +189,35 @@ pub(super) async fn select(
         .into_iter()
         .map(|(_, id)| id)
         .collect();
-    let selected: Vec<_> = mdb::assignment_set_assocs_for_sets(pool, &[choice])
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let (published, tags) = apply_sets(call, course, student, &[choice], &previous, zone).await?;
+    let now = call.ctx.clock.now_naive();
+    mdb::cr_record_selection(pool, student, choice, &previous, now).await.map_err(Fallback::after_write)?;
+    let ids: Vec<_> = published.iter().flat_map(|aid| tags.iter()
+        .filter(move |(a, m, _)| a == aid && *m == module_id).map(|r| r.2)).collect();
+    let items = super::api_items_writes::render_module_items_json(call, course, module_id, &ids, Some(student), now).await.map_err(Fallback::after_write)?;
+    let by_id = assignment_jsons(call, course.id, viewer, &published).await.map_err(Fallback::after_write)?;
+    let assignments: Vec<_> = published.iter().filter_map(|id| by_id.get(id)).collect();
+    Ok::<_, Fallback>(call.json(json!({
+        "meta": {"primaryCollection": "assignments"}, "items": items, "assignments": assignments,
+    })))
+}
+
+async fn apply_sets(
+    call: &Call,
+    course: &mdb::CourseRow,
+    student: i64,
+    choices: &[i64],
+    previous: &[i64],
+    zone: crate::routes::calendar::tz::CalTz,
+) -> Result<(Vec<i64>, Vec<(i64,i64,i64)>), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let selected: Vec<_> = mdb::assignment_set_assocs_for_sets(pool, choices)
         .await?
         .into_iter()
         .filter_map(|row| row.assignment_id)
         .collect();
-    let removed = mdb::assignment_set_assocs_for_sets(pool, &previous).await?;
+    let removed = mdb::assignment_set_assocs_for_sets(pool, previous).await?;
     let mut affected = selected.clone();
     affected.extend(removed.into_iter().filter_map(|row| row.assignment_id));
     let states = mdb::cr_course_assignments(pool, course.id, &affected).await?;
@@ -210,7 +233,6 @@ pub(super) async fn select(
         .collect();
     let tags = mdb::cr_affected_tags(pool, course.id, &live).await?;
     let dates = crate::routes::pacing::mastery_path_dates(call, course.id, student).await?;
-    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
 
     // No errors from here can retry the request in Rails.
@@ -263,15 +285,50 @@ pub(super) async fn select(
                 .map_err(Fallback::after_write)?;
         }
     }
-    mdb::cr_record_selection(pool, student, choice, &previous, now).await.map_err(Fallback::after_write)?;
-    let ids: Vec<_> = published.iter().flat_map(|aid| tags.iter()
-        .filter(move |(a, m, _)| a == aid && *m == module_id).map(|r| r.2)).collect();
-    let items = super::api_items_writes::render_module_items_json(call, course, module_id, &ids, Some(student), now).await.map_err(Fallback::after_write)?;
-    let by_id = assignment_jsons(call, course.id, viewer, &published).await.map_err(Fallback::after_write)?;
-    let assignments: Vec<_> = published.iter().filter_map(|id| by_id.get(id)).collect();
-    Ok::<_, Fallback>(call.json(json!({
-        "meta": {"primaryCollection": "assignments"}, "items": items, "assignments": assignments,
-    })))
+    Ok((published, tags))
+}
+
+/// A grade selects only ranges that contain a single choice. Alternatives
+/// inside a matching range remain available for the student to choose.
+pub async fn handle_grade_change(
+    call: &Call,
+    course: &mdb::CourseRow,
+    submission: &canvas_db::submissions_grading::SubmissionFullRow,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let trigger = submission.assignment_id;
+    let student = submission.user_id;
+    let points = mdb::cr_course_assignments(pool, course.id, &[trigger]).await?
+        .first().and_then(|r| r.1);
+    let score = cr_percent_from_points(submission.score, points);
+    let mut choices = Vec::new();
+    let mut excluded = Vec::new();
+    for rule in mdb::conditional_release_rules_for_course(pool, course.id, Some(trigger)).await? {
+        let ranges = mdb::scoring_ranges_for_rules(pool, &[rule.id]).await?;
+        let matching = score.map(|s| cr_matching_range_ids(&ranges, s)).unwrap_or_default();
+        let ids: Vec<_> = ranges.iter().map(|r| r.id).collect();
+        let mut eligible = Vec::new();
+        for set in mdb::assignment_sets_for_ranges(pool, &ids).await? {
+            if matching.contains(&set.scoring_range_id) {
+                eligible.push(set.id);
+            } else {
+                excluded.push(set.id);
+            }
+        }
+        if let [only] = eligible.as_slice() {
+            choices.push(*only);
+        }
+    }
+    let previous: Vec<_> = mdb::cr_current_assignment_sets_for_students(pool, &[student], &excluded)
+        .await?.into_iter().map(|(_, id)| id).collect();
+    if choices.is_empty() && previous.is_empty() {
+        return Ok(());
+    }
+    // A worker has no request time zone.
+    apply_sets(call, course, student, &choices, &previous, crate::routes::calendar::tz::CalTz::utc()).await?;
+    mdb::cr_record_actions(pool, student, submission.grader_id.unwrap_or(student), "grade_change",
+        &choices, &previous, call.ctx.clock.now_naive()).await?;
+    Ok(())
 }
 
 async fn remove_student(call: &Call, course: &mdb::CourseRow, aid: i64, student: i64) -> Result<(), Fallback> {

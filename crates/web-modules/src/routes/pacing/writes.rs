@@ -1503,12 +1503,36 @@ pub(crate) async fn mastery_path_dates(
     else {
         return Ok(None);
     };
-    let course = db::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    Ok(Some(pace_assignment_dates(call, pace, &enrollment, false).await?.0.into_iter().collect()))
+}
+
+/// Use the course zone and compress the stored pace when publishing.
+/// The mastery path caller has already picked the applicable student pace.
+pub async fn pace_assignment_dates(
+    call: &Call,
+    pace: &CoursePaceRow,
+    enrollment: &db::EnrollmentRow,
+    publish: bool,
+) -> Result<
+    (
+        Vec<(i64, chrono::NaiveDateTime)>,
+        crate::routes::calendar::tz::CalTz,
+    ),
+    Fallback,
+> {
+    let pool = call.ctx.app.db.default_pool();
+    let course_id = pace.course_id;
+    let course = db::find_course(pool, course_id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    let zones = PaceZones::load(&call.ctx, &course).await?;
-    let start = super::presenter::enrollment_start(pool, &course, &term, Some(&enrollment))
+    let mut zones = PaceZones::load(&call.ctx, &course).await?;
+    if publish {
+        zones.request = zones.course.clone();
+    }
+    let start = super::presenter::enrollment_start(pool, &course, &term, Some(enrollment))
         .await?
         .unwrap_or(enrollment.created_at);
     let flags = course_flags(call, &course).await?;
@@ -1528,7 +1552,10 @@ pub(crate) async fn mastery_path_dates(
             blackouts.push((zones.request_date(s), zones.request_date(e)));
         }
     }
-    let model = PaceModel::from_row(pace, db::pace_module_items_stored_order(pool, pace.id).await?);
+    let model = PaceModel::from_row(
+        pace,
+        db::pace_module_items_stored_order(pool, pace.id).await?,
+    );
     let cfg = DateConfig::build(
         flags.skip_selected_days,
         &model.selected_days_to_skip,
@@ -1537,7 +1564,9 @@ pub(crate) async fn mastery_path_dates(
     )?;
     let mut items = Vec::new();
     for item in model.items {
-        let Some(id) = canvas_db::module_course_paces::tag_assignment_id(pool, item.module_item_id).await? else {
+        let Some(id) =
+            canvas_db::module_course_paces::tag_assignment_id(pool, item.module_item_id).await?
+        else {
             continue;
         };
         items.push(CompressItem {
@@ -1548,15 +1577,29 @@ pub(crate) async fn mastery_path_dates(
             item_position: 0,
         });
     }
-    let dates = compress::get_due_dates(&cfg, &items, false, zones.request_date(start))?;
-    Ok(Some(
+    let first = zones.request_date(start);
+    if publish {
+        let end = pace
+            .end_date
+            .or_else(|| course.conclude_at.map(|t| zones.request_date(t)))
+            .or_else(|| term.end_at.map(|t| zones.request_date(t)));
+        items = compress::compress(&cfg, items, false, first, end)?;
+    }
+    let dates = compress::get_due_dates(&cfg, &items, false, first)?;
+    Ok((
         dates
             .into_iter()
             .map(|(id, date)| {
                 let wall = chrono::DateTime::from_timestamp(date.midnight_seconds(), 0)
                     .ok_or_else(|| Fallback::raised("RangeError", "time out of range".into()))?;
-                Ok((id, zones.course.local_to_utc(super::super::assignments::fancy_midnight(wall.naive_utc()))))
+                Ok((
+                    id,
+                    zones
+                        .course
+                        .local_to_utc(super::super::assignments::fancy_midnight(wall.naive_utc())),
+                ))
             })
             .collect::<Result<_, Fallback>>()?,
+        zones.course,
     ))
 }

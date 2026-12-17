@@ -688,20 +688,13 @@ pub(crate) async fn destroy_module_db(
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
 
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-    let deleted = mdb::soft_delete_context_module(&mut tx, cm.id, course.id, now).await?;
-
+    // ContextModule#destroy runs the inline callback before saving
+    // workflow_state. The deleted module is still a valid prerequisite
+    // at this point. A deferred callback sees the committed deletion.
     if call.ctx.app.test_mode {
-        let downstreams = mdb::downstream_modules(&mut tx, course.id, cm.position.unwrap_or(0)).await?;
-        for dm in downstreams {
-            let mut prereqs = mdb::parse_prerequisites(dm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
-            let before_len = prereqs.len();
-            prereqs.retain(|p| !(p.kind == "context_module" && p.id == cm.id));
-            if prereqs.len() != before_len {
-                let dumped = mdb::dump_prerequisites(&prereqs);
-                mdb::update_module_prerequisites_yaml(&mut tx, dm.id, &dumped, now).await?;
-            }
-        }
+        update_downstreams(&mut tx, cm, now).await?;
     }
+    let deleted = mdb::soft_delete_context_module(&mut tx, cm.id, course.id, now).await?;
     // Each tag's `after_save` publishes its paces before `destroy` enqueues
     // `update_downstreams` and the SLM recompute, so the pace jobs come first.
     tx.commit().await?;
@@ -912,33 +905,7 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
         })));
     }
 
-    let target_state = if event == "publish" { "active" } else { "unpublished" };
-    let want_pub = event == "publish";
-    let mut all_tag_ops: Vec<super::api_modules_writes::TagPublishOp> = Vec::new();
-    if !skip_content_tags {
-        for cm in &found_mods {
-            let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
-            let ops =
-                super::api_modules_writes::plan_module_tags_publish(&call, &mut perm, &course, &tags, want_pub).await?;
-            all_tag_ops.extend(ops);
-        }
-    }
-
-    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
-    for cm in &found_mods {
-        if cm.workflow_state != target_state {
-            mdb::update_module_workflow_state(&mut tx, cm.id, target_state, now).await?;
-        }
-    }
-    let (saved_tags, effects) =
-        super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, None, all_tag_ops, now).await?;
-    mdb::touch_course_conn(&mut tx, course.id, now).await?;
-    tx.commit().await?;
-    effects.finish(&call, &course, now).await?;
-    if !saved_tags.is_empty() {
-        super::course_paces::after_tag_saves(pool, &course, &saved_tags, now).await?;
-    }
-
+    apply_publication(&call,&course,&mut perm,&found_mods,event,skip_content_tags).await?;
     Ok(call.json(serde_json::json!({
         "completed": found_ids,
         "progress": Value::Null,
@@ -1203,4 +1170,125 @@ pub(crate) async fn render_single_module_json(
         })
         .await?;
     Ok(call.json(Value::Object(obj?)))
+}
+
+/// Delayed batches can be cancelled between individual module saves.
+pub async fn batch_update_one(
+    call: &Call,
+    course: &mdb::CourseRow,
+    cm: &mdb::ContextModuleRow,
+    me: Option<i64>,
+    event: &str,
+    skip_content_tags: bool,
+) -> Result<(), Fallback> {
+    let now = call.ctx.clock.now_naive();
+    if event == "delete" {
+        destroy_module_db(call, course, cm, me, now).await?;
+        return Ok(());
+    }
+    if !matches!(event, "publish" | "unpublish") {
+        return Ok(());
+    }
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(call, scope, None, &[], &[]).await?;
+    apply_publication(
+        call,
+        course,
+        &mut perm,
+        std::slice::from_ref(cm),
+        event,
+        skip_content_tags,
+    )
+    .await
+}
+
+async fn apply_publication(
+    call: &Call,
+    course: &mdb::CourseRow,
+    perm: &mut ModPerm<'_>,
+    found_mods: &[mdb::ContextModuleRow],
+    event: &str,
+    skip_content_tags: bool,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let target_state = if event == "publish" {
+        "active"
+    } else {
+        "unpublished"
+    };
+    let want_pub = event == "publish";
+    let mut all_tag_ops: Vec<super::api_modules_writes::TagPublishOp> = Vec::new();
+    if !skip_content_tags {
+        for cm in found_mods {
+            let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
+            let ops = super::api_modules_writes::plan_module_tags_publish(
+                call, perm, course, &tags, want_pub,
+            )
+            .await?;
+            all_tag_ops.extend(ops);
+        }
+    }
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
+    for cm in found_mods {
+        if cm.workflow_state != target_state {
+            mdb::update_module_workflow_state(&mut tx, cm.id, target_state, now).await?;
+        }
+    }
+    let (saved_tags, effects) =
+        super::api_modules_writes::apply_tag_publish_ops(&mut *tx, course, None, all_tag_ops, now)
+            .await?;
+    mdb::touch_course_conn(&mut tx, course.id, now).await?;
+    tx.commit().await?;
+    effects.finish(call, course, now).await?;
+    if !saved_tags.is_empty() {
+        super::course_paces::after_tag_saves(pool, course, &saved_tags, now).await?;
+    }
+
+    Ok(())
+}
+
+
+pub async fn update_downstreams(
+    tx: &mut canvas_db::PgConnection,
+    cm: &mdb::ContextModuleRow,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let all = mdb::course_modules_not_deleted_conn(&mut *tx, cm.context_id).await?;
+    let positions: std::collections::HashMap<_, _> = all
+        .iter()
+        .map(|m| (m.id, m.position.unwrap_or_default()))
+        .collect();
+    for module in all
+        .iter()
+        .filter(|m| m.position.unwrap_or_default() > cm.position.unwrap_or_default())
+    {
+        let mut items = mdb::parse_prerequisites(module.prerequisites.as_deref())
+            .map_err(crate::api::raised::stored_yaml)?;
+        let len = items.len();
+        items.retain(|p| {
+            p.kind != "context_module"
+                || positions
+                    .get(&p.id)
+                    .is_some_and(|pos| *pos < module.position.unwrap_or_default())
+        });
+        if len != items.len() {
+            mdb::update_module_prerequisites_yaml(
+                &mut *tx,
+                module.id,
+                &mdb::dump_prerequisites(&items),
+                now,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }

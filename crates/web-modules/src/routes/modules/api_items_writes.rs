@@ -1231,6 +1231,71 @@ pub(super) async fn apply_wiki_publish(
     bulk: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    write_page_publication(
+        tx,
+        course_id,
+        user_id,
+        page,
+        exclude_tag_id,
+        target_state,
+        assignment_shard,
+        Some(bulk),
+        now,
+    )
+    .await
+}
+
+/// A scheduled publish preserves publish_at so course copies can shift it.
+pub async fn publish_scheduled(call: &Call, page: &WikiPageRow, root: i64) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let course = page.context_type == "Course";
+    let mut scope = GroupScope::default();
+    if course {
+        scope.courses.push(CourseId(page.context_id));
+    }
+    let mut perm = ModPerm::load(call, scope, None, &[], &[]).await?;
+    if !perm
+        .account_feature_enabled(root, "scheduled_page_publication")
+        .await?
+    {
+        return Ok(());
+    }
+    let assignment_shard = if course && page.assignment_id.is_some() {
+        let Some(c) = mdb::find_course(pool, page.context_id).await? else {
+            return Ok(());
+        };
+        super::update_item::wiki_assignment_shard(&mut perm, &c, page).await?
+    } else {
+        None
+    };
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    write_page_publication(
+        &mut tx,
+        page.context_id,
+        None,
+        page,
+        0,
+        "active",
+        assignment_shard,
+        None,
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+    tx.commit().await.map_err(Fallback::after_write)?;
+    Ok(())
+}
+
+async fn write_page_publication(
+    tx: &mut canvas_db::PgConnection,
+    course_id: i64,
+    user_id: Option<i64>,
+    page: &WikiPageRow,
+    exclude_tag_id: i64,
+    target_state: &str,
+    assignment_shard: Option<i64>,
+    explicit: Option<bool>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     let saved = pdb::update_wiki_page(
         &mut *tx,
         &UpdateWikiPage {
@@ -1244,12 +1309,19 @@ pub(super) async fn apply_wiki_publish(
             revised_at: Some(now),
             todo_date: page.todo_date,
             // An explicit workflow state change cancels scheduled publication.
-            publish_at: None,
+            publish_at: if explicit.is_some() {
+                None
+            } else {
+                page.publish_at
+            },
             now,
         },
     )
     .await?;
-    let leading = publish_version_fields(&saved, bulk);
+    let leading = match explicit {
+        Some(bulk) => publish_version_fields(&saved, bulk),
+        None => vec!["context_type", "title", "body", "revised_at"],
+    };
     let yaml = crate::routes::pages::json::page_version_yaml(
         tx,
         &saved,
@@ -1261,7 +1333,8 @@ pub(super) async fn apply_wiki_publish(
     .map_err(Fallback::after_write)?;
     pdb::insert_version(&mut *tx, saved.id, &yaml, now).await?;
     super::update_item::sync_wiki_assignment(tx, &saved, assignment_shard, true, now).await?;
-    pdb::touch_wiki_and_context(&mut *tx, saved.wiki_id, "Course", course_id, now).await?;
+    pdb::touch_wiki_and_context(&mut *tx, saved.wiki_id, &saved.context_type, course_id, now)
+        .await?;
     let touched = mdb::sync_content_tags_workflow_state_conn(
         &mut *tx,
         "WikiPage",

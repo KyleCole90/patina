@@ -19,6 +19,7 @@ mod html_fragments;
 pub(crate) mod html_views;
 mod item_tail;
 mod mastery_paths;
+pub use mastery_paths::handle_grade_change;
 pub(crate) mod module_action;
 mod overrides_and_rules;
 pub(crate) mod progression;
@@ -488,3 +489,7 @@ pub(crate) async fn is_horizon_course(
 pub(crate) fn encryption_key(call: &Call) -> Result<&str, Fallback> {
     Ok(call.ctx.app.encryption_keys.current())
 }
+
+pub use api_modules::{batch_update_one, update_downstreams};
+
+pub use api_items_writes::publish_scheduled;

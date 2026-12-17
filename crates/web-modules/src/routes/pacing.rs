@@ -1024,3 +1024,5 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
     body.insert("progress".into(), progress.unwrap_or(Value::Null));
     Ok(call.json(Value::Object(body)))
 }
+
+pub use writes::pace_assignment_dates;
