@@ -20,6 +20,45 @@ pub fn context_origin(host: Option<&str>) -> String {
     format!("http://{}", host.unwrap_or("localhost"))
 }
 
+/// Origin matching Rails' `ActionController::UrlFor#url_options` +
+/// `ActionDispatch::Http::URL.build_host_url` when `url_for(host: HostUrl.context_host(...))`
+/// runs: uses the request's scheme and non-default port with the context host.
+pub fn context_origin_for(host: Option<&str>, req_origin: &str) -> String {
+    let (scheme, req_authority) = req_origin.split_once("://").unwrap_or(("http", req_origin));
+    let (_, req_port) = split_host_port(req_authority);
+    let optional_port = req_port.filter(|&p| {
+        !((scheme.eq_ignore_ascii_case("http") && p == "80")
+            || (scheme.eq_ignore_ascii_case("https") && p == "443"))
+    });
+    let raw_host = host.unwrap_or("localhost");
+    let raw_host = raw_host.split_once("://").map_or(raw_host, |(_, rest)| rest);
+    let (ctx_host, _) = split_host_port(raw_host);
+    match optional_port {
+        Some(port) => format!("{scheme}://{ctx_host}:{port}"),
+        None => format!("{scheme}://{ctx_host}"),
+    }
+}
+
+fn split_host_port(authority: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = &authority[..=end + 1];
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        return (host, port);
+    }
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && !h.contains(':')
+        && !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (h, Some(p));
+    }
+    (authority, None)
+}
+
 /// `tabs_available_json(course, user, session, ["external"])`, as
 /// `course_json`'s `tabs`; `None` when the user can't read the course.
 pub async fn course_tabs_values(call: &Call, course: &cdb::CourseFull) -> Result<Option<Vec<Value>>, Fallback> {
@@ -27,7 +66,7 @@ pub async fn course_tabs_values(call: &Call, course: &cdb::CourseFull) -> Result
     let Some((true, tabs)) = compute_course_tabs(call, course, subject_tabs).await? else {
         return Ok(None);
     };
-    let ctx_origin = context_origin(call.ctx.test_host.as_deref());
+    let ctx_origin = context_origin_for(call.ctx.test_host.as_deref(), &call.origin);
     Ok(Some(
         tabs.iter()
             .enumerate()
@@ -60,7 +99,7 @@ pub async fn group_tabs_values(
     // the caller has `read`, so the conference and collaboration tabs are listed
     let tabs = nav::group_tabs(&g, &|r| r == "read");
 
-    let ctx_origin = context_origin(host);
+    let ctx_origin = context_origin_for(host, &call.origin);
     Ok(tabs
         .iter()
         .enumerate()
@@ -286,4 +325,20 @@ pub fn tab_to_json(
         }
     }
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::context_origin_for;
+
+    #[test]
+    fn context_origin_preserves_non_default_port_and_scheme() {
+        assert_eq!(context_origin_for(None, "http://localhost:3000"), "http://localhost:3000");
+        assert_eq!(context_origin_for(None, "http://localhost:80"), "http://localhost");
+        assert_eq!(context_origin_for(None, "http://localhost"), "http://localhost");
+        assert_eq!(context_origin_for(Some("foo.test:9000"), "http://localhost"), "http://foo.test");
+        assert_eq!(context_origin_for(Some("foo.test:9000"), "http://localhost:3000"), "http://foo.test:3000");
+        assert_eq!(context_origin_for(None, "https://localhost:443"), "https://localhost");
+        assert_eq!(context_origin_for(None, "https://localhost:8443"), "https://localhost:8443");
+    }
 }

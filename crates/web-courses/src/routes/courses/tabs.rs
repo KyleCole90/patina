@@ -204,7 +204,7 @@ async fn user_tabs_action(
         }
     }
 
-    let ctx_origin = context_origin(host.as_deref());
+    let ctx_origin = context_origin_for(host.as_deref(), &call.origin);
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
@@ -245,7 +245,7 @@ async fn course_tabs_action(
         return Ok(call.error(ApiError::NotFound));
     }
 
-    let ctx_origin = context_origin(host.as_deref());
+    let ctx_origin = context_origin_for(host.as_deref(), &call.origin);
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
@@ -416,7 +416,7 @@ async fn update_course_tab_action(
             .map_err(Fallback::after_write)?;
     }
 
-    let ctx_origin = context_origin(host.as_deref());
+    let ctx_origin = context_origin_for(host.as_deref(), &call.origin);
     Ok(call.json(tab_to_json(&tab, tab_pos, &ctx_origin, &call.origin, "courses", &course.id.to_string())))
 }
 
@@ -544,7 +544,7 @@ async fn account_tabs_action(
     {
         tabs.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
     }
-    let ctx_origin = context_origin(host.as_deref());
+    let ctx_origin = context_origin_for(host.as_deref(), &call.origin);
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
