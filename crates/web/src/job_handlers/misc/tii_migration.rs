@@ -320,7 +320,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let (account_name, account_root_id, _account_settings): (String, i64, Option<String>) =
         sqlx::query_as(
             "SELECT name, COALESCE(NULLIF(root_account_id, 0), id), settings
-             FROM public.accounts WHERE id = $1",
+             FROM accounts WHERE id = $1",
         )
         .bind(account_id)
         .fetch_optional(pool)
@@ -328,14 +328,14 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         .ok_or_else(|| JobError::not_found("Account"))?;
 
     let root_settings: Option<String> =
-        sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+        sqlx::query_scalar("SELECT settings FROM accounts WHERE id = $1")
             .bind(account_root_id)
             .fetch_optional(pool)
             .await?
             .flatten();
 
     let progress_user_id: Option<i64> =
-        sqlx::query_scalar("SELECT user_id FROM public.progresses WHERE id = $1")
+        sqlx::query_scalar("SELECT user_id FROM progresses WHERE id = $1")
             .bind(progress_id)
             .fetch_optional(pool)
             .await?
@@ -437,7 +437,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                         // Reload migrated_to_context_external_tool_id
                         let reloaded: Option<i64> = sqlx::query_scalar(
                             "SELECT migrated_to_context_external_tool_id
-                             FROM public.lti_tool_proxies WHERE id = $1",
+                             FROM lti_tool_proxies WHERE id = $1",
                         )
                         .bind(tp.id)
                         .fetch_optional(pool)
@@ -568,7 +568,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 .await;
                 let reloaded: Option<i64> = sqlx::query_scalar(
                     "SELECT migrated_to_context_external_tool_id
-                     FROM public.lti_tool_proxies WHERE id = $1",
+                     FROM lti_tool_proxies WHERE id = $1",
                 )
                 .bind(tp.id)
                 .fetch_optional(pool)
@@ -586,8 +586,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 let (proxy_acc_id, proxy_acc_name, course_id_str) = if tp.context_type == "Course" {
                     let row: (i64, String) = sqlx::query_as(
                         "SELECT a.id, a.name
-                         FROM public.courses c
-                         JOIN public.accounts a ON a.id = c.account_id
+                         FROM courses c
+                         JOIN accounts a ON a.id = c.account_id
                          WHERE c.id = $1",
                     )
                     .bind(tp.context_id)
@@ -596,7 +596,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                     (row.0, row.1, tp.context_id.to_string())
                 } else {
                     let name: String =
-                        sqlx::query_scalar("SELECT name FROM public.accounts WHERE id = $1")
+                        sqlx::query_scalar("SELECT name FROM accounts WHERE id = $1")
                             .bind(tp.context_id)
                             .fetch_one(pool)
                             .await?;
@@ -649,7 +649,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     // `delete_subscription` clears `subscription_id` when non-null.
     for tp in &migrated_tool_proxies {
         if tp.subscription_id.is_some() {
-            sqlx::query("UPDATE public.lti_tool_proxies SET subscription_id = NULL WHERE id = $1")
+            sqlx::query("UPDATE lti_tool_proxies SET subscription_id = NULL WHERE id = $1")
                 .bind(tp.id)
                 .execute(pool)
                 .await?;
@@ -658,7 +658,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 
     // @progress.set_results(@results.except(:actl_errors, :actl_warnings))
     let results_yaml = results.to_ruby_yaml();
-    sqlx::query("UPDATE public.progresses SET results = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET results = $2, updated_at = $3 WHERE id = $1")
         .bind(progress_id)
         .bind(&results_yaml)
         .bind(env.now())
@@ -698,7 +698,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     if results.any_error_occurred() {
         tracing::info!("TII Asset Processor migration completed with errors");
         sqlx::query(
-            "UPDATE public.progresses SET workflow_state = 'failed', updated_at = $2 WHERE id = $1",
+            "UPDATE progresses SET workflow_state = 'failed', updated_at = $2 WHERE id = $1",
         )
         .bind(progress_id)
         .bind(env.now())
@@ -707,7 +707,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     } else {
         tracing::info!("TII Asset Processor migration completed successfully");
         sqlx::query(
-            "UPDATE public.progresses
+            "UPDATE progresses
              SET workflow_state = 'completed', completion = 100.0, updated_at = $2
              WHERE id = $1",
         )
@@ -753,7 +753,7 @@ impl ProgressTracker {
         };
         self.completion = val;
         self.last_updated = now;
-        sqlx::query("UPDATE public.progresses SET completion = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE progresses SET completion = $2, updated_at = $3 WHERE id = $1")
             .bind(self.id)
             .bind(val)
             .bind(now)
@@ -779,7 +779,7 @@ impl ProgressTracker {
             self.completion = new_val;
             self.last_updated = now;
             sqlx::query(
-                "UPDATE public.progresses SET completion = $2, updated_at = $3 WHERE id = $1",
+                "UPDATE progresses SET completion = $2, updated_at = $3 WHERE id = $1",
             )
             .bind(self.id)
             .bind(new_val)
@@ -819,7 +819,7 @@ async fn resolve_tii_developer_key(
         return Ok(None);
     };
     let row: Option<(i64, Option<i64>)> =
-        sqlx::query_as("SELECT id, lti_registration_id FROM public.developer_keys WHERE id = $1")
+        sqlx::query_as("SELECT id, lti_registration_id FROM developer_keys WHERE id = $1")
             .bind(dk_id)
             .fetch_optional(pool)
             .await?;
@@ -832,9 +832,9 @@ async fn resolve_tii_developer_key(
 async fn sub_account_ids(pool: &canvas_db::PgPool, account_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE subs AS (
-             SELECT id FROM public.accounts WHERE id = $1
+             SELECT id FROM accounts WHERE id = $1
              UNION ALL
-             SELECT a.id FROM public.accounts a
+             SELECT a.id FROM accounts a
              JOIN subs s ON a.parent_account_id = s.id
              WHERE a.workflow_state <> 'deleted'
          )
@@ -862,10 +862,10 @@ async fn load_actls_for_account(
     )> = sqlx::query_as(
         "SELECT actl.id, actl.assignment_id, actl.tool_resource_type_code,
                 a.title, a.context_id, c.account_id, acc.name, a.turnitin_settings, a.root_account_id
-         FROM public.assignment_configuration_tool_lookups actl
-         JOIN public.assignments a ON a.id = actl.assignment_id
-         JOIN public.courses c ON c.id = a.context_id
-         JOIN public.accounts acc ON acc.id = c.account_id
+         FROM assignment_configuration_tool_lookups actl
+         JOIN assignments a ON a.id = actl.assignment_id
+         JOIN courses c ON c.id = a.context_id
+         JOIN accounts acc ON acc.id = c.account_id
          WHERE actl.tool_vendor_code = $1
            AND actl.tool_product_code = $2
            AND actl.tool_type = 'Lti::MessageHandler'
@@ -914,9 +914,9 @@ async fn has_course_level_tii_proxies(
     sqlx::query_scalar(
         "SELECT EXISTS(
              SELECT 1
-             FROM public.lti_tool_proxies tp
-             JOIN public.lti_product_families pf ON pf.id = tp.product_family_id
-             JOIN public.courses c ON c.id = tp.context_id AND tp.context_type = 'Course'
+             FROM lti_tool_proxies tp
+             JOIN lti_product_families pf ON pf.id = tp.product_family_id
+             JOIN courses c ON c.id = tp.context_id AND tp.context_type = 'Course'
              WHERE pf.vendor_code = $1
                AND pf.product_code = $2
                AND tp.workflow_state = 'active'
@@ -939,7 +939,7 @@ async fn account_chain_ids(pool: &canvas_db::PgPool, start_account_id: i64) -> R
             break;
         }
         chain.push(id);
-        cur = sqlx::query_scalar("SELECT parent_account_id FROM public.accounts WHERE id = $1")
+        cur = sqlx::query_scalar("SELECT parent_account_id FROM accounts WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?
@@ -1005,18 +1005,18 @@ async fn associated_tool_proxy(
         "SELECT tp.id, tp.context_type, tp.context_id, tp.guid, tp.raw_data,
                 tp.migrated_to_context_external_tool_id, tp.subscription_id,
                 bindings.enabled AS binding_enabled
-         FROM public.lti_tool_proxies tp
+         FROM lti_tool_proxies tp
          JOIN (
              SELECT DISTINCT ON (x.ordering, b.tool_proxy_id) b.tool_proxy_id, b.enabled, x.ordering
-             FROM public.lti_tool_proxy_bindings b
+             FROM lti_tool_proxy_bindings b
              INNER JOIN (VALUES {values_sql}) AS x(context_type, context_id, ordering)
                ON b.context_type = x.context_type AND b.context_id = x.context_id
              WHERE (b.context_type = 'Course' AND b.context_id = $1)
                 OR (b.context_type = 'Account' AND b.context_id = ANY($2))
              ORDER BY b.tool_proxy_id, x.ordering
          ) bindings ON tp.id = bindings.tool_proxy_id
-         JOIN public.lti_product_families pf ON pf.id = tp.product_family_id
-         JOIN public.lti_resource_handlers rh ON rh.tool_proxy_id = tp.id
+         JOIN lti_product_families pf ON pf.id = tp.product_family_id
+         JOIN lti_resource_handlers rh ON rh.tool_proxy_id = tp.id
          WHERE tp.workflow_state = 'active'
            AND pf.vendor_code = $3
            AND pf.product_code = $4
@@ -1073,9 +1073,9 @@ async fn load_tii_orphan_proxies(
     )> = sqlx::query_as(
         "SELECT tp.id, tp.context_type, tp.context_id, tp.guid, tp.raw_data,
                 tp.migrated_to_context_external_tool_id, tp.subscription_id
-         FROM public.lti_tool_proxies tp
-         JOIN public.lti_product_families pf ON pf.id = tp.product_family_id
-         LEFT JOIN public.courses c ON c.id = tp.context_id AND tp.context_type = 'Course'
+         FROM lti_tool_proxies tp
+         JOIN lti_product_families pf ON pf.id = tp.product_family_id
+         LEFT JOIN courses c ON c.id = tp.context_id AND tp.context_type = 'Course'
          WHERE pf.vendor_code = $1
            AND pf.product_code = $2
            AND tp.workflow_state = 'active'
@@ -1117,7 +1117,7 @@ async fn proxy_in_account(
         Ok(tp.context_id == account_id)
     } else if tp.context_type == "Course" {
         let acc_id: Option<i64> =
-            sqlx::query_scalar("SELECT account_id FROM public.courses WHERE id = $1")
+            sqlx::query_scalar("SELECT account_id FROM courses WHERE id = $1")
                 .bind(tp.context_id)
                 .fetch_optional(pool)
                 .await?;
@@ -1137,7 +1137,7 @@ async fn find_tii_asset_processor_deployments(
         account_chain_ids(pool, context_id).await?
     } else {
         let course_acc: Option<i64> =
-            sqlx::query_scalar("SELECT account_id FROM public.courses WHERE id = $1")
+            sqlx::query_scalar("SELECT account_id FROM courses WHERE id = $1")
                 .bind(context_id)
                 .fetch_optional(pool)
                 .await?;
@@ -1149,8 +1149,8 @@ async fn find_tii_asset_processor_deployments(
     let rows: Vec<(i64, String, i64, Option<i64>)> = if context_type == "Course" {
         sqlx::query_as(
             "SELECT DISTINCT cet.id, cet.context_type, cet.context_id, cet.developer_key_id
-             FROM public.context_external_tools cet
-             JOIN public.context_external_tool_placements p ON p.context_external_tool_id = cet.id
+             FROM context_external_tools cet
+             JOIN context_external_tool_placements p ON p.context_external_tool_id = cet.id
              WHERE cet.workflow_state <> 'deleted'
                AND cet.developer_key_id = $1
                AND p.placement_type = 'ActivityAssetProcessor'
@@ -1166,8 +1166,8 @@ async fn find_tii_asset_processor_deployments(
     } else {
         sqlx::query_as(
             "SELECT DISTINCT cet.id, cet.context_type, cet.context_id, cet.developer_key_id
-             FROM public.context_external_tools cet
-             JOIN public.context_external_tool_placements p ON p.context_external_tool_id = cet.id
+             FROM context_external_tools cet
+             JOIN context_external_tool_placements p ON p.context_external_tool_id = cet.id
              WHERE cet.workflow_state <> 'deleted'
                AND cet.developer_key_id = $1
                AND p.placement_type = 'ActivityAssetProcessor'
@@ -1321,7 +1321,7 @@ async fn migrate_tool_proxy(
     .await
     {
         if let Err(e) = sqlx::query(
-            "UPDATE public.lti_tool_proxies SET migrated_to_context_external_tool_id = $1 WHERE id = $2",
+            "UPDATE lti_tool_proxies SET migrated_to_context_external_tool_id = $1 WHERE id = $2",
         )
         .bind(dep.id)
         .bind(tp.id)
@@ -1397,7 +1397,7 @@ async fn context_lti_context_id(
         "accounts"
     };
     let stored: Option<String> = sqlx::query_scalar(&format!(
-        "SELECT lti_context_id FROM public.{table} WHERE id = $1"
+        "SELECT lti_context_id FROM {table} WHERE id = $1"
     ))
     .bind(context_id)
     .fetch_optional(env.pool)
@@ -1568,7 +1568,7 @@ async fn create_asset_processor_from_actl(
 
     let existing: Option<(i64, i64)> = sqlx::query_as(
         "SELECT id, context_external_tool_id
-         FROM public.lti_asset_processors
+         FROM lti_asset_processors
          WHERE assignment_id = $1 AND migration_id = $2 AND workflow_state = 'active'
          ORDER BY id ASC LIMIT 1",
     )
@@ -1603,7 +1603,7 @@ async fn create_asset_processor_from_actl(
 
     // Validate CET root_account matches assignment root_account (Lti::AssetProcessor#validate_associations)
     let cet_root: Option<i64> = sqlx::query_scalar(
-        "SELECT root_account_id FROM public.context_external_tools WHERE id = $1",
+        "SELECT root_account_id FROM context_external_tools WHERE id = $1",
     )
     .bind(cet_id)
     .fetch_optional(pool)
@@ -1620,7 +1620,7 @@ async fn create_asset_processor_from_actl(
     }
 
     let ap_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.lti_asset_processors
+        "INSERT INTO lti_asset_processors
          (custom, assignment_id, context_external_tool_id, workflow_state, root_account_id, migration_id, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $4, $5, $6, $6)
          RETURNING id",
@@ -1669,9 +1669,9 @@ async fn migrate_reports(
                 r.submission_time, r.updated_at,
                 s.group_id, s.submitted_at, s.attempt, s.root_account_id,
                 l.resource_url
-         FROM public.originality_reports r
-         JOIN public.submissions s ON s.id = r.submission_id
-         LEFT JOIN public.lti_links l
+         FROM originality_reports r
+         JOIN submissions s ON s.id = r.submission_id
+         LEFT JOIN lti_links l
            ON l.linkable_type = 'OriginalityReport' AND l.linkable_id = r.id
          WHERE s.assignment_id = $1
          ORDER BY r.created_at DESC, r.id DESC",
@@ -1745,7 +1745,7 @@ async fn migrate_reports(
     } else {
         sqlx::query_as(
             "SELECT id, submission_id, attachment_id, submission_attempt, workflow_state, root_account_id
-             FROM public.lti_assets WHERE submission_id = ANY($1)",
+             FROM lti_assets WHERE submission_id = ANY($1)",
         )
         .bind(&sub_ids)
         .fetch_all(pool)
@@ -1789,7 +1789,7 @@ async fn migrate_reports(
             AssetKey::Attempt(_, a) => Some(*a),
         };
         let new_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.lti_assets
+            "INSERT INTO lti_assets
              (uuid, submission_id, root_account_id, workflow_state, created_at, updated_at, attachment_id, submission_attempt)
              VALUES ($1::uuid, $2, $3, 'active', $4, $4, $5, $6)
              RETURNING id",
@@ -1826,7 +1826,7 @@ async fn migrate_reports(
     } else {
         sqlx::query_as(
             "SELECT id, lti_asset_id, timestamp
-             FROM public.lti_asset_reports
+             FROM lti_asset_reports
              WHERE lti_asset_processor_id = $1
                AND lti_asset_id = ANY($2)
                AND report_type = $3
@@ -1917,7 +1917,7 @@ async fn migrate_reports(
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
         if !to_delete_ids.is_empty() {
             sqlx::query(
-                "UPDATE public.lti_asset_reports
+                "UPDATE lti_asset_reports
                  SET workflow_state = 'deleted', updated_at = $2
                  WHERE id = ANY($1)",
             )
@@ -1929,7 +1929,7 @@ async fn migrate_reports(
         }
         for row in to_insert {
             sqlx::query(
-                "INSERT INTO public.lti_asset_reports
+                "INSERT INTO lti_asset_reports
                  (lti_asset_id, lti_asset_processor_id, report_type, title, extensions,
                   timestamp, result, priority, processing_progress, visible_to_owner,
                   indication_alt, indication_color, workflow_state, root_account_id,
@@ -1975,7 +1975,7 @@ async fn build_version_attempt_cache(
     }
     let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT versionable_id, yaml
-         FROM public.versions
+         FROM versions
          WHERE versionable_type = 'Submission' AND versionable_id = ANY($1)
          ORDER BY id ASC",
     )
@@ -2212,7 +2212,7 @@ async fn check_and_send_consolidated_email(
     let outcome: Result<(), String> = async {
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
         let coord_row: Option<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, results FROM public.progresses WHERE id = $1 FOR UPDATE",
+            "SELECT id, results FROM progresses WHERE id = $1 FOR UPDATE",
         )
         .bind(coordinator_id)
         .fetch_optional(&mut *tx)
@@ -2234,7 +2234,7 @@ async fn check_and_send_consolidated_email(
 
         let mig_rows: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
             "SELECT id, context_id, workflow_state, results
-             FROM public.progresses
+             FROM progresses
              WHERE tag = $1
              ORDER BY id ASC",
         )
@@ -2282,7 +2282,7 @@ async fn check_and_send_consolidated_email(
         for m in &all_migrations {
             let Some(att_id) = m.attachment_id else { continue };
             let fname: Option<String> =
-                sqlx::query_scalar("SELECT filename FROM public.attachments WHERE id = $1")
+                sqlx::query_scalar("SELECT filename FROM attachments WHERE id = $1")
                     .bind(att_id)
                     .fetch_optional(&mut *tx)
                     .await
@@ -2357,7 +2357,7 @@ async fn check_and_send_consolidated_email(
         ));
         let encoded = yaml::encode(&Y::Hash(coord_entries));
         sqlx::query(
-            "UPDATE public.progresses
+            "UPDATE progresses
              SET results = $2, workflow_state = 'completed', completion = 100.0, updated_at = $3
              WHERE id = $1",
         )
@@ -2442,7 +2442,7 @@ async fn capture_exception(
     results: &mut MigrationResults,
 ) {
     let inserted: Result<i64, _> = sqlx::query_scalar(
-        "INSERT INTO public.error_reports (subject, category, message, created_at, updated_at)
+        "INSERT INTO error_reports (subject, category, message, created_at, updated_at)
          VALUES ($1, 'tii_migration', $2, $3, $3)
          RETURNING id",
     )

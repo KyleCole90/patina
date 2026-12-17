@@ -274,7 +274,7 @@ async fn in_progress_tables(env: &Env<'_>, call: &Call) -> Result<HashSet<String
     let db_srv = current_db_server_id(env, call).await?;
     let strand = format!("root_account_id_backfill/{db_srv}");
     let handlers: Vec<String> = sqlx::query_scalar(
-        "SELECT handler FROM public.delayed_jobs
+        "SELECT handler FROM delayed_jobs
          WHERE strand = $1 AND shard_id = $2 AND handler IS NOT NULL",
     )
     .bind(&strand)
@@ -460,7 +460,7 @@ async fn clean_and_filter_tables(
             }
             if model.class_name == "CommunicationChannel" {
                 let any_users: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM public.users WHERE root_account_ids IS NOT NULL)",
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE root_account_ids IS NOT NULL)",
                 )
                 .fetch_one(env.pool)
                 .await?;
@@ -637,7 +637,7 @@ fn run<'a>(env: &'a Env<'a>, call: &'a Call) -> Pin<Box<dyn Future<Output = Resu
             if let Some(ov) = model.override_module {
                 if ov == "DataFixup::PopulateRootAccountIdsOnUsers" {
                     let has_shadow: bool = sqlx::query_scalar(&format!(
-                        "SELECT EXISTS(SELECT 1 FROM public.users WHERE id > {IDS_PER_SHARD})"
+                        "SELECT EXISTS(SELECT 1 FROM users WHERE id > {IDS_PER_SHARD})"
                     ))
                     .fetch_one(env.pool)
                     .await?;
@@ -1174,7 +1174,7 @@ async fn override_asset_user_accesses(
         ("course", "courses"),
     ] {
         let sql = format!(
-            "UPDATE public.asset_user_accesses
+            "UPDATE asset_user_accesses
              SET root_account_id = \"{target_table}\".root_account_id
              FROM public.\"{target_table}\"
              WHERE asset_user_accesses.id BETWEEN $1 AND $2
@@ -1190,7 +1190,7 @@ async fn override_asset_user_accesses(
             .await?;
     }
     sqlx::query(
-        "UPDATE public.asset_user_accesses
+        "UPDATE asset_user_accesses
          SET root_account_id = 0
          WHERE id BETWEEN $1 AND $2
            AND context_type = 'User'
@@ -1221,9 +1221,9 @@ async fn override_communication_channels(
     .await?;
     for (batch_min, batch_max) in ranges {
         sqlx::query(
-            "UPDATE public.communication_channels
+            "UPDATE communication_channels
              SET root_account_ids = u.root_account_ids
-             FROM public.users u
+             FROM users u
              WHERE u.id = communication_channels.user_id
                AND communication_channels.id BETWEEN $1 AND $2
                AND communication_channels.root_account_ids IS NULL
@@ -1237,8 +1237,8 @@ async fn override_communication_channels(
 
         let shadow_users: Vec<i64> = sqlx::query_scalar(
             "SELECT cc.user_id
-             FROM public.communication_channels cc
-             INNER JOIN public.users u ON u.id = cc.user_id
+             FROM communication_channels cc
+             INNER JOIN users u ON u.id = cc.user_id
              WHERE cc.id BETWEEN $1 AND $2
                AND cc.root_account_ids IS NULL
                AND cc.id >= $3
@@ -1253,9 +1253,9 @@ async fn override_communication_channels(
             if env.local {
                 // Inline equivalent of User#update_root_account_ids for local shard.
                 sqlx::query(
-                    "UPDATE public.communication_channels
+                    "UPDATE communication_channels
                      SET root_account_ids = u.root_account_ids
-                     FROM public.users u
+                     FROM users u
                      WHERE u.id = $1 AND communication_channels.user_id = $1",
                 )
                 .bind(uid)
@@ -1295,7 +1295,7 @@ async fn override_learning_outcomes(
     .await?;
     for (batch_min, batch_max) in ranges {
         let root_ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.accounts
+            "SELECT id FROM accounts
              WHERE root_account_id = 0 AND id != 0
              ORDER BY id ASC",
         )
@@ -1303,7 +1303,7 @@ async fn override_learning_outcomes(
         .await?;
         if root_ids.len() == 1 {
             sqlx::query(
-                "UPDATE public.learning_outcomes
+                "UPDATE learning_outcomes
                  SET root_account_ids = ARRAY[$1::bigint]
                  WHERE id BETWEEN $2 AND $3 AND context_id IS NULL",
             )
@@ -1314,14 +1314,14 @@ async fn override_learning_outcomes(
             .await?;
         } else {
             sqlx::query(
-                "UPDATE public.learning_outcomes
+                "UPDATE learning_outcomes
                  SET root_account_ids = (
                      SELECT ARRAY(
                          SELECT DISTINCT e
                          FROM unnest(array_cat(
                              learning_outcomes.root_account_ids,
                              (SELECT array_agg(DISTINCT ct.root_account_id)
-                              FROM public.content_tags ct
+                              FROM content_tags ct
                               WHERE ct.tag_type = 'learning_outcome_association'
                                 AND ct.associated_asset_type = 'LearningOutcomeGroup'
                                 AND ct.content_type = 'LearningOutcome'
@@ -1339,9 +1339,9 @@ async fn override_learning_outcomes(
         }
 
         sqlx::query(
-            "UPDATE public.learning_outcomes
+            "UPDATE learning_outcomes
              SET root_account_ids = ARRAY[c.root_account_id]
-             FROM public.courses c
+             FROM courses c
              WHERE c.id = learning_outcomes.context_id
                AND learning_outcomes.context_type = 'Course'
                AND learning_outcomes.id BETWEEN $1 AND $2
@@ -1353,9 +1353,9 @@ async fn override_learning_outcomes(
         .await?;
 
         sqlx::query(
-            "UPDATE public.learning_outcomes
+            "UPDATE learning_outcomes
              SET root_account_ids = ARRAY[COALESCE(NULLIF(a.root_account_id, 0), a.id)]
-             FROM public.accounts a
+             FROM accounts a
              WHERE a.id = learning_outcomes.context_id
                AND learning_outcomes.context_type = 'Account'
                AND learning_outcomes.id BETWEEN $1 AND $2
@@ -1385,14 +1385,14 @@ async fn override_users_populate(env: &Env<'_>, min: i64, max: i64) -> Result<()
     .await?;
     for (batch_min, batch_max) in ranges {
         sqlx::query(
-            "UPDATE public.users
+            "UPDATE users
              SET root_account_ids = (
                  SELECT ARRAY(
                      SELECT DISTINCT e
                      FROM unnest(array_cat(
                          users.root_account_ids,
                          (SELECT array_agg(DISTINCT uaa.root_account_id)
-                          FROM public.user_account_associations uaa
+                          FROM user_account_associations uaa
                           WHERE uaa.user_id = users.id)
                      )) AS a(e)
                      ORDER BY e
@@ -1411,7 +1411,7 @@ async fn override_users_populate(env: &Env<'_>, min: i64, max: i64) -> Result<()
 async fn override_users_populate_table(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let source_shard_id = current_shard_id(env, call).await?;
     let mut min_id: Option<i64> = sqlx::query_scalar(
-        "SELECT MIN(id) FROM public.users WHERE id > $1",
+        "SELECT MIN(id) FROM users WHERE id > $1",
     )
     .bind(IDS_PER_SHARD)
     .fetch_one(env.pool)
@@ -1423,7 +1423,7 @@ async fn override_users_populate_table(env: &Env<'_>, call: &Call) -> Result<(),
         if let Some(spool) = canvas_db::shards::shard_pool(&login, foreign_shard_id).await? {
             let rows: Vec<(i64, Vec<i64>)> = sqlx::query_as(
                 "SELECT user_id, array_agg(DISTINCT root_account_id)
-                 FROM public.user_account_associations
+                 FROM user_account_associations
                  WHERE user_id >= $1 AND user_id < $2
                  GROUP BY user_id",
             )
@@ -1449,7 +1449,7 @@ async fn override_users_populate_table(env: &Env<'_>, call: &Call) -> Result<(),
                     .collect();
                 let local_uid = uid % IDS_PER_SHARD;
                 sqlx::query(
-                    "UPDATE public.users
+                    "UPDATE users
                      SET root_account_ids = (
                          SELECT ARRAY(
                              SELECT DISTINCT e
@@ -1465,7 +1465,7 @@ async fn override_users_populate_table(env: &Env<'_>, call: &Call) -> Result<(),
                 .await?;
             }
         }
-        min_id = sqlx::query_scalar("SELECT MIN(id) FROM public.users WHERE id >= $1")
+        min_id = sqlx::query_scalar("SELECT MIN(id) FROM users WHERE id >= $1")
             .bind(upper)
             .fetch_one(env.pool)
             .await?;
