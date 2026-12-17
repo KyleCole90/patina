@@ -244,7 +244,6 @@ mod tests {
             cookie_key: canvas_core::cookie::CookieKey::new(&"a".repeat(64)).unwrap(),
             encryption_keys: crate::EncryptionKeys::new("b".repeat(32), vec![]),
             test_mode,
-            upstream: crate::proxy::Upstream::new("http://127.0.0.1:9").unwrap(),
             flags: canvas_flags::Registry::load(
                 &[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/feature_flags").as_path()],
                 canvas_flags::Environment::Ci,

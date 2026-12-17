@@ -4,11 +4,9 @@ use std::sync::Arc;
 
 use canvas_core::cookie::CookieKey;
 use canvas_db::{DbConfig, Shards, settings};
-use canvas_web::{App, proxy::Upstream};
+use canvas_web::App;
 
 pub async fn boot() -> Result<canvas_web::AppState, String> {
-    let upstream =
-        Upstream::new(&env::var("CANVAS_UPSTREAM").map_err(|_| "CANVAS_UPSTREAM is not set")?)?;
     let db = Shards::connect(&DbConfig::from_env()?)
         .await
         .map_err(|e| format!("database: {e}"))?;
@@ -44,7 +42,6 @@ pub async fn boot() -> Result<canvas_web::AppState, String> {
         cookie_key,
         encryption_keys,
         test_mode,
-        upstream,
         flags,
     });
     canvas_web::job_handlers::register(app.clone());

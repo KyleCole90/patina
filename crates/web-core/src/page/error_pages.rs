@@ -1477,11 +1477,9 @@ pub(crate) async fn routing_error(app: &AppState, parts: Parts, body: Body) -> R
         slot.forget();
     }
     let mut res = crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        res.headers_mut().remove(header::SET_COOKIE);
-        if let Some(rc) = rc {
-            rc.forget_session_id();
-        }
+    res.headers_mut().remove(header::SET_COOKIE);
+    if let Some(rc) = rc {
+        rc.forget_session_id();
     }
     res
 }

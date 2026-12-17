@@ -640,14 +640,12 @@ async fn action_not_found(state: axum::extract::State<crate::AppState>, req: axu
     let slot = req.extensions().get::<crate::session_sync::UserIdSlot>().cloned();
     let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     let mut res = crate::routes::chrome::routing_not_found_route(state, req).await;
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        res.headers_mut().remove(axum::http::header::SET_COOKIE);
-        if let Some(s) = slot {
-            s.clear();
-        }
-        if let Some(r) = rc {
-            r.forget_session_id();
-        }
+    res.headers_mut().remove(axum::http::header::SET_COOKIE);
+    if let Some(s) = slot {
+        s.clear();
+    }
+    if let Some(r) = rc {
+        r.forget_session_id();
     }
     res
 }

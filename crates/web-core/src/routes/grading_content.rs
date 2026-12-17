@@ -66,7 +66,7 @@ where
     .await;
     // A rendered exception has already gone through rescue_action.
     // It bypasses the controller's normal cache_buster after_action.
-    if res.extensions().get::<crate::proxy::Proxied>().is_some() || res.status().is_server_error() {
+    if res.status().is_server_error() {
         return res;
     }
     if matches!(res.status().as_u16(), 401 | 403) && crate::after_write::who_user() == Some(None) {

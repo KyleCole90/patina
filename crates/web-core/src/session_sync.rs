@@ -29,7 +29,6 @@ use axum::response::Response;
 use canvas_core::marshal::{RString, Encoding, Value};
 
 use crate::AppState;
-use crate::proxy::Proxied;
 use crate::session;
 
 /// What `load_user` left for the response: the global id to store in the
@@ -261,7 +260,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         h("x-requested-with").eq_ignore_ascii_case("XMLHttpRequest") || h("accept").starts_with("text/plain")
     };
     let mut res = next.run(req).await;
-    if res.extensions().get::<Proxied>().is_some() || res.extensions().get::<crate::proxy::RoutingError>().is_some() {
+    if res.extensions().get::<crate::proxy::RoutingError>().is_some() {
         return res;
     }
     crate::page::broken_links::deliver(app.db.default_pool(), &mut res).await;

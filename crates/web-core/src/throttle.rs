@@ -30,7 +30,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::AppState;
-use crate::proxy::Proxied;
 
 const LUA: &str = include_str!("../../../../app/middleware/request_throttle/increment_bucket.lua");
 /// How long a process keeps the `request_throttle.*` settings (Rails keeps
@@ -625,13 +624,6 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     } else {
         Used::measure(next.run(req)).await
     };
-    if res.extensions().get::<Proxied>().is_some() {
-        // the proxy gave the reservation back before Rails counted it
-        if let Some(r) = reservation {
-            r.release().await;
-        }
-        return res;
-    }
     let cost = used.user * s.cpu_cost_weight
         + used.db * s.db_cost_weight
         + if used.http > 0.0 { used.http * s.canvas_http_cost_weight } else { 0.0 }

@@ -394,7 +394,7 @@ pub async fn render_unauthorized_marker(
             page.headers_mut().insert(k.clone(), v.clone());
         }
     }
-    if marked.robots_noindex && page.extensions().get::<crate::proxy::Proxied>().is_none() {
+    if marked.robots_noindex {
         page.headers_mut().insert(
             axum::http::header::HeaderName::from_static("x-robots-tag"),
             HeaderValue::from_static("noindex, nofollow"),

@@ -12,7 +12,7 @@ use axum::http::{Method, Request, StatusCode};
 use axum::response::IntoResponse;
 use canvas_core::cookie::CookieKey;
 use canvas_db::Shards;
-use canvas_web::{App, Ctx, CtxError, Source, proxy::Upstream};
+use canvas_web::{App, Ctx, CtxError, Source};
 use serde_json::Value as Json;
 use sqlx::PgPool;
 
@@ -81,7 +81,6 @@ async fn world(test_mode: bool) -> World {
         cookie_key: Some(CookieKey::new(fx["secret"].as_str().unwrap()).unwrap()),
         encryption_keys: canvas_web::EncryptionKeys::new(fx["encryption_key"].as_str().unwrap().to_string(), vec![]),
         test_mode,
-        upstream: Upstream::new("http://127.0.0.1:9").unwrap(),
         flags: Default::default(),
     });
     World {

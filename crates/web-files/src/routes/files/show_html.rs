@@ -28,9 +28,7 @@ pub(super) async fn course_file_show_html(
     let headers = req.headers().clone();
     let mut res = page::serve(app, req, move |r| show_page(r, cid, fid, headers)).await;
     // `open_limited_cors` runs before the action
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
-    }
+    super::apply_limited_cors(res.headers_mut(), origin.as_ref());
     res
 }
 
@@ -63,9 +61,7 @@ pub(super) async fn user_file_show_html(
     let headers = req.headers().clone();
     let mut res = page::serve(app, req, move |r| show_page_in(r, Owner::User, uid, fid, headers)).await;
     // `open_limited_cors` runs before the action
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
-    }
+    super::apply_limited_cors(res.headers_mut(), origin.as_ref());
     res
 }
 

@@ -4,7 +4,6 @@ use crate::Result;
 use canvas_migrate::installer::{self, Answers};
 use canvas_web_core::{
     App, Clock, Ctx, EncryptionKeys,
-    proxy::Upstream,
     routes::auth::{crypto, validate_password_policy},
 };
 use sqlx::{PgPool, query, query_as};
@@ -53,7 +52,6 @@ async fn password_policy(pool: &PgPool, account: i64, password: &str, test: bool
         db: canvas_db::Shards::from_default_pool(pool.clone()),
         flags,
         test_mode: test,
-        upstream: Upstream::new("http://127.0.0.1")?,
         cookie_key: canvas_core::cookie::CookieKey::new(&crypto::random_hex(32))
             .map_err(|_| "invalid session key")?,
         encryption_keys: EncryptionKeys::new(crypto::random_hex(32), vec![]),

@@ -47,9 +47,7 @@ where
     Fut: Future<Output = Outcome>,
 {
     let mut res = serve_lti_service(app, req, handler).await;
-    if res.extensions().get::<proxy::Proxied>().is_some() {
-        res
-    } else if res.status().is_success() {
+    if res.status().is_success() {
         res.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("max-age=0, private, must-revalidate"),

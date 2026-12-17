@@ -439,14 +439,13 @@ fn service_context(
     root: db::accounts::Account,
     flags: canvas_flags::Registry,
 ) -> Result<canvas_web_core::Ctx> {
-    use canvas_web_core::{App, Clock, Ctx, EncryptionKeys, proxy::Upstream, routes::auth::crypto};
+    use canvas_web_core::{App, Clock, Ctx, EncryptionKeys, routes::auth::crypto};
     // Policy checks need a service context for feature and dictionary lookups.
     // This never serves requests or consumes the ephemeral session keys.
     let app = std::sync::Arc::new(App {
         db: db::Shards::from_default_pool(pool.clone()),
         flags,
         test_mode: std::env::var("RAILS_ENV").as_deref() == Ok("test"),
-        upstream: Upstream::new("http://localhost")?,
         cookie_key: canvas_core::cookie::CookieKey::new(&crypto::random_hex(32)).map_err(|_| "invalid session key")?,
         encryption_keys: EncryptionKeys::new(crypto::random_hex(32), vec![]),
     });
@@ -638,12 +637,11 @@ pub async fn issue_token(
 }
 
 pub async fn run_jobs(env: &canvas_jobs::worker::Env<'_>, queue: &str) -> Result<usize> {
-    use canvas_web_core::{App, EncryptionKeys, proxy::Upstream, routes::auth::crypto};
+    use canvas_web_core::{App, EncryptionKeys, routes::auth::crypto};
     let app = std::sync::Arc::new(App {
         db: db::Shards::from_default_pool(env.pool.clone()),
         flags: env.flags.clone(),
         test_mode: std::env::var("RAILS_ENV").as_deref() == Ok("test"),
-        upstream: Upstream::new(&std::env::var("CANVAS_UPSTREAM").unwrap_or_else(|_| "http://localhost".into()))?,
         cookie_key: canvas_core::cookie::CookieKey::new(
             &std::env::var("CANVAS_SESSION_SECRET").unwrap_or_else(|_| crypto::random_hex(32)),
         )

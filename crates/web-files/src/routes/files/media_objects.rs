@@ -98,7 +98,7 @@ pub(super) fn cache_buster(req: &Request) -> bool {
 /// or a halting filter skips after_actions; those answers set their own
 /// headers, and so does an action's own redirect.
 pub(super) fn bust_cache(mut res: Response, bust: bool) -> Response {
-    if bust && res.status().is_success() && res.extensions().get::<crate::proxy::Proxied>().is_none() {
+    if bust && res.status().is_success() {
         super::w16_b2::apply_cache_buster(&mut res, false);
     }
     res

@@ -100,9 +100,6 @@ fn public_response(
     rc: Option<crate::request_context::RequestContext>,
     has_sess: bool,
 ) -> Response {
-    if res.extensions().get::<crate::proxy::Proxied>().is_some() {
-        return res;
-    }
     let kept: Vec<HeaderValue> = res
         .headers()
         .get_all(header::SET_COOKIE)

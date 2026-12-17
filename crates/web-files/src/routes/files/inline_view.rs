@@ -69,7 +69,7 @@ async fn dispatch_in(
     .await;
     // `open_limited_cors` runs after CSRF verification, before Attachment.find.
     if res.headers().contains_key("x-robots-tag")
-        && res.extensions().get::<crate::proxy::Proxied>().is_none()
+       
     {
         super::apply_limited_cors(res.headers_mut(), parts.headers.get(header::ORIGIN));
     }

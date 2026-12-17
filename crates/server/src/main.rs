@@ -1,8 +1,7 @@
 //! The Rust Canvas server. Boot reads the same config Rails does (database,
-//! session secret, encryption key), then serves the ported routes and
-//! proxies the rest to `CANVAS_UPSTREAM`.
+//! session secret, encryption key), then serves every route.
 //!
-//! Env: `CANVAS_UPSTREAM` (http://host:port, required), `PORT` (3000),
+//! Env: `PORT` (3000),
 //! `CANVAS_TEST_SERVER_MODE=1`, `ENCRYPTION_KEY` (`config/security.yml`),
 //! `CANVAS_SESSION_SECRET` (else `settings.session_secret_key`, written when
 //! missing, except in test mode), and the

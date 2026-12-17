@@ -5100,9 +5100,7 @@ async fn file_download_with_cors(
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
     let mut res = serve_file(app, req, move |call| file_download_action(call, ctx_spec, Some(raw_id), fullpath, None)).await;
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        apply_limited_cors(res.headers_mut(), origin.as_ref());
-    }
+    apply_limited_cors(res.headers_mut(), origin.as_ref());
     res
 }
 
@@ -5124,9 +5122,7 @@ async fn bare_file_show(State(app): State<AppState>, Path(raw_id): Path<String>,
     let headers = req.headers().clone();
     let mut res = crate::page::serve(app, req, move |r| show_html::bare_file_show_html(r, raw_id, headers)).await;
     // `open_limited_cors` runs before the action
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        apply_limited_cors(res.headers_mut(), origin.as_ref());
-    }
+    apply_limited_cors(res.headers_mut(), origin.as_ref());
     res
 }
 

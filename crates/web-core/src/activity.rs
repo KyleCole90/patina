@@ -20,7 +20,6 @@ use canvas_db::recent_activity::{self, ContextEnrollment};
 
 use crate::AppState;
 use crate::ctx::Clock;
-use crate::proxy::Proxied;
 
 /// Per-request slot shared between [`layer`] and `Ctx::build`.
 #[derive(Clone, Default)]
@@ -63,9 +62,6 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     req.extensions_mut().insert(slot.clone());
     let res = next.run(req).await;
 
-    if res.extensions().get::<Proxied>().is_some() {
-        return res;
-    }
     let status = res.status();
     if status.is_client_error() || status.is_server_error() {
         return res;

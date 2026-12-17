@@ -17,7 +17,6 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 use crate::AppState;
-use crate::proxy::Proxied;
 
 #[derive(Clone)]
 pub struct RequestContext(Arc<Mutex<Inner>>);
@@ -135,9 +134,6 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         crate::after_write::scope(next.run(req)),
     )
     .await;
-    if res.extensions().get::<Proxied>().is_some() {
-        return res;
-    }
     let (id, meta, sid) = rc.with(|i| (i.id.clone(), std::mem::take(&mut i.meta), i.session_id.clone()));
     // the routing 404 commits no cookie
     let routing_error = res.extensions().get::<crate::proxy::RoutingError>().is_some();

@@ -159,12 +159,11 @@ async fn delivery_jobs_match_rails() {
 }
 
 fn test_app(pool: &sqlx::PgPool) -> crate::AppState {
-    use canvas_web_core::{App, EncryptionKeys, proxy::Upstream};
+    use canvas_web_core::{App, EncryptionKeys};
     let state = std::sync::Arc::new(App {
         db: canvas_db::Shards::from_default_pool(pool.clone()),
         cookie_key: canvas_core::cookie::CookieKey::new(&"a".repeat(64)).unwrap(),
         encryption_keys: EncryptionKeys::new("b".repeat(32), vec![]),
-        upstream: Upstream::new("http://127.0.0.1:9").unwrap(),
         flags: canvas_flags::Registry::load(
             &[std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),

@@ -33,10 +33,8 @@ pub(super) fn default_host(app: &AppState, req: &Request) -> String {
 /// A rendered response's cache header: Rack's `no-cache` for an error,
 /// `ETag`'s `max-age=0` for a 200.
 pub(super) fn cache_headers(mut res: Response) -> Response {
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        let v = if res.status().is_success() && res.status() != StatusCode::NO_CONTENT { "max-age=0, private, must-revalidate" } else { "no-cache" };
-        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
-    }
+    let v = if res.status().is_success() && res.status() != StatusCode::NO_CONTENT { "max-age=0, private, must-revalidate" } else { "no-cache" };
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
     res
 }
 

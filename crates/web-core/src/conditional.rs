@@ -1,6 +1,5 @@
 //! What Rails' `Rack::ConditionalGet` and `Rack::ETag` (with `"no-cache"`)
-//! do to a response, applied to the responses Rust builds. Proxied responses
-//! already went through Rails' own copies, so they pass untouched.
+//! do to a response, applied to the responses Rust builds.
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -11,7 +10,6 @@ use chrono::DateTime;
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
-use crate::proxy::Proxied;
 
 /// ActionDispatch::Static and ExceptionsApp can answer outside Rack::ETag,
 /// so neither a digest nor a default Cache-Control should be added.
@@ -39,18 +37,6 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let if_none_match = header_string(req.headers(), header::IF_NONE_MATCH);
     let if_modified_since = header_string(req.headers(), header::IF_MODIFIED_SINCE);
     let res = next.run(req).await;
-    if res.extensions().get::<Proxied>().is_some() {
-        tracing::info!(
-            served = "proxy",
-            %method,
-            path,
-            status = res.status().as_u16(),
-            example,
-            operationName = operation_name,
-            request_id = header_string(res.headers(), HeaderName::from_static("x-request-context-id")),
-        );
-        return res;
-    }
     let mut res = if res.extensions().get::<OutsideEtag>().is_some() { res } else { etag(res).await };
     if conditional
         && res.status() == StatusCode::OK

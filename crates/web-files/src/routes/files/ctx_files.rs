@@ -361,9 +361,7 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
         render_unauthorized_marker(app, again, res).await
     };
     // `open_limited_cors` runs before the action
-    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
-    }
+    super::apply_limited_cors(res.headers_mut(), origin.as_ref());
     res
 }
 

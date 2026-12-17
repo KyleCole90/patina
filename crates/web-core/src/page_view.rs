@@ -27,7 +27,6 @@ use sha2::Sha256;
 
 use crate::AppState;
 use crate::ctx::Clock;
-use crate::proxy::Proxied;
 
 /// The request's page view state, shared by [`layer`], `Ctx::build` and the
 /// handler.
@@ -179,14 +178,9 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let path = req.uri().path().to_string();
     let user_request_param = req.uri().query().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some("user_request")));
 
-    // a proxied request's asset user access is Rails' to log
-    let (mut res, accessed, aua_error) =
-        canvas_db::asset_access::scope(next.run(req), |res| res.extensions().get::<Proxied>().is_none()).await;
+    let (mut res, accessed, aua_error) = canvas_db::asset_access::scope(next.run(req), |_| true).await;
     if let Some(e) = aua_error {
         tracing::error!(error = ?e, "asset user access");
-    }
-    if res.extensions().get::<Proxied>().is_some() {
-        return res;
     }
     let st = slot.with(|s| Inner {
         request_id: s.request_id.clone(),
