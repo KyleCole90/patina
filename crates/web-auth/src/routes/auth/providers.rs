@@ -819,7 +819,7 @@ fn is_valid_uri_loose(raw: &str) -> bool {
 }
 
 /// AuthenticationProvider::SAML#synthetic_idp_metadata
-pub(super) fn build_synthetic_saml_metadata(ap: &AuthProviderRow, certs: &[String]) -> String {
+pub fn build_synthetic_saml_metadata(ap: &AuthProviderRow, certs: &[String]) -> String {
     use canvas_xmlsec::{metadata::HTTP_REDIRECT, xml_attr};
 
     let entity_id = xml_attr(ap.idp_entity_id.as_deref().unwrap_or_default());
@@ -1400,7 +1400,7 @@ const UK_FEDERATION: &str = "http://ukfederation.org.uk";
 
 /// Bulk federation data is trusted only after verifying the whole
 /// EntitiesDescriptor against the configured pin and its expiration.
-fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String> {
+pub fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String> {
     let doc = canvas_xmlsec::parse(xml).map_err(|_| "Invalid XML")?;
     let group = doc.root_element();
     if !group.has_tag_name((canvas_xmlsec::ns::MD, "EntitiesDescriptor")) {

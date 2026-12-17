@@ -35,8 +35,16 @@ macro_rules! schedule {
     };
 }
 
+type HaEnabled=for<'a> fn(&'a Env<'_>)->std::pin::Pin<Box<dyn Future<Output=bool>+Send+'a>>;
+static HA_ENABLED:std::sync::OnceLock<HaEnabled>=std::sync::OnceLock::new();
+pub fn register_ha_store(probe:HaEnabled){
+    HA_ENABLED.get_or_init(||probe);
+}
+
 #[rustfmt::skip]
 static SCHEDULES: &[Schedule] = &[
+    schedule!("HaStore.validate_consul_event", "5 * * * *", 20, "", 0),
+    schedule!("AuthenticationProvider::SAML::UKFederation.refresh_providers", "45 0 * * *", 20, "", 0),
     schedule!("IncomingMailProcessor::IncomingMessageProcessor#process", "*/1 * * * *", 20, "", 0),
     schedule!("IncomingMailProcessor::Instrumentation#process", "*/5 * * * *", 20, "", 0),
     schedule!("BounceNotificationProcessor.process", "*/5 * * * *", 20, "", 0),
@@ -258,6 +266,7 @@ impl Schedule {
 
 pub async fn audit(env: &Env<'_>) -> Result<(), sqlx::Error> {
     let overrides = cron::overrides(env.local)?;
+    let ha=match HA_ENABLED.get(){Some(enabled)=>enabled(env).await,None=>false};
     let shard_id = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
     let mut tx = env.pool.begin().await?;
     let acquired: bool =
@@ -269,6 +278,9 @@ pub async fn audit(env: &Env<'_>) -> Result<(), sqlx::Error> {
             if job.target.is_empty() && !crate::registry::tags().any(|tag| tag == job.tag) {
                 continue;
             }
+            if job.tag=="periodic: HaStore.validate_consul_event" && !ha{continue}
+            if job.tag=="periodic: AuthenticationProvider::SAML::UKFederation.refresh_providers" &&
+              !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM authentication_providers WHERE auth_type='saml' AND workflow_state<>'deleted' AND metadata_uri='http://ukfederation.org.uk')").fetch_one(&mut *tx).await?{continue}
             job.schedule(&mut tx, env.now(), shard_id, &overrides).await?;
         }
     }

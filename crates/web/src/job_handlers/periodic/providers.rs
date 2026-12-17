@@ -1,7 +1,7 @@
 //! AuthenticationProvider::ProviderRefresher and LDAP certificate diagnostics.
 use super::{Call, Env, JobError};
 use canvas_db::auth_rows::{self as db, AuthProviderRow};
-use canvas_web_auth::routes::auth::{assign_saml, effective_uri};
+use canvas_web_auth::routes::auth::{assign_saml, build_synthetic_saml_metadata, effective_uri, verify_federation};
 use canvas_web_core::{
     canvas_http,
     ctx::{Clock, Ctx},
@@ -9,6 +9,8 @@ use canvas_web_core::{
 };
 use serde_json::{Value, json};
 
+pub(super) const FEDERATION: &str = "AuthenticationProvider::SAML::UKFederation.refresh_providers";
+pub(super) const TICK: &str = "periodic: AuthenticationProvider::SAML::UKFederation.refresh_providers";
 pub(super) const TAGS: &[&str] = &[
     "AuthenticationProvider::OpenIDConnect::DiscoveryRefresher.refresh_providers",
     "AuthenticationProvider::OpenIDConnect::JwksRefresher.refresh_providers",
@@ -164,6 +166,10 @@ async fn refresh(env: &Env<'_>, mut row: AuthProviderRow, jwks: bool) -> Result<
             settings["jwks"] = Value::Null;
         }
     }
+    save(env, row, settings).await
+}
+
+async fn save(env: &Env<'_>, row: AuthProviderRow, mut settings: Value) -> Result<(), JobError> {
     if settings["federated_attributes"].is_null() {
         settings["federated_attributes"] = json!({})
     }
@@ -173,5 +179,59 @@ async fn refresh(env: &Env<'_>, mut row: AuthProviderRow, jwks: bool) -> Result<
  AND (settings,log_in_url,log_out_url,auth_base,idp_entity_id,certificate_fingerprint,identifier_format)
  IS DISTINCT FROM ($2,$3,$4,$5,$6,$7,$8)")
  .bind(row.id).bind(settings).bind(row.log_in_url).bind(row.log_out_url).bind(row.auth_base).bind(row.idp_entity_id).bind(row.certificate_fingerprint).bind(row.identifier_format).bind(env.now()).bind(row.updated_at).execute(env.pool).await?;
+    Ok(())
+}
+
+pub(super) async fn federation(env: &Env<'_>) -> Result<(), JobError> {
+    let refs:Vec<(i64,i64)>=sqlx::query_as("SELECT account_id,id FROM authentication_providers WHERE workflow_state<>'deleted' AND auth_type='saml' AND metadata_uri='http://ukfederation.org.uk' ORDER BY id").fetch_all(env.pool).await?;
+    let Some(&(root, _)) = refs.first() else { return Ok(()) };
+    let account = canvas_db::accounts::find(env.pool, root)
+        .await?
+        .ok_or_else(|| JobError::not_found("Account"))?;
+    let ctx = Ctx::for_service(super::super::app(), Clock::Frozen(env.now().and_utc()), account);
+    let url = canvas_db::settings::get(env.pool, "ukfederation_metadata_url")
+        .await?
+        .unwrap_or_else(|| "http://metadata.ukfederation.org.uk/ukfederation-metadata.xml".into());
+    let Some(body) = get(env, &url, true).await? else {
+        return Ok(());
+    };
+    verify_federation(&ctx, &body).map_err(JobError::new)?;
+    for (account, id) in refs {
+        let Some(mut row) = db::find_active_auth_provider_by_id(env.pool, account, id).await? else {
+            continue;
+        };
+        let old = row.clone();
+        if let Err(reason) = assign_saml(&mut row, &body, "generated") {
+            tracing::warn!(id, reason, "Skipping federation entity");
+            continue;
+        }
+        let mut settings: Value =
+            serde_json::from_str(&row.settings).map_err(|_| JobError::new("Invalid SAML settings"))?;
+        let previous: Value =
+            serde_json::from_str(&old.settings).map_err(|_| JobError::new("Invalid SAML settings"))?;
+        // The generated XML has a fresh random ID. Avoid touching an unchanged provider.
+        if previous["metadata_source"] == "generated"
+            && old.log_in_url == row.log_in_url
+            && old.log_out_url == row.log_out_url
+            && old.identifier_format == row.identifier_format
+            && old.certificate_fingerprint == row.certificate_fingerprint
+            && previous["signing_keys"] == settings["signing_keys"]
+            && previous["signing_certificates"] == settings["signing_certificates"]
+            && previous["sig_alg"] == settings["sig_alg"]
+        {
+            continue;
+        }
+        let certs = settings["signing_certificates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        settings["metadata"] = json!(build_synthetic_saml_metadata(&row, &certs));
+        if let Err(e) = save(env, row, settings).await {
+            tracing::warn!(id, error = e.message, "Unable to save federation entity")
+        }
+    }
     Ok(())
 }

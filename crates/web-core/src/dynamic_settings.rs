@@ -576,6 +576,23 @@ struct ConsulKvEntry {
     value: Option<String>,
 }
 
+/// Diplomat::Event.fire with the configured Consul ACL token.
+pub async fn fire_event(test_mode:bool,name:&str,dc:Option<&str>,body:&str)->Result<(),ConsulError>{
+    let cfg = ensure_loaded(test_mode).0.ok_or_else(|| ConsulError("Consul is not configured".into()))?;
+    let scheme = if cfg.ssl { "https" } else { "http" };
+    let mut url = format!("{scheme}://{}:{}/v1/event/fire/{}", cfg.host, cfg.port,encode_kv_path(name));
+    if let Some(dc)=dc{
+        url.push_str("?dc=");
+        url.push_str(&encode_kv_path(dc));
+    }
+    let headers: Vec<_>=cfg.acl_token.as_deref().map(|v|("X-Consul-Token",v)).into_iter().collect();
+    let result=tokio::time::timeout(cfg.timeout,crate::canvas_http::service_request("PUT",&url,&headers,body.as_bytes()))
+        .await.map_err(|_|ConsulError("Consul event timed out".into()))?
+        .map_err(|_|ConsulError("Consul event failed".into()))?;
+    if result.status != 200 { return Err(ConsulError(format!("Consul event HTTP {}",result.status))); }
+    Ok(())
+}
+
 fn encode_kv_path(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
     for b in key.bytes() {

@@ -24,6 +24,8 @@ pub(super) const TAGS: &[&str] = &[
     "Attachments::GarbageCollector::ContentExportContextType.delete_content",
     "Attachments::GarbageCollector::ContentExportAndMigrationContextType.delete_content",
     "MissingPolicyApplicator.apply_missing_deductions",
+    providers::FEDERATION,
+    providers::TICK,
     providers::TAGS[0],
     providers::TAGS[1],
     providers::TAGS[2],
@@ -59,6 +61,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             garbage::collect(env, true).await
         }
         "Attachments::GarbageCollector::ContentExportContextType.delete_content" => garbage::collect(env, false).await,
+        providers::FEDERATION | providers::TICK => providers::federation(env).await,
         tag if providers::TAGS.contains(&tag) => providers::run(env, call).await,
         "AccessToken.send_expiration_reminders" => reminders::run(env).await,
         "EnrollmentState.recalculate_expired_states" => expired_states(env).await,

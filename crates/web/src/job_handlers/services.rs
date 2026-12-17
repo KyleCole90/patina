@@ -1,5 +1,6 @@
 //! Configured integrations for periodic jobs.
 mod diagnostics;
+mod ha_store;
 mod instrumentation;
 use super::Call;
 use canvas_jobs::worker::{Env, JobError};
@@ -7,10 +8,14 @@ use canvas_jobs::worker::{Env, JobError};
 const INCOMING: &[&str] = &["periodic: IncomingMailProcessor::Instrumentation#process"];
 pub(super) fn registered() -> Vec<&'static [&'static str]> {
     diagnostics::register();
-    vec![&["Assignment.clean_up_importing_assignments"], INCOMING]
+    canvas_jobs::periodic::register_ha_store(|env| Box::pin(ha_store::enabled(env)));
+    vec![&["Assignment.clean_up_importing_assignments"], INCOMING, ha_store::TAGS]
 }
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if ha_store::TAGS.contains(&call.tag.as_str()) {
+        return ha_store::run(env, call).await;
+    }
     if INCOMING.contains(&call.tag.as_str()) {
         return instrumentation::process(env).await;
     }
