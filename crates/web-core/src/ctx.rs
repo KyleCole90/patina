@@ -129,9 +129,7 @@ pub enum CtxError {
     /// its `ErrorReport` and answers [`CtxError::Unauthorized`].
     ScopeRefused { user_id: i64 },
     /// `load_user` found the session void (refreshed before the user's
-    /// logout) and runs `invalidate_session`. [`Ctx::build`] hands it to
-    /// Rails as [`CtxError::Unsupported`], unless the request carries
-    /// [`AllowVoidedSession`].
+    /// logout or invalidated via single logout).
     VoidedSession,
     Db(canvas_db::Error),
 }
@@ -475,17 +473,25 @@ impl Ctx {
                     www_authenticate: false,
                 });
             }
-            // `invalidate_session` stays with Rails unless the handler ports it
-            Err(CtxError::VoidedSession) if request.allow_voided => {
+            Err(CtxError::VoidedSession) => {
                 voided_session = true;
                 None
             }
-            Err(CtxError::VoidedSession) => return Err(CtxError::Unsupported("voided session")),
             other => other?,
         };
         // `destroy_session`: the handler starts from an empty session
         if voided_session {
             session = None;
+            if !request.allow_voided {
+                crate::after_write::note_who(None, domain_root_account.id);
+                crate::after_write::note_no_context();
+                let mut ctx = Self::for_service(app, clock, domain_root_account);
+                ctx.api = api;
+                ctx.voided_session = true;
+                ctx.test_host = test.test_host.map(str::to_string);
+                let res = Box::pin(crate::page::error_pages::invalidate_session(ctx, parts, body.unwrap_or_default())).await;
+                return Err(CtxError::WebToken(Box::new(res)));
+            }
         }
 
         let in_app = match &login {
@@ -537,7 +543,7 @@ impl Ctx {
             login.as_ref().map(|l| l.user.id),
             domain_root_account.id,
         );
-        let scoped = crate::shard::for_request(app, &parts.uri, params).await?;
+        let scoped = crate::shard::for_principals(app, &parts.uri, params, login.as_ref()).await?;
         let app = &scoped;
         let pool = app.db.default_pool();
         // `get_context`'s course

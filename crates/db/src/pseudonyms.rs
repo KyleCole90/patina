@@ -54,7 +54,7 @@ pub async fn sis_for(
     root_account_id: i64,
 ) -> Result<Option<Pseudonym>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM public.pseudonyms
+        "SELECT {COLUMNS} FROM pseudonyms
          WHERE user_id = $1 AND workflow_state <> 'deleted'
          ORDER BY account_id = $2 DESC, sis_user_id IS NULL, unique_id, position
          LIMIT 1"

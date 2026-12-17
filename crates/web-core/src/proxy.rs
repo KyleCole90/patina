@@ -15,6 +15,8 @@ use hyper_util::rt::TokioExecutor;
 
 use crate::AppState;
 
+mod static_files;
+
 #[derive(Clone)]
 pub struct Upstream {
     authority: Authority,
@@ -58,24 +60,34 @@ pub async fn unmatched(State(app): State<AppState>, req: Request) -> Response {
     if path.starts_with("/api/respondus/soap") {
         return crate::routes::respondus::soap_endpoint(State(app), req).await;
     }
-    if !crate::route_actions::rails_routes_any(path) && !public_file(path) {
-        return crate::api::format::no_route(&app, req).await;
+    if let Some(res) = static_files::serve(req.method(), path, req.headers()).await {
+        return res;
     }
-    send(&app.upstream, req).await
-}
-
-/// `ActionDispatch::Static`'s candidates under `public/`: the path, then
-/// `.html`, then `/index.html`. An escaped or dotted path counts as one, so
-/// Rails decides it.
-fn public_file(path: &str) -> bool {
-    if path.contains('%') || path.contains("..") {
-        return true;
+    // Journey squeezes repeated slashes and removes the trailing slash.
+    if path.len() > 1 && (path.ends_with('/') || path.contains("//")) {
+        let mut normalized = format!("/{}", path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/"));
+        if let Some(query) = req.uri().query() {
+            normalized.push('?');
+            normalized.push_str(query);
+        }
+        if let Ok(uri) = normalized.parse() {
+            let mut req = req;
+            *req.uri_mut() = uri;
+            return crate::api::dispatch(&app, req).await;
+        }
     }
-    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into())).join("public");
-    let rel = path.trim_start_matches('/');
-    [rel.to_string(), format!("{rel}.html"), format!("{rel}/index.html")]
-        .iter()
-        .any(|c| root.join(c).is_file())
+    // The sole redirect in config/routes.rb has no controller action.
+    if matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+        && let Some(course) = path.strip_prefix("/courses/").and_then(|p| p.strip_suffix("/gradebook2"))
+        && !course.is_empty() && !course.contains(['/', '.'])
+    {
+        let scheme = req.headers().get("x-forwarded-proto").and_then(|h| h.to_str().ok()).unwrap_or("http");
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
+        let mut res = crate::redirect::found(&format!("{scheme}://{host}/courses/{course}/gradebook"));
+        *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        return res;
+    }
+    crate::api::format::no_route(&app, req).await
 }
 
 /// Forwards a request a ported handler gave back (`api::Fallback`).

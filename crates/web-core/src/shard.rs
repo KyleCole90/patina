@@ -54,7 +54,24 @@ pub async fn for_request(
     uri: &Uri,
     params: Option<&Params>,
 ) -> Result<AppState, canvas_db::Error> {
+    for_principals(app, uri, params, None).await
+}
+
+pub(crate) async fn for_principals(
+    app: &AppState,
+    uri: &Uri,
+    params: Option<&Params>,
+    login: Option<&crate::auth::Login>,
+) -> Result<AppState, canvas_db::Error> {
     let mut ids = Vec::new();
+    if let Some(login) = login.filter(|l| l.authenticated_with_jwt()) {
+        for id in [Some(login.user.id), login.real.as_ref().map(|r| r.user.id)].into_iter().flatten() {
+            let shard = GlobalId(id).shard();
+            if shard > 0 {
+                ids.push(shard);
+            }
+        }
+    }
     for segment in uri.path().split('/') {
         if segment.contains('%') {
             if let Some(decoded) = canvas_core::cookie::rack_unescape(segment) {

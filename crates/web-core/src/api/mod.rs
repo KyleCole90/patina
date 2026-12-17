@@ -1,6 +1,5 @@
 //! The shared API layer every ported JSON route uses: JSON encoding, error
-//! bodies, params, pagination, and [`serve`], which runs a handler and hands
-//! the request to Rails when the handler can't decide it.
+//! bodies, params, pagination, and [`serve`], which runs controller filters and rescue.
 
 pub mod error;
 pub mod error_report;
@@ -77,8 +76,7 @@ impl Call {
     }
 }
 
-/// A controller exit. The named constants below are handled locally by
-/// the rescue dispatcher. Other reasons still require the Rails upstream.
+/// A controller exit handled by the rescue dispatcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fallback(pub &'static str);
 
@@ -336,7 +334,6 @@ pub fn method_override(
 }
 
 async fn method_override_inner(app: &AppState, mut parts: Parts, body: Body) -> Response {
-    static TABLE: std::sync::OnceLock<axum::Router> = std::sync::OnceLock::new();
     let Ok(bytes) = to_bytes(body, usize::MAX).await else {
         return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -374,8 +371,13 @@ async fn method_override_inner(app: &AppState, mut parts: Parts, body: Body) -> 
     keep::<axum::extract::ConnectInfo<std::net::SocketAddr>>(from, &mut fresh);
     fresh.insert(Rerouted);
     parts.extensions = fresh;
+    dispatch(app, Request::from_parts(parts, Body::from(bytes))).await
+}
+
+pub(crate) fn dispatch(app: &AppState, req: Request) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> {
+    static TABLE: std::sync::OnceLock<axum::Router> = std::sync::OnceLock::new();
     let router = TABLE.get_or_init(|| (crate::routes::TABLE.get().expect("canvas_web::app sets the route table"))().fallback(proxy::unmatched).with_state(app.clone()));
-    call_service(router.clone(), Request::from_parts(parts, Body::from(bytes))).await
+    Box::pin(call_service(router.clone(), req))
 }
 
 async fn call_service<S>(mut svc: S, req: Request) -> Response
@@ -392,10 +394,9 @@ where
 }
 
 /// Maximum body buffered by the standard API parameter parser.
-const MAX_BODY: usize = 1 << 20;
+const MAX_BODY: usize = 32 << 20;
 
-/// Builds the [`Call`] and runs `handler`. A [`Fallback`] from the handler
-/// (or a context the port can't build) forwards the original request to Rails.
+/// Build the [`Call`] and run `handler` with controller rescue enabled.
 pub async fn serve<F, Fut>(app: AppState, req: Request, handler: F) -> Response
 where
     F: FnOnce(Call) -> Fut,
@@ -533,6 +534,38 @@ fn split_upload(ct: &str, body: &[u8], field: &dyn Fn(&str) -> bool) -> Option<(
     Some((text, file))
 }
 
+/// Leading JSON whitespace is not part of the parsed parameters. Drain
+/// it incrementally for large bodies before enforcing the buffer limit.
+async fn parameter_bytes(parts: &Parts, body: Body, limit: usize) -> Result<axum::body::Bytes, ()> {
+    use axum::body::HttpBody;
+    let json = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json")));
+    if !json || body.size_hint().upper().is_some_and(|n| n <= limit as u64) {
+        return to_bytes(body, limit).await.map_err(|_| ());
+    }
+    let mut body = std::pin::pin!(body);
+    let mut bytes = Vec::new();
+    let mut too_large = false;
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let Ok(chunk) = frame.map_err(|_| ())?.into_data() else { continue };
+        if too_large {
+            continue;
+        }
+        let mut data = chunk.as_ref();
+        if bytes.is_empty() {
+            while matches!(data.first(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                data = &data[1..];
+            }
+        }
+        if data.len() > limit - bytes.len() {
+            too_large = true;
+        } else {
+            bytes.extend_from_slice(data);
+        }
+    }
+    if too_large { Err(()) } else { Ok(bytes.into()) }
+}
+
 async fn run<F, Fut>(
     app: AppState,
     req: Request,
@@ -547,7 +580,7 @@ where
     let (parts, body) = req.into_parts();
     // An upload's original body has already passed its route's size limit.
     let limit = original.as_ref().map_or(MAX_BODY, |b| MAX_BODY.max(b.len()));
-    let Ok(bytes) = to_bytes(body, limit).await else {
+    let Ok(bytes) = parameter_bytes(&parts, body, limit).await else {
         return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let mut params = match request_params(&app, &parts, &bytes).await {
@@ -804,7 +837,8 @@ pub fn verify_authenticity_token(ctx: &Ctx, params: &Params, header: Option<&str
     }
 }
 
-fn call(ctx: Ctx, parts: &Parts, params: Params, check_csrf: bool) -> Result<Result<Call, Response>, Fallback> {
+fn call(ctx: Ctx, parts: &Parts, mut params: Params, check_csrf: bool) -> Result<Result<Call, Response>, Fallback> {
+    params.filter_includes(ctx.login.as_ref());
     let enc = Encoding::from_headers(&parts.headers);
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     // `verify_authenticity_token`: either token may match; for `/api/*`, Rails'

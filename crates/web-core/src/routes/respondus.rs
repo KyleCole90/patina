@@ -437,6 +437,7 @@ impl Api<'_> {
                     permanent_expires_at: token.permanent_expires_at,
                     last_used_at: token.last_used_at,
                     scopes: None,
+                    filter_includes: false,
                 };
                 // write-safety: the answer below is computed; nothing falls back after this
                 canvas_db::access_tokens::touch(self.pool(), &t, self.now).await.map_err(Fallback::after_write)?;

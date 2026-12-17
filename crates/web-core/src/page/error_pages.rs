@@ -343,6 +343,7 @@ async fn render_raised_page(
     let status = match class.as_str() {
         "ActionController::BadRequest" => StatusCode::BAD_REQUEST,
         "ActionController::UnknownHttpMethod" => StatusCode::METHOD_NOT_ALLOWED,
+        "AuthenticationMethods::LoggedOutError" => StatusCode::UNAUTHORIZED,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let title_key = if bad_request { "shared.errors.400_message.title" } else { "shared.errors.500_message.title" };
@@ -1678,6 +1679,57 @@ pub fn is_xhr(headers: &axum::http::HeaderMap) -> bool {
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+/// AuthenticationMethods#invalidate_session runs before get_context.
+/// Use the fresh session to render the error without authenticating again.
+pub(crate) async fn invalidate_session(ctx: crate::ctx::Ctx, parts: &Parts, body: &[u8]) -> Response {
+    use crate::api::error_report;
+    const CLASS: &str = "AuthenticationMethods::LoggedOutError";
+    let pool = ctx.app.db.default_pool();
+    let slot = parts.extensions.get::<crate::session_sync::UserIdSlot>();
+    let remember = crate::routes::auth::login::destroy_remember_me_cookie(pool, &parts.headers, slot).await;
+    if let Some(slot) = slot {
+        slot.forget();
+    }
+    let mut res = if ctx.api {
+        let routed = error_report::route_path_parameters(parts);
+        let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok());
+        let params = error_report::inspect_body(content_type, body);
+        let raised = error_report::Raised {
+            class: CLASS, message: CLASS, response_code: 401, meta_headers: "",
+            path_parameters: &routed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(),
+            request_parameters: params.as_deref().unwrap_or("{}"), json: true,
+        };
+        let who = error_report::Who { user_id: None, account_id: ctx.domain_root_account.id };
+        let id = error_report::log_for(pool, ctx.clock.now_naive(), &who, parts, &raised,
+            &error_report::request_context_id()).await.ok();
+        let mut json = serde_json::json!({"errors": [{"message": "An error occurred.", "error_code": "unauthorized"}]});
+        if let Some(id) = id {
+            json["error_report_id"] = id.into();
+        }
+        let mut res = crate::api::Encoding::from_headers(&parts.headers).render(StatusCode::UNAUTHORIZED, json);
+        res.headers_mut().append(header::SET_COOKIE, SessionHash::default().to_set_cookie(
+            &ctx.app.cookie_key, ctx.clock.now().timestamp()));
+        res
+    } else if authorization_format(parts) == Some("json") {
+        let raise = crate::after_write::PageRaise {
+            class: CLASS.into(), message: CLASS.into(), meta_headers: String::new(), team: "unknown".into(), in_context: false,
+        };
+        let req = crate::page::Req::from_parts(ctx, parts);
+        let at = ErrorAt { before_format: true, ..Default::default() };
+        render_raised_page(req, parts.clone(), body, raise, &[], false, Some(at))
+            .await.unwrap_or_else(|_| crate::api::failsafe())
+    } else {
+        let req = crate::page::Req::from_parts(ctx, parts);
+        crate::routes::auth::login_redirect::redirect_to_login(&req, None).unwrap_or_else(|_| crate::api::failsafe())
+    };
+    res.headers_mut().remove(header::PRAGMA);
+    res.headers_mut().insert(header::CACHE_CONTROL, crate::after_write::raised_cache_control());
+    if let Some(cookie) = remember {
+        res.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    res
 }
 
 /// The two login filters share HTML/PDF and JSON negotiation. An XHR

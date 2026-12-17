@@ -52,7 +52,7 @@ use crate::{AppState, Source};
 
 const CONTENT_LENGTH_RANGE: i64 = 10_737_418_240; // 10.gigabytes
 const POLICY_EXPIRATION_MINUTES: i64 = 30;
-const MAX_UPLOAD_BODY: usize = 32 * 1024 * 1024;
+const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Local file store (attachment_fu FileSystemBackend layout)
@@ -948,6 +948,58 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Option<MultipartForm>
     Some(MultipartForm { fields, file })
 }
 
+/// A multipart upload with no policy or signature is a 400 even if the
+/// file exceeds the in-memory upload limit. Keep a small prefix of each
+/// part after overflow, including policy fields following a large file.
+/// Never pass a truncated file to storage.
+async fn upload_bytes(body: Body, headers: &axum::http::HeaderMap) -> Result<axum::body::Bytes, ()> {
+    use axum::body::HttpBody;
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let boundary = extract_boundary(ct).map(|s| format!("--{s}").into_bytes()).unwrap_or_default();
+    let mut body = std::pin::pin!(body);
+    let mut bytes = Vec::new();
+    let mut overflow = false;
+    let mut scanned = 0;
+    let mut part_start = 0;
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let Ok(chunk) = frame.map_err(|_| ())?.into_data() else { continue };
+        bytes.extend_from_slice(&chunk);
+        if !overflow && bytes.len() <= MAX_UPLOAD_BODY {
+            continue;
+        }
+        overflow = true;
+        if boundary.is_empty() || boundary.len() > 256 {
+            bytes.clear();
+            continue;
+        }
+        while let Some(offset) = find_bytes(&bytes[scanned..], &boundary) {
+            let mut end = scanned + offset;
+            if end > part_start + 65536 + 2 {
+                bytes.drain(part_start + 65536..end - 2);
+                end = part_start + 65536 + 2;
+            }
+            scanned = end + boundary.len();
+            part_start = scanned;
+        }
+        // Keep a boundary split across two frames and the CRLF preceding it.
+        let tail = boundary.len() + 2;
+        if bytes.len() > part_start + 65536 + tail {
+            bytes.drain(part_start + 65536..bytes.len() - tail);
+        }
+        scanned = part_start.max(bytes.len().saturating_sub(tail));
+        if bytes.len() > MAX_UPLOAD_BODY {
+            return Err(());
+        }
+    }
+    if !overflow {
+        return Ok(bytes.into());
+    }
+    if parse_multipart(ct, &bytes).is_some_and(|form| form.field("Policy").is_some() && form.field("Signature").is_some()) {
+        return Err(());
+    }
+    Ok(axum::body::Bytes::new())
+}
+
 /// `FilesController#api_create` (`POST /files_api`): receives the multipart file
 /// upload for local storage, writes it to [`LocalStore`], updates the `Attachment`
 /// row, and redirects `302 Found` to `/api/v1/files/:id/create_success`.
@@ -958,9 +1010,9 @@ pub async fn receive_upload(app: AppState, req: axum::extract::Request) -> Respo
     let multipart = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
     let bytes = if multipart {
-        match axum::body::to_bytes(body, MAX_UPLOAD_BODY).await {
+        match upload_bytes(body, &parts.headers).await {
             Ok(bytes) => bytes,
-            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response_empty(),
+            Err(()) => return StatusCode::PAYLOAD_TOO_LARGE.into_response_empty(),
         }
     } else {
         use axum::body::HttpBody;

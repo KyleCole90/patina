@@ -1,5 +1,4 @@
-//! The axum app. Routes in `routes::table` are served here; every other
-//! request goes to Rails through `proxy`, unchanged.
+//! The axum app, including static files and routing errors.
 
 pub use canvas_web_core::*;
 

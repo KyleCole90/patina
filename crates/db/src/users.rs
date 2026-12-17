@@ -28,12 +28,20 @@ pub async fn find(pool: &PgPool, id: i64) -> Result<Option<User>, sqlx::Error> {
 /// `AuthenticationMethods::InstAccessToken.find_user_by_uuid_prefer_local`:
 /// `User.active.where(uuid:).order(:id).first`.
 pub async fn find_active_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<User>, sqlx::Error> {
+    find_active_by_uuid_on_shard(pool, uuid, 0).await
+}
+
+/// Shard projections expose foreign rows with global IDs. An unavailable
+/// shard must never authenticate a local row with the same UUID.
+pub async fn find_active_by_uuid_on_shard(pool: &PgPool, uuid: &str, shard: i64) -> Result<Option<User>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, workflow_state, last_logged_out FROM public.users
-         WHERE workflow_state <> 'deleted' AND uuid = $1
+        "SELECT id, name, workflow_state, last_logged_out FROM users
+         WHERE workflow_state <> 'deleted' AND uuid = $1 AND id / $2 = $3
          ORDER BY id ASC LIMIT 1",
     )
     .bind(uuid)
+    .bind(canvas_core::id::IDS_PER_SHARD)
+    .bind(shard)
     .fetch_optional(pool)
     .await
 }

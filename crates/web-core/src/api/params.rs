@@ -162,6 +162,23 @@ pub struct Params {
 }
 
 impl Params {
+    /// AuthenticationMethods#filter_includes changes controller params
+    /// only. Pagination still uses the original query string.
+    pub(crate) fn filter_includes(&mut self, login: Option<&crate::auth::Login>) {
+        let Some(crate::Source::Token(token)) = login.map(|l| &l.source) else { return };
+        if !token.filter_includes {
+            return;
+        }
+        for key in ["include", "includes"] {
+            if let Some(Param::List(items)) = self.tree.get_mut(key) {
+                items.retain(|v| matches!(v, Param::Str(s) if s == "uuid"));
+                items.truncate(1);
+            } else {
+                self.tree.shift_remove(key);
+            }
+        }
+    }
+
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &Param)> {
         self.tree.iter()
     }

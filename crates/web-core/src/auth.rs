@@ -140,12 +140,12 @@ pub async fn load_user(
             None => match services_jwt_login(app, pool, clock, root, &tok, req.rcs_host).await? {
                 Some(l) => Some(l),
                 None if !req.api && !file_api_tokens_enabled(app, root.id).await? => {
-                    session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym, req.allow_voided).await?
+                    session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym).await?
                 }
                 None => Some(token_login(app, pool, clock, root, &tok, req).await?),
             },
         },
-        None => session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym, req.allow_voided).await?,
+        None => session_login(pool, app.test_mode, clock, root, session, req.test_pseudonym).await?,
     };
     finish_session_login(app, clock, root, session, req, login).await
 }
@@ -199,7 +199,7 @@ async fn services_jwt_login(
     };
     // `ServicesJwt.decrypt(wrapper_token[:user_token])`
     let Some(serde_json::Value::String(user_token)) = wrapper.get("user_token") else {
-        return Err(CtxError::Unsupported("services JWT user_token that isn't a string"));
+        return Ok(None);
     };
     let claims = match sj::decrypt_service(pool, app.test_mode, user_token.as_bytes(), &secrets, now, false)
         .await.map_err(|f| CtxError::Unsupported(f.0))? {
@@ -210,34 +210,39 @@ async fn services_jwt_login(
             return Err(CtxError::Unsupported(crate::api::Fallback::raised(class, message).0));
         }
     };
-    let user = find_global_user(pool, claims.get("sub")).await?;
+    let id = jwt_user_id(claims.get("sub"))?;
+    let real_id = match claims.get("masq_sub") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => None,
+        masq => Some(jwt_user_id(masq)?),
+    };
+    // Only verified claims can change the set of visible shards. Keep
+    // foreign ids global so a missing shard cannot select a local user.
+    let shards = [id.shard(), real_id.map_or(0, |i| i.shard())];
+    let scope = app.db.including(&shards).await?;
+    let pool = scope.as_ref().map_or(pool, |db| db.default_pool());
+    let default = canvas_db::default_shard_id(pool).await?;
+    let user = find_global_user(pool, id, default).await?;
     let Some(pseudonym) = pseudonyms::sis_for(pool, user.id, root.id).await? else {
         return Err(unauthorized("Invalid access token."));
     };
-    let real = match claims.get("masq_sub") {
-        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => None,
-        masq => {
-            let user = find_global_user(pool, masq).await?;
-            Some(Real { pseudonym: pseudonyms::sis_for(pool, user.id, root.id).await?, user })
-        }
+    let real = if let Some(id) = real_id {
+        let user = find_global_user(pool, id, default).await?;
+        Some(Real { pseudonym: pseudonyms::sis_for(pool, user.id, root.id).await?, user })
+    } else {
+        None
     };
     Ok(Some(Login { user, pseudonym: Some(pseudonym), source: Source::ServicesJwt, real }))
 }
 
-/// `User.find(global_id)` for a services JWT claim. A miss raises
-/// `RecordNotFound`, which `load_pseudonym_from_jwt` doesn't rescue.
-async fn find_global_user(pool: &PgPool, id: Option<&serde_json::Value>) -> Result<User, CtxError> {
-    let Some(id) = id.and_then(serde_json::Value::as_i64).filter(|&i| i > 0) else {
-        return Err(CtxError::Unsupported("services JWT user id that isn't an integer"));
-    };
-    let id = canvas_core::id::GlobalId(id);
-    let shard = canvas_db::default_shard_id(pool).await?;
-    if id.shard() != 0 && id.shard() != shard {
-        return Err(CtxError::Unsupported("services JWT user on another shard"));
-    }
-    users::find(pool, id.local())
-        .await?
-        .ok_or(CtxError::Unsupported("services JWT user not found"))
+fn jwt_user_id(value: Option<&serde_json::Value>) -> Result<canvas_core::id::GlobalId, CtxError> {
+    let id = value.and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+    id.filter(|id| *id > 0).map(canvas_core::id::GlobalId)
+        .ok_or(CtxError::Unsupported(crate::api::Fallback::NOT_FOUND.0))
+}
+
+async fn find_global_user(pool: &PgPool, id: canvas_core::id::GlobalId, default: i64) -> Result<User, CtxError> {
+    let id = if id.shard() == default { id.local() } else { id.0 };
+    users::find(pool, id).await?.ok_or(CtxError::Unsupported(crate::api::Fallback::NOT_FOUND.0))
 }
 
 async fn token_login(
@@ -333,81 +338,39 @@ fn validate_scopes(token: &AccessToken, req: &Request<'_>, user_id: i64) -> Resu
     if matches!(req.path, "/api/graphql" | "/api/graphql.json") {
         return Err(CtxError::ScopeRefused { user_id });
     }
-    if ["include", "includes", "include[]", "includes[]"].iter().any(|k| req.param(k).is_some())
-        || req.query.contains("include")
-    {
-        return Err(CtxError::Unsupported("scoped access tokens with includes"));
-    }
-    let method = if req.method.eq_ignore_ascii_case("HEAD") { "GET".to_string() } else { req.method.to_ascii_uppercase() };
-    let scopes = parse_scopes(token.scopes.as_deref()).ok_or(CtxError::Unsupported("scoped access token scopes yaml"))?;
-    let prefix = format!("url:{method}|");
-    let mut unmodeled = false;
-    for scope in scopes.iter().filter_map(|s| s.strip_prefix(prefix.as_str())) {
-        let path = scope.rsplit('|').next().unwrap_or_default();
-        match scope_matches(path, req.path) {
-            Some(true) => return Ok(()),
-            Some(false) => {}
-            None => unmodeled = true,
-        }
-    }
     if req.path == "/login/oauth2/token" {
         return Ok(());
     }
-    if unmodeled {
-        return Err(CtxError::Unsupported("scoped access token route pattern"));
+    let method = if req.method.eq_ignore_ascii_case("HEAD") { "GET".to_string() } else { req.method.to_ascii_uppercase() };
+    let prefix = format!("url:{method}|");
+    if let Some(raw) = &token.scopes {
+        use canvas_core::yaml::Value;
+        let scopes = crate::api::raised::yaml(raw).map_err(|e| CtxError::Unsupported(e.0))?;
+        if let Value::Array(items) = scopes {
+            for item in items {
+                if let Value::Str(scope) = item
+                    && let Some(pattern) = scope.strip_prefix(&prefix)
+                    && scope_matches(pattern.rsplit('|').next().unwrap_or_default(), req.path)
+                {
+                    return Ok(());
+                }
+            }
+        }
     }
     Err(CtxError::ScopeRefused { user_id })
 }
 
-/// A YAML array of plain strings, as `serialize :scopes, type: Array` writes it.
-fn parse_scopes(yaml: Option<&str>) -> Option<Vec<String>> {
-    let Some(yaml) = yaml else {
-        return Some(vec![]);
-    };
-    let mut lines = yaml.lines();
-    match lines.next()?.trim_end() {
-        "--- []" => return Some(vec![]),
-        "---" => {}
-        _ => return None,
-    }
-    lines
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            let v = l.strip_prefix("- ")?;
-            (!v.starts_with(['"', '\'', '&', '*', '!', '|', '>', '[', '{']) && !v.contains(" #")).then(|| v.to_string())
-        })
-        .collect()
-}
-
-/// `AccessToken#url_scopes_for_method`'s regexp for a route path with only
-/// literal and `:param` segments: `^path(?:\.[^/]+|)$`. `None` for optional
-/// groups, globs and file downloads, which the port doesn't model.
-fn scope_matches(pattern: &str, path: &str) -> Option<bool> {
-    if pattern.contains(['(', ')', '*', '.', '?', '+', '[', ']', '\\', '^', '$']) || pattern.contains("/download") {
-        return None;
-    }
-    let pat: Vec<&str> = pattern.split('/').collect();
-    let got: Vec<&str> = path.split('/').collect();
-    if pat.len() != got.len() {
-        return Some(false);
-    }
-    for (i, (p, g)) in pat.iter().zip(&got).enumerate() {
-        let last = i + 1 == pat.len();
-        if let Some(rest) = p.strip_prefix(':') {
-            if rest.contains(':') || g.is_empty() {
-                return if rest.contains(':') { None } else { Some(false) };
-            }
-        } else if p.contains(':') {
-            return None;
-        } else if p != g {
-            // the format suffix: `.json` and the like after the last segment
-            let with_format = last && g.strip_prefix(p).and_then(|r| r.strip_prefix('.')).is_some_and(|ext| !ext.is_empty());
-            if !with_format {
-                return Some(false);
-            }
-        }
-    }
-    Some(true)
+/// AccessToken#url_scopes_for_method, including optional groups, glob
+/// parameters, preview aliases and the optional format suffix.
+fn scope_matches(pattern: &str, path: &str) -> bool {
+    static PARAM: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[:*][^/)]+").unwrap());
+    let pattern = PARAM.replace_all(pattern, |m: &regex::Captures<'_>| {
+        if m[0].starts_with(':') { "[^/]+" } else { ".+" }
+    });
+    let pattern = pattern.replace('(', "(?:").replace(')', ")?")
+        .replace("/download", r"/(?:download|preview)(?:\.:type)?");
+    regex::Regex::new(&format!(r"^{pattern}(?:\.[^/]+)?$")).is_ok_and(|re| re.is_match(path))
 }
 
 /// `DeveloperKey#authorized_for_account?` for the domain root account. Rails
@@ -432,7 +395,6 @@ async fn session_login(
     root: &Account,
     session: Option<&Session>,
     test_pseudonym: Option<i64>,
-    allow_voided: bool,
 ) -> Result<Option<Login>, CtxError> {
     let pseudonym = match (test_pseudonym, session.and_then(|s| s.credentials.as_ref())) {
         // the test header stands in for a logged-in session record, as the
@@ -462,30 +424,26 @@ async fn session_login(
         return Ok(None);
     };
     if let Some(session) = session {
-        // a CAS or OIDC single logout voids the session (`invalidate_session`,
-        // not ported); the reads are `failsafe: nil`
-        match &session.slo_keys {
-            None => return Err(CtxError::Unsupported("CAS and OIDC session expiry")),
-            Some(keys) if !keys.is_empty() => {
-                let mut redis = crate::routes::auth::redis_client::RedisClient::connect(test_mode).ok();
-                if keys.iter().any(|k| redis.as_mut().is_some_and(|r| r.get(k).ok().flatten().is_some())) {
-                    return Err(CtxError::Unsupported("CAS and OIDC single logout"));
-                }
+        // CAS and OIDC single logout use the same invalidation as
+        // last_logged_out. Redis failures are a miss (failsafe: nil).
+        let expired = session.slo_keys.as_deref().is_some_and(|keys| {
+            if keys.is_empty() {
+                return false;
             }
-            Some(_) => {}
-        }
+            let mut redis = crate::routes::auth::redis_client::RedisClient::connect(test_mode).ok();
+            keys.iter().any(|k| redis.as_mut().is_some_and(|r| r.get(k).ok().flatten().is_some()))
+        });
         // a session refreshed before the user's last explicit logout is void
         // (`invalidate_session`): the cookie's whole seconds against the
         // logout's microseconds; a logout time in the future is ignored
-        if let Some(out) = user.last_logged_out
-            && out <= clock.now_naive()
-            && let Some(refreshed) = chrono::DateTime::from_timestamp(session.refreshed_at, 0).map(|r| r.naive_utc())
-            && refreshed < out
+        if expired || pseudonym.suspended() || user.last_logged_out.is_some_and(|out| {
+            out <= clock.now_naive() && chrono::DateTime::from_timestamp(session.refreshed_at, 0)
+                .is_some_and(|refreshed| refreshed.naive_utc() < out)
+        })
         {
             // Authlogic set `last_request_at` while finding the session,
-            // before Canvas voids it; only a handler that answers the void
-            // itself may write
-            if allow_voided && test_pseudonym.is_none() {
+            // before Canvas voids it.
+            if test_pseudonym.is_none() {
                 pseudonyms::touch_last_request_at(pool, pseudonym.id, clock.now_naive()).await?;
             }
             return Err(CtxError::VoidedSession);
@@ -824,18 +782,14 @@ mod tests {
 
     #[test]
     fn scope_patterns_match_like_url_scopes_for_method() {
-        assert_eq!(scope_matches("/api/v1/courses/:course_id/quizzes", "/api/v1/courses/5/quizzes"), Some(true));
-        assert_eq!(scope_matches("/api/v1/courses/:course_id/quizzes", "/api/v1/courses/5/quizzes.json"), Some(true));
-        assert_eq!(scope_matches("/api/v1/courses/:course_id/quizzes", "/api/v1/courses/5/quizzes/1"), Some(false));
-        assert_eq!(scope_matches("/api/v1/courses/:id", "/api/v1/courses/"), Some(false));
-        assert_eq!(scope_matches("/api/v1/files/:id/download", "/api/v1/files/1/download"), None);
-        assert_eq!(scope_matches("/api/v1/courses(/:id)", "/api/v1/courses"), None);
-        assert_eq!(
-            parse_scopes(Some("---\n- url:GET|/api/v1/courses\n- url:POST|/api/v1/courses/:course_id/quizzes\n")),
-            Some(vec!["url:GET|/api/v1/courses".to_string(), "url:POST|/api/v1/courses/:course_id/quizzes".to_string()])
-        );
-        assert_eq!(parse_scopes(Some("--- []\n")), Some(vec![]));
-        assert_eq!(parse_scopes(Some("---\n- \"x\"\n")), None);
+        let quizzes = "/api/v1/courses/:course_id/quizzes";
+        assert!(scope_matches(quizzes, "/api/v1/courses/5/quizzes"));
+        assert!(scope_matches(quizzes, "/api/v1/courses/5/quizzes.json"));
+        assert!(!scope_matches(quizzes, "/api/v1/courses/5/quizzes/1"));
+        assert!(!scope_matches("/api/v1/courses/:id", "/api/v1/courses/"));
+        assert!(scope_matches("/api/v1/files/:id/download", "/api/v1/files/1/preview"));
+        assert!(scope_matches("/api/v1/courses(/:id)", "/api/v1/courses"));
+        assert!(scope_matches("/files/*path", "/files/a/b"));
     }
 }
 

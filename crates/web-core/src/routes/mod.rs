@@ -1,5 +1,4 @@
-//! The Rust-handled routes. A path listed here with a method it doesn't
-//! handle still goes to Rails, so a route only takes what it ports.
+//! Dispatch unsupported methods through the same router as unknown paths.
 
 pub mod accessibility;
 pub mod accounts;
@@ -49,7 +48,7 @@ use axum::routing::MethodRouter;
 use crate::{AppState, proxy};
 
 pub fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
-    route.fallback(proxy::forward)
+    route.fallback(proxy::unmatched)
 }
 
 /// The route table. canvas-web's `app()` sets it: `api::reroute` needs it,

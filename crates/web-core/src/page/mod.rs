@@ -351,6 +351,7 @@ where
             if let Some(params) = form {
                 r.params = params;
             }
+            r.params.filter_includes(r.ctx.login.as_ref());
             if let Some(slot) = &r.ctx.page_view {
                 slot.note_interaction(r.params.get("page_view_token"), r.params.get("interaction_seconds"));
             }
@@ -429,8 +430,12 @@ pub async fn finish(
         },
         Err(exit) => match Box::pin(proxy::rescue_controller(&app, parts, body, exit.0)).await {
             Ok(response) => response,
-            // Auth still reports unsupported contexts, including cross-shard JWTs.
-            Err((parts, body)) => proxy::forward_parts(&app, parts, body, exit.0).await,
+            Err((parts, _)) => {
+                // A failed rescue must never re-enter context construction
+                // or replay a controller action.
+                tracing::error!(reason = exit.0, path = parts.uri.path(), "unhandled controller exit");
+                crate::api::failsafe()
+            }
         },
     }
 }

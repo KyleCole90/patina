@@ -584,10 +584,10 @@ pub async fn load_login(
             (token.masquerading_user_uuid.as_deref(), token.masquerading_user_shard_id)
     {
         let default_shard = canvas_db::default_shard_id(pool).await?;
-        if masq_shard != 0 && masq_shard != default_shard {
-            return Err(CtxError::Unsupported("inst_access cross-shard masquerade"));
-        }
-        let Some(real_user) = users::find_active_by_uuid(pool, masq_uuid).await? else {
+        let scope = app.db.including(&[masq_shard]).await?;
+        let pool = scope.as_ref().map_or(pool, |db| db.default_pool());
+        let shard = if masq_shard == default_shard { 0 } else { masq_shard };
+        let Some(real_user) = users::find_active_by_uuid_on_shard(pool, masq_uuid, shard).await? else {
             return Err(unauthorized());
         };
         let real_pseudonym = pseudonyms::sis_for(pool, real_user.id, root.id).await?;

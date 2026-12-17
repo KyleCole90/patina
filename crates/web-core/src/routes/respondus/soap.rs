@@ -183,7 +183,10 @@ pub fn parse(body: &[u8]) -> Result<Call, Fault> {
                 name.starts_with(|c: char| c.is_alphabetic() || c == '_')
                     && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'))
             });
-            let message = if unfinished_tag {
+            let message = if !xml.contains('<') && !xml.trim().is_empty() {
+                format!("Malformed XML: Content at the start of the document (got '{xml}')\nLine: {}\nPosition: {}\nLast 80 unconsumed characters:\n",
+                    xml.lines().count(), xml.len())
+            } else if unfinished_tag {
                 format!("Invalid attribute name: <>\nLine: {}\nPosition: {}\nLast 80 unconsumed characters:\n",
                     xml.lines().count(), xml.len())
             } else if matches!(e, roxmltree::Error::UnclosedRootNode) {

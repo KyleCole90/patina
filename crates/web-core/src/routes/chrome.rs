@@ -332,7 +332,9 @@ pub async fn no_route(app: AppState, req: Request, action_missing: bool, legacy_
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    if xhr || req.headers().get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"text/plain")) {
+    if xhr || req.uri().path().ends_with(".txt")
+        || req.headers().get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"text/plain"))
+    {
         let mut res = routing_error_json();
         if xhr {
             res.headers_mut().remove(header::CACHE_CONTROL);
