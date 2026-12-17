@@ -15,7 +15,8 @@ use sqlx::{PgConnection, query_as, query_scalar};
 use std::time::Duration;
 
 fn test_mode() -> bool {
-    std::env::var("RAILS_ENV").as_deref() == Ok("test")
+    std::env::var("CANVAS_TEST_SERVER_MODE").as_deref() == Ok("1")
+        || std::env::var("RAILS_ENV").as_deref() == Ok("test")
 }
 
 fn stub_row(
