@@ -531,21 +531,6 @@ async fn migration_error(
 
 pub(crate) const QTI: &str = "Canvas::Migration::Worker::QtiWorker#perform";
 
-// The plugin defaults to disabled unless Qti.migration_executable finds
-// the external converter. Leave installations with a converter to its worker.
-pub(crate) fn converter_absent() -> bool {
-    let root =
-        std::path::PathBuf::from(std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into()));
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    [
-        root.join("vendor/QTIMigrationTool"),
-        root.join("vendor/qti_migration_tool"),
-    ]
-    .into_iter()
-    .chain(std::env::split_paths(&path))
-    .all(|dir| matches!(dir.join("migrate.py").try_exists(), Ok(false)))
-}
-
 pub(super) async fn disabled_qti(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let Some(R::Int(id)) = call.field("migration_id") else {
         return Err(JobError::new("Expected migration_id"));

@@ -3648,3 +3648,18 @@ pub fn build_exported_data_zip(result: &ConvertResult) -> Result<Vec<u8>, String
     zw.finish().map_err(|e| e.to_string())?;
     Ok(buf.into_inner())
 }
+
+/// `!Qti.qti_enabled?`: the qti_converter plugin defaults to disabled unless
+/// `Qti.migration_executable` finds the external converter.
+pub fn qti_converter_absent() -> bool {
+    let root =
+        std::path::PathBuf::from(std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into()));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    [
+        root.join("vendor/QTIMigrationTool"),
+        root.join("vendor/qti_migration_tool"),
+    ]
+    .into_iter()
+    .chain(std::env::split_paths(&path))
+    .all(|dir| matches!(dir.join("migrate.py").try_exists(), Ok(false)))
+}

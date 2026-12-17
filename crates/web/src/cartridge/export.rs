@@ -147,6 +147,8 @@ fn parse_asset_string_id(tag: &str, expected_prefix: &str) -> Option<i64> {
 
 struct ExportSelection {
     is_selective: bool,
+    /// `selected_content.empty?`
+    content_empty: bool,
     selected: HashMap<String, HashSet<String>>,
     all_flags: HashSet<String>,
 }
@@ -196,13 +198,14 @@ impl ExportSelection {
         };
         Self {
             is_selective,
+            content_empty: sc_entries.is_empty(),
             selected,
             all_flags,
         }
     }
 
     fn export_symbol(&self, sym: &str) -> bool {
-        !self.is_selective || self.all_flags.contains(sym) || self.all_flags.contains("everything")
+        self.content_empty || self.all_flags.contains(sym) || self.all_flags.contains("everything")
     }
 
     fn export_object(&self, table: &str, mig_key: &str, is_announcement: bool) -> bool {
@@ -284,6 +287,17 @@ pub async fn run_content_export(
     version: Version,
     deletions: Option<&Value>,
 ) -> Result<ExportResult, JobError> {
+    run_content_export_with_master(env, export_id, job_id, version, deletions, None).await
+}
+
+pub async fn run_content_export_with_master(
+    env: &Env<'_>,
+    export_id: i64,
+    job_id: Option<i64>,
+    version: Version,
+    deletions: Option<&Value>,
+    master: Option<&mut super::blueprint::MasterExportContext>,
+) -> Result<ExportResult, JobError> {
     let mut ce = load_content_export(env.pool, export_id)
         .await?
         .ok_or_else(|| JobError::not_found("ContentExport"))?;
@@ -321,7 +335,7 @@ pub async fn run_content_export(
         "zip" => export_zip(env, &mut ce, &store).await,
         "user_data" => export_user_data(env, &ce, &store).await,
         "quizzes2" => export_quizzes2(env, &ce, &store).await,
-        _ => export_course(env, &ce, &store, version, deletions).await,
+        _ => export_course(env, &ce, &store, version, deletions, master).await,
     };
 
     let is_course_export = !matches!(ce.export_type.as_str(), "zip" | "user_data" | "quizzes2");
@@ -1080,7 +1094,7 @@ async fn export_quizzes2(
     }
     let mut ce_qti = ce.clone();
     ce_qti.export_type = "qti".into();
-    export_course(env, &ce_qti, store, Version::V11, None).await
+    export_course(env, &ce_qti, store, Version::V11, None, None).await
 }
 
 fn ims_dt(dt: Option<NaiveDateTime>) -> String {
@@ -1128,6 +1142,7 @@ async fn export_course(
     store: &fs::LocalStore,
     version: Version,
     deletions: Option<&Value>,
+    mut master: Option<&mut super::blueprint::MasterExportContext>,
 ) -> Result<ExportResult, JobError> {
     if ce.context_type != "Course" {
         return Err(JobError::new("CCExporter supports only Courses"));
@@ -1144,7 +1159,17 @@ async fn export_course(
     let qti_only = ce.export_type == "qti";
     let global = ce.global_identifiers;
     let shard_id = canvas_db::default_shard_id(env.pool).await?;
-    let mk_key = |asset: &str, prefix: &str| key_on_shard(asset, prefix, global, shard_id);
+    let master_key_cfg: Option<(i64, String, i64)> = master
+        .as_deref()
+        .map(|m| (m.shard_id, m.shard_label.clone(), m.master_template_id));
+    let mk_key = |asset: &str, prefix: &str| match &master_key_cfg {
+        // MasterTemplate#migration_id_for: md5 of the global asset string.
+        Some((m_shard, label, tpl_id)) => format!(
+            "mastercourse_{label}_{tpl_id}_{}",
+            &key_on_shard(asset, prefix, true, *m_shard)[1..]
+        ),
+        None => key_on_shard(asset, prefix, global, shard_id),
+    };
 
     let course_row = sqlx::query(
         "SELECT id, name, course_code, root_account_id, account_id, syllabus_body, start_at, conclude_at,
@@ -1214,10 +1239,15 @@ async fn export_course(
     }
 
     let mut selection = ExportSelection::from_export(ce);
+    if master.is_some() {
+        // ContentExport#export_object? for blueprint syncs: the
+        // MasterMigration cutoff (MasterExportContext::should_export) decides.
+        selection.is_selective = false;
+    }
 
     // Load active resources
-    let groups: Vec<(i64, String, Option<i32>, Option<f64>, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, position, group_weight, rules FROM assignment_groups
+    let groups: Vec<(i64, String, Option<i32>, Option<f64>, Option<String>, Option<NaiveDateTime>, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT id, name, position, group_weight, rules, created_at, updated_at FROM assignment_groups
          WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
     )
     .bind(course_id)
@@ -1234,8 +1264,9 @@ async fn export_course(
                 peer_reviews, automatic_peer_reviews, anonymous_peer_reviews, peer_review_count, peer_reviews_due_at,
                 freeze_on_copy, grade_group_students_individually, omit_from_final_grade, hide_in_gradebook,
                 intra_group_peer_reviews, only_visible_to_overrides, post_to_sis, moderated_grading,
-                anonymous_grading, time_zone_edited, grading_standard_id
+                anonymous_grading, time_zone_edited, grading_standard_id, created_at, updated_at
          FROM assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
+           AND COALESCE(type, 'Assignment') = 'Assignment'
          ORDER BY position NULLS LAST, id",
     )
     .bind(course_id)
@@ -1251,7 +1282,8 @@ async fn export_course(
     }
 
     let pages = sqlx::query(
-        "SELECT id, title, url, body, workflow_state, editing_roles, todo_date, publish_at, unlock_at, lock_at, assignment_id
+        "SELECT id, title, url, body, workflow_state, editing_roles, todo_date, publish_at, unlock_at, lock_at,
+                assignment_id, created_at, updated_at
          FROM wiki_pages WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -1268,8 +1300,10 @@ async fn export_course(
     let topics = sqlx::query(
         "SELECT id, title, message, type, discussion_type, workflow_state, position, delayed_post_at, lock_at,
                 pinned, require_initial_post, allow_rating, only_graders_can_rate, sort_by_rating, sort_order,
-                sort_order_locked, expanded, expanded_locked, todo_date, locked, assignment_id, external_feed_id, attachment_id
-         FROM discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+                sort_order_locked, expanded, expanded_locked, todo_date, locked, assignment_id, external_feed_id,
+                attachment_id, reply_to_entry_required_count, created_at, updated_at
+         FROM discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
+         ORDER BY position DESC, created_at DESC, id DESC",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -1290,7 +1324,7 @@ async fn export_course(
         "SELECT id, title, description, quiz_type, points_possible, time_limit, allowed_attempts,
                 shuffle_answers, show_correct_answers, scoring_policy, hide_results, access_code, ip_filter,
                 workflow_state, due_at, lock_at, unlock_at, assignment_group_id, assignment_id,
-                one_question_at_a_time, cant_go_back
+                one_question_at_a_time, cant_go_back, created_at, updated_at
          FROM quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -1312,9 +1346,23 @@ async fn export_course(
             page_by_asgn.insert(aid, p.get("id"));
         }
     }
+    if master.is_some() {
+        // MasterTemplate#migration_id_for keys an assignment by its submittable
+        // (topic, quiz or page), so both share one migration_id.
+        for (aid, mig) in link_ctx.assignment_mig_ids.iter_mut() {
+            if let Some(&(tid, _)) = topic_by_asgn.get(aid) {
+                *mig = link_ctx.topic_mig_ids[&tid].clone();
+            } else if let Some(qid) = quiz_by_asgn.get(aid) {
+                *mig = link_ctx.quiz_mig_ids[qid].clone();
+            } else if let Some(&pid) = page_by_asgn.get(aid) {
+                *mig = mk_key(&format!("wiki_page_{pid}"), "");
+            }
+        }
+    }
 
-    let modules: Vec<(i64, String, String, Option<i32>, Option<NaiveDateTime>, Option<bool>, Option<i32>)> = sqlx::query_as(
-        "SELECT id, name, workflow_state, position, unlock_at, require_sequential_progress, requirement_count
+    let modules: Vec<(i64, String, String, Option<i32>, Option<NaiveDateTime>, Option<bool>, Option<i32>, Option<NaiveDateTime>, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT id, name, workflow_state, position, unlock_at, require_sequential_progress, requirement_count,
+                created_at, updated_at
          FROM context_modules WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
     )
     .bind(course_id)
@@ -1340,9 +1388,12 @@ async fn export_course(
         Option<String>,
         Option<bool>,
         Option<bool>,
+        Option<NaiveDateTime>,
+        Option<NaiveDateTime>,
     )> = sqlx::query_as(
         "SELECT id, title, description, start_at, end_at, location_name, location_address, all_day,
-                all_day_date, rrule, series_uuid::text, series_head, blackout_date
+                all_day_date, rrule, series_uuid::text, series_head, blackout_date,
+                created_at, updated_at
          FROM calendar_events WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -1373,7 +1424,8 @@ async fn export_course(
                 r.context_type AS r_ctx_type, r.context_id AS r_ctx_id, r.title, r.description,
                 r.data, r.points_possible, r.read_only, r.reusable, r.public,
                 r.hide_score_total AS r_hide_score_total,
-                r.free_form_criterion_comments, r.rating_order
+                r.free_form_criterion_comments, r.rating_order,
+                r.created_at AS r_created_at, r.updated_at AS r_updated_at
          FROM rubric_associations ra
          JOIN rubrics r ON r.id = ra.rubric_id
          WHERE ra.context_type='Course' AND ra.context_id=$1
@@ -1417,11 +1469,25 @@ async fn export_course(
         Option<String>,
         String,
         Option<i64>,
+        Option<NaiveDateTime>,
+        Option<NaiveDateTime>,
     )> = sqlx::query_as(
         "SELECT id, name, description, url, domain, workflow_state,
                 consumer_key, shared_secret, settings, COALESCE(not_selectable, false),
-                tool_id, COALESCE(lti_version, '1.1'), developer_key_id
+                tool_id, COALESCE(lti_version, '1.1'), developer_key_id,
+                created_at, updated_at
          FROM context_external_tools WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(env.pool)
+    .await?;
+
+    let paces: Vec<(i64, String, Option<chrono::NaiveDate>, Option<NaiveDateTime>, bool, bool, Vec<String>, Option<i32>, Option<NaiveDateTime>, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT id, workflow_state, end_date, published_at, exclude_weekends, hard_end_dates,
+                selected_days_to_skip, time_to_complete_calendar_days, created_at, updated_at
+         FROM course_paces
+         WHERE course_id=$1 AND course_section_id IS NULL AND user_id IS NULL AND workflow_state<>'deleted'
+         ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -1578,6 +1644,11 @@ async fn export_course(
                 xml_tag(&mut cs_xml, 2, "grading_standard_enabled", "true");
                 selection.add_item("grading_standards", gs_mig);
             }
+            let cs_settings_raw: Option<String> = course_row.get("settings");
+            let cs_entries = settings::yaml_hash_entries(cs_settings_raw.as_deref());
+            if let Some(R::Bool(true)) = settings::hash_get(&cs_entries, "enable_course_paces") {
+                xml_tag(&mut cs_xml, 2, "enable_course_paces", "true");
+            }
             let default_pp: Option<bool> = sqlx::query_scalar(
                 "SELECT post_manually FROM post_policies WHERE course_id=$1 AND assignment_id IS NULL LIMIT 1",
             )
@@ -1600,7 +1671,23 @@ async fn export_course(
             let mut mm_xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<modules xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n"
             );
-            for (mid, mname, mws, mpos, unlock_at, seq_prog, req_cnt) in &modules {
+            for (mid, mname, mws, mpos, unlock_at, seq_prog, req_cnt, m_created, m_updated) in &modules {
+                if let Some(m) = master.as_deref_mut() {
+                    if !m.should_export(*m_updated, false) {
+                        continue;
+                    }
+                    let _ = m
+                        .record_exported(
+                            env.pool,
+                            "ContextModule",
+                            "ContextModule",
+                            *mid,
+                            "context_module",
+                            *m_created,
+                            env.now(),
+                        )
+                        .await?;
+                }
                 let m_mig = &link_ctx.module_mig_ids[mid];
                 let tags: Vec<(i64, Option<i64>, String, Option<String>, Option<String>, String, Option<i32>, Option<bool>, Option<i32>)> = sqlx::query_as(
                     "SELECT id, content_id, content_type, title, url, workflow_state, position, new_tab, indent
@@ -1654,7 +1741,11 @@ async fn export_course(
                         let ref_id = match (ctype.as_str(), cid) {
                             ("ExternalUrl", _) => mk_key(&format!("content_tag_{tid}"), "weblink"),
                             ("WikiPage", Some(id)) => mk_key(&format!("wiki_page_{id}"), ""),
-                            ("Assignment", Some(id)) => mk_key(&format!("assignment_{id}"), ""),
+                            ("Assignment", Some(id)) => link_ctx
+                                .assignment_mig_ids
+                                .get(&id)
+                                .cloned()
+                                .unwrap_or_else(|| mk_key(&format!("assignment_{id}"), "")),
                             ("DiscussionTopic", Some(id)) => mk_key(&format!("discussion_topic_{id}"), ""),
                             ("Attachment", Some(id)) => mk_key(&format!("attachment_{id}"), ""),
                             ("Quizzes::Quiz", Some(id)) => mk_key(&format!("quizzes:quiz_{id}"), ""),
@@ -1698,6 +1789,77 @@ async fn export_course(
             settings_files.push("module_meta.xml".into());
         }
 
+        // 4b. course_paces.xml
+        if !paces.is_empty() {
+            let mut cp_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<course_paces xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n"
+            );
+            let mut any_pace = false;
+            for (cpid, cp_ws, end_date, published_at, excl_wknd, hard_end, skip_days, ttc_days, cp_created, cp_updated) in &paces {
+                if let Some(m) = master.as_deref_mut() {
+                    if !m.should_export(*cp_updated, false) {
+                        continue;
+                    }
+                    let _ = m
+                        .record_exported(
+                            env.pool,
+                            "CoursePace",
+                            "CoursePace",
+                            *cpid,
+                            "course_pace",
+                            *cp_created,
+                            env.now(),
+                        )
+                        .await?;
+                }
+                let cp_mig = mk_key(&format!("course_pace_{cpid}"), "");
+                if !selection.export_object("course_paces", &cp_mig, false) {
+                    continue;
+                }
+                any_pace = true;
+                let _ = writeln!(cp_xml, "  <course_pace identifier=\"{}\">", html_escape(&cp_mig));
+                xml_tag(&mut cp_xml, 4, "workflow_state", cp_ws);
+                if let Some(ed) = end_date {
+                    xml_tag(&mut cp_xml, 4, "end_date", &ed.format("%Y-%m-%d").to_string());
+                }
+                if let Some(pa) = published_at {
+                    xml_tag(&mut cp_xml, 4, "published_at", &ims_dt(Some(*pa)));
+                }
+                xml_tag(&mut cp_xml, 4, "exclude_weekends", if *excl_wknd { "true" } else { "false" });
+                cp_xml.push_str("    <selected_days_to_skip>\n");
+                for d in skip_days {
+                    xml_tag(&mut cp_xml, 6, "day_of_week", d);
+                }
+                cp_xml.push_str("    </selected_days_to_skip>\n");
+                if let Some(ttc) = ttc_days {
+                    xml_tag(&mut cp_xml, 4, "time_to_complete_calendar_days", &ttc.to_string());
+                }
+                xml_tag(&mut cp_xml, 4, "hard_end_dates", if *hard_end { "true" } else { "false" });
+                let cpmis: Vec<(i64, i32, Option<i64>)> = sqlx::query_as(
+                    "SELECT id, duration, module_item_id FROM course_pace_module_items
+                     WHERE course_pace_id=$1 ORDER BY id",
+                )
+                .bind(cpid)
+                .fetch_all(env.pool)
+                .await?;
+                cp_xml.push_str("    <module_items>\n");
+                for (cpmi_id, dur, mod_item_id) in cpmis {
+                    let Some(mi_id) = mod_item_id else { continue };
+                    cp_xml.push_str("      <module_item>\n");
+                    xml_tag(&mut cp_xml, 8, "duration", &dur.to_string());
+                    xml_tag(&mut cp_xml, 8, "module_item_identifierref", &mk_key(&format!("content_tag_{mi_id}"), ""));
+                    xml_tag(&mut cp_xml, 8, "pace_item_identifier", &mk_key(&format!("course_pace_module_item_{cpmi_id}"), ""));
+                    cp_xml.push_str("      </module_item>\n");
+                }
+                cp_xml.push_str("    </module_items>\n  </course_pace>\n");
+            }
+            if any_pace {
+                cp_xml.push_str("</course_paces>\n");
+                text_files.insert("course_settings/course_paces.xml".into(), cp_xml);
+                settings_files.push("course_paces.xml".into());
+            }
+        }
+
         // 3. external_feeds.xml
         if !feeds.is_empty() {
             let mut ef_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<externalFeeds xmlns=\"{CANVAS_NS}\">\n");
@@ -1731,10 +1893,26 @@ async fn export_course(
             let mut ag_xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<assignmentGroups xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n"
             );
-            for (gid, gname, pos, weight, rules) in &groups {
+            for (gid, gname, pos, weight, rules, g_created, g_updated) in &groups {
                 let gmid = &group_keys[gid];
                 if !selection.export_object("assignment_groups", gmid, false) {
                     continue;
+                }
+                if let Some(m) = master.as_deref_mut() {
+                    if !m.should_export(*g_updated, false) {
+                        continue;
+                    }
+                    let _ = m
+                        .record_exported(
+                            env.pool,
+                            "AssignmentGroup",
+                            "AssignmentGroup",
+                            *gid,
+                            "assignment_group",
+                            *g_created,
+                            env.now(),
+                        )
+                        .await?;
                 }
                 let _ = writeln!(ag_xml, "  <assignmentGroup identifier=\"{}\">", html_escape(gmid));
                 xml_tag(&mut ag_xml, 4, "title", gname);
@@ -1838,6 +2016,22 @@ async fn export_course(
                 }
                 if !should_export {
                     continue;
+                }
+                if let Some(m) = master.as_deref_mut() {
+                    if !m.should_export(ra.get("r_updated_at"), false) {
+                        continue;
+                    }
+                    let _ = m
+                        .record_exported(
+                            env.pool,
+                            "Rubric",
+                            "Rubric",
+                            rid,
+                            "rubric",
+                            ra.get("r_created_at"),
+                            env.now(),
+                        )
+                        .await?;
                 }
                 exported_rubric_ids.insert(rid);
 
@@ -2110,11 +2304,29 @@ async fn export_course(
                 series_uuid,
                 series_head,
                 blackout_date,
+                e_created,
+                e_updated,
             ) in &events
             {
                 let emid = mk_key(&format!("calendar_event_{eid}"), "");
                 if !selection.export_object("calendar_events", &emid, false) {
                     continue;
+                }
+                if let Some(m) = master.as_deref_mut() {
+                    if !m.should_export(*e_updated, false) {
+                        continue;
+                    }
+                    let _ = m
+                        .record_exported(
+                            env.pool,
+                            "CalendarEvent",
+                            "CalendarEvent",
+                            *eid,
+                            "calendar_event",
+                            *e_created,
+                            env.now(),
+                        )
+                        .await?;
                 }
                 any_ev = true;
                 let _ = writeln!(ev_xml, "  <event identifier=\"{}\">", html_escape(&emid));
@@ -2238,6 +2450,24 @@ async fn export_course(
             if !selection.export_object("wiki_pages", &pmid, false) {
                 continue;
             }
+            let p_created: Option<NaiveDateTime> = p.get("created_at");
+            let p_updated: Option<NaiveDateTime> = p.get("updated_at");
+            if let Some(m) = master.as_deref_mut() {
+                if !m.should_export(p_updated, false) {
+                    continue;
+                }
+                let _ = m
+                    .record_exported(
+                        env.pool,
+                        "WikiPage",
+                        "WikiPage",
+                        pid,
+                        "wiki_page",
+                        p_created,
+                        env.now(),
+                    )
+                    .await?;
+            }
             let title: String = p.get::<Option<String>, _>("title").unwrap_or_default();
             let url: String = p.get::<Option<String>, _>("url").unwrap_or_default();
             let body: String = p.get::<Option<String>, _>("body").unwrap_or_default();
@@ -2286,6 +2516,24 @@ async fn export_course(
             let amid = link_ctx.assignment_mig_ids[&aid].clone();
             if !selection.export_object("assignments", &amid, false) {
                 continue;
+            }
+            let a_created: Option<NaiveDateTime> = a.get("created_at");
+            let a_updated: Option<NaiveDateTime> = a.get("updated_at");
+            if let Some(m) = master.as_deref_mut() {
+                if !m.should_export(a_updated, false) {
+                    continue;
+                }
+                let _ = m
+                    .record_exported(
+                        env.pool,
+                        "Assignment",
+                        "Assignment",
+                        aid,
+                        "assignment",
+                        a_created,
+                        env.now(),
+                    )
+                    .await?;
             }
             let title: String = a.get::<Option<String>, _>("title").unwrap_or_default();
             let desc: String = a.get::<Option<String>, _>("description").unwrap_or_default();
@@ -2347,6 +2595,28 @@ async fn export_course(
             }
             if let Some(att_id) = t.get::<Option<i64>, _>("attachment_id") {
                 selection.add_item("attachments", mk_key(&format!("attachment_{att_id}"), ""));
+            }
+            if let Some(m) = master.as_deref_mut() {
+                // TopicResources: export_object?(topic) || export_object?(topic.assignment)
+                let asgn_updated = topic_asgn_id
+                    .and_then(|aid| asgn_idx_by_id.get(&aid))
+                    .and_then(|&i| all_asgns[i].get::<Option<NaiveDateTime>, _>("updated_at"));
+                if !m.should_export(t.get("updated_at"), false)
+                    && !asgn_updated.is_some_and(|u| m.should_export(Some(u), false))
+                {
+                    continue;
+                }
+                let _ = m
+                    .record_exported(
+                        env.pool,
+                        "DiscussionTopic",
+                        if is_ann { "Announcement" } else { "DiscussionTopic" },
+                        tid,
+                        "discussion_topic",
+                        t.get("created_at"),
+                        env.now(),
+                    )
+                    .await?;
             }
             let title: String = t.get::<Option<String>, _>("title").unwrap_or_default();
             let msg: String = t.get::<Option<String>, _>("message").unwrap_or_default();
@@ -2419,10 +2689,15 @@ async fn export_course(
             if t.get::<Option<bool>, _>("locked").unwrap_or(false) {
                 xml_tag(&mut mxml, 2, "locked", "true");
             }
+            if let Some(rc) = t.get::<Option<i32>, _>("reply_to_entry_required_count") {
+                if rc > 0 {
+                    xml_tag(&mut mxml, 2, "reply_to_entry_required_count", &rc.to_string());
+                }
+            }
             if let Some(aid) = topic_asgn_id {
                 if let Some(&aidx) = asgn_idx_by_id.get(&aid) {
                     let a_row = &all_asgns[aidx];
-                    let amid = mk_key(&format!("assignment_{aid}"), "");
+                    let amid = link_ctx.assignment_mig_ids[&aid].clone();
                     let ra = asgn_rubric_assoc.get(&aid).map(|&idx| &rubric_assocs[idx]);
                     let a_inner = build_canvas_assignment_inner(
                         env.pool,
@@ -2438,6 +2713,56 @@ async fn export_course(
                     .await?;
                     let _ = writeln!(mxml, "  <assignment identifier=\"{}\">", html_escape(&amid));
                     mxml.push_str(&a_inner);
+                    let subs = sqlx::query(
+                        "SELECT id, title, sub_assignment_tag, points_possible, grading_type, workflow_state,
+                                due_at, lock_at, unlock_at, created_at
+                         FROM assignments
+                         WHERE parent_assignment_id=$1 AND type='SubAssignment' AND workflow_state<>'deleted'
+                         ORDER BY id",
+                    )
+                    .bind(aid)
+                    .fetch_all(env.pool)
+                    .await?;
+                    if !subs.is_empty() {
+                        mxml.push_str("    <sub_assignments>\n");
+                        for sa in &subs {
+                            let sa_id: i64 = sa.get("id");
+                            let sa_tag: String = sa.get::<Option<String>, _>("sub_assignment_tag").unwrap_or_default();
+                            let sa_created: Option<NaiveDateTime> = sa.get("created_at");
+                            let sa_mid = if let Some(m) = master.as_deref_mut() {
+                                m.record_exported(
+                                    env.pool,
+                                    "Assignment",
+                                    "SubAssignment",
+                                    sa_id,
+                                    "sub_assignment",
+                                    sa_created,
+                                    env.now(),
+                                )
+                                .await?
+                            } else {
+                                mk_key(&format!("sub_assignment_{sa_id}"), "")
+                            };
+                            let _ = writeln!(
+                                mxml,
+                                "      <sub_assignment identifier=\"{}\" tag=\"{}\">",
+                                html_escape(&sa_mid),
+                                html_escape(&sa_tag)
+                            );
+                            xml_tag(&mut mxml, 8, "title", sa.get::<Option<String>, _>("title").as_deref().unwrap_or(&title));
+                            xml_tag(&mut mxml, 8, "due_at", &ims_dt(sa.get("due_at")));
+                            xml_tag(&mut mxml, 8, "lock_at", &ims_dt(sa.get("lock_at")));
+                            xml_tag(&mut mxml, 8, "unlock_at", &ims_dt(sa.get("unlock_at")));
+                            xml_tag(&mut mxml, 8, "workflow_state", sa.get::<Option<String>, _>("workflow_state").as_deref().unwrap_or("published"));
+                            if let Some(pts) = sa.get::<Option<f64>, _>("points_possible") {
+                                xml_tag(&mut mxml, 8, "points_possible", &format!("{pts}"));
+                            }
+                            xml_tag(&mut mxml, 8, "grading_type", sa.get::<Option<String>, _>("grading_type").as_deref().unwrap_or("points"));
+                            xml_tag(&mut mxml, 8, "submission_types", "discussion_topic");
+                            mxml.push_str("      </sub_assignment>\n");
+                        }
+                        mxml.push_str("    </sub_assignments>\n");
+                    }
                     mxml.push_str("  </assignment>\n");
                 }
             }
@@ -2473,6 +2798,24 @@ async fn export_course(
         if !selection.export_object("quizzes", &qmid, false) && !q_asgn_selected {
             continue;
         }
+        let q_created: Option<NaiveDateTime> = q.get("created_at");
+        let q_updated: Option<NaiveDateTime> = q.get("updated_at");
+        if let Some(m) = master.as_deref_mut() {
+            if !m.should_export(q_updated, false) {
+                continue;
+            }
+            let _ = m
+                .record_exported(
+                    env.pool,
+                    "Quizzes::Quiz",
+                    "Quizzes::Quiz",
+                    qid,
+                    "quizzes:quiz",
+                    q_created,
+                    env.now(),
+                )
+                .await?;
+        }
         let qtitle: String = q.get::<Option<String>, _>("title").unwrap_or_default();
         let qdesc: String = q.get::<Option<String>, _>("description").unwrap_or_default();
         let alt_mid = mk_key(&format!("quizzes:quiz_{qid}"), "canvas_");
@@ -2503,6 +2846,33 @@ async fn export_course(
         if let Some(aa) = q.get::<Option<i32>, _>("allowed_attempts") {
             xml_tag(&mut meta_xml, 2, "allowed_attempts", &aa.to_string());
         }
+        xml_tag(&mut meta_xml, 2, "due_at", &ims_dt(q.get("due_at")));
+        xml_tag(&mut meta_xml, 2, "lock_at", &ims_dt(q.get("lock_at")));
+        xml_tag(&mut meta_xml, 2, "unlock_at", &ims_dt(q.get("unlock_at")));
+        if let Some(sp) = q.get::<Option<String>, _>("scoring_policy") {
+            xml_tag(&mut meta_xml, 2, "scoring_policy", &sp);
+        }
+        if let Some(b) = q.get::<Option<bool>, _>("shuffle_answers") {
+            xml_tag(&mut meta_xml, 2, "shuffle_answers", if b { "true" } else { "false" });
+        }
+        if let Some(b) = q.get::<Option<bool>, _>("show_correct_answers") {
+            xml_tag(&mut meta_xml, 2, "show_correct_answers", if b { "true" } else { "false" });
+        }
+        if let Some(hr) = q.get::<Option<String>, _>("hide_results") {
+            xml_tag(&mut meta_xml, 2, "hide_results", &hr);
+        }
+        if let Some(ac) = q.get::<Option<String>, _>("access_code").filter(|s| !s.is_empty()) {
+            xml_tag(&mut meta_xml, 2, "access_code", &ac);
+        }
+        if let Some(ip) = q.get::<Option<String>, _>("ip_filter").filter(|s| !s.is_empty()) {
+            xml_tag(&mut meta_xml, 2, "ip_filter", &ip);
+        }
+        if let Some(b) = q.get::<Option<bool>, _>("one_question_at_a_time") {
+            xml_tag(&mut meta_xml, 2, "one_question_at_a_time", if b { "true" } else { "false" });
+        }
+        if let Some(b) = q.get::<Option<bool>, _>("cant_go_back") {
+            xml_tag(&mut meta_xml, 2, "cant_go_back", if b { "true" } else { "false" });
+        }
         xml_tag(&mut meta_xml, 2, "available", if q.get::<Option<String>, _>("workflow_state").as_deref() == Some("available") { "true" } else { "false" });
         if let Some(agid) = q.get::<Option<i64>, _>("assignment_group_id") {
             if let Some(agm) = group_keys.get(&agid) {
@@ -2514,7 +2884,7 @@ async fn export_course(
         if let Some(aid) = q.get::<Option<i64>, _>("assignment_id") {
             if let Some(&aidx) = asgn_idx_by_id.get(&aid) {
                 let a_row = &all_asgns[aidx];
-                let amid = mk_key(&format!("assignment_{aid}"), "");
+                let amid = link_ctx.assignment_mig_ids[&aid].clone();
                 let ra = asgn_rubric_assoc.get(&aid).map(|&idx| &rubric_assocs[idx]);
                 let a_inner = build_canvas_assignment_inner(
                     env.pool,
@@ -2629,11 +2999,29 @@ async fn export_course(
             tool_id,
             lti_version,
             developer_key_id,
+            tl_created,
+            tl_updated,
         ) in &tools
         {
             let bmid = mk_key(&format!("context_external_tool_{tool_id_pk}"), "");
             if !selection.export_object("context_external_tools", &bmid, false) {
                 continue;
+            }
+            if let Some(m) = master.as_deref_mut() {
+                if !m.should_export(*tl_updated, false) {
+                    continue;
+                }
+                let _ = m
+                    .record_exported(
+                        env.pool,
+                        "ContextExternalTool",
+                        "ContextExternalTool",
+                        *tool_id_pk,
+                        "context_external_tool",
+                        *tl_created,
+                        env.now(),
+                    )
+                    .await?;
             }
             let mut bxml = String::from(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cartridge_basiclti_link xmlns=\"http://www.imsglobal.org/xsd/imslticc_v1p0\" xmlns:blti=\"http://www.imsglobal.org/xsd/imsbasiclti_v1p0\" xmlns:lticm=\"http://www.imsglobal.org/xsd/imslticm_v1p0\">\n",
@@ -2808,7 +3196,7 @@ async fn export_course(
         let conv_opts = super::convert::ConvertOptions {
             is_discussion_checkpoints_enabled: true,
             convert_html_to_pages: false,
-            qti_enabled: true,
+            qti_enabled: !super::convert::qti_converter_absent(),
             deletions: deletions.cloned(),
             export_folder_path: folder,
             selectable_outcomes: true,
@@ -3070,6 +3458,21 @@ async fn build_canvas_assignment_inner(
     ] {
         if let Some(b) = a.get::<Option<bool>, _>(flag) {
             xml_tag(&mut inner, indent, flag, if b { "true" } else { "false" });
+        }
+    }
+    let ext_tag: Option<(Option<String>, Option<bool>)> = sqlx::query_as(
+        // has_one :external_tool_tag (any tag whose context is the assignment)
+        "SELECT url, new_tab FROM content_tags
+         WHERE context_type='Assignment' AND context_id=$1
+         ORDER BY id LIMIT 1",
+    )
+    .bind(aid)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((Some(url), new_tab)) = ext_tag.filter(|(u, _)| u.as_deref().is_some_and(|s| !s.is_empty())) {
+        xml_tag(&mut inner, indent, "external_tool_url", &url);
+        if new_tab.unwrap_or(false) {
+            xml_tag(&mut inner, indent, "external_tool_new_tab", "true");
         }
     }
     let asgn_pp: Option<bool> = sqlx::query_scalar(

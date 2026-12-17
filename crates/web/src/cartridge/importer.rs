@@ -1241,7 +1241,18 @@ pub async fn perform_import_content(
         let _ = fail_content_migration(env, cm.id, &err.message, "error").await;
         if for_master_course {
             if let Some(mm_id) = settings.get("master_migration_id").and_then(V::as_i64) {
-                let _ = update_master_migration_state(env.pool, mm_id, "failed", now).await;
+                let empty_skipped = std::collections::BTreeSet::new();
+                let _ = super::blueprint::update_import_state(
+                    env,
+                    cm.id,
+                    cm.context_id,
+                    mm_id,
+                    "failed",
+                    &empty_skipped,
+                    None,
+                    now,
+                )
+                .await;
             }
         }
     }
@@ -1299,41 +1310,63 @@ async fn run_import_content_inner(
             (v, None)
         };
 
-    // Handle blueprint/master course deletions (non-LearningOutcome / non-AssignmentGroup) before import
+    let context_type = cm.context_type.as_deref().unwrap_or("Course");
+    let mut state = ImportState::new(cm, settings, now);
+
+    // Handle blueprint/master course preload, deletions (non-LearningOutcome / non-AssignmentGroup), and attachments
     let deletions = if for_master_course {
+        if let (Some(sub_id), Some(mm_id)) = (
+            cm.child_subscription_id,
+            settings.get("master_migration_id").and_then(V::as_i64),
+        ) {
+            state.master_ctx = Some(
+                super::blueprint::MasterImportContext::load(
+                    env.pool,
+                    sub_id,
+                    mm_id,
+                    cm.root_account_id.unwrap_or_default(),
+                )
+                .await?,
+            );
+        }
         data.get("deletions").cloned()
     } else {
         None
     };
     if for_master_course {
-        if let Some(dels) = &deletions {
-            process_master_deletions(env.pool, cm.context_id, dels, false, now).await?;
-        }
-        if let Some(src_ce_id) = settings.get("master_course_export_id").and_then(V::as_i64) {
-            if let Ok(Some(src_course_id)) = sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT context_id FROM content_exports WHERE id=$1 AND context_type='Course'",
-            )
-            .bind(src_ce_id)
-            .fetch_one(env.pool)
-            .await
-            {
-                copy_course_attachments(
-                    env.pool,
+        if let Some(mctx) = state.master_ctx.as_mut() {
+            if let Some(dels) = &deletions {
+                mctx.process_deletions(env, cm.context_id, dels, false, now)
+                    .await?;
+            }
+            if let Some(src_ce_id) = settings.get("master_course_export_id").and_then(V::as_i64) {
+                let mut att_paths = HashMap::new();
+                let mut att_map = HashMap::new();
+                let mut imported_atts = Vec::new();
+                mctx.copy_master_attachments(
+                    env,
                     store,
-                    src_course_id,
+                    src_ce_id,
                     cm.context_id,
-                    cm.root_account_id.unwrap_or_default(),
-                    &[],
-                    settings,
+                    &mut att_paths,
+                    &mut att_map,
+                    &mut imported_atts,
                     now,
                 )
                 .await?;
+                for (k, v) in att_paths {
+                    state.attachment_path_id_lookup.insert(k, v);
+                }
+                for (k, v) in att_map {
+                    state.attachments.insert(k, v);
+                }
+                for aid in imported_atts {
+                    state.record_imported("Attachment", aid);
+                }
             }
         }
     }
 
-    let context_type = cm.context_type.as_deref().unwrap_or("Course");
-    let mut state = ImportState::new(cm, settings, now);
     if context_type == "Course" {
         if let Some(ds_val) = settings.get("date_shift_options") {
             let (dest_start, dest_end): (Option<NaiveDateTime>, Option<NaiveDateTime>) =
@@ -1365,7 +1398,7 @@ async fn run_import_content_inner(
         import_account_content(env.pool, &mut state, &data).await?;
     } else {
         import_course_content(
-            env.pool,
+            env,
             store,
             &mut state,
             &mut data,
@@ -1383,8 +1416,9 @@ async fn run_import_content_inner(
 
     // Handle deferred master course deletions (LearningOutcome & AssignmentGroup)
     if for_master_course {
-        if let Some(dels) = &deletions {
-            process_master_deletions(env.pool, cm.context_id, dels, true, now).await?;
+        if let (Some(mctx), Some(dels)) = (state.master_ctx.as_mut(), &deletions) {
+            mctx.process_deletions(env, cm.context_id, dels, true, now)
+                .await?;
         }
     }
 
@@ -1446,17 +1480,52 @@ async fn run_import_content_inner(
     if for_master_course {
         copy_smart_search_embeddings(env, cm.id).await?;
         if is_truthy(settings.get("publish_after_completion")) {
-            sqlx::query(
+            // course.update_one({ event: "offer" }, user, :blueprint_sync) when unpublished?
+            let offered: Option<i64> = sqlx::query_scalar(
                 "UPDATE courses SET workflow_state='available', updated_at=$2
-                 WHERE id=$1 AND workflow_state='unpublished'",
+                 WHERE id=$1 AND workflow_state IN ('created','claimed')
+                 RETURNING account_id",
             )
             .bind(cm.context_id)
             .bind(now)
-            .execute(env.pool)
+            .fetch_optional(env.pool)
             .await?;
+            if let Some(account_id) = offered {
+                let mut conn = env.pool.acquire().await?;
+                canvas_db::courses_rows::insert_course_audit_record(
+                    &mut conn,
+                    &canvas_db::courses_rows::CourseAuditRecord {
+                        uuid: &fs::generate_uuid(),
+                        account_id,
+                        course_id: cm.context_id,
+                        data_json: "{}",
+                        event_source: "blueprint_sync",
+                        event_type: "published",
+                        request_id: "MISSING",
+                        user_id: cm.user_id,
+                        created_at: now,
+                    },
+                )
+                .await?;
+            }
         }
         if let Some(mm_id) = settings.get("master_migration_id").and_then(V::as_i64) {
-            update_master_migration_state(env.pool, mm_id, "completed", now).await?;
+            let skipped = state
+                .master_ctx
+                .as_ref()
+                .map(|m| m.skipped_items.clone())
+                .unwrap_or_default();
+            super::blueprint::update_import_state(
+                env,
+                cm.id,
+                cm.context_id,
+                mm_id,
+                "completed",
+                &skipped,
+                None,
+                now,
+            )
+            .await?;
         }
     }
 
@@ -1574,6 +1643,7 @@ struct ImportState {
     canvas_import: bool,
     #[allow(dead_code)]
     for_master_course: bool,
+    master_ctx: Option<super::blueprint::MasterImportContext>,
     copy_options: V,
     explicit_copy_options: Option<V>,
     date_shift: Option<DateShiftOptions>,
@@ -1664,7 +1734,11 @@ impl ImportState {
         let date_shift = settings
             .get("date_shift_options")
             .and_then(|v| DateShiftOptions::from_settings(v, None, None));
-        let for_course_copy = cm.migration_type.as_deref() == Some("course_copy_importer");
+        // ContentMigration#for_course_copy?
+        let for_course_copy = matches!(
+            cm.migration_type.as_deref(),
+            Some("course_copy_importer" | "master_course_import")
+        );
         let canvas_import = settings.get("worker_class").and_then(V::as_str)
             == Some("CC::Importer::Canvas::Converter")
             || matches!(
@@ -1680,6 +1754,7 @@ impl ImportState {
             for_course_copy,
             canvas_import,
             for_master_course: cm.child_subscription_id.is_some(),
+            master_ctx: None,
             copy_options,
             explicit_copy_options,
             date_shift,
@@ -1870,13 +1945,14 @@ async fn import_account_content(
 // =========================================================================
 
 async fn import_course_content(
-    pool: &PgPool,
+    env: &Env<'_>,
     store: &fs::LocalStore,
     state: &mut ImportState,
     data: &mut V,
     all_files_zip: Option<&[u8]>,
     pid: i64,
 ) -> Result<(), JobError> {
+    let pool = env.pool;
     let course_id = state.context_id;
     let now = state.now;
 
@@ -1975,19 +2051,34 @@ async fn import_course_content(
             .and_then(|c| c.get("syllabus_body"))
             .and_then(V::as_str)
         {
-            sqlx::query("UPDATE courses SET syllabus_body=$2, updated_at=$3 WHERE id=$1")
-                .bind(course_id)
-                .bind(syl)
-                .bind(now)
-                .execute(pool)
-                .await?;
-            state.html_targets.push(HtmlTarget {
-                table: "courses",
-                column: "syllabus_body",
-                id: course_id,
-                html: syl.to_string(),
-                context_type: "Course",
-            });
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                if mctx
+                    .import_master_syllabus(env, course_id, syl, state.user_id, now)
+                    .await?
+                {
+                    state.html_targets.push(HtmlTarget {
+                        table: "courses",
+                        column: "syllabus_body",
+                        id: course_id,
+                        html: syl.to_string(),
+                        context_type: "Course",
+                    });
+                }
+            } else {
+                sqlx::query("UPDATE courses SET syllabus_body=$2, updated_at=$3 WHERE id=$1")
+                    .bind(course_id)
+                    .bind(syl)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+                state.html_targets.push(HtmlTarget {
+                    table: "courses",
+                    column: "syllabus_body",
+                    id: course_id,
+                    html: syl.to_string(),
+                    context_type: "Course",
+                });
+            }
         }
     }
 
@@ -3398,6 +3489,10 @@ async fn import_assignment_groups(
             .await?
         };
         state.assignment_groups.insert(mig_id.to_string(), gid);
+        if let Some(mctx) = state.master_ctx.as_mut() {
+            mctx.ensure_child_tag(pool, "AssignmentGroup", gid, Some(mig_id), state.now)
+                .await?;
+        }
         state.record_imported("AssignmentGroup", gid);
     }
     Ok(())
@@ -3927,6 +4022,122 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         .await?;
 
         let quiz_id = if let Some(id) = existing {
+            let mut u_title = title.to_string();
+            let mut u_desc = desc.map(str::to_string);
+            let mut u_pts = pts;
+            let mut u_wf = wf.to_string();
+            let mut u_quiz_type = quiz_type.to_string();
+            let mut u_scoring = scoring_policy.to_string();
+            let mut u_time_limit = time_limit;
+            let mut u_allowed_attempts = allowed_attempts;
+            let mut u_shuffle = q.get("shuffle_answers").and_then(V::as_bool).unwrap_or(false);
+            let mut u_show_correct = q.get("show_correct_answers").and_then(V::as_bool).unwrap_or(true);
+            let mut u_due_at = due_at;
+            let mut u_lock_at = lock_at;
+            let mut u_unlock_at = unlock_at;
+            let mut u_show_at = show_at;
+            let mut u_hide_at = hide_at;
+            let mut u_access_code = q.get("access_code").and_then(V::as_str).map(str::to_string);
+            let mut u_ip_filter = q.get("ip_filter").and_then(V::as_str).map(str::to_string);
+            let mut u_hide_results = q.get("hide_results").and_then(V::as_str).map(str::to_string);
+            let mut u_ag_id = ag_id;
+            let mut u_one_q = q.get("one_question_at_a_time").and_then(V::as_bool).unwrap_or(false);
+            let mut u_cant_back = q.get("cant_go_back").and_then(V::as_bool).unwrap_or(false);
+
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                use sqlx::Row as _;
+                let cur = sqlx::query(
+                    "SELECT title, description, points_possible, workflow_state, quiz_type,
+                            scoring_policy, time_limit, allowed_attempts, shuffle_answers,
+                            show_correct_answers, due_at, lock_at, unlock_at,
+                            show_correct_answers_at, hide_correct_answers_at, access_code,
+                            ip_filter, hide_results, assignment_group_id,
+                            one_question_at_a_time, cant_go_back
+                     FROM quizzes WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+                let c_title: Option<String> = cur.get("title");
+                let c_desc: Option<String> = cur.get("description");
+                let c_pts: Option<f64> = cur.get("points_possible");
+                let c_wf: String = cur.get("workflow_state");
+                let c_qt: Option<String> = cur.get("quiz_type");
+                let c_sp: Option<String> = cur.get("scoring_policy");
+                let c_tl: Option<i32> = cur.get("time_limit");
+                let c_aa: Option<i32> = cur.get("allowed_attempts");
+                let c_sh: Option<bool> = cur.get("shuffle_answers");
+                let c_sc: Option<bool> = cur.get("show_correct_answers");
+                let c_due: Option<NaiveDateTime> = cur.get("due_at");
+                let c_lock: Option<NaiveDateTime> = cur.get("lock_at");
+                let c_unlock: Option<NaiveDateTime> = cur.get("unlock_at");
+                let c_show_at: Option<NaiveDateTime> = cur.get("show_correct_answers_at");
+                let c_hide_at: Option<NaiveDateTime> = cur.get("hide_correct_answers_at");
+                let c_ac: Option<String> = cur.get("access_code");
+                let c_ip: Option<String> = cur.get("ip_filter");
+                let c_hr: Option<String> = cur.get("hide_results");
+                let c_ag: Option<i64> = cur.get("assignment_group_id");
+                let c_oq: Option<bool> = cur.get("one_question_at_a_time");
+                let c_cb: Option<bool> = cur.get("cant_go_back");
+
+                let mut changed = Vec::new();
+                if c_title.as_deref() != Some(u_title.as_str()) { changed.push("title"); }
+                if c_desc.as_deref() != u_desc.as_deref() { changed.push("description"); }
+                if c_pts != u_pts { changed.push("points_possible"); }
+                if c_wf != u_wf { changed.push("workflow_state"); }
+                if c_qt.as_deref() != Some(u_quiz_type.as_str()) { changed.push("quiz_type"); }
+                if c_sp.as_deref() != Some(u_scoring.as_str()) { changed.push("scoring_policy"); }
+                if c_tl != u_time_limit { changed.push("time_limit"); }
+                if c_aa != Some(u_allowed_attempts) { changed.push("allowed_attempts"); }
+                if c_sh != Some(u_shuffle) { changed.push("shuffle_answers"); }
+                if c_sc != Some(u_show_correct) { changed.push("show_correct_answers"); }
+                if c_due != u_due_at { changed.push("due_at"); }
+                if c_lock != u_lock_at { changed.push("lock_at"); }
+                if c_unlock != u_unlock_at { changed.push("unlock_at"); }
+                if c_show_at != u_show_at { changed.push("show_correct_answers_at"); }
+                if c_hide_at != u_hide_at { changed.push("hide_correct_answers_at"); }
+                if c_ac != u_access_code { changed.push("access_code"); }
+                if c_ip != u_ip_filter { changed.push("ip_filter"); }
+                if c_hr != u_hide_results { changed.push("hide_results"); }
+                if c_ag != Some(u_ag_id) { changed.push("assignment_group_id"); }
+                if c_oq != Some(u_one_q) { changed.push("one_question_at_a_time"); }
+                if c_cb != Some(u_cant_back) { changed.push("cant_go_back"); }
+
+                let prot = mctx
+                    .protected_columns_on_update(
+                        pool,
+                        canvas_db::master_courses::RestrictedModel::Quiz,
+                        "Quizzes::Quiz",
+                        id,
+                        mig_id,
+                        &changed,
+                        false,
+                        state.now,
+                    )
+                    .await?;
+                if prot.contains("title") { u_title = c_title.unwrap_or_default(); }
+                if prot.contains("description") { u_desc = c_desc; }
+                if prot.contains("points_possible") { u_pts = c_pts; }
+                if prot.contains("workflow_state") { u_wf = c_wf; }
+                if prot.contains("quiz_type") { u_quiz_type = c_qt.unwrap_or(u_quiz_type); }
+                if prot.contains("scoring_policy") { u_scoring = c_sp.unwrap_or(u_scoring); }
+                if prot.contains("time_limit") { u_time_limit = c_tl; }
+                if prot.contains("allowed_attempts") { u_allowed_attempts = c_aa.unwrap_or(u_allowed_attempts); }
+                if prot.contains("shuffle_answers") { u_shuffle = c_sh.unwrap_or(u_shuffle); }
+                if prot.contains("show_correct_answers") { u_show_correct = c_sc.unwrap_or(u_show_correct); }
+                if prot.contains("due_at") { u_due_at = c_due; }
+                if prot.contains("lock_at") { u_lock_at = c_lock; }
+                if prot.contains("unlock_at") { u_unlock_at = c_unlock; }
+                if prot.contains("show_correct_answers_at") { u_show_at = c_show_at; }
+                if prot.contains("hide_correct_answers_at") { u_hide_at = c_hide_at; }
+                if prot.contains("access_code") { u_access_code = c_ac; }
+                if prot.contains("ip_filter") { u_ip_filter = c_ip; }
+                if prot.contains("hide_results") { u_hide_results = c_hr; }
+                if prot.contains("assignment_group_id") { u_ag_id = c_ag.unwrap_or(u_ag_id); }
+                if prot.contains("one_question_at_a_time") { u_one_q = c_oq.unwrap_or(u_one_q); }
+                if prot.contains("cant_go_back") { u_cant_back = c_cb.unwrap_or(u_cant_back); }
+            }
+
             sqlx::query(
                 "UPDATE quizzes
                  SET title=$2, description=$3, points_possible=$4, workflow_state=$5,
@@ -3938,33 +4149,33 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                  WHERE id=$1",
             )
             .bind(id)
-            .bind(title)
-            .bind(desc)
-            .bind(pts)
-            .bind(wf)
-            .bind(quiz_type)
-            .bind(scoring_policy)
-            .bind(time_limit)
-            .bind(allowed_attempts)
-            .bind(q.get("shuffle_answers").and_then(V::as_bool).unwrap_or(false))
-            .bind(q.get("show_correct_answers").and_then(V::as_bool).unwrap_or(true))
-            .bind(due_at)
-            .bind(lock_at)
-            .bind(unlock_at)
-            .bind(show_at)
-            .bind(hide_at)
-            .bind(q.get("access_code").and_then(V::as_str))
-            .bind(q.get("ip_filter").and_then(V::as_str))
-            .bind(q.get("hide_results").and_then(V::as_str))
-            .bind(ag_id)
-            .bind(q.get("one_question_at_a_time").and_then(V::as_bool).unwrap_or(false))
-            .bind(q.get("cant_go_back").and_then(V::as_bool).unwrap_or(false))
+            .bind(&u_title)
+            .bind(u_desc.as_deref())
+            .bind(u_pts)
+            .bind(&u_wf)
+            .bind(&u_quiz_type)
+            .bind(&u_scoring)
+            .bind(u_time_limit)
+            .bind(u_allowed_attempts)
+            .bind(u_shuffle)
+            .bind(u_show_correct)
+            .bind(u_due_at)
+            .bind(u_lock_at)
+            .bind(u_unlock_at)
+            .bind(u_show_at)
+            .bind(u_hide_at)
+            .bind(u_access_code.as_deref())
+            .bind(u_ip_filter.as_deref())
+            .bind(u_hide_results.as_deref())
+            .bind(u_ag_id)
+            .bind(u_one_q)
+            .bind(u_cant_back)
             .bind(state.now)
             .execute(pool)
             .await?;
             id
         } else {
-            sqlx::query_scalar(
+            let new_qid: i64 = sqlx::query_scalar(
                 "INSERT INTO quizzes
                  (title, description, points_possible, context_type, context_id, workflow_state,
                   shuffle_answers, show_correct_answers, time_limit, allowed_attempts,
@@ -4002,7 +4213,12 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             .bind(state.root_account_id)
             .bind(state.now)
             .fetch_one(pool)
-            .await?
+            .await?;
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                mctx.ensure_child_tag(pool, "Quizzes::Quiz", new_qid, Some(mig_id), state.now)
+                    .await?;
+            }
+            new_qid
         };
 
         // Import quiz questions & quiz groups
@@ -4330,8 +4546,8 @@ async fn import_discussions_and_announcements(
                 .and_then(V::as_str)
                 .and_then(|m| state.external_feeds.get(m).copied());
 
-            let existing: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM discussion_topics
+            let existing: Option<(i64, Option<i64>)> = sqlx::query_as(
+                "SELECT id, assignment_id FROM discussion_topics
                  WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
                  LIMIT 1",
             )
@@ -4340,93 +4556,171 @@ async fn import_discussions_and_announcements(
             .fetch_optional(pool)
             .await?;
 
-            let allow_rating = t.get("allow_rating").and_then(V::as_bool).unwrap_or(false);
-            let only_graders_can_rate = t
-                .get("only_graders_can_rate")
-                .and_then(V::as_bool)
-                .unwrap_or(false);
-            let sort_by_rating = t.get("sort_by_rating").and_then(V::as_bool).unwrap_or(false);
+            let pinned_in = t.get("pinned").and_then(V::as_bool).unwrap_or(false);
+            let req_init_in = t.get("require_initial_post").and_then(V::as_bool).unwrap_or(false);
+            let allow_rating_in = t.get("allow_rating").and_then(V::as_bool).unwrap_or(false);
+            let only_graders_in = t.get("only_graders_can_rate").and_then(V::as_bool).unwrap_or(false);
+            let sort_by_rating_in = t.get("sort_by_rating").and_then(V::as_bool).unwrap_or(false);
+            // Importers::DiscussionTopicImporter: locked only applies to announcements
+            let locked_given = is_ann && t.get("locked").and_then(V::as_bool).is_some();
+            let locked_in = locked_given && t.get("locked").and_then(V::as_bool).unwrap_or(false);
             let sort_order = match t.get("sort_order").and_then(V::as_str) {
                 Some(s @ ("asc" | "desc")) => s,
                 _ => "desc",
             };
-            let sort_order_locked = t
-                .get("sort_order_locked")
-                .and_then(V::as_bool)
-                .unwrap_or(false);
+            let sort_order_locked = t.get("sort_order_locked").and_then(V::as_bool).unwrap_or(false);
             let expanded = t.get("expanded").and_then(V::as_bool).unwrap_or(false);
-            let expanded_locked = t
-                .get("expanded_locked")
-                .and_then(V::as_bool)
-                .unwrap_or(false);
-            let locked = if is_ann {
-                t.get("locked").and_then(V::as_bool).unwrap_or(false)
-            } else {
-                false
-            };
+            let expanded_locked = t.get("expanded_locked").and_then(V::as_bool).unwrap_or(false);
+            let reply_req_in = t.get("reply_to_entry_required_count").and_then(V::as_i64).map(|v| v as i32).unwrap_or(0);
 
-            let tid = if let Some(id) = existing {
+            let mut final_msg = message.to_string();
+            let mut final_title = title.to_string();
+            let mut final_wf = wf.to_string();
+            let (tid, existing_asgn_id) = if let Some((id, ex_asgn)) = existing {
+                let mut u_dt = discussion_type.to_string();
+                let mut u_pinned = pinned_in;
+                let mut u_req_init = req_init_in;
+                let mut u_allow_rating = allow_rating_in;
+                let mut u_only_graders = only_graders_in;
+                let mut u_sort_by_rating = sort_by_rating_in;
+                let mut u_locked = locked_in;
+                let mut u_delayed_post = delayed_post_at;
+                let mut u_lock_at = lock_at;
+
+                if let Some(mctx) = state.master_ctx.as_mut() {
+                    use sqlx::Row as _;
+                    let cur = sqlx::query(
+                        "SELECT title, message, workflow_state, discussion_type, pinned,
+                                require_initial_post, allow_rating, only_graders_can_rate,
+                                sort_by_rating, locked, delayed_post_at, lock_at
+                         FROM discussion_topics WHERE id = $1",
+                    )
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?;
+                    let c_title: Option<String> = cur.get("title");
+                    let c_msg: Option<String> = cur.get("message");
+                    let c_wf: String = cur.get("workflow_state");
+                    let c_dt: Option<String> = cur.get("discussion_type");
+                    let c_pinned: Option<bool> = cur.get("pinned");
+                    let c_req: Option<bool> = cur.get("require_initial_post");
+                    let c_ar: Option<bool> = cur.get("allow_rating");
+                    let c_og: Option<bool> = cur.get("only_graders_can_rate");
+                    let c_sr: Option<bool> = cur.get("sort_by_rating");
+                    let c_lk: Option<bool> = cur.get("locked");
+                    let c_dp: Option<NaiveDateTime> = cur.get("delayed_post_at");
+                    let c_la: Option<NaiveDateTime> = cur.get("lock_at");
+
+                    let mut changed = Vec::new();
+                    if c_title.as_deref() != Some(final_title.as_str()) { changed.push("title"); }
+                    if c_msg.as_deref().unwrap_or("") != final_msg.as_str() { changed.push("message"); }
+                    if c_wf != final_wf { changed.push("workflow_state"); }
+                    if c_dt.as_deref() != Some(u_dt.as_str()) { changed.push("discussion_type"); }
+                    if c_pinned.unwrap_or(false) != u_pinned { changed.push("pinned"); }
+                    if c_req.unwrap_or(false) != u_req_init { changed.push("require_initial_post"); }
+                    if c_ar.unwrap_or(false) != u_allow_rating { changed.push("allow_rating"); }
+                    if c_og.unwrap_or(false) != u_only_graders { changed.push("only_graders_can_rate"); }
+                    if c_sr.unwrap_or(false) != u_sort_by_rating { changed.push("sort_by_rating"); }
+                    if locked_given && c_lk.unwrap_or(false) != u_locked { changed.push("locked"); }
+                    if c_dp != u_delayed_post { changed.push("delayed_post_at"); }
+                    if c_la != u_lock_at { changed.push("lock_at"); }
+
+                    let prot = mctx
+                        .protected_columns_on_update(
+                            pool,
+                            canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+                            "DiscussionTopic",
+                            id,
+                            mig_id,
+                            &changed,
+                            false,
+                            state.now,
+                        )
+                        .await?;
+                    if prot.contains("title") { final_title = c_title.unwrap_or_default(); }
+                    if prot.contains("message") { final_msg = c_msg.unwrap_or_default(); }
+                    if prot.contains("workflow_state") { final_wf = c_wf; }
+                    if prot.contains("discussion_type") { u_dt = c_dt.unwrap_or(u_dt); }
+                    if prot.contains("pinned") { u_pinned = c_pinned.unwrap_or(false); }
+                    if prot.contains("require_initial_post") { u_req_init = c_req.unwrap_or(false); }
+                    if prot.contains("allow_rating") { u_allow_rating = c_ar.unwrap_or(false); }
+                    if prot.contains("only_graders_can_rate") { u_only_graders = c_og.unwrap_or(false); }
+                    if prot.contains("sort_by_rating") { u_sort_by_rating = c_sr.unwrap_or(false); }
+                    if prot.contains("locked") { u_locked = c_lk.unwrap_or(false); }
+                    if prot.contains("delayed_post_at") { u_delayed_post = c_dp; }
+                    if prot.contains("lock_at") { u_lock_at = c_la; }
+                }
+
                 sqlx::query(
                     "UPDATE discussion_topics
                      SET title=$2, message=$3, workflow_state=$4, discussion_type=$5,
-                         pinned=$6, require_initial_post=$7, delayed_post_at=$8, lock_at=$9,
-                         todo_date=$10, attachment_id=COALESCE($11, attachment_id),
-                         external_feed_id=COALESCE($12, external_feed_id),
-                         allow_rating=$13, only_graders_can_rate=$14, sort_by_rating=$15,
-                         sort_order=$16, sort_order_locked=$17, expanded=$18, expanded_locked=$19,
-                         locked=CASE WHEN $20 THEN $21 ELSE locked END,
-                         updated_at=$22
+                         pinned=$6, require_initial_post=$7, allow_rating=$8,
+                         only_graders_can_rate=$9, sort_by_rating=$10,
+                         locked=CASE WHEN $19 THEN $11 ELSE locked END,
+                         delayed_post_at=$12, lock_at=$13, todo_date=$14,
+                         reply_to_entry_required_count=$15,
+                         attachment_id=COALESCE($16, attachment_id),
+                         external_feed_id=COALESCE($17, external_feed_id), updated_at=$18,
+                         sort_order=$20, sort_order_locked=$21, expanded=$22, expanded_locked=$23
                      WHERE id=$1",
                 )
                 .bind(id)
-                .bind(title)
-                .bind(message)
-                .bind(wf)
-                .bind(discussion_type)
-                .bind(t.get("pinned").and_then(V::as_bool).unwrap_or(false))
-                .bind(t.get("require_initial_post").and_then(V::as_bool).unwrap_or(false))
-                .bind(delayed_post_at)
-                .bind(lock_at)
+                .bind(&final_title)
+                .bind(&final_msg)
+                .bind(&final_wf)
+                .bind(&u_dt)
+                .bind(u_pinned)
+                .bind(u_req_init)
+                .bind(u_allow_rating)
+                .bind(u_only_graders)
+                .bind(u_sort_by_rating)
+                .bind(u_locked)
+                .bind(u_delayed_post)
+                .bind(u_lock_at)
                 .bind(todo_date)
+                .bind(reply_req_in)
                 .bind(att_id)
                 .bind(feed_id)
-                .bind(allow_rating)
-                .bind(only_graders_can_rate)
-                .bind(sort_by_rating)
+                .bind(state.now)
+                .bind(locked_given)
                 .bind(sort_order)
                 .bind(sort_order_locked)
                 .bind(expanded)
                 .bind(expanded_locked)
-                .bind(is_ann && t.get("locked").and_then(V::as_bool).is_some())
-                .bind(locked)
-                .bind(state.now)
                 .execute(pool)
                 .await?;
-                id
+                (id, ex_asgn)
             } else {
-                sqlx::query_scalar(
+                let new_tid: i64 = sqlx::query_scalar(
                     "INSERT INTO discussion_topics
                      (title, message, context_type, context_id, context_code, user_id,
                       type, workflow_state, discussion_type, pinned, require_initial_post,
+                      allow_rating, only_graders_can_rate, sort_by_rating, locked,
+                      reply_to_entry_required_count,
                       posted_at, delayed_post_at, lock_at, todo_date, position,
-                      attachment_id, external_feed_id, allow_rating, only_graders_can_rate,
-                      sort_by_rating, sort_order, sort_order_locked, expanded, expanded_locked,
-                      locked, migration_id, root_account_id, created_at, updated_at)
+                      attachment_id, external_feed_id, migration_id, root_account_id,
+                      created_at, updated_at,
+                      sort_order, sort_order_locked, expanded, expanded_locked)
                      VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, $9, $10,
-                             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
-                             $22, $23, $24, $25, $26, $27, $28, $28)
+                             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $25,
+                             $26, $27, $28, $29)
                      RETURNING id",
                 )
-                .bind(title)
-                .bind(message)
+                .bind(&final_title)
+                .bind(&final_msg)
                 .bind(state.context_id)
                 .bind(&ctx_code)
                 .bind(state.user_id)
                 .bind(topic_type)
-                .bind(wf)
+                .bind(&final_wf)
                 .bind(discussion_type)
-                .bind(t.get("pinned").and_then(V::as_bool).unwrap_or(false))
-                .bind(t.get("require_initial_post").and_then(V::as_bool).unwrap_or(false))
+                .bind(pinned_in)
+                .bind(req_init_in)
+                .bind(allow_rating_in)
+                .bind(only_graders_in)
+                .bind(sort_by_rating_in)
+                .bind(locked_in)
+                .bind(reply_req_in)
                 .bind(posted_at)
                 .bind(delayed_post_at)
                 .bind(lock_at)
@@ -4434,34 +4728,48 @@ async fn import_discussions_and_announcements(
                 .bind(t.get("position").and_then(V::as_i64).map(|v| v as i32))
                 .bind(att_id)
                 .bind(feed_id)
-                .bind(allow_rating)
-                .bind(only_graders_can_rate)
-                .bind(sort_by_rating)
+                .bind(mig_id)
+                .bind(state.root_account_id)
+                .bind(state.now)
                 .bind(sort_order)
                 .bind(sort_order_locked)
                 .bind(expanded)
                 .bind(expanded_locked)
-                .bind(locked)
-                .bind(mig_id)
-                .bind(state.root_account_id)
-                .bind(state.now)
                 .fetch_one(pool)
-                .await?
+                .await?;
+                if let Some(mctx) = state.master_ctx.as_mut() {
+                    mctx.ensure_child_tag(pool, "DiscussionTopic", new_tid, Some(mig_id), state.now)
+                        .await?;
+                }
+                (new_tid, None)
             };
 
-            // Create backing Assignment for graded discussions (`topic["assignment"]`)
+            // Create or update backing Assignment for graded discussions (`topic["assignment"]`)
             if let Some(da) = t.get("assignment").filter(|v| v.is_object()) {
                 let default_ag_id = ensure_default_assignment_group(pool, state).await?;
-                let a_ag_id = da
+                let mut a_ag_id = da
                     .get("assignment_group_migration_id")
                     .and_then(V::as_str)
-                    .and_then(|m| state.assignment_groups.get(m).copied())
-                    .unwrap_or(default_ag_id);
+                    .and_then(|m| state.assignment_groups.get(m).copied());
+                if a_ag_id.is_none() {
+                    if let Some(agm) = da.get("assignment_group_migration_id").and_then(V::as_str) {
+                        a_ag_id = sqlx::query_scalar(
+                            "SELECT id FROM assignment_groups
+                             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2
+                               AND workflow_state<>'deleted' LIMIT 1",
+                        )
+                        .bind(state.context_id)
+                        .bind(agm)
+                        .fetch_optional(pool)
+                        .await?;
+                    }
+                }
+                let a_ag_id = a_ag_id.unwrap_or(default_ag_id);
                 let a_title = da
                     .get("title")
                     .and_then(V::as_str)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(title);
+                    .unwrap_or(&final_title);
                 let a_pts = da.get("points_possible").and_then(V::as_f64);
                 let a_gt = da
                     .get("grading_type")
@@ -4469,7 +4777,7 @@ async fn import_discussions_and_announcements(
                     .unwrap_or("points");
                 let a_wf = match da.get("workflow_state").and_then(V::as_str) {
                     Some("active") | None => {
-                        if wf == "unpublished" {
+                        if final_wf == "unpublished" {
                             "unpublished"
                         } else {
                             "published"
@@ -4477,79 +4785,225 @@ async fn import_discussions_and_announcements(
                     }
                     Some(s) => s,
                 };
+                let sub_arr = da
+                    .get("sub_assignments")
+                    .and_then(V::as_array)
+                    .filter(|a| !a.is_empty());
+                let has_subs = sub_arr.is_some();
+                let a_due = if has_subs {
+                    None
+                } else {
+                    state.shift(parse_ts(da.get("due_at").and_then(V::as_str)))
+                };
+                let a_unlock = state.shift(parse_ts(da.get("unlock_at").and_then(V::as_str)));
+                let a_lock = state.shift(parse_ts(da.get("lock_at").and_then(V::as_str)));
                 let a_mig = da.get("migration_id").and_then(V::as_str);
-                let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
-                    .map_err(|e| JobError::new(e.0))?;
-                let mut tx = pool.begin().await?;
-                let created_id = assignments_store::create_assignment_in(
-                    &mut tx,
-                    &assignments_store::NewAssignmentRow {
-                        course_id: state.context_id,
-                        root_account_id: Some(state.root_account_id),
-                        assignment_group_id: a_ag_id,
-                        title: a_title,
-                        description: Some(""),
-                        position: None,
-                        points_possible: a_pts,
-                        grading_type: a_gt,
-                        grading_standard_id: None,
-                        submission_types: "discussion_topic",
-                        workflow_state: a_wf,
-                        due_at: state.shift(parse_ts(da.get("due_at").and_then(V::as_str))).map(Into::into),
-                        unlock_at: state.shift(parse_ts(da.get("unlock_at").and_then(V::as_str))).map(Into::into),
-                        lock_at: state.shift(parse_ts(da.get("lock_at").and_then(V::as_str))).map(Into::into),
-                        all_day: false,
-                        all_day_date: None,
-                        only_visible_to_overrides: false,
-                        omit_from_final_grade: false,
-                        hide_in_gradebook: false,
-                        post_to_sis: false,
-                        peer_reviews: false,
-                        automatic_peer_reviews: false,
-                        peer_review_count: 0,
-                        peer_reviews_due_at: None,
-                        intra_group_peer_reviews: false,
-                        anonymous_peer_reviews: false,
-                        group_category_id: None,
-                        grade_group_students_individually: false,
-                        allowed_attempts: None,
-                        allowed_extensions: None,
-                        important_dates: false,
-                        sis_source_id: None,
-                        integration_id: None,
-                        integration_data: None,
-                        lti_context_id: &uuid,
-                        time_zone_edited: None,
-                        muted: true,
-                        now: state.now,
-                    },
-                )
-                .await?;
-                if let Some(m) = a_mig {
-                    sqlx::query("UPDATE assignments SET migration_id=$2 WHERE id=$1")
-                        .bind(created_id)
-                        .bind(m)
-                        .execute(&mut *tx)
+
+                let parent_aid = if let Some(eid) = existing_asgn_id {
+                    sqlx::query(
+                        "UPDATE assignments
+                         SET title=$2, assignment_group_id=$3, points_possible=$4, grading_type=$5,
+                             workflow_state=$6, due_at=$7, unlock_at=$8, lock_at=$9,
+                             has_sub_assignments=$10, updated_at=$11
+                         WHERE id=$1",
+                    )
+                    .bind(eid)
+                    .bind(a_title)
+                    .bind(a_ag_id)
+                    .bind(a_pts)
+                    .bind(a_gt)
+                    .bind(a_wf)
+                    .bind(a_due)
+                    .bind(a_unlock)
+                    .bind(a_lock)
+                    .bind(has_subs)
+                    .bind(state.now)
+                    .execute(pool)
+                    .await?;
+                    eid
+                } else {
+                    let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
+                        .map_err(|e| JobError::new(e.0))?;
+                    let mut tx = pool.begin().await?;
+                    let created_id = assignments_store::create_assignment_in(
+                        &mut tx,
+                        &assignments_store::NewAssignmentRow {
+                            course_id: state.context_id,
+                            root_account_id: Some(state.root_account_id),
+                            assignment_group_id: a_ag_id,
+                            title: a_title,
+                            description: Some(""),
+                            position: None,
+                            points_possible: a_pts,
+                            grading_type: a_gt,
+                            grading_standard_id: None,
+                            submission_types: "discussion_topic",
+                            workflow_state: a_wf,
+                            due_at: a_due.map(Into::into),
+                            unlock_at: a_unlock.map(Into::into),
+                            lock_at: a_lock.map(Into::into),
+                            all_day: false,
+                            all_day_date: None,
+                            only_visible_to_overrides: false,
+                            omit_from_final_grade: false,
+                            hide_in_gradebook: false,
+                            post_to_sis: false,
+                            peer_reviews: false,
+                            automatic_peer_reviews: false,
+                            peer_review_count: 0,
+                            peer_reviews_due_at: None,
+                            intra_group_peer_reviews: false,
+                            anonymous_peer_reviews: false,
+                            group_category_id: None,
+                            grade_group_students_individually: false,
+                            allowed_attempts: None,
+                            allowed_extensions: None,
+                            important_dates: false,
+                            sis_source_id: None,
+                            integration_id: None,
+                            integration_data: None,
+                            lti_context_id: &uuid,
+                            time_zone_edited: None,
+                            muted: true,
+                            now: state.now,
+                        },
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE assignments SET migration_id=COALESCE($2, migration_id), has_sub_assignments=$3 WHERE id=$1",
+                    )
+                    .bind(created_id)
+                    .bind(a_mig)
+                    .bind(has_subs)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE discussion_topics SET assignment_id=$2, updated_at=$3 WHERE id=$1",
+                    )
+                    .bind(tid)
+                    .bind(created_id)
+                    .bind(state.now)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    created_id
+                };
+
+                // Upsert SubAssignments (discussion checkpoints) & create student submissions
+                let mut sub_ids = Vec::new();
+                if let Some(subs) = sub_arr {
+                    for sa in subs {
+                        let Some(tag) = sa.get("tag").and_then(V::as_str) else { continue };
+                        let sa_mig = sa.get("migration_id").and_then(V::as_str);
+                        let sa_title = sa.get("title").and_then(V::as_str).unwrap_or(a_title);
+                        let sa_pts = sa.get("points_possible").and_then(V::as_f64);
+                        let sa_gt = sa.get("grading_type").and_then(V::as_str).unwrap_or(a_gt);
+                        let sa_wf = match sa.get("workflow_state").and_then(V::as_str) {
+                            Some("active") | None => a_wf,
+                            Some(s) => s,
+                        };
+                        let sa_due = state.shift(parse_ts(sa.get("due_at").and_then(V::as_str)));
+                        let sa_lock = state.shift(parse_ts(sa.get("lock_at").and_then(V::as_str)));
+                        let sa_unlock = state.shift(parse_ts(sa.get("unlock_at").and_then(V::as_str)));
+                        let ex_sub: Option<i64> = sqlx::query_scalar(
+                            "SELECT id FROM assignments
+                             WHERE parent_assignment_id=$1 AND type='SubAssignment'
+                               AND sub_assignment_tag=$2 AND workflow_state<>'deleted'
+                             LIMIT 1",
+                        )
+                        .bind(parent_aid)
+                        .bind(tag)
+                        .fetch_optional(pool)
                         .await?;
+                        let sid = if let Some(sid) = ex_sub {
+                            sqlx::query(
+                                "UPDATE assignments
+                                 SET title=$2, points_possible=$3, grading_type=$4, workflow_state=$5,
+                                     due_at=$6, lock_at=$7, unlock_at=$8,
+                                     migration_id=COALESCE($9, migration_id), updated_at=$10
+                                 WHERE id=$1",
+                            )
+                            .bind(sid)
+                            .bind(sa_title)
+                            .bind(sa_pts)
+                            .bind(sa_gt)
+                            .bind(sa_wf)
+                            .bind(sa_due)
+                            .bind(sa_lock)
+                            .bind(sa_unlock)
+                            .bind(sa_mig)
+                            .bind(state.now)
+                            .execute(pool)
+                            .await?;
+                            sid
+                        } else {
+                            let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
+                                .map_err(|e| JobError::new(e.0))?;
+                            let sid: i64 = sqlx::query_scalar(
+                                "INSERT INTO assignments
+                                 (context_type, context_id, root_account_id, assignment_group_id,
+                                  title, description, points_possible, grading_type, submission_types,
+                                  workflow_state, due_at, lock_at, unlock_at, lti_context_id,
+                                  type, parent_assignment_id, sub_assignment_tag, has_sub_assignments,
+                                  migration_id, muted, created_at, updated_at)
+                                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, 'discussion_topic',
+                                         $8, $9, $10, $11, $12, 'SubAssignment', $13, $14, false,
+                                         $15, true, $16, $16)
+                                 RETURNING id",
+                            )
+                            .bind(state.context_id)
+                            .bind(state.root_account_id)
+                            .bind(a_ag_id)
+                            .bind(sa_title)
+                            .bind(&final_msg)
+                            .bind(sa_pts)
+                            .bind(sa_gt)
+                            .bind(sa_wf)
+                            .bind(sa_due)
+                            .bind(sa_lock)
+                            .bind(sa_unlock)
+                            .bind(&uuid)
+                            .bind(parent_aid)
+                            .bind(tag)
+                            .bind(sa_mig)
+                            .bind(state.now)
+                            .fetch_one(pool)
+                            .await?;
+                            if let Some(mctx) = state.master_ctx.as_mut() {
+                                mctx.ensure_child_tag(
+                                    pool,
+                                    "Assignment",
+                                    sid,
+                                    sa_mig,
+                                    state.now,
+                                )
+                                .await?;
+                            }
+                            sid
+                        };
+                        sub_ids.push(sid);
+                    }
+                    if a_wf == "published" {
+                        super::blueprint::ensure_checkpoint_submissions(
+                            pool,
+                            state.context_id,
+                            state.root_account_id,
+                            parent_aid,
+                            &sub_ids,
+                            state.now,
+                        )
+                        .await?;
+                    }
                 }
-                sqlx::query(
-                    "UPDATE discussion_topics SET assignment_id=$2, updated_at=$3 WHERE id=$1",
-                )
-                .bind(tid)
-                .bind(created_id)
-                .bind(state.now)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                associate_assignment_rubric(pool, state, created_id, a_title, da).await?;
-                state.record_imported("Assignment", created_id);
+                associate_assignment_rubric(pool, state, parent_aid, a_title, da).await?;
+                state.record_imported("Assignment", parent_aid);
             }
 
             state.html_targets.push(HtmlTarget {
                 table: "discussion_topics",
                 column: "message",
                 id: tid,
-                html: message.to_string(),
+                html: final_msg,
                 context_type: "DiscussionTopic",
             });
             if is_ann {
@@ -4559,7 +5013,7 @@ async fn import_discussions_and_announcements(
                 state.discussion_topics.insert(mig_id.to_string(), tid);
                 state.asset_meta.insert(
                     ("DiscussionTopic", tid),
-                    (title.to_string(), wf.to_string()),
+                    (final_title, final_wf),
                 );
                 state.record_imported("DiscussionTopic", tid);
             }
@@ -4574,12 +5028,14 @@ async fn import_wiki_pages(
     data: &V,
     wiki_id: i64,
 ) -> Result<(), JobError> {
-    for w in data
-        .get("wikis")
-        .and_then(V::as_array)
-        .into_iter()
-        .flatten()
-    {
+    let wikis = data.get("wikis").and_then(V::as_array);
+    if wikis.is_some_and(|a| !a.is_empty()) {
+        if let Some(mctx) = state.master_ctx.as_mut() {
+            mctx.ensure_child_tag(pool, "Wiki", wiki_id, None, state.now)
+                .await?;
+        }
+    }
+    for w in wikis.into_iter().flatten() {
         if w.is_null() {
             continue;
         }
@@ -4618,7 +5074,62 @@ async fn import_wiki_pages(
         .fetch_optional(pool)
         .await?;
 
+        let mut final_title = title.to_string();
+        let mut final_body = body.map(str::to_string);
+        let mut final_wf = wf.to_string();
         let (page_id, final_url) = if let Some((eid, eurl)) = existing {
+            let mut u_editing_roles = editing_roles.map(str::to_string);
+            let mut u_publish_at = publish_at;
+            let mut u_lock_at = lock_at;
+            let mut u_unlock_at = unlock_at;
+
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                use sqlx::Row as _;
+                let cur = sqlx::query(
+                    "SELECT title, body, workflow_state, editing_roles, publish_at, lock_at, unlock_at
+                     FROM wiki_pages WHERE id = $1",
+                )
+                .bind(eid)
+                .fetch_one(pool)
+                .await?;
+                let c_title: Option<String> = cur.get("title");
+                let c_body: Option<String> = cur.get("body");
+                let c_wf: String = cur.get("workflow_state");
+                let c_er: Option<String> = cur.get("editing_roles");
+                let c_pa: Option<NaiveDateTime> = cur.get("publish_at");
+                let c_la: Option<NaiveDateTime> = cur.get("lock_at");
+                let c_ua: Option<NaiveDateTime> = cur.get("unlock_at");
+
+                let mut changed = Vec::new();
+                if c_title.as_deref() != Some(final_title.as_str()) { changed.push("title"); }
+                if c_body.as_deref().unwrap_or("") != final_body.as_deref().unwrap_or("") { changed.push("body"); }
+                if c_wf != final_wf { changed.push("workflow_state"); }
+                if u_editing_roles.is_some() && c_er != u_editing_roles { changed.push("editing_roles"); }
+                if c_pa != u_publish_at { changed.push("publish_at"); }
+                if c_la != u_lock_at { changed.push("lock_at"); }
+                if c_ua != u_unlock_at { changed.push("unlock_at"); }
+
+                let prot = mctx
+                    .protected_columns_on_update(
+                        pool,
+                        canvas_db::master_courses::RestrictedModel::WikiPage,
+                        "WikiPage",
+                        eid,
+                        mig_id,
+                        &changed,
+                        false,
+                        state.now,
+                    )
+                    .await?;
+                if prot.contains("title") { final_title = c_title.unwrap_or_default(); }
+                if prot.contains("body") { final_body = c_body; }
+                if prot.contains("workflow_state") { final_wf = c_wf; }
+                if prot.contains("editing_roles") { u_editing_roles = c_er; }
+                if prot.contains("publish_at") { u_publish_at = c_pa; }
+                if prot.contains("lock_at") { u_lock_at = c_la; }
+                if prot.contains("unlock_at") { u_unlock_at = c_ua; }
+            }
+
             sqlx::query(
                 "UPDATE wiki_pages
                  SET title=$2, body=$3, workflow_state=$4, editing_roles=COALESCE($5, editing_roles),
@@ -4626,14 +5137,14 @@ async fn import_wiki_pages(
                  WHERE id=$1",
             )
             .bind(eid)
-            .bind(title)
-            .bind(body)
-            .bind(wf)
-            .bind(editing_roles)
+            .bind(&final_title)
+            .bind(final_body.as_deref())
+            .bind(&final_wf)
+            .bind(u_editing_roles.as_deref())
             .bind(todo_date)
-            .bind(publish_at)
-            .bind(lock_at)
-            .bind(unlock_at)
+            .bind(u_publish_at)
+            .bind(u_lock_at)
+            .bind(u_unlock_at)
             .bind(state.now)
             .execute(pool)
             .await?;
@@ -4662,10 +5173,10 @@ async fn import_wiki_pages(
                     context_type: "Course",
                     context_id: state.context_id,
                     root_account_id: state.root_account_id,
-                    title,
+                    title: &final_title,
                     url: &candidate,
-                    body,
-                    workflow_state: wf,
+                    body: final_body.as_deref(),
+                    workflow_state: &final_wf,
                     user_id: state.user_id,
                     editing_roles,
                     protected_editing: false,
@@ -4704,6 +5215,10 @@ async fn import_wiki_pages(
                 .map_err(|e| JobError::new(e.0))?;
             pages_store::insert_version(&mut tx, page.id, &yaml, state.now).await?;
             tx.commit().await?;
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                mctx.ensure_child_tag(pool, "WikiPage", page.id, Some(mig_id), state.now)
+                    .await?;
+            }
             (page.id, candidate)
         };
 
@@ -4717,12 +5232,12 @@ async fn import_wiki_pages(
             .execute(pool)
             .await?;
         }
-        if let Some(b) = body {
+        if let Some(b) = final_body {
             state.html_targets.push(HtmlTarget {
                 table: "wiki_pages",
                 column: "body",
                 id: page_id,
-                html: b.to_string(),
+                html: b,
                 context_type: "WikiPage",
             });
         }
@@ -4731,7 +5246,7 @@ async fn import_wiki_pages(
             .insert(mig_id.to_string(), (page_id, final_url));
         state.asset_meta.insert(
             ("WikiPage", page_id),
-            (title.to_string(), wf.to_string()),
+            (final_title, final_wf),
         );
         state.record_imported("WikiPage", page_id);
     }
@@ -4760,11 +5275,24 @@ async fn import_assignments(
         }
         let title = a.get("title").and_then(V::as_str).unwrap_or("Assignment");
         let desc = a.get("description").and_then(V::as_str);
-        let ag_id = a
+        let mut ag_id_opt = a
             .get("assignment_group_migration_id")
             .and_then(V::as_str)
-            .and_then(|m| state.assignment_groups.get(m).copied())
-            .unwrap_or(default_ag_id);
+            .and_then(|m| state.assignment_groups.get(m).copied());
+        if ag_id_opt.is_none() {
+            if let Some(agm) = a.get("assignment_group_migration_id").and_then(V::as_str) {
+                ag_id_opt = sqlx::query_scalar(
+                    "SELECT id FROM assignment_groups
+                     WHERE context_type='Course' AND context_id=$1 AND migration_id=$2
+                       AND workflow_state<>'deleted' LIMIT 1",
+                )
+                .bind(state.context_id)
+                .bind(agm)
+                .fetch_optional(pool)
+                .await?;
+            }
+        }
+        let ag_id = ag_id_opt.unwrap_or(default_ag_id);
         let gs_id = a
             .get("grading_standard_migration_id")
             .and_then(V::as_str)
@@ -4800,7 +5328,80 @@ async fn import_assignments(
         .fetch_optional(pool)
         .await?;
 
+        let mut final_title = title.to_string();
+        let mut final_desc = desc.map(str::to_string);
+        let mut final_wf = wf.to_string();
         let asgn_id = if let Some(eid) = existing {
+            let mut u_ag_id = ag_id;
+            let mut u_pts = a.get("points_possible").and_then(V::as_f64);
+            let mut u_gt = grading_type.to_string();
+            let mut u_sub_types = sub_types.to_string();
+            let mut u_due_at = due_at;
+            let mut u_lock_at = lock_at;
+            let mut u_unlock_at = unlock_at;
+            let mut u_omit = flag("omit_from_final_grade");
+
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                use sqlx::Row as _;
+                let cur = sqlx::query(
+                    "SELECT title, description, assignment_group_id, points_possible,
+                            grading_type, submission_types, workflow_state,
+                            due_at, lock_at, unlock_at, omit_from_final_grade
+                     FROM assignments WHERE id = $1",
+                )
+                .bind(eid)
+                .fetch_one(pool)
+                .await?;
+                let c_title: Option<String> = cur.get("title");
+                let c_desc: Option<String> = cur.get("description");
+                let c_ag: Option<i64> = cur.get("assignment_group_id");
+                let c_pts: Option<f64> = cur.get("points_possible");
+                let c_gt: Option<String> = cur.get("grading_type");
+                let c_st: Option<String> = cur.get("submission_types");
+                let c_wf: String = cur.get("workflow_state");
+                let c_due: Option<NaiveDateTime> = cur.get("due_at");
+                let c_lock: Option<NaiveDateTime> = cur.get("lock_at");
+                let c_unlock: Option<NaiveDateTime> = cur.get("unlock_at");
+                let c_omit: Option<bool> = cur.get("omit_from_final_grade");
+
+                let mut changed = Vec::new();
+                if c_title.as_deref() != Some(final_title.as_str()) { changed.push("title"); }
+                if c_desc.as_deref().unwrap_or("") != final_desc.as_deref().unwrap_or("") { changed.push("description"); }
+                if c_ag != Some(u_ag_id) { changed.push("assignment_group_id"); }
+                if c_pts != u_pts { changed.push("points_possible"); }
+                if c_gt.as_deref() != Some(u_gt.as_str()) { changed.push("grading_type"); }
+                if c_st.as_deref() != Some(u_sub_types.as_str()) { changed.push("submission_types"); }
+                if c_wf != final_wf { changed.push("workflow_state"); }
+                if c_due != u_due_at { changed.push("due_at"); }
+                if c_lock != u_lock_at { changed.push("lock_at"); }
+                if c_unlock != u_unlock_at { changed.push("unlock_at"); }
+                if c_omit.unwrap_or(false) != u_omit { changed.push("omit_from_final_grade"); }
+
+                let prot = mctx
+                    .protected_columns_on_update(
+                        pool,
+                        canvas_db::master_courses::RestrictedModel::Assignment,
+                        "Assignment",
+                        eid,
+                        mig_id,
+                        &changed,
+                        false,
+                        state.now,
+                    )
+                    .await?;
+                if prot.contains("title") { final_title = c_title.unwrap_or_default(); }
+                if prot.contains("description") { final_desc = c_desc; }
+                if prot.contains("assignment_group_id") { u_ag_id = c_ag.unwrap_or(u_ag_id); }
+                if prot.contains("points_possible") { u_pts = c_pts; }
+                if prot.contains("grading_type") { u_gt = c_gt.unwrap_or(u_gt); }
+                if prot.contains("submission_types") { u_sub_types = c_st.unwrap_or(u_sub_types); }
+                if prot.contains("workflow_state") { final_wf = c_wf; }
+                if prot.contains("due_at") { u_due_at = c_due; }
+                if prot.contains("lock_at") { u_lock_at = c_lock; }
+                if prot.contains("unlock_at") { u_unlock_at = c_unlock; }
+                if prot.contains("omit_from_final_grade") { u_omit = c_omit.unwrap_or(false); }
+            }
+
             sqlx::query(
                 "UPDATE assignments
                  SET title=$2, description=$3, assignment_group_id=$4, points_possible=$5,
@@ -4811,19 +5412,19 @@ async fn import_assignments(
                  WHERE id=$1",
             )
             .bind(eid)
-            .bind(title)
-            .bind(desc)
-            .bind(ag_id)
-            .bind(a.get("points_possible").and_then(V::as_f64))
-            .bind(grading_type)
+            .bind(&final_title)
+            .bind(final_desc.as_deref())
+            .bind(u_ag_id)
+            .bind(u_pts)
+            .bind(&u_gt)
             .bind(gs_id)
-            .bind(sub_types)
-            .bind(wf)
-            .bind(due_at)
-            .bind(lock_at)
-            .bind(unlock_at)
+            .bind(&u_sub_types)
+            .bind(&final_wf)
+            .bind(u_due_at)
+            .bind(u_lock_at)
+            .bind(u_unlock_at)
             .bind(num("position"))
-            .bind(flag("omit_from_final_grade"))
+            .bind(u_omit)
             .bind(flag("hide_in_gradebook"))
             .bind(flag("post_to_sis"))
             .bind(state.now)
@@ -4840,14 +5441,14 @@ async fn import_assignments(
                     course_id: state.context_id,
                     root_account_id: Some(state.root_account_id),
                     assignment_group_id: ag_id,
-                    title,
-                    description: desc,
+                    title: &final_title,
+                    description: final_desc.as_deref(),
                     position: num("position"),
                     points_possible: a.get("points_possible").and_then(V::as_f64),
                     grading_type,
                     grading_standard_id: gs_id,
                     submission_types: sub_types,
-                    workflow_state: wf,
+                    workflow_state: &final_wf,
                     due_at: due_at.map(Into::into),
                     unlock_at: unlock_at.map(Into::into),
                     lock_at: lock_at.map(Into::into),
@@ -4917,8 +5518,70 @@ async fn import_assignments(
             )
             .await?;
             tx.commit().await?;
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                mctx.ensure_child_tag(pool, "Assignment", id, Some(mig_id), state.now)
+                    .await?;
+                if final_wf == "published" {
+                    super::blueprint::ensure_checkpoint_submissions(
+                        pool,
+                        state.context_id,
+                        state.root_account_id,
+                        id,
+                        &[],
+                        state.now,
+                    )
+                    .await?;
+                }
+            }
             id
         };
+
+        // External tool tag on external_tool assignments
+        if let Some(ext_url) = a.get("external_tool_url").and_then(V::as_str).filter(|s| !s.is_empty()) {
+            let ex_tag: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM content_tags
+                 WHERE context_type='Assignment' AND context_id=$1
+                   AND tag_type='external_tool' AND workflow_state<>'deleted'
+                 LIMIT 1",
+            )
+            .bind(asgn_id)
+            .fetch_optional(pool)
+            .await?;
+            let ct_id: i64 = if let Some(tid) = ex_tag {
+                sqlx::query(
+                    "UPDATE content_tags SET url=$2, new_tab=$3, updated_at=$4 WHERE id=$1",
+                )
+                .bind(tid)
+                .bind(ext_url)
+                .bind(flag("external_tool_new_tab"))
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+                tid
+            } else {
+                sqlx::query_scalar(
+                    "INSERT INTO content_tags
+                     (context_type, context_id, context_code, content_type, tag_type,
+                      url, new_tab, migration_id, workflow_state, root_account_id, created_at, updated_at)
+                     VALUES ('Assignment', $1, $2, 'ContextExternalTool', 'external_tool',
+                             $3, $4, $5, 'active', $6, $7, $7)
+                     RETURNING id",
+                )
+                .bind(asgn_id)
+                .bind(format!("assignment_{asgn_id}"))
+                .bind(ext_url)
+                .bind(flag("external_tool_new_tab"))
+                .bind(mig_id)
+                .bind(state.root_account_id)
+                .bind(state.now)
+                .fetch_one(pool)
+                .await?
+            };
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                mctx.ensure_child_tag(pool, "ContentTag", ct_id, Some(mig_id), state.now)
+                    .await?;
+            }
+        }
 
         // Associate rubric if referenced
         associate_assignment_rubric(pool, state, asgn_id, title, a).await?;
@@ -4935,12 +5598,12 @@ async fn import_assignments(
             }
         }
 
-        if let Some(d) = desc {
+        if let Some(d) = final_desc {
             state.html_targets.push(HtmlTarget {
                 table: "assignments",
                 column: "description",
                 id: asgn_id,
-                html: d.to_string(),
+                html: d,
                 context_type: "Assignment",
             });
         }
@@ -4948,8 +5611,8 @@ async fn import_assignments(
         state.asset_meta.insert(
             ("Assignment", asgn_id),
             (
-                title.to_string(),
-                if wf == "published" { "active".into() } else { wf.to_string() },
+                final_title,
+                if final_wf == "published" { "active".into() } else { final_wf },
             ),
         );
         state.record_imported("Assignment", asgn_id);
@@ -5097,6 +5760,10 @@ async fn import_context_modules(
         };
         if !mig_id.is_empty() {
             state.modules.insert(mig_id.to_string(), mid);
+            if let Some(mctx) = state.master_ctx.as_mut() {
+                mctx.ensure_child_tag(pool, "ContextModule", mid, Some(mig_id), state.now)
+                    .await?;
+            }
         }
         state.record_imported("ContextModule", mid);
 
@@ -5252,6 +5919,10 @@ async fn import_context_modules(
             };
             if !item_mig.is_empty() {
                 state.module_items.insert(item_mig.to_string(), tag_id);
+                if let Some(mctx) = state.master_ctx.as_mut() {
+                    mctx.ensure_child_tag(pool, "ContentTag", tag_id, Some(item_mig), state.now)
+                        .await?;
+                }
             }
             state.record_imported("ContentTag", tag_id);
         }
@@ -5441,41 +6112,98 @@ async fn import_course_paces(
     state: &mut ImportState,
     data: &V,
 ) -> Result<(), JobError> {
-    for cp in data
+    let paces = data
         .get("course_paces")
         .and_then(V::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if paces.is_empty() {
+        return Ok(());
+    }
+    // Preload module items by migration_id for pace item linking
+    let mod_item_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, migration_id FROM content_tags
+         WHERE context_type='Course' AND context_id=$1
+           AND tag_type='context_module' AND workflow_state<>'deleted'
+           AND migration_id IS NOT NULL",
+    )
+    .bind(state.context_id)
+    .fetch_all(pool)
+    .await?;
+    let mod_items_by_mig: HashMap<String, i64> = mod_item_rows
         .into_iter()
-        .flatten()
-    {
+        .filter_map(|(id, m)| Some((m?, id)))
+        .collect();
+
+    for cp in &paces {
         let Some(mig_id) = cp.get("migration_id").and_then(V::as_str) else {
             continue;
         };
-        let end_date = parse_ts(cp.get("end_date").and_then(V::as_str)).map(|d| d.date());
+        let end_date = parse_ts(cp.get("end_date").and_then(V::as_str))
+            .map(|d| d.date())
+            .or_else(|| {
+                cp.get("end_date")
+                    .and_then(V::as_str)
+                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            });
         let published_at = parse_ts(cp.get("published_at").and_then(V::as_str));
         let wf = cp
             .get("workflow_state")
             .and_then(V::as_str)
             .unwrap_or("active");
+        let skip_days: Vec<String> = cp
+            .get("selected_days_to_skip")
+            .and_then(V::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["sat".into(), "sun".into()]);
+        let excl_wknd = cp
+            .get("exclude_weekends")
+            .and_then(V::as_bool)
+            .unwrap_or(true);
+        let hard_end = cp
+            .get("hard_end_dates")
+            .and_then(V::as_bool)
+            .unwrap_or(false);
+        let ttc = cp
+            .get("time_to_complete_calendar_days")
+            .and_then(V::as_i64)
+            .map(|v| v as i32);
+
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM course_paces WHERE course_id=$1 AND migration_id=$2 LIMIT 1",
+            "SELECT id FROM course_paces
+             WHERE course_id=$1 AND course_section_id IS NULL AND user_id IS NULL
+               AND (migration_id=$2 OR workflow_state=$3)
+               AND workflow_state<>'deleted'
+             ORDER BY CASE WHEN migration_id=$2 THEN 0 ELSE 1 END, id ASC
+             LIMIT 1",
         )
         .bind(state.context_id)
         .bind(mig_id)
+        .bind(wf)
         .fetch_optional(pool)
         .await?;
+
         let cpid = if let Some(id) = existing {
             sqlx::query(
                 "UPDATE course_paces
                  SET workflow_state=$2, end_date=$3, published_at=$4, exclude_weekends=$5,
-                     hard_end_dates=$6, updated_at=$7
+                     hard_end_dates=$6, selected_days_to_skip=$7,
+                     time_to_complete_calendar_days=$8, migration_id=$9, updated_at=$10
                  WHERE id=$1",
             )
             .bind(id)
             .bind(wf)
             .bind(end_date)
             .bind(published_at)
-            .bind(cp.get("exclude_weekends").and_then(V::as_bool).unwrap_or(true))
-            .bind(cp.get("hard_end_dates").and_then(V::as_bool).unwrap_or(false))
+            .bind(excl_wknd)
+            .bind(hard_end)
+            .bind(&skip_days)
+            .bind(ttc)
+            .bind(mig_id)
             .bind(state.now)
             .execute(pool)
             .await?;
@@ -5484,27 +6212,92 @@ async fn import_course_paces(
             sqlx::query_scalar(
                 "INSERT INTO course_paces
                  (course_id, workflow_state, end_date, published_at, exclude_weekends,
-                  hard_end_dates, time_to_complete_calendar_days, migration_id,
-                  root_account_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10) RETURNING id",
+                  hard_end_dates, selected_days_to_skip, time_to_complete_calendar_days,
+                  migration_id, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) RETURNING id",
             )
             .bind(state.context_id)
             .bind(wf)
             .bind(end_date)
             .bind(published_at)
-            .bind(cp.get("exclude_weekends").and_then(V::as_bool).unwrap_or(true))
-            .bind(cp.get("hard_end_dates").and_then(V::as_bool).unwrap_or(false))
-            .bind(
-                cp.get("time_to_complete_calendar_days")
-                    .and_then(V::as_i64)
-                    .map(|v| v as i32),
-            )
+            .bind(excl_wknd)
+            .bind(hard_end)
+            .bind(&skip_days)
+            .bind(ttc)
             .bind(mig_id)
             .bind(state.root_account_id)
             .bind(state.now)
             .fetch_one(pool)
             .await?
         };
+        if let Some(mctx) = state.master_ctx.as_mut() {
+            mctx.ensure_child_tag(pool, "CoursePace", cpid, Some(mig_id), state.now)
+                .await?;
+        }
+        let skip_items = if let Some(mctx) = state.master_ctx.as_mut() {
+            mctx.is_course_pace_duration_skipped(pool, cpid, mig_id, state.now)
+                .await?
+        } else {
+            false
+        };
+        if !skip_items {
+            for mi in cp
+                .get("module_items")
+                .and_then(V::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(mi_mig) = mi.get("module_item_migration_id").and_then(V::as_str) else {
+                    continue;
+                };
+                let Some(&mod_item_id) = mod_items_by_mig
+                    .get(mi_mig)
+                    .or_else(|| state.module_items.get(mi_mig))
+                else {
+                    continue;
+                };
+                let dur = mi.get("duration").and_then(V::as_i64).unwrap_or(0) as i32;
+                let pace_item_mig = mi.get("pace_item_migration_id").and_then(V::as_str);
+                let ex_cpmi: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM course_pace_module_items
+                     WHERE course_pace_id=$1 AND module_item_id=$2 LIMIT 1",
+                )
+                .bind(cpid)
+                .bind(mod_item_id)
+                .fetch_optional(pool)
+                .await?;
+                let cpmi_id = if let Some(id) = ex_cpmi {
+                    sqlx::query(
+                        "UPDATE course_pace_module_items
+                         SET duration=$2, migration_id=COALESCE($3, migration_id), updated_at=$4
+                         WHERE id=$1",
+                    )
+                    .bind(id)
+                    .bind(dur)
+                    .bind(pace_item_mig)
+                    .bind(state.now)
+                    .execute(pool)
+                    .await?;
+                    id
+                } else {
+                    sqlx::query_scalar(
+                        "INSERT INTO course_pace_module_items
+                         (course_pace_id, module_item_id, duration, migration_id,
+                          root_account_id, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id",
+                    )
+                    .bind(cpid)
+                    .bind(mod_item_id)
+                    .bind(dur)
+                    .bind(pace_item_mig)
+                    .bind(state.root_account_id)
+                    .bind(state.now)
+                    .fetch_one(pool)
+                    .await?
+                };
+                state.record_imported("CoursePaceModuleItem", cpmi_id);
+            }
+        }
         state.record_imported("CoursePace", cpid);
     }
     Ok(())
@@ -5576,6 +6369,9 @@ async fn import_course_settings(
     let Some(cs) = data.get("course").and_then(V::as_object) else {
         return Ok(());
     };
+    if cs.is_empty() || (cs.len() == 1 && cs.contains_key("syllabus_body")) {
+        return Ok(());
+    }
     let gs_id = cs
         .get("grading_standard_identifier_ref")
         .and_then(V::as_str)
@@ -5959,74 +6755,8 @@ async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Re
 }
 
 // =========================================================================
-// Blueprint / Master Course Helpers & Post-Import Helpers
+// Post-Import Helpers (Blueprint helpers live in cartridge::blueprint)
 // =========================================================================
-
-async fn process_master_deletions(
-    pool: &PgPool,
-    course_id: i64,
-    deletions: &V,
-    deferred_only: bool,
-    now: NaiveDateTime,
-) -> Result<(), JobError> {
-    let Some(map) = deletions.as_object() else {
-        return Ok(());
-    };
-    for (kind, ids_val) in map {
-        let is_deferred = matches!(kind.as_str(), "LearningOutcome" | "AssignmentGroup");
-        if is_deferred != deferred_only {
-            continue;
-        }
-        let ids: Vec<String> = ids_val
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        if ids.is_empty() {
-            continue;
-        }
-        let sql = match kind.as_str() {
-            "Assignment" => "UPDATE assignments SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "AssignmentGroup" => "UPDATE assignment_groups SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "Attachment" => "UPDATE attachments SET file_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "ContextModule" => "UPDATE context_modules SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "DiscussionTopic" | "Announcement" => "UPDATE discussion_topics SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "Quizzes::Quiz" => "UPDATE quizzes SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "WikiPage" => "UPDATE wiki_pages SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            "LearningOutcome" => "UPDATE learning_outcomes SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
-            _ => continue,
-        };
-        sqlx::query(sql)
-            .bind(course_id)
-            .bind(&ids)
-            .bind(now)
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
-}
-
-async fn update_master_migration_state(
-    pool: &PgPool,
-    master_migration_id: i64,
-    state: &str,
-    now: NaiveDateTime,
-) -> Result<(), JobError> {
-    let completed_at = if state == "completed" { Some(now) } else { None };
-    sqlx::query(
-        "UPDATE master_courses_master_migrations
-         SET workflow_state=$2, imports_completed_at=COALESCE($3, imports_completed_at), updated_at=$4
-         WHERE id=$1",
-    )
-    .bind(master_migration_id)
-    .bind(state)
-    .bind(completed_at)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
 
 async fn insert_imported_into_module(
     pool: &PgPool,

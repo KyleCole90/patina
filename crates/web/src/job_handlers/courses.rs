@@ -53,6 +53,9 @@ pub(super) const TAGS: &[&str] = &[
     report::TAG,
     "CoursePacing::RemoveOverridesService.call",
     "ConditionalRelease::Service.release_mastery_paths_content_in_course",
+    cartridge::blueprint::PERFORM_EXPORTS_TAG,
+    cartridge::blueprint::START_NEW_MIGRATION_TAG,
+    cartridge::blueprint::DESTROY_SUBSCRIPTIONS_TAG,
 ];
 
 fn ids(values: &[R]) -> Result<Vec<i64>, JobError> {
@@ -445,7 +448,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         return Ok(());
     }
     if call.tag == QTI {
-        if archive::converter_absent() {
+        if cartridge::convert::qti_converter_absent() {
             return archive::disabled_qti(env, call).await;
         }
         let id = match (call.field("migration_id"), call.args.first()) {
@@ -466,6 +469,15 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     }
     if call.tag == "ContentMigration#queue_migration" {
         return retry_migration(env, call).await;
+    }
+    if call.tag == cartridge::blueprint::PERFORM_EXPORTS_TAG {
+        return cartridge::blueprint::perform_exports(env, call).await;
+    }
+    if call.tag == cartridge::blueprint::START_NEW_MIGRATION_TAG {
+        return cartridge::blueprint::start_new_migration(env, call).await;
+    }
+    if call.tag == cartridge::blueprint::DESTROY_SUBSCRIPTIONS_TAG {
+        return cartridge::blueprint::destroy_subscriptions(env, call).await;
     }
     if let R::ActiveRecord { class, id } = &call.receiver
         && class == "Course"
@@ -842,6 +854,13 @@ pub(super) async fn on_permanent_failure(
                 let _ =
                     cartridge::importer::fail_content_migration(env, id, &error.message, "error")
                         .await;
+            }
+        }
+        cartridge::blueprint::PERFORM_EXPORTS_TAG => {
+            if let R::ActiveRecord { class, id } = &call.receiver
+                && class == "MasterCourses::MasterMigration"
+            {
+                let _ = cartridge::blueprint::fail_export_with_error(env, *id, &error.message).await;
             }
         }
         _ => {}
