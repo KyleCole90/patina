@@ -305,3 +305,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) fn plannable(op: &Op, field: &Sel, vars: &Map<String, Value>) -> bool {
+    prepare(op, field, vars).is_some()
+}

@@ -197,7 +197,7 @@ fn shape(field: &Sel) -> bool {
         })
 }
 
-fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
+pub(super) fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
         "upsertStandardGradeStatus" => (
             "UpsertStandardGradeStatusInput!",

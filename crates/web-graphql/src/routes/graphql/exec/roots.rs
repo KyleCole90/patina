@@ -1,6 +1,8 @@
 //! Scalar fields on object roots. Check the entire selection before
 //! loading anything, then reuse the same node permissions as projections.
 
+#[cfg(test)]
+mod coverage;
 mod audit;
 mod grading_settings;
 mod learning;
