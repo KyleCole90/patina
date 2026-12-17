@@ -4,11 +4,26 @@ use roxmltree::{Document, Node};
 use std::fmt::Write;
 
 pub fn key(asset_string: &str, prefix: &str, global: bool) -> String {
+    key_on_shard(asset_string, prefix, global, 0)
+}
+
+pub fn key_on_shard(asset_string: &str, prefix: &str, global: bool, shard_id: i64) -> String {
     let scope = if global { 'g' } else { 'i' };
-    format!(
-        "{scope}{}",
-        md5_hex(format!("{prefix}{asset_string}").as_bytes())
-    )
+    let globalized;
+    let body = if global && shard_id > 0 {
+        if let Some((head, tail)) = asset_string.rsplit_once('_')
+            && let Ok(id) = tail.parse::<i64>()
+            && id < canvas_core::id::IDS_PER_SHARD
+        {
+            globalized = format!("{head}_{}", shard_id * canvas_core::id::IDS_PER_SHARD + id);
+            globalized.as_str()
+        } else {
+            asset_string
+        }
+    } else {
+        asset_string
+    };
+    format!("{scope}{}", md5_hex(format!("{prefix}{body}").as_bytes()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -12,7 +12,7 @@ pub mod moodle;
 mod moodle_ab_tests;
 pub mod qti;
 pub mod store;
-pub use manifest::{Manifest, Resource, Version, key};
+pub use manifest::{Manifest, Resource, Version, key, key_on_shard};
 use manifest::{attr, child};
 use roxmltree::{Document, Node};
 use serde_json::{Value as V, json};

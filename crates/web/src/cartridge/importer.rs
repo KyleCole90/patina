@@ -116,6 +116,28 @@ pub fn json_to_ruby(v: &V) -> R {
     }
 }
 
+fn json_to_ruby_sym_keys(v: &V) -> R {
+    match v {
+        V::Null => R::Nil,
+        V::Bool(b) => R::Bool(*b),
+        V::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                R::Int(i)
+            } else {
+                R::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        V::String(s) => R::Str(s.clone()),
+        V::Array(arr) => R::Array(arr.iter().map(json_to_ruby_sym_keys).collect()),
+        V::Object(map) => R::Hash(
+            map.iter()
+                .filter(|(_, val)| !val.is_null())
+                .map(|(k, val)| (R::Symbol(k.clone()), json_to_ruby_sym_keys(val)))
+                .collect(),
+        ),
+    }
+}
+
 fn update_yaml_settings(raw: Option<&str>, updates: &[(&str, R)]) -> String {
     let mut entries = yaml_hash_entries_lenient(raw);
     let hwia = raw.is_some_and(|s| {
@@ -2859,7 +2881,59 @@ async fn import_rubrics(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         let title = r.get("title").and_then(V::as_str).unwrap_or("Rubric");
         let desc = r.get("description").and_then(V::as_str);
         let pts = r.get("points_possible").and_then(V::as_f64);
-        let data_yaml = encode_ruby(&json_to_ruby(r.get("data").unwrap_or(&json!([]))));
+        let raw_criteria = r
+            .get("data")
+            .and_then(V::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut resolved_criteria: Vec<R> = Vec::with_capacity(raw_criteria.len());
+        let mut aligned_outcome_ids: Vec<i64> = Vec::new();
+        for mut crit in raw_criteria {
+            if let Some(obj) = crit.as_object_mut() {
+                let mut resolved_lo: Option<i64> = None;
+                if let Some(lo_mig) = obj
+                    .get("learning_outcome_migration_id")
+                    .and_then(V::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(&oid) = state.learning_outcomes.get(lo_mig) {
+                        resolved_lo = Some(oid);
+                    } else {
+                        resolved_lo = sqlx::query_scalar(
+                            "SELECT id FROM learning_outcomes
+                             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+                             LIMIT 1",
+                        )
+                        .bind(state.context_id)
+                        .bind(lo_mig)
+                        .fetch_optional(pool)
+                        .await?;
+                    }
+                } else if let Some(ext_id) = obj
+                    .get("learning_outcome_external_identifier")
+                    .and_then(V::as_str)
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    let exists: Option<i64> = sqlx::query_scalar(
+                        "SELECT id FROM learning_outcomes WHERE id=$1 AND workflow_state<>'deleted' LIMIT 1",
+                    )
+                    .bind(ext_id)
+                    .fetch_optional(pool)
+                    .await?;
+                    resolved_lo = exists;
+                }
+                obj.remove("learning_outcome_migration_id");
+                obj.remove("learning_outcome_external_identifier");
+                if let Some(oid) = resolved_lo {
+                    obj.insert("learning_outcome_id".into(), json!(oid));
+                    if !aligned_outcome_ids.contains(&oid) {
+                        aligned_outcome_ids.push(oid);
+                    }
+                }
+            }
+            resolved_criteria.push(json_to_ruby_sym_keys(&crit));
+        }
+        let data_yaml = encode_ruby(&R::Array(resolved_criteria));
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM rubrics
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
@@ -2921,8 +2995,138 @@ async fn import_rubrics(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             .fetch_one(pool)
             .await?
         };
+        // Sync Rubric#update_alignments (`content_tags` with `tag_type = 'learning_outcome'`)
+        if !aligned_outcome_ids.is_empty() {
+            sqlx::query(
+                "UPDATE content_tags SET workflow_state='deleted', updated_at=$3
+                 WHERE content_type='Rubric' AND content_id=$1 AND tag_type='learning_outcome'
+                   AND workflow_state<>'deleted' AND NOT (learning_outcome_id = ANY($2))",
+            )
+            .bind(rid)
+            .bind(&aligned_outcome_ids)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            for &lo_id in &aligned_outcome_ids {
+                let tag_exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM content_tags
+                     WHERE content_type='Rubric' AND content_id=$1 AND tag_type='learning_outcome'
+                       AND learning_outcome_id=$2 AND context_type='Course' AND context_id=$3
+                       AND workflow_state<>'deleted'
+                     LIMIT 1",
+                )
+                .bind(rid)
+                .bind(lo_id)
+                .bind(state.context_id)
+                .fetch_optional(pool)
+                .await?;
+                if tag_exists.is_none() {
+                    sqlx::query(
+                        "INSERT INTO content_tags
+                         (content_id, content_type, context_id, context_type, context_code,
+                          tag, tag_type, learning_outcome_id, workflow_state, root_account_id,
+                          created_at, updated_at)
+                         VALUES ($1, 'Rubric', $2, 'Course', $3, 'explicit_mastery',
+                                 'learning_outcome', $4, 'active', $5, $6, $6)",
+                    )
+                    .bind(rid)
+                    .bind(state.context_id)
+                    .bind(&ctx_code)
+                    .bind(lo_id)
+                    .bind(state.root_account_id)
+                    .bind(state.now)
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        }
+        // Bookmark rubric in destination course (`RubricImporter.process_rubric_association`)
+        let course_ra_exists: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM rubric_associations
+             WHERE rubric_id=$1 AND context_type='Course' AND context_id=$2
+               AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(rid)
+        .bind(state.context_id)
+        .fetch_optional(pool)
+        .await?;
+        if course_ra_exists.is_none() {
+            sqlx::query(
+                "INSERT INTO rubric_associations
+                 (rubric_id, association_type, association_id, use_for_grading, title,
+                  purpose, bookmarked, context_type, context_id, context_code,
+                  root_account_id, workflow_state, created_at, updated_at)
+                 VALUES ($1, 'Course', $2, false, $3, 'bookmark', true, 'Course', $2, $4,
+                         $5, 'active', $6, $6)",
+            )
+            .bind(rid)
+            .bind(state.context_id)
+            .bind(title)
+            .bind(&ctx_code)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+        }
         state.rubrics.insert(mig_id.to_string(), rid);
         state.record_imported("Rubric", rid);
+    }
+    Ok(())
+}
+
+async fn associate_assignment_rubric(
+    pool: &PgPool,
+    state: &ImportState,
+    asgn_id: i64,
+    title: &str,
+    a: &V,
+) -> Result<(), JobError> {
+    let rid = if let Some(rmig) = a.get("rubric_migration_id").and_then(V::as_str) {
+        state.rubrics.get(rmig).copied()
+    } else {
+        None
+    }
+    .or_else(|| {
+        a.get("rubric_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+    });
+    let Some(rid) = rid else {
+        return Ok(());
+    };
+    let flag = |k: &str| a.get(k).and_then(V::as_bool).unwrap_or(false);
+    let ra_exists: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM rubric_associations
+         WHERE rubric_id=$1 AND association_type='Assignment' AND association_id=$2 AND workflow_state<>'deleted'
+         LIMIT 1",
+    )
+    .bind(rid)
+    .bind(asgn_id)
+    .fetch_optional(pool)
+    .await?;
+    if ra_exists.is_none() {
+        sqlx::query(
+            "INSERT INTO rubric_associations
+             (rubric_id, association_type, association_id, use_for_grading, title,
+              purpose, context_type, context_id, context_code, hide_score_total,
+              hide_points, hide_outcome_results, root_account_id, workflow_state,
+              created_at, updated_at)
+             VALUES ($1, 'Assignment', $2, $3, $4, 'grading', 'Course', $5, $6,
+                     $7, $8, $9, $10, 'active', $11, $11)",
+        )
+        .bind(rid)
+        .bind(asgn_id)
+        .bind(flag("rubric_use_for_grading"))
+        .bind(title)
+        .bind(state.context_id)
+        .bind(format!("course_{}", state.context_id))
+        .bind(flag("rubric_hide_score_total"))
+        .bind(flag("rubric_hide_points"))
+        .bind(flag("rubric_hide_outcome_results"))
+        .bind(state.root_account_id)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
     }
     Ok(())
 }
@@ -3899,6 +4103,7 @@ async fn import_discussions_and_announcements(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                associate_assignment_rubric(pool, state, created_id, a_title, da).await?;
                 state.record_imported("Assignment", created_id);
             }
 
@@ -4278,43 +4483,7 @@ async fn import_assignments(
         };
 
         // Associate rubric if referenced
-        if let Some(rmig) = a.get("rubric_migration_id").and_then(V::as_str) {
-            if let Some(&rid) = state.rubrics.get(rmig) {
-                let ra_exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM rubric_associations
-                     WHERE rubric_id=$1 AND association_type='Assignment' AND association_id=$2 AND workflow_state<>'deleted'
-                     LIMIT 1",
-                )
-                .bind(rid)
-                .bind(asgn_id)
-                .fetch_optional(pool)
-                .await?;
-                if ra_exists.is_none() {
-                    sqlx::query(
-                        "INSERT INTO rubric_associations
-                         (rubric_id, association_type, association_id, use_for_grading, title,
-                          purpose, context_type, context_id, context_code, hide_score_total,
-                          hide_points, hide_outcome_results, root_account_id, workflow_state,
-                          created_at, updated_at)
-                         VALUES ($1, 'Assignment', $2, $3, $4, 'grading', 'Course', $5, $6,
-                                 $7, $8, $9, $10, 'active', $11, $11)",
-                    )
-                    .bind(rid)
-                    .bind(asgn_id)
-                    .bind(flag("rubric_use_for_grading"))
-                    .bind(title)
-                    .bind(state.context_id)
-                    .bind(format!("course_{}", state.context_id))
-                    .bind(flag("rubric_hide_score_total"))
-                    .bind(flag("rubric_hide_points"))
-                    .bind(flag("rubric_hide_outcome_results"))
-                    .bind(state.root_account_id)
-                    .bind(state.now)
-                    .execute(pool)
-                    .await?;
-                }
-            }
-        }
+        associate_assignment_rubric(pool, state, asgn_id, title, a).await?;
 
         // Link to quiz if quiz_migration_id is present
         if let Some(qmig) = a.get("quiz_migration_id").and_then(V::as_str) {

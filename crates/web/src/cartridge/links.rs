@@ -73,12 +73,40 @@ impl ExportLinkContext {
                             .map(|s| s.replace(' ', "%20"))
                             .collect::<Vec<_>>()
                             .join("/");
-                        let suffix = if segs.get(2) == Some(&"download") {
-                            "?canvas_download=1"
+                        let sub_path = if segs.len() > 2 {
+                            segs[2..].join("/")
                         } else {
-                            ""
+                            String::new()
                         };
-                        return Some(format!("{WEB_CONTENT_TOKEN}/{encoded}{suffix}"));
+                        let (orig_qs, frag) = match query_and_frag.find('#') {
+                            Some(i) => (
+                                query_and_frag[..i].trim_start_matches('?'),
+                                &query_and_frag[i..],
+                            ),
+                            None => (query_and_frag.trim_start_matches('?'), ""),
+                        };
+                        let mut qs_parts: Vec<String> = Vec::new();
+                        if sub_path != "preview" {
+                            qs_parts.push(format!("canvas_{sub_path}=1"));
+                        }
+                        if !orig_qs.is_empty() {
+                            for pair in orig_qs.replace("&amp;", "&").split('&') {
+                                if pair.is_empty() {
+                                    continue;
+                                }
+                                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                                if k == "verifier" || k.is_empty() {
+                                    continue;
+                                }
+                                qs_parts.push(format!("canvas_qs_{k}={v}"));
+                            }
+                        }
+                        let suffix = if qs_parts.is_empty() {
+                            String::new()
+                        } else {
+                            format!("?{}", qs_parts.join("&"))
+                        };
+                        return Some(format!("{WEB_CONTENT_TOKEN}/{encoded}{suffix}{frag}"));
                     }
                     if let Some(mid) = self.attachment_mig_ids.get(&fid) {
                         return Some(format!("{OBJECT_TOKEN}/attachments/{mid}"));
@@ -387,16 +415,41 @@ impl ImportLinkResolver {
                 if owner_id > 0 {
                     self.linked_attachments.push((owner_type.to_string(), owner_id, aid));
                 }
-                let is_download = qs.contains("canvas_download=1");
-                if is_download {
-                    let ver_qs = if ver.is_empty() {
-                        String::new()
-                    } else {
-                        format!("?verifier={ver}")
-                    };
-                    return Some(format!("/courses/{cid}/files/{aid}/download{ver_qs}"));
+                let (qs_only, frag) = match qs.find('#') {
+                    Some(i) => (&qs[..i], &qs[i..]),
+                    None => (qs, ""),
+                };
+                let mut canvas_action: Option<String> = None;
+                let mut extra_qs: Vec<String> = Vec::new();
+                if !qs_only.is_empty() {
+                    for pair in qs_only.replace("&amp;", "&").split('&') {
+                        if pair.is_empty() {
+                            continue;
+                        }
+                        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                        if let Some(qkey) = k.strip_prefix("canvas_qs_") {
+                            extra_qs.push(format!("{qkey}={v}"));
+                        } else if let Some(act) = k.strip_prefix("canvas_") {
+                            if v == "1" || v.is_empty() {
+                                canvas_action = Some(act.to_string());
+                            }
+                        }
+                    }
                 }
-                return Some(format!("/courses/{cid}/files/{aid}"));
+                let action_path = match canvas_action.as_deref() {
+                    Some("") => String::new(),
+                    Some(act) => format!("/{act}"),
+                    None => "/preview".to_string(),
+                };
+                if canvas_action.as_deref() == Some("download") && !ver.is_empty() {
+                    extra_qs.insert(0, format!("verifier={ver}"));
+                }
+                let out_qs = if extra_qs.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", extra_qs.join("&"))
+                };
+                return Some(format!("/courses/{cid}/files/{aid}{action_path}{out_qs}{frag}"));
             }
             self.missing_links.push((
                 owner_type.to_string(),

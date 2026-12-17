@@ -20,6 +20,10 @@ pub fn app() -> &'static crate::AppState {
     APP.get().expect("job handlers registered during boot")
 }
 
+pub fn try_app() -> Option<&'static crate::AppState> {
+    APP.get()
+}
+
 pub fn register(state: crate::AppState) {
     APP.get_or_init(|| state);
     macro_rules! area {
