@@ -3054,7 +3054,25 @@ pub async fn save_student_entered_score(
     ).await
 }
 
+/// UpdateSubmissionSticker assigns the sticker alone and calls save,
+/// including user touch and the ordinary version refresh on changes.
+pub async fn save_sticker(
+    pool: &PgPool,
+    submission_id: i64,
+    sticker: Option<String>,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    save_loaded_submission(
+        pool, submission_id, LoadedChange::Sticker(sticker), false,
+        post_manually, discussion_checkpoints_enabled, request_id, now,
+    ).await
+}
+
 enum LoadedChange {
+    Sticker(Option<String>),
     Resave,
     JobResave,
     Score(f64),
@@ -3084,6 +3102,10 @@ async fn save_loaded_submission(
         LoadedChange::Score(score) => {
             sub.score = Some(score);
             &["score", "workflow_state", "grade"][..]
+        }
+        LoadedChange::Sticker(sticker) => {
+            sub.sticker = sticker;
+            &["sticker", "workflow_state", "grade"][..]
         }
         LoadedChange::StudentScore(score) => {
             sub.student_entered_score = Some(score);
