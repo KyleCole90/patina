@@ -55,8 +55,8 @@ canvas graphql:schema
   They parse the route DSL with Action Dispatch in a standalone Ruby
   process. They use the English permission labels and default API limits.
 * `i18n:check`, `i18n:check_rb`, `i18n:i18n_environment`, `i18n:extract`,
-  `i18n:generate` and `i18n:generate_lolz` use I18nliner and Canvas's
-  translation gem. `i18n:import[source,translation]` is interactive on
+  `i18n:generate` and `i18n:generate_lolz` parse Ruby, ERB and feature
+  flag sources in Rust; they need no Ruby. `i18n:import[source,translation]` is interactive on
   conflicts. `i18n:autoimport[translation,source]` discards mismatches.
   Use `i18n:lock -- -lfr key.path` to copy a value into locales.yml.
 * `default`, `spec` and the spec selectors use the bundled RSpec

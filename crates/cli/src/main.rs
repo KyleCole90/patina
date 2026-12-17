@@ -155,7 +155,7 @@ fn run(task: &str) -> Result<()> {
         "i18n:autoimport" => translations::import(&[], true),
         "i18n:lock" => translations::lock(&[]),
         "i18n:generate_lolz" => {
-            translations::ruby("extract")?;
+            translations::extract("extract")?;
             translations::generate_lolz_from_en_yml()
         }
         "db:generate_security_key" => setup::keys().map(|_| ()),
@@ -191,11 +191,11 @@ fn run(task: &str) -> Result<()> {
         "css:styleguide" => maintenance::styleguide(),
         "lint:render_json" => maintenance::lint(),
         "remove_schema_signature" | "remove_schema_sig" => maintenance::remove_signature(),
-        "i18n:i18n_environment" => translations::ruby("environment"),
+        "i18n:i18n_environment" => translations::extract("environment"),
         "i18n:export" => translations::export(),
-        "i18n:check_rb" => translations::ruby("check"),
+        "i18n:check_rb" => translations::extract("check"),
         "i18n:check" => translations::check(),
-        "i18n:extract" | "i18n:generate" => translations::ruby("extract"),
+        "i18n:extract" | "i18n:generate" => translations::extract("extract"),
         "i18n:check_js" => {
             println!("JS/HBS...");
             yarn("i18n:check")
