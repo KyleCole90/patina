@@ -76,7 +76,7 @@ fn known_route_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(concat!(
             r"^/(?:",
-            r"courses/\d+(?:/(?:assignments(?:/syllabus|/\d+)?|pages(?:/[^/]+)?|wiki(?:/[^/]+)?|files(?:/\d+(?:/download|/preview)?)?|quizzes(?:/\d+(?:/take)?)?|discussion_topics(?:/\d+)?|announcements(?:/\d+)?|modules(?:/items/\d+|/\d+)?|calendar_events(?:/\d+)?|question_banks(?:/\d+)?|grades|people|users(?:/\d+)?|settings|external_tools(?:/\d+|/retrieve)?|syllabus|outcomes(?:/\d+)?|rubrics(?:/\d+)?|conferences(?:/\d+)?|collaborations(?:/\d+)?|groups(?:/\d+)?))?|",
+            r"courses/\d+(?:/(?:assignments(?:/syllabus|/\d+)?|pages(?:/[^/]+)?|wiki(?:/[^/]+)?|files(?:/\d+(?:/download|/preview)?)?|file_contents/.+|quizzes(?:/\d+(?:/take)?)?|discussion_topics(?:/\d+)?|announcements(?:/\d+)?|modules(?:/items/\d+|/\d+)?|calendar_events(?:/\d+)?|question_banks(?:/\d+)?|grades|people|users(?:/\d+)?|settings|external_tools(?:/\d+|/retrieve)?|syllabus|outcomes(?:/\d+)?|rubrics(?:/\d+)?|conferences(?:/\d+)?|collaborations(?:/\d+)?|groups(?:/\d+)?))?|",
             r"files/\d+(?:/download|/preview)?|",
             r"media_objects_iframe/[^/]+|",
             r"media_attachments_iframe/\d+|",
@@ -170,6 +170,36 @@ fn html_unescape(s: &str) -> String {
         .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+}
+
+fn cgi_unescape(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
@@ -390,6 +420,33 @@ impl<'a> Validator<'a> {
                     "SELECT file_state, locked FROM attachments WHERE id = $1",
                 )
                 .bind(id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+                .map(|(fs, locked)| (fs, locked.unwrap_or(false)))
+            }
+            "file_contents" => {
+                let raw_rel = segs[3..].join("/");
+                let rel = cgi_unescape(&raw_rel);
+                let Some((folder_path, file_name)) = rel.rsplit_once('/') else {
+                    return LinkStatus::MissingItem;
+                };
+                sqlx::query_as::<_, (String, Option<bool>)>(
+                    "SELECT a.file_state, a.locked
+                     FROM attachments a
+                     JOIN folders f ON f.id = a.folder_id
+                     WHERE f.context_type = 'Course' AND f.context_id = $1
+                       AND f.workflow_state <> 'deleted'
+                       AND f.full_name = $2
+                       AND a.file_state NOT IN ('deleted', 'broken', 'errored', 'pending_upload')
+                       AND (lower(a.display_name) = lower($3) OR lower(a.filename) = lower($3))
+                     ORDER BY (lower(a.display_name) = lower($3)) DESC, a.id DESC
+                     LIMIT 1",
+                )
+                .bind(self.course_id)
+                .bind(folder_path)
+                .bind(file_name)
                 .fetch_optional(pool)
                 .await
                 .ok()
@@ -700,8 +757,8 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         "SELECT aq.id, aq.assessment_question_bank_id, aq.question_data
          FROM assessment_questions aq
          JOIN assessment_question_banks b ON b.id = aq.assessment_question_bank_id
-         WHERE aq.context_type = 'Course' AND aq.context_id = $1
-           AND aq.workflow_state <> 'deleted' AND b.workflow_state <> 'deleted'
+         WHERE b.context_type = 'Course' AND b.context_id = $1
+           AND COALESCE(aq.workflow_state, '') <> 'deleted' AND COALESCE(b.workflow_state, '') <> 'deleted'
          ORDER BY aq.id ASC",
     )
     .bind(course_id)
@@ -851,7 +908,7 @@ pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         }
         let qqs: Vec<(i64, Option<String>)> = sqlx::query_as(
             "SELECT id, question_data FROM quiz_questions
-             WHERE quiz_id = $1 AND workflow_state <> 'deleted'
+             WHERE quiz_id = $1 AND (workflow_state = 'active' OR workflow_state IS NULL)
              ORDER BY id ASC",
         )
         .bind(qid)
