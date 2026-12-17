@@ -564,9 +564,14 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
         {
             return outcome;
         }
-        tracing::info!(op = %gql.op_name, why = %exec::why(), "graphql document outside the ported fields");
+        // No Rust resolver covers this document. Rails would answer it, but
+        // Rails no longer runs: answer 500 with an ErrorReport naming the
+        // unported field, so the gap is visible to operators.
         // write-safety: roots::execute returns None only during planning, before any resolver runs.
-        return Err(Fallback("graphql: document outside the ported fields"));
+        return Err(Fallback::raised(
+            "NotImplementedError",
+            format!("GraphQL document outside the ported fields: {}", exec::why()),
+        ));
     };
     // a projection of a known document is as valid as that document
     if let Some(res) = variable_errors(&gql.call, &gql.raw_query, &gql.variables).await? {
@@ -604,15 +609,9 @@ async fn projected_answer(
         return Ok(Err(res));
     }
     let (parts, body) = res.into_parts();
-    let miss = |what: &'static str| {
-        if plan.mutation {
-            // write-safety: a mutation's resolver may have written; Rails' answer can't be had now.
-            Fallback::after_write(what)
-        } else {
-            // write-safety: a query's resolvers make only lazy writes
-            Fallback("graphql: projection miss")
-        }
-    };
+    // Reshaping a resolver's own answer can fail only on a Rust bug, after
+    // the resolver ran: a mutation may have written, a query made lazy writes.
+    let miss = Fallback::after_write;
     let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|_| miss("graphql: projection body"))?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| miss("graphql: projection json"))?;
     let out = plan.reshape(&value).map_err(|m| miss(m.0))?;
