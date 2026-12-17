@@ -1,7 +1,337 @@
 //! SIS user, login, admin and observer rows are scoped by the importing root.
 use super::*;
+use canvas_core::id::GlobalId;
 use canvas_db::{accounts_roles_rows as roles, auth_rows as auth, groups_collab_store as groups};
 use canvas_web_core::routes::auth::crypto;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResolvedRoot {
+    pub(super) shard: i64,
+    pub(super) local_id: i64,
+    pub(super) same_shard: bool,
+    pub(super) same_root: bool,
+}
+
+pub(super) async fn active_shard(env: &Env<'_>, shard: Option<i64>) -> Result<i64, JobError> {
+    if let Some(id) = shard {
+        return Ok(id);
+    }
+    let ctrl = super::control_pool(env);
+    Ok(canvas_db::default_shard_id(&ctrl).await?)
+}
+
+/// Resolves the optional CSV `root_account` column for cross-root imports.
+/// Matches OSS Canvas (`root_account_from_id` returns `nil`) unless
+/// `sis_cross_root_accounts` is configured as a JSON map of key -> account_id.
+pub(super) async fn resolve_root_account(
+    env: &Env<'_>,
+    importing_root: i64,
+    importing_shard: Option<i64>,
+    raw: &str,
+) -> Result<Option<ResolvedRoot>, JobError> {
+    let ctrl = super::control_pool(env);
+    let Some(map_raw) = canvas_db::settings::get(&ctrl, "sis_cross_root_accounts").await? else {
+        return Ok(None);
+    };
+    let map: serde_json::Value = serde_json::from_str(&map_raw).unwrap_or(serde_json::Value::Null);
+    let Some(account_id) = map.get(raw).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+    }) else {
+        return Ok(None);
+    };
+    let current_shard = active_shard(env, importing_shard).await?;
+    let default_shard = canvas_db::default_shard_id(&ctrl).await?;
+    let gid = GlobalId(account_id);
+    let (target_shard, local_id) = if gid.shard() == 0 {
+        (default_shard, account_id)
+    } else {
+        (gid.shard(), gid.local())
+    };
+    let same_shard = target_shard == current_shard;
+    let exists: bool = if same_shard {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND root_account_id=0 AND workflow_state<>'deleted')",
+        )
+        .bind(local_id)
+        .fetch_one(env.pool)
+        .await?
+    } else {
+        let mut tx = canvas_db::shards::read_on(&ctrl, Some(target_shard)).await?;
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND root_account_id=0 AND workflow_state<>'deleted')",
+        )
+        .bind(local_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        ok
+    };
+    if !exists {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedRoot {
+        shard: target_shard,
+        local_id,
+        same_shard,
+        same_root: same_shard && local_id == importing_root,
+    }))
+}
+
+pub(super) async fn lookup_pseudonym_on_root(
+    env: &Env<'_>,
+    target: ResolvedRoot,
+    importing_shard: i64,
+    sis: Option<&str>,
+    integration: Option<&str>,
+    active_only: bool,
+) -> Result<Option<(i64, i64, String, String)>, JobError> {
+    let sql = if active_only {
+        "SELECT id,user_id,workflow_state,unique_id FROM pseudonyms
+         WHERE account_id=$1 AND workflow_state='active'
+           AND CASE WHEN $2::text IS NULL THEN sis_user_id=$3 ELSE integration_id=$2 END
+         ORDER BY id LIMIT 1"
+    } else {
+        "SELECT id,user_id,workflow_state,unique_id FROM pseudonyms
+         WHERE account_id=$1
+           AND CASE WHEN $2::text IS NULL THEN sis_user_id=$3 ELSE integration_id=$2 END
+         ORDER BY id LIMIT 1"
+    };
+    let row: Option<(i64, i64, String, String)> = if target.same_shard {
+        sqlx::query_as(sql)
+            .bind(target.local_id)
+            .bind(integration)
+            .bind(sis)
+            .fetch_optional(env.pool)
+            .await?
+    } else {
+        let ctrl = super::control_pool(env);
+        let mut tx = canvas_db::shards::read_on(&ctrl, Some(target.shard)).await?;
+        let found = sqlx::query_as(sql)
+            .bind(target.local_id)
+            .bind(integration)
+            .bind(sis)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        found
+    };
+    let Some((id, user_id, state, unique_id)) = row else {
+        return Ok(None);
+    };
+    let id = canvas_db::shards::relative_to(id, target.shard, importing_shard)?;
+    let user_id = canvas_db::shards::relative_to(user_id, target.shard, importing_shard)?;
+    Ok(Some((id, user_id, state, unique_id)))
+}
+
+/// Mirrors `SisPseudonym.for(user, root_account, type: :implicit, require_sis: false)`.
+pub(super) async fn has_usable_login(
+    env: &Env<'_>,
+    importing_shard: i64,
+    importing_root: i64,
+    user_id: i64,
+) -> Result<bool, JobError> {
+    let in_home: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pseudonyms WHERE account_id=$1 AND user_id=$2 AND workflow_state='active')",
+    )
+    .bind(importing_root)
+    .bind(user_id)
+    .fetch_one(env.pool)
+    .await?;
+    if in_home {
+        return Ok(true);
+    }
+    let gid = GlobalId(user_id);
+    let (user_shard, local_user) = if gid.shard() == 0 {
+        (importing_shard, user_id)
+    } else {
+        (gid.shard(), gid.local())
+    };
+    let ctrl = super::control_pool(env);
+    let (on_user_shard, root_ids): (bool, Vec<i64>) = if user_shard == importing_shard {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pseudonyms WHERE user_id=$1 AND workflow_state='active')",
+        )
+        .bind(local_user)
+        .fetch_one(env.pool)
+        .await?;
+        let roots: Vec<i64> = sqlx::query_scalar("SELECT coalesce(root_account_ids,'{}') FROM users WHERE id=$1")
+            .bind(local_user)
+            .fetch_optional(env.pool)
+            .await?
+            .unwrap_or_default();
+        (active, roots)
+    } else {
+        let mut tx = canvas_db::shards::read_on(&ctrl, Some(user_shard)).await?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pseudonyms WHERE user_id=$1 AND workflow_state='active')",
+        )
+        .bind(local_user)
+        .fetch_one(&mut *tx)
+        .await?;
+        let roots: Vec<i64> = sqlx::query_scalar("SELECT coalesce(root_account_ids,'{}') FROM users WHERE id=$1")
+            .bind(local_user)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or_default();
+        tx.rollback().await?;
+        (active, roots)
+    };
+    if on_user_shard {
+        return Ok(true);
+    }
+    let mut shards: Vec<i64> = root_ids
+        .into_iter()
+        .map(|rid| {
+            let s = GlobalId(rid).shard();
+            if s == 0 { user_shard } else { s }
+        })
+        .filter(|&s| s != user_shard)
+        .collect();
+    shards.sort_unstable();
+    shards.dedup();
+    for s in shards {
+        let rel_user = canvas_db::shards::relative_to(user_id, importing_shard, s)?;
+        let active: bool = if s == importing_shard {
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pseudonyms WHERE user_id=$1 AND workflow_state='active')")
+                .bind(rel_user)
+                .fetch_one(env.pool)
+                .await?
+        } else {
+            let mut tx = canvas_db::shards::read_on(&ctrl, Some(s)).await?;
+            let ok: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pseudonyms WHERE user_id=$1 AND workflow_state='active')",
+            )
+            .bind(rel_user)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.rollback().await?;
+            ok
+        };
+        if active {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ruby_to_i(raw: &str) -> i64 {
+    let s = raw.trim_start();
+    let (neg, rest) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    let n = digits.parse::<i64>().unwrap_or(0);
+    if neg { -n } else { n }
+}
+
+enum ExistingLogin {
+    NotFound,
+    Mismatch,
+    Found(i64),
+}
+
+async fn find_existing_login(
+    env: &Env<'_>,
+    target: ResolvedRoot,
+    importing_shard: i64,
+    sis: Option<&str>,
+    integration: Option<&str>,
+    canvas: Option<&str>,
+) -> Result<ExistingLogin, JobError> {
+    async fn query_one(
+        conn: &mut sqlx::PgConnection,
+        account_id: i64,
+        sis: Option<&str>,
+        integration: Option<&str>,
+        canvas: Option<i64>,
+    ) -> Result<Option<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+        if let Some(val) = sis {
+            if let Some(r) = sqlx::query_as(
+                "SELECT user_id, sis_user_id, integration_id FROM pseudonyms
+                 WHERE account_id=$1 AND workflow_state='active' AND sis_user_id=$2 ORDER BY id LIMIT 1",
+            )
+            .bind(account_id)
+            .bind(val)
+            .fetch_optional(&mut *conn)
+            .await?
+            {
+                return Ok(Some(r));
+            }
+        }
+        if let Some(val) = integration {
+            if let Some(r) = sqlx::query_as(
+                "SELECT user_id, sis_user_id, integration_id FROM pseudonyms
+                 WHERE account_id=$1 AND workflow_state='active' AND integration_id=$2 ORDER BY id LIMIT 1",
+            )
+            .bind(account_id)
+            .bind(val)
+            .fetch_optional(&mut *conn)
+            .await?
+            {
+                return Ok(Some(r));
+            }
+        }
+        if let Some(val) = canvas {
+            if let Some(r) = sqlx::query_as(
+                "SELECT user_id, sis_user_id, integration_id FROM pseudonyms
+                 WHERE account_id=$1 AND workflow_state='active' AND user_id=$2 ORDER BY id LIMIT 1",
+            )
+            .bind(account_id)
+            .bind(val)
+            .fetch_optional(&mut *conn)
+            .await?
+            {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    let canvas_id = canvas.map(ruby_to_i);
+    let found = if target.same_shard {
+        let mut conn = env.pool.acquire().await?;
+        query_one(&mut conn, target.local_id, sis, integration, canvas_id).await?
+    } else {
+        let ctrl = super::control_pool(env);
+        let mut tx = canvas_db::shards::read_on(&ctrl, Some(target.shard)).await?;
+        let r = query_one(&mut tx, target.local_id, sis, integration, canvas_id).await?;
+        tx.rollback().await?;
+        r
+    };
+    let Some((uid, found_sis, found_int)) = found else {
+        return Ok(ExistingLogin::NotFound);
+    };
+    let matches = sis.is_none_or(|v| found_sis.as_deref() == Some(v))
+        && integration.is_none_or(|v| found_int.as_deref() == Some(v))
+        && canvas_id.is_none_or(|v| uid == v);
+    if !matches {
+        return Ok(ExistingLogin::Mismatch);
+    }
+    let translated = canvas_db::shards::relative_to(uid, target.shard, importing_shard)?;
+    Ok(ExistingLogin::Found(translated))
+}
+
+async fn enqueue_root_ids(env: &Env<'_>, shard: Option<i64>, importing_shard: i64, user: i64, now: chrono::NaiveDateTime) -> Result<(), JobError> {
+    use canvas_web_core::routes::users::merge;
+    let ctrl = super::control_pool(env);
+    let mut jtx = canvas_db::shards::job_transaction(&ctrl).await?;
+    let opts = super::super::RubyOptions {
+        max_attempts: 5,
+        shard_id: shard.or_else(|| super::super::ruby::shard_id_from_default(importing_shard)),
+        ..Default::default()
+    };
+    super::super::ruby::enqueue(&mut jtx, &RubyJob::PerformableMethod(merge::root_ids_job(user)), &opts, now)
+        .await
+        .map_err(|e| JobError::new(format!("{e:?}")))?;
+    jtx.commit().await?;
+    Ok(())
+}
 
 async fn remove_access(
     tx: &mut sqlx::PgConnection,
@@ -118,6 +448,7 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
     let Ok(normalized) = crypto::normalize_unique_id(login) else {
         return row.warning(env, format!("Invalid login_id for user {key}")).await;
     };
+    let provider_specified = row.optional("authentication_provider_id").is_some();
     let provider = if let Some(code) = row.optional("authentication_provider_id") {
         let provider = match code.parse() {
             Ok(id) => auth::find_active_auth_provider_by_id(env.pool, row.root, id).await?,
@@ -125,7 +456,7 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
         };
         let Some(provider) = provider else {
             return row
-                .warning(
+                .csv_warning(
                     env,
                     format!("unrecognized authentication provider {code} for {key}, skipping"),
                 )
@@ -135,28 +466,99 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
     } else {
         None
     };
-    let found:Vec<(i64,i64,Option<String>,String,String,Option<String>,bool)>=sqlx::query_as(
-        "SELECT id,user_id,sis_user_id,workflow_state,unique_id,stuck_sis_fields,coalesce(password_auto_generated,false) FROM pseudonyms
-         WHERE account_id=$1 AND (sis_user_id=$2 OR (unique_id_normalized=$3 AND workflow_state<>'deleted'))
-         ORDER BY (sis_user_id=$2) DESC NULLS LAST,id")
-        .bind(row.root).bind(key).bind(&normalized).fetch_all(env.pool).await?;
-    if login_only && !found.is_empty() {
+    type PseudoRow = (i64, i64, Option<String>, String, String, Option<String>, bool);
+    let by_sis: Option<PseudoRow> = sqlx::query_as(
+        "SELECT id,user_id,sis_user_id,workflow_state,unique_id,stuck_sis_fields,coalesce(password_auto_generated,false)
+         FROM pseudonyms WHERE account_id=$1 AND sis_user_id=$2 ORDER BY id LIMIT 1",
+    )
+    .bind(row.root)
+    .bind(key)
+    .fetch_optional(env.pool)
+    .await?;
+    let by_login: Option<PseudoRow> = if provider_specified {
+        sqlx::query_as(
+            "SELECT id,user_id,sis_user_id,workflow_state,unique_id,stuck_sis_fields,coalesce(password_auto_generated,false)
+             FROM pseudonyms WHERE account_id=$1 AND unique_id_normalized=$2 AND workflow_state<>'deleted'
+               AND authentication_provider_id IS NOT DISTINCT FROM $3 ORDER BY id LIMIT 1",
+        )
+        .bind(row.root)
+        .bind(&normalized)
+        .bind(provider)
+        .fetch_optional(env.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id,user_id,sis_user_id,workflow_state,unique_id,stuck_sis_fields,coalesce(password_auto_generated,false)
+             FROM pseudonyms WHERE account_id=$1 AND unique_id_normalized=$2 AND workflow_state<>'deleted'
+             ORDER BY id LIMIT 1",
+        )
+        .bind(row.root)
+        .bind(&normalized)
+        .fetch_optional(env.pool)
+        .await?
+    };
+    let primary = by_sis.as_ref().or(by_login.as_ref());
+    if let Some(int_id) = row.optional("integration_id") {
+        let by_int: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT id,user_id,sis_user_id FROM pseudonyms WHERE account_id=$1 AND integration_id=$2 ORDER BY id LIMIT 1",
+        )
+        .bind(row.root)
+        .bind(int_id)
+        .fetch_optional(env.pool)
+        .await?;
+        if let Some((int_pid, int_uid, int_sis)) = by_int
+            && status != "deleted"
+            && primary.is_none_or(|p| p.0 != int_pid)
+        {
+            let claimed = match int_sis {
+                Some(ref sis_id) => format!("SIS ID {sis_id}"),
+                None => format!("Canvas ID {int_uid}"),
+            };
+            return row
+                .csv_warning(
+                    env,
+                    format!("An existing Canvas user with the {claimed} has already claimed {key}'s requested integration_id, skipping"),
+                )
+                .await;
+        }
+    }
+    if login_only && primary.is_some() {
         return row
-            .warning(
+            .csv_warning(
                 env,
                 format!("An existing Canvas user with the SIS ID {key} or login of {login} already exists, skipping"),
             )
             .await;
     }
-    if let Some((_, _, Some(other), _, _, _, _)) = found.last()
-        && other != key
-        && (found.len() > 1 || !row.enabled("update_sis_id_if_login_claimed"))
-    {
-        return row.warning(env,format!("An existing Canvas user with the SIS ID {other} has already claimed {key}'s user_id requested login information, skipping")).await;
+    if let Some(p) = primary {
+        if let Some(ref other) = p.2
+            && other != key
+            && !row.enabled("update_sis_id_if_login_claimed")
+        {
+            return row
+                .csv_warning(
+                    env,
+                    format!("An existing Canvas user with the SIS ID {other} has already claimed {key}'s user_id requested login information, skipping"),
+                )
+                .await;
+        }
+        if let Some(l) = by_login.as_ref()
+            && ((p.0 != l.0 && status != "deleted") || p.4.to_lowercase() != login.to_lowercase())
+        {
+            let claimed = match l.2 {
+                Some(ref sis_id) => format!("SIS ID {sis_id}"),
+                None => format!("Canvas ID {}", l.1),
+            };
+            return row
+                .csv_warning(
+                    env,
+                    format!("An existing Canvas user with the {claimed} has already claimed {key}'s user_id requested login information, skipping"),
+                )
+                .await;
+        }
     }
-    if found.len() > 1 {
-        return row.warning(env,format!("An existing Canvas user with the Canvas ID {} has already claimed {key}'s user_id requested login information, skipping",found[1].1)).await;
-    }
+    let found: Option<PseudoRow> = by_sis.or(by_login);
+    let importing_shard = active_shard(env, row.shard).await?;
     let existing = if login_only {
         let sis = row.optional("existing_user_id");
         let integration = row.optional("existing_integration_id");
@@ -166,23 +568,40 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
                 .warning(env, format!("No existing user provided for login with SIS ID {key}"))
                 .await;
         }
-        if row.optional("root_account").is_some() {
-            return Ok(false);
+        let target = if let Some(raw_root) = row.optional("root_account") {
+            let Some(resolved) = resolve_root_account(env, row.root, row.shard, raw_root).await? else {
+                return Ok(false);
+            };
+            resolved
+        } else {
+            ResolvedRoot {
+                shard: importing_shard,
+                local_id: row.root,
+                same_shard: true,
+                same_root: true,
+            }
+        };
+        match find_existing_login(env, target, importing_shard, sis, integration, canvas).await? {
+            ExistingLogin::NotFound => {
+                return row
+                    .csv_warning(
+                        env,
+                        format!("Could not find the existing user for login with SIS ID {key}, skipping"),
+                    )
+                    .await;
+            }
+            ExistingLogin::Mismatch => {
+                return row
+                    .csv_warning(
+                        env,
+                        format!("An existing user does not match existing user ids provided for login with SIS ID {key}, skipping"),
+                    )
+                    .await;
+            }
+            ExistingLogin::Found(uid) => Some(uid),
         }
-        let uid:Option<i64>=sqlx::query_scalar("SELECT user_id FROM pseudonyms WHERE account_id=$1 AND workflow_state='active'
-            AND ($2::text IS NULL OR sis_user_id=$2) AND ($3::text IS NULL OR integration_id=$3) AND ($4::text IS NULL OR user_id::text=$4) LIMIT 1")
-            .bind(row.root).bind(sis).bind(integration).bind(canvas).fetch_optional(env.pool).await?;
-        if uid.is_none() {
-            return row
-                .warning(
-                    env,
-                    format!("Could not find the existing user for login with SIS ID {key}, skipping"),
-                )
-                .await;
-        }
-        uid
     } else {
-        found.first().map(|v| v.1)
+        found.as_ref().map(|v| v.1)
     };
     let now = env.now();
     let mut tx = env.pool.begin().await?;
@@ -211,9 +630,9 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
                 .fetch_one(&mut *tx)
                 .await?
             {
-                return row.warning(env, format!("Can't remove yourself user_id '{key}'")).await;
+                return row.csv_warning(env, format!("Can't remove yourself user_id '{key}'")).await;
             }
-            if found.first().is_some_and(|p| p.3 == "deleted") {
+            if found.as_ref().is_some_and(|p| p.3 == "deleted") {
                 return Ok(false);
             }
             remove_access(&mut tx, row, user, now).await?;
@@ -236,7 +655,7 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
             .bind(if row.optional("canvas_password_notification").is_some() && row.optional("email").is_some() && row.get("authentication_provider_id")=="canvas"{"pre_registered"}else{"registered"})
             .bind(file_store::generate_uuid()).bind(file_store::generate_uuid_v4_like()).bind(now).fetch_one(&mut *tx).await?
     };
-    let (id, previous, target) = if let Some((id, _, _, was, _, fields, auto)) = found.first() {
+    let (id, previous, target) = if let Some((id, _, _, was, _, fields, auto)) = found.as_ref() {
         let stuck = |k| {
             !row.enabled("override_sis_stickiness") && fields.as_deref().unwrap_or_default().split(',').any(|s| s == k)
         };
@@ -298,21 +717,23 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
         if canvas_web_core::routes::users::email_address_valid(path) {
             channel(&mut tx, row, user, id, path, target, now).await?;
         } else {
-            row.warning(
+            row.csv_warning(
                 env,
                 format!("The email address associated with user '{key}' is invalid (email: '{path}')"),
             )
             .await?;
         }
     }
-    let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?;
+    let gained = if GlobalId(user).shard() == 0 {
+        canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?
+    } else {
+        0
+    };
     tx.commit().await?;
     if gained > 0 {
-        use canvas_web_core::routes::users::merge;
-        merge::enqueue_at(env.pool, now, merge::root_ids_job(user), 5)
-            .await
-            .map_err(|e| JobError::new(e.0))?;
+        enqueue_root_ids(env, row.shard, importing_shard, user, now).await?;
     }
+    super::global_lookups::sync_or_enqueue(env, row.shard, id, false).await?;
     Ok(true)
 }
 
@@ -366,10 +787,28 @@ pub(super) async fn admin(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
             .warning(env, format!("Invalid {field} '{}' for admin", row.get(field)))
             .await;
     };
-    let Some(user) = groups::find_user_id_by_sis(env.pool, row.root, key).await? else {
-        return row
-            .warning(env, format!("Invalid or unknown user_id '{key}' for admin"))
-            .await;
+    let importing_shard = active_shard(env, row.shard).await?;
+    let user = if let Some(raw_root) = row.optional("root_account") {
+        let Some(target) = resolve_root_account(env, row.root, row.shard, raw_root).await? else {
+            return row
+                .warning(env, format!("Invalid or unknown user_id '{key}' for admin"))
+                .await;
+        };
+        let Some((_, uid, _, _)) =
+            lookup_pseudonym_on_root(env, target, importing_shard, Some(key), None, true).await?
+        else {
+            return row
+                .warning(env, format!("Invalid or unknown user_id '{key}' for admin"))
+                .await;
+        };
+        uid
+    } else {
+        let Some(user) = groups::find_user_id_by_sis(env.pool, row.root, key).await? else {
+            return row
+                .warning(env, format!("Invalid or unknown user_id '{key}' for admin"))
+                .await;
+        };
+        user
     };
     if state == "deleted"
         && account == row.root
@@ -418,13 +857,14 @@ pub(super) async fn admin(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
         now,
     )
     .await?;
-    let gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?;
+    let gained = if GlobalId(user).shard() == 0 {
+        canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?
+    } else {
+        0
+    };
     tx.commit().await?;
     if gained > 0 {
-        use canvas_web_core::routes::users::merge;
-        merge::enqueue_at(env.pool, now, merge::root_ids_job(user), 5)
-            .await
-            .map_err(|e| JobError::new(e.0))?;
+        enqueue_root_ids(env, row.shard, importing_shard, user, now).await?;
     }
     Ok(true)
 }
@@ -624,5 +1064,10 @@ pub(super) async fn change_id(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobE
         .await?;
     }
     tx.commit().await?;
+    if kind == "user"
+        && let Some(pseudo_id) = id
+    {
+        super::global_lookups::sync_or_enqueue(env, row.shard, pseudo_id, true).await?;
+    }
     Ok(true)
 }

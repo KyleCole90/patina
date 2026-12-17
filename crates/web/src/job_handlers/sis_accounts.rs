@@ -25,6 +25,7 @@ pub(super) const TAGS: &[&str] = &[
     "Account#clear_k5_cache",
     "Account#clear_downstream_caches",
     "Account.invalidate_inherited_caches",
+    "Pseudonym#ensure_global_lookup_record",
 ];
 
 fn keys(args: &[R]) -> Result<Vec<&str>, JobError> {
@@ -64,6 +65,9 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     }
     if call.tag == "SisBatch#restore_states_for_batch" {
         return restore::run(env, call).await;
+    }
+    if call.tag == "Pseudonym#ensure_global_lookup_record" {
+        return import::global_lookups::perform(env, call).await;
     }
     if call.tag == "SisBatch#write_errors_to_file" {
         return errors::write(env, call).await.map(drop);

@@ -4,6 +4,18 @@ raise unless Rails.env.test? && ENV.fetch("CANVAS_DATABASE_TEST").match?(/\Acanv
 require "timecop"
 require "base64"
 require "tmpdir"
+require "zip"
+
+if ENV.fetch("SIS_FILES", "").split(",").include?("crossroot_mapped")
+  resolver = proc do |raw, *_args|
+    map = JSON.parse(Setting.get("sis_cross_root_accounts", "{}"))
+    aid = map[raw.to_s]
+    aid ? Account.find_by(id: aid) : nil
+  end
+  SIS::UserImporter::Work.define_method(:root_account_from_id, &resolver)
+  SIS::EnrollmentImporter::Work.define_method(:root_account_from_id, &resolver)
+  SIS::AdminImporter::Work.define_method(:root_account_from_id, &resolver)
+end
 
 files = {
   accounts: "account_id,parent_account_id,name,status\nA,,Youth,active",
@@ -74,12 +86,131 @@ Timecop.freeze(Time.utc(2026, 12, 1)) do
       files[:cleanup_sections] = "section_id,course_id,name,status\nnew-section,new,Replacement,active"
       files[:cleanup_courses] = "course_id,short_name,long_name,status\nnew,N,Replacement,active"
     end
+    batch_user = nil
+    zips = {}
+    if modes.include?("temp")
+      if modes.include?("temp_disabled")
+        account.disable_feature!(:temporary_enrollments)
+      else
+        account.enable_feature!(:temporary_enrollments)
+      end
+      batch_user = User.create!(name: "Batch Admin", workflow_state: "registered")
+      tc1 = Course.create!(account:, name: "Temp Course 1", course_code: "TC1", workflow_state: "available", sis_source_id: "TC1")
+      Course.create!(account:, name: "Temp Course 2", course_code: "TC2", workflow_state: "available", sis_source_id: "TC2")
+      prov = User.create!(name: "Provider", workflow_state: "registered")
+      prov.pseudonyms.create!(account:, unique_id: "prov-login", sis_user_id: "PROV")
+      recip = User.create!(name: "Recipient", workflow_state: "registered")
+      recip.pseudonyms.create!(account:, unique_id: "recip-login", sis_user_id: "RECIP")
+      recip2 = User.create!(name: "Recipient Deleted", workflow_state: "registered")
+      recip2.pseudonyms.create!(account:, unique_id: "recip2-login", sis_user_id: "RECIP2")
+      recip3 = User.create!(name: "Recipient Concluded", workflow_state: "registered")
+      recip3.pseudonyms.create!(account:, unique_id: "recip3-login", sis_user_id: "RECIP3")
+      tc1.enroll_user(prov, "TeacherEnrollment", enrollment_state: "active")
+      if account.feature_enabled?(:temporary_enrollments)
+        p2 = account.temporary_enrollment_pairings.create!(created_by: batch_user, ending_enrollment_state: "deleted")
+        e2 = tc1.enroll_user(recip2, "StudentEnrollment", enrollment_state: "active",
+                             temporary_enrollment_source_user_id: prov.id, temporary_enrollment_pairing_id: p2.id)
+        e2.destroy!
+        p3 = account.temporary_enrollment_pairings.create!(created_by: batch_user, ending_enrollment_state: "completed")
+        e3 = tc1.enroll_user(recip3, "StudentEnrollment", enrollment_state: "active",
+                             temporary_enrollment_source_user_id: prov.id, temporary_enrollment_pairing_id: p3.id)
+        e3.conclude
+      end
+      files[:temp_enrollments] = [
+        "course_id,user_id,role,status,start_date,end_date,temporary_enrollment_source_user_id",
+        "TC1,RECIP,teacher,active,2026-11-01T00:00:00Z,2043-09-30T23:08:51Z,PROV",
+        "TC1,RECIP,student,active,,,PROV",
+        "TC1,RECIP,student,active,2026-12-10T00:00:00Z,2026-12-01T00:00:00Z,PROV",
+        "TC1,PROV,teacher,active,2026-11-01T00:00:00Z,2043-09-30T23:08:51Z,PROV",
+        "TC1,RECIP,student,active,2026-11-01T00:00:00Z,2043-09-30T23:08:51Z,NOPE",
+        "TC2,PROV,student,active,2026-11-01T00:00:00Z,2043-09-30T23:08:51Z,RECIP",
+        "TC1,RECIP2,student,active,,,",
+        "TC1,RECIP3,student,active,,,"
+      ].join("\n")
+    end
+    if modes.include?("multiterm")
+      prior = account.sis_batches.create!(workflow_state: "imported", data: { import_type: "instructure_csv" })
+      t1 = account.enrollment_terms.create!(name: "Term 1", sis_source_id: "MT1", workflow_state: "active")
+      t2 = account.enrollment_terms.create!(name: "Term 2", sis_source_id: "MT2", workflow_state: "active")
+      c1 = Course.create!(account:, enrollment_term: t1, name: "MT Course 1", course_code: "MTC1", workflow_state: "claimed", sis_source_id: "MTC1", sis_batch_id: prior.id)
+      c2 = Course.create!(account:, enrollment_term: t2, name: "MT Course 2", course_code: "MTC2", workflow_state: "claimed", sis_source_id: "MTC2", sis_batch_id: prior.id)
+      c1.default_section.update!(sis_source_id: "MTS1", sis_batch_id: prior.id)
+      c2.default_section.update!(sis_source_id: "MTS2", sis_batch_id: prior.id)
+      s1 = User.create!(name: "MT Active", workflow_state: "registered")
+      s1.pseudonyms.create!(account:, unique_id: "mt-s1", sis_user_id: "MTS1U")
+      s2 = User.create!(name: "MT Completed", workflow_state: "registered")
+      s2.pseudonyms.create!(account:, unique_id: "mt-s2", sis_user_id: "MTS2U")
+      s3 = User.create!(name: "MT Inactive", workflow_state: "registered")
+      s3.pseudonyms.create!(account:, unique_id: "mt-s3", sis_user_id: "MTS3U")
+      c1.enroll_user(s1, "StudentEnrollment", enrollment_state: "active").update!(sis_batch_id: prior.id)
+      c2.enroll_user(s1, "StudentEnrollment", enrollment_state: "active").update!(sis_batch_id: prior.id)
+      c1.enroll_user(s2, "StudentEnrollment", enrollment_state: "completed").update!(sis_batch_id: prior.id)
+      c1.enroll_user(s3, "StudentEnrollment", enrollment_state: "inactive").update!(sis_batch_id: prior.id)
+      entries = {}
+      entries["terms.csv"] = "term_id,name,status\nMT1,Term 1,active\nMT2,Term 2,active\n" unless modes.include?("mt_missing")
+      entries["courses.csv"] = if modes.include?("mt_completed") || modes.include?("mt_inactive")
+        "course_id,short_name,long_name,account_id,term_id,status\nMTC1,MTC1,MT Course 1,,MT1,active\n"
+      else
+        "course_id,short_name,long_name,account_id,term_id,status\n"
+      end
+      entries["enrollments.csv"] = "course_id,user_id,role,status\n"
+      zips[:multiterm_bundle] = entries
+    end
+    if modes.include?("crossroot")
+      account2 = Account.create!(name: "Trusted Root")
+      xu = User.create!(name: "Cross Root User", workflow_state: "registered")
+      xu.pseudonyms.create!(account: account2, unique_id: "xu-login", sis_user_id: "XU", integration_id: "XINT")
+      xu_del = User.create!(name: "Cross Root Deleted", workflow_state: "registered")
+      xu_del.pseudonyms.create!(account: account2, unique_id: "xu-del-login", sis_user_id: "XU_DEL", workflow_state: "deleted")
+      lu = User.create!(name: "Local User", workflow_state: "registered")
+      lu.pseudonyms.create!(account:, unique_id: "same-login", sis_user_id: "LU", integration_id: "LINT")
+      account.authentication_providers.create!(auth_type: "google")
+      Course.create!(account:, name: "Cross Course", course_code: "XC", workflow_state: "available", sis_source_id: "XC")
+      if modes.include?("crossroot_mapped")
+        Setting.set("sis_cross_root_accounts", { "trusted.example.edu" => account2.id }.to_json)
+      end
+      files[:cross_users] = "user_id,login_id,first_name,last_name,integration_id,status\nCLASH,clash-login,Clash,User,LINT,active"
+      files[:cross_logins] = [
+        "user_id,login_id,existing_user_id,existing_integration_id,existing_canvas_user_id,root_account,authentication_provider_id",
+        "LU_G,same-login,LU,,,,google",
+        "LU_BAD,bad-login,LU,WRONG,,,",
+        "LU_NAN,nan-login,,,not-an-id,,",
+        "XU_ALT,xu-alt,XU,,,trusted.example.edu,"
+      ].join("\n")
+      files[:cross_enrollments] = [
+        "course_id,root_account,user_id,role,status",
+        "XC,trusted.example.edu,XU,teacher,active",
+        "XC,trusted.example.edu,XU_DEL,teacher,active"
+      ].join("\n")
+      files[:cross_admins] = [
+        "user_id,account_id,role,status,root_account",
+        "XU,,AccountAdmin,active,trusted.example.edu"
+      ].join("\n")
+    end
+    if modes.include?("zip_stream")
+      zips[:zip_multi] = {
+        "__MACOSX/._terms.csv" => "junk",
+        ".DS_Store" => "junk",
+        "readme.txt" => "hello",
+        "accounts.csv" => "account_id,parent_account_id,name,status\nZA,,Zip Dept,active\n",
+        "terms.csv" => "term_id,name,status\nZT1,Zip Term 1,active\nZT2,Zip Term 2,active\n",
+        "users.csv" => "user_id,login_id,password,first_name,last_name,status\nZU1,zip-user,secret123,Zoe,Zip,active\n"
+      }
+      zips[:zip_remaster] = {
+        "terms.csv" => "term_id,name,status\nZX,Zip Summer,active\nZY,Zip Fall,active\n"
+      }
+      zips[:zip_diff] = {
+        "terms.csv" => "term_id,name,status\nZX,Zip Summer 2,active\nZZ,Zip Spring,active\n"
+      }
+    end
     Dir.mktmpdir do |dir|
+      total_inputs = files.length + zips.length
       files.each_with_index do |(name, contents), index|
         path = File.join(dir, "#{name}.csv")
         File.write(path, "#{contents}\n")
         file = Canvas::UploadedFile.new(path, "text/csv")
         batch = SisBatch.create_with_attachment(account, "instructure_csv", file) do |b|
+          b.user = batch_user if batch_user
           if name == :parallel && modes.include?("end_work")
             b.batch_mode = true
             b.batch_mode_term = account.default_enrollment_term
@@ -89,8 +220,27 @@ Timecop.freeze(Time.utc(2026, 12, 1)) do
             b.batch_mode_term = term
             b.change_threshold = 0 if modes.include?("threshold")
           end
-          b.created_at = Time.now.utc - (files.length - index).seconds
+          b.created_at = Time.now.utc - (total_inputs - index).seconds
           b.enable_diffing("terms-test", name == :remaster) if %i[remaster diff].include?(name)
+        end
+        puts "INPUT=#{[name, batch.id, batch.attachment.id, batch.attachment.full_filename].to_json}"
+      end
+      zips.each_with_index do |(name, entries), zidx|
+        path = File.join(dir, "#{name}.zip")
+        Zip::File.open(path, create: true) do |zf|
+          entries.each { |ename, content| zf.get_output_stream(ename) { |s| s.write(content) } }
+        end
+        file = Canvas::UploadedFile.new(path, "application/zip")
+        batch = SisBatch.create_with_attachment(account, "instructure_csv", file) do |b|
+          b.user = batch_user if batch_user
+          if name == :multiterm_bundle
+            b.batch_mode = true
+            b.options = (b.options || {}).merge(multi_term_batch_mode: true)
+            b.options[:batch_mode_enrollment_drop_status] = "completed" if modes.include?("mt_completed")
+            b.options[:batch_mode_enrollment_drop_status] = "inactive" if modes.include?("mt_inactive")
+          end
+          b.enable_diffing("zip-terms-test", name == :zip_remaster) if %i[zip_remaster zip_diff].include?(name)
+          b.created_at = Time.now.utc - (total_inputs - files.length - zidx).seconds
         end
         puts "INPUT=#{[name, batch.id, batch.attachment.id, batch.attachment.full_filename].to_json}"
       end
@@ -121,7 +271,7 @@ Timecop.freeze(Time.utc(2026, 12, 1)) do
     puts "FILE=#{[att.id, att.filename, Base64.strict_encode64(File.binread(att.full_filename))].to_json}"
   end
   tables = %w[accounts account_users users pseudonyms communication_channels abstract_courses courses course_sections enrollment_terms
-              enrollments enrollment_states scores groups group_categories group_memberships user_observers
+              enrollments enrollment_states temporary_enrollment_pairings scores groups group_categories group_memberships user_observers
               user_account_associations course_account_associations attachments sis_batches parallel_importers
               sis_batch_roll_back_data sis_batch_errors institutional_tags institutional_tag_categories institutional_tag_associations progresses delayed_jobs failed_jobs messages]
   result = tables.to_h do |table|

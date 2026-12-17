@@ -1,11 +1,12 @@
 use super::*;
 
-pub(super) async fn enabled(env: &Env<'_>, root: i64) -> Result<bool, JobError> {
+pub(super) async fn feature_enabled(env: &Env<'_>, root: i64, feature: &str) -> Result<bool, JobError> {
+    let ctrl = super::control_pool(env);
     let flags = canvas_flags::Env {
         pool: env.pool,
         registry: env.flags,
         local: env.local,
-        site_admin_id: canvas_db::accounts::special(env.pool, "site_admin")
+        site_admin_id: canvas_db::accounts::special(&ctrl, "site_admin")
             .await?
             .map(|a| a.id),
         domain_root_account_id: Some(root),
@@ -14,7 +15,11 @@ pub(super) async fn enabled(env: &Env<'_>, root: i64) -> Result<bool, JobError> 
     let Some(account) = canvas_flags::Target::load(&flags, target).await? else {
         return Ok(false);
     };
-    Ok(flags.feature_enabled(&account, "institutional_tags").await?)
+    Ok(flags.feature_enabled(&account, feature).await?)
+}
+
+pub(super) async fn enabled(env: &Env<'_>, root: i64) -> Result<bool, JobError> {
+    feature_enabled(env, root, "institutional_tags").await
 }
 
 pub(super) async fn apply(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError> {

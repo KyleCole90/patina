@@ -193,8 +193,9 @@ impl Batch {
         state: &str,
         now: chrono::NaiveDateTime,
     ) -> Result<(), JobError> {
+        let order = if table == "enrollments" { "course_id,id" } else { "id" };
         sqlx::query(&format!("INSERT INTO sis_batch_roll_back_data(sis_batch_id,context_type,context_id,previous_workflow_state,updated_workflow_state,batch_mode_delete,workflow_state,created_at,updated_at)
-            SELECT $1,$2,id,workflow_state,$3,true,'active',$4,$4 FROM {table} WHERE id=ANY($5) ORDER BY id FOR UPDATE"))
+            SELECT $1,$2,id,workflow_state,$3,true,'active',$4,$4 FROM {table} WHERE id=ANY($5) ORDER BY {order} FOR UPDATE"))
             .bind(self.id).bind(kind).bind(state).bind(now).bind(ids).execute(conn).await?;
         Ok(())
     }

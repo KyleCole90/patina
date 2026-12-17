@@ -4,6 +4,7 @@ mod cleanup;
 mod csv_file;
 mod enrollment;
 mod files;
+pub(super) mod global_lookups;
 mod groups;
 mod identity;
 pub(super) mod parallel;
@@ -15,6 +16,14 @@ use canvas_core::yaml::{self, Value as V};
 use canvas_web_core::file_store;
 use csv_file::File;
 
+tokio::task_local! {
+    pub(super) static CONTROL_POOL: sqlx::PgPool;
+}
+
+pub(super) fn control_pool(env: &Env<'_>) -> sqlx::PgPool {
+    CONTROL_POOL.try_with(Clone::clone).unwrap_or_else(|_| env.pool.clone())
+}
+
 struct Row<'a> {
     file: &'a File,
     fields: &'a [String],
@@ -22,6 +31,7 @@ struct Row<'a> {
     name: &'a str,
     batch: i64,
     root: i64,
+    shard: Option<i64>,
     options: &'a V,
 }
 
@@ -35,6 +45,34 @@ impl Row<'_> {
     }
     fn enabled(&self, key: &str) -> bool {
         matches!(self.options.get(key), Some(V::Bool(true)))
+    }
+
+    fn csv_row_info(&self) -> Result<String, JobError> {
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        let mut values: Vec<_> = self.fields.iter().map(String::as_str).collect();
+        values.resize(values.len().max(self.file.headers.len()), "");
+        let line = self.line.to_string();
+        values.push(&line);
+        csv.write_record(values).map_err(|e| JobError::new(e.to_string()))?;
+        String::from_utf8(csv.into_inner().map_err(|e| JobError::new(e.to_string()))?)
+            .map_err(|e| JobError::new(e.to_string()))
+    }
+
+    async fn insert_warning(&self, env: &Env<'_>, message: &str, info: String) -> Result<bool, JobError> {
+        sqlx::query(
+            "INSERT INTO sis_batch_errors(sis_batch_id,root_account_id,file,message,row,row_info,failure,created_at)
+          VALUES($1,$2,$3,$4,$5,$6,false,$7)",
+        )
+        .bind(self.batch)
+        .bind(self.root)
+        .bind(self.name)
+        .bind(message)
+        .bind(self.line as i32)
+        .bind(info)
+        .bind(env.now())
+        .execute(env.pool)
+        .await?;
+        Ok(false)
     }
 
     async fn warning(&self, env: &Env<'_>, message: impl AsRef<str>) -> Result<bool, JobError> {
@@ -59,29 +97,49 @@ impl Row<'_> {
                 .collect();
             canvas_web_core::api::raised::ruby_inspect_yaml(&V::Array(vec![V::Hash(fields)]))
         } else {
-            let mut csv = csv::Writer::from_writer(Vec::new());
-            let mut values: Vec<_> = self.fields.iter().map(String::as_str).collect();
-            values.resize(values.len().max(self.file.headers.len()), "");
-            let line = self.line.to_string();
-            values.push(&line);
-            csv.write_record(values).map_err(|e| JobError::new(e.to_string()))?;
-            String::from_utf8(csv.into_inner().map_err(|e| JobError::new(e.to_string()))?)
-                .map_err(|e| JobError::new(e.to_string()))?
+            self.csv_row_info()?
         };
-        sqlx::query(
-            "INSERT INTO sis_batch_errors(sis_batch_id,root_account_id,file,message,row,row_info,failure,created_at)
-          VALUES($1,$2,$3,$4,$5,$6,false,$7)",
-        )
-        .bind(self.batch)
-        .bind(self.root)
-        .bind(self.name)
-        .bind(message.as_ref())
-        .bind(self.line as i32)
-        .bind(info)
-        .bind(env.now())
-        .execute(env.pool)
-        .await?;
-        Ok(false)
+        self.insert_warning(env, message.as_ref(), info).await
+    }
+
+    async fn csv_warning(&self, env: &Env<'_>, message: impl AsRef<str>) -> Result<bool, JobError> {
+        let info = self.csv_row_info()?;
+        self.insert_warning(env, message.as_ref(), info).await
+    }
+
+    async fn enrollment_warning(
+        &self,
+        env: &Env<'_>,
+        start: Option<canvas_web_core::time_parse::WideTime>,
+        end: Option<canvas_web_core::time_parse::WideTime>,
+        message: impl AsRef<str>,
+    ) -> Result<bool, JobError> {
+        let fmt_str = |v: Option<&str>| match v {
+            Some(s) => canvas_web_core::api::raised::ruby_inspect_yaml(&V::Str(s.into())),
+            None => "nil".into(),
+        };
+        let fmt_time = |t: Option<canvas_web_core::time_parse::WideTime>| match t {
+            Some(w) => format!("{:04}-{} UTC +00:00", w.year, w.representative.format("%m-%d %H:%M:%S.%9f")),
+            None => "nil".into(),
+        };
+        let info = format!(
+            "[{{course_id: {}, section_id: {}, user_id: {}, user_integration_id: {}, role: {}, status: {}, associated_user_id: {}, temporary_enrollment_source_user_id: {}, root_account_id: {}, role_id: {}, limit_section_privileges: {}, notify: {}, start_date: {}, end_date: {}}}]",
+            fmt_str(self.optional("course_id")),
+            fmt_str(self.optional("section_id")),
+            fmt_str(self.optional("user_id")),
+            fmt_str(self.optional("user_integration_id")),
+            fmt_str(self.optional("role")),
+            fmt_str(self.optional("status")),
+            fmt_str(self.optional("associated_user_id")),
+            fmt_str(self.optional("temporary_enrollment_source_user_id")),
+            fmt_str(self.optional("root_account")),
+            fmt_str(self.optional("role_id")),
+            fmt_str(self.optional("limit_section_privileges")),
+            fmt_str(self.optional("notify")),
+            fmt_time(start),
+            fmt_time(end),
+        );
+        self.insert_warning(env, message.as_ref(), info).await
     }
 
     async fn change(
@@ -166,6 +224,7 @@ async fn attachment(env: &Env<'_>, id: i64) -> Result<(String, Vec<u8>), JobErro
 struct Batch {
     id: i64,
     root: i64,
+    shard: Option<i64>,
     job: i64,
     options: V,
     data: V,
@@ -322,6 +381,7 @@ impl Batch {
             let row = Row {
                 batch: self.id,
                 root: self.root,
+                shard: self.shard,
                 file,
                 fields,
                 name,
@@ -455,6 +515,7 @@ async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         let mut batch = Batch {
             id,
             root: account,
+            shard: call.shard_id,
             job: call.job_id,
             data: hash(raw.as_deref())?,
             options: hash(options.as_deref())?,

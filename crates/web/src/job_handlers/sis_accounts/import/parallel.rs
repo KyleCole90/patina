@@ -328,7 +328,7 @@ impl Batch {
     }
 }
 
-async fn load(env: &Env<'_>, id: i64, job: i64) -> Result<Batch, JobError> {
+async fn load(env: &Env<'_>, id: i64, job: i64, shard: Option<i64>) -> Result<Batch, JobError> {
     let (root, data, options): (i64, Option<String>, Option<String>) =
         sqlx::query_as("SELECT account_id,data,options FROM sis_batches WHERE id=$1")
             .bind(id)
@@ -339,6 +339,7 @@ async fn load(env: &Env<'_>, id: i64, job: i64) -> Result<Batch, JobError> {
         id,
         job,
         root,
+        shard,
         data: hash(data.as_deref())?,
         options: hash(options.as_deref())?,
     })
@@ -349,18 +350,18 @@ pub(in crate::job_handlers::sis_accounts) async fn perform(env: &Env<'_>, call: 
         "process_all_for_account" => process_account(env, call).await,
         "run_parallel_importer" => {
             let id = record(field(&call.receiver, "batch"), "SisBatch")?;
-            load(env, id, call.job_id).await?.run(env, call).await
+            load(env, id, call.job_id, call.shard_id).await?.run(env, call).await
         }
         "do_batch_end_work" => {
             let id = record(Some(&call.receiver), "SisBatch")?;
-            load(env, id, call.job_id)
+            load(env, id, call.job_id, call.shard_id)
                 .await?
                 .finish(env, matches!(call.args.first(), Some(R::Bool(true))))
                 .await
         }
         "process_without_send_later" => {
             let id = record(Some(&call.receiver), "SisBatch")?;
-            let mut batch = load(env, id, call.job_id).await?;
+            let mut batch = load(env, id, call.job_id, call.shard_id).await?;
             let att: Option<i64> = sqlx::query_scalar(
                 "UPDATE sis_batches SET workflow_state='importing',progress=0,started_at=$2,updated_at=$2,
                 job_ids=array_append(job_ids,$3) WHERE id=$1 AND workflow_state='created' RETURNING attachment_id",
@@ -391,7 +392,7 @@ pub(in crate::job_handlers::sis_accounts) async fn failure(
 ) -> Result<(), JobError> {
     if call.method == "run_parallel_importer" {
         let id = record(field(&call.receiver, "batch"), "SisBatch")?;
-        let mut batch = load(env, id, call.job_id).await?;
+        let mut batch = load(env, id, call.job_id, call.shard_id).await?;
         batch.error(env, None, &error.message, true).await?;
         return batch.finish(env, false).await;
     }
@@ -399,7 +400,7 @@ pub(in crate::job_handlers::sis_accounts) async fn failure(
     let ids:Vec<i64>=sqlx::query_scalar("SELECT id FROM sis_batches WHERE account_id=$1 AND workflow_state IN ('importing','cleanup_batch') ORDER BY id")
         .bind(account).fetch_all(env.pool).await?;
     for id in ids {
-        load(env, id, call.job_id).await?.finish(env, false).await?;
+        load(env, id, call.job_id, call.shard_id).await?.finish(env, false).await?;
     }
     let method = PerformableMethod::on_record("Account", account, "update_account_associations");
     enqueue(
