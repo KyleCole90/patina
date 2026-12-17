@@ -28,6 +28,7 @@ members = [
     "crates/web-submissions",
     "crates/web-users",
     "crates/a11y",
+    "crates/docs",
     "crates/xmlsec",
     "crates/redcarpet",
 ]

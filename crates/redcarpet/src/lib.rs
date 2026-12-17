@@ -5,7 +5,61 @@ use std::ffi::CString;
 
 unsafe extern "C" {
     fn rc_render_html(input: *const u8, len: usize, link_attrs: *const std::ffi::c_char, out_len: *mut usize) -> *mut u8;
+    fn rc_render_html_flags(
+        input: *const u8,
+        len: usize,
+        extensions: u32,
+        render_flags: u32,
+        link_attrs: *const std::ffi::c_char,
+        out_len: *mut usize,
+    ) -> *mut u8;
     fn rc_free(p: *mut u8);
+}
+
+pub const EXT_NO_INTRA_EMPHASIS: u32 = 1 << 0;
+pub const EXT_TABLES: u32 = 1 << 1;
+pub const EXT_FENCED_CODE: u32 = 1 << 2;
+pub const EXT_AUTOLINK: u32 = 1 << 3;
+pub const EXT_STRIKETHROUGH: u32 = 1 << 4;
+pub const EXT_LAX_SPACING: u32 = 1 << 8;
+
+pub const HTML_TOC: u32 = 1 << 6;
+
+/// Renders `text` with Redcarpet markdown extensions and HTML render flags.
+pub fn render_html_with_flags(
+    text: &str,
+    extensions: u32,
+    render_flags: u32,
+    link_attrs: &str,
+) -> String {
+    let attrs = CString::new(link_attrs).unwrap_or_default();
+    let mut len = 0usize;
+    unsafe {
+        let p = rc_render_html_flags(
+            text.as_ptr(),
+            text.len(),
+            extensions,
+            render_flags,
+            attrs.as_ptr(),
+            &mut len,
+        );
+        if p.is_null() {
+            return String::new();
+        }
+        let out = String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).into_owned();
+        rc_free(p);
+        out
+    }
+}
+
+/// Renders `text` using YARD's RedcarpetCompat options.
+pub fn render_yard_markdown(text: &str) -> String {
+    render_html_with_flags(
+        text,
+        EXT_AUTOLINK | EXT_FENCED_CODE | EXT_LAX_SPACING | EXT_TABLES | EXT_NO_INTRA_EMPHASIS,
+        HTML_TOC,
+        "",
+    )
 }
 
 /// Renders `text`. Every link gets `link_attrs` appended verbatim, as
