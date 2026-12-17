@@ -1,6 +1,7 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
 mod comments;
 mod completion;
+mod create_module;
 mod feedback;
 mod messages;
 mod posting;
@@ -62,6 +63,9 @@ fn shape(field: &Sel) -> bool {
                             "__typename" | "_id" | "grade" | "score" | "final" | "selected" | "scorerAnonymousId"
                         )
                     })
+                }
+                "module" => {
+                    c.sub && c.children.iter().all(|k| super::supported("Module", k))
                 }
                 "moduleItem" => {
                     c.sub && c.children.iter().all(|k| super::supported("ModuleItem", k))
@@ -300,6 +304,10 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "SelectProvisionalGradeInput!",
             &[("assignmentId", "ID!"), ("provisionalGradeId", "ID!")],
         ),
+        "createModule" => (
+            "CreateModuleInput!",
+            &[("courseId", "ID!"), ("name", "String!")],
+        ),
         "setModuleItemCompletion" => (
             "SetModuleItemCompletionInput!",
             &[("done", "Boolean!"), ("itemId", "ID!"), ("moduleId", "ID!")],
@@ -490,6 +498,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         "submitAutoGradeFeedback" => return feedback::submit(req, field, &input).await,
         "selectProvisionalGrade" => {
             if let Err(response) = provisional::select(req, field, &input, &mut payload).await {
+                return response;
+            }
+        }
+        "createModule" => {
+            if let Err(response) = create_module::apply(req, field, &input, &mut payload).await {
                 return response;
             }
         }

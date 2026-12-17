@@ -345,13 +345,18 @@ async fn module_attributes(req: &GqlRequest, id: i64) -> Result<Value, Fallback>
     else {
         return Ok(Value::Null);
     };
-    Ok(json!({
+    Ok(module_fields(&m))
+}
+
+pub(super) fn module_fields(m: &canvas_db::modules_rows::ContextModuleRow) -> Value {
+    let id = m.id;
+    json!({
         "__typename":"Module", "id":helpers::encode_relay_id("Module",id), "_id":id.to_string(),
         "name":m.name, "position":m.position, "published":m.active(),
         "createdAt":helpers::iso8601(m.created_at), "updatedAt":helpers::iso8601(m.updated_at),
         "unlockAt":m.unlock_at.map(helpers::iso8601),
         "requireSequentialProgress":m.require_sequential_progress, "requirementCount":m.requirement_count
-    }))
+    })
 }
 
 pub(super) fn assignment_attributes(
