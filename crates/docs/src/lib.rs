@@ -1,6 +1,7 @@
 pub mod data_services;
 pub mod html;
 pub mod markdown;
+pub mod openapi;
 pub mod permissions;
 pub mod rdoc;
 pub mod routes;
@@ -12,6 +13,48 @@ pub mod yard;
 
 use crate::yard::YardClass;
 use indexmap::IndexMap;
+use std::path::Path;
+
+/// `rake doc:api`: HTML by default, Markdown with `OUTPUT_FORMAT=markdown`,
+/// internal APIs with `INCLUDE_INTERNAL_API_DOCS=true`. Writes under `repo_root`.
+pub fn run_doc_api(repo_root: &Path) -> Result<(), String> {
+    let markdown = std::env::var("OUTPUT_FORMAT").is_ok_and(|f| f == "markdown");
+    let show_internal = std::env::var("INCLUDE_INTERNAL_API_DOCS").is_ok_and(|v| v == "true");
+    let doc_dir = if markdown { "public/doc/api_md" } else { "public/doc/api" };
+    let route_table = routes::RouteTable::load_from_repo(repo_root, "development")?;
+    let reg = yard::YardRegistry::parse_api_docs(repo_root)?;
+    let ds = data_services::DataServicesData::load(repo_root)?;
+    let perms = permissions::PermissionsData::load(repo_root)?;
+    let lib_schemas = yard::load_lib_doc_schemas(repo_root);
+    if markdown {
+        let opts = markdown::MarkdownGenOptions {
+            repo_root,
+            output_dir: &repo_root.join(doc_dir),
+            scope_mapper_root: repo_root,
+            show_internal,
+        };
+        markdown::generate_markdown_docs(&opts, &reg, &route_table, &ds, &perms, &lib_schemas)?;
+    } else {
+        let opts = html::HtmlGenOptions {
+            repo_root,
+            output_dir: &repo_root.join(doc_dir),
+            api_md_dir: &repo_root.join("public/doc/api_md"),
+            scope_mapper_root: repo_root,
+            show_internal,
+            timestamp: None,
+        };
+        html::generate_html_docs(&opts, &reg, &route_table, &ds, &perms, &lib_schemas)?;
+    }
+    println!("API Documentation successfully generated in {doc_dir}");
+    println!("See {doc_dir}/{}", if markdown { "Readme.md" } else { "index.html" });
+    Ok(())
+}
+
+/// `rake doc:openapi[output_path]`, defaulting to `public/doc/openapi/canvas.openapi.yaml`.
+pub fn run_doc_openapi(repo_root: &Path, output_path: Option<&Path>) -> Result<(), String> {
+    let output = repo_root.join(output_path.unwrap_or(Path::new("public/doc/openapi/canvas.openapi.yaml")));
+    openapi::run(repo_root, &output)
+}
 
 /// Group API classes by their first `@API` tag text and sort case-insensitively.
 pub fn group_resources<'a>(classes: &[&'a YardClass]) -> Vec<(String, Vec<&'a YardClass>)> {

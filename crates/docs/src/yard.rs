@@ -59,6 +59,8 @@ pub struct YardClass {
     pub name: String,
     pub namespace: String,
     pub file: String,
+    /// Line of the first definition in `file`.
+    pub line: usize,
     pub docstring: String,
     pub tags: Vec<YardTag>,
     pub methods: Vec<YardMethod>,
@@ -407,6 +409,10 @@ fn parse_ruby_file(
     let re_def = RE_DEF
         .get_or_init(|| Regex::new(r"^def\s+(?:self\.)?([a-zA-Z_][a-zA-Z0-9_]*[?!]?)(?:\s*\(|\s*;|\s*#|\s*$)").unwrap());
 
+    static RE_STRUCT: OnceLock<Regex> = OnceLock::new();
+    let re_struct = RE_STRUCT
+        .get_or_init(|| Regex::new(r"^([A-Z][A-Za-z0-9_]*)\s*=\s*(?:Struct\.new|Data\.define)\b").unwrap());
+
     let mut stack: Vec<(usize, ScopeKind)> = Vec::new(); // (indent_col, kind)
     let mut in_heredoc: Option<(String, bool)> = None;
     let mut in_embdoc = false;
@@ -477,6 +483,10 @@ fn parse_ruby_file(
         if let Some(cap) = re_module.captures(trimmed) {
             let raw_name = cap.get(1).unwrap().as_str();
             let full_path = resolve_const_path(&stack, raw_name);
+            // A comment right above a module documents the module, not what follows.
+            if let Some(bidx) = find_attached_comment(lineno, &block_by_end, &consumed_blocks) {
+                consumed_blocks[bidx] = true;
+            }
             if !is_single_line_def {
                 stack.push((col, ScopeKind::Module(full_path)));
             }
@@ -500,6 +510,7 @@ fn parse_ruby_file(
                     name: short_name.clone(),
                     namespace: ns.clone(),
                     file: rel_file.to_string(),
+                    line: lineno,
                     docstring: String::new(),
                     tags: Vec::new(),
                     methods: Vec::new(),
@@ -527,6 +538,7 @@ fn parse_ruby_file(
                     name: short_name,
                     namespace: ns,
                     file: rel_file.to_string(),
+                    line: lineno,
                     docstring: String::new(),
                     tags: Vec::new(),
                     methods: Vec::new(),
@@ -541,6 +553,33 @@ fn parse_ruby_file(
                 in_heredoc = Some(hd);
             }
             continue;
+        }
+
+        // YARD's ConstantHandler makes `Const = Struct.new(...)` / `Data.define(...)`
+        // a class in the enclosing namespace.
+        if let Some(cap) = re_struct.captures(trimmed) {
+            if matches!(stack.last(), Some((_, ScopeKind::Class(_) | ScopeKind::Module(_)))) {
+                let full_path = resolve_const_path(&stack, cap.get(1).unwrap().as_str());
+                let (ns, short_name) = split_const_path(&full_path);
+                let docstring = match find_attached_comment(lineno, &block_by_end, &consumed_blocks) {
+                    Some(bidx) => {
+                        consumed_blocks[bidx] = true;
+                        parse_docstring(&blocks[bidx].text).text
+                    }
+                    None => String::new(),
+                };
+                classes.entry(full_path.clone()).or_insert_with(|| YardClass {
+                    path: full_path,
+                    name: short_name,
+                    namespace: ns,
+                    file: rel_file.to_string(),
+                    line: lineno,
+                    docstring,
+                    tags: Vec::new(),
+                    methods: Vec::new(),
+                    appendixes: Vec::new(),
+                });
+            }
         }
 
         // Only consider instance methods directly inside a class (not `def self.foo` unless needed — wait, check if any API methods are `def self.`)

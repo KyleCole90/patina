@@ -51,9 +51,13 @@ canvas graphql:schema
   and credentials. It does not use an EC2 instance metadata provider.
 * `lti:local_vs_binding_diffs[output.csv]` compares local registrations
   with their template bindings. Omit the brackets to print CSV.
-* `doc:api` and `doc:openapi[path]` run the project's YARD adapters.
-  They parse the route DSL with Action Dispatch in a standalone Ruby
-  process. They use the English permission labels and default API limits.
+* `doc:api` and `doc:openapi[path]` use the `canvas-docs` crate, which
+  reads `config/routes.rb` and the YARD comments in the controllers
+  without Ruby. `doc:api` writes HTML to `public/doc/api`, or Markdown
+  to `public/doc/api_md` with `OUTPUT_FORMAT=markdown`. Set
+  `INCLUDE_INTERNAL_API_DOCS=true` to include internal APIs.
+  `doc:openapi` writes `public/doc/openapi/canvas.openapi.yaml` unless
+  you give a path.
 * `i18n:check`, `i18n:check_rb`, `i18n:i18n_environment`, `i18n:extract`,
   `i18n:generate` and `i18n:generate_lolz` parse Ruby, ERB and feature
   flag sources in Rust; they need no Ruby. `i18n:import[source,translation]` is interactive on

@@ -79,8 +79,6 @@ fn ruby_tool(script: &str, mode: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-const DOCS: &str = include_str!("docs.rb");
-
 fn run(task: &str) -> Result<()> {
     if let Some(args) = task.strip_suffix(']').and_then(|s| s.split_once('[')) {
         let (name, values) = args;
@@ -97,7 +95,8 @@ fn run(task: &str) -> Result<()> {
             return database(name, Some(values));
         }
         if name == "doc:openapi" {
-            return ruby_tool(DOCS, "openapi", &[values.to_owned()]);
+            let path = (!values.is_empty()).then(|| std::path::Path::new(values));
+            return Ok(canvas_docs::run_doc_openapi(&env::current_dir()?, path)?);
         }
         if matches!(name, "i18n:import" | "i18n:autoimport") {
             let params = values.split(',').map(str::to_owned).collect::<Vec<_>>();
@@ -150,7 +149,8 @@ fn run(task: &str) -> Result<()> {
         "canvas:compile_assets" | "canvas:compile_assets_dev" => {
             assets::compile(task.ends_with("_dev"))
         }
-        "doc:api" | "doc:openapi" => ruby_tool(DOCS, &task[4..], &[]),
+        "doc:api" => Ok(canvas_docs::run_doc_api(&env::current_dir()?)?),
+        "doc:openapi" => Ok(canvas_docs::run_doc_openapi(&env::current_dir()?, None)?),
         "i18n:import" => translations::import(&[], false),
         "i18n:autoimport" => translations::import(&[], true),
         "i18n:lock" => translations::lock(&[]),
