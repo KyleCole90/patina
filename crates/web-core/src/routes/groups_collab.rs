@@ -1,6 +1,8 @@
 //! The part of `routes::groups_collab` other areas use; the rest is in
 //! rust/crates/web-groups/src/routes/groups_collab.rs.
 
+pub mod category_writes;
+pub use category_writes::generate_uuid;
 pub mod bbb;
 pub mod wimba;
 pub mod before;

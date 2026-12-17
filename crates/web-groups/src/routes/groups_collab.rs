@@ -488,12 +488,6 @@ pub(crate) fn local_id(raw: &str) -> Result<i64, Fallback> {
     Ok(crate::api::find::find_id(raw)?.unwrap_or(crate::api::find::NO_ROW))
 }
 
-pub(crate) fn generate_uuid() -> String {
-    let mut bytes = [0u8; 20];
-    let _ = getrandom::fill(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// `infer_locale(context:)` for a course or account context: English only.
 pub(crate) async fn check_context_english(call: &Call, ctx: &ContextObj) -> Result<(), Fallback> {
     use crate::api::locale::Context;
