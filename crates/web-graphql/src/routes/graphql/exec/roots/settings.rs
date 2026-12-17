@@ -152,7 +152,15 @@ fn prepare(op: &Op, field: &Sel, vars: &Map<String, Value>) -> Option<Change> {
 }
 
 pub(super) fn failure(req: &GqlRequest, field: &Sel, message: &str) -> Outcome {
-    let error = json!({"message":message, "locations":[{"line":field.pos.line,"column":field.pos.column}], "path":[field.key]});
+    // GraphQL::Language::Lexer#column_at searches for the next newline.
+    // If none follows the field, it uses the offset from the start of the query.
+    let mut column = field.pos.column;
+    let mut lines = req.raw_query.split_inclusive('\n');
+    let prior = lines.by_ref().take(field.pos.line.saturating_sub(1)).map(|s| s.chars().count()).sum::<usize>();
+    if lines.next().is_some_and(|line| !line.ends_with('\n')) {
+        column += prior;
+    }
+    let error = json!({"message":message, "locations":[{"line":field.pos.line,"column":column}], "path":[field.key]});
     // The failure nulls only this field. Sibling root type selections
     // still resolve, including aliases and expanded fragments.
     let mut data = Map::new();

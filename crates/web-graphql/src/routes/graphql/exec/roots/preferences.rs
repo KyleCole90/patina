@@ -1,6 +1,7 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
 mod comments;
 mod completion;
+mod feedback;
 mod messages;
 mod posting;
 mod provisional;
@@ -286,6 +287,15 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSubmissionStudentEnteredScoreInput!",
             &[("submissionId", "ID!"), ("enteredScore", "Float!")],
         ),
+        "submitAutoGradeFeedback" => (
+            "SubmitAutoGradeFeedbackInput!",
+            &[
+                ("comment", "String"),
+                ("feedbackType", "AiFeedbackTypeEnum!"),
+                ("responseId", "String!"),
+                ("courseId", "ID!"),
+            ],
+        ),
         "selectProvisionalGrade" => (
             "SelectProvisionalGradeInput!",
             &[("assignmentId", "ID!"), ("provisionalGradeId", "ID!")],
@@ -477,6 +487,7 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
                 return response;
             }
         }
+        "submitAutoGradeFeedback" => return feedback::submit(req, field, &input).await,
         "selectProvisionalGrade" => {
             if let Err(response) = provisional::select(req, field, &input, &mut payload).await {
                 return response;
