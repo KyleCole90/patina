@@ -34,7 +34,7 @@ mod ruby_zip;
 pub(super) mod scheduled;
 mod small_jobs;
 mod state_callbacks;
-mod submit_homework;
+pub(in crate::job_handlers) mod submit_homework;
 mod supplement;
 mod text;
 mod ticket;

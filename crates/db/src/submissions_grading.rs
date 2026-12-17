@@ -2314,8 +2314,10 @@ async fn save_submission_with_callbacks(
 
     // 4. before_save :infer_values
     sub.course_id = asg.context_id;
+    // `submitted_at ||= now` reads through the `submitted_at` reader, which
+    // backfills `updated_at` once a submission type is set
     if sub.has_submission() && sub.submitted_at.is_none() {
-        sub.submitted_at = Some(now.into());
+        sub.submitted_at = Some(sub.updated_at.unwrap_or(now).into());
     }
     // inferred_workflow_state
     if !(sub.workflow_state == "pending_review" && sub.cached_quiz_lti) {
@@ -3001,6 +3003,19 @@ pub async fn resave_submission(
     save_loaded_submission(pool, submission_id, LoadedChange::Resave, false, post_manually, discussion_checkpoints_enabled, request_id, now).await
 }
 
+/// `Submission#attach_screenshot`: the web snapshot attached and the submission saved.
+pub async fn attach_screenshot(
+    pool: &PgPool,
+    submission_id: i64,
+    attachment_id: i64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    save_loaded_submission(pool, submission_id, LoadedChange::Screenshot(attachment_id), false, post_manually, discussion_checkpoints_enabled, request_id, now).await
+}
+
 /// A fresh worker loads the rows independently of the assignment save.
 /// No score or assignment is preassigned on this instance.
 pub async fn resave_submission_in_job(
@@ -3086,6 +3101,7 @@ pub async fn save_grade_status(
 }
 
 enum LoadedChange {
+    Screenshot(i64),
     Status(SubmissionStatus, i64),
     Sticker(Option<String>),
     Resave,
@@ -3136,6 +3152,11 @@ async fn save_loaded_submission(
                     &["custom_grade_status_id", "late_policy_status", "excused", "grader_id", "workflow_state", "grade"][..]
                 }
             }
+        }
+        LoadedChange::Screenshot(attachment_id) => {
+            sub.attachment_id = Some(attachment_id);
+            sub.processed = Some(true);
+            &["attachment_id", "processed", "workflow_state", "grade"][..]
         }
         LoadedChange::Sticker(sticker) => {
             sub.sticker = sticker;

@@ -1001,7 +1001,7 @@ fn thumbnail_formats(mime: &str) -> Option<(&'static str, &'static str)> {
 /// Port of `Attachment#run_after_attachment_saved` (`app/models/attachment.rb:268-295`):
 /// enqueues `delay.infer_encoding` for text files and creates/enqueues the `:thumb`
 /// thumbnail for image attachments when not InstFS-hosted.
-async fn run_after_attachment_saved(
+pub(in crate::job_handlers) async fn run_after_attachment_saved(
     env: &Env<'_>,
     att: &files::AttachmentRow,
     store: &LocalStore,
@@ -1195,7 +1195,7 @@ async fn run_after_attachment_saved(
     }
 }
 
-async fn find_existing_md5_root(
+pub(in crate::job_handlers) async fn find_existing_md5_root(
     pool: &canvas_db::PgPool,
     store: &LocalStore,
     att: &files::AttachmentRow,
