@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::{Cursor, Read};
 
-fn members(bytes: Vec<u8>) -> BTreeMap<String, String> {
+pub(super) fn members(bytes: Vec<u8>) -> BTreeMap<String, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut files = BTreeMap::new();
     for i in 0..zip.len() {

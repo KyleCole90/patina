@@ -261,7 +261,12 @@ async fn initial_assets_match_rails() {
         .await
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
-    let data = serde_json::from_str(field("DATA ")).unwrap();
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let original = super::tests::members(STANDARD.decode(field("SOURCE ")).unwrap());
+    let expected: Value = serde_json::from_str(field("DATA ")).unwrap();
+    let (data, _) =
+        super::convert(&original, expected["export_folder_path"].as_str().unwrap()).unwrap();
+    assert_eq!(data, expected);
     let mut settings = serde_json::json!({"migration_ids_to_import":{"copy":{"everything":true}}});
     target
         .insert_assets(&mut tx, &data, &mut settings, now)

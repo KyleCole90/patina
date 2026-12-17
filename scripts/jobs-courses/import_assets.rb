@@ -1,6 +1,23 @@
-# Give the Rails importers the same converted data as Rust on a new course.
+# Mount the output of cartridge.rb at /tmp/cartridge.log. Feed Rails its
+# converted JSON and Rust the original cartridge from the same migration.
 raise unless Rails.env.test?
-data = JSON.parse(File.read("/tmp/course_export.json")).with_indifferent_access
+filename = nil
+source = nil
+data = nil
+File.foreach("/tmp/cartridge.log") do |line|
+  filename = JSON.parse(line.delete_prefix("FILE "))["filename"] if line.start_with?("FILE ")
+  next unless line.start_with?("BYTES ")
+  if filename.end_with?(".imscc")
+    source = line.delete_prefix("BYTES ").strip
+  elsif filename.start_with?("exported_data_cm_")
+    Zip::File.open_buffer(StringIO.new(Base64.strict_decode64(line.delete_prefix("BYTES ").strip))) do |zip|
+      data = JSON.parse(zip.read("course_export.json")).with_indifferent_access
+    end
+    break
+  end
+end
+raise unless source && data
+puts "SOURCE #{source}"
 account = Account.default
 course = Course.create!(account:, name: "Asset target", workflow_state: "available")
 user = User.create!(name: "Importer")
