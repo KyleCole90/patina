@@ -398,3 +398,88 @@ async fn registered_jobs_skip_unknown_tags_and_reschedule_after_fan_out() {
     assert!(rows.contains(&(tag.into(), 20, at() + TimeDelta::minutes(29), None)));
     assert!(rows.contains(&("ExternalFeedAggregator.process".into(), 40, at(), None)));
 }
+
+#[tokio::test]
+async fn drain_all_claims_and_fails_kernel_raise_and_unknown_handlers() {
+    let pool = pool().await;
+    let flags = registry();
+    let at = || "1999-03-02T10:00:00".parse::<NaiveDateTime>().unwrap();
+    let env1 = env(&pool, &flags, &at);
+    let mut conn = pool.acquire().await.unwrap();
+    let kernel_yaml = "--- !ruby/struct:Delayed::PerformableMethod\nobject: !ruby/module Kernel\nmethod: :raise\nargs:\n- uh oh\n";
+    let unknown_yaml = "--- !ruby/struct:Delayed::PerformableMethod\nobject: !ruby/class UnknownJobClass\nmethod: :boom\nargs: []\n";
+    let k_id: i64 = sqlx::query_scalar(
+        "INSERT INTO delayed_jobs (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts)
+         VALUES (0, $1, 'canvas_queue', $2, $2, $2, 'Kernel.raise', 1) RETURNING id",
+    )
+    .bind(kernel_yaml)
+    .bind(at())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let u_id: i64 = sqlx::query_scalar(
+        "INSERT INTO delayed_jobs (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts)
+         VALUES (0, $1, 'canvas_queue', $2, $2, $2, 'UnknownJobClass.boom', 2) RETURNING id",
+    )
+    .bind(unknown_yaml)
+    .bind(at())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+
+    let ran = worker::drain_all(&env1, "spec run_jobs").await.unwrap();
+    assert!(ran >= 2, "expected at least 2 jobs drained, got {ran}");
+
+    // Kernel.raise (max_attempts=1) moved to failed_jobs with attempts=1, last_error="uh oh"
+    let failed: (String, i32, Option<String>, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT tag, attempts, last_error, failed_at FROM failed_jobs WHERE original_job_id = $1",
+    )
+    .bind(k_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed.0, "Kernel.raise");
+    assert_eq!(failed.1, 1);
+    assert_eq!(failed.2.as_deref(), Some("uh oh"));
+    assert_eq!(failed.3, Some(at()));
+    sqlx::query("DELETE FROM failed_jobs WHERE original_job_id = $1")
+        .bind(k_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // UnknownJobClass.boom (max_attempts=2) retried once with backoff and attempts=1
+    let retry: (i32, Option<String>, Option<NaiveDateTime>, Option<String>) = sqlx::query_as(
+        "SELECT attempts, last_error, run_at, locked_by FROM delayed_jobs WHERE id = $1",
+    )
+    .bind(u_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retry.0, 1);
+    assert_eq!(retry.1.as_deref(), Some("Unregistered job: UnknownJobClass.boom"));
+    assert!(retry.2.unwrap() > at());
+    assert!(retry.3.is_none());
+
+    // Advance clock past backoff -> second attempt fails permanently to failed_jobs
+    let later = || "1999-03-02T10:01:00".parse::<NaiveDateTime>().unwrap();
+    let env2 = env(&pool, &flags, &later);
+    worker::drain_all(&env2, "spec run_jobs").await.unwrap();
+    let failed2: (String, i32, Option<String>, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT tag, attempts, last_error, failed_at FROM failed_jobs WHERE original_job_id = $1",
+    )
+    .bind(u_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed2.0, "UnknownJobClass.boom");
+    assert_eq!(failed2.1, 2);
+    assert_eq!(failed2.2.as_deref(), Some("Unregistered job: UnknownJobClass.boom"));
+    assert_eq!(failed2.3, Some(later()));
+    sqlx::query("DELETE FROM failed_jobs WHERE original_job_id = $1")
+        .bind(u_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

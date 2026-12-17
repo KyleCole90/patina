@@ -396,6 +396,23 @@ async fn batch_update(
         return Err(JobError::not_found("queued Progress"));
     }
     drop(conn);
+    if let Err(err) = run_batch_update(env, shard, progress_id, user, ids, event).await {
+        let mut tx = env.pool.begin().await?;
+        progress::set_message(&mut tx, progress_id, &err.message, env.now()).await?;
+        progress::fire(&mut tx, progress_id, Event::Fail, env.now()).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+async fn run_batch_update(
+    env: &Env<'_>,
+    shard: Option<i64>,
+    progress_id: i64,
+    user: i64,
+    ids: &[R],
+    event: &str,
+) -> Result<(), JobError> {
     let mut errors = IndexMap::<String, Vec<String>>::new();
     let mut completed = 0;
     let mut processed = 0;
@@ -430,6 +447,9 @@ async fn batch_update(
         .execute(&mut *tx)
         .await?;
     let finish = if completed > 0 {
+        if let Some(msg) = canvas_jobs::worker::test_fail_progress_complete() {
+            return Err(JobError::new(msg));
+        }
         Event::Complete
     } else {
         Event::Fail
@@ -481,6 +501,12 @@ async fn update_one(
     }
     let old = cp.workflow_state.clone();
     let old_label = cp.label.clone();
+    if old == "archived" && matches!(event, "mark_as_read" | "mark_as_unread") {
+        canvas_jobs::worker::record_statsd(
+            "distributed_increment",
+            "inbox.conversation.unarchived.legacy",
+        );
+    }
     let state = match event {
         "mark_as_read" => Some("read"),
         "mark_as_unread" => Some("unread"),

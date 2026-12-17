@@ -378,7 +378,9 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         if class != "ContentMigration" {
             return Err(JobError::new("Expected ContentMigration"));
         }
-        return cartridge::importer::perform_import_content(env, *id, call.job_id).await;
+        cartridge::importer::perform_import_content(env, *id, call.job_id).await?;
+        record_course_copy_audit(env, *id).await?;
+        return Ok(());
     }
     if call.tag == "CC::Importer::CCWorker#perform" {
         let id = match (call.field("migration_id"), call.args.first()) {
@@ -398,7 +400,9 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             (_, Some(R::ActiveRecord { class, id })) if class == "ContentMigration" => *id,
             _ => return Err(JobError::new("Expected migration_id")),
         };
-        return cartridge::importer::perform_course_copy_worker(env, id, call.job_id).await;
+        cartridge::importer::perform_course_copy_worker(env, id, call.job_id).await?;
+        record_course_copy_audit(env, id).await?;
+        return Ok(());
     }
     if call.tag == QTI {
         if archive::converter_absent() {
@@ -792,6 +796,102 @@ pub(super) async fn on_permanent_failure(
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Port of `Auditors::Course.record_copied` called by `Importers::CourseContentImporter`
+/// when a course copy migration finishes in `imported` state.
+async fn record_course_copy_audit(env: &Env<'_>, cm_id: i64) -> Result<(), JobError> {
+    let row: Option<(Option<String>, i64, Option<i64>, Option<i64>, String, Option<String>)> =
+        sqlx::query_as(
+            "SELECT context_type, context_id, source_course_id, user_id, workflow_state, migration_settings
+             FROM content_migrations WHERE id = $1",
+        )
+        .bind(cm_id)
+        .fetch_optional(env.pool)
+        .await?;
+    let Some((context_type, dest_course_id, mut source_course_id, user_id, workflow_state, settings_raw)) = row else {
+        return Ok(());
+    };
+    if workflow_state != "imported" || context_type.as_deref() != Some("Course") {
+        return Ok(());
+    }
+    let mut source = "manual".to_string();
+    if let Some(raw) = settings_raw.as_deref()
+        && let Ok(R::Hash(entries) | R::HashWithIndifferentAccess(entries)) =
+            canvas_jobs::ruby::yaml::decode_job(raw)
+    {
+        for (k, v) in entries {
+            let key = match k {
+                R::Str(s) | R::Symbol(s) => s,
+                _ => continue,
+            };
+            if key == "source_course_id" && source_course_id.is_none() {
+                source_course_id = match v {
+                    R::Int(n) => Some(n),
+                    R::Str(s) => s.parse::<i64>().ok(),
+                    _ => None,
+                };
+            } else if key == "initiated_source" {
+                match v {
+                    R::Str(s) | R::Symbol(s) if !s.is_empty() => source = s,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let Some(src_course_id) = source_course_id else {
+        return Ok(());
+    };
+    let dest_acct: Option<i64> =
+        sqlx::query_scalar("SELECT account_id FROM courses WHERE id = $1")
+            .bind(dest_course_id)
+            .fetch_optional(env.pool)
+            .await?;
+    let src_acct: Option<i64> =
+        sqlx::query_scalar("SELECT account_id FROM courses WHERE id = $1")
+            .bind(src_course_id)
+            .fetch_optional(env.pool)
+            .await?;
+    let (Some(dest_acct), Some(src_acct)) = (dest_acct, src_acct) else {
+        return Ok(());
+    };
+    let now = env.now();
+    let mut conn = env.pool.acquire().await?;
+    let u1 = canvas_web_core::file_store::generate_uuid();
+    let d1 = format!(r#"{{"copied_from":{src_course_id}}}"#);
+    let _ = canvas_db::courses_rows::insert_course_audit_record(
+        &mut conn,
+        &canvas_db::courses_rows::CourseAuditRecord {
+            uuid: &u1,
+            account_id: dest_acct,
+            course_id: dest_course_id,
+            data_json: &d1,
+            event_source: &source,
+            event_type: "copied_from",
+            request_id: "MISSING",
+            user_id,
+            created_at: now,
+        },
+    )
+    .await?;
+    let u2 = canvas_web_core::file_store::generate_uuid();
+    let d2 = format!(r#"{{"copied_to":{dest_course_id}}}"#);
+    let _ = canvas_db::courses_rows::insert_course_audit_record(
+        &mut conn,
+        &canvas_db::courses_rows::CourseAuditRecord {
+            uuid: &u2,
+            account_id: src_acct,
+            course_id: src_course_id,
+            data_json: &d2,
+            event_source: &source,
+            event_type: "copied_to",
+            request_id: "MISSING",
+            user_id,
+            created_at: now,
+        },
+    )
+    .await?;
     Ok(())
 }
 

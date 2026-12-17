@@ -54,8 +54,27 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
     {
         return Err(JobError::not_found("User"));
     }
+    if let Err(err) = run_batch(env, account, *pid, *user, ids, event, source).await {
+        let mut tx = pool.begin().await?;
+        progress::set_message(&mut tx, *pid, &err.message, env.now()).await?;
+        progress::fire(&mut tx, *pid, Event::Fail, env.now()).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+async fn run_batch(
+    env: &Env<'_>,
+    account: i64,
+    pid: i64,
+    user: i64,
+    ids: &[R],
+    event: &str,
+    source: &str,
+) -> Result<(), JobError> {
+    let pool = env.pool;
     let mut conn = pool.acquire().await?;
-    progress::fire(&mut conn, *pid, Event::Start, env.now()).await?;
+    progress::fire(&mut conn, pid, Event::Start, env.now()).await?;
     drop(conn);
     let mut done = 0usize;
     let mut processed = 0usize;
@@ -69,7 +88,7 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
                 _ => String::new(),
             };
             let result = match id.parse() {
-                Ok(cid) => update_one(env, account, *user, cid, event, source).await,
+                Ok(cid) => update_one(env, account, user, cid, event, source).await,
                 Err(_) => Err(JobError::new("The course was not found")),
             };
             match result {
@@ -85,7 +104,7 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
         }
         processed += batch.len();
         let mut conn = pool.acquire().await?;
-        db::set_progress_completion(&mut conn, *pid, 100.0 * processed as f64 / ids.len() as f64)
+        db::set_progress_completion(&mut conn, pid, 100.0 * processed as f64 / ids.len() as f64)
             .await?;
     }
     let mut message = if done == 1 {
@@ -97,19 +116,17 @@ pub(super) async fn perform(env: &Env<'_>, job: &Call) -> Result<(), JobError> {
         message.push_str(&format!("\n{msg}: {}", group.join(", ")))
     }
     let mut tx = pool.begin().await?;
-    db::set_progress_completion(&mut tx, *pid, 100.0).await?;
-    progress::set_message(&mut tx, *pid, &message, env.now()).await?;
-    progress::fire(
-        &mut tx,
-        *pid,
-        if done == 0 {
-            Event::Fail
-        } else {
-            Event::Complete
-        },
-        env.now(),
-    )
-    .await?;
+    db::set_progress_completion(&mut tx, pid, 100.0).await?;
+    progress::set_message(&mut tx, pid, &message, env.now()).await?;
+    let finish = if done == 0 {
+        Event::Fail
+    } else {
+        if let Some(msg) = canvas_jobs::worker::test_fail_progress_complete() {
+            return Err(JobError::new(msg));
+        }
+        Event::Complete
+    };
+    progress::fire(&mut tx, pid, finish, env.now()).await?;
     tx.commit().await?;
     Ok(())
 }

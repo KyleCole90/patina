@@ -65,11 +65,25 @@ macro_rules! registry {
 
         impl Call {
             pub async fn perform(&self, env: &Env<'_>) -> Result<(), JobError> {
+                if let Some(msg) = crate::worker::test_fail_job_tag(&self.tag) {
+                    return Err(JobError::new(msg));
+                }
                 $(if $area::TAGS.contains(&self.tag.as_str()) {
                     return $area::perform(env, self).await;
                 })+
                 if let Some(area) = web().iter().find(|a| a.tags.contains(&self.tag.as_str())) {
                     return (area.perform)(env, self).await;
+                }
+                if self.tag == "Kernel.raise" {
+                    let msg = self
+                        .args
+                        .iter()
+                        .find_map(|a| match a {
+                            RubyValue::Str(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("RuntimeError");
+                    return Err(JobError::new(msg));
                 }
                 Err(JobError::new(format!("Unregistered job: {}", self.tag)))
             }

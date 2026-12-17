@@ -1197,7 +1197,7 @@ pub async fn perform_import_content(
     job_id: i64,
 ) -> Result<(), JobError> {
     let now = env.now();
-    let cm = mdb::content_migration_by_id(env.pool, migration_id)
+    let mut cm = mdb::content_migration_by_id(env.pool, migration_id)
         .await?
         .ok_or_else(|| JobError::not_found("ContentMigration"))?;
     let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
@@ -1223,6 +1223,7 @@ pub async fn perform_import_content(
     .bind(now)
     .execute(env.pool)
     .await?;
+    cm.migration_settings = Some(captured);
 
     let run = run_import_content_inner(
         env,

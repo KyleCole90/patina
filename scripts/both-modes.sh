@@ -35,6 +35,7 @@ if [[ -n "${SLOT:-}" ]]; then
   slot_args=($slot_env $mounts -e "SELENIUM_URL=http://$chrome:4444/wd/hub" -e "RCE_HOST=http://canvas-rce-api-$SLOT"
     -v "$PWD/rust/config/selenium.yml:/usr/src/app/config/selenium.yml:ro")
 fi
+[[ ${RUST_JOBS_ONLY:-0} == 1 ]] && export CANVAS_RUST_SERVER_ARGS="${CANVAS_RUST_SERVER_ARGS:-} -e CANVAS_RUST_JOBS_ONLY=1"
 server=$(rust/scripts/rails-test-server.sh | tail -1) || exit 1
 if [[ " $modes " == *" rust "* ]]; then
   rust_server=$(rust/scripts/rust-test-server.sh | tail -1) || exit 1

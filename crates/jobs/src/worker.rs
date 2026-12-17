@@ -1,6 +1,7 @@
 //! Running jobs: `Delayed::Worker#perform` for one claimed row, the drain
 //! `run_jobs` uses, and the polling loop a worker process runs.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use canvas_db::PgPool;
@@ -19,9 +20,56 @@ pub struct Env<'a> {
     pub now: &'a (dyn Fn() -> NaiveDateTime + Send + Sync),
 }
 
+/// Test-mode hooks scoped only to `POST /rust_test/run_jobs`.
+#[derive(Debug, Default)]
+pub struct TestHooks {
+    pub job_id_override: Option<i64>,
+    pub fail_progress_complete: Option<String>,
+    pub fail_job_tag: Option<(String, String)>,
+    pub statsd: Mutex<Vec<(&'static str, String)>>,
+}
+
 tokio::task_local! {
     static LOGIN_POOL: PgPool;
     static ACTIVE_SHARD: Option<i64>;
+    static TEST_HOOKS: Arc<TestHooks>;
+}
+
+pub async fn with_test_hooks<F: Future>(hooks: Arc<TestHooks>, fut: F) -> F::Output {
+    TEST_HOOKS.scope(hooks, fut).await
+}
+
+pub fn record_statsd(op: &'static str, metric: impl Into<String>) {
+    let _ = TEST_HOOKS.try_with(|h| {
+        if let Ok(mut list) = h.statsd.lock() {
+            list.push((op, metric.into()));
+        }
+    });
+}
+
+pub fn test_fail_progress_complete() -> Option<String> {
+    TEST_HOOKS
+        .try_with(|h| h.fail_progress_complete.clone())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn test_fail_job_tag(tag: &str) -> Option<String> {
+    TEST_HOOKS
+        .try_with(|h| {
+            h.fail_job_tag
+                .as_ref()
+                .filter(|(t, _)| t == tag)
+                .map(|(_, msg)| msg.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+fn effective_job_id(real_id: i64) -> i64 {
+    TEST_HOOKS
+        .try_with(|h| h.job_id_override.unwrap_or(real_id))
+        .unwrap_or(real_id)
 }
 
 impl Env<'_> {
@@ -165,7 +213,10 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
     let batch = registered && tag == crate::registry::batch::TAG;
     let call = if registered && !periodic && !batch {
         Some(crate::registry::Call::parse(
-            row.id, row.shard_id, tag, handler,
+            effective_job_id(row.id),
+            row.shard_id,
+            tag,
+            handler,
         ))
     } else {
         None
@@ -278,6 +329,26 @@ pub async fn drain(env: &Env<'_>, name: &str) -> Result<usize, sqlx::Error> {
     Ok(rust + drain_queue(env, name, crate::ruby::CANVAS_QUEUE).await?)
 }
 
+/// Drain both `rust_queue` and every ready local-shard job on `canvas_queue`,
+/// including unregistered/test handlers (which fail with inst-jobs semantics).
+pub async fn drain_all(env: &Env<'_>, name: &str) -> Result<usize, sqlx::Error> {
+    let rust = drain_queue(env, name, RUST_QUEUE).await?;
+    let mut canvas = 0;
+    while run_in_range_mode(
+        env,
+        name,
+        crate::ruby::CANVAS_QUEUE,
+        ClaimMode::AllCanvas,
+        priority::MIN,
+        priority::MAX,
+    )
+    .await?
+    {
+        canvas += 1;
+    }
+    Ok(rust + canvas)
+}
+
 /// Drain only recognized handlers on an operator-selected queue. Custom
 /// Rails queues can also contain jobs the Rust registry cannot handle.
 pub async fn drain_registered_queue(env: &Env<'_>, name: &str, queue: &str) -> Result<usize, sqlx::Error> {
@@ -314,6 +385,13 @@ pub async fn run_in_pool(env: &Env<'_>, name: &str, queue: &str, min: i32, max: 
     run_in_range(env, name, queue, queue != RUST_QUEUE, min, max).await
 }
 
+#[derive(Clone, Copy)]
+enum ClaimMode {
+    RustNative,
+    RegisteredCanvas,
+    AllCanvas,
+}
+
 async fn run_in_range(
     env: &Env<'_>,
     name: &str,
@@ -322,10 +400,30 @@ async fn run_in_range(
     min: i32,
     max: i32,
 ) -> Result<bool, sqlx::Error> {
-    let claimed = if registered {
-        queue::claim_registered_on(env.pool, &[name], queue, min, max, env.now()).await?
+    let mode = if registered {
+        ClaimMode::RegisteredCanvas
     } else {
-        queue::claim(env.pool, &[name], queue, min, max, env.now()).await?
+        ClaimMode::RustNative
+    };
+    run_in_range_mode(env, name, queue, mode, min, max).await
+}
+
+async fn run_in_range_mode(
+    env: &Env<'_>,
+    name: &str,
+    queue: &str,
+    mode: ClaimMode,
+    min: i32,
+    max: i32,
+) -> Result<bool, sqlx::Error> {
+    let claimed = match mode {
+        ClaimMode::RegisteredCanvas => {
+            queue::claim_registered_on(env.pool, &[name], queue, min, max, env.now()).await?
+        }
+        ClaimMode::AllCanvas => {
+            queue::claim_all_on(env.pool, &[name], queue, min, max, env.now()).await?
+        }
+        ClaimMode::RustNative => queue::claim(env.pool, &[name], queue, min, max, env.now()).await?,
     };
     let Some((_, row)) = claimed.into_iter().next() else {
         return Ok(false);
@@ -333,7 +431,7 @@ async fn run_in_range(
     let id = row.id;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
-    let work = perform_on(env, row, registered);
+    let work = perform_on(env, row, !matches!(mode, ClaimMode::RustNative));
     tokio::pin!(work);
     loop {
         tokio::select! {

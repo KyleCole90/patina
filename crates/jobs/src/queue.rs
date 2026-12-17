@@ -263,7 +263,7 @@ pub async fn claim(
     max_priority: i32,
     now: NaiveDateTime,
 ) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
-    claim_filtered(pool, names, queue, min_priority, max_priority, now, None).await
+    claim_filtered(pool, names, queue, min_priority, max_priority, now, None, false).await
 }
 
 /// Restrict the SELECT before LIMIT and FOR UPDATE so unsupported jobs
@@ -290,7 +290,22 @@ pub(crate) async fn claim_registered_on(
     if tags.is_empty() {
         return Ok(vec![]);
     }
-    claim_filtered(pool, names, queue, min_priority, max_priority, now, Some(&tags)).await
+    claim_filtered(pool, names, queue, min_priority, max_priority, now, Some(&tags), true).await
+}
+
+/// Claim any ready job on `queue` belonging to a local/configured shard,
+/// regardless of whether its tag is registered. Used when Rust is the sole
+/// job worker so unknown/test handlers (e.g. `Kernel.raise`) are claimed
+/// and failed with inst-jobs semantics.
+pub(crate) async fn claim_all_on(
+    pool: &PgPool,
+    names: &[&str],
+    queue: &str,
+    min_priority: i32,
+    max_priority: i32,
+    now: NaiveDateTime,
+) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
+    claim_filtered(pool, names, queue, min_priority, max_priority, now, None, true).await
 }
 
 async fn claim_filtered(
@@ -301,6 +316,7 @@ async fn claim_filtered(
     max_priority: i32,
     now: NaiveDateTime,
     tags: Option<&[&str]>,
+    check_shards: bool,
 ) -> Result<Vec<(String, JobRow)>, sqlx::Error> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -324,18 +340,28 @@ async fn claim_filtered(
             .push(" AND delayed_jobs.queue = ")
             .push_bind(queue.to_string());
         if let Some(tags) = tags {
+            q.push(" AND (tag = ANY(")
+                .push_bind(tags.to_vec())
+                .push(") OR (tag='Delayed::Batch.serial' AND id=ANY(")
+                .push_bind(&batches)
+                .push(")))");
+        }
+        if check_shards {
             let local_srv = canvas_db::shards::local_server();
             let remote_srvs = canvas_db::shards::configured_remote_servers();
-            q.push(" AND (tag = ANY(").push_bind(tags.to_vec())
-                .push(") OR (tag='Delayed::Batch.serial' AND id=ANY(").push_bind(&batches).push(
-                r#"))) AND (shard_id IS NULL OR EXISTS (
+            q.push(
+                r#" AND (shard_id IS NULL OR EXISTS (
                     SELECT 1 FROM public.switchman_shards s
                     LEFT JOIN public.switchman_shards d ON d."default"
                     WHERE s.id = delayed_jobs.shard_id
                     AND (s."default"
                          OR s.database_server_id IS NOT DISTINCT FROM d.database_server_id
                          OR s.database_server_id = "#,
-            ).push_bind(local_srv).push(" OR s.database_server_id = ANY(").push_bind(remote_srvs).push(
+            )
+            .push_bind(local_srv)
+            .push(" OR s.database_server_id = ANY(")
+            .push_bind(remote_srvs)
+            .push(
                 r#"))
                     AND NOT COALESCE(s.jobs_held, false)
                     AND (NOT COALESCE(s.block_stranded, false)

@@ -78,9 +78,11 @@ start_server() {
 start_rust() {
   local n=$1
   shift
+  local rust_args="-e PARALLEL_INDEX=$((n + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$n -e USE_OPTIMIZED_JS=true"
+  [[ ${RUST_JOBS_ONLY:-0} == 1 ]] && rust_args="$rust_args -e CANVAS_RUST_JOBS_ONLY=1"
   env "CANVAS_RUST_SERVER_NAME=canvas-rust-test-server-$n" "CANVAS_RUST_BIN=$dir/canvas-server" \
     "CANVAS_RUST_UPSTREAM=http://canvas-test-server-$n:3000" \
-    "CANVAS_RUST_SERVER_ARGS=-e PARALLEL_INDEX=$((n + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$n -e USE_OPTIMIZED_JS=true" \
+    "CANVAS_RUST_SERVER_ARGS=$rust_args" \
     rust/scripts/rust-test-server.sh "$@" >/dev/null || return 1
   [[ ${1:-} == --stop ]] || { docker logs -f "canvas-rust-test-server-$n" >>"$dir/rust-$n.log" 2>&1 & }
 }
