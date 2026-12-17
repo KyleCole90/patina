@@ -33,16 +33,9 @@ pub(super) struct MailboxAccount {
 
 impl MailboxAccount {
     pub fn escaped_address(&self) -> String {
-        self.address
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
+        // InstStatsd::Statsd.escape replaces dots. Protect the UDP
+        // framing while preserving mailbox punctuation such as @ and +.
+        self.address.replace(['.', '|', '\n', '\r'], "_")
     }
 }
 

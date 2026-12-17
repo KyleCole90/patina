@@ -120,20 +120,25 @@ async fn process_account(
     Ok(())
 }
 
-pub(super) async fn instrumentation(_env: &Env<'_>) -> Result<(), JobError> {
+pub(in crate::job_handlers) async fn instrumentation(_env: &Env<'_>) -> Result<(), JobError> {
     let Some(cfg) = mailbox::load_config() else {
         return Ok(());
     };
+    // Rails collects every count before publishing. If two accounts have
+    // the same escaped identifier, the final value wins, including nil.
+    let mut gauges = indexmap::IndexMap::new();
     for account in &cfg.accounts {
-        if let Some(count) = mailbox::unprocessed_message_count(account).await? {
-            let escaped = account.escaped_address();
-            mailbox::emit_statsd(
-                &format!("incoming_mail_processor.mailbox_queue_size.{escaped}"),
-                count,
-                "g",
-            )
-            .await;
+        let count = mailbox::unprocessed_message_count(account).await?;
+        gauges.insert(account.escaped_address(), count);
+    }
+    for (escaped, count) in gauges {
+        if let Some(count) = count {
+            gauge(&format!("incoming_mail_processor.mailbox_queue_size.{escaped}"), count).await;
         }
     }
     Ok(())
+}
+
+pub(in crate::job_handlers) async fn gauge(name: &str, count: i64) {
+    mailbox::emit_statsd(name, count, "g").await;
 }

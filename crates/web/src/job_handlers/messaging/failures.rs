@@ -23,14 +23,14 @@ use chrono::{DateTime, NaiveDateTime, TimeDelta};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub(in crate::job_handlers) struct Queue {
+struct Queue {
     creds: Creds,
     region: String,
     endpoint: String,
 }
 
 impl Queue {
-    pub(in crate::job_handlers) fn new(config: &Value, local: bool) -> Result<Self, JobError> {
+    fn new(config: &Value, local: bool) -> Result<Self, JobError> {
         let get = |k: &str| config[k].as_str().filter(|v| !v.is_empty());
         let region = get("region").unwrap_or("us-east-1").to_owned();
         let endpoint = get("endpoint")
@@ -60,7 +60,7 @@ impl Queue {
         })
     }
 
-    pub(in crate::job_handlers) async fn request(&self, env: &Env<'_>, op: &str, body: Value) -> Result<Value, JobError> {
+    async fn request(&self, env: &Env<'_>, op: &str, body: Value) -> Result<Value, JobError> {
         sqs_call(
             &self.creds,
             &self.region,
