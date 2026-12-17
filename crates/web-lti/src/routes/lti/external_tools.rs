@@ -464,6 +464,7 @@ async fn show_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
 
 mod duration;
 mod upgrade;
+pub use upgrade::upgrade_batch;
 
 /// `ContextExternalTool#duplicated_in_context?` checks URLs against the
 /// ranked tools, then exact domain equality in the course/account chain.

@@ -1170,6 +1170,71 @@ pub async fn couple_launch_item(
     tx.commit().await
 }
 
+async fn insert_assignment_link(
+    tx: &mut sqlx::PgConnection,
+    assignment: i64,
+    tool: i64,
+    legacy: Option<&str>,
+    custom: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "
+           INSERT INTO public.lti_resource_links
+             (context_type, context_id, context_external_tool_id, root_account_id, lookup_uuid,
+              resource_link_uuid, lti_1_1_id, custom, workflow_state, created_at, updated_at)
+           SELECT 'Assignment', a.id, $2, a.root_account_id, gen_random_uuid(),
+                  COALESCE(a.lti_context_id::uuid, gen_random_uuid()), $3, $5::jsonb, 'active', $4, $4
+           FROM public.assignments a WHERE a.id = $1 AND NOT EXISTS
+             (SELECT 1 FROM public.lti_line_items WHERE assignment_id = a.id)
+           RETURNING id",
+    )
+    .bind(assignment)
+    .bind(tool)
+    .bind(legacy)
+    .bind(now)
+    .bind(custom)
+    .fetch_optional(tx)
+    .await
+}
+
+/// Migration rescues RecordInvalid outside the transaction. The link
+/// insert precedes validation of the coupled line item's score and label.
+pub async fn migrate_launch_item(
+    pool: &PgPool,
+    assignment: i64,
+    tool: i64,
+    client: i64,
+    legacy: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT points_possible IS NOT NULL AND COALESCE(btrim(title), '') <> ''
+         FROM public.assignments WHERE id = $1 FOR UPDATE",
+    )
+    .bind(assignment)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !valid {
+        insert_assignment_link(&mut tx, assignment, tool, Some(legacy), None, now).await?;
+        return tx.rollback().await;
+    }
+    insert_coupled_item(
+        &mut tx,
+        assignment,
+        tool,
+        client,
+        Some(legacy),
+        None,
+        None,
+        None,
+        now,
+    )
+    .await?;
+    tx.commit().await
+}
+
 /// The primary assignment resource link, coupled line item, and prior scores.
 pub async fn insert_coupled_item(
     tx: &mut sqlx::PgConnection,
@@ -1182,30 +1247,22 @@ pub async fn insert_coupled_item(
     tag: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let Some(link) = insert_assignment_link(tx, assignment, tool, legacy, custom, now).await? else {
+        return Ok(());
+    };
     let line: Option<i64> = sqlx::query_scalar(
-        "WITH link AS (
-           INSERT INTO public.lti_resource_links
-             (context_type, context_id, context_external_tool_id, root_account_id, lookup_uuid,
-              resource_link_uuid, lti_1_1_id, custom, workflow_state, created_at, updated_at)
-           SELECT 'Assignment', a.id, $2, a.root_account_id, gen_random_uuid(),
-                  COALESCE(a.lti_context_id::uuid, gen_random_uuid()), $3, $6::jsonb, 'active', $4, $4
-           FROM public.assignments a WHERE a.id = $1 AND NOT EXISTS
-             (SELECT 1 FROM public.lti_line_items WHERE assignment_id = a.id)
-           RETURNING id
-         )
+        "
          INSERT INTO public.lti_line_items
            (assignment_id, lti_resource_link_id, root_account_id, client_id, label, score_maximum,
             start_date_time, end_date_time, resource_id, tag, coupled, workflow_state, created_at, updated_at)
-         SELECT a.id, link.id, a.root_account_id, $5, a.title, a.points_possible, a.unlock_at,
-                a.due_at, $7, $8, true, 'active', $4, $4
-         FROM public.assignments a CROSS JOIN link WHERE a.id = $1 RETURNING id",
+         SELECT a.id, $2, a.root_account_id, $3, a.title, a.points_possible, a.unlock_at,
+                a.due_at, $5, $6, true, 'active', $4, $4
+         FROM public.assignments a WHERE a.id = $1 RETURNING id",
     )
     .bind(assignment)
-    .bind(tool)
-    .bind(legacy)
-    .bind(now)
+    .bind(link)
     .bind(client)
-    .bind(custom)
+    .bind(now)
     .bind(resource_id)
     .bind(tag)
     .fetch_optional(&mut *tx)

@@ -75,7 +75,7 @@ pub(super) async fn plan(
 }
 
 impl Upgrade {
-    pub(super) async fn run(self, e: &Env<'_>, id: i64, root: i64) -> Result<(), Fallback> {
+    pub(super) async fn run(self, e: &Env<'_>, id: i64, _root: i64) -> Result<(), Fallback> {
         let now = e.call.ctx.clock.now_naive();
         if !self.inline {
             let job = ruby::RubyJob::PerformableMethod(
@@ -101,11 +101,7 @@ impl Upgrade {
             .await?
             .ok_or(Fallback::AFTER_WRITE)?;
         for item in self.items {
-            match item.kind.as_str() {
-                "assignment" => migrate_assignment(e, &tool, item.id, now).await?,
-                "module" => migrate_module_item(e, &tool, &item, root, now).await?,
-                _ => migrate_collaboration(e, id, root, &item, now).await?,
-            }
+            apply_upgrade(e, &tool, &item, now).await?;
         }
         let results = yaml::encode(&Y::Hash(vec![
             (
@@ -160,7 +156,7 @@ async fn migrate_assignment(
     };
     let opaque = tag_opaque_id(e, tag.id);
     let client = e.shard * canvas_core::id::IDS_PER_SHARD + key;
-    gates::couple_launch_item(e.pool, assignment, tool.id, client, &opaque, now).await?;
+    gates::migrate_launch_item(e.pool, assignment, tool.id, client, &opaque, now).await?;
     Ok(())
 }
 
@@ -253,4 +249,61 @@ async fn migrate_collaboration(
     canvas_db::lti13_launch::set_lti_1_1_id(e.pool, link, &opaque, now).await?;
     db::set_collaboration_lookup(e.pool, item.id, link, now).await?;
     Ok(())
+}
+
+/// Run the same per-item upgrades used during an inline installation.
+/// Indirect links are matched without the newly installed deployment.
+pub async fn upgrade_batch(
+    call: &crate::api::Call,
+    tool: &db::ExternalToolRow,
+    legacy: Option<i64>,
+    items: &[db::UpgradeCandidate],
+) -> Result<(), Fallback> {
+    let env = Env::new(call).await?;
+    let now = call.ctx.clock.now_naive();
+    let controls = env
+        .account_flag(tool.root_account_id, "lti_registrations_next")
+        .await?;
+    for item in items {
+        if item.migrated {
+            continue;
+        }
+        if !item.direct {
+            let Some(url) = item.url.as_deref() else {
+                continue;
+            };
+            let Some(course) = db::find_course(env.pool, item.course_id).await? else {
+                continue;
+            };
+            let contexts =
+                tool_finder::course_contexts(env.pool, course.id, course.account_id).await?;
+            let found = tool_finder::from_url_excluding(
+                env.pool,
+                &contexts,
+                controls,
+                false,
+                url,
+                Some(tool.id),
+            )
+            .await?;
+            if found.is_none() || found.map(|v| v.id) != legacy {
+                continue;
+            }
+        }
+        apply_upgrade(&env, tool, item, now).await?;
+    }
+    Ok(())
+}
+
+async fn apply_upgrade(
+    e: &Env<'_>,
+    tool: &db::ExternalToolRow,
+    item: &db::UpgradeCandidate,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    match item.kind.as_str() {
+        "assignment" => migrate_assignment(e, tool, item.id, now).await,
+        "module" => migrate_module_item(e, tool, item, tool.root_account_id, now).await,
+        _ => migrate_collaboration(e, tool.id, tool.root_account_id, item, now).await,
+    }
 }

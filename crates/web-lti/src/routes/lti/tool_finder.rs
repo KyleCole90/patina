@@ -30,7 +30,21 @@ pub(crate) async fn from_url(
     prefer_1_1: bool,
     url: &str,
 ) -> Result<Option<ExternalToolRow>, Fallback> {
+    from_url_excluding(pool, contexts, controls, prefer_1_1, url, None).await
+}
+
+pub(super) async fn from_url_excluding(
+    pool: &canvas_db::PgPool,
+    contexts: &[ToolContext],
+    controls: bool,
+    prefer_1_1: bool,
+    url: &str,
+    exclude: Option<i64>,
+) -> Result<Option<ExternalToolRow>, Fallback> {
     let mut wheres = vec![db::ToolWhere::Active];
+    if let Some(id) = exclude {
+        wheres.push(db::ToolWhere::NotId(id));
+    }
     if controls {
         let accounts: Vec<i64> = contexts
             .iter()

@@ -46,6 +46,7 @@ mod return_pages;
 mod service_gates;
 mod tools_ctx;
 mod external_tools;
+pub use external_tools::upgrade_batch;
 mod feature_flags;
 mod finished;
 mod grade_passback;
