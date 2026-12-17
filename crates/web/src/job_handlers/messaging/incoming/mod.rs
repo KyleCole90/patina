@@ -1,0 +1,139 @@
+//! `IncomingMailProcessor::IncomingMessageProcessor#process` and
+//! `IncomingMailProcessor::Instrumentation.process` (and its periodic job).
+
+mod mailbox;
+mod mime;
+mod reply;
+
+use canvas_jobs::worker::{Env, JobError};
+
+use super::{Call, R, field, text};
+
+pub(super) async fn process(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    let Some(cfg) = mailbox::load_config() else {
+        return Ok(());
+    };
+    let opts = call.args.first().unwrap_or(&R::Nil);
+    let target_address = text(field(opts, "mailbox_account_address"));
+    let worker_id = match field(opts, "worker_id") {
+        R::Int(i) if *i >= 0 => Some(*i as u64),
+        R::UInt(i) => Some(*i),
+        _ => None,
+    };
+    let stride = worker_id.and_then(|offset| {
+        (cfg.workers > 1).then_some(mailbox::Stride {
+            offset,
+            stride: cfg.workers as u64,
+        })
+    });
+
+    for account in &cfg.accounts {
+        if let Some(addr) = target_address {
+            if account.address != addr {
+                continue;
+            }
+        }
+        if let Err(e) = process_account(env, account, stride).await {
+            tracing::error!(
+                address = %account.address,
+                error = %e.message,
+                "incoming_message_processor account error"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn process_account(
+    env: &Env<'_>,
+    account: &mailbox::MailboxAccount,
+    stride: Option<mailbox::Stride>,
+) -> Result<(), JobError> {
+    let mut box_conn = mailbox::Mailbox::connect(account).await?;
+    let messages = box_conn.fetch_messages(stride).await?;
+    for msg in &messages {
+        match mime::parse_mail(&msg.raw) {
+            Ok(parsed) if parsed.errors.is_empty() => {
+                if let Some(tag) = mime::extract_address_tag(&parsed, &account.address) {
+                    if !mime::is_bounce(&parsed) {
+                        let (body, html_body) = mime::extract_body(&parsed);
+                        if let Err(e) =
+                            reply::handle(env, &account.address, &body, html_body, &parsed, &tag)
+                                .await
+                        {
+                            tracing::error!(
+                                address = %account.address,
+                                error = %e.message,
+                                "incoming_message_processor message error"
+                            );
+                        } else {
+                            let escaped = account.escaped_address();
+                            mailbox::emit_statsd(
+                                &format!("incoming_mail_processor.incoming_message_processed.{escaped}"),
+                                1,
+                                "c",
+                            )
+                            .await;
+                            if let Some(date) = parsed.date {
+                                let age_ms = (env.now().and_utc() - date).num_seconds() * 1000;
+                                mailbox::emit_statsd(
+                                    &format!("incoming_mail_processor.message_age.{escaped}"),
+                                    age_ms,
+                                    "ms",
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+                box_conn.delete_message(msg).await?;
+            }
+            Ok(parsed) => {
+                box_conn.move_message(msg, &account.error_folder).await?;
+                let _ = reply::log_error_report(
+                    env.pool,
+                    "incoming_message_processor",
+                    "Error parsing email",
+                    &parsed.errors.join("\n"),
+                    parsed.from.first().map(String::as_str),
+                    &format!("---\n:to: {:?}\n", parsed.to),
+                    env.now(),
+                )
+                .await;
+            }
+            Err(err) => {
+                box_conn.move_message(msg, &account.error_folder).await?;
+                let _ = reply::log_error_report(
+                    env.pool,
+                    "incoming_message_processor",
+                    "Error parsing email",
+                    &err,
+                    None,
+                    "---\n{}\n",
+                    env.now(),
+                )
+                .await;
+            }
+        }
+    }
+    box_conn.finish().await;
+    Ok(())
+}
+
+pub(super) async fn instrumentation(_env: &Env<'_>) -> Result<(), JobError> {
+    let Some(cfg) = mailbox::load_config() else {
+        return Ok(());
+    };
+    for account in &cfg.accounts {
+        if let Some(count) = mailbox::unprocessed_message_count(account).await? {
+            let escaped = account.escaped_address();
+            mailbox::emit_statsd(
+                &format!("incoming_mail_processor.mailbox_queue_size.{escaped}"),
+                count,
+                "g",
+            )
+            .await;
+        }
+    }
+    Ok(())
+}

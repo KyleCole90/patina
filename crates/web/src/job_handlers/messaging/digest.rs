@@ -1,10 +1,10 @@
 //! DelayedMessage.summarize consumes the stored, already rendered snippets.
 use super::{Env, JobError, R, job_error, service_call};
-use canvas_db::notify_store::{self as store, Delivery, Plan, Rendered};
+use canvas_db::notify_store::{self as store, Rendered};
 use canvas_web_core::{
     api::outgoing_mail, i18n, notifications as mail, redirect::html_escape, routes::auth::otp_mail,
 };
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDateTime};
 use indexmap::IndexMap;
 use sqlx::FromRow;
 use std::fmt::Write;
@@ -139,7 +139,11 @@ fn latest(items: Vec<Item>) -> Vec<Item> {
     items
 }
 
-pub(super) async fn summarize(env: &Env<'_>, args: &[R]) -> Result<(), JobError> {
+pub(super) async fn summarize(
+    env: &Env<'_>,
+    shard_id: Option<i64>,
+    args: &[R],
+) -> Result<(), JobError> {
     let ids = args
         .iter()
         .map(|v| {
@@ -148,14 +152,38 @@ pub(super) async fn summarize(env: &Env<'_>, args: &[R]) -> Result<(), JobError>
                 .map_err(|_| JobError::new("invalid delayed message id"))
         })
         .collect::<Result<Vec<i64>, _>>()?;
-    let items=sqlx::query_as::<_,Item>(
-        "SELECT d.context_type,d.context_id,d.notification_id,COALESCE(n.category,'') AS category,
+    let mut items = sqlx::query_as::<_, Item>(
+        "SELECT d.context_type,d.context_id,d.notification_id,''::text AS category,
            CASE WHEN c.workflow_state='active' AND COALESCE(c.bounce_count,0)<1 THEN c.id END AS channel,
            d.root_account_id AS root,COALESCE(d.frequency,'') AS frequency,d.send_at,
            COALESCE(d.link,'') AS link,COALESCE(d.name_of_topic,'') AS topic,COALESCE(d.summary,'') AS summary
-           FROM delayed_messages d JOIN notifications n ON d.notification_id=n.id
+           FROM delayed_messages d
            LEFT JOIN communication_channels c ON d.communication_channel_id=c.id
-           WHERE d.id=ANY($1) ORDER BY d.id").bind(ids).fetch_all(env.pool).await?;
+           WHERE d.id=ANY($1) ORDER BY d.id",
+    )
+    .bind(ids)
+    .fetch_all(env.pool)
+    .await?;
+    let nids: Vec<i64> = items.iter().map(|i| i.notification_id).collect();
+    if !nids.is_empty() {
+        let login = env.login_pool();
+        let cats: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, category FROM public.notifications WHERE id = ANY($1)",
+        )
+        .bind(&nids)
+        .fetch_all(&login)
+        .await?;
+        let cat_map: std::collections::HashMap<i64, String> = cats
+            .into_iter()
+            .map(|(id, c)| (id, c.unwrap_or_default()))
+            .collect();
+        items.retain(|i| cat_map.contains_key(&i.notification_id));
+        for item in &mut items {
+            if let Some(c) = cat_map.get(&item.notification_id) {
+                item.category = c.clone();
+            }
+        }
+    }
     let items = latest(items);
     let Some(channel) = items.iter().find_map(|i| i.channel) else {
         return Ok(());
@@ -211,40 +239,52 @@ pub(super) async fn summarize(env: &Env<'_>, args: &[R]) -> Result<(), JobError>
         .flatten()
         .unwrap_or_else(|| "en".into()),
     };
-    let mut notification = store::notification_by_name(env.pool, "Summaries")
+    let login = env.login_pool();
+    let mut notification = store::notification_by_name(&login, "Summaries")
         .await?
         .ok_or_else(|| JobError::not_found("Summaries"))?;
     notification.delay_for = Some(0);
-    let plan = Plan {
-        deliveries: vec![Delivery {
-            user_id: user,
-            channel_id: channel,
-            to,
-        }],
-        ..Default::default()
-    };
     let now = env.now();
     let rendered = render(&selected, &base, &locale, now, &path)?;
-    let mut tx = env.pool.begin().await?;
-    let ids = store::write_on(
-        &mut tx,
-        &notification,
-        &plan,
-        &kind,
-        id,
-        root,
-        &[rendered],
-        &path,
-        now,
-    )
+    let iso = now.date().iso_week();
+    let table = format!("messages_{}_{:02}", iso.year(), iso.week());
+    let to_email = matches!(path.as_str(), "email" | "sms");
+    let body_text = if path == "email" {
+        rendered.body.as_str()
+    } else {
+        rendered
+            .body
+            .rsplit_once("\n\n\n\n\n\n________________________________________\n\n")
+            .map_or(rendered.body.as_str(), |(b, _)| b)
+    };
+    let msg_id: i64 = sqlx::query_scalar(&format!(
+        "INSERT INTO {table} (id, \"to\", \"from\", subject, delay_for, dispatch_at, workflow_state, notification_id,
+            communication_channel_id, context_id, context_type, user_id, created_at, updated_at, notification_name,
+            url, path_type, from_name, to_email, root_account_id, body, html_body, reply_to_name)
+         VALUES (nextval('messages_id_seq'), $1, $2, $3, 0, $4, 'staged', $5, $6, $7, $8, $9, $4, $4, $10,
+            $11, $12, $13, $14, $15, $16, $17, $18) RETURNING id"
+    ))
+    .bind(&to)
+    .bind(otp_mail::from_address(outgoing_mail::config()))
+    .bind(&rendered.subject)
+    .bind(now)
+    .bind(notification.id)
+    .bind(channel)
+    .bind(id)
+    .bind(&kind)
+    .bind(user)
+    .bind(&notification.name)
+    .bind(&rendered.url)
+    .bind(&path)
+    .bind(&rendered.from_name)
+    .bind(to_email.then_some(true))
+    .bind(root)
+    .bind(body_text)
+    .bind((path == "email").then_some(&rendered.html_body))
+    .bind(&rendered.reply_to_name)
+    .fetch_one(env.pool)
     .await?;
-    sqlx::query("UPDATE messages SET \"from\"=$1 WHERE id=ANY($2) AND created_at=$3")
-        .bind(otp_mail::from_address(outgoing_mail::config()))
-        .bind(ids)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    super::delayed::enqueue_dispatch_for_shard(env, shard_id, &[msg_id], now, now).await?;
     Ok(())
 }
 

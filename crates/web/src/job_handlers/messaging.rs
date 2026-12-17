@@ -15,10 +15,12 @@ mod assets;
 mod bulk;
 mod captions;
 mod channels;
+mod delayed;
 mod delivery;
 mod digest;
 mod dispatch;
 pub(super) mod failures;
+mod incoming;
 mod instructors;
 mod mailqueue;
 mod media;
@@ -26,6 +28,8 @@ mod streams;
 mod topics;
 
 pub(super) const TAGS: &[&str] = &[
+    "DelayedNotification.process",
+    "DelayedNotification#process",
     "DelayedMessage.summarize",
     "MessageDispatcher.deliver_batch",
     "MessageDispatcher::DeliverWorker#perform",
@@ -34,6 +38,8 @@ pub(super) const TAGS: &[&str] = &[
     "SubmissionComment#create_stream_items",
     "DiscussionEntry#broadcast_report_notification",
     "IncomingMailProcessor::IncomingMessageProcessor.queue_processors",
+    "IncomingMailProcessor::IncomingMessageProcessor#process",
+    "IncomingMailProcessor::Instrumentation.process",
     "AssessmentRequest#create_stream_items",
     "AssessmentRequest#generate_stream_items",
     "Submission#generate_stream_items",
@@ -83,8 +89,19 @@ pub(super) const TAGS: &[&str] = &[
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     match (call.tag.as_str(), call.args.as_slice()) {
-        ("DelayedMessage.summarize", [R::Array(ids)]) => digest::summarize(env, ids).await,
-        ("MessageDispatcher.deliver_batch", [R::Array(items)]) => dispatch::batch(env, items).await,
+        ("DelayedNotification.process", args) => {
+            delayed::process_class(env, call.shard_id, args, &[]).await
+        }
+        ("DelayedNotification#process", []) => {
+            delayed::process_instance(env, call.shard_id, record(&call.receiver, "DelayedNotification")?)
+                .await
+        }
+        ("DelayedMessage.summarize", [R::Array(ids)]) => {
+            digest::summarize(env, call.shard_id, ids).await
+        }
+        ("MessageDispatcher.deliver_batch", [R::Array(items)]) => {
+            dispatch::batch(env, call.shard_id, items).await
+        }
         ("MessageDispatcher::DeliverWorker#perform", []) => dispatch::single(env, call).await,
         ("Services::SubmitHomeworkService::EmailWorker#perform", []) => {
             channels::upload_failed(env, call).await
@@ -129,6 +146,12 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         }
         ("IncomingMailProcessor::IncomingMessageProcessor.queue_processors", []) => {
             mailqueue::queue(env, call).await
+        }
+        ("IncomingMailProcessor::IncomingMessageProcessor#process", [] | [_]) => {
+            incoming::process(env, call).await
+        }
+        ("IncomingMailProcessor::Instrumentation.process", []) => {
+            incoming::instrumentation(env).await
         }
         ("AccountNotification#broadcast_messages", []) => announcement::broadcast(env, call).await,
         (

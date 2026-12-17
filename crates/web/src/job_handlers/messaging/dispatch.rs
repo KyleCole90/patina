@@ -1,7 +1,7 @@
 //! MessageDispatcher. Resolve the whole batch before taking a delivery claim.
 //! Once delivery starts, only the failed members get individual retry jobs.
 use super::{Call, Env, JobError, R, api, field, instant, job_error, record, service_call, yaml};
-use canvas_core::id::GlobalId;
+use canvas_core::id::{GlobalId, IDS_PER_SHARD};
 use canvas_policy::facts::Settings;
 use canvas_web_core::{
     after_write,
@@ -68,17 +68,66 @@ struct Message {
     context_type: Option<String>,
     url: Option<String>,
     notification_name: Option<String>,
-    priority: bool,
+    notification_id: Option<i64>,
+}
+
+fn localize_id(id: i64, shard_id: Option<i64>) -> i64 {
+    let g = GlobalId(id);
+    if g.shard() == 0 {
+        return id;
+    }
+    match shard_id {
+        Some(s) if g.shard() == s => g.local(),
+        _ => id,
+    }
+}
+
+async fn globalize_id(env: &Env<'_>, shard_id: Option<i64>, id: i64) -> Result<i64, JobError> {
+    if GlobalId(id).shard() != 0 {
+        return Ok(id);
+    }
+    if let Some(s) = shard_id.filter(|&s| s > 0) {
+        return Ok(s * IDS_PER_SHARD + id);
+    }
+    let login = env.login_pool();
+    global_id(&login, id).await.map_err(job_error)
+}
+
+pub(super) fn outgoing_config_default_name() -> Option<String> {
+    outgoing_mail::config().default_name.clone()
+}
+
+pub(super) fn reply_to_enabled() -> bool {
+    let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+    let env_name = outgoing_mail::rails_env();
+    let text = std::fs::read_to_string(std::path::Path::new(&root).join("config/outgoing_mail.yml"))
+        .unwrap_or_default();
+    let doc = yaml_rust2::YamlLoader::load_from_str(&text)
+        .ok()
+        .and_then(|d| d.into_iter().next());
+    let disabled = doc
+        .as_ref()
+        .and_then(|d| {
+            let s = &d[env_name.as_str()];
+            if s.is_badvalue() || s.is_null() {
+                None
+            } else {
+                Some(&s["reply_to_disabled"])
+            }
+        })
+        .is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(true)) || v.as_str() == Some("true"));
+    !disabled
 }
 
 pub(super) async fn single(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
-    let id = record(call.field("message").unwrap_or(&R::Nil), "Message")?;
+    let raw_id = record(call.field("message").unwrap_or(&R::Nil), "Message")?;
+    let id = localize_id(raw_id, call.shard_id);
     let created = sqlx::query_scalar("SELECT created_at FROM messages WHERE id=$1")
         .bind(id)
         .fetch_optional(env.pool)
         .await?
         .ok_or_else(|| JobError::not_found("Message"))?;
-    deliver(env, id, created).await
+    deliver(env, call.shard_id, id, created).await
 }
 
 fn queued(item: &R) -> Result<(i64, NaiveDateTime), JobError> {
@@ -97,11 +146,12 @@ fn queued(item: &R) -> Result<(i64, NaiveDateTime), JobError> {
     Ok((*id, created))
 }
 
-pub(super) async fn batch(env: &Env<'_>, items: &[R]) -> Result<(), JobError> {
+pub(super) async fn batch(env: &Env<'_>, shard_id: Option<i64>, items: &[R]) -> Result<(), JobError> {
     let mut messages = Vec::new();
     if matches!(items.first(), Some(R::ActiveRecord { .. })) {
         for item in items {
-            let id = record(item, "Message")?;
+            let raw_id = record(item, "Message")?;
+            let id = localize_id(raw_id, shard_id);
             let time = sqlx::query_scalar("SELECT created_at FROM messages WHERE id=$1")
                 .bind(id)
                 .fetch_optional(env.pool)
@@ -110,7 +160,11 @@ pub(super) async fn batch(env: &Env<'_>, items: &[R]) -> Result<(), JobError> {
             messages.push((id, time));
         }
     } else if !items.is_empty() {
-        let mut keys = items.iter().map(queued).collect::<Result<Vec<_>, _>>()?;
+        let mut keys = items
+            .iter()
+            .map(queued)
+            .map(|r| r.map(|(id, t)| (localize_id(id, shard_id), t)))
+            .collect::<Result<Vec<_>, _>>()?;
         keys.sort_by_key(|&(_, time)| time);
         let ids = keys.iter().map(|k| k.0).collect::<Vec<_>>();
         let times = keys.iter().map(|k| k.1).collect::<Vec<_>>();
@@ -127,7 +181,7 @@ pub(super) async fn batch(env: &Env<'_>, items: &[R]) -> Result<(), JobError> {
         }
     }
     for (id, time) in messages {
-        if let Err(error) = deliver(env, id, time).await {
+        if let Err(error) = deliver(env, shard_id, id, time).await {
             tracing::warn!(id,error=%error.message,"Retrying individual message");
             let run_at: Option<NaiveDateTime> = sqlx::query_scalar(
                 "SELECT dispatch_at FROM messages WHERE id=$1 AND created_at=$2",
@@ -136,14 +190,12 @@ pub(super) async fn batch(env: &Env<'_>, items: &[R]) -> Result<(), JobError> {
             .bind(time)
             .fetch_one(env.pool)
             .await?;
-            let mut conn = env.pool.acquire().await?;
             let now = env.now();
-            canvas_db::notify_store::enqueue_dispatch(
-                &mut conn,
+            super::delayed::enqueue_dispatch_for_shard(
+                env,
+                shard_id,
                 &[id],
                 run_at.unwrap_or(now),
-                now,
-                "Etc/UTC",
                 now,
             )
             .await?;
@@ -159,15 +211,51 @@ enum Outcome {
     Sending,
 }
 
-async fn deliver(env: &Env<'_>, id: i64, time: NaiveDateTime) -> Result<(), JobError> {
-    let Some(m)=sqlx::query_as::<_,Message>("UPDATE messages m SET workflow_state='sending',updated_at=$3
-      WHERE id=$1 AND created_at=$2 AND workflow_state='staged'
-      RETURNING id,created_at,user_id,root_account_id,path_type,\"to\" AS recipient,subject,body,html_body,from_name,
-        \"from\" AS sender,reply_to_name,context_type,url,notification_name,
-        COALESCE((SELECT n.priority FROM notifications n WHERE n.id=m.notification_id),false) AS priority")
-        .bind(id).bind(time).bind(env.now()).fetch_optional(env.pool).await? else{return Ok(())};
+pub(super) async fn deliver_stored(
+    env: &Env<'_>,
+    shard_id: Option<i64>,
+    id: i64,
+    time: NaiveDateTime,
+) -> Result<(), JobError> {
+    deliver(env, shard_id, id, time).await
+}
+
+async fn deliver(
+    env: &Env<'_>,
+    shard_id: Option<i64>,
+    id: i64,
+    time: NaiveDateTime,
+) -> Result<(), JobError> {
+    let Some(m) = sqlx::query_as::<_, Message>(
+        "UPDATE messages m SET workflow_state='sending',updated_at=$3
+         WHERE id=$1 AND created_at=$2 AND workflow_state='staged'
+         RETURNING id,created_at,user_id,root_account_id,path_type,\"to\" AS recipient,subject,body,html_body,from_name,
+           \"from\" AS sender,reply_to_name,context_type,url,notification_name,notification_id",
+    )
+    .bind(id)
+    .bind(time)
+    .bind(env.now())
+    .fetch_optional(env.pool)
+    .await?
+    else {
+        return Ok(());
+    };
+    let priority: bool = match m.notification_id {
+        Some(nid) => {
+            let login = env.login_pool();
+            sqlx::query_scalar::<_, Option<bool>>(
+                "SELECT priority FROM public.notifications WHERE id = $1",
+            )
+            .bind(nid)
+            .fetch_optional(&login)
+            .await?
+            .flatten()
+            .unwrap_or(false)
+        }
+        None => false,
+    };
     let mut service = false;
-    let result = after_write::scope(attempt(env, &m, &mut service)).await;
+    let result = after_write::scope(attempt(env, shard_id, &m, priority, &mut service)).await;
     let mut reason = None;
     let state = match &result {
         Ok(Outcome::Sending) => return Ok(()),
@@ -197,7 +285,13 @@ async fn deliver(env: &Env<'_>, id: i64, time: NaiveDateTime) -> Result<(), JobE
     }
 }
 
-async fn attempt(env: &Env<'_>, m: &Message, service: &mut bool) -> Result<Outcome, JobError> {
+async fn attempt(
+    env: &Env<'_>,
+    shard_id: Option<i64>,
+    m: &Message,
+    priority: bool,
+    service: &mut bool,
+) -> Result<Outcome, JobError> {
     let kind = m.path_type.as_deref().unwrap_or_default();
     if kind.trim().is_empty() {
         return Ok(Outcome::Sending);
@@ -254,7 +348,7 @@ async fn attempt(env: &Env<'_>, m: &Message, service: &mut bool) -> Result<Outco
         .await
         .map_err(job_error)?;
     let to = m.recipient.as_deref().unwrap_or_default();
-    let gid = global_id(env.pool, m.id).await.map_err(job_error)?;
+    let gid = globalize_id(env, shard_id, m.id).await?;
     let mut targets = vec![json!(to)];
     let body = match kind {
         "push" => {
@@ -262,12 +356,12 @@ async fn attempt(env: &Env<'_>, m: &Message, service: &mut bool) -> Result<Outco
             let payload = push_message(
                 m.subject.as_deref(),
                 m.url.as_deref(),
-                global_id(env.pool, user).await.map_err(job_error)?,
+                globalize_id(env, shard_id, user).await?,
             );
             let endpoints = endpoints(env, user).await?;
             if !*service {
                 for endpoint in endpoints {
-                    publish(env, &endpoint, &payload).await?
+                    publish(env, shard_id, &endpoint, &payload).await?
                 }
                 return Ok(Outcome::Sent);
             }
@@ -285,7 +379,10 @@ async fn attempt(env: &Env<'_>, m: &Message, service: &mut bool) -> Result<Outco
             targets = vec![json!({"recipient":to,"access_token":token})];
             m.body.clone().unwrap_or_default()
         }
-        "email" => render_mail(ctx, m, gid, to)?,
+        "email" => {
+            let default_shard = canvas_db::shards::default_shard_id(&env.login_pool()).await?;
+            render_mail(ctx, m, gid, default_shard, to)?
+        }
         _ => return Ok(Outcome::Sending),
     };
     if *service {
@@ -302,7 +399,7 @@ async fn attempt(env: &Env<'_>, m: &Message, service: &mut bool) -> Result<Outco
                 &body,
                 kind,
                 &target,
-                m.priority,
+                priority,
             )
             .await
             .map_err(delivery_error)?;
@@ -322,7 +419,13 @@ fn delivery_error(error: api::Fallback) -> JobError {
     }
 }
 
-fn render_mail(ctx: &Ctx, m: &Message, gid: i64, to: &str) -> Result<String, JobError> {
+fn render_mail(
+    ctx: &Ctx,
+    m: &Message,
+    gid: i64,
+    default_shard: i64,
+    to: &str,
+) -> Result<String, JobError> {
     for value in [
         Some(to),
         m.subject.as_deref(),
@@ -338,8 +441,8 @@ fn render_mail(ctx: &Ctx, m: &Message, gid: i64, to: &str) -> Result<String, Job
         }
     }
     let id = GlobalId(gid);
-    let short = if id.shard() == 0 {
-        gid.to_string()
+    let short = if id.shard() == 0 || id.shard() == default_shard {
+        id.local().to_string()
     } else {
         format!("{}~{}", id.shard(), id.local())
     };
@@ -398,7 +501,12 @@ async fn endpoints(env: &Env<'_>, user: i64) -> Result<Vec<Endpoint>, JobError> 
     .await?)
 }
 
-async fn publish(env: &Env<'_>, endpoint: &Endpoint, payload: &str) -> Result<(), JobError> {
+async fn publish(
+    env: &Env<'_>,
+    shard_id: Option<i64>,
+    endpoint: &Endpoint,
+    payload: &str,
+) -> Result<(), JobError> {
     let credentials = sns::creds(super::super::app().test_mode)
         .map_err(job_error)?
         .ok_or_else(|| JobError::new("Missing SNS credentials"))?;
@@ -414,9 +522,8 @@ async fn publish(env: &Env<'_>, endpoint: &Endpoint, payload: &str) -> Result<()
         Err(e) if e.class().ends_with("::NotFound") => Default::default(),
         Err(e) => return Err(failure(e)),
     };
-    let owner = global_id(env.pool, endpoint.access_token_id)
-        .await
-        .map_err(job_error)?
+    let owner = globalize_id(env, shard_id, endpoint.access_token_id)
+        .await?
         .to_string();
     let own = attrs.get("CustomUserData") == Some(&owner);
     if !own
