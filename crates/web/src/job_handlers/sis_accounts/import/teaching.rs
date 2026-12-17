@@ -283,7 +283,6 @@ pub(super) async fn section(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
             .bind((!sticky("restrict_enrollments_to_section_dates")).then_some(start.is_some()||end.is_some())).bind(&state).execute(&mut *tx).await?;
         section.id
     } else {
-        let default = store::default_section(env.pool, target.id).await?.is_none();
         store::insert_section(
             &mut tx,
             &store::NewSection {
@@ -295,7 +294,7 @@ pub(super) async fn section(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
                 start_at: start,
                 end_at: end,
                 restrict_enrollments_to_section_dates: Some(start.is_some() || end.is_some()),
-                default_section: Some(default),
+                default_section: None,
             },
             now,
         )
@@ -325,16 +324,21 @@ pub(super) async fn section(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
                 },
             ),
         );
-        let shard = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
+        let active = active_shard(env, row.shard).await?;
+        let shard = ruby::shard_id_from_default(active);
         if env.local {
             Call::parse(0, shard, &job.tag(), &job.handler())?.perform(env).await?;
         } else {
             let opts = RubyOptions {
-                strand: Strand::N("invalidate_enrollment_states".into(), Some(row.root.to_string())),
+                strand: Strand::N(
+                    "invalidate_enrollment_states".into(),
+                    Some(global_id(active, row.root).to_string()),
+                ),
                 shard_id: shard,
                 ..Default::default()
             };
-            let mut tx = canvas_db::shards::job_transaction(env.pool).await?;
+            let ctrl = env.login_pool();
+            let mut tx = canvas_db::shards::job_transaction(&ctrl).await?;
             ruby::enqueue(&mut tx, &job, &opts, now)
                 .await
                 .map_err(|e| JobError::new(format!("{e:?}")))?;
@@ -358,12 +362,8 @@ pub(super) async fn section(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
                     .await?;
             }
             tx.commit().await?;
-            crate::job_handlers::courses::sections::destroy_batch(
-                env,
-                canvas_db::default_shard_id(env.pool).await?,
-                &ids,
-            )
-            .await?;
+            let active = active_shard(env, row.shard).await?;
+            crate::job_handlers::courses::sections::destroy_batch(env, active, &ids).await?;
         }
         sqlx::query(
             "UPDATE discussion_topic_section_visibilities SET workflow_state='deleted' WHERE course_section_id=$1",

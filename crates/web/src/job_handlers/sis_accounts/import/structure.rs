@@ -288,7 +288,9 @@ pub(super) async fn account(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
         .await?;
     tx.commit().await?;
     if previous.is_none() {
-        canvas_web_core::routes::accounts::invalidate_inherited_caches_on_create(env.pool, id, now)
+        let shard = active_shard(env, row.shard).await?;
+        let ctrl = env.login_pool();
+        canvas_web_core::routes::accounts::invalidate_inherited_caches_on_create(&ctrl, global_id(shard, id), now)
             .await
             .map_err(|e| JobError::new(e.0))?;
     }
@@ -299,7 +301,7 @@ pub(super) async fn account(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
                 .arg(R::Symbol("account_chain".into())),
         ] {
             let job = RubyJob::PerformableMethod(method);
-            Call::parse(0, None, &job.tag(), &job.handler())?.perform(env).await?;
+            Call::parse(0, row.shard, &job.tag(), &job.handler())?.perform(env).await?;
         }
     }
     Ok(true)

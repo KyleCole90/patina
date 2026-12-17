@@ -90,8 +90,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     {
         return Err(JobError::not_found("Account"));
     }
-    let shard = canvas_db::default_shard_id(env.pool).await?;
-    let global = |id: i64| shard * canvas_core::id::IDS_PER_SHARD + id;
+    let shard = import::active_shard(env, call.shard_id).await?;
+    let global = |id: i64| import::global_id(shard, id);
     if call.tag == "Account#clear_k5_cache" {
         if !super::app().test_mode {
             let users: Vec<i64> =
@@ -199,7 +199,8 @@ async fn invalidate_access(env: &Env<'_>, ids: Vec<i64>, states: Vec<&str>, shar
                 ),
                 ..Default::default()
             };
-            let mut conn = env.pool.acquire().await?;
+            let login = env.login_pool();
+            let mut conn = login.acquire().await?;
             ruby::enqueue(&mut conn, &job, &opts, env.now())
                 .await
                 .map_err(|e| JobError::new(format!("{e:?}")))?;

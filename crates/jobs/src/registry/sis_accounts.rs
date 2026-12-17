@@ -327,19 +327,24 @@ async fn update_associations(env: &Env<'_>, mut users: Vec<i64>, instance: bool)
             gained.extend(std::iter::repeat_n(user, count));
         }
         tx.commit().await?;
+        let login = env.login_pool();
         if gained.is_empty()
-            || canvas_db::settings::get(env.pool, "sync_root_account_ids_on_user_records")
+            || canvas_db::settings::get(&login, "sync_root_account_ids_on_user_records")
                 .await?
                 .is_some_and(|v| v != "true")
         {
             continue;
         }
+        let shard = match env.shard_id() {
+            Some(id) => id,
+            None => canvas_db::default_shard_id(&login).await?,
+        };
         let opts = RubyOptions {
             max_attempts: 5,
-            shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+            shard_id: ruby::shard_id_from_default(shard),
             ..Default::default()
         };
-        let mut conn = env.pool.acquire().await?;
+        let mut conn = login.acquire().await?;
         for user in gained {
             let job = RubyJob::PerformableMethod(
                 PerformableMethod::on_record("User", user, "update_root_account_ids").sender(Sender::SelfObject),

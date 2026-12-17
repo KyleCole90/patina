@@ -21,6 +21,7 @@ pub struct Env<'a> {
 
 tokio::task_local! {
     static LOGIN_POOL: PgPool;
+    static ACTIVE_SHARD: Option<i64>;
 }
 
 impl Env<'_> {
@@ -35,6 +36,11 @@ impl Env<'_> {
         LOGIN_POOL
             .try_with(Clone::clone)
             .unwrap_or_else(|_| self.pool.clone())
+    }
+
+    /// Active Switchman shard ID when running a non-default shard job.
+    pub fn shard_id(&self) -> Option<i64> {
+        ACTIVE_SHARD.try_with(|s| *s).ok().flatten()
     }
 }
 
@@ -145,7 +151,7 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
             now: env.now,
         };
         LOGIN_POOL
-            .scope(env.pool.clone(), async {
+            .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
                 match (&job, &call) {
                     (_, Some(Ok(call))) => call.perform_with_progress(&shard_env).await,
                     (_, Some(Err(e))) => Err(JobError::new(e.message.clone())),
@@ -157,7 +163,7 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
                     (None, None) => Err(JobError::new("Job failed to load: not a Rust handler")),
                     (Some(job), None) => job.perform(&shard_env).await,
                 }
-            })
+            }))
             .await
     } else {
         match (&job, &call, expired) {
@@ -185,7 +191,29 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
         queue::retry_later(env.pool, &row, now).await?;
         return Ok(Outcome::Retrying);
     }
-    if let Some(job) = &job {
+    if let Some(ref spool) = shard_override {
+        let shard_env = Env {
+            pool: spool,
+            flags: env.flags,
+            local: env.local,
+            now: env.now,
+        };
+        LOGIN_POOL
+            .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
+                if let Some(job) = &job {
+                    job.on_permanent_failure(&shard_env, &error).await?;
+                } else if let Some(Ok(call)) = &call {
+                    if let Some(id) = call.progress_id() {
+                        let mut conn = shard_env.pool.acquire().await?;
+                        crate::progress::set_message(&mut conn, id, "Unexpected error, ID: unknown", shard_env.now()).await?;
+                        crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, shard_env.now()).await?;
+                    }
+                    call.on_permanent_failure(&shard_env, &error).await?;
+                }
+                Ok::<_, sqlx::Error>(())
+            }))
+            .await?;
+    } else if let Some(job) = &job {
         job.on_permanent_failure(env, &error).await?;
     } else if let Some(Ok(call)) = &call {
         if let Some(id) = call.progress_id() {

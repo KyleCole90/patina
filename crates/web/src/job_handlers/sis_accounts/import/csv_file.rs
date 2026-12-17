@@ -1,6 +1,398 @@
 //! Header detection follows ImportRefactored::IMPORTERS order. File names do
 //! not identify CSV types. Diff keys come from each importer's identifying_fields.
 use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Read};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub(super) struct FileMeta {
+    pub kind: &'static str,
+    pub headers: Vec<String>,
+    pub row_count: usize,
+}
+
+impl FileMeta {
+    pub fn value<'a>(&self, row: &'a [String], name: &str) -> &'a str {
+        header_value(&self.headers, row, name)
+    }
+}
+
+pub(super) fn header_value<'a>(headers: &[String], row: &'a [String], name: &str) -> &'a str {
+    headers
+        .iter()
+        .position(|h| h == name)
+        .and_then(|i| row.get(i))
+        .map_or("", String::as_str)
+}
+
+fn validate_csv_stream(path: &Path) -> Result<(), &'static str> {
+    let mut reader = std::fs::File::open(path).map_err(|_| "Malformed CSV")?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut utf8_tail = [0u8; 4];
+    let mut utf8_tail_len = 0usize;
+    let mut bom_buf = [0u8; 3];
+    let mut bom_seen = 0usize;
+    let mut bom_checked = false;
+
+    let mut quoted = false;
+    let mut pending_quote = false;
+    let mut start = true;
+
+    let step_byte = |b: u8, quoted: &mut bool, pending_quote: &mut bool, start: &mut bool| -> Result<(), &'static str> {
+        if *pending_quote {
+            *pending_quote = false;
+            if b == b'"' {
+                return Ok(());
+            } else if matches!(b, b',' | b'\r' | b'\n') {
+                *quoted = false;
+                *start = true;
+                return Ok(());
+            } else {
+                return Err("Malformed CSV");
+            }
+        }
+        if *quoted {
+            if b == b'"' {
+                *pending_quote = true;
+            }
+        } else if b == b'"' {
+            if !*start {
+                return Err("Malformed CSV");
+            }
+            *quoted = true;
+        } else {
+            *start = matches!(b, b',' | b'\r' | b'\n');
+        }
+        Ok(())
+    };
+
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| "Malformed CSV")?;
+        if n == 0 {
+            break;
+        }
+        let mut chunk = &buf[..n];
+        // Streaming UTF-8 validation across chunk boundaries.
+        let mut combined = Vec::new();
+        let slice = if utf8_tail_len > 0 {
+            combined.extend_from_slice(&utf8_tail[..utf8_tail_len]);
+            combined.extend_from_slice(chunk);
+            utf8_tail_len = 0;
+            combined.as_slice()
+        } else {
+            chunk
+        };
+        match std::str::from_utf8(slice) {
+            Ok(_) => {}
+            Err(e) => {
+                if e.error_len().is_some() {
+                    return Err("Invalid UTF-8");
+                }
+                let rem = &slice[e.valid_up_to()..];
+                utf8_tail[..rem.len()].copy_from_slice(rem);
+                utf8_tail_len = rem.len();
+            }
+        }
+        // Strip UTF-8 BOM if present at the start of the file.
+        if !bom_checked {
+            let take = (3 - bom_seen).min(chunk.len());
+            bom_buf[bom_seen..bom_seen + take].copy_from_slice(&chunk[..take]);
+            bom_seen += take;
+            chunk = &chunk[take..];
+            if bom_seen == 3 {
+                bom_checked = true;
+                if &bom_buf != b"\xef\xbb\xbf" {
+                    for &b in &bom_buf {
+                        step_byte(b, &mut quoted, &mut pending_quote, &mut start)?;
+                    }
+                }
+            }
+        }
+        if bom_checked {
+            for &b in chunk {
+                step_byte(b, &mut quoted, &mut pending_quote, &mut start)?;
+            }
+        }
+    }
+    if utf8_tail_len > 0 {
+        return Err("Invalid UTF-8");
+    }
+    if !bom_checked {
+        for &b in &bom_buf[..bom_seen] {
+            step_byte(b, &mut quoted, &mut pending_quote, &mut start)?;
+        }
+    }
+    if pending_quote {
+        quoted = false;
+    }
+    if quoted {
+        return Err("Malformed CSV");
+    }
+    Ok(())
+}
+
+pub(super) fn inspect_path(path: &Path, tags: bool) -> Result<Option<FileMeta>, &'static str> {
+    validate_csv_stream(path)?;
+    let file = std::fs::File::open(path).map_err(|_| "Malformed CSV")?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(BufReader::with_capacity(64 * 1024, file));
+    let headers: Vec<_> = reader
+        .headers()
+        .map_err(|_| "Malformed CSV")?
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let s = if i == 0 { s.strip_prefix('\u{feff}').unwrap_or(s) } else { s };
+            s.to_lowercase()
+        })
+        .collect();
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let kind = detect(&headers, tags).ok_or("Couldn't find Canvas CSV import headers")?;
+    let mut row_count = 0usize;
+    let mut record = csv::StringRecord::new();
+    while reader.read_record(&mut record).map_err(|_| "Malformed CSV")? {
+        row_count += 1;
+    }
+    Ok(Some(FileMeta {
+        kind,
+        headers,
+        row_count,
+    }))
+}
+
+pub(super) fn read_segment_rows(
+    path: &Path,
+    index: usize,
+    size: usize,
+) -> Result<Vec<(usize, Vec<String>)>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(BufReader::with_capacity(64 * 1024, file));
+    let _ = reader.headers().map_err(|e| e.to_string())?;
+    let mut record = csv::StringRecord::new();
+    let mut row_idx = 0usize;
+    let mut rows = Vec::with_capacity(size.min(1024));
+    while reader.read_record(&mut record).map_err(|e| e.to_string())? {
+        if row_idx >= index {
+            if rows.len() >= size {
+                break;
+            }
+            rows.push((row_idx, record.iter().map(|v| v.trim().to_owned()).collect()));
+        }
+        row_idx += 1;
+    }
+    Ok(rows)
+}
+
+pub(super) fn dedup_csv_path(src_path: &Path, dst_path: &Path) -> Result<bool, String> {
+    use std::hash::{Hash, Hasher};
+    // Pass 1: stream row hashes to check if duplicates can reach 100.
+    let file = std::fs::File::open(src_path).map_err(|e| e.to_string())?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(BufReader::with_capacity(64 * 1024, file));
+    let Ok(hdr) = reader.headers() else {
+        return Ok(false);
+    };
+    if hdr.is_empty() {
+        return Ok(false);
+    }
+    let headers: Vec<String> = hdr
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let s = if i == 0 { s.strip_prefix('\u{feff}').unwrap_or(s) } else { s };
+            s.to_lowercase()
+        })
+        .collect();
+    let mut total = 0usize;
+    let mut seen_hashes = std::collections::HashSet::new();
+    let mut record = csv::StringRecord::new();
+    while match reader.read_record(&mut record) {
+        Ok(more) => more,
+        Err(_) => return Ok(false),
+    } {
+        total += 1;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        record.len().hash(&mut h);
+        for f in record.iter() {
+            f.trim().hash(&mut h);
+        }
+        seen_hashes.insert(h.finish());
+    }
+    if total < 100 || total - seen_hashes.len() < 100 {
+        return Ok(false);
+    }
+    // Pass 2: exact reverse->uniq->reverse keeping last duplicate row.
+    let file = std::fs::File::open(src_path).map_err(|e| e.to_string())?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(BufReader::with_capacity(64 * 1024, file));
+    let _ = reader.headers().map_err(|e| e.to_string())?;
+    let mut last_idx: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut idx = 0usize;
+    while reader.read_record(&mut record).map_err(|e| e.to_string())? {
+        let fields: Vec<String> = record.iter().map(|v| v.trim().to_owned()).collect();
+        last_idx.insert(fields, idx);
+        idx += 1;
+    }
+    if total - last_idx.len() < 100 {
+        return Ok(false);
+    }
+    let keep: std::collections::HashSet<usize> = last_idx.into_values().collect();
+    let file = std::fs::File::open(src_path).map_err(|e| e.to_string())?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(BufReader::with_capacity(64 * 1024, file));
+    let _ = reader.headers().map_err(|e| e.to_string())?;
+    let out = std::fs::File::create(dst_path).map_err(|e| e.to_string())?;
+    let mut writer = csv::WriterBuilder::new()
+        .flexible(true)
+        .from_writer(BufWriter::with_capacity(64 * 1024, out));
+    writer.write_record(&headers).map_err(|e| e.to_string())?;
+    let mut idx = 0usize;
+    while reader.read_record(&mut record).map_err(|e| e.to_string())? {
+        if keep.contains(&idx) {
+            let fields: Vec<&str> = record.iter().map(str::trim).collect();
+            writer.write_record(fields).map_err(|e| e.to_string())?;
+        }
+        idx += 1;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub(super) fn filter_columns_path(
+    src_path: &Path,
+    dst_path: &Path,
+    headers: &[String],
+    exclude: &[&str],
+) -> Result<(), String> {
+    let keep_indices: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| !exclude.contains(&h.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    let kept_headers: Vec<&str> = keep_indices.iter().map(|&i| headers[i].as_str()).collect();
+    let file = std::fs::File::open(src_path).map_err(|e| e.to_string())?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(BufReader::with_capacity(64 * 1024, file));
+    let _ = reader.headers().map_err(|e| e.to_string())?;
+    let out = std::fs::File::create(dst_path).map_err(|e| e.to_string())?;
+    let mut writer = csv::WriterBuilder::new()
+        .flexible(true)
+        .from_writer(BufWriter::with_capacity(64 * 1024, out));
+    writer.write_record(&kept_headers).map_err(|e| e.to_string())?;
+    let mut record = csv::StringRecord::new();
+    while reader.read_record(&mut record).map_err(|e| e.to_string())? {
+        let out_row: Vec<&str> = keep_indices
+            .iter()
+            .map(|&i| record.get(i).map_or("", str::trim))
+            .collect();
+        writer.write_record(&out_row).map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn diff_paths(
+    current_meta: &FileMeta,
+    current_path: &Path,
+    prev_meta: &FileMeta,
+    prev_path: &Path,
+    status: &str,
+    out_path: &Path,
+) -> Result<usize, &'static str> {
+    let mut headers = current_meta.headers.clone();
+    let mut old = prev_meta.headers.clone();
+    headers.sort();
+    old.sort();
+    if headers != old {
+        return Err("CSV headers do not match, cannot diff");
+    }
+    let keys = TYPES.iter().find(|t| t.0 == current_meta.kind).unwrap().1;
+    if !keys
+        .split_whitespace()
+        .any(|k| headers.iter().any(|h| h == k))
+    {
+        return Err("At least one primary key field must be present");
+    }
+    let index_file = |meta: &FileMeta, path: &Path| -> Result<HashMap<Vec<String>, (usize, Vec<String>)>, &'static str> {
+        let key_pos: Vec<Option<usize>> = keys
+            .split_whitespace()
+            .map(|k| meta.headers.iter().position(|h| h == k))
+            .collect();
+        let val_pos: Vec<Option<usize>> = current_meta
+            .headers
+            .iter()
+            .map(|h| meta.headers.iter().position(|x| x == h))
+            .collect();
+        let file = std::fs::File::open(path).map_err(|_| "Malformed CSV")?;
+        let mut reader = csv::ReaderBuilder::new()
+            .flexible(true)
+            .from_reader(BufReader::with_capacity(64 * 1024, file));
+        let _ = reader.headers().map_err(|_| "Malformed CSV")?;
+        let mut by_key = HashMap::new();
+        let mut record = csv::StringRecord::new();
+        let mut i = 0usize;
+        while reader.read_record(&mut record).map_err(|_| "Malformed CSV")? {
+            let key: Vec<_> = key_pos
+                .iter()
+                .map(|p| p.and_then(|idx| record.get(idx)).map_or("", str::trim).to_owned())
+                .collect();
+            let values: Vec<_> = val_pos
+                .iter()
+                .map(|p| p.and_then(|idx| record.get(idx)).map_or("", str::trim).to_owned())
+                .collect();
+            by_key.insert(key, (i, values));
+            i += 1;
+        }
+        Ok(by_key)
+    };
+    let current = index_file(current_meta, current_path)?;
+    let prev = index_file(prev_meta, prev_path)?;
+    let mut rows: Vec<_> = current
+        .iter()
+        .filter(|(k, (_, v))| prev.get(*k).is_none_or(|(_, old)| v != old))
+        .map(|(_, r)| r.clone())
+        .collect();
+    rows.sort_by_key(|r| r.0);
+    let mut removed: Vec<_> = prev
+        .into_iter()
+        .filter(|(k, _)| !current.contains_key(k))
+        .map(|(_, r)| r)
+        .collect();
+    removed.sort_by_key(|r| r.0);
+    let col = current_meta.headers.iter().position(|h| h == "status");
+    for (_, row) in &mut removed {
+        if let Some(i) = col {
+            row[i] = status.into();
+        } else {
+            row.push(status.into());
+        }
+    }
+    let out = std::fs::File::create(out_path).map_err(|_| "Failed to write diff CSV")?;
+    let mut writer = csv::WriterBuilder::new()
+        .flexible(true)
+        .from_writer(BufWriter::with_capacity(64 * 1024, out));
+    writer
+        .write_record(&current_meta.headers)
+        .map_err(|_| "Failed to write diff CSV")?;
+    let count = rows.len() + removed.len();
+    for (_, row) in rows.into_iter().chain(removed) {
+        writer
+            .write_record(&row)
+            .map_err(|_| "Failed to write diff CSV")?;
+    }
+    writer.flush().map_err(|_| "Failed to write diff CSV")?;
+    Ok(count)
+}
 
 pub(super) const TYPES: &[(&str, &str)] = &[
     ("change_sis_id", "old_id old_integration_id"),
@@ -74,6 +466,7 @@ fn detect(headers: &[String], tags: bool) -> Option<&'static str> {
     })
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(super) struct File {
     pub kind: &'static str,
@@ -81,6 +474,7 @@ pub(super) struct File {
     pub rows: Vec<Vec<String>>,
 }
 
+#[cfg(test)]
 impl File {
     pub fn parse(input: &[u8], tags: bool) -> Result<Option<Self>, &'static str> {
         std::str::from_utf8(input).map_err(|_| "Invalid UTF-8")?;

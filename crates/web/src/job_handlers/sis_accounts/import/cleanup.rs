@@ -226,7 +226,7 @@ impl Batch {
         sqlx::query("UPDATE enrollments SET sis_batch_id=$2, workflow_state=CASE WHEN $3='deleted' THEN workflow_state ELSE $3 END,updated_at=$4 WHERE id=ANY($1)")
             .bind(ids).bind(self.id).bind(state).bind(env.now()).execute(&mut *tx).await?;
         tx.commit().await?;
-        let shard = canvas_db::default_shard_id(env.pool).await?;
+        let shard = active_shard(env, self.shard).await?;
         if state == "deleted" {
             sections::destroy_batch(env, shard, ids).await?;
         } else {

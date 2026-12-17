@@ -26,9 +26,16 @@ pub(super) fn plural(kind: &str) -> String {
     }
 }
 
-async fn enqueue(env: &Env<'_>, method: PerformableMethod, mut opts: RubyOptions) -> Result<(), JobError> {
-    opts.shard_id = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
-    let mut tx = canvas_db::shards::job_transaction(env.pool).await?;
+async fn enqueue(
+    env: &Env<'_>,
+    shard: Option<i64>,
+    method: PerformableMethod,
+    mut opts: RubyOptions,
+) -> Result<(), JobError> {
+    let active = active_shard(env, shard).await?;
+    opts.shard_id = ruby::shard_id_from_default(active);
+    let ctrl = env.login_pool();
+    let mut tx = canvas_db::shards::job_transaction(&ctrl).await?;
     ruby::enqueue(&mut tx, &RubyJob::PerformableMethod(method), &opts, env.now())
         .await
         .map_err(|e| JobError::new(format!("{e:?}")))?;
@@ -36,17 +43,29 @@ async fn enqueue(env: &Env<'_>, method: PerformableMethod, mut opts: RubyOptions
     Ok(())
 }
 
-pub(super) async fn requeue(env: &Env<'_>, account: i64) -> Result<(), JobError> {
-    let delay = canvas_db::settings::get(env.pool, "sis_batch_process_start_delay")
+pub(super) async fn requeue(env: &Env<'_>, account: i64, shard: Option<i64>) -> Result<(), JobError> {
+    let ctrl = env.login_pool();
+    let delay = canvas_db::settings::get(&ctrl, "sis_batch_process_start_delay")
         .await?
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or_default();
     let at = (delay > 0.).then(|| env.now() + chrono::TimeDelta::milliseconds((delay * 1000.) as i64));
-    let shard = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
-    let mut tx = canvas_db::shards::job_transaction(env.pool).await?;
-    canvas_web_core::routes::sis_jobs::sis_imports::enqueue_sis_batch_job(&mut tx, account, at, shard, env.now())
+    let active = active_shard(env, shard).await?;
+    let job = RubyJob::SisBatchWork(
+        PerformableMethod::on_class("SisBatch", "process_all_for_account").arg(record_value("Account", account)),
+    );
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        max_attempts: 1,
+        singleton: Some(format!("sis_batch:account:{}", global_id(active, account))),
+        run_at: at,
+        shard_id: ruby::shard_id_from_default(active),
+        ..Default::default()
+    };
+    let mut tx = canvas_db::shards::job_transaction(&ctrl).await?;
+    ruby::enqueue(&mut tx, &job, &opts, env.now())
         .await
-        .map_err(|e| JobError::new(e.0))?;
+        .map_err(|e| JobError::new(format!("{e:?}")))?;
     tx.commit().await?;
     Ok(())
 }
@@ -55,7 +74,7 @@ impl Batch {
     pub(super) async fn schedule(
         &mut self,
         env: &Env<'_>,
-        files: &[(i64, String, File)],
+        files: &[files::Input],
         total: usize,
         size: usize,
         segments: Vec<(R, R)>,
@@ -65,9 +84,9 @@ impl Batch {
         for &(kind, _) in csv_file::TYPES {
             let mut count = 0;
             let mut names = Vec::new();
-            for (_, _, file) in files.iter().filter(|(_, _, f)| f.kind == kind) {
-                count += file.rows.len();
-                for h in &file.headers {
+            for item in files.iter().filter(|item| item.meta.kind == kind) {
+                count += item.meta.row_count;
+                for h in &item.meta.headers {
                     let pair = (R::Str(h.clone()), R::Bool(true));
                     if !names.contains(&pair) {
                         names.push(pair);
@@ -84,7 +103,8 @@ impl Batch {
             ));
         }
         let opt = |key| self.options.get(key).cloned().map(R::from).unwrap_or(R::Nil);
-        let pause = canvas_db::settings::get(env.pool, "sis_batch_pause_duration")
+        let ctrl = env.login_pool();
+        let pause = canvas_db::settings::get(&ctrl, "sis_batch_pause_duration")
             .await?
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.);
@@ -146,10 +166,11 @@ impl Batch {
             .get("strand_account_id")
             .and_then(V::as_i64)
             .unwrap_or(self.root);
+        let active = active_shard(env, self.shard).await?;
         let strand = if kind == "account" {
-            Strand::One(format!("sis_account_import:{}", self.root))
+            Strand::One(format!("sis_account_import:{}", global_id(active, self.root)))
         } else {
-            Strand::N("sis_parallel_import".into(), Some(root.to_string()))
+            Strand::N("sis_parallel_import".into(), Some(global_id(active, root).to_string()))
         };
         let mut opts = RubyOptions {
             priority: priority::LOW,
@@ -165,7 +186,7 @@ impl Batch {
                 .kwarg("attempt", R::Int(attempt.into()));
             opts.run_at = Some(env.now() + chrono::TimeDelta::seconds(3_i64.pow(attempt)));
         }
-        enqueue(env, method, opts).await
+        enqueue(env, self.shard, method, opts).await
     }
 
     async fn advance(&mut self, env: &Env<'_>, object: &R) -> Result<(), JobError> {
@@ -197,7 +218,8 @@ impl Batch {
             .fetch_one(env.pool)
             .await?
         {
-            let attempts = canvas_db::settings::get(env.pool, "sis_import_cleanup_batch_attempts")
+            let ctrl = env.login_pool();
+            let attempts = canvas_db::settings::get(&ctrl, "sis_import_cleanup_batch_attempts")
                 .await?
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
@@ -207,6 +229,7 @@ impl Batch {
             }
             return enqueue(
                 env,
+                self.shard,
                 method,
                 RubyOptions {
                     priority: priority::LOW,
@@ -250,12 +273,12 @@ impl Batch {
                 return Ok(());
             }
             let outcome = async {
-                let (name, bytes) = attachment(env, att).await?;
-                let file = File::parse(&bytes, true)
+                let (name, path) = files::attachment_path(env, att).await?;
+                let meta = csv_file::inspect_path(&path, true)
                     .map_err(JobError::new)?
                     .filter(|f| f.kind == kind)
                     .ok_or_else(|| JobError::new("Empty file"))?;
-                self.segment(env, id, &name, &file, index as usize, size as usize).await
+                self.segment(env, id, &name, &path, &meta, index as usize, size as usize).await
             }
             .await;
             let Err(error) = outcome else {
@@ -402,13 +425,15 @@ pub(in crate::job_handlers::sis_accounts) async fn failure(
     for id in ids {
         load(env, id, call.job_id, call.shard_id).await?.finish(env, false).await?;
     }
+    let active = active_shard(env, call.shard_id).await?;
     let method = PerformableMethod::on_record("Account", account, "update_account_associations");
     enqueue(
         env,
+        call.shard_id,
         method,
         RubyOptions {
             priority: priority::LOW,
-            singleton: Some(format!("account:update_account_associations:{account}")),
+            singleton: Some(format!("account:update_account_associations:{}", global_id(active, account))),
             ..Default::default()
         },
     )

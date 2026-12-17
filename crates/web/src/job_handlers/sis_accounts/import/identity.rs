@@ -13,11 +13,7 @@ pub(super) struct ResolvedRoot {
 }
 
 pub(super) async fn active_shard(env: &Env<'_>, shard: Option<i64>) -> Result<i64, JobError> {
-    if let Some(id) = shard {
-        return Ok(id);
-    }
-    let ctrl = super::control_pool(env);
-    Ok(canvas_db::default_shard_id(&ctrl).await?)
+    super::active_shard(env, shard).await
 }
 
 /// Resolves the optional CSV `root_account` column for cross-root imports.
@@ -950,12 +946,8 @@ pub(super) async fn observer(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobEr
         let ids:Vec<i64>=sqlx::query_scalar("SELECT id FROM enrollments WHERE root_account_id=$1 AND user_id=$2 AND associated_user_id=$3 AND type='ObserverEnrollment' AND workflow_state<>'deleted'")
             .bind(row.root).bind(observer).bind(student).fetch_all(&mut *tx).await?;
         if !ids.is_empty() {
-            crate::job_handlers::courses::sections::destroy_batch(
-                env,
-                canvas_db::default_shard_id(env.pool).await?,
-                &ids,
-            )
-            .await?;
+            let shard = active_shard(env, row.shard).await?;
+            crate::job_handlers::courses::sections::destroy_batch(env, shard, &ids).await?;
         }
     }
     canvas_db::courses_rows::sync_user_account_associations(&mut tx, observer, false, now).await?;

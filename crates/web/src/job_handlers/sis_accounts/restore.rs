@@ -304,7 +304,7 @@ pub(super) async fn run(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
                 .await?;
                 for chunk in deleted.chunks(1000) {
                     let ids: Vec<_> = chunk.iter().map(|row| row.1).collect();
-                    let shard = canvas_db::default_shard_id(env.pool).await?;
+                    let shard = super::import::active_shard(env, call.shard_id).await?;
                     super::super::courses::sections::destroy_batch(env, shard, &ids).await?;
                 }
                 pending.retain(|id| deleted.binary_search_by_key(id, |r| r.0).is_err());
@@ -406,7 +406,7 @@ pub(super) async fn callbacks(env: &Env<'_>, call: &Call) -> Result<(), JobError
     if ids.is_empty() {
         return Ok(());
     }
-    let shard = canvas_db::default_shard_id(env.pool).await?;
+    let shard = super::import::active_shard(env, call.shard_id).await?;
     if force || env.local {
         sqlx::query("UPDATE enrollment_states SET lock_version=coalesce(lock_version,0)+1,state_is_current=false WHERE enrollment_id=ANY($1)")
             .bind(&ids).execute(env.pool).await?;
@@ -414,8 +414,9 @@ pub(super) async fn callbacks(env: &Env<'_>, call: &Call) -> Result<(), JobError
     if env.local {
         super::super::courses::process_states_for_ids(env, &ids).await?;
     } else {
+        let login = env.login_pool();
         let mut opts = RubyOptions {
-            shard_id: call.shard_id,
+            shard_id: ruby::shard_id_from_default(shard),
             ..Default::default()
         };
         let method = if force {
@@ -427,19 +428,19 @@ pub(super) async fn callbacks(env: &Env<'_>, call: &Call) -> Result<(), JobError
                 _ => "restore_states_enrollment_states",
             };
             let minutes =
-                canvas_db::settings::get(env.pool, "wait_time_to_calculate_enrollment_state")
+                canvas_db::settings::get(&login, "wait_time_to_calculate_enrollment_state")
                     .await?
                     .map_or(1.0, |v| v.parse::<f64>().unwrap_or_default());
             opts.run_at =
                 Some(env.now() + chrono::TimeDelta::milliseconds((minutes * 60000.0) as i64));
             opts.max_attempts = 2;
-            opts.strand = Strand::N(strand.into(), Some(root.to_string()));
+            opts.strand = Strand::N(strand.into(), Some(super::import::global_id(shard, root).to_string()));
             "force_recalculation"
         };
         let job = RubyJob::PerformableMethod(
             PerformableMethod::on_class("EnrollmentState", method).arg(R::Array(values.clone())),
         );
-        let mut conn = env.pool.acquire().await?;
+        let mut conn = login.acquire().await?;
         ruby::enqueue(&mut conn, &job, &opts, env.now())
             .await
             .map_err(|e| JobError::new(format!("{e:?}")))?;

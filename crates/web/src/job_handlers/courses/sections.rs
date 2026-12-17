@@ -89,14 +89,19 @@ async fn associations(env: &Env<'_>, user: i64) -> Result<(), JobError> {
         PerformableMethod::on_record("User", user, "update_account_associations")
             .sender(Sender::SelfObject),
     );
-    let shard = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
+    let login = env.login_pool();
+    let active = match env.shard_id() {
+        Some(id) => id,
+        None => canvas_db::default_shard_id(&login).await?,
+    };
+    let shard = ruby::shard_id_from_default(active);
     if env.local {
         // delay_if_production executes the registered User method inline in test.
         return Call::parse(0, shard, &job.tag(), &job.handler())?
             .perform(env)
             .await;
     }
-    let mut conn = env.pool.acquire().await?;
+    let mut conn = login.acquire().await?;
     ruby::enqueue(
         &mut conn,
         &job,

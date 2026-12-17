@@ -14,18 +14,33 @@ mod teaching;
 use super::{Call, Env, JobError, PerformableMethod, R, RubyJob};
 use canvas_core::yaml::{self, Value as V};
 use canvas_web_core::file_store;
-use csv_file::File;
-
-tokio::task_local! {
-    pub(super) static CONTROL_POOL: sqlx::PgPool;
-}
+use csv_file::FileMeta;
 
 pub(super) fn control_pool(env: &Env<'_>) -> sqlx::PgPool {
-    CONTROL_POOL.try_with(Clone::clone).unwrap_or_else(|_| env.pool.clone())
+    env.login_pool()
+}
+
+pub(in crate::job_handlers::sis_accounts) async fn active_shard(
+    env: &Env<'_>,
+    shard: Option<i64>,
+) -> Result<i64, JobError> {
+    if let Some(id) = shard.or_else(|| env.shard_id()) {
+        return Ok(id);
+    }
+    let ctrl = env.login_pool();
+    Ok(canvas_db::default_shard_id(&ctrl).await?)
+}
+
+pub(in crate::job_handlers::sis_accounts) fn global_id(shard: i64, id: i64) -> i64 {
+    if shard == 0 || id / canvas_core::id::IDS_PER_SHARD != 0 {
+        id
+    } else {
+        shard * canvas_core::id::IDS_PER_SHARD + id
+    }
 }
 
 struct Row<'a> {
-    file: &'a File,
+    file: &'a FileMeta,
     fields: &'a [String],
     line: usize,
     name: &'a str,
@@ -201,26 +216,6 @@ fn hash(raw: Option<&str>) -> Result<V, JobError> {
         .map(|v| v.unwrap_or(V::Hash(vec![])))
 }
 
-async fn attachment(env: &Env<'_>, id: i64) -> Result<(String, Vec<u8>), JobError> {
-    let att = canvas_db::files_store::attachment_by_id(env.pool, id)
-        .await?
-        .ok_or_else(|| JobError::not_found("Attachment"))?;
-    let (path, filename) = file_store::resolve_storage_location(env.pool, &att)
-        .await?
-        .ok_or_else(|| JobError::not_found("Attachment"))?;
-    let storage = file_store::LocalStore::from_env(super::super::app().test_mode).map_err(|e| JobError::new(e.0))?;
-    let bytes = storage
-        .read(path, &filename)
-        .map_err(|e| JobError::new(e.to_string()))?;
-    if att
-        .md5
-        .is_some_and(|digest| !digest.is_empty() && digest != file_store::md5_hex(&bytes))
-    {
-        return Err(JobError::new("Attachment integrity check failed"));
-    }
-    Ok((att.display_name.unwrap_or(filename), bytes))
-}
-
 struct Batch {
     id: i64,
     root: i64,
@@ -322,7 +317,7 @@ impl Batch {
                 "write_errors_to_file",
             ));
             if env.local {
-                let call = Call::parse(self.job, None, &job.tag(), &job.handler())?;
+                let call = Call::parse(self.job, self.shard, &job.tag(), &job.handler())?;
                 let attachment = super::errors::write(env, &call).await?;
                 sqlx::query("UPDATE sis_batches SET errors_attachment_id=$2 WHERE id=$1")
                     .bind(self.id)
@@ -330,14 +325,18 @@ impl Batch {
                     .execute(&mut *tx)
                     .await?;
             } else {
+                let shard = active_shard(env, self.shard).await?;
                 let opts = super::RubyOptions {
                     max_attempts: 5,
-                    shard_id: super::ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+                    shard_id: super::ruby::shard_id_from_default(shard),
                     ..Default::default()
                 };
-                super::ruby::enqueue(&mut tx, &job, &opts, env.now())
+                let ctrl = env.login_pool();
+                let mut jtx = canvas_db::shards::job_transaction(&ctrl).await?;
+                super::ruby::enqueue(&mut jtx, &job, &opts, env.now())
                     .await
                     .map_err(|e| JobError::new(format!("{e:?}")))?;
+                jtx.commit().await?;
             }
         }
         tx.commit().await?;
@@ -349,7 +348,7 @@ impl Batch {
             .fetch_one(env.pool)
             .await?
         {
-            parallel::requeue(env, self.root).await?;
+            parallel::requeue(env, self.root, self.shard).await?;
         }
         Ok(())
     }
@@ -359,7 +358,8 @@ impl Batch {
         env: &Env<'_>,
         segment: i64,
         name: &str,
-        file: &File,
+        path: &std::path::Path,
+        file: &FileMeta,
         index: usize,
         size: usize,
     ) -> Result<i64, JobError> {
@@ -374,7 +374,8 @@ impl Batch {
         .await?;
         let mut count = 0i64;
         let mut favorites = Vec::new();
-        for (i, fields) in file.rows.iter().enumerate().skip(index).take(size) {
+        let rows = csv_file::read_segment_rows(path, index, size).map_err(JobError::new)?;
+        for (i, fields) in rows {
             if fields.iter().all(String::is_empty) {
                 continue;
             }
@@ -383,7 +384,7 @@ impl Batch {
                 root: self.root,
                 shard: self.shard,
                 file,
-                fields,
+                fields: &fields,
                 name,
                 line: i + 2,
                 options: &self.options,
@@ -394,6 +395,7 @@ impl Batch {
         }
         for ids in favorites.chunks(1000) {
             use super::{RubyOptions, Strand, priority, ruby};
+            let shard = active_shard(env, self.shard).await?;
             let method = PerformableMethod::on_class("Enrollment", "batch_add_to_favorites")
                 .arg(R::Array(ids.iter().copied().map(R::Int).collect()))
                 .sender(if env.local {
@@ -404,11 +406,12 @@ impl Batch {
             let opts = RubyOptions {
                 priority: priority::LOW,
                 max_attempts: 1,
-                strand: Strand::One(format!("batch_add_to_favorites_{}", self.root)),
-                shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+                strand: Strand::One(format!("batch_add_to_favorites_{}", global_id(shard, self.root))),
+                shard_id: ruby::shard_id_from_default(shard),
                 ..Default::default()
             };
-            let mut tx = canvas_db::shards::job_transaction(env.pool).await?;
+            let ctrl = env.login_pool();
+            let mut tx = canvas_db::shards::job_transaction(&ctrl).await?;
             ruby::enqueue(&mut tx, &RubyJob::PerformableMethod(method), &opts, env.now())
                 .await
                 .map_err(|e| JobError::new(format!("{e:?}")))?;
@@ -428,13 +431,14 @@ impl Batch {
         let mut segments = Vec::new();
         let mut counts = V::Hash(vec![]);
         let mut completed = Vec::new();
-        let total = 1 + files.iter().map(|(_, _, f)| f.rows.len()).sum::<usize>();
+        let ctrl = env.login_pool();
+        let total = 1 + files.iter().map(|item| item.meta.row_count).sum::<usize>();
         let immediate = total
-            <= canvas_db::settings::get(env.pool, "sis_batch_parallelism_count_threshold")
+            <= canvas_db::settings::get(&ctrl, "sis_batch_parallelism_count_threshold")
                 .await?
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(50);
-        let setting = canvas_db::settings::get(env.pool, "sis_batch_rows_for_parallel").await?;
+        let setting = canvas_db::settings::get(&ctrl, "sis_batch_rows_for_parallel").await?;
         let bounds: Vec<usize> = setting
             .as_deref()
             .unwrap_or("99,100,1000")
@@ -449,16 +453,16 @@ impl Batch {
             let mut count = 0;
             let mut present = false;
             let mut ids = Vec::new();
-            for (att, name, file) in files.iter().filter(|(_, _, file)| file.kind == kind) {
+            for item in files.iter().filter(|item| item.meta.kind == kind) {
                 present = true;
-                for index in (0..file.rows.len()).step_by(size) {
+                for index in (0..item.meta.row_count).step_by(size) {
                     let segment: i64 = sqlx::query_scalar(
                         "INSERT INTO parallel_importers
                         (sis_batch_id,attachment_id,importer_type,index,batch_size,workflow_state,created_at,updated_at)
                         VALUES($1,$2,$3,$4,$5,'pending',$6,$6) RETURNING id",
                     )
                     .bind(self.id)
-                    .bind(att)
+                    .bind(item.id)
                     .bind(kind)
                     .bind(index as i64)
                     .bind(size as i64)
@@ -466,7 +470,9 @@ impl Batch {
                     .fetch_one(env.pool)
                     .await?;
                     if immediate {
-                        count += self.segment(env, segment, name, file, index, size).await?;
+                        count += self
+                            .segment(env, segment, &item.name, &item.path, &item.meta, index, size)
+                            .await?;
                         completed.push(V::Symbol(kind.into()));
                     } else {
                         ids.push(R::Int(segment));
@@ -496,7 +502,8 @@ impl Batch {
 async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let account = super::bulk::record(call.args.first(), "Account")?;
     let start = env.now();
-    let limit = canvas_db::settings::get(env.pool, "max_time_per_sis_batch")
+    let ctrl = env.login_pool();
+    let limit = canvas_db::settings::get(&ctrl, "max_time_per_sis_batch")
         .await?
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
@@ -541,7 +548,7 @@ async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
             return Ok(());
         }
         if (env.now() - start).num_seconds() > limit {
-            return parallel::requeue(env, account).await;
+            return parallel::requeue(env, account, call.shard_id).await;
         }
     }
 }
@@ -667,15 +674,220 @@ async fn import_matches_rails_rows_and_files() {
     }
     for line in output.lines().filter_map(|s| s.strip_prefix("FILE=")) {
         let (id, _, data): (i64, String, String) = serde_json::from_str(line).unwrap();
-        let (name, bytes) = attachment(&env, id).await.unwrap();
+        let (name, actual_path) = files::attachment_path(&env, id).await.unwrap();
         let expected = STANDARD.decode(data).unwrap();
         if name.starts_with("sis_upload_diffed_") {
-            assert_eq!(
-                files::entries(&name, bytes).unwrap(),
-                files::entries(&name, expected).unwrap()
-            );
+            let tmp = files::TempDir::new("sis_diff_cmp").unwrap();
+            let exp_zip = tmp.path().join("expected.zip");
+            std::fs::write(&exp_zip, &expected).unwrap();
+            let got: Vec<(String, Vec<u8>)> = files::extract_entries(&name, &actual_path, &tmp.path().join("got"))
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, std::fs::read(e.path).unwrap()))
+                .collect();
+            let want: Vec<(String, Vec<u8>)> = files::extract_entries(&name, &exp_zip, &tmp.path().join("want"))
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, std::fs::read(e.path).unwrap()))
+                .collect();
+            assert_eq!(got, want);
         } else {
-            assert_eq!(bytes, expected, "attachment {id}");
+            assert_eq!(std::fs::read(&actual_path).unwrap(), expected, "attachment {id}");
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "replay two_server.rb against isolated login + remote Switchman PostgreSQL servers with FDW"]
+async fn two_server_sis_import_matches_rails() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::Value;
+
+    let output = std::fs::read_to_string(std::env::var("SIS_TWO_SERVER_ORACLE").unwrap()).unwrap();
+    let remote_tables: std::collections::BTreeMap<String, String> = serde_json::from_str(
+        output
+            .lines()
+            .find_map(|s| s.strip_prefix("REMOTE_RESULT="))
+            .unwrap(),
+    )
+    .unwrap();
+    let login_tables: std::collections::BTreeMap<String, String> = serde_json::from_str(
+        output
+            .lines()
+            .find_map(|s| s.strip_prefix("LOGIN_RESULT="))
+            .unwrap(),
+    )
+    .unwrap();
+    let (login_pool, app) = super::tests::test_app(true).await;
+    let remote_url = std::env::var("CANVAS_DATABASE_URL_remote15").unwrap();
+    let remote_pool = sqlx::PgPool::connect(&remote_url).await.unwrap();
+    let env = Env {
+        pool: &login_pool,
+        flags: &app.flags,
+        local: true,
+        now: &|| "2026-12-01T00:00:00".parse().unwrap(),
+    };
+    let start = chrono::Utc::now().naive_utc();
+    // Claim and run the shard-2 SisBatch.process_all_for_account job (priority 20)
+    // through the real multi-shard worker claim + perform_on routing.
+    assert!(
+        canvas_jobs::worker::run_in_pool(
+            &env,
+            "w28-sis-two-server",
+            canvas_jobs::ruby::CANVAS_QUEUE,
+            20,
+            20,
+        )
+        .await
+        .unwrap(),
+        "expected shard-2 SisBatch.process_all_for_account job to be claimed"
+    );
+
+    let check_tables = |pool: &sqlx::PgPool,
+                        tables: std::collections::BTreeMap<String, String>| {
+        let pool = pool.clone();
+        async move {
+            for (table, expected) in tables {
+                assert!(table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+                let query =
+                    format!("SELECT COALESCE(jsonb_agg(t ORDER BY to_jsonb(t)),'[]') FROM public.{table} t");
+                let mut rows: Value = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+                let expected: Value = serde_json::from_str(&expected).unwrap();
+                let actual = rows.as_array_mut().unwrap();
+                let want = expected.as_array().unwrap();
+                assert_eq!(actual.len(), want.len(), "{table}");
+                for (row, reference) in actual.iter_mut().zip(want) {
+                    if table == "sis_batches" && row["updated_at"] != reference["updated_at"] {
+                        let stamp: chrono::NaiveDateTime =
+                            row["updated_at"].as_str().unwrap().parse().unwrap();
+                        assert!((start..=chrono::Utc::now().naive_utc()).contains(&stamp));
+                        assert_ne!(reference["updated_at"], "2026-12-01T00:00:00");
+                        row["updated_at"] = reference["updated_at"].clone();
+                    }
+                    let generated: &[&str] = match table.as_str() {
+                        "users" => &["uuid", "lti_id"],
+                        "pseudonyms" => &[
+                            "password_salt",
+                            "crypted_password",
+                            "perishable_token",
+                            "persistence_token",
+                            "single_access_token",
+                        ],
+                        _ => &[],
+                    };
+                    for &field in generated {
+                        if row[field] != reference[field] {
+                            let got = row[field].as_str().unwrap();
+                            let expected = reference[field].as_str().unwrap();
+                            assert_eq!(got.len(), expected.len(), "{field}");
+                            row[field] = reference[field].clone();
+                        }
+                    }
+                    if matches!(
+                        table.as_str(),
+                        "enrollments" | "courses" | "groups" | "group_memberships"
+                    ) && row["uuid"] != reference["uuid"]
+                    {
+                        assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
+                        row["uuid"] = reference["uuid"].clone();
+                    }
+                    if table == "accounts" && row["uuid"] != reference["uuid"] {
+                        assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
+                        assert_eq!(
+                            row["lti_guid"],
+                            format!("{}:canvas-lms", row["uuid"].as_str().unwrap())
+                        );
+                        row["uuid"] = reference["uuid"].clone();
+                        row["lti_guid"] = reference["lti_guid"].clone();
+                    }
+                    if table == "attachments" && row["uuid"] != reference["uuid"] {
+                        assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
+                        row["uuid"] = reference["uuid"].clone();
+                        if row["display_name"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("sis_upload_diffed_"))
+                        {
+                            assert!(row["filename"].as_str().unwrap().starts_with("sis_csv_diff_generator"));
+                            for k in ["filename", "size", "md5"] {
+                                row[k] = reference[k].clone();
+                            }
+                        }
+                        if row["display_name"]
+                            .as_str()
+                            .is_some_and(|name| name.starts_with("sis_errors_attachment_"))
+                        {
+                            assert!(
+                                row["filename"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("20000000000010_processing_warnings_and_errors")
+                            );
+                            row["filename"] = reference["filename"].clone();
+                        }
+                    }
+                    for (key, v) in reference.as_object().unwrap() {
+                        assert_eq!(row[key], *v, "{table} {} {key}", row["id"]);
+                    }
+                }
+            }
+        }
+    };
+
+    check_tables(&remote_pool, remote_tables).await;
+    check_tables(&login_pool, login_tables).await;
+
+    let remote_env = Env {
+        pool: &remote_pool,
+        flags: &app.flags,
+        local: true,
+        now: &|| "2026-12-01T00:00:00".parse().unwrap(),
+    };
+    for line in output.lines().filter_map(|s| s.strip_prefix("FILE=")) {
+        let (id, _, _, data): (i64, String, String, String) = serde_json::from_str(line).unwrap();
+        let (name, actual_path) = files::attachment_path(&remote_env, id).await.unwrap();
+        let expected = STANDARD.decode(data).unwrap();
+        if name.starts_with("sis_upload_diffed_") {
+            let tmp = files::TempDir::new("sis_two_srv_diff").unwrap();
+            let exp_zip = tmp.path().join("expected.zip");
+            std::fs::write(&exp_zip, &expected).unwrap();
+            let got: Vec<(String, Vec<u8>)> =
+                files::extract_entries(&name, &actual_path, &tmp.path().join("got"))
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| (e.name, std::fs::read(e.path).unwrap()))
+                    .collect();
+            let want: Vec<(String, Vec<u8>)> =
+                files::extract_entries(&name, &exp_zip, &tmp.path().join("want"))
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| (e.name, std::fs::read(e.path).unwrap()))
+                    .collect();
+            assert_eq!(got, want);
+        } else {
+            assert_eq!(std::fs::read(&actual_path).unwrap(), expected, "attachment {id}");
+        }
+    }
+
+    // Verify foreign schema (canvas_fdw_2) read from the login server sees the
+    // newly imported shard-2 course with its global Switchman ID.
+    let scoped = canvas_db::Shards::from_default_pool(login_pool.clone())
+        .including(&[2])
+        .await
+        .unwrap()
+        .expect("canvas_fdw_2 foreign schema should resolve on login server");
+    let course: (i64, String, String, String) = sqlx::query_as(
+        "SELECT id, name, sis_source_id, workflow_state FROM courses WHERE sis_source_id = 'RC'",
+    )
+    .fetch_one(scoped.default_pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        course,
+        (
+            20_000_000_000_001,
+            "Remote Computing".to_string(),
+            "RC".to_string(),
+            "claimed".to_string()
+        )
+    );
 }

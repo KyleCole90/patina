@@ -50,7 +50,9 @@ pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<i64, JobError> {
     let store = file_store::LocalStore::from_env(super::super::app().test_mode)
         .map_err(|err| JobError::new(format!("{err:?}")))?;
     let now = env.now();
-    let global = canvas_db::default_shard_id(env.pool).await? * canvas_core::id::IDS_PER_SHARD + id;
+    let shard = super::import::active_shard(env, call.shard_id).await?;
+    let global = super::import::global_id(shard, *id);
+    let global_account = super::import::global_id(shard, account);
     // Rails sanitizes the Tempfile basename before storing it.
     let filename = format!(
         "{global}_processing_warnings_and_errors{}-{}-{}.csv",
@@ -74,7 +76,7 @@ pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<i64, JobError> {
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{account}")),
+            namespace: Some(&format!("account_{global_account}")),
             size: Some(csv.len() as i64),
             md5: Some(&file_store::md5_hex(csv.as_bytes())),
             now,
