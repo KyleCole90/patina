@@ -579,7 +579,7 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
 
-    let Some(mut cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
+    let Some(cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let spec = match infer_scope(&call).await? {
@@ -597,30 +597,9 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
         .iter()
         .filter_map(|s| s.parse::<i64>().ok())
         .collect();
-    let old_ws = cp.workflow_state.clone();
-    let zone = request_zone(pool, me, call.ctx.domain_root_account.id).await?;
-    let now = call.ctx.clock.now_naive();
-
-    inbox_store::soft_delete_message_participants(pool, conv_id, me, Some(&remove_ids), now)
-        .await?;
-    // "if the only messages left are generated ones ... delete those too"
-    let left = inbox_store::participant_messages(pool, conv_id, me).await?;
-    if !left.iter().any(|m| !m.generated.unwrap_or(false)) {
-        inbox_store::soft_delete_message_participants(pool, conv_id, me, None, now).await?;
-    }
-    recalculate_cached_data(pool, &mut cp, conv.private_hash.is_some(), true, true, true).await?;
-
-    let remaining = inbox_store::participant_messages(pool, conv_id, me).await?;
-    if remaining.is_empty() {
-        cp.last_message_at = None;
-    }
-
-    let cp = inbox_store::save_participant(pool, &cp, now).await?;
-    if old_ws == "unread" && cp.workflow_state != "unread" {
-        inbox_store::bump_unread_count(pool, me, -1, now).await?;
-    }
-    // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
-    regenerate_stream_item(pool, conv_id, &zone, now).await?;
+    let cp = remove_selected_messages(
+        pool, cp, conv.private_hash.is_some(), &remove_ids, call.ctx.domain_root_account.id, call.ctx.clock.now_naive(),
+    ).await?;
 
     render_single_cp(&call, pool, &cp, &conv, &spec, None, None, None)
         .await

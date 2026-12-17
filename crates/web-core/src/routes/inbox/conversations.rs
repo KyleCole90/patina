@@ -726,6 +726,52 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
 
 pub use super::stream_items::{regenerate as regenerate_stream_item, request_zone};
 
+/// Soft-delete only the caller's copies and refresh the same cached
+/// participant data and stream item for REST and GraphQL.
+pub async fn remove_selected_messages(
+    pool: &PgPool,
+    mut cp: ConversationParticipantRow,
+    private: bool,
+    remove_ids: &[i64],
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<ConversationParticipantRow, Fallback> {
+    let me = cp.user_id;
+    let conv_id = cp.conversation_id;
+    let before = cp.clone();
+    let zone = request_zone(pool, me, root_account_id).await?;
+
+    inbox_store::soft_delete_message_participants(pool, conv_id, me, Some(remove_ids), now)
+        .await?;
+    // "if the only messages left are generated ones ... delete those too"
+    let left = inbox_store::participant_messages(pool, conv_id, me).await?;
+    if !left.iter().any(|m| !m.generated.unwrap_or(false)) {
+        inbox_store::soft_delete_message_participants(pool, conv_id, me, None, now).await?;
+    }
+    recalculate_cached_data(pool, &mut cp, private, true, false, true).await?;
+
+    // Active Record skips UPDATE (including updated_at) if the cached
+    // attributes did not change, e.g. after removing a generated message.
+    if before.workflow_state != cp.workflow_state
+        || before.label != cp.label
+        || before.tags != cp.tags
+        || before.message_count != cp.message_count
+        || before.last_message_at != cp.last_message_at
+        || before.has_attachments != cp.has_attachments
+        || before.has_media_objects != cp.has_media_objects
+        || before.visible_last_authored_at != cp.visible_last_authored_at
+    {
+        cp = inbox_store::save_participant(pool, &cp, now).await?;
+    }
+    if before.workflow_state == "unread" && cp.workflow_state != "unread" {
+        inbox_store::bump_unread_count(pool, me, -1, now).await?;
+    }
+    // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
+    regenerate_stream_item(pool, conv_id, &zone, now).await?;
+
+    Ok(cp)
+}
+
 /// `ConversationParticipant#remove_messages(:all)`.
 pub async fn remove_all_messages(
     pool: &canvas_db::PgPool,
@@ -2430,6 +2476,8 @@ pub async fn recalculate_cached_data(
         cp.has_media_objects = msgs.iter().any(|m| m.has_media_objects == Some(true));
         cp.visible_last_authored_at = if latest.author_id == Some(cp.user_id) {
             latest.created_at
+        } else if cp.visible_last_authored_at.is_none() {
+            None
         } else {
             human_msgs
                 .iter()
